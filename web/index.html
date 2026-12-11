@@ -42773,9 +42773,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   // Official install commands. Each script line is built only from these constants (never user input).
   var INSTALL = {
+    orbis: { name: "Orbis CLI & Daemon", ps: "irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1 | iex", sh: "curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh", needs: null, verify: "fleet-watch --version" },
     claude: { name: "Claude Code", ps: "irm https://claude.ai/install.ps1 | iex", sh: "curl -fsSL https://claude.ai/install.sh | bash", needs: null, verify: "claude --version" },
-    codex: { name: "Codex", ps: "npm install -g @openai/codex", sh: "npm install -g @openai/codex", needs: "npm", verify: "codex --version" },
-    gemini: { name: "Gemini CLI", ps: "npm install -g @google/gemini-cli", sh: "npm install -g @google/gemini-cli", needs: "npm", verify: "gemini --version" },
+    codex: { name: "Codex", ps: "npm install -g @openai/codex@latest", sh: "npm install -g @openai/codex@latest", needs: "npm", verify: "codex --version" },
+    gemini: { name: "Gemini CLI", ps: "npm install -g @google/gemini-cli@latest", sh: "npm install -g @google/gemini-cli@latest", needs: "npm", verify: "gemini --version" },
     bonsai: { name: "Bonsai (local model)", ps: "ollama pull bonsai", sh: "ollama pull bonsai", needs: "ollama", verify: "ollama list", note: "Requires Ollama first; confirm the model tag with your Bonsai source before running." },
     ollama: { name: "Ollama", ps: "irm https://ollama.com/install.ps1 | iex", sh: "curl -fsSL https://ollama.com/install.sh | sh", needs: null, verify: "ollama --version" }
   };
@@ -42831,6 +42832,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     var statusEl = h("div", { class: "fw4-status", "aria-live": "polite" });
     var segEl = h("div", { class: "fw4-seg", role: "group", "aria-label": "Script type" });
     var dlBtn = h("button", { type: "button", class: "fw4-btn fw4-primary" });
+    var aiInstallBtn = h("button", { type: "button", class: "fw4-btn", text: "Ask AI to Install / Update" });
     var copyBtn = h("button", { type: "button", class: "fw4-btn", text: "Copy Script" });
     var closeBtn = h("button", { type: "button", class: "fw4-btn", text: "Close" });
 
@@ -42867,6 +42869,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       statusEl.className = "fw4-status fw4-ok";
       statusEl.textContent = "Downloaded " + filename() + ". Nothing was run — review it, then run it yourself.";
     });
+    aiInstallBtn.addEventListener("click", function () {
+      var cmd = plat === "ps" ? def.ps : def.sh;
+      var osLabel = plat === "ps" ? "Windows PowerShell" : "macOS/Linux";
+      var aiPrompt = "Install or update " + def.name + " for " + osLabel + " using the official command (" + cmd + "), verify with `" + def.verify + "`, and report the installed version. Ask before changing shell profiles or persistent services.";
+      Promise.resolve(copyText(aiPrompt)).catch(function () {});
+      var draftEl = root.document.getElementById("orchDraft");
+      if (draftEl) {
+        draftEl.value = aiPrompt;
+        draftEl.dispatchEvent(new root.Event("input", { bubbles: true }));
+        close();
+        if (typeof root.switchTab === "function") root.switchTab("chats");
+        draftEl.focus();
+        return;
+      }
+      statusEl.className = "fw4-status fw4-ok";
+      statusEl.textContent = "Copied AI install prompt — paste it into any connected AI assistant.";
+    });
     copyBtn.addEventListener("click", function () {
       Promise.resolve(copyText(buildScript(providerId, plat).join("\n") + "\n")).then(function (ok) {
         statusEl.className = "fw4-status " + (ok ? "fw4-ok" : "fw4-bad");
@@ -42876,12 +42895,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     closeBtn.addEventListener("click", close);
     overlay.addEventListener("mousedown", function (e) { if (e.target === overlay) close(); });
 
-    modal.appendChild(h("strong", { text: "Install script — " + def.name }));
-    modal.appendChild(h("div", { class: "fw4-label", text: "Every line below is exactly what the file contains. Nothing is executed by Fleet Watch." }));
+    modal.appendChild(h("strong", { text: "Install / Update script — " + def.name }));
+    modal.appendChild(h("div", { class: "fw4-label", text: "Every line below is exactly what the file contains. Nothing is executed by Orbis until you run it or send it to an AI." }));
     modal.appendChild(segEl);
     modal.appendChild(listEl);
     modal.appendChild(statusEl);
-    modal.appendChild(h("div", { class: "fw4-row" }, [dlBtn, copyBtn, closeBtn]));
+    modal.appendChild(h("div", { class: "fw4-row" }, [dlBtn, aiInstallBtn, copyBtn, closeBtn]));
     overlay.appendChild(modal);
     render();
     root.document.body.appendChild(overlay);
