@@ -4925,6 +4925,30 @@
     gap: 8px;
   }
 
+  .local-llm-control .overview-prov-top {
+    flex-wrap: wrap;
+  }
+
+  .local-llm-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .local-llm-control summary { cursor: pointer; }
+
+  .local-llm-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: 8px;
+    padding-top: 8px;
+  }
+
+  .local-llm-form label { display: grid; gap: 4px; min-width: 0; }
+  .local-llm-form .settings-input { width: 100%; }
+  .local-llm-wide { grid-column: 1 / -1; }
+  .local-llm-message { overflow-wrap: anywhere; }
+
   .overview-prov-card {
     background: var(--bg-shell);
     border: 1px solid var(--line);
@@ -17526,6 +17550,47 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="fw-min-btn" type="button" data-min-target="overview-providers" aria-expanded="true" aria-label="Minimize Your AI Windows" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
+          <section class="overview-prov-card local-llm-control" id="localLlmControl" aria-labelledby="localLlmTitle">
+            <div class="overview-prov-top">
+              <div class="local-llm-title">
+                <strong id="localLlmTitle">Local LLM</strong>
+                <span class="tag mono warn" id="localLlmStatus" role="status">Unknown</span>
+              </div>
+              <button class="keycap-btn is-accent" id="localLlmToggle" type="button" disabled>Start</button>
+            </div>
+            <p class="mono local-llm-message" id="localLlmSummary" hidden></p>
+            <details>
+              <summary>Configuration</summary>
+              <form class="local-llm-form" id="localLlmForm">
+                <label class="local-llm-wide">Binary path
+                  <input class="settings-input mono" name="binary_path" placeholder="Auto-discover llama-server">
+                </label>
+                <label class="local-llm-wide">Model path
+                  <input class="settings-input mono" name="model_path" placeholder="Auto-discover GGUF model">
+                </label>
+                <label>Host
+                  <select class="settings-input mono" name="host">
+                    <option value="127.0.0.1">127.0.0.1</option>
+                    <option value="localhost">localhost</option>
+                    <option value="::1">::1</option>
+                  </select>
+                </label>
+                <label>Port
+                  <input class="settings-input mono" name="port" type="number" min="1" max="65535" required>
+                </label>
+                <label class="local-llm-wide">Model alias
+                  <input class="settings-input mono" name="alias">
+                </label>
+                <label class="local-llm-wide">Tuning arguments, one argument per line
+                  <textarea class="settings-input mono" name="extra_args" rows="4" placeholder="-ngl&#10;99&#10;-c&#10;8192"></textarea>
+                </label>
+                <div class="local-llm-wide">
+                  <button class="mini-btn" type="submit" disabled>Save configuration</button>
+                </div>
+              </form>
+            </details>
+            <p class="local-llm-message" id="localLlmFeedback" role="status" hidden></p>
+          </section>
           <div class="overview-providers-grid" id="overviewProvidersGrid"></div>
         </div>
       </div>
@@ -41040,6 +41105,128 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return init;
   }
 
+  function initLocalLlmControls() {
+    const card = $("localLlmControl");
+    const badge = $("localLlmStatus");
+    const toggle = $("localLlmToggle");
+    const summary = $("localLlmSummary");
+    const feedback = $("localLlmFeedback");
+    const form = $("localLlmForm");
+    const save = form.querySelector("[type=submit]");
+    const fields = form.elements;
+    const statusPollMs = 2500;
+    const views = {
+      running: ["Running", "ok"],
+      starting: ["Starting", "warn"],
+      stopped: ["Stopped", ""],
+      unknown: ["Unknown", "warn"]
+    };
+    let snapshot;
+    let bearer;
+    let pending;
+    let busy = false;
+    let dirty = false;
+
+    function render() {
+      const state = snapshot?.status || "unknown";
+      const [label, tone] = views[state] || views.unknown;
+      if (badge.textContent !== label) badge.textContent = label;
+      badge.className = "tag mono " + tone;
+      const canStop = snapshot?.managed_pid != null || state === "running" || state === "starting";
+      toggle.textContent = canStop ? "Stop" : "Start";
+      toggle.disabled = busy || !bearer || (!canStop && state !== "stopped");
+      save.disabled = busy || !bearer || snapshot?.managed_pid != null;
+      const details = [];
+      if (snapshot?.model_name) details.push(snapshot.model_name);
+      if (snapshot?.port != null) details.push("Port " + snapshot.port);
+      if (snapshot?.message) details.push(snapshot.message);
+      if (snapshot?.managed_pid != null && form.closest("details").open) {
+        details.push("Stop the managed server before saving changes.");
+      }
+      summary.textContent = details.join(" · ");
+      summary.hidden = !summary.textContent;
+      if (!dirty && snapshot?.config) {
+        const config = snapshot.config;
+        for (const name of ["binary_path", "model_path", "host", "port", "alias"]) {
+          fields[name].value = config[name] ?? "";
+        }
+        fields.binary_path.placeholder = snapshot.resolved_binary_path || "Auto-discover llama-server";
+        fields.model_path.placeholder = snapshot.resolved_model_path || "Auto-discover GGUF model";
+        fields.extra_args.value = config.extra_args.join("\n");
+      }
+    }
+
+    async function request(path, options) {
+      const response = await fetch("/api/local-llm/" + path, { ...buildAuxFetchInit(), ...options });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || "Local LLM request failed (HTTP " + response.status + ").");
+      if (path === "status") bearer = response.headers.get("X-Orbis-Local-LLM-Bearer");
+      return data;
+    }
+
+    function poll() {
+      if (!busy && !pending && !document.hidden && card.getClientRects().length) {
+        pending = request("status").then(data => {
+          snapshot = data;
+        }).catch(() => {
+          bearer = null;
+          snapshot = { status: "unknown", message: "Local LLM status is unavailable." };
+        }).finally(() => {
+          pending = null;
+          render();
+        });
+      }
+    }
+
+    async function change(action, config) {
+      if (busy) return;
+      busy = true;
+      feedback.hidden = true;
+      render();
+      try {
+        await pending;
+        if (!bearer) throw new Error("Local LLM authorization is unavailable. Retry when status reconnects.");
+        const headers = { Authorization: "Bearer " + bearer };
+        if (config) headers["Content-Type"] = "application/json";
+        snapshot = await request(action, {
+          method: config ? "PUT" : "POST",
+          headers,
+          body: config ? JSON.stringify(config) : undefined
+        });
+        if (config) {
+          dirty = false;
+          feedback.textContent = "Configuration saved.";
+          feedback.hidden = false;
+        }
+      } catch (error) {
+        feedback.textContent = error.message;
+        feedback.hidden = false;
+      } finally {
+        busy = false;
+        render();
+        poll();
+      }
+    }
+
+    toggle.addEventListener("click", () => change(toggle.textContent.toLowerCase()));
+    form.closest("details").addEventListener("toggle", render);
+    form.addEventListener("input", () => { dirty = true; });
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      change("config", {
+        binary_path: fields.binary_path.value.trim() || null,
+        model_path: fields.model_path.value.trim() || null,
+        host: fields.host.value,
+        port: fields.port.valueAsNumber,
+        alias: fields.alias.value.trim() || null,
+        extra_args: fields.extra_args.value.split(/\r?\n/).filter(arg => arg.trim())
+      });
+    });
+    poll();
+    window.setInterval(poll, statusPollMs);
+    document.addEventListener("visibilitychange", poll);
+  }
+
   function renderLiveTailscaleStatus(statusData) {
     const summaryTag = $("settingsTailscaleSummaryTag");
     const liveTag = $("settingsTailscaleLiveStatus");
@@ -41957,6 +42144,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     });
 
+    initLocalLlmControls();
     fetchLive(false).finally(() => scheduleNextLivePoll());
     fetchLiveTailscaleStatus();
     fetchLiveRegressionSummary();

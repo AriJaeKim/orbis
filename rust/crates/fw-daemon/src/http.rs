@@ -913,6 +913,7 @@ enum Resource<'a> {
     ApkManifest,
     Healthz,
     WebPrompt,
+    LocalLlm(crate::local_llm::Action),
     Attachments,
     Transcribe,
     HooksToggle,
@@ -990,6 +991,10 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         APK_MANIFEST_PATH => Some(Resource::ApkManifest),
         HEALTHZ_PATH => Some(Resource::Healthz),
         API_PROMPT_PATH | API_ORCHESTRATOR_CHAT_PATH => Some(Resource::WebPrompt),
+        "/api/local-llm/status" => Some(Resource::LocalLlm(crate::local_llm::Action::Status)),
+        "/api/local-llm/start" => Some(Resource::LocalLlm(crate::local_llm::Action::Start)),
+        "/api/local-llm/stop" => Some(Resource::LocalLlm(crate::local_llm::Action::Stop)),
+        "/api/local-llm/config" => Some(Resource::LocalLlm(crate::local_llm::Action::Config)),
         API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
         crate::attachments_routes::API_ATTACHMENTS_PATH
         | crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
@@ -1380,6 +1385,11 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ProviderIngest => "POST",
         Resource::PromptSteer => "GET, HEAD, POST",
         Resource::Toggles => "GET, HEAD, POST, PATCH",
+        Resource::LocalLlm(action) => match action {
+            crate::local_llm::Action::Status => ALLOW,
+            crate::local_llm::Action::Start | crate::local_llm::Action::Stop => "POST",
+            crate::local_llm::Action::Config => "PUT",
+        },
         Resource::McpConfigs => "GET",
         Resource::McpServers => "POST",
         Resource::McpServer(_) => "DELETE",
@@ -1523,6 +1533,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ProviderIngest => method == "POST",
         Resource::PromptSteer => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Toggles => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
+        Resource::LocalLlm(_) => allowed_methods(res)
+            .split(", ")
+            .any(|allowed| method == allowed),
         Resource::McpConfigs => method == "GET",
         Resource::McpServers => method == "POST",
         Resource::McpServer(_) => method == "DELETE",
@@ -1631,6 +1644,8 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::SecretsCancel(_) | Resource::SecretsConsume(_) => MAX_SECRET_ACTION_BODY_BYTES,
         Resource::Toggles => MAX_TOGGLES_BODY_BYTES,
         Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
+        Resource::LocalLlm(crate::local_llm::Action::Config) => crate::local_llm::MAX_CONFIG_BYTES,
+        Resource::LocalLlm(_) => 0,
         Resource::WebPrompt => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
@@ -2210,6 +2225,7 @@ fn representation(
         | Resource::ApkManifest
         | Resource::Healthz
         | Resource::WebPrompt
+        | Resource::LocalLlm(_)
         | Resource::HooksToggle
         | Resource::Clarify
         | Resource::Attachments
@@ -2554,6 +2570,17 @@ fn authorized(head: &Head<'_>, token: &BearerToken, cookie_auth_enabled: bool) -
     cookie_auth_enabled && token.authorizes_cookie(head.cookie)
 }
 
+const LOCAL_LLM_BEARER_HEADER: &str = "X-Orbis-Local-LLM-Bearer";
+
+fn local_llm_browser_bearer(token: &BearerToken) -> String {
+    // Domain-separated, with the daemon secret last. The derived credential
+    // is valid only for these mutations and only with the existing web session.
+    let mut digest = Sha256::new();
+    digest.update(b"orbis.local-llm.browser.v1\0");
+    digest.update(token.raw_token().as_bytes());
+    hex::encode(digest.finalize())
+}
+
 /// Validates route existence, Bearer/cookie authentication, allowed HTTP method, and
 /// route-specific body size cap from the parsed headers BEFORE reading any POST
 /// body bytes from the socket.
@@ -2588,7 +2615,22 @@ fn preflight_head<'a>(
     }
     // Authentication precedes method and body handling so an unauthenticated
     // client cannot force body buffering or probe protected routes.
-    if !matches!(
+    if let Resource::LocalLlm(action) = res {
+        let valid = token.is_some_and(|token| {
+            if action == crate::local_llm::Action::Status {
+                return authorized(head, token, web_host_cookie_auth);
+            }
+            token.authorizes(head.authorization)
+                || (web_host_cookie_auth
+                    && head.authorization.is_some()
+                    && token.authorizes_cookie(head.cookie)
+                    && BearerToken::new(&local_llm_browser_bearer(token))
+                        .is_ok_and(|scoped| scoped.authorizes(head.authorization)))
+        });
+        if !valid {
+            return Err(error(401, "unauthorized"));
+        }
+    } else if !matches!(
         res,
         Resource::Health
             | Resource::WebUiIndex
@@ -5648,6 +5690,35 @@ fn respond_preflighted(
             live_services.and_then(|s| s.fw_dir.as_deref()),
             now,
         );
+    }
+    if let Resource::LocalLlm(action) = res {
+        if head.query.is_some_and(|q| !q.is_empty()) {
+            return error(400, "unknown_query_parameter");
+        }
+        let Some(web_host) = web_host else {
+            return error(503, "local_llm_unavailable");
+        };
+        let default_dir;
+        let root = if let Some(dir) = live_services.and_then(|s| s.fw_dir.as_deref()) {
+            dir
+        } else {
+            default_dir = crate::web_host_routes::default_fw_dir();
+            let Some(dir) = default_dir.as_deref() else {
+                return error(503, "local_llm_unavailable");
+            };
+            dir
+        };
+        let mut response = web_host.local_llm.respond(action, root, head.body);
+        if action == crate::local_llm::Action::Status
+            && head.method == "GET"
+            && web_host.has_web_ui()
+            && let Some(token) = token.filter(|token| token.authorizes_cookie(head.cookie))
+        {
+            response
+                .headers
+                .push((LOCAL_LLM_BEARER_HEADER, local_llm_browser_bearer(token)));
+        }
+        return response;
     }
     if matches!(res, Resource::Attachments | Resource::Transcribe) {
         return crate::attachments_routes::respond(
@@ -11299,6 +11370,71 @@ mod tests {
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn local_llm_routes_require_bearer_and_scope_browser_credentials() {
+        let dir = crate::storage::tests::temp_root("fw-local-llm-http");
+        let status = status();
+        let providers = providers();
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_live_services(crate::live_routes::LiveServices::new().with_fw_dir(&dir))
+            .with_web_host(WebHostConfig::new().with_web_ui_index_path(dir.join("index.html")));
+        let request = |method: &str, path: &str, headers: &str, body: &[u8]| {
+            let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(socket, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n", body.len()).unwrap();
+            socket.write_all(body).unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).unwrap();
+            raw
+        };
+        const STATUS: &str = "/api/local-llm/status";
+        const START: &str = "/api/local-llm/start";
+        const STOP: &str = "/api/local-llm/stop";
+        const CONFIG: &str = "/api/local-llm/config";
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let primary = auth(&format!("Bearer {TOKEN}"));
+        for (method, path) in [
+            ("GET", STATUS),
+            ("POST", START),
+            ("POST", STOP),
+            ("PUT", CONFIG),
+        ] {
+            assert!(request(method, path, "", b"").starts_with("HTTP/1.1 401"));
+            if path != STATUS {
+                assert!(request(method, path, &cookie, b"").starts_with("HTTP/1.1 401"));
+            }
+        }
+        let guard = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = guard.local_addr().unwrap().port();
+        drop(guard);
+        let config = serde_json::to_vec(&json!({ "port": port, "alias": "fixture" })).unwrap();
+        assert!(request("PUT", CONFIG, &primary, &config).starts_with("HTTP/1.1 200"));
+        let browser_status = request("GET", STATUS, &cookie, b"");
+        assert!(browser_status.starts_with("HTTP/1.1 200"));
+        let scoped = browser_status
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Orbis-Local-LLM-Bearer: "))
+            .unwrap();
+        assert_ne!(scoped, TOKEN);
+        let scoped_header = auth(&format!("Bearer {scoped}"));
+        assert!(request("PUT", CONFIG, &scoped_header, &config).starts_with("HTTP/1.1 401"));
+        let browser = format!("{scoped_header}{cookie}");
+        assert!(request("GET", "/api/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
+        assert!(request("PUT", CONFIG, &browser, &config).starts_with("HTTP/1.1 200"));
+        assert!(request("GET", START, &primary, b"").starts_with("HTTP/1.1 405"));
+        assert!(request("POST", START, &primary, b"x").starts_with("HTTP/1.1 413"));
+        assert!(request("POST", STOP, &browser, b"").contains("\"status\":\"stopped\""));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

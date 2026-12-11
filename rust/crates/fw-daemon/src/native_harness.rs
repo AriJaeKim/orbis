@@ -1469,6 +1469,19 @@ impl ChatTransport for LoopbackHttpTransport {
     }
 }
 
+/// Read `/health` from an already connected loopback socket with the same
+/// framing, response size and deadline checks as native chat requests.
+pub(crate) fn read_loopback_health(
+    stream: &mut TcpStream,
+    address: SocketAddr,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> Result<ChatTransportResponse, NativeHarnessError> {
+    let request = format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    write_all_with_deadline(stream, request.as_bytes(), deadline, None)?;
+    read_http_response(stream, max_response_bytes, deadline, None)
+}
+
 fn validate_header_token(name: &str, value: &str) -> Result<(), NativeHarnessError> {
     if name.is_empty()
         || !name
