@@ -64,7 +64,7 @@ struct TraceRow {
     id: i64,
     parent: Option<i64>,
     op: String,
-    start: u64,
+    start: i64,
     duration: u32,
     failed: bool,
 }
@@ -121,7 +121,7 @@ pub fn render_trace(dir: &Path, selector: &str) -> Result<String, &'static str> 
     let mut trace = None;
     for row in rows {
         let (key, span) = row.map_err(|_| ERROR)?;
-        if !matches!(span.op.as_str(), "heartbeat" | "poll" | "meter" | "model") {
+        if span.start < 0 || !matches!(span.op.as_str(), "heartbeat" | "poll" | "meter" | "model") {
             return Err(ERROR);
         }
         trace = Some(key);

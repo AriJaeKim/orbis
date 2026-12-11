@@ -266,6 +266,23 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_flushes_parent_and_poll_together() {
+        let mut s = store();
+        s.record_heartbeat(Duration::from_millis(9), Duration::from_millis(4), true);
+        assert_eq!(count(&s, "spans"), 2);
+        let matched: i64 =
+            s.db.query_row(
+                "SELECT count(*) FROM spans p JOIN spans c
+            ON p.trace=c.trace AND p.id=c.parent WHERE p.op='heartbeat' AND c.op='poll'
+            AND p.duration_ms=9 AND c.duration_ms=4 AND p.failed AND c.failed",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched, 1);
+    }
+
+    #[test]
     fn bounded_batch_retries_after_rollback() {
         let mut s = store();
         for id in 1..=CAPACITY {
