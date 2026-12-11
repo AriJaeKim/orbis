@@ -34055,6 +34055,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // second Send tap would dispatch the same prompt twice and duplicate the error bubble.
     let liveDispatchInFlight = false;
     async function dispatchLiveOrchPrompt(message, opts) {
+      // Ad-Hoc sends spawn independent detached threads, so they never wait on (or block)
+      // the main console's in-flight prompt.
+      if (isAdhocRoutingActive()) return runLiveOrchPrompt(message, opts);
       if (liveDispatchInFlight) return { ok: false, duplicate: true };
       liveDispatchInFlight = true;
       try {
@@ -34062,6 +34065,35 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } finally {
         liveDispatchInFlight = false;
       }
+    }
+    // Surfaces a detached Ad-Hoc thread in the sidebar without leaving the Main Console, so the
+    // user can keep sending; on failure the prompt goes back into an empty composer.
+    function finishAdhocDispatch(result, promptText) {
+      if (result && result.ok && result.handled) {
+        addEntry("system", "Fleet Watch", result.reply || "Done.");
+        return result;
+      }
+      if (result && result.ok && (result.ad_hoc || result.detached)) {
+        const ahThread = result.thread || {
+          id: result.thread_id,
+          prompt_preview: promptText,
+          status: result.status || "running",
+          provider: result.provider || "",
+          model: result.model || ""
+        };
+        if (typeof window.__fwRegisterAdhocThread === "function") {
+          window.__fwRegisterAdhocThread(ahThread, false);
+        }
+        if (!liveRunning) setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
+        return result;
+      }
+      const errMsg = (result && result.error) || "request failed";
+      addEntry("system", "Ad-Hoc", "Ad-Hoc thread not started: " + errMsg);
+      if (!draft.value.trim()) {
+        draft.value = promptText;
+        updateGoalClarity();
+      }
+      return result || { ok: false, error: errMsg };
     }
     async function runLiveOrchPrompt(message, opts) {
       let promptText = String(message || "").trim();
@@ -34089,34 +34121,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         window.__fwRecordLocalThreadMessage(originThreadId, "user", promptText);
       }
       window.__fwLastPromptText = promptText;
-      activeLivePromptId = promptId;
-      window.__fwActivePromptId = promptId;
       inline.value = promptText;
       draft.value = "";
       updateGoalClarity();
-      if (!adhocSend) {
-        setOrchSendRunning(true, promptId);
-        setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
+      if (adhocSend) {
+        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true }))
+          .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
+          .then((result) => finishAdhocDispatch(result, promptText));
       }
+      activeLivePromptId = promptId;
+      window.__fwActivePromptId = promptId;
+      setOrchSendRunning(true, promptId);
+      setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
       return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true })).then((result) => {
         if (result && result.aborted) {
           latestWorkSnapshot = null;
           addEntry("system", "Fleet Watch", "Prompt stopped.");
           setStatus("Stopped", "", "local", "live");
-          return result;
-        } else if (result && result.ok && (result.ad_hoc || result.detached)) {
-          latestWorkSnapshot = null;
-          const ahThread = result.thread || {
-            id: result.thread_id || ("adhoc_" + Date.now()),
-            prompt_preview: promptText,
-            status: result.status || "running",
-            provider: result.provider || "",
-            model: result.model || ""
-          };
-          if (typeof window.__fwRegisterAdhocThread === "function") {
-            window.__fwRegisterAdhocThread(ahThread, true);
-          }
-          setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
           return result;
         } else if (result && result.ok && result.reply) {
           chatPromptId = result.id || promptId || "";
@@ -34188,7 +34209,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       let message = draft.value.trim();
-      if (liveRunning || demoRunning) {
+      // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
+      const adhocWhileRunning = liveRunning && !demo && isAdhocRoutingActive();
+      if ((liveRunning || demoRunning) && !adhocWhileRunning) {
         if (!message) return;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
@@ -35086,9 +35109,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return { ok: true, handled: true, reply: $("composerOutputBody").textContent, model: "ui-command" };
     }
 
-    const sendBtn = $("composerSendBtn");
+    const adhocDispatch = Boolean(submitOpts && submitOpts.adhoc);
+    const sendBtn = adhocDispatch ? null : $("composerSendBtn");
     const ac = new AbortController();
-    activePromptAbort = ac;
+    if (!adhocDispatch) activePromptAbort = ac;
     if (sendBtn) {
       sendBtn.disabled = false;
       sendBtn.classList.add("is-stop");
