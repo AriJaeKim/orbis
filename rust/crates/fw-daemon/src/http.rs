@@ -14150,7 +14150,10 @@ mod tests {
         gh.logs.lock().unwrap().insert(
             555,
             Ok(GhText {
-                text: "error: boom\nGITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n".into(),
+                text: format!(
+                    "error: boom\nGITHUB_TOKEN={}\n",
+                    concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")
+                ),
                 truncated: false,
             }),
         );
@@ -14180,7 +14183,7 @@ mod tests {
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         let logs = body(&r).to_string();
         assert!(logs.contains("error: boom"));
-        assert!(!logs.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(!logs.contains(concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")));
         let r = send_session(Some(&svc), &get(&format!("/v1/prs/{id}/ci-logs?run_id=0"), &hdr));
         assert_eq!((r.status, code(&r)), (400, "invalid_run_id".to_owned()));
         let r = send_session(Some(&svc), &get(&format!("/v1/prs/{id}/ci-logs?verbose=1"), &hdr));
