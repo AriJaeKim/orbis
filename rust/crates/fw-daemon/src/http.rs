@@ -5761,9 +5761,7 @@ impl LoopbackServer {
                                     }
                                     crate::sse::SubscribeError::BusClosed => "event_stream_closed",
                                 };
-                                if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
-                                    let _ = stream.write_all(&error(503, code).to_bytes());
-                                }
+                                reject_from_head(&mut stream, &error(503, code));
                             }
                         }
                         return Ok(true);
@@ -5798,13 +5796,13 @@ impl LoopbackServer {
                                         // Guard drops if spawn failed.
                                     }
                                 } else {
-                                    write_response(&mut stream, error(503, "too_many_subscribers"));
+                                    reject_from_head(&mut stream, &error(503, "too_many_subscribers"));
                                 }
                                 return Ok(true);
                             }
                             Ok(_) => {}
                             Err(code) => {
-                                write_response(&mut stream, error(400, code));
+                                reject_from_head(&mut stream, &error(400, code));
                                 return Ok(true);
                             }
                         }
@@ -5820,20 +5818,12 @@ impl LoopbackServer {
                     if head.method == "HEAD" {
                         response.body.clear();
                     }
-                    if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
-                        let _ = stream.write_all(&response.to_bytes());
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(std::net::Shutdown::Write);
-                    }
+                    reject_from_head(&mut stream, &response);
                     return Ok(true);
                 }
             },
             Err(response) => {
-                if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
-                    let _ = stream.write_all(&response.to_bytes());
-                    let _ = stream.flush();
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
-                }
+                reject_from_head(&mut stream, &response);
                 return Ok(true);
             }
         };
@@ -6099,6 +6089,7 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
     {
         return;
     }
+    let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     if stream.set_nonblocking(true).is_err() {
         return;
@@ -6106,8 +6097,10 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
     let mut chunk = [0; READ_CHUNK];
     let mut discarded = 0;
     while discarded < MAX_BODY_BYTES {
-        match stream.read(&mut chunk) {
+        let room = (MAX_BODY_BYTES - discarded).min(chunk.len());
+        match stream.read(&mut chunk[..room]) {
             Ok(n) if n > 0 => discarded += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             _ => break,
         }
     }
@@ -6116,6 +6109,8 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
 fn write_response(stream: &mut TcpStream, response: Response) {
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
         let _ = stream.write_all(&response.to_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
     }
 }
 impl Drop for LoopbackServer {
@@ -12909,5 +12904,73 @@ mod tests {
             now,
         );
         assert_eq!(missing.status, 404);
+    }
+
+    #[test]
+    fn preflight_rejection_with_unread_body_delivers_response_without_reset() {
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (st, prov) = (status(), providers());
+        let snap = Snapshot {
+            status: &st,
+            providers: &prov,
+        };
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send_and_read_to_eof = |req_bytes: &[u8]| -> String {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client.write_all(req_bytes).unwrap();
+            client.flush().unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            let mut resp = Vec::new();
+            client
+                .read_to_end(&mut resp)
+                .expect("preflight rejection must close cleanly without TCP RST");
+            String::from_utf8(resp).unwrap()
+        };
+
+        // 1. Unauthenticated POST with JSON body -> 401 cleanly closed without RST.
+        let wt_body = br#"{"id":"wt_live","branch":"feat/live"}"#;
+        let mut unauth_wt = format!(
+            "POST /v1/worktrees HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wt_body.len()
+        )
+        .into_bytes();
+        unauth_wt.extend_from_slice(wt_body);
+        let wt_resp = send_and_read_to_eof(&unauth_wt);
+        assert!(wt_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{wt_resp}");
+        assert!(wt_resp.contains("\"code\":\"unauthorized\""), "{wt_resp}");
+
+        // 2. Authenticated wrong method with body -> 405 cleanly closed without RST.
+        let mut wrong_method = format!(
+            "GET /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}Content-Length: 12\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        wrong_method.extend_from_slice(b"{\"unused\":1}");
+        let resp_405 = send_and_read_to_eof(&wrong_method);
+        assert!(
+            resp_405.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp_405}"
+        );
+
+        // 3. Oversized body rejected from head -> 413 cleanly closed without RST.
+        let over_len = MAX_DISPATCH_EVAL_BODY_BYTES + 1;
+        let mut over_req = format!(
+            "POST /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}Content-Length: {over_len}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        over_req.extend(std::iter::repeat_n(b'z', over_len));
+        let resp_413 = send_and_read_to_eof(&over_req);
+        assert!(
+            resp_413.starts_with("HTTP/1.1 413 Content Too Large\r\n"),
+            "{resp_413}"
+        );
+
+        // 4. Malformed head with trailing body bytes -> 400 cleanly closed without RST.
+        let bad_head = b"BADREQUEST\r\n\r\n{\"trailing\":true}";
+        let resp_400 = send_and_read_to_eof(bad_head);
+        assert!(resp_400.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp_400}");
     }
 }
