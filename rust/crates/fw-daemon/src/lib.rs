@@ -39,6 +39,7 @@ pub mod launcher_watch;
 mod ledger;
 mod license;
 pub mod live_routes;
+pub mod live_stream_coalescer;
 mod mcp_manager;
 mod meters;
 pub mod model_catalog_routes;
