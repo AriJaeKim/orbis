@@ -6354,11 +6354,12 @@ impl LoopbackServer {
         let Some(slot) = try_acquire_slot(&self.active_web_prompts, MAX_CONCURRENT_WEB_PROMPTS) else {
             return;
         };
-        let Some(held) = self.web_host.take_due_prompt(snap.status, now) else {
+        let store = sessions.thread_store();
+        let Some(held) = self.web_host.take_due_prompt(&store, snap.status, now) else {
             return;
         };
         let config = self.web_host.clone()
-            .with_prompt_threads(sessions.thread_store())
+            .with_prompt_threads(store)
             .with_prompt_wake_inbox(sessions.wake_inbox());
         let status = snap.status.clone();
         let providers = snap.providers.clone();
