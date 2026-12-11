@@ -1,17 +1,21 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{self, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Sandbox(PathBuf);
 
 impl Sandbox {
     fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("fw-mcp-args-{}-{nonce}", process::id()));
+        let path =
+            std::env::temp_dir().join(format!("fw-mcp-args-{}-{nonce}-{seq}", process::id()));
         fs::create_dir(&path).expect("create isolated CLI directory");
         Self(path)
     }
