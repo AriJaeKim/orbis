@@ -4,6 +4,13 @@
 
 > Note: `ios/FWDashboardSample.swift` remains as a standalone static SwiftUI sample view tied to `tests/fixtures/phone_sample_rows.json`. The release zip omits `ios/`; build from a source checkout on macOS.
 
+## Prebuilt Unsigned IPA (No Xcode Required for AltStore / SideStore)
+
+- **Latest Stable:** [Orbis-ios-unsigned.ipa](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-ios-unsigned.ipa) ([SHA256](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-ios-unsigned.ipa.sha256))
+- **Rolling Preview (`main`):** [Orbis-ios-unsigned-preview.ipa](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-ios-unsigned-preview.ipa) ([SHA256](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-ios-unsigned-preview.ipa.sha256))
+
+Download the `.ipa` on your iPhone or Mac and sign/install it with AltStore, SideStore, Sideloadly, or Xcode.
+
 ## Build & Sideload in 3 Steps
 
 1. **Generate the Xcode project**

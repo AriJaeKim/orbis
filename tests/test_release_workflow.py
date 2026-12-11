@@ -12,8 +12,15 @@ except ImportError:  # pragma: no cover - stdlib-only CI runners
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
+PREVIEW_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "preview-builds.yml"
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
 EXPECTED_JOBS = ("linux", "windows", "macos", "android-apk", "ios-ipa", "publish-release")
+EXPECTED_PREVIEW_JOBS = (
+    "android-apk-preview",
+    "ios-ipa-preview",
+    "macos-dmg-preview",
+    "publish-preview",
+)
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
@@ -98,6 +105,55 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("CODE_SIGNING_ALLOWED=NO", text)
         self.assertIn("SHA256SUMS.txt", text)
         self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", text)
+        for stable_alias in (
+            "Orbis-android.apk",
+            "Orbis-ios-unsigned.ipa",
+            "Orbis-macos-arm64.dmg",
+            "Orbis-windows-x64-setup.exe",
+            "Orbis-linux-x86_64.AppImage",
+        ):
+            self.assertIn(stable_alias, text, f"Missing stable alias {stable_alias} in release.yml")
+
+    def test_preview_workflow_exists_sha_pinned_and_safe(self):
+        self.assertTrue(PREVIEW_WORKFLOW_PATH.is_file(), f"Missing {PREVIEW_WORKFLOW_PATH}")
+        raw = PREVIEW_WORKFLOW_PATH.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "preview-builds.yml must not start with a UTF-8 BOM")
+        text = raw.decode("utf-8", errors="strict")
+        self.assertNotIn("\t", text, "preview-builds.yml must not contain tab indentation")
+
+        uses_refs = re.findall(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", text, re.MULTILINE)
+        self.assertGreaterEqual(len(uses_refs), 10)
+        for ref in uses_refs:
+            self.assertRegex(ref, PINNED_ACTION_RE, f"Unpinned action reference in preview-builds.yml: {ref}")
+
+        for preview_asset in (
+            "Orbis-android-preview.apk",
+            "Orbis-ios-unsigned-preview.ipa",
+            "Orbis-macos-arm64-preview.dmg",
+            "SHA256SUMS-preview.txt",
+        ):
+            self.assertIn(preview_asset, text, f"Missing preview asset {preview_asset}")
+
+        if yaml is not None:
+            doc = yaml.safe_load(text)
+            self.assertIsInstance(doc, dict)
+            triggers = doc.get("on") if "on" in doc else doc.get(True)
+            self.assertIn("main", triggers["push"]["branches"])
+            self.assertIn("platforms", triggers["workflow_dispatch"]["inputs"])
+            self.assertEqual(doc.get("permissions"), {"contents": "read"})
+
+            jobs = doc.get("jobs", {})
+            self.assertEqual(set(jobs.keys()), set(EXPECTED_PREVIEW_JOBS))
+            self.assertEqual(jobs["publish-preview"].get("permissions"), {"contents": "write"})
+            for job_name, job in jobs.items():
+                if job_name != "publish-preview":
+                    self.assertNotIn("permissions", job, f"{job_name} should inherit read-only permissions")
+                for step in job.get("steps", []):
+                    uses = step.get("uses")
+                    if uses and uses.startswith("actions/checkout@"):
+                        self.assertIs(step.get("with", {}).get("persist-credentials"), False)
+                    run_script = step.get("run", "")
+                    self.assertNotIn("${{ inputs.", run_script)
 
 
 if __name__ == "__main__":

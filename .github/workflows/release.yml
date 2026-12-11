@@ -127,6 +127,8 @@ jobs:
             cp "$f" "release-out/${base}"
             (cd release-out && sha256sum "${base}" > "${base}.sha256")
           done
+          cp "${APPIMAGE_FILES[0]}" "release-out/Orbis-linux-x86_64.AppImage"
+          (cd release-out && sha256sum "Orbis-linux-x86_64.AppImage" > "Orbis-linux-x86_64.AppImage.sha256")
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -227,6 +229,8 @@ jobs:
             cp "$f" "release-out/${base}"
             (cd release-out && sha256sum "${base}" | tr -d '\r' > "${base}.sha256")
           done
+          cp "${EXE_FILES[0]}" "release-out/Orbis-windows-x64-setup.exe"
+          (cd release-out && sha256sum "Orbis-windows-x64-setup.exe" | tr -d '\r' > "Orbis-windows-x64-setup.exe.sha256")
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -318,6 +322,8 @@ jobs:
             cp "$f" "release-out/${base}"
             (cd release-out && shasum -a 256 "${base}" > "${base}.sha256")
           done
+          cp "${DMG_FILES[0]}" "release-out/Orbis-macos-arm64.dmg"
+          (cd release-out && shasum -a 256 "Orbis-macos-arm64.dmg" > "Orbis-macos-arm64.dmg.sha256")
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -374,7 +380,12 @@ jobs:
           fi
           mkdir -p release-out
           cp "${APKS[0]}" release-out/fleet-watch.apk
-          (cd release-out && sha256sum fleet-watch.apk > fleet-watch.apk.sha256)
+          cp "${APKS[0]}" release-out/Orbis-android.apk
+          (
+            cd release-out
+            sha256sum fleet-watch.apk > fleet-watch.apk.sha256
+            sha256sum Orbis-android.apk > Orbis-android.apk.sha256
+          )
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -477,10 +488,12 @@ jobs:
           IPA_NAME="fleet-watch-${RELEASE_TAG}-ios-unsigned.ipa"
           XCARCHIVE_TGZ="fleet-watch-${RELEASE_TAG}-ios-unsigned.xcarchive.tar.gz"
           (cd build/ipa && zip -r -y "${OUT_DIR}/${IPA_NAME}" Payload)
+          cp "${OUT_DIR}/${IPA_NAME}" "${OUT_DIR}/Orbis-ios-unsigned.ipa"
           tar -czf "${OUT_DIR}/${XCARCHIVE_TGZ}" -C "$(dirname "${ARCHIVE_PATH}")" "$(basename "${ARCHIVE_PATH}")"
           (
             cd "${OUT_DIR}"
             shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256"
+            shasum -a 256 "Orbis-ios-unsigned.ipa" > "Orbis-ios-unsigned.ipa.sha256"
             shasum -a 256 "${XCARCHIVE_TGZ}" > "${XCARCHIVE_TGZ}.sha256"
           )
       - name: Upload iOS unsigned artifacts

@@ -62,7 +62,17 @@ Build or install Orbis for my platform using docs/SETUP.md. Show me the chosen a
 
 ## Launch the Local GUI
 
-Install the Tauri desktop package for your platform, or build the app from its source directory. [Desktop instructions](desktop/README.md)
+Install the Tauri desktop package or mobile companion directly from GitHub Releases, or build from source ([Desktop](desktop/README.md) · [Android](android/README.md) · [iOS](ios/README.md)).
+
+| Platform | Latest Stable | Rolling Preview (`main`) | Notes |
+| --- | --- | --- | --- |
+| **Android (APK)** | [Orbis-android.apk](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-android.apk) | [Orbis-android-preview.apk](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-android-preview.apk) | Unsigned APK; sideload or `adb install` |
+| **iOS (IPA)** | [Orbis-ios-unsigned.ipa](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-ios-unsigned.ipa) | [Orbis-ios-unsigned-preview.ipa](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-ios-unsigned-preview.ipa) | Unsigned IPA; sideload via AltStore, SideStore, or Xcode |
+| **macOS (Apple Silicon)** | [Orbis-macos-arm64.dmg](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-macos-arm64.dmg) | [Orbis-macos-arm64-preview.dmg](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-macos-arm64-preview.dmg) | Open DMG and drag Orbis to Applications |
+| **Windows (x64)** | [Orbis-windows-x64-setup.exe](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-windows-x64-setup.exe) | — | NSIS installer (`.msi` also attached on Releases) |
+| **Linux (x86_64)** | [Orbis-linux-x86_64.AppImage](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-linux-x86_64.AppImage) | — | AppImage (`.deb` also attached on Releases) |
+
+Verify any download against [`SHA256SUMS.txt`](https://github.com/AriJaeKim/orbis/releases/latest/download/SHA256SUMS.txt) (or [`SHA256SUMS-preview.txt`](https://github.com/AriJaeKim/orbis/releases/download/preview/SHA256SUMS-preview.txt) for previews).
 
 ## Quick setup (5 minutes)
 

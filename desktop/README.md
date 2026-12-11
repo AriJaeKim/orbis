@@ -2,6 +2,12 @@
 
 Standalone Tauri v2 desktop shell (Rust + React + TypeScript) for Orbis.
 
+## Prebuilt Downloads
+
+- **macOS (Apple Silicon):** [Orbis-macos-arm64.dmg](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-macos-arm64.dmg) · [Rolling Preview DMG](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-macos-arm64-preview.dmg)
+- **Windows (x64):** [Orbis-windows-x64-setup.exe](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-windows-x64-setup.exe)
+- **Linux (x86_64):** [Orbis-linux-x86_64.AppImage](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-linux-x86_64.AppImage)
+
 ## Architecture
 
 - **Zero-Tkinter, zero-T3 standalone design:** Runs as a native desktop window backed by the OS WebView and a compiled Rust host. It requires neither Python's Tkinter/Tk stack nor a T3 Code host session, and never exposes internal orchestration tooling.
