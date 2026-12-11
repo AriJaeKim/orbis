@@ -368,3 +368,36 @@ fn guard_windows_track_the_first_and_last_guard_bytes() {
         assert_eq!(windows.tail, data[data.len() - limit..]);
     }
 }
+
+#[test]
+fn stale_writer_preserves_newer_envelope_at_the_same_path() {
+    let dir = TempDir::new();
+    let path = dir.path(SCAN_CACHE_FILE_NAME);
+    let stale = ScanCache::load_dir(&dir.0);
+    let future = json!({"version": SCAN_CACHE_VERSION + 1, "history": ["retained"]}).to_string();
+    std::fs::write(&path, &future).unwrap();
+
+    assert_eq!(
+        stale.save_dir(&dir.0).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), future.as_bytes());
+}
+
+#[test]
+fn versioned_cache_files_can_coexist() {
+    let dir = TempDir::new();
+    let newer_path = dir.path(&format!(
+        "usage-scan-cache-v{}.json",
+        SCAN_CACHE_VERSION + 1
+    ));
+    let future = json!({"version": SCAN_CACHE_VERSION + 1}).to_string();
+    std::fs::write(&newer_path, &future).unwrap();
+    ScanCache::new().save_dir(&dir.0).unwrap();
+
+    assert_eq!(std::fs::read(newer_path).unwrap(), future.as_bytes());
+    assert_eq!(
+        ScanCache::load_dir(&dir.0).load_status(),
+        CacheLoad::Loaded { dropped: 0 }
+    );
+}

@@ -10,7 +10,7 @@ mod ledger;
 mod meter;
 mod process;
 pub mod resource_monitor;
-mod scan_cache;
+pub mod transcript_reader;
 
 pub use byok::ApiHeaders;
 pub use io::MAX_QUOTA_RESPONSE_BYTES;
@@ -23,7 +23,7 @@ pub use ledger::{
 };
 pub use meter::{Meter, MeterError, MeterLimits, MeterSource, Provider, Window, poll, poll_antigravity_usage, read_codex_rate_limits};
 pub use process::ChildGuard;
-pub use scan_cache::{
+pub use transcript_reader::{
     CacheLoad, GUARD_BYTES, IncrementalScan, MAX_CACHE_BYTES, MAX_CACHED_FILES,
     SCAN_CACHE_FILE_NAME, SCAN_CACHE_VERSION, ScanCache,
 };
