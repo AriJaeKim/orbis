@@ -256,20 +256,19 @@ fn verify_path_links(safe_path: &Path, root: Option<&Path>) -> Result<(), ReadEr
 }
 
 fn is_retryable_io_error(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-        if let Some(code) = err.raw_os_error() {
-            let code = code as u32;
-            if code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION {
-                return true;
-            }
-        }
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || err.raw_os_error().is_some_and(|code| {
+                let code = code as u32;
+                code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION
+            })
     }
-    false
+    #[cfg(not(windows))]
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+    }
 }
 
 fn retry_sleep(attempt: usize) {
