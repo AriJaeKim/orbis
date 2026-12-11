@@ -1,7 +1,7 @@
 //! Bounded detection and restart cleanup of degenerate model output.
 //!
 //! Portions derived from `NousResearch/hermes-agent` (MIT), `agent/repetition_guard.py`.
-//! Copyright (c) 2025-2026 Nous Research. See NOTICE.
+//! Copyright (c) 2025 Nous Research. See NOTICE.
 
 #![forbid(unsafe_code)]
 
@@ -157,9 +157,27 @@ fn detect_tail(text: &str, starts_mid_line: bool) -> Option<TextLoop<'_>> {
     repeated_phrase(text).or_else(|| repeated_phrase(text_without_trailing_space))
 }
 
+fn non_whitespace_bytes(text: &str) -> usize {
+    text.split_whitespace().map(str::len).sum()
+}
+
 fn has_block_content(block: &str) -> bool {
-    block.split_whitespace().map(str::len).sum::<usize>() >= MIN_BLOCK_CONTENT_BYTES
-        && block.chars().any(char::is_alphanumeric)
+    if non_whitespace_bytes(block) < MIN_BLOCK_CONTENT_BYTES
+        || !block.chars().any(char::is_alphanumeric)
+    {
+        return false;
+    }
+    let bytes = block.as_bytes();
+    let len = bytes.len();
+    for period in 1..len {
+        if len % period == 0
+            && block.is_char_boundary(period)
+            && bytes[..len - period] == bytes[period..]
+        {
+            return non_whitespace_bytes(&block[..period]) >= MIN_BLOCK_CONTENT_BYTES;
+        }
+    }
+    true
 }
 
 /// Consumes one block from the reversed lines, allowing whitespace changes.
@@ -246,7 +264,18 @@ mod tests {
         let prose =
             "We tried the first route. We tried the second route. We tried again. It worked.";
         let braces = "}\n".repeat(TEXT_WINDOW_BYTES);
-        for input in [code, prose, &braces, "\n    \n"] {
+        let zero_hash = format!("bytes32 constant ZERO = 0x{}", "0".repeat(64));
+        let base64_pad = format!("data:image/png;base64,{}", "A".repeat(60));
+        let alternating_hex = format!("0x{}", "01".repeat(32));
+        for input in [
+            code,
+            prose,
+            &braces,
+            &zero_hash,
+            &base64_pad,
+            &alternating_hex,
+            "\n    \n",
+        ] {
             assert_eq!(RepetitionGuard::default().push_text(input), None);
             assert_eq!(strip_trailing_repetition(input), input);
         }

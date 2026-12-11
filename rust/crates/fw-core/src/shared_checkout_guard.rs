@@ -24,6 +24,32 @@ pub enum CheckoutDenial {
     PathResolution { path: PathBuf, error: io::Error },
 }
 
+impl std::fmt::Display for CheckoutDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy {
+                conflicting_thread_ids,
+            } => write!(
+                f,
+                "checkout is in use by active thread(s): {}",
+                conflicting_thread_ids.join(", ")
+            ),
+            Self::PathResolution { path, error } => {
+                write!(f, "failed to resolve checkout path {}: {error}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for CheckoutDenial {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Busy { .. } => None,
+            Self::PathResolution { error, .. } => Some(error),
+        }
+    }
+}
+
 /// Checks a resolved Git builtin and its arguments (without `git` or global options).
 /// Supply checkout roots even when a Git command is run from a subdirectory. This
 /// operates on a snapshot of active threads. Callers must coordinate changes to

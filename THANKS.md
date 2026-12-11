@@ -58,7 +58,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 - **[pingdotgg/t3code](https://github.com/pingdotgg/t3code)** (MIT License, Copyright (c) 2026 T3 Tools Inc.) — Thread-centric multi-agent orchestration, runtime reliability, and telemetry patterns adapted into Orbis (see [NOTICE](NOTICE) for full MIT license text; upstream trademarks and visual assets are not used).
 
 - **[earendil-works/pi](https://github.com/earendil-works/pi)** by Mario Zechner and Earendil Works (MIT, Copyright (c) 2026 Earendil Inc.) informed Orbis's prompt cache warming policy. See [NOTICE](NOTICE) for the MIT permission notice.
-- **[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)** (MIT, Copyright (c) 2025-2026 Nous Research) informed Orbis's repetition detection. See [NOTICE](NOTICE) for the MIT permission notice. The adaptation excludes upstream credentials, the Google Cloud OAuth Client ID, Nous Portal endpoints, and upstream branding.
+- **[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)** (MIT, Copyright (c) 2025 Nous Research) informed Orbis's repetition detection. See [NOTICE](NOTICE) for the MIT permission notice. The adaptation excludes upstream credentials, the Google Cloud OAuth Client ID, Nous Portal endpoints, and upstream branding.
 
 ## X Posts, Write-Ups & Community Concepts
 
