@@ -73,6 +73,7 @@ mod token_economics;
 pub mod toggles;
 mod tokens;
 pub mod updater;
+pub mod usage_limit_recovery;
 pub mod wake_inbox;
 pub mod wake_router;
 pub mod web_host_routes;

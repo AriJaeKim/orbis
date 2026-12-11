@@ -25,6 +25,7 @@ pub mod pacing;
 pub mod protocol;
 pub mod sources;
 pub mod strict_json;
+pub mod tool_exposure;
 pub mod tools;
 
 pub use compact::CompactOptions;
