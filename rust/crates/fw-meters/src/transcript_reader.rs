@@ -1,3 +1,6 @@
+// Portions derived from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
+#![forbid(unsafe_code)]
+
 //! Incremental ledger scans that resume from a versioned on-disk cache.
 //!
 //! Transcripts and rollouts are append-only JSONL. After a scan, the cache keeps
@@ -142,7 +145,7 @@ impl CachedFile {
 
 #[derive(Deserialize)]
 struct CacheHeader {
-    version: u32,
+    version: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,7 +180,7 @@ impl ScanCache {
             Err(_) => return Self::with_status(CacheLoad::Discarded),
         };
         match serde_json::from_slice::<CacheHeader>(&bytes) {
-            Ok(header) if header.version == SCAN_CACHE_VERSION => {}
+            Ok(header) if header.version == u64::from(SCAN_CACHE_VERSION) => {}
             _ => return Self::with_status(CacheLoad::Discarded),
         }
         let Ok(document) = serde_json::from_slice::<CacheDocument>(&bytes) else {
@@ -344,6 +347,31 @@ impl ScanCache {
             let keep = files.len() - files.len().div_ceil(4);
             files.truncate(keep);
         };
+        // Keep the lock on a stable sibling: rename replaces the cache inode.
+        // All schema versions using an explicit shared path take this lock.
+        let mut lock_name = path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_name)?;
+        lock.lock()?;
+        match read_bounded(path) {
+            Ok(existing) => {
+                if serde_json::from_slice::<CacheHeader>(&existing)
+                    .is_ok_and(|header| header.version > u64::from(SCAN_CACHE_VERSION))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "scan cache uses a newer schema",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         write_atomic(path, &bytes)
     }
 
@@ -439,8 +467,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temp_name = name.to_os_string();
     temp_name.push(format!(".tmp-{}-{nonce}", std::process::id()));
     let temp = path.with_file_name(temp_name);
+    let mut file = File::create_new(&temp)?;
     let written = (|| {
-        let mut file = File::create_new(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
