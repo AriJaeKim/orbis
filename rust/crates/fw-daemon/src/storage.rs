@@ -2,16 +2,17 @@ use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    thread,
     time::{Duration, SystemTime},
 };
+#[cfg(windows)]
+use std::thread;
 
 /// Bounded retries when Windows open-file locks (AV/indexer/readers) block a rename.
 /// Derived from `pingdotgg/t3code` (MIT, `packages/shared/src/atomicWrite.ts`): ~2 s cap.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(windows)]
 const LOCKED_RENAME_RETRIES: usize = 20;
 /// Delay between bounded Windows rename retries.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(windows)]
 const LOCKED_RENAME_RETRY_DELAY_MS: u64 = 100;
 #[cfg(windows)]
 const WIN_ERROR_ACCESS_DENIED: i32 = 5;
@@ -197,7 +198,7 @@ impl TargetVersion {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(windows)]
 fn probe_target_version(path: &Path) -> Option<TargetVersion> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Some(TargetVersion::Existing {
@@ -210,22 +211,18 @@ fn probe_target_version(path: &Path) -> Option<TargetVersion> {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(windows)]
 fn is_windows_rename_lock(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        matches!(
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
             err.raw_os_error(),
             Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
         )
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+}
+
+#[cfg(all(not(windows), test))]
+fn is_windows_rename_lock(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
 }
 
 /// Retries a Windows rename while an open-file lock clears, stopping early if
