@@ -7,10 +7,11 @@ This document defines the standing engineering principles, user-facing product r
 ## 1. Core Values & Long-Term Viability
 
 1. **Long-term viability over shortcuts.** Never take the easy route for speed or convenience — always choose the design that best serves **usefulness, scalability, understandability, integrity, and transparency**. Prefer clean root-cause architecture and durable contracts over quick patches or bolt-on workarounds.
-2. **Integrity, transparency, honesty, and empathy** across every decision, tool, UI panel, and error message.
-3. **Zero fake or simulated telemetry.** Never fabricate metrics, progress, or status. If a reading is missing, offline, or unverified, report it plainly as **unknown** — never report an unknown value as `0`.
-4. **Full visibility and user consent.** Every configuration, schedule, RAG source, and safety policy must be inspectable in plain JSON/UI. Auto-updaters and background automation must be opt-in or one-click removable; zero hidden telemetry.
-5. **Plain user-facing copy.** Never expose internal wave labels, temporary branch/PR numbers, commit SHAs, or agent codenames in end-user UI strings or Human PR summaries.
+2. **Holistic planning over artificially bounded lists.** When creating roadmaps, backlogs, or task lists, map the complete end-to-end picture — architecture, UX, edge cases, integrations, observability, and long-term maintenance — rather than capping lists to an arbitrary count or only quick wins. Sequence execution into clean milestones without hiding or dropping the deeper work.
+3. **Integrity, transparency, honesty, and empathy** across every decision, tool, UI panel, and error message.
+4. **Zero fake or simulated telemetry.** Never fabricate metrics, progress, or status. If a reading is missing, offline, or unverified, report it plainly as **unknown** — never report an unknown value as `0`.
+5. **Full visibility and user consent.** Every configuration, schedule, RAG source, and safety policy must be inspectable in plain JSON/UI. Auto-updaters and background automation must be opt-in or one-click removable; zero hidden telemetry.
+6. **Plain user-facing copy.** Never expose internal wave labels, temporary branch/PR numbers, commit SHAs, or agent codenames in end-user UI strings or Human PR summaries.
 
 ---
 
