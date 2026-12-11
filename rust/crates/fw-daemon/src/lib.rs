@@ -52,6 +52,7 @@ pub mod provider_eval;
 pub mod provider_ingest;
 pub mod rag_sqlite;
 pub mod regression;
+pub mod restart_continuation;
 pub mod repo_updater;
 mod reviews;
 pub mod runner;
