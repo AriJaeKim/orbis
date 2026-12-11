@@ -29,6 +29,7 @@ pub mod hook_timers;
 pub mod host;
 pub mod http;
 pub mod keep_awake;
+pub mod launcher_watch;
 mod ledger;
 mod license;
 pub mod live_routes;

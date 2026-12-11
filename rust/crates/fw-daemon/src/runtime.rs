@@ -79,6 +79,11 @@ impl RunOutcome {
 }
 
 static SIGNAL: AtomicBool = AtomicBool::new(false);
+
+/// Requests graceful shutdown of the running daemon loop.
+pub fn request_shutdown() {
+    SIGNAL.store(true, Ordering::Relaxed);
+}
 #[cfg(unix)]
 extern "C" fn signal(_: libc::c_int) {
     SIGNAL.store(true, Ordering::Relaxed)
