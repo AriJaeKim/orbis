@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::context_policy::ContextPolicy;
+use crate::wake_inbox::{KIND_DELEGATE_COMPLETION, WakeInbox};
 use crate::threads::{
     DelegateRun, DelegateState, MAX_SUMMARY_BYTES, NewDelegate, NewMessage, NewThread, StoreError,
     ThreadMessage, ThreadPatch, ThreadRecord, ThreadStore, validate_id, validate_model,
@@ -1093,6 +1094,122 @@ pub struct StartDelegateRequest {
     pub parent_permission_ceiling: Option<PermissionMode>,
 }
 
+/// Validated `isolation: "worktree"` options for [`SessionService::create_delegate_isolated`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeIsolation {
+    pub base_branch: Option<String>,
+    pub repo_path: Option<String>,
+}
+
+/// A worktree provisioned for an isolated delegate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProvisionedWorktree {
+    pub id: String,
+    pub path: String,
+    pub branch: String,
+}
+
+/// Worktree manager seam used for delegate isolation (mockable in tests).
+pub trait DelegateWorktrees: Send + Sync {
+    fn provision(
+        &self,
+        worktree_id: &str,
+        branch: &str,
+        base_ref: Option<&str>,
+        repo_path: Option<&str>,
+    ) -> Result<ProvisionedWorktree, ServiceError>;
+    fn release(&self, worktree_id: &str) -> Result<(), ServiceError>;
+}
+
+impl DelegateWorktrees for crate::worktrees::WorktreeService {
+    fn provision(
+        &self,
+        worktree_id: &str,
+        branch: &str,
+        base_ref: Option<&str>,
+        repo_path: Option<&str>,
+    ) -> Result<ProvisionedWorktree, ServiceError> {
+        let info = self
+            .create(
+                worktree_id,
+                branch,
+                base_ref,
+                repo_path.map(std::path::Path::new),
+            )
+            .map_err(worktree_service_error)?;
+        Ok(ProvisionedWorktree {
+            id: info.id,
+            path: info.path,
+            branch: info.branch,
+        })
+    }
+
+    fn release(&self, worktree_id: &str) -> Result<(), ServiceError> {
+        self.remove(worktree_id, false)
+            .map(|_| ())
+            .map_err(worktree_service_error)
+    }
+}
+
+fn worktree_service_error(err: crate::worktrees::WorktreeError) -> ServiceError {
+    use crate::worktrees::WorktreeError as W;
+    let message = crate::worktrees::redact_multiline(&err.to_string());
+    match err {
+        W::InvalidInput(_) | W::ForbiddenPath(_) | W::NotFound(_) => {
+            ServiceError::InvalidInput(message)
+        }
+        W::AlreadyExists(_) | W::Conflict(_) => ServiceError::Conflict(message),
+        _ => ServiceError::Internal(message),
+    }
+}
+
+/// Validate the `isolation`, `base_branch` and `repo_path` delegate request fields.
+/// Returns `Some` only for `isolation: "worktree"`.
+pub fn validate_isolation(
+    isolation: Option<&str>,
+    base_branch: Option<&str>,
+    repo_path: Option<&str>,
+    explicit_worktree: bool,
+) -> Result<Option<WorktreeIsolation>, ServiceError> {
+    match isolation {
+        None | Some("none") => {
+            if base_branch.is_some() || repo_path.is_some() {
+                return Err(ServiceError::InvalidInput(
+                    "base_branch and repo_path require isolation=worktree".into(),
+                ));
+            }
+            Ok(None)
+        }
+        Some("worktree") => {
+            if explicit_worktree {
+                return Err(ServiceError::InvalidInput(
+                    "worktree and isolation=worktree are mutually exclusive".into(),
+                ));
+            }
+            if let Some(base) = base_branch {
+                crate::worktrees::validate_base_ref(base)
+                    .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+            }
+            if let Some(repo) = repo_path
+                && (repo.trim().is_empty()
+                    || repo.len() > 4096
+                    || repo.chars().any(char::is_control))
+            {
+                return Err(ServiceError::InvalidInput(
+                    "repo_path must be 1..=4096 bytes without control characters".into(),
+                ));
+            }
+            Ok(Some(WorktreeIsolation {
+                base_branch: base_branch.map(str::to_owned),
+                repo_path: repo_path.map(str::to_owned),
+            }))
+        }
+        Some(_) => Err(ServiceError::InvalidInput(
+            "isolation must be \"none\" or \"worktree\"".into(),
+        )),
+    }
+}
+
 /// Unified service error mapped cleanly onto HTTP status codes.
 #[derive(Debug)]
 pub enum ServiceError {
@@ -1102,6 +1219,8 @@ pub enum ServiceError {
     RunnerUnconfigured,
     Runner(RunnerError),
     Internal(String),
+    /// A requested optional capability (such as worktree isolation) is not configured.
+    Unavailable(&'static str),
 }
 
 impl fmt::Display for ServiceError {
@@ -1113,6 +1232,7 @@ impl fmt::Display for ServiceError {
             Self::RunnerUnconfigured => write!(f, "no delegate runner configured"),
             Self::Runner(err) => write!(f, "runner error: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
+            Self::Unavailable(code) => write!(f, "unavailable: {code}"),
         }
     }
 }
@@ -1186,6 +1306,7 @@ struct CoordinatedSink {
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     emitted_runs: Arc<Mutex<HashSet<String>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
+    inbox: Arc<WakeInbox>,
 }
 
 impl CoordinatedSink {
@@ -1204,18 +1325,52 @@ impl CoordinatedSink {
         {
             event.summary = Some(reason);
         }
-        if let Ok(store) = self.store.lock()
-            && let Ok(current) = store.get_delegate(&event.run_id)
-            && current.state.can_transition_to(event.state)
-        {
-            let at = DateTime::parse_from_rfc3339(&event.emitted_at)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let _ =
-                store.transition_delegate(&event.run_id, event.state, event.summary.clone(), at);
+        let at = DateTime::parse_from_rfc3339(&event.emitted_at)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let mut worktree = None;
+        let mut message_id = None;
+        if let Ok(store) = self.store.lock() {
+            if let Ok(current) = store.get_delegate(&event.run_id) {
+                worktree = current.worktree.clone();
+                if current.state.can_transition_to(event.state) {
+                    let _ = store.transition_delegate(
+                        &event.run_id,
+                        event.state,
+                        event.summary.clone(),
+                        at,
+                    );
+                }
+            }
+            // Structured completion message on the parent thread so the orchestrator sees the
+            // child's outcome in its own history. Best-effort: a deleted parent never blocks
+            // completion delivery.
+            if event.state.is_terminal()
+                && let Ok((message, _)) = store.append_message(
+                    &event.parent_thread_id,
+                    NewMessage {
+                        id: None,
+                        role: "delegate".into(),
+                        content: completion_message(&event, worktree.as_deref()),
+                        finish_reason: Some(format!("delegate_{}", event.state)),
+                        partial: false,
+                    },
+                    at,
+                )
+            {
+                message_id = Some(message.id);
+            }
         }
         if let Ok(mut queue) = self.wakeups.lock() {
             queue.push(event.clone());
+        }
+        if event.state.is_terminal() {
+            self.inbox.push(
+                &event.parent_thread_id,
+                KIND_DELEGATE_COMPLETION,
+                completion_payload(&event, worktree.as_deref(), message_id.as_deref()),
+                event.emitted_at.clone(),
+            );
         }
         let slots: Vec<SubscriberSlot> = self
             .subscribers
@@ -1226,6 +1381,70 @@ impl CoordinatedSink {
             slot.sink.emit(event.clone());
         }
     }
+}
+
+/// Byte cap for the redacted summary embedded in parent completion messages and wakes.
+pub const MAX_WAKE_SUMMARY_BYTES: usize = 8 * 1024;
+
+fn truncate_at_char_boundary(text: &str, max: usize) -> (&str, bool) {
+    if text.len() <= max {
+        return (text, false);
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn redacted_wake_summary(summary: Option<&str>) -> Option<String> {
+    let redacted = crate::harness_api::redact_text(summary?.trim());
+    if redacted.is_empty() {
+        return None;
+    }
+    let (head, truncated) = truncate_at_char_boundary(&redacted, MAX_WAKE_SUMMARY_BYTES);
+    Some(if truncated {
+        format!("{head}\n[truncated]")
+    } else {
+        head.to_owned()
+    })
+}
+
+/// Render the parent-thread message appended when a delegate reaches a terminal state.
+pub(crate) fn completion_message(event: &CompletionEvent, worktree: Option<&str>) -> String {
+    let mut out = format!(
+        "[delegate {}] {} ({}/{})",
+        event.state, event.run_id, event.provider, event.model
+    );
+    if let Some(path) = worktree {
+        out.push_str("\nworktree: ");
+        out.push_str(path);
+    }
+    if let Some(summary) = redacted_wake_summary(event.summary.as_deref()) {
+        out.push_str("\n\n");
+        out.push_str(&summary);
+    }
+    out
+}
+
+/// Structured wake payload carried by a `delegate_completion` inbox event.
+pub(crate) fn completion_payload(
+    event: &CompletionEvent,
+    worktree: Option<&str>,
+    message_id: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "run_id": event.run_id,
+        "parent_thread_id": event.parent_thread_id,
+        "provider": event.provider,
+        "model": event.model,
+        "state": event.state.to_string(),
+        "succeeded": event.state == DelegateState::Completed,
+        "summary": redacted_wake_summary(event.summary.as_deref()),
+        "worktree": worktree,
+        "message_id": message_id,
+        "emitted_at": event.emitted_at,
+    })
 }
 
 impl CompletionSink for CoordinatedSink {
@@ -1256,6 +1475,9 @@ pub struct SessionService {
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     emitted_runs: Arc<Mutex<HashSet<String>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
+    inbox: Arc<WakeInbox>,
+    worktrees: Option<Arc<dyn DelegateWorktrees>>,
+    pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>>,
 }
 
 impl SessionService {
@@ -1282,7 +1504,30 @@ impl SessionService {
             subscribers: Arc::new(Mutex::new(Vec::new())),
             emitted_runs: Arc::new(Mutex::new(HashSet::new())),
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
+            inbox: Arc::new(WakeInbox::new()),
+            worktrees: None,
+            pr_watcher: None,
         }
+    }
+
+    /// Shared wake inbox receiving delegate completions and PR watch transitions.
+    pub fn wake_inbox(&self) -> Arc<WakeInbox> {
+        Arc::clone(&self.inbox)
+    }
+
+    /// Configure the worktree manager used for `isolation: "worktree"` delegates.
+    pub fn set_worktree_provisioner(&mut self, worktrees: Option<Arc<dyn DelegateWorktrees>>) {
+        self.worktrees = worktrees;
+    }
+
+    /// Attach the PR/CI watcher served under `/v1/prs`.
+    pub fn set_pr_watcher(&mut self, watcher: Option<Arc<crate::pr_watch::PrWatcher>>) {
+        self.pr_watcher = watcher;
+    }
+
+    /// The configured PR/CI watcher, when enabled.
+    pub fn pr_watcher(&self) -> Option<&Arc<crate::pr_watch::PrWatcher>> {
+        self.pr_watcher.as_ref()
     }
 
     pub(crate) fn delegate_log_page(
@@ -1347,6 +1592,7 @@ impl SessionService {
             subscribers: self.subscribers.clone(),
             emitted_runs: self.emitted_runs.clone(),
             cancel_reasons: self.cancel_reasons.clone(),
+            inbox: self.inbox.clone(),
         })
     }
 
@@ -1493,6 +1739,22 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
+        self.create_delegate_isolated(input, None, effort, now)
+            .map(|(run, plan, _)| (run, plan))
+    }
+
+    /// Like [`Self::create_delegate_with_effort`], optionally provisioning a dedicated Git
+    /// worktree (`isolation: "worktree"`) whose path becomes the delegate's working directory.
+    /// The worktree id equals the delegate id and the branch is `fw-delegate/<id>`. It is
+    /// released again when the delegate cannot be persisted or started, and kept after the
+    /// run finishes so the parent can review the child's changes.
+    pub(crate) fn create_delegate_isolated(
+        &self,
+        mut input: StartDelegateRequest,
+        isolation: Option<WorktreeIsolation>,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
             return Err(ServiceError::RunnerUnconfigured);
         };
@@ -1532,6 +1794,19 @@ impl SessionService {
                 ));
             }
         }
+        let provisioner = match isolation {
+            Some(_) if input.worktree.is_some() => {
+                return Err(ServiceError::InvalidInput(
+                    "worktree and isolation=worktree are mutually exclusive".into(),
+                ));
+            }
+            Some(_) => Some(
+                self.worktrees
+                    .as_ref()
+                    .ok_or(ServiceError::Unavailable("worktree_isolation_unavailable"))?,
+            ),
+            None => None,
+        };
         let parent_ceiling = {
             let store = self
                 .store
@@ -1561,6 +1836,40 @@ impl SessionService {
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
 
+        let mut provisioned = None;
+        if let (Some(provisioner), Some(isolation)) = (provisioner, isolation.as_ref()) {
+            let id = match input.id.take() {
+                Some(id) => id,
+                None => crate::threads::generate_id("del")?,
+            };
+            {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+                if store.get_delegate(&id).is_ok() {
+                    return Err(ServiceError::Conflict(format!(
+                        "delegate {id} already exists"
+                    )));
+                }
+            }
+            let branch = format!("fw-delegate/{id}");
+            let worktree = provisioner.provision(
+                &id,
+                &branch,
+                isolation.base_branch.as_deref(),
+                isolation.repo_path.as_deref(),
+            )?;
+            input.worktree = Some(worktree.path.clone());
+            input.id = Some(id);
+            provisioned = Some(worktree);
+        }
+        let release_provisioned = |provisioned: &Option<ProvisionedWorktree>| {
+            if let (Some(provisioner), Some(worktree)) = (self.worktrees.as_ref(), provisioned) {
+                let _ = provisioner.release(&worktree.id);
+            }
+        };
+
         let created = {
             let store = self
                 .store
@@ -1575,7 +1884,14 @@ impl SessionService {
                     worktree: input.worktree,
                 },
                 now,
-            )?
+            )
+        };
+        let created = match created {
+            Ok(created) => created,
+            Err(err) => {
+                release_provisioned(&provisioned);
+                return Err(err.into());
+            }
         };
 
         let request = RunRequest {
@@ -1587,8 +1903,13 @@ impl SessionService {
             worktree: created.worktree.as_ref().map(PathBuf::from),
             permission_mode,
         };
-        let plan = build_command_plan_with_effort(&request, effort)
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+        let plan = match build_command_plan_with_effort(&request, effort) {
+            Ok(plan) => plan,
+            Err(e) => {
+                release_provisioned(&provisioned);
+                return Err(ServiceError::InvalidInput(e.to_string()));
+            }
+        };
 
         let sink = self.coordinated_sink();
         match runner.start_reserved(&request, &plan, sink.clone(), permit) {
@@ -1623,9 +1944,10 @@ impl SessionService {
                         emitted_at: final_run.updated_at.clone(),
                     });
                 }
-                Ok((final_run, plan))
+                Ok((final_run, plan, provisioned))
             }
             Err(err) => {
+                release_provisioned(&provisioned);
                 let mut msg = err.to_string();
                 let mut end = msg.len().min(MAX_SUMMARY_BYTES);
                 while !msg.is_char_boundary(end) {
@@ -2738,5 +3060,323 @@ pub(crate) mod tests {
         }
         assert!(serde_json::from_str::<PermissionMode>("\"yolo\"").is_err());
         assert!(serde_json::from_str::<PermissionMode>("\"ReadOnly\"").is_err());
+    }
+
+    fn parent_thread(svc: &SessionService, id: &str) {
+        svc.create_thread(
+            NewThread {
+                id: Some(id.into()),
+                title: "Parent".into(),
+                provider: "claude".into(),
+                model: "claude-opus-4-6".into(),
+                project_id: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+    }
+
+    fn delegate_request(id: &str, parent: &str) -> StartDelegateRequest {
+        StartDelegateRequest {
+            id: Some(id.into()),
+            parent_thread_id: parent.into(),
+            provider: "codex".into(),
+            model: "gpt-5.3-codex".into(),
+            prompt: "Do the work".into(),
+            worktree: None,
+            ..Default::default()
+        }
+    }
+
+    fn delegate_messages(svc: &SessionService, parent: &str) -> Vec<crate::threads::ThreadMessage> {
+        svc.get_thread(parent)
+            .unwrap()
+            .messages
+            .into_iter()
+            .filter(|m| m.role == "delegate")
+            .collect()
+    }
+
+    #[test]
+    fn terminal_completion_appends_parent_message_and_inbox_wake_exactly_once() {
+        let root = temp_root("fw-runner-completion-wake");
+        let stub = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+        parent_thread(&svc, "p-wake");
+        let inbox = svc.wake_inbox();
+
+        let mut req = delegate_request("d-ok", "p-wake");
+        req.worktree = Some("C:/wt/d-ok".into());
+        svc.create_delegate(req, Utc::now()).unwrap();
+        assert!(delegate_messages(&svc, "p-wake").is_empty(), "no message while working");
+        assert_eq!(inbox.latest_sequence(), 0);
+
+        stub.finish_success("d-ok", "committed abc123").unwrap();
+        let messages = delegate_messages(&svc, "p-wake");
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert!(
+            message
+                .content
+                .starts_with("[delegate completed] d-ok (codex/gpt-5.3-codex)"),
+            "{}",
+            message.content
+        );
+        assert!(message.content.contains("worktree: C:/wt/d-ok"));
+        assert!(message.content.ends_with("committed abc123"));
+        assert_eq!(message.finish_reason.as_deref(), Some("delegate_completed"));
+
+        let events = inbox.events_for("p-wake");
+        assert_eq!(events.len(), 1);
+        let payload = &events[0].payload;
+        assert_eq!(events[0].kind, KIND_DELEGATE_COMPLETION);
+        assert_eq!(payload["run_id"], "d-ok");
+        assert_eq!(payload["state"], "completed");
+        assert_eq!(payload["succeeded"], true);
+        assert_eq!(payload["summary"], "committed abc123");
+        assert_eq!(payload["worktree"], "C:/wt/d-ok");
+        assert_eq!(payload["message_id"], message.id.as_str());
+
+        // Duplicate terminal delivery stays idempotent.
+        assert!(stub.finish_success("d-ok", "again").is_err());
+        assert_eq!(delegate_messages(&svc, "p-wake").len(), 1);
+        assert_eq!(inbox.events_for("p-wake").len(), 1);
+
+        // Failure and cancellation wake the parent too, with exit details.
+        svc.create_delegate(delegate_request("d-bad", "p-wake"), Utc::now())
+            .unwrap();
+        stub.finish_failure("d-bad", "exit status 2").unwrap();
+        svc.create_delegate(delegate_request("d-stop", "p-wake"), Utc::now())
+            .unwrap();
+        svc.cancel_delegate("d-stop", Some("user aborted".into()), Utc::now())
+            .unwrap();
+        let events = inbox.events_for("p-wake");
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].payload["state"], "failed");
+        assert_eq!(events[1].payload["succeeded"], false);
+        assert_eq!(events[1].payload["summary"], "exit status 2");
+        assert!(events[1].payload["worktree"].is_null());
+        assert_eq!(events[2].payload["state"], "cancelled");
+        assert_eq!(events[2].payload["summary"], "user aborted");
+        let finish: Vec<_> = delegate_messages(&svc, "p-wake")
+            .into_iter()
+            .map(|m| m.finish_reason.unwrap())
+            .collect();
+        assert_eq!(
+            finish,
+            vec!["delegate_completed", "delegate_failed", "delegate_cancelled"]
+        );
+        assert!(inbox.events_for("other-thread").is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_wake_summary_is_bounded() {
+        let root = temp_root("fw-runner-completion-bounded");
+        let stub = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+        parent_thread(&svc, "p-big");
+        svc.create_delegate(delegate_request("d-big", "p-big"), Utc::now())
+            .unwrap();
+        let long = "é".repeat(MAX_WAKE_SUMMARY_BYTES);
+        stub.finish_success("d-big", &long).unwrap();
+        let events = svc.wake_inbox().events_for("p-big");
+        let summary = events[0].payload["summary"].as_str().unwrap();
+        assert!(summary.len() <= MAX_WAKE_SUMMARY_BYTES + "\n[truncated]".len());
+        assert!(summary.ends_with("[truncated]"));
+        let messages = delegate_messages(&svc, "p-big");
+        assert!(messages[0].content.ends_with("[truncated]"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_isolation_accepts_worktree_mode_and_rejects_bad_combinations() {
+        assert_eq!(validate_isolation(None, None, None, false).unwrap(), None);
+        assert_eq!(validate_isolation(Some("none"), None, None, true).unwrap(), None);
+        assert_eq!(
+            validate_isolation(Some("worktree"), Some("main"), Some("C:/repo"), false).unwrap(),
+            Some(WorktreeIsolation {
+                base_branch: Some("main".into()),
+                repo_path: Some("C:/repo".into()),
+            })
+        );
+        assert!(validate_isolation(Some("worktree"), None, None, false)
+            .unwrap()
+            .is_some());
+        for (isolation, base, repo, explicit) in [
+            (None, Some("main"), None, false),
+            (Some("none"), None, Some("C:/repo"), false),
+            (Some("worktree"), None, None, true),
+            (Some("worktree"), Some("--upload-pack=x"), None, false),
+            (Some("worktree"), None, Some("  "), false),
+            (Some("worktree"), None, Some("C:/repo\n"), false),
+            (Some("container"), None, None, false),
+        ] {
+            assert!(
+                matches!(
+                    validate_isolation(isolation, base, repo, explicit),
+                    Err(ServiceError::InvalidInput(_))
+                ),
+                "{isolation:?} {base:?} {repo:?} {explicit}"
+            );
+        }
+    }
+
+    /// (worktree id, branch, base ref, repo path) per provision call.
+    pub(crate) type ProvisionCall = (String, String, Option<String>, Option<String>);
+
+    #[derive(Default)]
+    pub(crate) struct FakeWorktrees {
+        pub(crate) provisioned: Mutex<Vec<ProvisionCall>>,
+        pub(crate) released: Mutex<Vec<String>>,
+        pub(crate) fail: Mutex<Option<ServiceError>>,
+    }
+
+    impl DelegateWorktrees for FakeWorktrees {
+        fn provision(
+            &self,
+            worktree_id: &str,
+            branch: &str,
+            base_ref: Option<&str>,
+            repo_path: Option<&str>,
+        ) -> Result<ProvisionedWorktree, ServiceError> {
+            if let Some(err) = self.fail.lock().unwrap().take() {
+                return Err(err);
+            }
+            self.provisioned.lock().unwrap().push((
+                worktree_id.into(),
+                branch.into(),
+                base_ref.map(str::to_owned),
+                repo_path.map(str::to_owned),
+            ));
+            Ok(ProvisionedWorktree {
+                id: worktree_id.into(),
+                path: format!("C:/wt/{worktree_id}"),
+                branch: branch.into(),
+            })
+        }
+
+        fn release(&self, worktree_id: &str) -> Result<(), ServiceError> {
+            self.released.lock().unwrap().push(worktree_id.into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn isolated_delegate_runs_in_a_provisioned_worktree() {
+        let root = temp_root("fw-runner-isolated");
+        let stub = Arc::new(StubAgentRunner::new());
+        let mut svc = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+        parent_thread(&svc, "p-iso");
+        let isolation = WorktreeIsolation {
+            base_branch: Some("main".into()),
+            repo_path: None,
+        };
+
+        // No worktree manager configured: 503-style Unavailable, nothing persisted.
+        let err = svc
+            .create_delegate_isolated(
+                delegate_request("d-none", "p-iso"),
+                Some(isolation.clone()),
+                None,
+                Utc::now(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ServiceError::Unavailable("worktree_isolation_unavailable")
+        ));
+        assert!(svc.get_delegate("d-none").is_err());
+
+        let fake = Arc::new(FakeWorktrees::default());
+        svc.set_worktree_provisioner(Some(fake.clone()));
+        let (run, plan, provisioned) = svc
+            .create_delegate_isolated(
+                delegate_request("d-iso", "p-iso"),
+                Some(isolation.clone()),
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        let provisioned = provisioned.expect("provisioned worktree");
+        assert_eq!(provisioned.id, "d-iso");
+        assert_eq!(provisioned.branch, "fw-delegate/d-iso");
+        assert_eq!(provisioned.path, "C:/wt/d-iso");
+        assert_eq!(run.worktree.as_deref(), Some("C:/wt/d-iso"));
+        assert_eq!(plan.cwd, Some(PathBuf::from("C:/wt/d-iso")));
+        assert_eq!(
+            fake.provisioned.lock().unwrap()[0],
+            (
+                "d-iso".to_owned(),
+                "fw-delegate/d-iso".to_owned(),
+                Some("main".to_owned()),
+                None
+            )
+        );
+        // Completion keeps the worktree for review and reports it to the parent.
+        stub.finish_success("d-iso", "done").unwrap();
+        assert!(fake.released.lock().unwrap().is_empty());
+        assert_eq!(
+            svc.wake_inbox().events_for("p-iso")[0].payload["worktree"],
+            "C:/wt/d-iso"
+        );
+
+        // Generated ids also work.
+        let mut anonymous = delegate_request("unused", "p-iso");
+        anonymous.id = None;
+        let (run, _, provisioned) = svc
+            .create_delegate_isolated(anonymous, Some(isolation.clone()), None, Utc::now())
+            .unwrap();
+        assert_eq!(provisioned.unwrap().id, run.id);
+
+        // Explicit worktree plus isolation is rejected before provisioning.
+        let mut explicit = delegate_request("d-explicit", "p-iso");
+        explicit.worktree = Some("C:/elsewhere".into());
+        assert!(matches!(
+            svc.create_delegate_isolated(explicit, Some(isolation.clone()), None, Utc::now()),
+            Err(ServiceError::InvalidInput(_))
+        ));
+        // An existing delegate id is a conflict, not a second worktree.
+        assert!(matches!(
+            svc.create_delegate_isolated(
+                delegate_request("d-iso", "p-iso"),
+                Some(isolation.clone()),
+                None,
+                Utc::now()
+            ),
+            Err(ServiceError::Conflict(_))
+        ));
+        assert_eq!(fake.provisioned.lock().unwrap().len(), 2);
+
+        // Provisioning failure persists nothing.
+        *fake.fail.lock().unwrap() = Some(ServiceError::Conflict("branch exists".into()));
+        assert!(matches!(
+            svc.create_delegate_isolated(
+                delegate_request("d-fail-prov", "p-iso"),
+                Some(isolation.clone()),
+                None,
+                Utc::now()
+            ),
+            Err(ServiceError::Conflict(_))
+        ));
+        assert!(svc.get_delegate("d-fail-prov").is_err());
+
+        // Start failure releases the freshly provisioned worktree.
+        stub.set_behavior(StubBehavior::FailStart {
+            message: "spawn failed".into(),
+        });
+        assert!(
+            svc.create_delegate_isolated(
+                delegate_request("d-start-fail", "p-iso"),
+                Some(isolation),
+                None,
+                Utc::now()
+            )
+            .is_err()
+        );
+        assert_eq!(*fake.released.lock().unwrap(), vec!["d-start-fail".to_owned()]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

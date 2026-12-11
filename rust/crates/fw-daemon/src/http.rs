@@ -193,6 +193,8 @@ pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_THREAD_PATCH_BODY_BYTES: usize = 4096;
 
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Body cap for `POST /v1/prs/watch` and `POST /v1/prs/{id}/ci-rerun`.
+const MAX_PR_WATCH_BODY_BYTES: usize = 4 * 1024;
 const LICENSE_IMPORT_PATH: &str = "/v1/license/import";
 const MAX_CONCURRENT_WEB_PROMPTS: usize = 8;
 const MAX_CONCURRENT_TRACE_SSE: usize = 16;
@@ -915,6 +917,18 @@ enum Resource<'a> {
     PreviewStatus,
     PreviewOpen,
     PreviewScreenshot,
+    /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).
+    WakeInbox,
+    /// `GET /v1/prs`.
+    PrWatches,
+    /// `POST /v1/prs/watch`.
+    PrWatchCreate,
+    /// `DELETE /v1/prs/watch/{id}`.
+    PrUnwatch(&'a str),
+    /// `GET /v1/prs/{id}/ci-logs`.
+    PrCiLogs(&'a str),
+    /// `POST /v1/prs/{id}/ci-rerun`.
+    PrCiRerun(&'a str),
 }
 fn resource(path: &str) -> Option<Resource<'_>> {
     match path {
@@ -1045,6 +1059,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         "/v1/wake/status" => Some(Resource::WakeStatus),
         "/v1/wake/poll" => Some(Resource::WakePoll),
+        "/v1/wake/inbox" => Some(Resource::WakeInbox),
+        "/v1/prs" => Some(Resource::PrWatches),
+        "/v1/prs/watch" => Some(Resource::PrWatchCreate),
         SCHEDULES_PATH | LEGACY_FW_SCHEDULES_PATH | API_SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
@@ -1103,6 +1120,19 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 if !rest.is_empty() && !rest.contains('/') {
                     return Some(Resource::Delegate(rest));
+                }
+                return None;
+            }
+            if let Some(id) = path.strip_prefix("/v1/prs/watch/") {
+                return (!id.is_empty() && !id.contains('/')).then_some(Resource::PrUnwatch(id));
+            }
+            if let Some(rest) = path.strip_prefix("/v1/prs/") {
+                if let Some(id) = rest.strip_suffix("/ci-logs") {
+                    return (!id.is_empty() && !id.contains('/')).then_some(Resource::PrCiLogs(id));
+                }
+                if let Some(id) = rest.strip_suffix("/ci-rerun") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::PrCiRerun(id));
                 }
                 return None;
             }
@@ -1351,6 +1381,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
         Resource::HookTimerLogs(_) => ALLOW,
+        Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
+        Resource::PrWatchCreate | Resource::PrCiRerun(_) => "POST",
+        Resource::PrUnwatch(_) => "DELETE",
     }
 }
 
@@ -1487,6 +1520,11 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::HookTimerRun(_) => method == "POST",
         Resource::HookTimerLogs(_) => matches!(method, "GET" | "HEAD"),
+        Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => {
+            matches!(method, "GET" | "HEAD")
+        }
+        Resource::PrWatchCreate | Resource::PrCiRerun(_) => method == "POST",
+        Resource::PrUnwatch(_) => method == "DELETE",
     }
 }
 
@@ -1570,6 +1608,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
         Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
+        Resource::PrWatchCreate | Resource::PrCiRerun(_) => MAX_PR_WATCH_BODY_BYTES,
         _ => MAX_BODY_BYTES,
     }
 }
@@ -2088,6 +2127,12 @@ fn representation(
         | Resource::FleetPeers
         | Resource::WakeStatus
         | Resource::WakePoll
+        | Resource::WakeInbox
+        | Resource::PrWatches
+        | Resource::PrWatchCreate
+        | Resource::PrUnwatch(_)
+        | Resource::PrCiLogs(_)
+        | Resource::PrCiRerun(_)
         | Resource::SchedulePreview
         | Resource::Schedules
         | Resource::Schedule(_)
@@ -2560,6 +2605,12 @@ fn preflight_head<'a>(
                 | Resource::PreviewStatus
                 | Resource::PreviewOpen
                 | Resource::PreviewScreenshot
+                | Resource::WakeInbox
+                | Resource::PrWatches
+                | Resource::PrWatchCreate
+                | Resource::PrUnwatch(_)
+                | Resource::PrCiLogs(_)
+                | Resource::PrCiRerun(_)
         ) && token.is_none()
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {
@@ -2677,6 +2728,31 @@ struct CreateDelegateBody {
     prompt: String,
     #[serde(default)]
     worktree: Option<String>,
+    /// `"worktree"` runs the delegate in a fresh git worktree; `"none"` (or absent) keeps
+    /// the caller-supplied `worktree` behavior.
+    #[serde(default)]
+    isolation: Option<String>,
+    /// Base ref for an isolated worktree (default: the repository HEAD).
+    #[serde(default)]
+    base_branch: Option<String>,
+    /// Repository to branch the isolated worktree from (default: the configured repo).
+    #[serde(default)]
+    repo_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchPrBody {
+    url: String,
+    #[serde(default)]
+    thread_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CiRerunBody {
+    #[serde(default)]
+    run_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -3531,6 +3607,7 @@ fn map_service_error(err: ServiceError) -> Response {
         }
         ServiceError::Runner(_) => error(502, "runner_error"),
         ServiceError::Internal(_) => error(500, "internal_error"),
+        ServiceError::Unavailable(code) => error(503, code),
     }
 }
 
@@ -3809,6 +3886,15 @@ fn respond_session(
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            let isolation = match crate::runner::validate_isolation(
+                input.isolation.as_deref(),
+                input.base_branch.as_deref(),
+                input.repo_path.as_deref(),
+                input.worktree.is_some(),
+            ) {
+                Ok(isolation) => isolation,
+                Err(_) => return error(400, "invalid_isolation"),
+            };
             let (provider, model, effort) = if input.provider == "auto" {
                 if !matches!(input.model.as_deref(), None | Some("auto")) {
                     return error(400, "auto_delegate_requires_auto_model");
@@ -3853,7 +3939,7 @@ fn respond_session(
                 };
                 (input.provider, model, None)
             };
-            match svc.create_delegate_with_effort(
+            match svc.create_delegate_isolated(
                 StartDelegateRequest {
                     id: input.id,
                     parent_thread_id: input.parent_thread_id,
@@ -3864,20 +3950,54 @@ fn respond_session(
                     permission_mode: None,
                     parent_permission_ceiling: None,
                 },
+                isolation,
                 effort,
                 now,
             ) {
-                Ok((delegate, command_plan)) => json_response(
-                    201,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "delegate": delegate,
-                        "command_plan": command_plan,
-                    }),
-                ),
+                Ok((delegate, command_plan, provisioned)) => {
+                    let isolation = match provisioned {
+                        Some(worktree) => json!({
+                            "mode": "worktree",
+                            "worktree_id": worktree.id,
+                            "branch": worktree.branch,
+                            "path": worktree.path,
+                        }),
+                        None => json!({"mode": "none"}),
+                    };
+                    json_response(
+                        201,
+                        &json!({
+                            "schema_version": SCHEMA_VERSION,
+                            "delegate": delegate,
+                            "command_plan": command_plan,
+                            "isolation": isolation,
+                        }),
+                    )
+                }
                 Err(e) => map_service_error(e),
             }
         }
+        (Resource::WakeInbox, "GET" | "HEAD") => {
+            let query = match wake_inbox_query(head.query) {
+                Ok(query) => query,
+                Err(code) => return error(400, code),
+            };
+            let page = svc
+                .wake_inbox()
+                .poll(query.thread_id.as_deref(), query.since, query.limit);
+            json_response(
+                200,
+                &sanitize(&json!({"schema_version": SCHEMA_VERSION, "inbox": page})),
+            )
+        }
+        (
+            Resource::PrWatches
+            | Resource::PrWatchCreate
+            | Resource::PrUnwatch(_)
+            | Resource::PrCiLogs(_)
+            | Resource::PrCiRerun(_),
+            _,
+        ) => respond_pr_watch(res, head, svc, now),
         (Resource::Delegate(id), "GET" | "HEAD") => {
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");
@@ -3911,6 +4031,160 @@ fn respond_session(
             }
         }
         _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
+    }
+}
+
+struct WakeInboxQuery {
+    thread_id: Option<String>,
+    since: u64,
+    limit: usize,
+}
+
+/// `?thread_id=&since=&limit=` for `GET /v1/wake/inbox` (all optional, no repeats).
+fn wake_inbox_query(query: Option<&str>) -> Result<WakeInboxQuery, &'static str> {
+    let mut out = WakeInboxQuery {
+        thread_id: None,
+        since: 0,
+        limit: crate::wake_inbox::DEFAULT_POLL_LIMIT,
+    };
+    let mut seen = [false; 3];
+    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+        let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
+        let value = decode_query_component(raw)?;
+        let slot = match key {
+            "thread_id" => 0,
+            "since" => 1,
+            "limit" => 2,
+            _ => return Err("unknown_query_parameter"),
+        };
+        if std::mem::replace(&mut seen[slot], true) {
+            return Err("duplicate_query_parameter");
+        }
+        match slot {
+            0 => {
+                validate_id(&value).map_err(|_| "invalid_thread_id")?;
+                out.thread_id = Some(value);
+            }
+            1 => out.since = value.parse().map_err(|_| "invalid_since")?,
+            _ => {
+                let limit: usize = value.parse().map_err(|_| "invalid_limit")?;
+                if !(1..=crate::wake_inbox::MAX_POLL_LIMIT).contains(&limit) {
+                    return Err("invalid_limit");
+                }
+                out.limit = limit;
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct CiLogsQuery {
+    run_id: Option<u64>,
+    max_bytes: Option<usize>,
+}
+
+/// `?run_id=&max_bytes=` for `GET /v1/prs/{id}/ci-logs`.
+fn ci_logs_query(query: Option<&str>) -> Result<CiLogsQuery, &'static str> {
+    let mut out = CiLogsQuery {
+        run_id: None,
+        max_bytes: None,
+    };
+    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+        let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
+        let value = decode_query_component(raw)?;
+        match key {
+            "run_id" => {
+                let run: u64 = value.parse().map_err(|_| "invalid_run_id")?;
+                if run == 0 || out.run_id.replace(run).is_some() {
+                    return Err("invalid_run_id");
+                }
+            }
+            "max_bytes" => {
+                let bytes: usize = value.parse().map_err(|_| "invalid_max_bytes")?;
+                if bytes == 0 || out.max_bytes.replace(bytes).is_some() {
+                    return Err("invalid_max_bytes");
+                }
+            }
+            _ => return Err("unknown_query_parameter"),
+        }
+    }
+    Ok(out)
+}
+
+fn pr_watch_error(err: crate::pr_watch::PrWatchError) -> Response {
+    error(err.status, err.code)
+}
+
+/// `/v1/prs` routes. Every route answers 503 `pr_watch_unavailable` when the watcher is off.
+fn respond_pr_watch(
+    res: Resource<'_>,
+    head: &Head<'_>,
+    svc: &SessionService,
+    now: DateTime<Utc>,
+) -> Response {
+    let Some(watcher) = svc.pr_watcher() else {
+        return error(503, "pr_watch_unavailable");
+    };
+    let result = match (res, head.method) {
+        (Resource::PrWatches, "GET" | "HEAD") => {
+            if head.query.is_some_and(|q| !q.is_empty()) {
+                return error(400, "unknown_query_parameter");
+            }
+            Ok((200, watcher.list()))
+        }
+        (Resource::PrWatchCreate, "POST") => {
+            let input: WatchPrBody =
+                match parse_json_body_with_limit(head.body, MAX_PR_WATCH_BODY_BYTES) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+            watcher
+                .watch(&input.url, input.thread_id.as_deref(), now)
+                .map(|body| (if body["created"] == true { 201 } else { 200 }, body))
+        }
+        (Resource::PrUnwatch(id), "DELETE") => {
+            if validate_id(id).is_err() {
+                return error(400, "invalid_id");
+            }
+            watcher.unwatch(id).map(|body| (200, body))
+        }
+        (Resource::PrCiLogs(id), "GET" | "HEAD") => {
+            if validate_id(id).is_err() {
+                return error(400, "invalid_id");
+            }
+            let query = match ci_logs_query(head.query) {
+                Ok(query) => query,
+                Err(code) => return error(400, code),
+            };
+            watcher
+                .ci_logs(id, query.run_id, query.max_bytes)
+                .map(|body| (200, body))
+        }
+        (Resource::PrCiRerun(id), "POST") => {
+            if validate_id(id).is_err() {
+                return error(400, "invalid_id");
+            }
+            let input = if head.body.is_empty() {
+                CiRerunBody::default()
+            } else {
+                match parse_json_body_with_limit::<CiRerunBody>(head.body, MAX_PR_WATCH_BODY_BYTES)
+                {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                }
+            };
+            watcher.ci_rerun(id, input.run_id).map(|body| (202, body))
+        }
+        _ => return error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
+    };
+    match result {
+        Ok((status, mut body)) => {
+            if let Some(map) = body.as_object_mut() {
+                map.insert("schema_version".into(), json!(SCHEMA_VERSION));
+            }
+            json_response(status, &body)
+        }
+        Err(err) => pr_watch_error(err),
     }
 }
 
@@ -5269,6 +5543,12 @@ fn respond_preflighted(
             | Resource::Delegates
             | Resource::Delegate(_)
             | Resource::DelegateCancel(_)
+            | Resource::WakeInbox
+            | Resource::PrWatches
+            | Resource::PrWatchCreate
+            | Resource::PrUnwatch(_)
+            | Resource::PrCiLogs(_)
+            | Resource::PrCiRerun(_)
     ) {
         return respond_session(res, head, sessions, snap, toggles, auto_policy, now);
     }
@@ -13746,5 +14026,244 @@ mod tests {
         );
         let bad_action_resp = route_with_auth(&bad_action, &snap, Some(&tok));
         assert_eq!(bad_action_resp.status, 400);
+    }
+
+    // ---- wake inbox, PR watch and delegate isolation ----
+    #[test]
+    fn wake_inbox_and_pr_routes_require_bearer() {
+        let (root, svc, _) = session_harness();
+        for raw in [
+            get("/v1/wake/inbox", ""),
+            get("/v1/wake/inbox?thread_id=..", ""),
+            get("/v1/prs", ""),
+            post("/v1/prs/watch", "", br#"{"url":"https://github.com/a/b/pull/1"}"#),
+            delete_req("/v1/prs/watch/pr_1", ""),
+            get("/v1/prs/pr_1/ci-logs", ""),
+            post("/v1/prs/pr_1/ci-rerun", "", b""),
+        ] {
+            let r = send_session(Some(&svc), &raw);
+            assert_unauthorized(&r, &String::from_utf8_lossy(&raw));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wake_inbox_query_is_strict() {
+        let q = wake_inbox_query(Some("thread_id=thr_1&since=7&limit=200")).unwrap();
+        assert_eq!(q.thread_id.as_deref(), Some("thr_1"));
+        assert_eq!((q.since, q.limit), (7, 200));
+        let q = wake_inbox_query(None).unwrap();
+        assert_eq!((q.thread_id, q.since, q.limit), (None, 0, crate::wake_inbox::DEFAULT_POLL_LIMIT));
+        for (query, expected) in [
+            ("thread_id=..", "invalid_thread_id"),
+            ("since=-1", "invalid_since"),
+            ("limit=0", "invalid_limit"),
+            ("limit=201", "invalid_limit"),
+            ("since=1&since=2", "duplicate_query_parameter"),
+            ("cursor=1", "unknown_query_parameter"),
+            ("since", "invalid_query"),
+        ] {
+            assert_eq!(wake_inbox_query(Some(query)).err(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn wake_inbox_route_pages_delegate_completion_events() {
+        let (root, svc, stub) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let r = send_session(
+            Some(&svc),
+            &post(
+                "/v1/threads",
+                &hdr,
+                br#"{"id":"thr_w","title":"Parent","provider":"claude","model":"claude-opus-4-6"}"#,
+            ),
+        );
+        assert_eq!(r.status, 201);
+        for id in ["del_a", "del_b"] {
+            let payload = format!(
+                r#"{{"id":"{id}","parent_thread_id":"thr_w","provider":"codex","model":"gpt-5.3-codex","prompt":"go"}}"#
+            );
+            let r = send_session(Some(&svc), &post("/v1/delegates", &hdr, payload.as_bytes()));
+            assert_eq!(r.status, 201);
+        }
+        stub.finish_success("del_a", "done a").unwrap();
+        stub.finish_failure("del_b", "exit 3").unwrap();
+
+        let r = send_session(Some(&svc), &get("/v1/wake/inbox?thread_id=thr_w&limit=1", &hdr));
+        assert_eq!(r.status, 200);
+        let page = body(&r)["inbox"].clone();
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["kind"], "delegate_completion");
+        assert_eq!(page["events"][0]["payload"]["run_id"], "del_a");
+        assert_eq!(page["has_more"], true);
+        let next = page["next_since"].as_u64().unwrap();
+        let r = send_session(
+            Some(&svc),
+            &get(&format!("/v1/wake/inbox?thread_id=thr_w&since={next}"), &hdr),
+        );
+        let page = body(&r)["inbox"].clone();
+        assert_eq!(page["events"][0]["payload"]["run_id"], "del_b");
+        assert_eq!(page["events"][0]["payload"]["state"], "failed");
+        assert_eq!(page["has_more"], false);
+
+        let r = send_session(Some(&svc), &get("/v1/wake/inbox?thread_id=other", &hdr));
+        assert_eq!(body(&r)["inbox"]["events"], json!([]));
+        let r = send_session(Some(&svc), &get("/v1/wake/inbox?limit=x", &hdr));
+        assert_eq!((r.status, code(&r)), (400, "invalid_limit".to_owned()));
+        let r = send_session(Some(&svc), &post("/v1/wake/inbox", &hdr, b"{}"));
+        assert_eq!(r.status, 405);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pr_routes_are_unavailable_without_a_watcher() {
+        let (root, svc, _) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        for raw in [
+            get("/v1/prs", &hdr),
+            post("/v1/prs/watch", &hdr, br#"{"url":"https://github.com/a/b/pull/1"}"#),
+            delete_req("/v1/prs/watch/pr_1", &hdr),
+            get("/v1/prs/pr_1/ci-logs", &hdr),
+            post("/v1/prs/pr_1/ci-rerun", &hdr, b""),
+        ] {
+            let r = send_session(Some(&svc), &raw);
+            assert_eq!(r.status, 503, "{}", String::from_utf8_lossy(&raw));
+            assert_eq!(code(&r), "pr_watch_unavailable");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pr_routes_watch_list_logs_rerun_and_unwatch() {
+        use crate::pr_watch::tests::{FakeGh, URL, view};
+        use crate::pr_watch::{GhError, GhText, PrWatcher};
+        let (root, mut svc, _) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let gh = std::sync::Arc::new(FakeGh::default());
+        let failing = vec![json!({
+            "__typename": "CheckRun", "name": "build", "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": "https://github.com/acme/widgets/actions/runs/555/job/1",
+        })];
+        gh.push_view(URL, Ok(view("OPEN", "abc", failing, "")));
+        gh.logs.lock().unwrap().insert(
+            555,
+            Ok(GhText {
+                text: "error: boom\nGITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n".into(),
+                truncated: false,
+            }),
+        );
+        let watcher = PrWatcher::new(gh.clone(), svc.wake_inbox(), None).unwrap();
+        svc.set_pr_watcher(Some(std::sync::Arc::new(watcher)));
+
+        let body_bytes = format!(r#"{{"url":"{URL}/checks","thread_id":"thr_pr"}}"#);
+        let r = send_session(Some(&svc), &post("/v1/prs/watch", &hdr, body_bytes.as_bytes()));
+        assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+        let created = body(&r);
+        assert_eq!(created["schema_version"], 1);
+        assert_eq!(created["watching"], true);
+        assert_eq!(created["url"], URL);
+        let id = created["id"].as_str().unwrap().to_owned();
+        // Idempotent re-watch.
+        let r = send_session(Some(&svc), &post("/v1/prs/watch", &hdr, body_bytes.as_bytes()));
+        assert_eq!((r.status, body(&r)["created"].clone()), (200, json!(false)));
+
+        let r = send_session(Some(&svc), &get("/v1/prs", &hdr));
+        assert_eq!(r.status, 200);
+        assert_eq!(body(&r)["count"], 1);
+        assert_eq!(body(&r)["watches"][0]["id"], id.as_str());
+        let r = send_session(Some(&svc), &get("/v1/prs?x=1", &hdr));
+        assert_eq!((r.status, code(&r)), (400, "unknown_query_parameter".to_owned()));
+
+        let r = send_session(Some(&svc), &get(&format!("/v1/prs/{id}/ci-logs?max_bytes=4096"), &hdr));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let logs = body(&r).to_string();
+        assert!(logs.contains("error: boom"));
+        assert!(!logs.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+        let r = send_session(Some(&svc), &get(&format!("/v1/prs/{id}/ci-logs?run_id=0"), &hdr));
+        assert_eq!((r.status, code(&r)), (400, "invalid_run_id".to_owned()));
+        let r = send_session(Some(&svc), &get(&format!("/v1/prs/{id}/ci-logs?verbose=1"), &hdr));
+        assert_eq!((r.status, code(&r)), (400, "unknown_query_parameter".to_owned()));
+        let r = send_session(Some(&svc), &get("/v1/prs/pr_missing/ci-logs", &hdr));
+        assert_eq!(r.status, 404);
+
+        let r = send_session(Some(&svc), &post(&format!("/v1/prs/{id}/ci-rerun"), &hdr, b""));
+        assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(*gh.reruns.lock().unwrap(), vec![555]);
+        let r = send_session(
+            Some(&svc),
+            &post(&format!("/v1/prs/{id}/ci-rerun"), &hdr, br#"{"run_id":1,"extra":true}"#),
+        );
+        assert_eq!(r.status, 400);
+        *gh.rerun_error.lock().unwrap() = Some(GhError::Unavailable);
+        let r = send_session(Some(&svc), &post(&format!("/v1/prs/{id}/ci-rerun"), &hdr, b""));
+        assert_eq!((r.status, code(&r)), (503, "gh_unavailable".to_owned()));
+        let r = send_session(Some(&svc), &get(&format!("/v1/prs/{id}/ci-rerun"), &hdr));
+        assert_eq!(r.status, 405);
+
+        let r = send_session(Some(&svc), &post("/v1/prs/watch", &hdr, br#"{"url":"https://example.com/x"}"#));
+        assert_eq!((r.status, code(&r)), (400, "invalid_pr_url".to_owned()));
+        let r = send_session(Some(&svc), &post("/v1/prs/watch", &hdr, br#"{"url":"x","bogus":1}"#));
+        assert_eq!(r.status, 400);
+
+        let r = send_session(Some(&svc), &delete_req(&format!("/v1/prs/watch/{id}"), &hdr));
+        assert_eq!(r.status, 200);
+        let r = send_session(Some(&svc), &delete_req(&format!("/v1/prs/watch/{id}"), &hdr));
+        assert_eq!(r.status, 404);
+        let r = send_session(Some(&svc), &delete_req("/v1/prs/watch/..", &hdr));
+        assert_eq!(r.status, 400);
+        let r = send_session(Some(&svc), &get("/v1/prs", &hdr));
+        assert_eq!(body(&r)["count"], 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegate_isolation_validates_and_reports_provisioned_worktree() {
+        let (root, mut svc, _) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let r = send_session(
+            Some(&svc),
+            &post(
+                "/v1/threads",
+                &hdr,
+                br#"{"id":"thr_iso","title":"Parent","provider":"claude","model":"claude-opus-4-6"}"#,
+            ),
+        );
+        assert_eq!(r.status, 201);
+        let base = r#""parent_thread_id":"thr_iso","provider":"codex","model":"gpt-5.3-codex","prompt":"go""#;
+        let send = |svc: &SessionService, extra: &str| {
+            let payload = format!("{{{base}{extra}}}");
+            send_session(Some(svc), &post("/v1/delegates", &hdr, payload.as_bytes()))
+        };
+
+        for extra in [
+            r#","isolation":"container""#,
+            r#","base_branch":"main""#,
+            r#","isolation":"worktree","worktree":"C:/wt/x""#,
+            r#","isolation":"worktree","base_branch":"--force""#,
+        ] {
+            let r = send(&svc, extra);
+            assert_eq!((r.status, code(&r)), (400, "invalid_isolation".to_owned()), "{extra}");
+        }
+        let r = send(&svc, r#","id":"del_x","isolation":"worktree""#);
+        assert_eq!((r.status, code(&r)), (503, "worktree_isolation_unavailable".to_owned()));
+
+        let fake = std::sync::Arc::new(crate::runner::tests::FakeWorktrees::default());
+        svc.set_worktree_provisioner(Some(fake.clone()));
+        let r = send(&svc, r#","id":"del_iso","isolation":"worktree","base_branch":"main""#);
+        assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+        let b = body(&r);
+        assert_eq!(
+            b["isolation"],
+            json!({"mode":"worktree","worktree_id":"del_iso","branch":"fw-delegate/del_iso","path":"C:/wt/del_iso"})
+        );
+        assert_eq!(b["delegate"]["worktree"], "C:/wt/del_iso");
+        assert_eq!(fake.provisioned.lock().unwrap().len(), 1);
+
+        let r = send(&svc, r#","id":"del_plain""#);
+        assert_eq!(r.status, 201);
+        assert_eq!(body(&r)["isolation"], json!({"mode":"none"}));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -854,7 +854,7 @@ fn validate_timestamp(ts: &str) -> Result<(), StoreError> {
         .map_err(|_| StoreError::Corrupt("invalid RFC 3339 timestamp".into()))
 }
 
-fn generate_id(prefix: &str) -> Result<String, StoreError> {
+pub(crate) fn generate_id(prefix: &str) -> Result<String, StoreError> {
     let hex = nonce()?;
     Ok(format!("{prefix}_{}", &hex[..24]))
 }

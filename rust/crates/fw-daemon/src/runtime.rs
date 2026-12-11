@@ -887,6 +887,9 @@ pub struct Options {
     pub delegate_runner: DelegateRunnerConfig,
     pub delegate_logs_enabled: bool,
     pub verify_endpoint_enabled: bool,
+    /// Opt-in `/v1/prs` PR/CI watch with its background `gh` poll
+    /// (`pr_watch.enabled: true`; off by default).
+    pub pr_watch_enabled: bool,
     /// Publish `slot_refill.json` each tick (`slot_refill.enabled: true`; off by default).
     pub slot_refill: bool,
     /// Local summary for `GET /v1/token-economics`. `None` leaves it unavailable.
@@ -1015,6 +1018,7 @@ impl Options {
             delegate_runner,
             delegate_logs_enabled: endpoint_enabled("delegate_logs"),
             verify_endpoint_enabled: endpoint_enabled("verify_endpoint"),
+            pr_watch_enabled: endpoint_enabled("pr_watch"),
             slot_refill,
             token_economics_summary,
             license: if http.enabled {
@@ -1467,15 +1471,6 @@ where
     } else {
         None
     };
-    let sessions = if http.is_some() {
-        let store = ThreadStore::open(dir).map_err(|e| invalid(e.to_string()))?;
-        let mut sessions = SessionService::with_optional_runner(store, runner);
-        sessions.delegate_logs_enabled = options.delegate_logs_enabled;
-        sessions.verify_endpoint_enabled = options.verify_endpoint_enabled;
-        Some(sessions)
-    } else {
-        None
-    };
     // Validated once at startup: a configured but invalid worktree service fails the run
     // instead of silently serving 503s; an unconfigured one stays off (503).
     let worktrees = if http.is_some() {
@@ -1484,6 +1479,33 @@ where
             .build_service()
             .map_err(|e| invalid(format!("{WORKTREES_CONFIG_KEY}: {e}")))?
             .map(Arc::new)
+    } else {
+        None
+    };
+    let mut pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>> = None;
+    let sessions = if http.is_some() {
+        let store = ThreadStore::open(dir).map_err(|e| invalid(e.to_string()))?;
+        let mut sessions = SessionService::with_optional_runner(store, runner);
+        sessions.delegate_logs_enabled = options.delegate_logs_enabled;
+        sessions.verify_endpoint_enabled = options.verify_endpoint_enabled;
+        // `isolation: "worktree"` delegates reuse the configured worktree manager.
+        sessions.set_worktree_provisioner(
+            worktrees
+                .clone()
+                .map(|service| service as Arc<dyn crate::runner::DelegateWorktrees>),
+        );
+        if options.pr_watch_enabled {
+            let watcher = crate::pr_watch::PrWatcher::new(
+                Arc::new(crate::pr_watch::GhCli::default()),
+                sessions.wake_inbox(),
+                Some(dir),
+            )
+            .map(Arc::new)
+            .map_err(|e| invalid(format!("pr_watch: {e}")))?;
+            sessions.set_pr_watcher(Some(Arc::clone(&watcher)));
+            pr_watcher = Some(watcher);
+        }
+        Some(sessions)
     } else {
         None
     };
@@ -1537,6 +1559,11 @@ where
             next = Instant::now() + interval;
         }
         api.serve_one(&status)?;
+        if let Some(watcher) = &pr_watcher {
+            // Bounded and non-blocking: runs `gh` on a worker thread at most once per
+            // interval, and only while at least one PR is watched.
+            watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
+        }
         if let Some(server) = &http {
             let verifier: Option<Arc<dyn crate::worktrees::VerifyBackend>> =
                 verify_backend.clone().or_else(|| {
@@ -2089,17 +2116,20 @@ mod tests {
             (json!({"daemon_http":{"enabled":true}}), false),
             (
                 json!({"daemon_http":{"enabled":true},
-                    "delegate_logs":{"enabled":"true"}, "verify_endpoint":{"enabled":false}}),
+                    "delegate_logs":{"enabled":"true"}, "verify_endpoint":{"enabled":false},
+                    "pr_watch":{"enabled":1}}),
                 false,
             ),
             (
                 json!({"daemon_http":{"enabled":false},
-                    "delegate_logs":{"enabled":true}, "verify_endpoint":{"enabled":true}}),
+                    "delegate_logs":{"enabled":true}, "verify_endpoint":{"enabled":true},
+                    "pr_watch":{"enabled":true}}),
                 false,
             ),
             (
                 json!({"daemon_http":{"enabled":true},
-                    "delegate_logs":{"enabled":true}, "verify_endpoint":{"enabled":true}}),
+                    "delegate_logs":{"enabled":true}, "verify_endpoint":{"enabled":true},
+                    "pr_watch":{"enabled":true}}),
                 true,
             ),
         ] {
@@ -2107,6 +2137,7 @@ mod tests {
             let options = Options::for_daemon_dir(&daemon).unwrap();
             assert_eq!(options.delegate_logs_enabled, enabled);
             assert_eq!(options.verify_endpoint_enabled, enabled);
+            assert_eq!(options.pr_watch_enabled, enabled);
         }
     }
 
