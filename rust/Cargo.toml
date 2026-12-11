@@ -33,3 +33,7 @@ strip = "symbols"
 [profile.test]
 # Emit line tables for test backtraces without full PDB/DWARF debug overhead.
 debug = "line-tables-only"
+
+[profile.test.package."*"]
+# Strip debuginfo from third-party dependencies to cut MSVC PDB/link overhead in CORE.
+debug = false

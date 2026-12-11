@@ -6,13 +6,19 @@
 #![forbid(unsafe_code)]
 
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 /// Default maximum output length in Unicode scalar values.
 pub const FEEDBACK_TEXT_MAX_CHARS: usize = 300;
 /// Replacement marker inserted for redacted secrets, known values, and paths.
 pub const REDACTED: &str = "[redacted]";
+/// Replacement marker bytes for direct slice scanning.
+const REDACTED_BYTES: &[u8] = REDACTED.as_bytes();
+const REDACTED_DOUBLE: &str = "\"[redacted]\"";
+const REDACTED_SINGLE: &str = "'[redacted]'";
+const REDACTED_BACKTICK: &str = "`[redacted]`";
 /// Bounded scan window multiplier relative to `max_chars` so a secret crossing the cap stays whole.
 const SCAN_WINDOW_MULTIPLIER: usize = 4;
 /// Minimum length of a caller-supplied sensitive value (shorter values would redact ordinary words).
@@ -23,6 +29,49 @@ const LONG_RUN_MIN_LEN: usize = 32;
 const RANDOM_MIN_DIGITS: usize = 2;
 /// Minimum Shannon entropy (bits per character) for a long run to be treated as random.
 const RANDOM_MIN_ENTROPY_BITS: f64 = 3.5;
+
+/// Minimum byte length of any [`TOKEN_PREFIX`] match (`sk-` + 8 chars = 11).
+const TOKEN_PREFIX_MIN_LEN: usize = 11;
+/// Minimum byte length of any [`JWT`] match (`eyJ` + `a.b.c` = 8).
+const JWT_MIN_LEN: usize = 8;
+const URL_SCHEME_MARKER: &str = "://";
+const JWT_MARKER: &str = "eyJ";
+
+const BYTE_TABLE_LEN: usize = 256;
+const ASCII_TABLE_LEN: usize = 128;
+
+const SIG_AT: u16 = 1 << 0;
+const SIG_COLON: u16 = 1 << 1;
+const SIG_SLASH: u16 = 1 << 2;
+const SIG_BACKSLASH: u16 = 1 << 3;
+const SIG_DOT: u16 = 1 << 4;
+const SIG_HYPHEN: u16 = 1 << 5;
+const SIG_UNDERSCORE: u16 = 1 << 6;
+const SIG_UPPER_A: u16 = 1 << 7;
+const SIG_DQUOTE: u16 = 1 << 8;
+const SIG_SQUOTE: u16 = 1 << 9;
+const SIG_BACKTICK: u16 = 1 << 10;
+
+const SIG_CRED_URL: u16 = SIG_AT | SIG_COLON | SIG_SLASH;
+const SIG_EMAIL: u16 = SIG_AT | SIG_DOT;
+const SIG_TOKEN_PREFIX: u16 = SIG_HYPHEN | SIG_UNDERSCORE | SIG_UPPER_A;
+const SIG_PATH_SEP: u16 = SIG_SLASH | SIG_BACKSLASH;
+
+const SIGNAL_TABLE: [u16; BYTE_TABLE_LEN] = {
+    let mut table = [0u16; BYTE_TABLE_LEN];
+    table[b'@' as usize] = SIG_AT;
+    table[b':' as usize] = SIG_COLON;
+    table[b'/' as usize] = SIG_SLASH;
+    table[b'\\' as usize] = SIG_BACKSLASH;
+    table[b'.' as usize] = SIG_DOT;
+    table[b'-' as usize] = SIG_HYPHEN;
+    table[b'_' as usize] = SIG_UNDERSCORE;
+    table[b'A' as usize] = SIG_UPPER_A;
+    table[b'"' as usize] = SIG_DQUOTE;
+    table[b'\'' as usize] = SIG_SQUOTE;
+    table[b'`' as usize] = SIG_BACKTICK;
+    table
+};
 
 static TOKEN_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -59,9 +108,6 @@ static QUOTED_PATH_BACKTICK: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-static LONG_RUN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:[A-Za-z0-9_+=-]|\[redacted\])+").unwrap());
-
 /// Result of scrubbing feedback or diagnostics text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrubbedFeedback {
@@ -71,8 +117,20 @@ pub struct ScrubbedFeedback {
     pub cut: bool,
 }
 
+fn scan_signals(bytes: &[u8]) -> u16 {
+    let mut mask = 0u16;
+    for &b in bytes {
+        mask |= SIGNAL_TABLE[usize::from(b)];
+    }
+    mask
+}
+
 fn is_ascii_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_long_run_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'=' | b'-')
 }
 
 fn is_word_char(c: char) -> bool {
@@ -83,30 +141,34 @@ fn prev_char(s: &str, byte_idx: usize) -> Option<char> {
     s[..byte_idx].chars().next_back()
 }
 
-fn shannon_entropy(value: &str) -> f64 {
-    let mut counts: HashMap<char, usize> = HashMap::new();
-    let mut total = 0usize;
-    for ch in value.chars() {
-        *counts.entry(ch).or_insert(0) += 1;
-        total += 1;
-    }
-    if total == 0 {
-        return 0.0;
-    }
-    let total_f = total as f64;
-    let mut bits = 0.0;
-    for count in counts.values() {
-        let probability = (*count as f64) / total_f;
-        bits -= probability * probability.log2();
-    }
-    bits
-}
-
 /// Long identifiers such as tool names have few digits; keys, hashes and ids have many.
-fn looks_random(value: &str) -> bool {
-    let digits = value.bytes().filter(|b| b.is_ascii_digit()).count();
-    let has_letter = value.bytes().any(|b| b.is_ascii_alphabetic());
-    digits >= RANDOM_MIN_DIGITS && has_letter && shannon_entropy(value) >= RANDOM_MIN_ENTROPY_BITS
+/// Operates on strictly ASCII `[A-Za-z0-9_+=-]` runs using a stack histogram (zero heap allocation).
+fn looks_random_ascii(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut counts = [0u32; ASCII_TABLE_LEN];
+    let mut digits = 0usize;
+    let mut has_letter = false;
+    for &b in bytes {
+        digits += usize::from(b.is_ascii_digit());
+        has_letter |= b.is_ascii_alphabetic();
+        if let Some(slot) = counts.get_mut(usize::from(b)) {
+            *slot += 1;
+        }
+    }
+    if digits < RANDOM_MIN_DIGITS || !has_letter {
+        return false;
+    }
+    let total_f = bytes.len() as f64;
+    let mut bits = 0.0;
+    for &count in &counts {
+        if count > 0 {
+            let probability = f64::from(count) / total_f;
+            bits -= probability * probability.log2();
+        }
+    }
+    bits >= RANDOM_MIN_ENTROPY_BITS
 }
 
 fn collect_known_spans(text: &str, needle: &str, spans: &mut Vec<(usize, usize)>) {
@@ -133,10 +195,35 @@ fn collect_known_spans(text: &str, needle: &str, spans: &mut Vec<(usize, usize)>
 }
 
 /// Replaces the union of all secret regexes and caller-known sensitive values so overlaps redact whole.
-fn redact_all(text: &str, known_values: &[String]) -> String {
+fn redact_all<'a>(text: &'a str, known_values: &[&str], sig: u16) -> Cow<'a, str> {
+    let check_cred_url = (sig & SIG_CRED_URL) == SIG_CRED_URL && text.contains(URL_SCHEME_MARKER);
+    let check_token = text.len() >= TOKEN_PREFIX_MIN_LEN && (sig & SIG_TOKEN_PREFIX) != 0;
+    let check_jwt =
+        text.len() >= JWT_MIN_LEN && (sig & SIG_DOT) != 0 && text.contains(JWT_MARKER);
+    let check_email = (sig & SIG_EMAIL) == SIG_EMAIL;
+
+    if !check_cred_url && !check_token && !check_jwt && !check_email && known_values.is_empty() {
+        return Cow::Borrowed(text);
+    }
+
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    for re in [&*CREDENTIAL_URL, &*TOKEN_PREFIX, &*JWT, &*EMAIL] {
-        for m in re.find_iter(text) {
+    if check_cred_url {
+        for m in CREDENTIAL_URL.find_iter(text) {
+            spans.push((m.start(), m.end()));
+        }
+    }
+    if check_token {
+        for m in TOKEN_PREFIX.find_iter(text) {
+            spans.push((m.start(), m.end()));
+        }
+    }
+    if check_jwt {
+        for m in JWT.find_iter(text) {
+            spans.push((m.start(), m.end()));
+        }
+    }
+    if check_email {
+        for m in EMAIL.find_iter(text) {
             spans.push((m.start(), m.end()));
         }
     }
@@ -144,7 +231,7 @@ fn redact_all(text: &str, known_values: &[String]) -> String {
         collect_known_spans(text, value, &mut spans);
     }
     if spans.is_empty() {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     spans.sort_unstable_by_key(|&(start, _)| start);
     let mut result = String::with_capacity(text.len());
@@ -159,7 +246,7 @@ fn redact_all(text: &str, known_values: &[String]) -> String {
         at = end;
     }
     result.push_str(&text[at..]);
-    result
+    Cow::Owned(result)
 }
 
 fn is_disallowed_unix_seg_char(c: char) -> bool {
@@ -180,6 +267,9 @@ fn is_disallowed_unix_seg_char(c: char) -> bool {
 /// - `\b[A-Za-z]:[\\/]`
 /// - `\\host\` preceded by non-`[\w\\]`
 fn find_unquoted_path_start(line: &str) -> Option<usize> {
+    if !line.as_bytes().iter().any(|&b| b == b'/' || b == b'\\') {
+        return None;
+    }
     for (idx, ch) in line.char_indices() {
         let rest = &line[idx..];
         match ch {
@@ -267,20 +357,102 @@ fn find_unquoted_path_start(line: &str) -> Option<usize> {
     None
 }
 
-fn scrub_unquoted_paths(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (line_idx, line) in text.split('\n').enumerate() {
-        if line_idx > 0 {
-            out.push('\n');
-        }
+fn apply_quoted_path<'a>(
+    text: Cow<'a, str>,
+    re: &Regex,
+    replacement: &'static str,
+    sig: u16,
+    quote_bit: u16,
+) -> Cow<'a, str> {
+    if (sig & quote_bit) == 0 || (sig & SIG_PATH_SEP) == 0 {
+        return text;
+    }
+    match re.replace_all(&text, replacement) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(updated) => Cow::Owned(updated),
+    }
+}
+
+fn scrub_unquoted_paths<'a>(text: Cow<'a, str>, sig: u16) -> Cow<'a, str> {
+    if (sig & SIG_PATH_SEP) == 0 {
+        return text;
+    }
+    let s: &str = &text;
+    let mut out: Option<String> = None;
+    let mut line_start = 0usize;
+    for (line_idx, line) in s.split('\n').enumerate() {
         if let Some(start) = find_unquoted_path_start(line) {
-            out.push_str(&line[..start]);
-            out.push_str(REDACTED);
-        } else {
-            out.push_str(line);
+            let buf = out.get_or_insert_with(|| {
+                let mut b = String::with_capacity(s.len());
+                b.push_str(&s[..line_start]);
+                b
+            });
+            if line_idx > 0 {
+                buf.push('\n');
+            }
+            buf.push_str(&line[..start]);
+            buf.push_str(REDACTED);
+        } else if let Some(buf) = out.as_mut() {
+            if line_idx > 0 {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+        }
+        line_start += line.len() + usize::from(line_idx > 0);
+    }
+    match out {
+        Some(updated) => Cow::Owned(updated),
+        None => text,
+    }
+}
+
+/// Scans maximal `(?:[A-Za-z0-9_+=-]|\[redacted\])+` runs directly in bytes without regex or
+/// per-word allocation, redacting runs of length `>= LONG_RUN_MIN_LEN` that contain `[redacted]`
+/// or pass [`looks_random_ascii`].
+fn scrub_long_runs<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
+    if text.len() < LONG_RUN_MIN_LEN {
+        return text;
+    }
+    let s: &str = &text;
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let starts_run = is_long_run_byte(bytes[i]) || bytes[i..].starts_with(REDACTED_BYTES);
+        if !starts_run {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let mut has_redacted = false;
+        while i < len {
+            if is_long_run_byte(bytes[i]) {
+                i += 1;
+            } else if bytes[i..].starts_with(REDACTED_BYTES) {
+                has_redacted = true;
+                i += REDACTED_BYTES.len();
+            } else {
+                break;
+            }
+        }
+        let run_len = i - run_start;
+        if run_len >= LONG_RUN_MIN_LEN && (has_redacted || looks_random_ascii(&bytes[run_start..i]))
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(len));
+            buf.push_str(&s[last_copied..run_start]);
+            buf.push_str(REDACTED);
+            last_copied = i;
         }
     }
-    out
+    match out {
+        Some(mut updated) => {
+            updated.push_str(&s[last_copied..]);
+            Cow::Owned(updated)
+        }
+        None => text,
+    }
 }
 
 /// Removes anything shaped like a secret, email address, or URL with credentials,
@@ -294,70 +466,98 @@ pub fn scrub_feedback_text(
     max_chars: usize,
 ) -> ScrubbedFeedback {
     let window = max_chars.saturating_mul(SCAN_WINDOW_MULTIPLIER);
-    let mut scrubbed = String::new();
-    let mut next: Option<char> = None;
-    for (count, ch) in text.chars().enumerate() {
-        if count == window {
-            next = Some(ch);
-            break;
+    let (windowed, truncated_by_window): (Cow<'_, str>, bool) = if text.len() <= window {
+        (Cow::Borrowed(text), false)
+    } else if let Some((byte_idx, next_ch)) = text.char_indices().nth(window) {
+        // Every pattern below stays within one line, so only a match in the line the window cut
+        // can reach past it. No pattern saw that line's rest, so none of the line is kept.
+        if next_ch == '\n' {
+            (Cow::Borrowed(&text[..byte_idx]), true)
+        } else {
+            let keep_until = text[..byte_idx].rfind('\n').map_or(0, |idx| idx + 1);
+            let mut cut_buf = String::with_capacity(keep_until + REDACTED.len());
+            cut_buf.push_str(&text[..keep_until]);
+            cut_buf.push_str(REDACTED);
+            (Cow::Owned(cut_buf), true)
         }
-        scrubbed.push(ch);
-    }
-
-    // Every pattern below stays within one line, so only a match in the line the window cut can
-    // reach past it. No pattern saw that line's rest, so none of the line is kept.
-    if let Some(next_ch) = next
-        && next_ch != '\n'
-    {
-        let keep_until = scrubbed.rfind('\n').map_or(0, |idx| idx + 1);
-        scrubbed.truncate(keep_until);
-        scrubbed.push_str(REDACTED);
-    }
+    } else {
+        (Cow::Borrowed(text), false)
+    };
 
     // Values under three characters would redact ordinary words. A value that holds line breaks is
     // matched line by line, every line however short, so no known value can match across lines.
-    let mut seen = HashSet::new();
-    let mut known_values = Vec::new();
-    for raw in sensitive {
-        let trimmed = raw.trim();
-        if trimmed.chars().count() < MIN_SENSITIVE_VALUE_LEN {
-            continue;
-        }
-        for line in trimmed.split('\n') {
-            let item = line.trim();
-            if !item.is_empty() && seen.insert(item.to_owned()) {
-                known_values.push(item.to_owned());
+    let mut known_values: Vec<&str> = Vec::new();
+    if !sensitive.is_empty() {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(sensitive.len());
+        for raw in sensitive {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() < MIN_SENSITIVE_VALUE_LEN {
+                continue;
+            }
+            for line in trimmed.split('\n') {
+                let item = line.trim();
+                if !item.is_empty() && seen.insert(item) {
+                    known_values.push(item);
+                }
             }
         }
     }
 
-    // Secrets and known values on the original text, before either can break the other's match.
-    let scrubbed = redact_all(&scrubbed, &known_values);
-    let scrubbed = QUOTED_PATH_DOUBLE.replace_all(&scrubbed, format!("\"{REDACTED}\""));
-    let scrubbed = QUOTED_PATH_SINGLE.replace_all(&scrubbed, format!("'{REDACTED}'"));
-    let scrubbed = QUOTED_PATH_BACKTICK.replace_all(&scrubbed, format!("`{REDACTED}`"));
-    let scrubbed = scrub_unquoted_paths(&scrubbed);
-    let scrubbed = LONG_RUN.replace_all(&scrubbed, |caps: &regex::Captures<'_>| {
-        let run = &caps[0];
-        if run.len() >= LONG_RUN_MIN_LEN && (run.contains(REDACTED) || looks_random(run)) {
-            REDACTED.to_owned()
-        } else {
-            run.to_owned()
-        }
-    });
+    let sig = scan_signals(windowed.as_bytes());
 
-    let mut capped = String::new();
-    let mut total_chars = 0usize;
-    for ch in scrubbed.chars() {
-        if total_chars < max_chars {
-            capped.push(ch);
-        }
-        total_chars += 1;
+    // Secrets and known values on the original text, before either can break the other's match.
+    let scrubbed: Cow<'_, str> = match redact_all(&windowed, &known_values, sig) {
+        Cow::Borrowed(_) => windowed,
+        Cow::Owned(updated) => Cow::Owned(updated),
+    };
+    let scrubbed = apply_quoted_path(
+        scrubbed,
+        &QUOTED_PATH_DOUBLE,
+        REDACTED_DOUBLE,
+        sig,
+        SIG_DQUOTE,
+    );
+    let scrubbed = apply_quoted_path(
+        scrubbed,
+        &QUOTED_PATH_SINGLE,
+        REDACTED_SINGLE,
+        sig,
+        SIG_SQUOTE,
+    );
+    let scrubbed = apply_quoted_path(
+        scrubbed,
+        &QUOTED_PATH_BACKTICK,
+        REDACTED_BACKTICK,
+        sig,
+        SIG_BACKTICK,
+    );
+    let scrubbed = scrub_unquoted_paths(scrubbed, sig);
+    let scrubbed = scrub_long_runs(scrubbed);
+
+    if scrubbed.len() <= max_chars {
+        return ScrubbedFeedback {
+            text: scrubbed.into_owned(),
+            cut: truncated_by_window,
+        };
     }
 
-    ScrubbedFeedback {
-        text: capped,
-        cut: next.is_some() || total_chars > max_chars,
+    if let Some((byte_idx, _)) = scrubbed.char_indices().nth(max_chars) {
+        let capped = match scrubbed {
+            Cow::Borrowed(s) => s[..byte_idx].to_owned(),
+            Cow::Owned(mut s) => {
+                s.truncate(byte_idx);
+                s
+            }
+        };
+        ScrubbedFeedback {
+            text: capped,
+            cut: true,
+        }
+    } else {
+        ScrubbedFeedback {
+            text: scrubbed.into_owned(),
+            cut: truncated_by_window,
+        }
     }
 }
 
@@ -535,6 +735,50 @@ mod tests {
                 text: "b\n".repeat(500),
                 cut: true,
             }
+        );
+    }
+
+    #[test]
+    fn fast_paths_preserve_clean_multiline_and_boundary_cases() {
+        // Clean ASCII fast path (no signals, fits within max_chars).
+        let clean = "Worker completed step 4 of 6 with exit code 0 in 142ms";
+        assert_eq!(
+            scrub_feedback_text(clean, &[], FEEDBACK_TEXT_MAX_CHARS),
+            ScrubbedFeedback {
+                text: clean.to_owned(),
+                cut: false,
+            }
+        );
+
+        // Multi-line unquoted path appearing after multiple clean lines.
+        let multi = "line one clean\nline two clean\nopened /tmp/a/b.log\nline four clean";
+        assert_eq!(
+            scrub_feedback(multi, &[]),
+            "line one clean\nline two clean\nopened [redacted]\nline four clean"
+        );
+
+        // 31-char random-looking run stays; 32-char random run is redacted.
+        let run31 = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1v";
+        assert_eq!(run31.len(), LONG_RUN_MIN_LEN - 1);
+        assert_eq!(scrub_feedback(run31, &[]), run31);
+        let run32 = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW";
+        assert_eq!(run32.len(), LONG_RUN_MIN_LEN);
+        assert_eq!(scrub_feedback(run32, &[]), REDACTED);
+
+        // Multibyte UTF-8 whose byte len exceeds max_chars but char count does not.
+        let utf8 = "\u{1F600}".repeat(10);
+        assert_eq!(
+            scrub_feedback_text(&utf8, &[], 10),
+            ScrubbedFeedback {
+                text: utf8,
+                cut: false,
+            }
+        );
+
+        // Deduplicated multiline sensitive values.
+        assert_eq!(
+            scrub_feedback("alpha beta alpha", &["alpha\nbeta", "alpha", "  "]),
+            "[redacted] [redacted] [redacted]"
         );
     }
 }
