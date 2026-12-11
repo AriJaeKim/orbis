@@ -22807,6 +22807,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       state.delegation.lastActiveMode = nextMode;
     }
     savePass3State();
+    try {
+      localStorage.setItem("fw_orch_delegate_mode_v1", nextMode);
+      if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
+        window.__fwPromptRouting.delegateMode = nextMode;
+      }
+    } catch (_) {}
     renderDelegation();
     renderOverviewStatus();
     renderUnderTheHoodCard();
@@ -22841,6 +22847,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     state.delegation.maxStreams = valid;
     savePass3State();
+    try {
+      localStorage.setItem("fw_orch_delegate_mode_v1", nextMode);
+      if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
+        window.__fwPromptRouting.delegateMode = nextMode;
+      }
+    } catch (_) {}
     renderDelegation();
     renderOverviewStatus();
     if (!silent) {
@@ -22852,6 +22864,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const next = normalizeAgentCount(countVal);
     state.delegation.agentCount = next;
     savePass3State();
+    try {
+      localStorage.setItem("fw_orch_delegate_mode_v1", nextMode);
+      if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
+        window.__fwPromptRouting.delegateMode = nextMode;
+      }
+    } catch (_) {}
     renderDelegation();
     renderOverviewStatus();
     if (!silent) {
@@ -35085,12 +35103,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               const am = (r && typeof r.adhocMode === "string")
                 ? r.adhocMode
                 : (localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto");
-              const dm = (r && typeof r.delegateMode === "string")
-                ? r.delegateMode
-                : (localStorage.getItem("fw_orch_delegate_mode_v1") || "full");
-              const ma = (r && (typeof r.maxAgents === "string" || typeof r.maxAgents === "number"))
-                ? String(r.maxAgents)
-                : (localStorage.getItem("fw_orch_delegate_agents_v1") || "unlimited");
+              const stateDel = (typeof state !== "undefined" && state && state.delegation) ? state.delegation : null;
+              const dm = (stateDel && typeof stateDel.mode === "string")
+                ? (stateDel.enabled === false ? "off" : stateDel.mode)
+                : ((r && typeof r.delegateMode === "string")
+                  ? r.delegateMode
+                  : (localStorage.getItem("fw_orch_delegate_mode_v1") || "full"));
+              const ma = (stateDel && (typeof stateDel.maxStreams === "string" || typeof stateDel.maxStreams === "number"))
+                ? String(stateDel.maxStreams)
+                : ((r && (typeof r.maxAgents === "string" || typeof r.maxAgents === "number"))
+                  ? String(r.maxAgents)
+                  : (localStorage.getItem("fw_orch_delegate_agents_v1") || "unlimited"));
               if (pm === "existing" && existingProj.trim()) {
                 extra.project = existingProj.trim();
                 extra.rag_auto_inject = true;

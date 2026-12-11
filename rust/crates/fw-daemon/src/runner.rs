@@ -200,6 +200,9 @@ pub fn build_command_plan(request: &RunRequest) -> Result<CommandPlan, RunnerErr
     build_command_plan_with_effort(request, None)
 }
 
+/// Maximum prompt length passed on argv for `agy` (stays safely under Windows' 32 KiB CreateProcess limit).
+pub const MAX_AGY_ARGV_PROMPT_BYTES: usize = 28 * 1024;
+
 fn build_command_plan_with_effort(
     request: &RunRequest,
     effort: Option<crate::dispatch_eval::EffortLevel>,
@@ -284,6 +287,11 @@ fn build_command_plan_with_effort(
             ("codex".to_owned(), args, Some(request.prompt.clone()))
         }
         AgentProvider::Agy => {
+            if request.prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
+                return Err(RunnerError::InvalidInput(format!(
+                    "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
+                )));
+            }
             let agy_mode = match request.permission_mode {
                 PermissionMode::ReadOnly | PermissionMode::Supervised => "plan",
                 PermissionMode::AutoAcceptEdits => "accept-edits",

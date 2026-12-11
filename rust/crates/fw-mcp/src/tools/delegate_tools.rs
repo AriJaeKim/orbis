@@ -421,9 +421,8 @@ fn load_endpoint_from_local_api(path: &Path) -> Result<DaemonEndpoint, &'static 
         .map_err(|_| "daemon_config_unreadable")?;
     let port_u64 = value
         .get("http_port")
-        .or_else(|| value.get("port"))
         .and_then(Value::as_u64)
-        .ok_or("invalid_http_port")?;
+        .ok_or("daemon_http_disabled")?;
     let port = u16::try_from(port_u64)
         .ok()
         .filter(|&p| p >= MIN_TCP_PORT)
@@ -710,12 +709,25 @@ fn largest_array(value: &mut Value) -> Option<&mut Vec<Value>> {
     }
 }
 
-/// Keep the payload within [`MAX_DELEGATE_MCP_BYTES`]: drop trailing list items first, then the body.
+/// Keep the payload within [`MAX_DELEGATE_MCP_BYTES`]: drop `command_plan` / trailing list items first, then the body.
 fn bound_payload(mut payload: Value) -> Value {
     if serialized_len(&payload) <= MAX_DELEGATE_MCP_BYTES {
         return payload;
     }
     let body_key = if payload.get("result").is_some() { "result" } else { "error" };
+    let dropped_plan = payload
+        .get_mut(body_key)
+        .and_then(Value::as_object_mut)
+        .and_then(|obj| obj.remove("command_plan"))
+        .is_some();
+    if dropped_plan {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("truncated".to_owned(), Value::Bool(true));
+        }
+        if serialized_len(&payload) <= MAX_DELEGATE_MCP_BYTES {
+            return payload;
+        }
+    }
     if let Some(body) = payload.get_mut(body_key) {
         while serialized_len(body) > MAX_DELEGATE_MCP_BYTES {
             match largest_array(body) {
