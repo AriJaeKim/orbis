@@ -242,10 +242,45 @@ pub trait ProviderTestBackend: Send + Sync {
 /// Default zero-dependency local provider prober.
 ///
 /// Checks allowlisted local TCP ports for `bonsai` (`127.0.0.1:8089`) and `ollama`
-/// (`127.0.0.1:11434`), and checks CLI executable / env-var presence (never values) for
-/// `claude`, `codex`, and `gemini`.
+/// (`127.0.0.1:11434`). For `claude`, `codex`, and `gemini` it checks the CLI
+/// executable, then CLI OAuth sign-in (the same rule `/v1/providers/auth` applies to
+/// the provider registry in `skill_dir`), then API-key env-var presence (never values).
 #[derive(Debug, Default, Clone)]
-pub struct LocalProviderTester;
+pub struct LocalProviderTester {
+    skill_dir: Option<PathBuf>,
+}
+
+impl LocalProviderTester {
+    /// Prober that reads CLI OAuth readiness from the provider registry in `skill_dir`.
+    pub fn with_skill_dir(skill_dir: Option<PathBuf>) -> Self {
+        Self { skill_dir }
+    }
+
+    fn probe_cli(
+        &self,
+        provider: &str,
+        binaries: &[&str],
+        env_var: &str,
+        started: Instant,
+    ) -> ProviderTestResult {
+        let installed = binaries.iter().any(|bin| find_on_path(bin));
+        let oauth_ready = installed
+            && self
+                .skill_dir
+                .as_deref()
+                .is_some_and(|dir| crate::http::provider_cli_oauth_ready(dir, provider));
+        let env_set = std::env::var_os(env_var).is_some_and(|v| !v.is_empty());
+        probe_cli_presence(
+            provider,
+            CliAuthEvidence {
+                installed,
+                oauth_ready,
+                env_set,
+            },
+            started,
+        )
+    }
+}
 
 impl ProviderTestBackend for LocalProviderTester {
     fn test_provider(&self, provider: &str) -> ProviderTestResult {
@@ -253,14 +288,9 @@ impl ProviderTestBackend for LocalProviderTester {
         match provider {
             "bonsai" => probe_loopback_port("bonsai", DEFAULT_BONSAI_PORT, started),
             "ollama" => probe_loopback_port("ollama", DEFAULT_OLLAMA_PORT, started),
-            "claude" => probe_cli_presence("claude", &["claude"], "ANTHROPIC_API_KEY", started),
-            "codex" => probe_cli_presence("codex", &["codex"], "OPENAI_API_KEY", started),
-            "gemini" => probe_cli_presence(
-                "gemini",
-                &["gemini", "agy"],
-                "GEMINI_API_KEY",
-                started,
-            ),
+            "claude" => self.probe_cli("claude", &["claude"], "ANTHROPIC_API_KEY", started),
+            "codex" => self.probe_cli("codex", &["codex"], "OPENAI_API_KEY", started),
+            "gemini" => self.probe_cli("gemini", &["gemini", "agy"], "GEMINI_API_KEY", started),
             other => ProviderTestResult {
                 ok: false,
                 provider: other.to_owned(),
@@ -293,15 +323,27 @@ fn probe_loopback_port(provider: &str, port: u16, started: Instant) -> ProviderT
     }
 }
 
+/// What the local prober found for one CLI provider.
+#[derive(Debug, Clone, Copy)]
+struct CliAuthEvidence {
+    installed: bool,
+    oauth_ready: bool,
+    env_set: bool,
+}
+
 fn probe_cli_presence(
     provider: &str,
-    binaries: &[&str],
-    env_var: &str,
+    evidence: CliAuthEvidence,
     started: Instant,
 ) -> ProviderTestResult {
-    let installed = binaries.iter().any(|bin| find_on_path(bin));
-    let env_set = std::env::var_os(env_var).is_some_and(|v| !v.is_empty());
-    let (ok, status, message) = if installed && env_set {
+    let CliAuthEvidence {
+        installed,
+        oauth_ready,
+        env_set,
+    } = evidence;
+    let (ok, status, message) = if installed && oauth_ready {
+        (true, "connected", "CLI OAuth sign-in detected.")
+    } else if installed && env_set {
         (true, "connected", "Local authentication setup detected.")
     } else if installed {
         (
@@ -4493,7 +4535,11 @@ struct ProviderTestRequest {
 }
 
 /// Handle `POST /v1/providers/test` and `/api/providers/test`.
-pub(crate) fn respond_provider_test(head: &Head<'_>, live: Option<&LiveServices>) -> Response {
+pub(crate) fn respond_provider_test(
+    head: &Head<'_>,
+    live: Option<&LiveServices>,
+    skill_dir: Option<&Path>,
+) -> Response {
     if head.query.is_some() {
         return error(400, "unexpected_query");
     }
@@ -4517,7 +4563,8 @@ pub(crate) fn respond_provider_test(head: &Head<'_>, live: Option<&LiveServices>
     }
     let result = match live.and_then(|s| s.provider_tester.as_ref()) {
         Some(tester) => tester.test_provider(&provider),
-        None => LocalProviderTester.test_provider(&provider),
+        None => LocalProviderTester::with_skill_dir(skill_dir.map(Path::to_path_buf))
+            .test_provider(&provider),
     };
     json_response(200, &json!(result))
 }
@@ -4551,6 +4598,7 @@ fn provider_script_next_hint(provider: &str, status: &str) -> Option<&'static st
 pub(crate) fn respond_provider_script(
     head: &Head<'_>,
     live: Option<&LiveServices>,
+    skill_dir: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Response {
     if head.query.is_some() {
@@ -4576,7 +4624,8 @@ pub(crate) fn respond_provider_script(
     }
     let result = match live.and_then(|s| s.provider_tester.as_ref()) {
         Some(tester) => tester.test_provider(&provider),
-        None => LocalProviderTester.test_provider(&provider),
+        None => LocalProviderTester::with_skill_dir(skill_dir.map(Path::to_path_buf))
+            .test_provider(&provider),
     };
     let step = json!({
         "name": "Probe provider",
@@ -4789,6 +4838,31 @@ mod tests {
                 message: "stubbed".to_owned(),
             }
         }
+    }
+
+    #[test]
+    fn probe_cli_presence_reports_cli_oauth_as_connected_without_api_key() {
+        let evidence = |installed, oauth_ready, env_set| CliAuthEvidence {
+            installed,
+            oauth_ready,
+            env_set,
+        };
+        let oauth = probe_cli_presence("claude", evidence(true, true, false), Instant::now());
+        assert!(oauth.ok);
+        assert_eq!(oauth.status, "connected");
+        assert_eq!(oauth.message, "CLI OAuth sign-in detected.");
+
+        let key = probe_cli_presence("codex", evidence(true, false, true), Instant::now());
+        assert!(key.ok, "API key env var stays a fallback");
+        assert_eq!(key.status, "connected");
+
+        let neither = probe_cli_presence("gemini", evidence(true, false, false), Instant::now());
+        assert!(!neither.ok);
+        assert_eq!(neither.status, "auth_required");
+
+        let missing = probe_cli_presence("claude", evidence(false, false, true), Instant::now());
+        assert!(!missing.ok);
+        assert_eq!(missing.status, "not_installed");
     }
 
     struct StubRag;

@@ -105,8 +105,14 @@ struct WebLoadFailure: Equatable {
 
 @MainActor
 final class WebViewController: ObservableObject {
+    /// Script message channel the web UI posts `{settingsOpen: Bool}` to.
+    static let chromeMessageName = "fwChrome"
+    private static let settingsOpenKey = "settingsOpen"
+
     @Published var isLoading = false
     @Published var loadFailure: WebLoadFailure?
+    /// True while the web Settings sheet is open, so the native gear can step aside.
+    @Published private(set) var webSettingsOpen = false
 
     fileprivate weak var webView: WKWebView?
     fileprivate var trustedOriginURL: URL?
@@ -139,9 +145,19 @@ final class WebViewController: ObservableObject {
         }
     }
 
+    fileprivate func applyChromeMessage(_ body: Any) {
+        guard let fields = body as? [String: Any],
+              let open = fields[Self.settingsOpenKey] as? Bool else {
+            return
+        }
+        webSettingsOpen = open
+    }
+
     fileprivate func markNavigationStarted() -> Int {
         currentNavigationID += 1
         isLoading = true
+        // A new page starts with its Settings sheet closed.
+        webSettingsOpen = false
         return currentNavigationID
     }
 
@@ -180,6 +196,24 @@ final class WebViewController: ObservableObject {
     }
 }
 
+/// WKUserContentController retains its handlers strongly; this proxy holds the coordinator
+/// weakly so the web view and coordinator do not keep each other alive.
+@MainActor
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 struct WebView: UIViewRepresentable {
     @ObservedObject var controller: WebViewController
     let initialURL: URL?
@@ -192,6 +226,10 @@ struct WebView: UIViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.userContentController.add(
+            WeakScriptMessageHandler(target: context.coordinator),
+            name: WebViewController.chromeMessageName
+        )
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
@@ -211,13 +249,33 @@ struct WebView: UIViewRepresentable {
         uiView.scrollView.backgroundColor = FleetWatchTheme.canvasUIColor
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(
+            forName: WebViewController.chromeMessageName
+        )
+    }
+
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let controller: WebViewController
         private var activeNavigationID: Int = 0
 
         init(controller: WebViewController) {
             self.controller = controller
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            guard message.name == WebViewController.chromeMessageName,
+                  message.frameInfo.isMainFrame,
+                  let trusted = controller.trustedOriginURL,
+                  let origin = message.frameInfo.request.url,
+                  ServerURLValidator.isSameOrigin(trusted, origin) else {
+                return
+            }
+            controller.applyChromeMessage(message.body)
         }
 
         func webView(

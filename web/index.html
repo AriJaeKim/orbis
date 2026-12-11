@@ -34051,7 +34051,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
+    // Guards the window before liveRunning is set (the thread-creation await), where a
+    // second Send tap would dispatch the same prompt twice and duplicate the error bubble.
+    let liveDispatchInFlight = false;
     async function dispatchLiveOrchPrompt(message, opts) {
+      if (liveDispatchInFlight) return { ok: false, duplicate: true };
+      liveDispatchInFlight = true;
+      try {
+        return await runLiveOrchPrompt(message, opts);
+      } finally {
+        liveDispatchInFlight = false;
+      }
+    }
+    async function runLiveOrchPrompt(message, opts) {
       let promptText = String(message || "").trim();
       if (!(opts && opts.skipNlRoute) && typeof window.__fwHandleNlModelRoute === "function") {
         const routed = window.__fwHandleNlModelRoute(promptText);
@@ -34171,7 +34183,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     window.__fwOrchAddEntry = addEntry;
     window.__fwOrchDispatchPrompt = dispatchLiveOrchPrompt;
-    window.__fwOrchIsRunning = () => Boolean(liveRunning || demoRunning);
+    window.__fwOrchIsRunning = () => Boolean(liveRunning || demoRunning || liveDispatchInFlight);
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -35143,7 +35155,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             if (!s || s === "Auto" || s === "Default") return "";
             return /\s/.test(s) ? "" : s;
           })(),
-          resolved_model: sel.resolvedModel || "",
+          // resolved_model may be a display label ("Claude Sonnet 5.5"); only send model ids.
+          resolved_model: (() => {
+            const s = String(sel.resolvedModel || "").trim();
+            return /\s/.test(s) ? "" : s;
+          })(),
           effort: sel.effort && sel.effort !== "Auto" ? sel.effort : (sel.routed ? sel.resolvedEffort : "Auto"),
           mode: (document.documentElement.getAttribute("data-mode") || "default").trim(),
           env,
@@ -72674,11 +72690,17 @@ html, body {
     if (typeof window.showToast === "function") window.showToast(msg);
   }
 
+  const WAVE_API_TIMEOUT_MS = 8000;
+  // Startup hydration fires many requests at once; over Tailscale a GET can time out or drop
+  // (status 0), which left Settings stuck on "HTTP offline" because loads ran only once.
+  const WAVE_API_TRANSIENT_RETRIES = 2;
+  const WAVE_API_RETRY_BASE_MS = 750;
+
   async function apiJson(url, opts) {
     try {
       const req = Object.assign({ cache: "no-store", credentials: "same-origin" }, opts || {});
       if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" && !req.signal) {
-        req.signal = AbortSignal.timeout(8000);
+        req.signal = AbortSignal.timeout(WAVE_API_TIMEOUT_MS);
       }
       const res = await fetch(url, req);
       const text = await res.text();
@@ -72688,6 +72710,16 @@ html, body {
     } catch (err) {
       return { ok: false, status: 0, error: String(err && err.message ? err.message : err) };
     }
+  }
+
+  // GET that retries transport failures (status 0) with linear backoff; HTTP errors return as-is.
+  async function apiJsonLive(url) {
+    let res = await apiJson(url);
+    for (let attempt = 1; res.status === 0 && attempt <= WAVE_API_TRANSIENT_RETRIES; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, WAVE_API_RETRY_BASE_MS * attempt));
+      res = await apiJson(url);
+    }
+    return res;
   }
 
   function setStatus(el, msg, tone) {
@@ -73128,8 +73160,16 @@ html, body {
     if (engRagCustomUrl) engRagCustomUrl.hidden = !showCustom;
   }
 
-  async function loadRagEngine() {
-    const res = await apiJson("/v1/rag/engine");
+  var ragEngineLive = false;
+  var ragEngineLoad = null;
+  function loadRagEngine() {
+    if (!ragEngineLoad) ragEngineLoad = fetchRagEngine().finally(() => { ragEngineLoad = null; });
+    return ragEngineLoad;
+  }
+
+  async function fetchRagEngine() {
+    const res = await apiJsonLive("/v1/rag/engine");
+    ragEngineLive = !!res.ok;
     if (res.ok && res.data && typeof res.data === "object") {
       const eng = res.data.engine || res.data.active_engine || res.data.type || null;
       activeRagEngine = eng ? String(eng) : null;
@@ -74361,11 +74401,19 @@ html, body {
     }
   }
 
-  async function loadLoopsCatalog() {
+  var loopsCatalogLive = false;
+  var loopsCatalogLoad = null;
+  function loadLoopsCatalog() {
+    if (!loopsCatalogLoad) loopsCatalogLoad = fetchLoopsCatalog().finally(() => { loopsCatalogLoad = null; });
+    return loopsCatalogLoad;
+  }
+
+  async function fetchLoopsCatalog() {
     const [res, schedRes] = await Promise.all([
-      apiJson("/v1/loops/catalog"),
-      apiJson("/v1/schedules")
+      apiJsonLive("/v1/loops/catalog"),
+      apiJsonLive("/v1/schedules")
     ]);
+    loopsCatalogLive = !!res.ok;
 
     nativeSchedulesById = {};
     if (schedRes.ok && schedRes.data) {
@@ -74906,6 +74954,29 @@ html, body {
     });
     mo.observe(fleetRoot, { childList: true, subtree: true });
   }
+
+  // Reload Settings data that failed to load live whenever the sheet opens or the network
+  // returns, and tell the iOS shell so it hides its native gear, which otherwise sits on top
+  // of the sheet's Close button (web z-index cannot reach a native view).
+  function reloadOfflineSettingsData() {
+    if (!ragEngineLive) loadRagEngine();
+    if (!loopsCatalogLive) loadLoopsCatalog();
+  }
+  const settingsSheetBackdrop = document.getElementById("settingsBackdrop");
+  if (settingsSheetBackdrop && typeof window.MutationObserver === "function") {
+    let settingsSheetOpen = settingsSheetBackdrop.classList.contains("is-open");
+    new MutationObserver(() => {
+      const open = settingsSheetBackdrop.classList.contains("is-open");
+      if (open === settingsSheetOpen) return;
+      settingsSheetOpen = open;
+      if (open) reloadOfflineSettingsData();
+      const nativeChrome = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.fwChrome;
+      if (nativeChrome) {
+        try { nativeChrome.postMessage({ settingsOpen: open }); } catch (_) { /* native shell gone */ }
+      }
+    }).observe(settingsSheetBackdrop, { attributes: true, attributeFilter: ["class"] });
+  }
+  window.addEventListener("online", reloadOfflineSettingsData);
 
   // Initial hydration
   loadCustomProviders();

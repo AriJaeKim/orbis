@@ -483,6 +483,72 @@ fn write_json_object(path: &std::path::Path, object: &Map<String, Value>) -> io:
     crate::storage::atomic(path, &bytes, None)
 }
 
+/// Registry id that backs a provider-test id (the UI's `gemini` is the
+/// `antigravity` registry entry).
+fn registry_provider_id(provider: &str) -> &str {
+    match provider {
+        "gemini" => "antigravity",
+        other => other,
+    }
+}
+
+/// Whether the CLI that serves a subscription provider is on `PATH`.
+/// Providers without a known CLI are treated as installed.
+pub(crate) fn provider_cli_installed(id: &str) -> bool {
+    let candidates: &[&str] = match id {
+        "claude" => &["claude", "claude.exe", "claude.cmd"],
+        "codex" => &["codex", "codex.exe", "codex.cmd"],
+        "antigravity" | "gemini" => &[
+            "agy",
+            "agy.exe",
+            "agy.cmd",
+            "gemini",
+            "gemini.exe",
+            "gemini.cmd",
+        ],
+        _ => return true,
+    };
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for bin in candidates {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// CLI OAuth readiness rule shared by `/v1/providers/auth` and
+/// `/v1/providers/test`: an enabled `subscription` provider whose CLI is installed.
+fn subscription_auth_ready(p: &fw_core::providers::Provider, installed: bool) -> bool {
+    p.auth_mode == "subscription" && p.enabled && installed
+}
+
+/// Whether `provider` (a provider-test id) is authenticated through its CLI's
+/// OAuth subscription, judged exactly as `/v1/providers/auth` judges it.
+pub(crate) fn provider_cli_oauth_ready(skill_dir: &std::path::Path, provider: &str) -> bool {
+    provider_cli_oauth_ready_with(skill_dir, provider, provider_cli_installed)
+}
+
+fn provider_cli_oauth_ready_with(
+    skill_dir: &std::path::Path,
+    provider: &str,
+    cli_installed: impl Fn(&str) -> bool,
+) -> bool {
+    let registry_id = registry_provider_id(provider);
+    let registry = fw_core::providers::inspect(
+        fw_core::providers::Source::SkillDir(skill_dir),
+        |name| std::env::var_os(name).is_some(),
+    );
+    registry.providers.iter().any(|(id, p)| {
+        (id == registry_id || id == provider)
+            && subscription_auth_ready(p, cli_installed(id))
+    })
+}
+
 fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions>) -> Response {
     let Some(rw) = rw else {
         return error(503, "endpoint_unavailable");
@@ -584,25 +650,6 @@ fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions
                 )
                 .is_ok()
             }
-            fn provider_cli_installed(id: &str) -> bool {
-                let candidates: &[&str] = match id {
-                    "claude" => &["claude", "claude.exe", "claude.cmd"],
-                    "codex" => &["codex", "codex.exe", "codex.cmd"],
-                    "antigravity" | "gemini" => &["agy", "agy.exe", "agy.cmd", "gemini", "gemini.exe", "gemini.cmd"],
-                    _ => return true,
-                };
-                let Some(path_var) = std::env::var_os("PATH") else {
-                    return false;
-                };
-                for dir in std::env::split_paths(&path_var) {
-                    for bin in candidates {
-                        if dir.join(bin).is_file() {
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
             let registry = fw_core::providers::inspect(
                 fw_core::providers::Source::SkillDir(&rw.skill_dir),
                 |name| std::env::var_os(name).is_some(),
@@ -625,7 +672,7 @@ fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions
                 let auth_ready = match p.auth_mode.as_str() {
                     "none" => true,
                     "local" => local_up,
-                    "subscription" => p.enabled && installed,
+                    "subscription" => subscription_auth_ready(&p, installed),
                     "api_key" => p.api_key_present,
                     _ => p.unmetered || p.api_key_present,
                 };
@@ -5643,11 +5690,20 @@ fn respond_preflighted(
     if res == Resource::FleetPeers {
         return crate::live_routes::respond_fleet_peers(head, toggles, live_services);
     }
-    if res == Resource::ProvidersTest {
-        return crate::live_routes::respond_provider_test(head, live_services);
-    }
-    if res == Resource::ProvidersScript {
-        return crate::live_routes::respond_provider_script(head, live_services, now);
+    if matches!(res, Resource::ProvidersTest | Resource::ProvidersScript) {
+        let effective_skill_dir = rw
+            .map(|r| r.skill_dir.as_path())
+            .or_else(|| live_services.and_then(|s| s.skill_dir.as_deref()));
+        return if res == Resource::ProvidersTest {
+            crate::live_routes::respond_provider_test(head, live_services, effective_skill_dir)
+        } else {
+            crate::live_routes::respond_provider_script(
+                head,
+                live_services,
+                effective_skill_dir,
+                now,
+            )
+        };
     }
     if res == Resource::RagContents {
         return crate::live_routes::respond_rag_contents(head, live_services);
@@ -11388,6 +11444,58 @@ mod tests {
             "Content-Length: {}",
             text.split_once("\r\n\r\n").unwrap().1.len()
         )));
+    }
+
+    #[test]
+    fn provider_cli_oauth_ready_matches_provider_auth_subscription_rule() {
+        let d = crate::storage::tests::temp_root("fw-provider-oauth-ready");
+        let skill = d.join("skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("config.json"),
+            serde_json::to_vec_pretty(&json!({
+                "providers": {
+                    "claude": {
+                        "schema_version": 1,
+                        "enabled": true,
+                        "auth_mode": "subscription",
+                        "protocol": "anthropic"
+                    },
+                    "antigravity": {
+                        "schema_version": 1,
+                        "enabled": true,
+                        "auth_mode": "subscription",
+                        "protocol": "gemini"
+                    },
+                    "codex": {
+                        "schema_version": 1,
+                        "enabled": false,
+                        "auth_mode": "subscription",
+                        "protocol": "openai"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let installed = |_: &str| true;
+        assert!(provider_cli_oauth_ready_with(&skill, "claude", installed));
+        assert!(
+            provider_cli_oauth_ready_with(&skill, "gemini", installed),
+            "UI gemini maps to the antigravity registry entry"
+        );
+        assert!(
+            !provider_cli_oauth_ready_with(&skill, "codex", installed),
+            "disabled subscription is not signed in"
+        );
+        assert!(
+            !provider_cli_oauth_ready_with(&skill, "claude", |_: &str| false),
+            "subscription without its CLI is not signed in"
+        );
+        assert!(
+            !provider_cli_oauth_ready_with(&d.join("missing"), "claude", installed),
+            "no registry means no CLI OAuth evidence"
+        );
     }
 
     #[test]

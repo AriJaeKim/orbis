@@ -8233,7 +8233,10 @@ pub fn respond_api_prompt_with_all_stores(
             if is_forbidden_model(raw) {
                 return error(400, "forbidden_model");
             }
-            Some(raw.to_owned())
+            // `resolved_model` is a UI display hint (e.g. "Claude Sonnet 5.5"); only a
+            // dispatchable model id may become the requested model, otherwise the CLI
+            // model check rejects the whole prompt as `invalid_request`.
+            validate_model(raw).is_ok().then(|| raw.to_owned())
         }
         None => None,
     };
@@ -14862,6 +14865,51 @@ All checks passed."));
             );
         }
         assert_ne!(calls.last().unwrap().0, "claude", "missing CLI must be skipped: {calls:?}");
+    }
+
+    #[test]
+    fn post_api_prompt_ignores_display_label_resolved_model_in_auto() {
+        // Mobile Auto composer sends the routed model's display label; it must not be
+        // dispatched as a model id (the CLI model check would reject it as invalid_request).
+        for label in ["Claude Sonnet 5.5", "Bonsai 2.5 27B (Local)"] {
+            assert!(validate_model(label).is_err(), "{label}");
+            let exec = Arc::new(ModelRecordingExecutor {
+                calls: Mutex::new(Vec::new()),
+                missing: Vec::new(),
+            });
+            let cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
+            let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
+            let providers = json!({
+                "claude": { "enabled": true },
+                "codex": { "enabled": true },
+                "antigravity": { "enabled": true },
+                "bonsai": { "enabled": false }
+            });
+            let snap = Snapshot {
+                status: &status,
+                providers: &providers,
+            };
+            let payload = serde_json::to_vec(&json!({
+                "prompt": "Mobilize all work",
+                "provider": "auto",
+                "model": "",
+                "resolved_model": label,
+                "mode": "power"
+            }))
+            .unwrap();
+            let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+            let body = parse_json_body(&resp);
+            assert_ne!(body["error"]["code"], "invalid_request", "{label}: {body}");
+            assert_ne!(body["error"]["code"], "invalid_model", "{label}: {body}");
+            let calls = exec.calls.lock().unwrap();
+            assert!(!calls.is_empty(), "{label}");
+            for (provider, model) in calls.iter() {
+                assert!(
+                    model.as_deref().is_none_or(|m| validate_model(m).is_ok()),
+                    "{label}: {provider} got {model:?}"
+                );
+            }
+        }
     }
 
     #[test]
