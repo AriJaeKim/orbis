@@ -26,8 +26,10 @@ pub const CONTINUATION_MESSAGE_PREFIX: &str = "message:restart-continuation:";
 /// Prefix of the deterministic command id used for a continuation dispatch.
 pub const CONTINUATION_COMMAND_PREFIX: &str = "command:restart-continuation:";
 
+use serde::{Deserialize, Serialize};
+
 /// Lifecycle status of a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunStatus {
     Queued,
     Starting,
@@ -40,7 +42,7 @@ pub enum RunStatus {
 }
 
 /// Status of a provider turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnStatus {
     Running,
     Completed,
@@ -49,7 +51,7 @@ pub enum TurnStatus {
 }
 
 /// One run of a thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
     pub status: RunStatus,
@@ -88,6 +90,9 @@ pub struct ThreadState {
 /// Live evidence gathered from the provider records for the latest run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveEvidence {
+    /// A durable, thread-owned checkpoint is available for manual continuation.
+    /// This permits recording a continuation without reconnecting to a provider.
+    pub recorded_checkpoint: bool,
     /// Thread and run agree on the provider instance.
     pub provider_instance_matches: bool,
     /// A strong native thread reference owned by this thread (not a node) exists and is open.
@@ -154,7 +159,7 @@ pub enum FailReason {
 }
 
 /// A planned continuation, keyed by the source run so it is idempotent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContinuationPlan {
     /// Thread the continuation runs in; a delegated child resumes in its own thread.
     pub thread_id: String,
@@ -247,6 +252,9 @@ fn run_is_resumable(
     prepared: bool,
     settled: bool,
 ) -> bool {
+    if live.recorded_checkpoint && !settled {
+        return true;
+    }
     let live_turn_required = !prepared && !settled;
     if !live.provider_instance_matches
         || !live.provider_thread_resumable
@@ -270,7 +278,7 @@ pub fn decide(input: &RestartInput, now_ms: i64) -> Decision {
     };
     let prepared = source.status == RunStatus::Starting && source.restart_continuation_of.is_some();
     let settled = matches!(source.status, RunStatus::Completed | RunStatus::Waiting);
-    if source.status != RunStatus::Running && !prepared && !settled {
+    if !matches!(source.status, RunStatus::Running | RunStatus::Interrupted) && !prepared && !settled {
         return Decision::Skip(SkipReason::NotInterrupted);
     }
     if continuation_blocked(&input.thread, &input.live, source, now_ms, settled) {

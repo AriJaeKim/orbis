@@ -1490,6 +1490,9 @@ where
     let mut pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>> = None;
     let sessions = if http.is_some() {
         let store = ThreadStore::open(dir).map_err(|e| invalid(e.to_string()))?;
+        if let Err(error) = store.reconcile_interrupted_runs(Utc::now()) {
+            eprintln!("warning: interrupted run recovery failed: {error}");
+        }
         let mut sessions = SessionService::with_optional_runner(store, runner);
         sessions.delegate_logs_enabled = options.delegate_logs_enabled;
         sessions.verify_endpoint_enabled = options.verify_endpoint_enabled;

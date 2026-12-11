@@ -351,17 +351,17 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
     assert_eq!(status, 200);
     assert_eq!(d1_after["delegate"]["state"], "completed");
 
-    // Cancelling the previously-working delegate after restart still transitions cleanly.
-    let (status, d2_cancelled) = http_exchange(
+    // An interrupted delegate without a checkpoint is terminal after startup recovery.
+    let (status, d2_after) = http_exchange(
         port2,
-        "POST",
-        &format!("/v1/delegates/{del2_id}/cancel"),
+        "GET",
+        &format!("/v1/delegates/{del2_id}"),
         &bearer2,
-        br#"{"reason":"aborted after restart"}"#,
+        b"",
     );
-    assert_eq!(status, 200, "{d2_cancelled}");
-    assert_eq!(d2_cancelled["delegate"]["state"], "cancelled");
-    assert_eq!(d2_cancelled["delegate"]["summary"], "aborted after restart");
+    assert_eq!(status, 200, "{d2_after}");
+    assert_eq!(d2_after["delegate"]["state"], "failed");
+    assert!(d2_after["delegate"]["restart_continuation"].is_null());
 
     let policy = json!({
         "auto_compact_enabled": true,

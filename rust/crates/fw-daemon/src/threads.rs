@@ -11,6 +11,8 @@ use crate::{
     context_policy::ContextPolicy,
     storage::{atomic, ensure_dir_no_reparse, nonce, read, verify_dir_no_reparse},
 };
+mod restart;
+
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
@@ -218,6 +220,10 @@ struct ThreadPreferences {
     pinned: bool,
     starred: bool,
     archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    settled_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snoozed_until_ms: Option<i64>,
 }
 
 /// Audit of a clear, persisted in two-phase, audit-first order with the replacement message.
@@ -243,6 +249,8 @@ pub struct DelegateRun {
     #[serde(default)]
     pub summary: Option<String>,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_continuation: Option<crate::restart_continuation::ContinuationPlan>,
 }
 
 /// Bounded tail page of a thread loaded via reverse-EOF chunked seeking (`#48522`, `#48472`, `#48483`).
@@ -1289,6 +1297,7 @@ pub struct ThreadStore {
     #[cfg(test)]
     fail_metadata_write: bool,
     clear_events_dir: PathBuf,
+    restart_runs_dir: PathBuf,
     context_policy_path: PathBuf,
 }
 
@@ -1314,6 +1323,7 @@ impl ThreadStore {
             #[cfg(test)]
             fail_metadata_write: false,
             clear_events_dir,
+            restart_runs_dir: sessions.join("restart-runs"),
             context_policy_path: sessions.join("context-policy.json"),
         };
         store.ensure_main_console()?;
@@ -1907,6 +1917,16 @@ impl ThreadStore {
         input: NewThread,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
+        let _guard = self.thread_lock()?;
+        self.create_thread_locked(input, None, now)
+    }
+
+    fn create_thread_locked(
+        &self,
+        input: NewThread,
+        role: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, StoreError> {
         let id = match input.id {
             Some(id) => {
                 validate_id(&id)?;
@@ -1915,7 +1935,6 @@ impl ThreadStore {
             None => generate_id("thr")?,
         };
         let path = self.thread_path(&id)?;
-        let _guard = self.thread_lock()?;
         if crate::storage::regular_exists_no_follow(&path)? {
             return Err(StoreError::AlreadyExists(format!("thread {id}")));
         }
@@ -1949,7 +1968,7 @@ impl ThreadStore {
             messages: Vec::new(),
             clear_events: Vec::new(),
             project_id: input.project_id,
-            role: None,
+            role,
             pinned: false,
             starred: false,
             archived: false,
@@ -2787,6 +2806,7 @@ impl ThreadStore {
             model: input.model,
             worktree,
             state: DelegateState::Starting,
+            restart_continuation: None,
             summary: None,
             updated_at: now.to_rfc3339(),
         };
@@ -5034,6 +5054,7 @@ mod tests {
         const SUB_ELLIPSIS_MAX_CHARS: usize = 2;
 
         let make_delegate = |state: DelegateState, summary: Option<String>| DelegateRun {
+            restart_continuation: None,
             id: "del_preview_test".into(),
             parent_thread_id: "thr_parent".into(),
             provider: "claude".into(),
@@ -5060,7 +5081,7 @@ mod tests {
         );
 
         // 2. Cancelled delegate with multi-byte UTF-8 summary compacts cleanly without splitting chars.
-        let utf8_summary = "日本語テスト🚀—".repeat(80);
+        let utf8_summary = "æ—¥æœ¬èªžãƒ†ã‚¹ãƒˆðŸš€â€”".repeat(80);
         let cancelled_utf8 = make_delegate(DelegateState::Cancelled, Some(utf8_summary));
         let compacted_utf8 =
             compact_settled_delegate_preview(&cancelled_utf8, SETTLED_PREVIEW_MAX_CHARS);
