@@ -167,6 +167,44 @@ pub const MAX_TRACE_ITEM_META_CHARS: usize = 160;
 /// Bound the amount of automatic event context added to any one prompt.
 const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
 const MAX_QUEUED_WAKE_NOTICE_BYTES: usize = 256;
+/// Bounded notice budget for combined delegate-batch completion wakes so `timed_out`,
+/// `pending_run_ids`, and per-child states are never truncated away by verbose child summaries.
+const MAX_BATCH_WAKE_NOTICE_BYTES: usize = 1024;
+
+fn format_delegate_batch_wake_notice(payload: &serde_json::Value) -> Option<String> {
+    let group_id = payload.get("batch_group_id")?.as_str()?;
+    let batch_size = payload.get("batch_size")?.as_u64()?;
+    let timed_out = payload.get("timed_out")?.as_bool()?;
+    let unregistered = payload
+        .get("unregistered_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let completed = payload.get("completed").and_then(|v| v.as_array())?;
+    let pending = payload.get("pending_run_ids").and_then(|v| v.as_array())?;
+    let completed_runs: Vec<String> = completed
+        .iter()
+        .map(|entry| {
+            let id = entry
+                .get("run_id")
+                .or_else(|| entry.get("delegate_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let state = entry
+                .get("state")
+                .or_else(|| entry.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            format!("{id}:{state}")
+        })
+        .collect();
+    let pending_ids: Vec<&str> = pending.iter().filter_map(|v| v.as_str()).collect();
+    Some(format!(
+        "group={group_id} timed_out={timed_out} completed={}/{batch_size} pending=[{}] unregistered={unregistered} runs=[{}]",
+        completed.len(),
+        pending_ids.join(","),
+        completed_runs.join(","),
+    ))
+}
 /// Maximum queued mid-turn steer messages retained per thread/prompt target.
 pub const MAX_QUEUED_STEERS: usize = 16;
 /// Maximum byte length of a single mid-turn steer message (4 KiB).
@@ -1633,11 +1671,21 @@ impl PromptSteerQueue {
                     continue;
                 }
                 let wake = &wakes[run.ordinal as usize];
-                let payload = secrets::redact_string(&wake.payload.to_string());
+                let (notice_body, notice_limit) =
+                    if wake.kind == crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH {
+                        let summary = format_delegate_batch_wake_notice(&wake.payload)
+                            .unwrap_or_else(|| wake.payload.to_string());
+                        (secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES)
+                    } else {
+                        (
+                            secrets::redact_string(&wake.payload.to_string()),
+                            MAX_QUEUED_WAKE_NOTICE_BYTES,
+                        )
+                    };
                 prompt.push_str("- Wake event (");
                 prompt.push_str(&wake.kind);
                 prompt.push_str("): ");
-                prompt.push_str(truncate_utf8_bytes(&payload, MAX_QUEUED_WAKE_NOTICE_BYTES));
+                prompt.push_str(truncate_utf8_bytes(&notice_body, notice_limit));
                 prompt.push('\n');
                 applied_wakes.insert(wake.sequence);
             }
@@ -18144,5 +18192,29 @@ mod tests {
         assert!(ctx.len() <= MAX_TRACE_CONTEXT_PREVIEW_BYTES);
         assert_eq!(payload.items.len(), 1);
         assert!(payload.items[0].snippet.chars().count() <= MAX_TRACE_ITEM_SNIPPET_CHARS);
+    }
+
+    #[test]
+    fn delegate_batch_wake_notice_preserves_timeout_and_pending_before_verbose_summaries() {
+        let verbose_summary = "x".repeat(4_096);
+        let payload = serde_json::json!({
+            "batch_group_id": "grp-alpha",
+            "batch_size": 3,
+            "timed_out": true,
+            "completed": [
+                { "run_id": "run-1", "state": "completed", "summary": verbose_summary }
+            ],
+            "pending_run_ids": ["run-2"],
+            "unregistered_count": 1,
+        });
+        let formatted = format_delegate_batch_wake_notice(&payload).expect("batch notice");
+        let truncated = truncate_utf8_bytes(&formatted, MAX_BATCH_WAKE_NOTICE_BYTES);
+        assert!(truncated.contains("group=grp-alpha"));
+        assert!(truncated.contains("timed_out=true"));
+        assert!(truncated.contains("completed=1/3"));
+        assert!(truncated.contains("pending=[run-2]"));
+        assert!(truncated.contains("unregistered=1"));
+        assert!(truncated.contains("runs=[run-1:completed]"));
+        assert!(truncated.len() <= MAX_BATCH_WAKE_NOTICE_BYTES);
     }
 }
