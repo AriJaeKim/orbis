@@ -56,7 +56,9 @@ If you run more than one AI coding tool, you end up juggling tabs, burning throu
 
 ## Set Up Orbis With Any AI Assistant (Copy & Paste Prompt)
 
-> Build or install Orbis for my platform using docs/SETUP.md. Show me the chosen artifact and its checksum or the source build command. Ask before enabling persistent startup, MCP, hooks, or changing client settings. Show the daemon status and explain any missing readings.
+```text
+Build or install Orbis for my platform using docs/SETUP.md. Show me the chosen artifact and its checksum or the source build command. Ask before enabling persistent startup, MCP, hooks, or changing client settings. Show the daemon status and explain any missing readings.
+```
 
 ## Launch the Local GUI
 
