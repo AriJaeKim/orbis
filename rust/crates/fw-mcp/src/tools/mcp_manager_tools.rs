@@ -4,6 +4,7 @@ use super::{
     rag_search::{load_local_api, loopback_request, DaemonError},
     BadArguments, ToolOutput,
 };
+use crate::sources::{read_json_object, resolve_skill_root};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
@@ -12,9 +13,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+const CONFIG_FILE: &str = "config.json";
+const CONFIG_KEY: &str = "mcp_manager";
 const TARGETS: [&str; 4] = ["claude", "claude-settings", "codex", "antigravity"];
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether `mcp_server_update` is explicitly enabled via `mcp_manager.mcp_tool: true` in `config.json`.
+/// Defaults to `false` (opt-in only) so write-capable CLI config mutation is never exposed by default.
+pub fn mcp_tool_enabled(skill_dir: &Path) -> bool {
+    let root = resolve_skill_root(skill_dir);
+    let read = read_json_object(&skill_dir.join(CONFIG_FILE), root.as_deref());
+    let Some(cfg) = read.value.and_then(|v| v.as_object().cloned()) else {
+        return false;
+    };
+    matches!(
+        cfg.get(CONFIG_KEY)
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("mcp_tool")),
+        Some(Value::Bool(true))
+    )
+}
 
 pub fn descriptor() -> Value {
     json!({
