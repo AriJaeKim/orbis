@@ -5488,6 +5488,42 @@ fn route_full(
     response
 }
 
+fn respond_local_llm(
+    action: crate::local_llm::Action,
+    head: &Head<'_>,
+    web_host: Option<&WebHostConfig>,
+    live_services: Option<&crate::live_routes::LiveServices>,
+    token: Option<&BearerToken>,
+) -> Response {
+    if head.query.is_some_and(|q| !q.is_empty()) {
+        return error(400, "unknown_query_parameter");
+    }
+    let Some(web_host) = web_host else {
+        return error(503, "local_llm_unavailable");
+    };
+    let default_dir;
+    let root = if let Some(dir) = live_services.and_then(|s| s.fw_dir.as_deref()) {
+        dir
+    } else {
+        default_dir = crate::web_host_routes::default_fw_dir();
+        let Some(dir) = default_dir.as_deref() else {
+            return error(503, "local_llm_unavailable");
+        };
+        dir
+    };
+    let mut response = web_host.local_llm.respond(action, root, head.body);
+    if action == crate::local_llm::Action::Status
+        && head.method == "GET"
+        && web_host.has_web_ui()
+        && let Some(token) = token.filter(|token| token.authorizes_cookie(head.cookie))
+    {
+        response
+            .headers
+            .push((LOCAL_LLM_BEARER_HEADER, local_llm_browser_bearer(token)));
+    }
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 fn respond_preflighted(
     res: Resource<'_>,
@@ -5692,33 +5728,7 @@ fn respond_preflighted(
         );
     }
     if let Resource::LocalLlm(action) = res {
-        if head.query.is_some_and(|q| !q.is_empty()) {
-            return error(400, "unknown_query_parameter");
-        }
-        let Some(web_host) = web_host else {
-            return error(503, "local_llm_unavailable");
-        };
-        let default_dir;
-        let root = if let Some(dir) = live_services.and_then(|s| s.fw_dir.as_deref()) {
-            dir
-        } else {
-            default_dir = crate::web_host_routes::default_fw_dir();
-            let Some(dir) = default_dir.as_deref() else {
-                return error(503, "local_llm_unavailable");
-            };
-            dir
-        };
-        let mut response = web_host.local_llm.respond(action, root, head.body);
-        if action == crate::local_llm::Action::Status
-            && head.method == "GET"
-            && web_host.has_web_ui()
-            && let Some(token) = token.filter(|token| token.authorizes_cookie(head.cookie))
-        {
-            response
-                .headers
-                .push((LOCAL_LLM_BEARER_HEADER, local_llm_browser_bearer(token)));
-        }
-        return response;
+        return respond_local_llm(action, head, web_host, live_services, token);
     }
     if matches!(res, Resource::Attachments | Resource::Transcribe) {
         return crate::attachments_routes::respond(
@@ -6304,6 +6314,7 @@ pub struct LoopbackServer {
     active_connections: Arc<AtomicUsize>,
     max_active_connections: usize,
     active_web_prompts: Arc<AtomicUsize>,
+    active_local_llm: Arc<AtomicUsize>,
     active_peer_dispatches: Arc<AtomicUsize>,
     active_script_runs: Arc<AtomicUsize>,
     active_trace_sse: Arc<AtomicUsize>,
@@ -6410,6 +6421,7 @@ impl LoopbackServer {
             active_connections: Arc::new(AtomicUsize::new(0)),
             max_active_connections: MAX_ACTIVE_CONNECTIONS,
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
+            active_local_llm: Arc::default(),
             active_peer_dispatches: Arc::new(AtomicUsize::new(0)),
             active_script_runs: Arc::new(AtomicUsize::new(0)),
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
@@ -7003,6 +7015,52 @@ impl LoopbackServer {
         if let Ok(head) = parse_head(&raw)
             && let Some(res) = resource(head.path)
         {
+            if let Resource::LocalLlm(action) = res {
+                let unavailable = |code| {
+                    let mut response = error(503, code);
+                    if is_head {
+                        response.body.clear();
+                    }
+                    response
+                };
+                let Some(slot) = try_acquire_slot(&self.active_local_llm, 1) else {
+                    write_response(&mut stream, unavailable("local_llm_busy"));
+                    return Ok(true);
+                };
+                let Ok(mut reply) = stream.try_clone() else {
+                    write_response(&mut stream, unavailable("local_llm_unavailable"));
+                    return Ok(true);
+                };
+                let web_host = self.web_host.clone();
+                let live = self.live_services.clone();
+                let token = self.token.clone();
+                if std::thread::Builder::new()
+                    .name("fw-local-llm".into())
+                    .spawn(move || {
+                        let _conn_slot = conn_slot;
+                        let _slot = slot;
+                        let mut response = match parse_head(&raw) {
+                            Ok(head) => respond_local_llm(
+                                action, &head, Some(&web_host), live.as_ref(), token.as_ref(),
+                            ),
+                            Err(response) => response,
+                        };
+                        if is_head {
+                            response.body.clear();
+                        } else if action != crate::local_llm::Action::Status
+                            && (200..300).contains(&response.status)
+                            && let Some(live) = live
+                        {
+                            live.invalidate_live_cache();
+                        }
+                        write_response(&mut reply, response);
+                    })
+                    .is_err()
+                {
+                    write_response(&mut stream, unavailable("local_llm_unavailable"));
+                }
+                return Ok(true);
+            }
             if res == Resource::HarnessPrompt {
                 self.serve_harness(stream, &head, sessions, conn_slot);
                 return Ok(true);
@@ -11370,6 +11428,37 @@ mod tests {
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn local_llm_probe_leaves_dispatch_free_and_bounds_workers() {
+        let dir = crate::storage::tests::temp_root("fw-local-llm-worker");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let config = json!({"port": listener.local_addr().unwrap().port()});
+        std::fs::write(dir.join("local-llm.json"), config.to_string()).unwrap();
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_live_services(crate::live_routes::LiveServices::new().with_fw_dir(&dir));
+        let snap = Snapshot { status: &status(), providers: &providers() };
+        let send = |path| {
+            let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            client.write_all(&get(path, &auth(&format!("Bearer {TOKEN}")))).unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            client
+        };
+        let read = |mut client: TcpStream| {
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            raw
+        };
+        // Leave the health request unanswered until another endpoint has replied.
+        let first = send("/api/local-llm/status");
+        assert!(read(send("/v1/health")).starts_with("HTTP/1.1 200"));
+        assert!(read(send("/api/local-llm/status")).contains("local_llm_busy"));
+        drop(listener);
+        assert!(read(first).starts_with("HTTP/1.1 200"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

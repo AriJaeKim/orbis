@@ -9,13 +9,14 @@ use crate::{
     web_host_routes::{has_parent_dir_component, validate_regular_file_path},
 };
 use chrono::{DateTime, Utc};
+use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs, io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -35,9 +36,6 @@ const MAX_ALIAS_BYTES: usize = 128;
 const FIRST_GGUF_SHARD: &str = "00001";
 const GGUF_SHARD_NUMBER_WIDTH: usize = FIRST_GGUF_SHARD.len();
 const DEFAULT_HOST: &str = "127.0.0.1";
-
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -354,7 +352,9 @@ enum Probe {
 }
 
 struct Managed {
-    child: Child,
+    // Owns the kill-on-close Windows job (Unix process group) and reaps on drop.
+    child: ChildGuard,
+    pid: u32,
     endpoint: Endpoint,
     started_at: DateTime<Utc>,
     model_name: String,
@@ -369,7 +369,7 @@ struct State {
 impl State {
     fn refresh_child(&mut self) -> io::Result<()> {
         if let Some(managed) = &mut self.managed
-            && let Some(exit) = managed.child.try_wait()?
+            && let Some(exit) = managed.child.try_wait_exited()?
         {
             self.managed = None;
             self.unexpected_exit = !exit.success();
@@ -577,8 +577,9 @@ fn status(
         });
     json!({
         "status": status,
+        "external": managed.is_none() && matches!(probe, Probe::Healthy | Probe::Loading),
         "message": message,
-        "managed_pid": managed.map(|process| process.child.id()),
+        "managed_pid": managed.map(|process| process.pid),
         "started_at": managed.map(|process| process.started_at),
         "port": config.port,
         "model_name": model_name,
@@ -595,7 +596,7 @@ fn unknown_config(state: &State, message: &'static str) -> Value {
     json!({
         "status": "unknown",
         "message": message,
-        "managed_pid": managed.map(|process| process.child.id()),
+        "managed_pid": managed.map(|process| process.pid),
         "started_at": managed.map(|process| process.started_at),
         "port": managed.map(|process| process.endpoint.address.port()),
         "model_name": managed.map(|process| process.model_name.as_str()),
@@ -650,9 +651,10 @@ fn start(
             .as_deref()
             .filter(|path| FileKind::Model.valid_path(path))
             .ok_or(ApiError(409, "model_missing", FileKind::Model.path_error()))?;
-        let child = build_command(binary, model, &config, endpoint).spawn()
+        let mut child = ChildGuard::spawn_in_tree(&mut build_command(binary, model, &config, endpoint))
             .map_err(|_| ApiError(503, "launch_failed", "Could not start llama-server. Check that the configured binary can run on this machine."))?;
         state.managed = Some(Managed {
+            pid: child.child_mut().id(),
             child,
             endpoint,
             started_at: Utc::now(),
@@ -696,11 +698,6 @@ fn build_command(binary: &Path, model: &Path, config: &Config, endpoint: Endpoin
             command.env_remove(key);
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     command
 }
 
@@ -715,20 +712,12 @@ fn stop_managed(state: &mut State) -> Result<Endpoint, ApiError> {
             "Could not stop the managed llama-server. Try again.",
         )
     };
-    if managed.child.kill().is_err()
-        && managed
-            .child
-            .try_wait()
-            .map_err(|_| stop_error())?
-            .is_none()
-    {
-        return Err(stop_error());
-    }
+    managed.child.terminate_tree();
     while Instant::now() < deadline {
         if let Some(process) = &mut state.managed
             && process
                 .child
-                .try_wait()
+                .try_wait_exited()
                 .map_err(|_| stop_error())?
                 .is_some()
         {
@@ -943,6 +932,7 @@ mod tests {
         let llm = LocalLlm::default();
         let response = llm.handle(Action::Start, &root, b"").unwrap();
         assert_eq!(response["already_running"], true);
+        assert_eq!(response["external"], true);
         assert_eq!(response["status"], "running");
         assert!(response["managed_pid"].is_null());
         assert!(response["model_name"].is_null());
@@ -981,16 +971,61 @@ mod tests {
     // The child gets its own executable instance and can outlive a failed test
     // until this watchdog exits. Ordinary test discovery exits immediately.
     #[test]
+    fn local_llm_toggle_requires_ownership_to_stop() {
+        let html = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../web/index.html"
+        ))
+        .unwrap();
+        let (_, controls) = html
+            .split_once("function initLocalLlmControls() {")
+            .unwrap();
+        let (render, _) = controls.split_once("async function request(").unwrap();
+        let script = [
+            r#"const assert = require("node:assert/strict");
+               const $ = () => ({querySelector: () => ({}), closest: () => ({open:false})});"#,
+            render,
+            r#"bearer = "fixture";
+               for (const status of ["running", "starting", "unknown"]) {
+                 snapshot = { status, managed_pid: null, external: status === "unknown" };
+                 render();
+                 assert.equal(toggle.textContent, "Stop");
+                 assert.equal(toggle.disabled, true);
+                 assert.match(toggle.title, /outside Orbis/);
+               }
+               snapshot = {status:"running", managed_pid:123};
+               render();
+               assert.equal(toggle.textContent, "Stop");
+               assert.equal(toggle.disabled, false);
+               assert.equal(toggle.title, "");
+               snapshot = {status:"stopped", managed_pid:null};
+               render();
+               assert.equal(toggle.textContent, "Start");
+               assert.equal(toggle.disabled, false);"#,
+        ]
+        .join("\n");
+        let mut node = Command::new("node");
+        node.args(["-e", &script]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            node.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        assert!(node.status().expect("Node.js for UI test").success());
+    }
+
+    #[test]
     fn managed_child_fixture() {
         if let Some(marker) = std::env::var_os("ORBIS_TEST_LOCAL_LLM_READY") {
-            fs::write(marker, b"ready").unwrap();
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let pending = Path::new(&marker).with_extension("pending");
+            fs::write(&pending, socket.local_addr().unwrap().to_string()).unwrap();
+            fs::rename(pending, marker).unwrap();
             thread::sleep(Duration::from_secs(15));
         }
     }
 
-    #[test]
-    fn stop_reaps_only_owned_child_and_confirms_port_release() {
-        let root = temp_root("fw-local-llm-managed");
+    fn managed_fixture(root: &Path) -> (LocalLlm, u32) {
         let port_guard = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let config = for_listener(&port_guard);
         drop(port_guard);
@@ -1003,16 +1038,12 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let child = command.spawn().unwrap();
-        let pid = child.id();
+        let mut child = ChildGuard::spawn_in_tree(&mut command).unwrap();
+        let pid = child.child_mut().id();
         let llm = LocalLlm::default();
         llm.state.lock().unwrap().managed = Some(Managed {
             child,
+            pid,
             endpoint: Endpoint::from_config(&config),
             started_at: Utc::now(),
             model_name: "synthetic".into(),
@@ -1021,9 +1052,30 @@ mod tests {
         while !marker.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(STOP_POLL_INTERVAL_MS));
         }
+        assert!(marker.exists());
+        (llm, pid)
+    }
+
+    #[test]
+    fn dropping_service_releases_managed_child_socket() {
+        let root = temp_root("fw-local-llm-drop");
+        let (llm, _) = managed_fixture(&root);
+        let address: SocketAddr = fs::read_to_string(root.join("ready"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(TcpListener::bind(address).is_err());
+        drop(llm);
+        TcpListener::bind(address).expect("child socket released on drop");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stop_reaps_only_owned_child_and_confirms_port_release() {
+        let root = temp_root("fw-local-llm-managed");
+        let (llm, pid) = managed_fixture(&root);
         let status = llm.handle(Action::Status, &root, b"").unwrap();
         let stopped = llm.handle(Action::Stop, &root, b"").unwrap();
-        assert!(marker.exists());
         assert_eq!(status["status"], "starting");
         assert_eq!(status["managed_pid"], pid);
         assert_eq!(stopped["status"], "stopped");
