@@ -82926,8 +82926,10 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const canvas = this.dom.canvas;
       if (!wrap || !canvas) return;
       const rect = wrap.getBoundingClientRect();
-      const w = Math.max(LIMITS_CONFIG.MIN_CANVAS_WIDTH_PX, Math.round(rect.width || wrap.clientWidth || LIMITS_CONFIG.MIN_CANVAS_WIDTH_PX));
-      const h = Math.max(LIMITS_CONFIG.MIN_CANVAS_HEIGHT_PX, Math.round(rect.height || wrap.clientHeight || LIMITS_CONFIG.MIN_CANVAS_HEIGHT_PX));
+      const rawW = Math.round(rect.width || wrap.clientWidth || ZERO);
+      const rawH = Math.round(rect.height || wrap.clientHeight || ZERO);
+      const w = rawW > ZERO ? rawW : LIMITS_CONFIG.MIN_CANVAS_WIDTH_PX;
+      const h = rawH > ZERO ? rawH : LIMITS_CONFIG.MIN_CANVAS_HEIGHT_PX;
       const dpr = clamp(window.devicePixelRatio || ONE, ONE, ORBIT_GEOMETRY.MAX_DPR);
 
       this.canvasWidth = w;
@@ -82943,8 +82945,9 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
     _hitTestCanvas(clientX, clientY) {
       const rect = this.dom.canvas.getBoundingClientRect();
-      const x = clientX - rect.left;
-      const y = clientY - rect.top;
+      if (rect.width <= ZERO || rect.height <= ZERO) return null;
+      const x = (clientX - rect.left) * (this.canvasWidth / rect.width);
+      const y = (clientY - rect.top) * (this.canvasHeight / rect.height);
       /* hitNodes is ordered back-to-front; iterate reverse so closest node wins */
       for (let i = this.hitNodes.length - ONE; i >= ZERO; i -= ONE) {
         const node = this.hitNodes[i];
