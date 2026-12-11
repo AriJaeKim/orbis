@@ -7,11 +7,11 @@ function ReplyPreview({ text }: { text: string }) {
   const lines = text.split(/\r\n?|\n/);
   const first = Array.from(lines.find(line => line.trim())?.trim() || "Reply");
   const preview = first.slice(0, ORCH_COLLAPSE_PREVIEW_CHARS).join("") +
-    (first.length > ORCH_COLLAPSE_PREVIEW_CHARS ? "?" : "");
+    (first.length > ORCH_COLLAPSE_PREVIEW_CHARS ? "\u2026" : "");
   return (
     <div className="reply-preview">
       <span>{preview}</span>
-      <small>{lines.length} {lines.length === 1 ? "line" : "lines"} ? {Array.from(text).length} chars</small>
+      <small>{lines.length} {lines.length === 1 ? "line" : "lines"} {"\u00b7"} {Array.from(text).length} chars</small>
     </div>
   );
 }
@@ -67,7 +67,7 @@ export function ReplyDisclosure({ hidden, onToggle, streaming, text, children }:
     <>
       <button type="button" className="reply-toggle" aria-label={action + " reply"}
         aria-expanded={expanded} aria-controls={bodyId} disabled={streaming} onClick={onToggle}>
-        <span aria-hidden="true">{expanded ? "?" : "?"}</span> {action}
+        <span aria-hidden="true">{expanded ? "\u25be" : "\u25b8"}</span> {action}
       </button>
       {!expanded && <ReplyPreview text={text} />}
       <div id={bodyId} hidden={!expanded}>{children}</div>

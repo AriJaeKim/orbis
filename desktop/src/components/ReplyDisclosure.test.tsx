@@ -18,8 +18,8 @@ it("preserves a reply across history pagination and toggles completed replies to
   fireEvent.click(toggle);
   expect(body.hidden).toBe(true);
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(screen.getByText(longLine + "?")).toBeTruthy();
-  expect(screen.getByText("3 lines ? " + text.length + " chars")).toBeTruthy();
+  expect(screen.getByText(longLine + "\u2026")).toBeTruthy();
+  expect(screen.getByText("3 lines \u00b7 " + text.length + " chars")).toBeTruthy();
   page.rerender(<OrchestratorPage state={state} entries={[
     { ...reply, replyId: "older", text: "Earlier" }, { ...reply, seq: 2 },
     { ...reply, replyId: "live", seq: 3, text: "Live", streaming: true },
@@ -79,7 +79,7 @@ it("runs the web console disclosure script against replaced rows and streaming u
     const first = within(stream).getByLabelText("Collapse reply");
     first.click();
     expect(document.getElementById(first.getAttribute("aria-controls")!)!.hidden).toBe(true);
-    expect(within(stream).getByText(longLine + "?")).toBeTruthy();
+    expect(within(stream).getByText(longLine + "\u2026")).toBeTruthy();
     const live = row("live", true);
     stream.replaceChildren(row("two"), row("one"), live);
     await Promise.resolve();

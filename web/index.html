@@ -91924,15 +91924,15 @@ html body #composerToolsMenu.fw-ov-tools-menu {
       preview.hidden = !hide;
       button.setAttribute("aria-expanded", String(!hide));
       button.setAttribute("aria-label", hide ? "Expand reply" : "Collapse reply");
-      button.textContent = hide ? "? Expand" : "? Collapse";
+      button.textContent = hide ? "\u25b8 Expand" : "\u25be Collapse";
       if (hide) {
         const text = row.dataset.rawMessage ?? body.textContent;
         const lines = text.split(/\r\n?|\n/);
         const first = Array.from(lines.find(line => line.trim())?.trim() || "Reply");
         snippet.textContent = first.slice(0, ORCH_COLLAPSE_PREVIEW_CHARS).join("") +
-          (first.length > ORCH_COLLAPSE_PREVIEW_CHARS ? "?" : "");
+          (first.length > ORCH_COLLAPSE_PREVIEW_CHARS ? "\u2026" : "");
         count.textContent = lines.length + (lines.length === 1 ? " line" : " lines") +
-          " ? " + Array.from(text).length + " chars";
+          " \u00b7 " + Array.from(text).length + " chars";
       }
     }
     function setCollapsed(hide) {
