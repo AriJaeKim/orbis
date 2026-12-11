@@ -931,6 +931,7 @@ enum Resource<'a> {
     RagThreadsSearch,
     RagEngine,
     RagPolicy,
+    Grants,
     LoopsCatalog,
     LoopsToggle,
     AutoPolicy,
@@ -1025,6 +1026,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         | crate::thread_rag::LEGACY_RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
         RAG_ENGINE_PATH | LEGACY_RAG_ENGINE_PATH => Some(Resource::RagEngine),
         DYNAMIC_RAG_POLICY_PATH | LEGACY_DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
+        crate::grants::PATH => Some(Resource::Grants),
         LOOPS_CATALOG_PATH | LEGACY_LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
         LOOPS_TOGGLE_PATH | LEGACY_LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
         AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
@@ -1375,7 +1377,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::McpServer(_) => "DELETE",
         Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
         Resource::ProviderPacingMode => "POST",
-        Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy => "GET, HEAD, PUT",
+        Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
+            "GET, HEAD, PUT"
+        }
         Resource::ThreadMessages(_)
         | Resource::LicenseImport
         | Resource::ThreadClear(_)
@@ -1514,7 +1518,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::McpServer(_) => method == "DELETE",
         Resource::DispatchLedger => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
         Resource::ProviderPacingMode => method == "POST",
-        Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy => {
+        Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
             matches!(method, "GET" | "HEAD" | "PUT")
         }
         Resource::ThreadMessages(_)
@@ -1650,6 +1654,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
         Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
         Resource::RagPolicy => MAX_RAG_POLICY_BODY_BYTES,
+        Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
         Resource::AutoPolicy => MAX_AUTO_POLICY_BODY_BYTES,
         Resource::AutoClassify => MAX_AUTO_CLASSIFY_BODY_BYTES,
@@ -2206,6 +2211,7 @@ fn representation(
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagPolicy
+        | Resource::Grants
         | Resource::LoopsCatalog
         | Resource::LoopsToggle
         | Resource::AutoPolicy
@@ -2612,6 +2618,7 @@ fn preflight_head<'a>(
                 | Resource::RagThreadsSearch
                 | Resource::RagEngine
                 | Resource::RagPolicy
+                | Resource::Grants
                 | Resource::LoopsCatalog
                 | Resource::LoopsToggle
                 | Resource::AutoPolicy
@@ -5396,6 +5403,9 @@ fn respond_preflighted(
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
+    if res == Resource::Grants {
+        return crate::grants::respond(head, effective_daemon_dir);
+    }
     if res == Resource::HooksToggle {
         return respond_hooks_toggle(
             head.query,
@@ -10717,6 +10727,67 @@ mod tests {
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn grants_require_auth_and_fail_closed_after_out_of_band_edits() {
+        let dir = crate::storage::tests::temp_root("fw-grants-http");
+        let status = status();
+        let providers = providers();
+        let snap = Snapshot { status: &status, providers: &providers };
+        assert_unauthorized(&send(&get(crate::grants::PATH, "")), "no configured token");
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_rw_options(dir.clone(), dir.join("skills"));
+        let request = |method: &str, authenticated: bool, body: &[u8]| {
+            let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let authorization = if authenticated { auth(&format!("Bearer {TOKEN}")) } else { String::new() };
+            write!(
+                socket,
+                "{method} {} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {}\r\n\r\n",
+                crate::grants::PATH,
+                body.len(),
+            ).unwrap();
+            socket.write_all(body).unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).unwrap();
+            let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+            let code = headers.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+            (code, serde_json::from_str::<Value>(body).unwrap())
+        };
+
+        assert_eq!(request("GET", false, b"").0, 401);
+        let content = "Release notes may be drafted.";
+        let update = serde_json::to_vec(&json!({ "content": content })).unwrap();
+        assert_eq!(request("PUT", false, &update).0, 401);
+        let (status, initial) = request("GET", true, b"");
+        assert_eq!(status, 200);
+        assert_eq!(initial["status"], "uninitialized");
+        assert!(initial["content"].as_str().unwrap().starts_with("# Standing Grants"));
+        assert!(initial["sha256"].is_null());
+        let (status, saved) = request("PUT", true, &update);
+        assert_eq!(status, 200);
+        assert_eq!(saved["status"], "verified");
+        assert_eq!(saved["content"], content);
+        assert_eq!(saved["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(request("GET", true, b""), (200, saved.clone()));
+        assert_eq!(request("PUT", true, br#"{"content":"x","extra":true}"#).0, 400);
+        assert_eq!(request("PUT", true, b"{\"content\":\"\xFF\"}").0, 400);
+        let too_large = "x".repeat(crate::grants::MAX_GRANTS_BYTES + 1);
+        let oversized = serde_json::to_vec(&json!({"content": too_large})).unwrap();
+        assert_eq!(request("PUT", true, &oversized).0, 413);
+        assert_eq!(request("GET", true, b""), (200, saved.clone()));
+
+        std::fs::write(dir.join("grants.md"), b"Different content").unwrap();
+        let (status, tampered) = request("GET", true, b"");
+        assert_eq!(status, 200);
+        assert_eq!(tampered["status"], "tampered");
+        assert!(tampered["content"].is_null());
+        assert!(tampered["sha256"].is_null());
+        assert_eq!(request("PUT", true, &update), (200, saved));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

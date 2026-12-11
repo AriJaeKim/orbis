@@ -25,6 +25,7 @@ use crate::{
     feature_requests::validate_project_id,
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
     live_routes::RagBackend,
+    personal_rag,
     modular_choices::validate_external_rag_url,
     native_harness::{ChatMessage, ChatRole},
     storage::{
@@ -660,6 +661,12 @@ pub struct RagPolicyConfig {
     #[serde(default)]
     pub custom_sources: Vec<CustomRagSource>,
     #[serde(default)]
+    pub pc_indexing_enabled: bool,
+    #[serde(default = "personal_rag::default_roots")]
+    pub pc_roots: Vec<String>,
+    #[serde(default)]
+    pub excluded_paths: Vec<String>,
+    #[serde(default)]
     pub updated_at_ms: i64,
 }
 
@@ -675,6 +682,9 @@ impl Default for RagPolicyConfig {
             mode_defaults: default_mode_defaults(),
             project_overrides: BTreeMap::new(),
             custom_sources: Vec::new(),
+            pc_indexing_enabled: false,
+            pc_roots: personal_rag::default_roots(),
+            excluded_paths: Vec::new(),
             updated_at_ms: 0,
         }
     }
@@ -701,6 +711,7 @@ impl RagPolicyConfig {
         if self.custom_sources.len() > MAX_CUSTOM_SOURCES {
             return Err(RagPolicyError::InvalidInput("too_many_custom_sources"));
         }
+        personal_rag::validate_paths(&self.pc_roots, &self.excluded_paths)?;
         let mut source_ids = BTreeSet::new();
         for src in &self.custom_sources {
             src.validate()?;
@@ -769,6 +780,12 @@ pub struct RagPolicyUpdate {
     pub project_overrides: BTreeMap<String, ProjectRagOverride>,
     #[serde(default)]
     pub custom_sources: Vec<CustomRagSource>,
+    #[serde(default)]
+    pub pc_indexing_enabled: Option<bool>,
+    #[serde(default)]
+    pub pc_roots: Option<Vec<String>>,
+    #[serde(default)]
+    pub excluded_paths: Option<Vec<String>>,
     #[serde(default)]
     pub updated_at_ms: Option<i64>,
 }
@@ -853,6 +870,11 @@ impl RagPolicyStore {
         {
             return Err(RagPolicyError::InvalidInput("invalid_schema_version"));
         }
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = self.load_unlocked()?;
         let next = RagPolicyConfig {
             schema_version: DYNAMIC_RAG_POLICY_SCHEMA_VERSION,
             rag_auto_inject: update.rag_auto_inject,
@@ -863,15 +885,15 @@ impl RagPolicyStore {
             mode_defaults: update.mode_defaults,
             project_overrides: update.project_overrides,
             custom_sources: update.custom_sources,
+            pc_indexing_enabled: update
+                .pc_indexing_enabled
+                .unwrap_or(previous.pc_indexing_enabled),
+            pc_roots: update.pc_roots.unwrap_or(previous.pc_roots),
+            excluded_paths: update.excluded_paths.unwrap_or(previous.excluded_paths),
             updated_at_ms: update.updated_at_ms.unwrap_or(now_ms),
         };
         next.validate()?;
 
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self.load_unlocked()?;
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| RagPolicyError::StoreUnavailable)?;
         let path = self.policy_path();
         let _ = regular_exists_no_follow(&path).map_err(|_| RagPolicyError::StoreUnavailable)?;
@@ -1826,7 +1848,12 @@ impl DynamicRagStage {
             };
         }
 
-        let Some(retriever) = self.retriever.as_ref().map(Arc::clone) else {
+        let retriever = self.retriever.clone();
+        let personal_enabled = router.config().pc_indexing_enabled
+            && !router.config().pc_roots.is_empty()
+            && !decision.metadata_only
+            && decision.engine != RagEngineKind::Federated;
+        if retriever.is_none() && !personal_enabled {
             return RagStageResult {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
@@ -1848,15 +1875,38 @@ impl DynamicRagStage {
         let max_hits = decision.max_hits;
         let metadata_only = decision.metadata_only;
 
-        let outcome = run_retriever_with_timeout(
-            retriever,
-            engine,
-            query,
-            project,
-            max_hits,
-            metadata_only,
-            timeout,
-        );
+        let outcome = run_retriever_with_timeout(timeout, move || {
+            let retrieval_started = Instant::now();
+            let existing = retriever.map_or(RagRetrievalOutcome::Unavailable, |retriever| {
+                retriever.retrieve(
+                    engine, &query, project.as_deref(), max_hits, metadata_only, timeout,
+                )
+            });
+            if !personal_enabled {
+                return existing;
+            }
+            let remaining = timeout.saturating_sub(retrieval_started.elapsed());
+            // Leave time for the worker to return after reaching the scanner's deadline.
+            let scan_budget = remaining / 2;
+            let Some(personal) =
+                personal_rag::search(router.config(), &query, max_hits, scan_budget)
+            else {
+                return existing;
+            };
+            match existing {
+                RagRetrievalOutcome::Hits(mut hits) if !personal.is_empty() => {
+                    // Reserve a slot for the best personal match when other sources fill the result.
+                    hits.truncate(max_hits.saturating_sub(1));
+                    hits.extend(personal);
+                    hits.truncate(max_hits);
+                    RagRetrievalOutcome::Hits(hits)
+                }
+                RagRetrievalOutcome::Unavailable | RagRetrievalOutcome::Timeout
+                    if !personal.is_empty() => RagRetrievalOutcome::Hits(personal),
+                RagRetrievalOutcome::Unavailable => RagRetrievalOutcome::Hits(personal),
+                _ => existing,
+            }
+        });
 
         match outcome {
             RagRetrievalOutcome::Unavailable => RagStageResult {
@@ -1933,27 +1983,14 @@ impl DynamicRagStage {
 }
 
 fn run_retriever_with_timeout(
-    retriever: Arc<dyn RagRetriever>,
-    engine: RagEngineKind,
-    query: String,
-    project: Option<String>,
-    max_hits: usize,
-    metadata_only: bool,
     timeout: Duration,
+    retrieve: impl FnOnce() -> RagRetrievalOutcome + Send + 'static,
 ) -> RagRetrievalOutcome {
     let (tx, rx) = mpsc::channel();
     let spawn_res = thread::Builder::new()
         .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
         .spawn(move || {
-            let outcome = retriever.retrieve(
-                engine,
-                &query,
-                project.as_deref(),
-                max_hits,
-                metadata_only,
-                timeout,
-            );
-            let _ = tx.send(outcome);
+            let _ = tx.send(retrieve());
         });
     if spawn_res.is_err() {
         return RagRetrievalOutcome::Unavailable;
@@ -2662,6 +2699,9 @@ mod tests {
                     mode_defaults: default_mode_defaults(),
                     project_overrides: BTreeMap::new(),
                     custom_sources: Vec::new(),
+                    pc_indexing_enabled: None,
+                    pc_roots: None,
+                    excluded_paths: None,
                     updated_at_ms: Some(1_700_000_000_000),
                 },
                 1_700_000_000_000,
@@ -2684,6 +2724,9 @@ mod tests {
                     mode_defaults: default_mode_defaults(),
                     project_overrides: BTreeMap::new(),
                     custom_sources: Vec::new(),
+                    pc_indexing_enabled: None,
+                    pc_roots: None,
+                    excluded_paths: None,
                     updated_at_ms: None,
                 },
                 1_700_000_000_001,
@@ -2959,6 +3002,30 @@ mod tests {
         assert_eq!(reloaded.max_inject_bytes, 2_048);
         assert_eq!(reloaded.stage_timeout_ms, 900);
         assert!(reloaded.federated_peer_available);
+        assert!(!reloaded.pc_indexing_enabled);
+
+        let invalid = make_head("PUT", br#"{"pc_roots":["relative/path"]}"#);
+        assert_eq!(respond_rag_policy(&invalid, Some(&store), now).status, HTTP_BAD_REQUEST);
+
+        let root = dir.to_str().unwrap();
+        let exclusion = dir.join("private");
+        let body = serde_json::to_vec(&json!({
+            "pc_indexing_enabled": true,
+            "pc_roots": [root],
+            "excluded_paths": [exclusion],
+        })).unwrap();
+        let put = Head {
+            method: "PUT",
+            body: &body,
+            ..get_head
+        };
+        assert_eq!(respond_rag_policy(&put, Some(&store), now).status, HTTP_OK);
+        // An older caller omitting the new settings must not reset them.
+        assert_eq!(respond_rag_policy(&ok_put, Some(&store), now).status, HTTP_OK);
+        let saved = store.load().unwrap();
+        assert!(saved.pc_indexing_enabled);
+        assert_eq!(saved.pc_roots, [root]);
+        assert_eq!(saved.excluded_paths, [exclusion.to_str().unwrap()]);
     }
 
     #[test]
