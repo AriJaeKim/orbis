@@ -8025,9 +8025,14 @@ pub fn respond_api_prompt_with_all_stores(
     }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
-    if (wants_adhoc && wants_backlog) || (req.record_in_thread && (wants_adhoc || wants_backlog)) {
+    if wants_adhoc && wants_backlog {
         return error(400, "invalid_request");
     }
+    if req.record_in_thread && wants_backlog {
+        return error(400, "invalid_request");
+    }
+    // Ad-Hoc always dispatches to a new detached thread, so it supersedes `record_in_thread`
+    // (recording into an existing thread) instead of rejecting the send.
     if wants_backlog {
         let Some(fr_store) = feature_requests else {
             return error(503, "feature_requests_unavailable");
@@ -15094,6 +15099,57 @@ All checks passed."));
         );
         assert_eq!(resp.status, 503);
         assert_eq!(parse_json_body(&resp)["error"]["code"], "adhoc_unavailable");
+    }
+
+    #[test]
+    fn post_api_prompt_ad_hoc_supersedes_record_in_thread() {
+        let (status, providers) = (
+            json!({"meters": {"claude": {"weekly_pct": 40.0, "five_hour_pct": 10.0}}}),
+            json!({"providers": [{"id": "claude", "enabled": true}]}),
+        );
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(FailingPromptExecutor {
+            error: PromptError::Backend("cli_failed_exit_1".into()),
+            calls: Mutex::new(0),
+        });
+        let cfg = WebHostConfig::new().with_prompt_executor(executor);
+        let store_dir = crate::storage::tests::temp_root("fw-prompt-adhoc-record");
+        let store = crate::ad_hoc::AdHocStore::new(&store_dir);
+        let send = |extra: Value| {
+            let mut payload = json!({
+                "prompt": "run detached check",
+                "provider": "claude",
+                "model": "claude-sonnet-4-5",
+                "thread_id": "thread-1",
+                "record_in_thread": true
+            });
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            respond_api_prompt_with_all_stores(
+                None,
+                &serde_json::to_vec(&payload).unwrap(),
+                &snap,
+                Some(&cfg),
+                None,
+                None,
+                Some(&store),
+                None,
+                fixed_now(),
+            )
+        };
+
+        // Ad-Hoc on: the send goes straight to a new detached thread instead of a 400.
+        let resp = send(json!({"ad_hoc": true}));
+        assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+        let body = parse_json_body(&resp);
+        assert_eq!(body["detached"], true);
+        let new_thread = body["thread_id"].as_str().unwrap_or_default();
+        assert!(new_thread.starts_with("adhoc_"), "{body}");
+        assert_ne!(new_thread, "thread-1");
+
+        // Backlog saves still cannot be combined with recording into a thread.
+        let resp = send(json!({"save_to_backlog": true}));
+        assert_eq!(resp.status, 400);
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_request");
     }
 
     fn assert_auto_retries_cloud_cli(primary: fn() -> Result<String, PromptError>) {
