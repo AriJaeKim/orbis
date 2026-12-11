@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "caseless",
  "chrono",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "fw-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "caseless",
  "chrono",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "fw-daemon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "curve25519-dalek",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "fw-hooks"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "caseless",
  "chrono",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "fw-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "caseless",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "fw-meters"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "libc",
