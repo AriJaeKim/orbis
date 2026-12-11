@@ -4,7 +4,22 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
-Changes on `main` since `v0.1.2`.
+Changes on `main` since `v0.1.3`.
+
+## 0.1.3
+
+Steering, scheduling reliability, and legal attribution release for **Orbis**.
+
+### Added
+
+- **T3-style live steering & per-thread follow-up queue (#25):** Users can keep typing while a turn runs, switch between **Queue | Steer** modes, manage a per-thread `sessionStorage`-backed queue strip with **Send now (Steer)** / **×** / **Resume queue**, and rely on `PromptSteerQueue::carry_over` so mid-turn steers are never dropped on completion, error, or interrupt.
+- **Third-party MIT attribution (#27):** Added `pingdotgg/t3code` MIT License copyright and permission notice to `NOTICE` and updated `THANKS.md` (excluding upstream trademarks and visual assets).
+
+### Fixed
+
+- **Ad-Hoc immediate dispatch (#24):** Ad-Hoc sends now dispatch directly to a new thread without stalling behind the current thread's turn.
+- **Scheduled `auto` runs restricted to tool-capable CLIs (#26):** Scheduled tasks and built-in loops with `provider: "auto"` now route exclusively to quota-eligible tool-capable CLIs (`claude`, `codex`, `antigravity`/`gemini`), never to toolless local chat endpoints (`qwen4`, `local`, `bonsai`, `colab`), failing closed with `no_tool_capable_provider` instead of recording hallucinated reports as success.
+- **Crate versions & manifests:** Bumped all six Rust workspace crates (`fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`), `desktop/package.json`, `desktop/src-tauri/Cargo.toml`, `tauri.conf.json`, and lockfiles to `0.1.3`.
 
 ## 0.1.2
 
