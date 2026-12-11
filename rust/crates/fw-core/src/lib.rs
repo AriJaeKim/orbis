@@ -3,6 +3,7 @@ pub mod compact_log;
 pub mod connectors;
 pub mod diagnostics;
 pub mod direct_cli_runner;
+pub mod feedback_scrub;
 pub mod harness_adapter;
 pub mod headless_doctor;
 pub mod json;
