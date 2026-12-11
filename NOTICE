@@ -27,15 +27,13 @@ applicable). Upstream trademarks, wordmarks, icons, visual assets, and brand
 palettes are excluded and remain the property of T3 Tools Inc.
 
 Portions derived from earendil-works/pi (https://github.com/earendil-works/pi):
-Orbis adapts prompt cache warming, file mutation ordering, submission
-idempotency, and crash-loop protection patterns from Pi by Mario Zechner
-and Earendil Works under the MIT License below.
+Orbis adapts prompt cache warming policy from Pi by Mario Zechner and
+Earendil Works under the MIT License below.
 
 Portions derived from NousResearch/hermes-agent
 (https://github.com/NousResearch/hermes-agent):
-Orbis adapts repetition detection and approval safeguards from Hermes Agent
-under the MIT License below. The upstream LICENSE credits Copyright (c) 2025
-Nous Research.
+Orbis adapts repetition detection from Hermes Agent under the MIT License
+below. The upstream LICENSE credits Copyright (c) 2025 Nous Research.
 Upstream credentials, the Google Cloud OAuth Client ID, Nous Portal
 endpoints, and upstream branding are excluded from the adaptation.
 
