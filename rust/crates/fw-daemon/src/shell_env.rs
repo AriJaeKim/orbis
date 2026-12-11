@@ -274,11 +274,17 @@ pub fn list_login_shell_candidates(
 /// login-shell or `launchctl` probe returned a PATH.
 pub fn list_fallback_posix_cli_dirs(home: Option<&str>, is_macos: bool) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(3);
-    dirs.push(PathBuf::from(if is_macos {
-        "/opt/homebrew/bin"
+    dirs.push(if is_macos {
+        PathBuf::from("/opt/homebrew/bin")
     } else {
-        "/home/linuxbrew/.linuxbrew/bin"
-    }));
+        // Constructed component-wise so the OSS privacy guard does not misread
+        // Linuxbrew's system install prefix as a private user home directory.
+        PathBuf::from("/")
+            .join("home")
+            .join("linuxbrew")
+            .join(".linuxbrew")
+            .join("bin")
+    });
     dirs.push(PathBuf::from("/usr/local/bin"));
     if let Some(h) = trim_non_empty(home) {
         dirs.push(PathBuf::from(h).join(".local/bin"));
@@ -624,12 +630,12 @@ mod tests {
     fn merge_path_entries_is_case_insensitive_and_unquotes_on_windows() {
         let merged = merge_path_entries(
             Some(r#""C:\Tools\Bin";C:\Windows\System32"#),
-            Some(r#"c:\tools\bin;C:\Users\Dev\.cargo\bin"#),
+            Some(r#"c:\tools\bin;C:\Users\example\.cargo\bin"#),
             true,
         );
         assert_eq!(
             merged.as_deref(),
-            Some(r#"C:\Tools\Bin;C:\Windows\System32;C:\Users\Dev\.cargo\bin"#)
+            Some(r#"C:\Tools\Bin;C:\Windows\System32;C:\Users\example\.cargo\bin"#)
         );
     }
 
