@@ -3727,7 +3727,7 @@ enum DelegatePlacement {
     Remote {
         endpoint: crate::workload_balancer::PeerEndpoint,
         id: String,
-        input: CreateDelegateBody,
+        input: Box<CreateDelegateBody>,
     },
 }
 
@@ -3740,10 +3740,7 @@ fn place_delegate(
     balance: BalanceContext<'_>,
     now: DateTime<Utc>,
 ) -> Result<DelegatePlacement, Response> {
-    let mut input: CreateDelegateBody = match parse_json_body(head.body) {
-        Ok(v) => v,
-        Err(r) => return Err(r),
-    };
+    let mut input: CreateDelegateBody = parse_json_body(head.body)?;
     let isolation = match crate::runner::validate_isolation(
         input.isolation.as_deref(),
         input.base_branch.as_deref(),
@@ -3877,7 +3874,7 @@ fn place_delegate(
                 return Ok(DelegatePlacement::Remote {
                     endpoint: endpoint.clone(),
                     id,
-                    input,
+                    input: Box::new(input),
                 });
             }
             BalanceDecision::Selected { .. } => {}
@@ -7124,7 +7121,7 @@ impl LoopbackServer {
                 };
                 match response {
                     Ok(DelegatePlacement::Remote { endpoint, id, input }) => {
-                        self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, input);
+                        self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input);
                     }
                     Ok(DelegatePlacement::Local(response)) | Err(response) => {
                         if (200..300).contains(&response.status)
@@ -7218,8 +7215,6 @@ impl LoopbackServer {
         Ok(true)
     }
 
-    /// Validate the prompt on the poll thread, then run inference on a bounded worker
-    /// that owns the connection so a slow target cannot stall the daemon API.
     fn serve_peer_dispatch(
         &self,
         stream: &mut TcpStream,
@@ -7269,6 +7264,8 @@ impl LoopbackServer {
         }
     }
 
+    /// Validate the prompt on the poll thread, then run inference on a bounded worker
+    /// that owns the connection so a slow target cannot stall the daemon API.
     fn serve_harness(
         &self,
         mut stream: TcpStream,

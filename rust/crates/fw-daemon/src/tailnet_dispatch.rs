@@ -29,10 +29,14 @@ struct CapacityResponse {
 
 pub(crate) fn probe(endpoint: &PeerEndpoint) -> Option<Capacity> {
     let (status, body) = request::<()>(endpoint, "/v1/delegation/balance?scope=local", None)?;
+    parse_probe_response(status, &body)
+}
+
+fn parse_probe_response(status: u16, body: &[u8]) -> Option<Capacity> {
     if status != HTTPS_OK {
         return None;
     }
-    let response: CapacityResponse = serde_json::from_slice(&body).ok()?;
+    let response: CapacityResponse = serde_json::from_slice(body).ok()?;
     if response.schema_version != SCHEMA_VERSION
         || !valid_capabilities(&response.capacity.capabilities)
     {
@@ -46,7 +50,19 @@ pub(crate) fn dispatch(
     id: &str,
     input: &impl serde::Serialize,
 ) -> Response {
-    let Some((status, body)) = request(endpoint, "/v1/delegates", Some(input)) else {
+    map_dispatch_response(
+        request(endpoint, "/v1/delegates", Some(input)),
+        endpoint,
+        id,
+    )
+}
+
+fn map_dispatch_response(
+    result: Option<(u16, Vec<u8>)>,
+    endpoint: &PeerEndpoint,
+    id: &str,
+) -> Response {
+    let Some((status, body)) = result else {
         return dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id);
     };
     if status != HTTPS_CREATED {
@@ -167,8 +183,6 @@ fn request<T: serde::Serialize>(
         .take()
         .is_some_and(|mut stdin| stdin.write_all(config.as_bytes()).is_ok());
     let mut raw = Vec::new();
-    // The status trailer is a newline followed by the three HTTP status digits.
-    const STATUS_TRAILER_BYTES: usize = 4;
     let limit = MAX_PEER_RESPONSE_BYTES + STATUS_TRAILER_BYTES;
     let output_read = child.stdout.take().is_some_and(|stdout| {
         stdout
@@ -184,10 +198,128 @@ fn request<T: serde::Serialize>(
     if !child.wait().ok()?.success() {
         return None;
     }
+    parse_status_trailer(&raw)
+}
+
+const STATUS_TRAILER_BYTES: usize = 4;
+
+fn parse_status_trailer(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
     let (body, status) = raw.split_at_checked(raw.len().checked_sub(STATUS_TRAILER_BYTES)?)?;
     let status = std::str::from_utf8(status.strip_prefix(b"\n")?)
         .ok()?
         .parse()
         .ok()?;
     Some((status, body.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workload_balancer::PeerConfig;
+
+    fn test_endpoint() -> PeerEndpoint {
+        PeerEndpoint {
+            name: "mac-mini.tail1234.ts.net".into(),
+            ip: "100.64.0.12".into(),
+            config: PeerConfig { port: 8444 },
+        }
+    }
+
+    #[test]
+    fn curl_config_line_escapes_backslashes_and_quotes() {
+        let line = curl_config_line("data-binary", r#"{"prompt":"say \"hi\" \\ bye"}"#);
+        assert_eq!(
+            line,
+            "data-binary = \"{\\\"prompt\\\":\\\"say \\\\\\\"hi\\\\\\\" \\\\\\\\ bye\\\"}\"\n"
+        );
+    }
+
+    #[test]
+    fn parse_status_trailer_splits_valid_and_rejects_malformed() {
+        let (status, body) = parse_status_trailer(b"{\"ok\":true}\n201").expect("valid trailer");
+        assert_eq!(status, 201);
+        assert_eq!(body, b"{\"ok\":true}");
+
+        assert!(parse_status_trailer(b"201").is_none());
+        assert!(parse_status_trailer(b"{\"ok\":true}201").is_none());
+        assert!(parse_status_trailer(b"{\"ok\":true}\n20x").is_none());
+    }
+
+    #[test]
+    fn parse_probe_response_validates_status_schema_and_capabilities() {
+        let valid = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "capacity": {
+                "ram_pct": 42.5,
+                "cpu_pct": 18.0,
+                "active_heavy_jobs": 1,
+                "capabilities": ["provider:claude", "os:macos"]
+            }
+        }))
+        .expect("serialize");
+        let cap = parse_probe_response(200, &valid).expect("valid capacity");
+        assert_eq!(cap.active_heavy_jobs, Some(1));
+        assert!(parse_probe_response(503, &valid).is_none());
+
+        let wrong_schema = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_VERSION + 1,
+            "capacity": {
+                "ram_pct": 42.5,
+                "cpu_pct": 18.0,
+                "active_heavy_jobs": 1,
+                "capabilities": ["provider:claude"]
+            }
+        }))
+        .expect("serialize");
+        assert!(parse_probe_response(200, &wrong_schema).is_none());
+
+        let bad_cap = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "capacity": {
+                "ram_pct": 42.5,
+                "cpu_pct": 18.0,
+                "active_heavy_jobs": 1,
+                "capabilities": ["bad cap with spaces"]
+            }
+        }))
+        .expect("serialize");
+        assert!(parse_probe_response(200, &bad_cap).is_none());
+    }
+
+    #[test]
+    fn map_dispatch_response_handles_created_rejected_and_ambiguous_outcomes() {
+        let endpoint = test_endpoint();
+        let created_body = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "delegate": { "id": "del-123" }
+        }))
+        .expect("serialize");
+        let ok = map_dispatch_response(Some((201, created_body)), &endpoint, "del-123");
+        assert_eq!(ok.status, 201);
+        let ok_json: Value = serde_json::from_slice(&ok.body).expect("json");
+        assert_eq!(ok_json["target_node"], endpoint.name);
+
+        let mismatched_id = serde_json::to_vec(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "delegate": { "id": "del-other" }
+        }))
+        .expect("serialize");
+        let mismatch = map_dispatch_response(Some((201, mismatched_id)), &endpoint, "del-123");
+        assert_eq!(mismatch.status, 502);
+        let mismatch_json: Value = serde_json::from_slice(&mismatch.body).expect("json");
+        assert_eq!(mismatch_json["error"]["code"], "peer_dispatch_outcome_unknown");
+
+        let rejected = map_dispatch_response(Some((409, b"{}".to_vec())), &endpoint, "del-123");
+        assert_eq!(rejected.status, 409);
+        let rejected_json: Value = serde_json::from_slice(&rejected.body).expect("json");
+        assert_eq!(rejected_json["error"]["code"], "peer_dispatch_rejected");
+
+        let unknown = map_dispatch_response(Some((500, b"boom".to_vec())), &endpoint, "del-123");
+        assert_eq!(unknown.status, 502);
+        let unknown_json: Value = serde_json::from_slice(&unknown.body).expect("json");
+        assert_eq!(unknown_json["error"]["code"], "peer_dispatch_outcome_unknown");
+
+        let transport_err = map_dispatch_response(None, &endpoint, "del-123");
+        assert_eq!(transport_err.status, 502);
+    }
 }

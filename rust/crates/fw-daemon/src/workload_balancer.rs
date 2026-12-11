@@ -36,6 +36,7 @@ const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_BYTES: usize = 64;
 const MAX_SPREAD_PENALTY_POINTS: f64 = 100.0;
 const MIN_NODE_WEIGHT: f64 = 0.01;
+const DEFAULT_NODE_WEIGHT: f64 = 1.0;
 const MAX_NODE_WEIGHT: f64 = 100.0;
 const PERCENT_SCALE: f64 = 100.0;
 const LOAD_COMPONENTS: f64 = 3.0;
@@ -118,6 +119,7 @@ impl BalancePolicy {
                 .iter()
                 .all(|(id, &weight)| (id == "local" || tailnet_name(id)) && valid_weight(weight))
             && valid_capabilities(&self.local_capabilities)
+            // Reserve one capability slot for the daemon-appended OS tag.
             && self.local_capabilities.len() < MAX_CAPABILITIES
             && self.peers.len() <= MAX_CONFIGURED_PEERS
             && self
@@ -127,7 +129,7 @@ impl BalancePolicy {
     }
 
     fn weight(&self, id: &str) -> f64 {
-        self.node_weights.get(id).copied().unwrap_or(1.0)
+        self.node_weights.get(id).copied().unwrap_or(DEFAULT_NODE_WEIGHT)
     }
 }
 
@@ -308,7 +310,7 @@ impl WorkloadBalancer {
             .policy_write
             .lock()
             .map_err(|_| io::Error::other("balance policy lock poisoned"))?;
-        self.policy()?;
+        verify_dir_no_reparse(&self.state_dir)?;
         let bytes = serde_json::to_vec(policy).map_err(io::Error::other)?;
         atomic(&self.state_dir.join(POLICY_FILE), &bytes, None)
     }
@@ -402,9 +404,19 @@ impl WorkloadBalancer {
         cache.refreshing = true;
         cache.last_refresh = Some(Instant::now());
         let shared_cache = Arc::clone(&self.peers);
+        struct RefreshResetGuard(Arc<Mutex<PeerCache>>);
+        impl Drop for RefreshResetGuard {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refreshing = false;
+            }
+        }
         if std::thread::Builder::new()
             .name("fw-delegation-peer-sampler".into())
             .spawn(move || {
+                let _reset = RefreshResetGuard(Arc::clone(&shared_cache));
                 for endpoint in endpoints {
                     let capacity = crate::tailnet_dispatch::probe(&endpoint);
                     let mut cache = shared_cache
@@ -425,10 +437,6 @@ impl WorkloadBalancer {
                         .observations
                         .retain(|_, sample| sample.at.elapsed() < MAX_PEER_SAMPLE_AGE);
                 }
-                shared_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refreshing = false;
             })
             .is_err()
         {
