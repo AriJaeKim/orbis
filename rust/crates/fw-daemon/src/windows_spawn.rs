@@ -70,6 +70,27 @@ pub fn batch_command_line(shim: &str, args: &[&str]) -> Result<String> {
     Ok(line)
 }
 
+/// Construct a command for a resolved, trusted batch shim.
+#[cfg(windows)]
+pub(crate) fn batch_command(shim: &std::path::Path, args: &[&str]) -> Result<std::process::Command> {
+    use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
+
+    let shim = shim
+        .to_str()
+        .filter(|_| shim.is_absolute())
+        .ok_or_else(|| {
+            Error::new(ErrorKind::InvalidInput, "expected an absolute Unicode shim path")
+        })?;
+    let tail = batch_command_line(shim, args)?;
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "Windows system directory unavailable"))?;
+    let mut command = Command::new(system_root.join("System32").join("cmd.exe"));
+    command.raw_arg(tail);
+    Ok(command)
+}
+
 /// Normalize inherited names and then apply overrides. Last entry wins.
 /// Values may be empty or contain equals signs. Drive-current-directory
 /// pseudo-variables (e.g. =C:) are outside the child CLI configuration format.
@@ -151,7 +172,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cmd_forwards_actual_argv_to_child() {
-        use std::{fs, os::windows::process::CommandExt, process::Command};
+        use std::fs;
         let dir =
             std::env::temp_dir().join(format!("fw shim {}", crate::storage::nonce().unwrap()));
         fs::create_dir(&dir).unwrap();
@@ -172,10 +193,7 @@ mod tests {
             "\"\"",
             "snow 雪",
         ];
-        let output = Command::new("cmd.exe")
-            .raw_arg(batch_command_line(shim.to_str().unwrap(), &args).unwrap())
-            .output()
-            .unwrap();
+        let output = batch_command(&shim, &args).unwrap().output().unwrap();
         fs::remove_file(shim).unwrap();
         fs::remove_dir(dir).unwrap();
         assert!(

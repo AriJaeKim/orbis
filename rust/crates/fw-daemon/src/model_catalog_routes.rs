@@ -219,9 +219,38 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
 // The CLI can fall back to bundled models. Accept only its on-disk
 // authenticated discovery receipt and only mark an advanced timestamp as live.
 fn refresh_codex() -> bool {
-    let mut cmd = Command::new("codex");
-    cmd.args(["debug", "models"])
-        .stdin(Stdio::null())
+    const ARGS: [&str; 2] = ["debug", "models"];
+    #[cfg(windows)]
+    let mut cmd = {
+        use crate::web_host_routes::{ResolvedCliTarget, resolve_cli_target};
+
+        match resolve_cli_target("codex", std::env::var_os("PATH").as_deref()) {
+            Some(ResolvedCliTarget::Direct(exe)) => {
+                let mut command = Command::new(exe);
+                command.args(ARGS);
+                command
+            }
+            Some(ResolvedCliTarget::NodeScript { node_exe, script }) => {
+                let mut command = Command::new(node_exe);
+                command.arg(script).args(ARGS);
+                command
+            }
+            Some(ResolvedCliTarget::CmdShim(shim)) => {
+                let Ok(command) = crate::windows_spawn::batch_command(&shim, &ARGS) else {
+                    return false;
+                };
+                command
+            }
+            None => return false,
+        }
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut command = Command::new("codex");
+        command.args(ARGS);
+        command
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]

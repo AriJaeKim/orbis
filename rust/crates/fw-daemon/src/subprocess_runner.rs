@@ -1324,7 +1324,8 @@ impl AgentRunner for SubprocessAgentRunner {
             ));
         }
         validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
-        if let Some(raw_mode) = plan.env.get("FW_PERMISSION_MODE") {
+        let plan_env = normalized_plan_env(&plan.env)?;
+        if let Some(raw_mode) = plan_env.get("FW_PERMISSION_MODE") {
             let plan_mode = PermissionMode::parse(raw_mode)?;
             if plan_mode.exceeds(request.permission_mode) {
                 return Err(RunnerError::InvalidInput(format!(
@@ -1386,7 +1387,12 @@ impl AgentRunner for SubprocessAgentRunner {
         };
         drop(consumed_release);
 
-        let mut cmd = build_std_command(&resolved_program, plan, request.permission_mode);
+        let mut cmd = build_std_command(
+            &resolved_program,
+            plan,
+            plan_env.as_ref(),
+            request.permission_mode,
+        );
         let mut child_guard = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(guard) => guard,
             Err(err) => {
@@ -1920,9 +1926,28 @@ fn effective_stdin_prompt(plan: &CommandPlan) -> Option<String> {
     plan.stdin_prompt.clone()
 }
 
+fn normalized_plan_env(
+    env: &BTreeMap<String, String>,
+) -> Result<std::borrow::Cow<'_, BTreeMap<String, String>>, RunnerError> {
+    #[cfg(windows)]
+    {
+        // Inherited names are already canonicalized by the child environment allowlists.
+        // Keep their OsString values intact, including non-Unicode Windows paths.
+        crate::windows_spawn::merge_windows_environment(
+            [],
+            env.iter().map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .map(std::borrow::Cow::Owned)
+        .map_err(|err| RunnerError::InvalidInput(err.to_string()))
+    }
+    #[cfg(not(windows))]
+    Ok(std::borrow::Cow::Borrowed(env))
+}
+
 fn build_std_command(
     resolved_program: &Path,
     plan: &CommandPlan,
+    plan_env: &BTreeMap<String, String>,
     permission_mode: PermissionMode,
 ) -> Command {
     let mut cmd = Command::new(resolved_program);
@@ -1938,7 +1963,7 @@ fn build_std_command(
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }
-    let mut plan_env = plan.env.clone();
+    let mut plan_env = plan_env.clone();
     plan_env
         .entry("FW_PERMISSION_MODE".to_owned())
         .or_insert_with(|| permission_mode.as_str().to_owned());
@@ -2038,7 +2063,9 @@ fn is_allowed_env_key(key: &str) -> bool {
 
 fn is_allowed_plan_env_key(provider: AgentProvider, key: &str) -> bool {
     is_allowed_env_key(key)
-        || (provider == AgentProvider::Claude && key == CLAUDE_ENABLE_TOOL_SEARCH_ENV)
+        || (provider == AgentProvider::Claude
+            && (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV
+                || (cfg!(windows) && key.eq_ignore_ascii_case(CLAUDE_ENABLE_TOOL_SEARCH_ENV))))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -4109,7 +4136,9 @@ mod tests {
     fn kill_and_reap_releases_child_mutex_before_waiting_and_cancel_completes_promptly() {
         let plan = helper_plan("hang", "x");
         let resolved = canonicalize_allowed_executable(Path::new(&plan.program)).unwrap();
-        let mut cmd = build_std_command(&resolved, &plan, PermissionMode::default());
+        let plan_env = normalized_plan_env(&plan.env).unwrap();
+        let mut cmd =
+            build_std_command(&resolved, &plan, plan_env.as_ref(), PermissionMode::default());
         let guard = ChildGuard::spawn_in_tree(&mut cmd).unwrap();
         let child_lock = Arc::new(Mutex::new(Some(guard)));
 
@@ -4246,6 +4275,29 @@ mod tests {
             complete_cap.wait_and_snapshot(Instant::now() + Duration::from_secs(1), 1024);
         assert!(!truncated);
         assert_eq!(out, "ok line\nfinal partial");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_env_applies_case_insensitive_overrides() {
+        let plan_env: BTreeMap<String, String> = BTreeMap::from([
+            ("FW_PROVIDER".into(), "old".into()),
+            ("FW_Provider".into(), "claude".into()),
+            ("Enable_Tool_Search".into(), "auto:0".into()),
+        ]);
+        assert!(
+            plan_env
+                .keys()
+                .all(|key| is_allowed_plan_env_key(AgentProvider::Claude, key))
+        );
+        let normalized = normalized_plan_env(&plan_env).unwrap();
+        let built = build_child_env(AgentProvider::Claude, &normalized, |key| {
+            (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV).then(|| OsString::from("false"))
+        });
+
+        assert_eq!(built.len(), 2);
+        assert_eq!(built[OsStr::new("FW_PROVIDER")], "claude");
+        assert_eq!(built[OsStr::new(CLAUDE_ENABLE_TOOL_SEARCH_ENV)], "auto:0");
     }
 
     #[test]
@@ -4588,6 +4640,19 @@ mod tests {
             .start(&elevated_req, &elevated_plan, sink.clone())
             .unwrap_err();
         assert!(matches!(err, RunnerError::InvalidInput(_)));
+        #[cfg(windows)]
+        {
+            elevated_plan.env.remove("FW_PERMISSION_MODE");
+            elevated_plan
+                .env
+                .insert("FW_Permission_Mode".into(), "full_access".into());
+            let err = runner
+                .start(&elevated_req, &elevated_plan, sink.clone())
+                .unwrap_err();
+            assert!(
+                matches!(err, RunnerError::InvalidInput(message) if message.contains("exceeds request permission_mode"))
+            );
+        }
         assert!(sink.events().is_empty());
     }
 

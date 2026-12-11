@@ -2839,7 +2839,7 @@ pub(crate) enum ResolvedCliTarget {
     /// so `cmd.exe` is not needed.
     #[cfg(windows)]
     NodeScript { node_exe: PathBuf, script: PathBuf },
-    /// Fallback Windows `.cmd` wrapper invoked via `cmd.exe /d /s /c` with prompt
+    /// Fallback Windows batch wrapper invoked via `cmd.exe` with prompt
     /// passed strictly via stdin.
     #[cfg(windows)]
     CmdShim(PathBuf),
@@ -2966,47 +2966,19 @@ fn resolve_npm_cmd_shim(cmd_path: &Path, path_var: &OsStr) -> Option<(PathBuf, P
 }
 
 #[cfg(windows)]
-fn resolve_cmd_exe() -> PathBuf {
-    if let Some(sys_root) = std::env::var_os("SystemRoot") {
-        let candidate = PathBuf::from(sys_root).join("System32").join("cmd.exe");
-        if let Some(canon) = canonical_regular_file(&candidate) {
-            return canon;
-        }
-    }
-    PathBuf::from("cmd.exe")
-}
-
-#[cfg(windows)]
-fn format_cmd_raw_command(cmd_path: &Path, args: &[String]) -> Result<String, PromptError> {
-    let cmd_str = cmd_path
-        .to_str()
-        .ok_or_else(|| PromptError::Unavailable("cli_invalid_path".into()))?;
-    if cmd_str.contains('"') || cmd_str.bytes().any(|b| b < 0x20) {
-        return Err(PromptError::Unavailable("cli_invalid_path".into()));
-    }
-    let mut out = format!("\"{cmd_str}\"");
-    let mut image_path_next = false;
-    for arg in args {
-        out.push(' ');
-        if image_path_next {
-            if arg.contains(['"', '%', '!']) || arg.chars().any(char::is_control) {
-                return Err(PromptError::InvalidInput("invalid image path for CLI shim".into()));
-            }
-            out.push('"');
-            out.push_str(arg);
-            out.push('"');
-        } else if arg.is_empty() {
-            out.push_str("\"\"");
+fn cmd_shim_command(cmd_path: &Path, args: &[String]) -> Result<Command, PromptError> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    crate::windows_spawn::batch_command(cmd_path, &args).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidInput {
+            PromptError::InvalidInput("invalid path or arguments for CLI shim".into())
         } else {
-            out.push_str(arg);
+            PromptError::Unavailable("cli_shell_unavailable".into())
         }
-        image_path_next = arg == "--image";
-    }
-    Ok(format!("\"{out}\""))
+    })
 }
 
 /// Resolve an allowlisted CLI binary across trusted absolute `PATH` entries.
-/// On Windows, prefers `.exe` in each directory before `.cmd` shims.
+/// On Windows, prefers `.exe` in each directory before `.cmd` or `.bat` shims.
 pub(crate) fn resolve_cli_target(
     program: &str,
     path_var: Option<&OsStr>,
@@ -3034,6 +3006,9 @@ pub(crate) fn resolve_cli_target(
                     return Some(ResolvedCliTarget::NodeScript { node_exe, script });
                 }
                 return Some(ResolvedCliTarget::CmdShim(cmd));
+            }
+            if let Some(bat) = canonical_regular_file(&dir.join(format!("{program}.bat"))) {
+                return Some(ResolvedCliTarget::CmdShim(bat));
             }
         }
         #[cfg(not(windows))]
@@ -3775,11 +3750,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                     ResolvedCliTarget::CmdShim(cmd_path) => {
                         let (_, stdin_args, stdin_prompt) =
                             build_cli_stdin_command_spec_for_mode(request, stream_json)?;
-                        let raw_cmd = format_cmd_raw_command(&cmd_path, &stdin_args)?;
-                        let mut cmd = Command::new(resolve_cmd_exe());
-                        cmd.args(["/d", "/s", "/c"])
-                            .raw_arg(raw_cmd)
-                            .stdin(Stdio::piped());
+                        let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
+                        cmd.stdin(Stdio::piped());
                         (cmd, Some(stdin_prompt))
                     }
                 }
@@ -3805,11 +3777,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 ResolvedCliTarget::CmdShim(cmd_path) => {
                     let (_, stdin_args, stdin_prompt) =
                         build_cli_stdin_command_spec_for_mode(request, stream_json)?;
-                    let raw_cmd = format_cmd_raw_command(&cmd_path, &stdin_args)?;
-                    let mut cmd = Command::new(resolve_cmd_exe());
-                    cmd.args(["/d", "/s", "/c"])
-                        .raw_arg(raw_cmd)
-                        .stdin(Stdio::piped());
+                    let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
+                    cmd.stdin(Stdio::piped());
                     (cmd, Some(stdin_prompt))
                 }
             }
@@ -13171,10 +13140,6 @@ mod tests {
         let (_, args, stdin_prompt) = build_cli_stdin_command_spec(&req).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["--image", host_path]));
         assert_eq!(stdin_prompt, req.prompt);
-        #[cfg(windows)]
-        assert!(format_cmd_raw_command(Path::new("codex.cmd"), &args)
-            .unwrap()
-            .contains(&format!("--image \"{host_path}\"")));
 
         for provider in ["claude", "gemini", "antigravity"] {
             req.provider = provider.into();
@@ -13203,6 +13168,22 @@ mod tests {
         assert!(prompt.ends_with(" Active folder: fleet-watch."));
         assert!(!prompt.contains("alice"));
         assert!(!prompt.contains("projects"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cli_shim_rejects_unrepresentable_arguments() {
+        let root = temp_dir("win-cli-shim");
+        for extension in ["cmd", "bat"] {
+            let shim = root.join(format!("codex.{extension}"));
+            for invalid in ["a\rb", "a\nb", "a\0b", "100%"] {
+                assert!(matches!(
+                    cmd_shim_command(&shim, &[invalid.into()]),
+                    Err(PromptError::InvalidInput(_))
+                ));
+            }
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -13278,6 +13259,16 @@ mod tests {
         assert_eq!(out.reply, metachar_prompt);
         assert_eq!(out.provider, "codex");
         assert_eq!(out.model, "gpt-5.3-codex");
+
+        let codex_bat = space_dir.join("codex.bat");
+        fs::rename(&codex_cmd, &codex_bat).unwrap();
+        assert_eq!(
+            resolve_cli_target("codex", runner.path_override.as_deref()),
+            Some(ResolvedCliTarget::CmdShim(
+                strip_windows_verbatim_prefix(fs::canonicalize(&codex_bat).unwrap())
+            ))
+        );
+        assert_eq!(runner.run_prompt(&req).unwrap().reply, metachar_prompt);
 
         let _ = fs::remove_dir_all(&root);
     }
