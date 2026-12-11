@@ -9,6 +9,7 @@ pub mod headless_doctor;
 pub mod json;
 #[cfg(feature = "signing")]
 pub mod license;
+pub mod managed_policy;
 pub mod maximize_usage;
 pub mod output_compactor;
 pub mod pacing;
