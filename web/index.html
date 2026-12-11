@@ -42964,6 +42964,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   var PACING_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"], ["bonsai", "Bonsai"], ["ollama", "Ollama"]];
   var PACING_MODES = [["auto", "Auto"], ["burn", "Burn"], ["hold", "Hold"], ["catch_up", "Catch-up"]];
   var PACING_DEFAULT = { mode: "auto", reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: null };
+  var RESET_BURN_DISABLED_MINS = 0;
+  var DEMO_RESET_BURN_MAX_MINS = 180;
+
   var STREAMS_MAX = 100000;
   var STREAMS_DEFAULT = 4;
 
@@ -42989,7 +42992,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return errs;
   }
 
-  function mountProviderPacing(container, initialPacing, onSave) {
+  function mountProviderPacing(container, initialPacing, onSave, resetBurn) {
     ensureStyle();
     var base = isObj(initialPacing) ? initialPacing : {};
     if (isDemo()) {
@@ -43000,6 +43003,57 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     PACING_PROVIDERS.forEach(function (p) { state[p[0]] = coercePacing(base[p[0]]); });
     var timers = {};
     var cards = {};
+
+    function updateResetBurn(report) {
+      resetBurn = report;
+      PACING_PROVIDERS.forEach(function (p) {
+        var card = cards[p[0]];
+        if (!card || !card.resetBurnState) return;
+        var row = report && report.providers?.[p[0] === "gemini" ? "antigravity" : p[0]];
+        card.resetBurnState.textContent = !row || row.pre_reset_burn_active == null
+          ? "Reset window status unknown"
+          : row.pre_reset_burn_active
+            ? "Using remaining quota before reset"
+            : row.pre_reset_burn_window_mins === RESET_BURN_DISABLED_MINS ? "Off" : "Reset window inactive";
+      });
+    }
+
+    function buildResetBurn(id, uid, c) {
+      var reportId = id === "gemini" ? "antigravity" : id;
+      var row = resetBurn && resetBurn.providers?.[reportId];
+      if (!row && !(isDemo() && ["claude", "codex", "gemini"].includes(id))) return null;
+      var low = resetBurn ? resetBurn.min_window_mins : RESET_BURN_DISABLED_MINS;
+      var high = resetBurn ? resetBurn.max_window_mins : DEMO_RESET_BURN_MAX_MINS;
+      var saved = base[id] && base[id].pre_reset_burn_window_mins;
+      var field = h("input", {
+        type: "number", class: "fw4-input fw4-num", id: uid + "-reset",
+        min: String(low), max: String(high), step: "1", required: "",
+        props: { value: String(saved ?? (row ? row.pre_reset_burn_window_mins : low)) }
+      });
+      var save = h("button", { type: "button", class: "fw4-btn fw4-sm", text: "Save window" });
+      var feedback = h("div", { class: "fw4-status fw4-label", role: "status" });
+      c.resetBurnState = h("div", { class: "fw4-status fw4-label" });
+      save.addEventListener("click", async function () {
+        if (!field.reportValidity()) return;
+        var minutes = field.valueAsNumber;
+        save.disabled = true;
+        try {
+          var patch = { pre_reset_burn_window_mins: minutes };
+          var full = Object.assign({}, base, { [id]: Object.assign({}, base[id], state[id], patch) });
+          var result = await persist("provider_pacing", { provider_pacing: { [id]: patch } }, full);
+          if (result.ok) base = full;
+          feedback.textContent = describeResult(result);
+        } finally {
+          save.disabled = false;
+        }
+      });
+      return h("div", { class: "fw4-stack" }, [
+        h("label", { for: uid + "-reset", class: "fw4-label", text: "Use remaining quota before reset (minutes)" }),
+        h("div", { class: "fw4-row" }, [field, save]),
+        h("div", { class: "fw4-label", text: low + " turns this off." }),
+        c.resetBurnState, feedback
+      ]);
+    }
 
     function readInputs(id) {
       var c = cards[id];
@@ -43027,7 +43081,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       timers[id] = setTimeout(async function () {
         var fields = { mode: draft.mode, reserve_5h_pct: draft.reserve_5h_pct, hard_cap_pct: draft.hard_cap_pct, max_streams: draft.max_streams };
         var full = {};
-        PACING_PROVIDERS.forEach(function (p) { full[p[0]] = Object.assign({}, state[p[0]]); });
+        PACING_PROVIDERS.forEach(function (p) { full[p[0]] = Object.assign({}, base[p[0]], state[p[0]]); });
         var payload = { provider_pacing: {} };
         payload.provider_pacing[id] = fields;
         var r = await persist("provider_pacing", payload, full);
@@ -43072,7 +43126,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           h("label", { class: "fw4-row", for: uid + "-u" }, [c.unlimited, "∞ Unlimited"]),
           c.streams
         ]),
-        c.errors, c.status
+        buildResetBurn(id, uid, c), c.errors, c.status
       ]);
       return c.el;
     }
@@ -43080,9 +43134,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     var grid = h("div", { class: "fw4 fw4-grid" }, PACING_PROVIDERS.map(function (p) { return buildCard(p[0], p[1]); }));
     clear(container);
     container.appendChild(grid);
+    updateResetBurn(resetBurn);
 
     return {
       el: grid,
+      updateResetBurn: updateResetBurn,
       getValue: function () { var o = {}; PACING_PROVIDERS.forEach(function (p) { o[p[0]] = Object.assign({}, state[p[0]]); }); return o; },
       setValue: function (next) {
         next = isObj(next) ? next : {};
@@ -47117,13 +47173,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     block.insertAdjacentElement("afterend", sec);
     if (!W4 || typeof W4.mountProviderPacing !== "function") { host.appendChild(el("p", "section-sub", "Pace controls unavailable.")); return; }
     let initial = {};
+    let resetBurn = null;
     if (!FWX_W4_DEMO) {
       try {
-        const res = await fetch("/api/toggles", { cache: "no-store" });
-        if (res.ok) { const b = await res.json(); if (b && b.provider_pacing && typeof b.provider_pacing === "object") initial = b.provider_pacing; }
+        const [settings, pacing] = await Promise.all([
+          fetch("/api/toggles", { cache: "no-store" }),
+          fetch("/v1/pacing", { cache: "no-store" })
+        ]);
+        if (settings.ok) initial = (await settings.json()).provider_pacing || {};
+        if (pacing.ok) resetBurn = (await pacing.json()).pacing?.pre_reset_burn;
       } catch (err) { console.warn("[FW W4] pacing load", err); }
     }
-    safe(() => W4.mountProviderPacing(host, initial), "pacing");
+    const pacingControls = W4.mountProviderPacing(host, initial, null, resetBurn);
+    window.addEventListener("fw:live-connected", (event) => {
+      pacingControls.updateResetBurn(event.detail?.pre_reset_burn);
+    });
+    window.addEventListener("fw:live-disconnected", () => pacingControls.updateResetBurn(null));
   }
 
   /* ═════════ 6. QUICK CONNECT install command + Run as Script ═════════ */
@@ -73841,10 +73906,12 @@ html, body {
   bindPersonalRagSettings();
   bindStandingGrants();
 
-  // Curated Improvement Loops (6) & 24/7 Autopilot Loops (6) — Full In-App Editable
+  // Curated Improvement Loops & 24/7 Autopilot Loops — Full In-App Editable
   const LOOP_OVERRIDES_STORAGE_KEY = "fw_loop_overrides_v1";
   const LOOP_CAT_IMPROVEMENT = "improvement";
   const LOOP_CAT_AUTOPILOT = "autopilot";
+  const DESIGN_AUDITOR_LOOP_ID = "design_cohesiveness_auditor";
+  const LOOP_SINGLE_RUN = 1;
   const LOOP_NAME_MAX_LEN = 96;
   const LOOP_PROMPT_MAX_LEN = 8192;
   const LOOP_DESC_MAX_LEN = 160;
@@ -73922,6 +73989,16 @@ html, body {
   }
 
   const CURATED_IMPROVEMENT_LOOPS = [
+    {
+      id: DESIGN_AUDITOR_LOOP_ID,
+      category: LOOP_CAT_IMPROVEMENT,
+      name: "Design Cohesiveness & Ways-of-Working Auditor",
+      desc: "Checks recent changes against Orbis engineering and design rules.",
+      enabled: false,
+      cadence: "0 */6 * * *",
+      provider: "auto",
+      prompt: "Read docs/WAYS_OF_WORKING.md. Audit recent commits, affected UI panels, HTTP routes, and documentation together. Check long-term viability, end-to-end planning, in-app editing and custom creation, named constants with units, Rust's #![forbid(unsafe_code)], honest unknowns, plain user-facing language, and parity between dark and light themes. Report each verified finding with severity, file:line evidence, user impact, and the smallest coherent fix. State any gaps in what you could verify. Report findings without changing files."
+    },
     {
       id: "ui_design_guide",
       category: LOOP_CAT_IMPROVEMENT,
@@ -74631,6 +74708,7 @@ html, body {
         prompt: opts.prompt,
         cadence: parsedCadence.cadenceObj,
         category: toDaemonScheduleCategory(opts.category),
+        provider: opts.provider,
         status: opts.enabled ? "active" : "paused"
       },
       parsedCadence
@@ -74731,7 +74809,10 @@ html, body {
             id: loopId,
             cadence: parsedCadence.label,
             provider,
-            enabled
+            enabled,
+            name,
+            prompt,
+            category
           })
         });
         if (res.ok) {
@@ -74862,6 +74943,12 @@ html, body {
           prompt,
           enabled
         });
+        // The auditor keeps its recurring settings in the built-in catalog.
+        const manualOnly = loopId === DESIGN_AUDITOR_LOOP_ID;
+        if (manualOnly) {
+          createSchedulePayload.status = "paused";
+          createSchedulePayload.max_iterations = LOOP_SINGLE_RUN;
+        }
         const regRes = await apiJson("/v1/schedules", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -74880,53 +74967,55 @@ html, body {
           return;
         }
         schedId = createdId;
-        activeEditingLoop.schedule_id = schedId;
-        const desc = deriveShortDesc(prompt, activeEditingLoop.desc || "");
-        const savedLive = Object.assign({}, loopsLiveMap[loopId] || {}, {
-          id: loopId,
-          schedule_id: schedId,
-          name,
-          category,
-          cadence: parsedCadence.label,
-          provider,
-          prompt,
-          desc,
-          enabled
-        });
-        loopsLiveMap[loopId] = savedLive;
-        [catalogImprovement, catalogAutopilot].forEach((arr) => {
-          for (let i = 0; i < arr.length; i++) {
-            if (arr[i] && String(arr[i].id) === String(loopId)) {
-              arr[i] = Object.assign({}, arr[i], savedLive);
+        if (!manualOnly) {
+          activeEditingLoop.schedule_id = schedId;
+          const desc = deriveShortDesc(prompt, activeEditingLoop.desc || "");
+          const savedLive = Object.assign({}, loopsLiveMap[loopId] || {}, {
+            id: loopId,
+            schedule_id: schedId,
+            name,
+            category,
+            cadence: parsedCadence.label,
+            provider,
+            prompt,
+            desc,
+            enabled
+          });
+          loopsLiveMap[loopId] = savedLive;
+          [catalogImprovement, catalogAutopilot].forEach((arr) => {
+            for (let i = 0; i < arr.length; i++) {
+              if (arr[i] && String(arr[i].id) === String(loopId)) {
+                arr[i] = Object.assign({}, arr[i], savedLive);
+              }
             }
+          });
+          nativeSchedulesById[schedId] = Object.assign({}, nativeSchedulesById[schedId] || {}, createSchedulePayload, { id: schedId });
+          const store = readLoopOverrides();
+          const record = {
+            id: loopId,
+            schedule_id: schedId,
+            name,
+            category,
+            cadence: parsedCadence.label,
+            provider,
+            prompt,
+            desc,
+            enabled,
+            is_custom: Boolean(activeEditingLoop.isCustom),
+            pending_sync: false,
+            updated_at: new Date().toISOString()
+          };
+          if (record.is_custom) {
+            store.custom[loopId] = record;
+            delete store.overrides[loopId];
+          } else {
+            store.overrides[loopId] = record;
           }
-        });
-        nativeSchedulesById[schedId] = Object.assign({}, nativeSchedulesById[schedId] || {}, createSchedulePayload, { id: schedId });
-        const store = readLoopOverrides();
-        const record = {
-          id: loopId,
-          schedule_id: schedId,
-          name,
-          category,
-          cadence: parsedCadence.label,
-          provider,
-          prompt,
-          desc,
-          enabled,
-          is_custom: Boolean(activeEditingLoop.isCustom),
-          pending_sync: false,
-          updated_at: new Date().toISOString()
-        };
-        if (record.is_custom) {
-          store.custom[loopId] = record;
-          delete store.overrides[loopId];
-        } else {
-          store.overrides[loopId] = record;
+          writeLoopOverrides(store);
+          if (loopEditModeTag) loopEditModeTag.textContent = schedId;
+          if (loopEditRunNowBtn) loopEditRunNowBtn.title = "Trigger immediate run via POST /v1/schedules/" + schedId + "/run";
+          renderAllLoops();
         }
-        writeLoopOverrides(store);
-        if (loopEditModeTag) loopEditModeTag.textContent = schedId;
-        if (loopEditRunNowBtn) loopEditRunNowBtn.title = "Trigger immediate run via POST /v1/schedules/" + schedId + "/run";
-        renderAllLoops();
       }
 
       setStatus(loopEditStatusBanner, "Triggering POST /v1/schedules/" + schedId + "/run…", "");

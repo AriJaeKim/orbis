@@ -1656,8 +1656,16 @@ fn schedule_cloud_snapshot(
         let config = resolve_skill_dir_for_state_dir(&dir)
             .map(|skill| load_skill_config(&skill))
             .unwrap_or(Value::Null);
-        let toggles = crate::toggles::ToggleStore::new(&dir).load().ok();
-        overlay_persisted_pacing_modes(&mut status, &config, toggles.as_ref());
+        let toggles = crate::toggles::ToggleStore::new(&dir).load();
+        overlay_persisted_pacing_modes(&mut status, &config, toggles.as_ref().ok());
+        match toggles {
+            Ok(toggles) => crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut status, &toggles),
+            Err(_) => {
+                if let Some(status) = status.as_object_mut() {
+                    status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+                }
+            }
+        }
         Some((status, providers.clone()))
     })
 }
@@ -1665,7 +1673,7 @@ fn schedule_cloud_snapshot(
 /// Merge persisted pacing modes (`config.json` `provider_pacing_modes` and `toggles.json`
 /// `provider_pacing[*].mode`) into `status.provider_pacing_modes`. A persisted `hold` always
 /// wins over whatever the status snapshot says.
-fn overlay_persisted_pacing_modes(
+pub(crate) fn overlay_persisted_pacing_modes(
     status: &mut Value,
     config: &Value,
     toggles: Option<&crate::toggles::ToggleState>,

@@ -5751,17 +5751,17 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             prompt_id: None,
         };
         let is_auto = req.provider == "auto";
-        if !is_auto
-            && let Some((status, _)) = self.cloud_snapshot.as_ref().and_then(|f| f())
-            && let Some(modes) = status.get("provider_pacing_modes").and_then(Value::as_object)
-            && modes.iter().any(|(provider, mode)| {
-                provider.eq_ignore_ascii_case(&req.provider)
-                    && mode
-                        .as_str()
-                        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("hold"))
-            })
-        {
-            return Err(format!("provider '{}' is on pacing hold", req.provider));
+        if !is_auto && let Some((status, providers)) = self.cloud_snapshot.as_ref().and_then(|f| f()) {
+            if endpoint_is_held(&status, &providers, None, &req.provider) {
+                return Err(format!("provider '{}' is on pacing hold", req.provider));
+            }
+            if let Some(kind) = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity]
+                .into_iter()
+                .find(|&kind| provider_aliases(kind).contains(&req.provider.as_str()))
+                && crate::dispatch_eval::known_quota_exhausted(&status, kind, (self.now_fn)())
+            {
+                return Err(format!("provider '{}' has used all of its quota", req.provider));
+            }
         }
         let result = if is_auto {
             self.execute_auto_on_tool_capable_cli(&req)
@@ -5845,7 +5845,7 @@ fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
     }
 }
 
-fn endpoint_is_held(
+pub(crate) fn endpoint_is_held(
     status: &Value,
     providers: &Value,
     toggles: Option<&ToggleState>,
@@ -8527,9 +8527,28 @@ fn respond_api_prompt_inner(
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
     let has_image = req.attachments.iter().any(is_image_attachment);
 
-    let toggle_state = config
+    let toggles = config
         .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-        .and_then(|store| store.load().ok());
+        .map(ToggleStore::load)
+        .transpose();
+    let toggle_unavailable = toggles.is_err();
+    let toggle_state = toggles.ok().flatten();
+
+    let mut pacing_status;
+    let pacing_snapshot;
+    let snap = if toggle_state.is_some() || toggle_unavailable {
+        pacing_status = snap.status.clone();
+        if let Some(state) = &toggle_state {
+            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, state);
+            crate::runtime::overlay_persisted_pacing_modes(&mut pacing_status, &Value::Null, Some(state));
+        } else if let Some(status) = pacing_status.as_object_mut() {
+            status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+        }
+        pacing_snapshot = Snapshot { status: &pacing_status, providers: snap.providers };
+        &pacing_snapshot
+    } else {
+        snap
+    };
 
     let mut auto_route_policy = if is_auto {
         let capability_file = provider_eval.and_then(|store| store.load_profiles().ok());

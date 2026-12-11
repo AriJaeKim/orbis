@@ -9,8 +9,9 @@
 //!   out-of-range meters are never coerced to `0%`.
 //! - **5-hour 85% review reserve:** non-review tasks (`implementation`, `fix`,
 //!   `mechanical`, `research`) hold any metered provider with `session_pct >= 85%`
-//!   (`session_review_reserve`); review-class tasks (`review`, `blind_review`,
-//!   `verification`) are allowed up to `99%` (`hard_cap`).
+//!   (`session_review_reserve`); review-class tasks can use the reserve. A verified
+//!   pre-reset burn window lifts the default reserve and 99% cap. Configured hard
+//!   caps, explicit holds and 100% exhaustion still block work.
 //! - **Blind review isolation:** when `task_kind == blind_review`,
 //!   `author_provider` is required (held with `missing_author_provider` when
 //!   omitted or `null`), and `author_provider` is never recommended or used as
@@ -22,10 +23,17 @@
 //!   and never recommends forbidden models such as `gemini-4-carbon`.
 #![forbid(unsafe_code)]
 
-use crate::host::{MemoryPressure, MemorySnapshot, classify_used_percent, snapshot_from_bytes};
+use crate::{
+    host::{MemoryPressure, MemorySnapshot, classify_used_percent, snapshot_from_bytes},
+    toggles::ToggleState,
+};
 use chrono::{DateTime, Utc};
 use fw_core::{
     maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S,
+    pacing::{
+        DEFAULT_PRE_RESET_BURN_WINDOW_MINS, MAX_PRE_RESET_BURN_WINDOW_MINS,
+        MIN_PRE_RESET_BURN_WINDOW_MINS, QUOTA_EXHAUSTED_PCT, in_pre_reset_burn_window,
+    },
     routing_receipt::{RouteCandidate, prepare_eligible_menu},
     source_utilization::normalize_utilization_pct,
 };
@@ -44,6 +52,10 @@ pub const HARD_CAP_PCT: f64 = 99.0;
 
 /// Maximum tolerated future clock skew on meter timestamps, in seconds.
 const FUTURE_SKEW_S: f64 = 300.0;
+const SESSION_WINDOW_MINS: u64 = 300;
+const WEEKLY_WINDOW_MINS: u64 = 10_080;
+const SECONDS_PER_MINUTE: f64 = 60.0;
+const RESET_ROUNDING_TOLERANCE_S: f64 = 1.0;
 
 /// Models that must never be recommended by the deterministic evaluator.
 pub const FORBIDDEN_MODELS: [&str; 1] = ["gemini-4-carbon"];
@@ -433,10 +445,30 @@ enum WindowReading {
     /// Window slot is present but unreadable/invalid (bad reset timestamp or invalid/missing `pct`).
     Invalid,
     /// Valid, non-expired utilization percentage.
-    Valid(f64),
+    Valid(QuotaWindow),
 }
 
-fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowReading {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct QuotaWindow {
+    pct: f64,
+    reset_in_s: Option<f64>,
+}
+
+impl QuotaWindow {
+    fn without_reset(pct: f64) -> Self {
+        Self {
+            pct,
+            reset_in_s: None,
+        }
+    }
+}
+
+fn read_window(
+    window: &Value,
+    expected_min: Option<u64>,
+    duration_mins: u64,
+    now_s: f64,
+) -> WindowReading {
     if window.is_null() {
         return WindowReading::Absent;
     }
@@ -454,6 +486,7 @@ fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowR
     if obj.get("reset_passed") == Some(&Value::Bool(true)) {
         return WindowReading::Expired;
     }
+    let mut reset = None;
     if let Some(epoch_val) = obj.get("resets_at_epoch").filter(|v| !v.is_null()) {
         let Some(epoch_s) = epoch_val.as_f64().filter(|t| t.is_finite() && *t > 0.0) else {
             return WindowReading::Invalid;
@@ -461,6 +494,7 @@ fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowR
         if epoch_s <= now_s {
             return WindowReading::Expired;
         }
+        reset = Some(epoch_s);
     }
     if let Some(resets_val) = obj.get("resets_at").filter(|v| !v.is_null()) {
         let Some(reset_s) = parse_timestamp_s(resets_val) else {
@@ -469,9 +503,18 @@ fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowR
         if reset_s <= now_s {
             return WindowReading::Expired;
         }
+        if reset.is_some_and(|epoch| (epoch - reset_s).abs() > RESET_ROUNDING_TOLERANCE_S) {
+            return WindowReading::Invalid;
+        }
+        reset = Some(reset.map_or(reset_s, |epoch| epoch.max(reset_s)));
     }
     match obj.get("pct").and_then(valid_pct) {
-        Some(pct) => WindowReading::Valid(pct),
+        Some(pct) => WindowReading::Valid(QuotaWindow {
+            pct,
+            reset_in_s: reset
+                .map(|at| at - now_s)
+                .filter(|&seconds| seconds <= duration_mins as f64 * SECONDS_PER_MINUTE),
+        }),
         None => WindowReading::Invalid,
     }
 }
@@ -482,17 +525,18 @@ fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowR
 fn resolve_window_group(
     slots: &[(&Value, Option<u64>)],
     flattened_alias: &Value,
+    duration_mins: u64,
     now_s: f64,
-) -> Result<Option<f64>, &'static str> {
+) -> Result<Option<QuotaWindow>, &'static str> {
     for (slot, expected_min) in slots {
-        match read_window(slot, *expected_min, now_s) {
+        match read_window(slot, *expected_min, duration_mins, now_s) {
             WindowReading::Valid(pct) => return Ok(Some(pct)),
             WindowReading::Expired => return Err("stale_telemetry"),
             WindowReading::Invalid => return Err("unknown_telemetry"),
             WindowReading::Absent | WindowReading::WrongDuration => {}
         }
     }
-    Ok(valid_pct(flattened_alias))
+    Ok(valid_pct(flattened_alias).map(QuotaWindow::without_reset))
 }
 
 fn is_timestamp_stale(raw: &Value, now: DateTime<Utc>) -> bool {
@@ -577,8 +621,8 @@ fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Opt
 
 enum MeterReading {
     Known {
-        session_pct: Option<f64>,
-        weekly_pct: Option<f64>,
+        session: Option<QuotaWindow>,
+        weekly: Option<QuotaWindow>,
         limit_reached: bool,
     },
     Unusable(&'static str),
@@ -656,8 +700,8 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
                 return MeterReading::Unusable("unknown_telemetry");
             }
             return MeterReading::Known {
-                session_pct: Some(session_pct),
-                weekly_pct,
+                session: Some(QuotaWindow::without_reset(session_pct)),
+                weekly: weekly_pct.map(QuotaWindow::without_reset),
                 limit_reached: false,
             };
         }
@@ -691,8 +735,12 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
 
     let now_s = now.timestamp_millis() as f64 / 1000.0;
     let (session_pct, weekly_only_codex) = match resolve_window_group(
-        &[(&meter["five_hour"], None), (&meter["primary"], Some(300))],
+        &[
+            (&meter["five_hour"], None),
+            (&meter["primary"], Some(SESSION_WINDOW_MINS)),
+        ],
         &meter["session_pct"],
+        SESSION_WINDOW_MINS,
         now_s,
     ) {
         Ok(Some(pct)) => (Some(pct), false),
@@ -706,11 +754,12 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
     let weekly_pct = if weekly_only_codex {
         match resolve_window_group(
             &[
-                (&meter["weekly"], Some(10_080)),
-                (&meter["primary"], Some(10_080)),
-                (&meter["secondary"], Some(10_080)),
+                (&meter["weekly"], Some(WEEKLY_WINDOW_MINS)),
+                (&meter["primary"], Some(WEEKLY_WINDOW_MINS)),
+                (&meter["secondary"], Some(WEEKLY_WINDOW_MINS)),
             ],
             &Value::Null,
+            WEEKLY_WINDOW_MINS,
             now_s,
         ) {
             Ok(pct) => pct,
@@ -721,9 +770,10 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
             &[
                 (&meter["seven_day"], None),
                 (&meter["weekly"], None),
-                (&meter["secondary"], Some(10_080)),
+                (&meter["secondary"], Some(WEEKLY_WINDOW_MINS)),
             ],
             &meter["weekly_pct"],
+            WEEKLY_WINDOW_MINS,
             now_s,
         ) {
             Ok(pct) => pct,
@@ -741,10 +791,150 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
         .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
 
     MeterReading::Known {
-        session_pct,
-        weekly_pct,
+        session: session_pct,
+        weekly: weekly_pct,
         limit_reached,
     }
+}
+
+pub(crate) fn known_quota_exhausted(
+    status: &Value,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> bool {
+    if is_demo_object(status) || provider == ProviderKind::Bonsai {
+        return false;
+    }
+    match read_cloud_meter(status, provider, now) {
+        MeterReading::Known {
+            session,
+            weekly,
+            limit_reached,
+        } => {
+            limit_reached
+                || [session, weekly]
+                    .into_iter()
+                    .flatten()
+                    .any(|w| w.pct >= QUOTA_EXHAUSTED_PCT)
+        }
+        MeterReading::Unusable(_) => false,
+    }
+}
+
+fn pre_reset_burn_window_mins(status: &Value, provider: ProviderKind) -> u64 {
+    provider_entry(&status["provider_pre_reset_burn_windows"], provider)
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            if provider == ProviderKind::Claude {
+                DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+            } else {
+                MIN_PRE_RESET_BURN_WINDOW_MINS
+            }
+        })
+}
+
+fn pre_reset_burn_active(
+    status: &Value,
+    provider: ProviderKind,
+    reading: &MeterReading,
+) -> Option<bool> {
+    if status["pre_reset_burn_settings_unavailable"] == true {
+        return None;
+    }
+    let window_mins = pre_reset_burn_window_mins(status, provider);
+    if window_mins == MIN_PRE_RESET_BURN_WINDOW_MINS {
+        return Some(false);
+    }
+    let MeterReading::Known {
+        session,
+        weekly,
+        limit_reached,
+    } = reading
+    else {
+        return None;
+    };
+    let windows = [*session, *weekly];
+    let windows = windows.iter().flatten();
+    if *limit_reached || windows.clone().any(|w| w.pct >= QUOTA_EXHAUSTED_PCT) {
+        return Some(false);
+    }
+    if windows.clone().any(|w| w.reset_in_s.is_none()) {
+        return None;
+    }
+    Some(
+        windows
+            .filter_map(|w| w.reset_in_s)
+            .any(|seconds| in_pre_reset_burn_window(seconds, window_mins)),
+    )
+}
+
+pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert(
+            "provider_pre_reset_burn_windows".into(),
+            Value::Object(
+                toggles
+                    .provider_pacing
+                    .iter()
+                    .filter_map(|(provider, pacing)| {
+                        Some((provider.clone(), pacing.pre_reset_burn_window_mins?.into()))
+                    })
+                    .collect(),
+            ),
+        );
+    }
+}
+
+pub(crate) fn pre_reset_burn_status(
+    status: &Value,
+    providers: &Value,
+    now: DateTime<Utc>,
+) -> Value {
+    let mut rows = serde_json::Map::new();
+    for provider in [
+        ProviderKind::Claude,
+        ProviderKind::Codex,
+        ProviderKind::Antigravity,
+    ] {
+        let reading = if is_demo_object(status) {
+            MeterReading::Unusable("demo_telemetry")
+        } else {
+            read_cloud_meter(status, provider, now)
+        };
+        let capped_or_held =
+            crate::web_host_routes::endpoint_is_held(status, providers, None, provider.as_str())
+                || provider_is_disabled(providers, provider)
+                || match &reading {
+                    MeterReading::Known {
+                        session, weekly, ..
+                    } => {
+                        let (session_cap, weekly_cap) = provider_caps(providers, provider);
+                        session
+                            .zip(session_cap)
+                            .is_some_and(|(window, cap)| window.pct >= cap)
+                            || weekly
+                                .zip(weekly_cap)
+                                .is_some_and(|(window, cap)| window.pct >= cap)
+                    }
+                    MeterReading::Unusable(_) => false,
+                };
+        rows.insert(
+            provider.as_str().into(),
+            serde_json::json!({
+                "pre_reset_burn_window_mins": pre_reset_burn_window_mins(status, provider),
+                "pre_reset_burn_active": if capped_or_held {
+                    Some(false)
+                } else {
+                    pre_reset_burn_active(status, provider, &reading)
+                },
+            }),
+        );
+    }
+    serde_json::json!({
+        "providers": rows,
+        "min_window_mins": MIN_PRE_RESET_BURN_WINDOW_MINS,
+        "max_window_mins": MAX_PRE_RESET_BURN_WINDOW_MINS,
+    })
 }
 
 fn check_bonsai_online(
@@ -810,6 +1000,7 @@ struct RankedChoice {
     effort: EffortLevel,
     /// `0` for unmetered local Bonsai, `1` for metered cloud providers.
     is_metered: u8,
+    auto_burn: bool,
     effective_util_bps: u32,
     session_bps: u32,
     weekly_bps: u32,
@@ -868,6 +1059,7 @@ pub(crate) fn evaluate_for_tier(
         let mut session_pct = None;
         let mut weekly_pct = None;
         let mut reject_reason: Option<&'static str> = None;
+        let mut auto_burn = false;
 
         if snapshot_demo {
             login_valid = false;
@@ -887,6 +1079,14 @@ pub(crate) fn evaluate_for_tier(
         } else if !allows_provider(provider) || provider_is_disabled(providers, provider) {
             enabled = false;
             reject_reason = Some("provider_disabled");
+        } else if crate::web_host_routes::endpoint_is_held(
+            status,
+            providers,
+            None,
+            provider.as_str(),
+        ) {
+            within_quota = false;
+            reject_reason = Some("provider_pacing_hold");
         } else if provider == ProviderKind::Bonsai {
             match check_bonsai_online(status, providers, now) {
                 Ok(()) => {}
@@ -897,33 +1097,41 @@ pub(crate) fn evaluate_for_tier(
                 }
             }
         } else {
-            match read_cloud_meter(status, provider, now) {
+            let reading = read_cloud_meter(status, provider, now);
+            auto_burn = pre_reset_burn_active(status, provider, &reading) == Some(true);
+            match reading {
                 MeterReading::Unusable(why) => {
                     login_valid = false;
                     reject_reason = Some(why);
                 }
                 MeterReading::Known {
-                    session_pct: s_pct,
-                    weekly_pct: w_pct,
+                    session,
+                    weekly,
                     limit_reached,
                 } => {
-                    session_pct = s_pct;
-                    weekly_pct = w_pct;
+                    session_pct = session.map(|w| w.pct);
+                    weekly_pct = weekly.map(|w| w.pct);
                     let (cfg_five_cap, cfg_week_cap) = provider_caps(providers, provider);
-                    let hard_session = cfg_five_cap.map_or(HARD_CAP_PCT, |c| c.min(HARD_CAP_PCT));
-                    let hard_week = cfg_week_cap.map_or(HARD_CAP_PCT, |c| c.min(HARD_CAP_PCT));
+                    let ceiling = if auto_burn {
+                        QUOTA_EXHAUSTED_PCT
+                    } else {
+                        HARD_CAP_PCT
+                    };
+                    let hard_session = cfg_five_cap.map_or(ceiling, |cap| cap.min(ceiling));
+                    let hard_week = cfg_week_cap.map_or(ceiling, |cap| cap.min(ceiling));
 
-                    if provider.has_weekly_quota() && w_pct.is_none() {
+                    if provider.has_weekly_quota() && weekly_pct.is_none() {
                         login_valid = false;
                         reject_reason = Some("unknown_telemetry");
                     } else if limit_reached
-                        || s_pct.is_some_and(|s| s >= hard_session)
-                        || w_pct.is_some_and(|w| w >= hard_week)
+                        || session_pct.is_some_and(|s| s >= hard_session)
+                        || weekly_pct.is_some_and(|w| w >= hard_week)
                     {
                         within_quota = false;
                         reject_reason = Some("hard_cap");
-                    } else if !req.task_kind.is_review_class()
-                        && s_pct.is_some_and(|s| s >= SESSION_REVIEW_RESERVE_PCT)
+                    } else if !auto_burn
+                        && !req.task_kind.is_review_class()
+                        && session_pct.is_some_and(|s| s >= SESSION_REVIEW_RESERVE_PCT)
                     {
                         within_quota = false;
                         reject_reason = Some("session_review_reserve");
@@ -975,6 +1183,7 @@ pub(crate) fn evaluate_for_tier(
                     model: m,
                     effort: e,
                     is_metered,
+                    auto_burn,
                     effective_util_bps: eff_bps,
                     session_bps: sess_bps,
                     weekly_bps: week_bps,
@@ -991,6 +1200,7 @@ pub(crate) fn evaluate_for_tier(
 
     ranked.sort_by_key(|(_, c)| {
         (
+            !c.auto_burn,
             c.is_metered,
             c.effective_util_bps,
             c.session_bps,
@@ -1148,6 +1358,82 @@ mod tests {
             author_provider: None,
             touched_paths: None,
         }
+    }
+
+    #[test]
+    fn pre_reset_burn_changes_dispatch_only_with_known_remaining_quota() {
+        let request = req(TaskKind::Implementation, RiskLevel::Medium);
+        let providers = json!({});
+        let at = now();
+        let deadline_s = (DEFAULT_PRE_RESET_BURN_WINDOW_MINS as f64 * SECONDS_PER_MINUTE) as i64;
+        let at_s = at.timestamp();
+        let window = |used| {
+            let mut snapshot = healthy_meters(used, 10.0, 10.0);
+            snapshot["meters"]["claude"]["five_hour"]["resets_at_epoch"] = json!(at_s + deadline_s);
+            snapshot["meters"]["claude"]["seven_day"]["resets_at_epoch"] =
+                json!(at_s + deadline_s + 1);
+            snapshot
+        };
+        let inspect = |snapshot: &Value| {
+            let decision = evaluate_at(&request, snapshot, &providers, None, at);
+            let claude = decision
+                .considered_providers
+                .iter()
+                .find(|row| row.provider == ProviderKind::Claude)
+                .unwrap();
+            let report = pre_reset_burn_status(snapshot, &providers, at);
+            (
+                decision.provider,
+                claude.reason.clone(),
+                report["providers"]["claude"]["pre_reset_burn_active"].clone(),
+            )
+        };
+
+        let active = window(99.5);
+        assert_eq!(
+            inspect(&active),
+            (Some(ProviderKind::Claude), "eligible".into(), json!(true))
+        );
+        let mut outside = window(90.0);
+        outside["meters"]["claude"]["five_hour"]["resets_at_epoch"] = json!(at_s + deadline_s + 1);
+        let (provider, reason, status) = inspect(&outside);
+        assert_ne!(provider, Some(ProviderKind::Claude));
+        assert_eq!(
+            (reason.as_str(), status),
+            ("session_review_reserve", json!(false))
+        );
+
+        let mut disabled = window(90.0);
+        disabled["provider_pre_reset_burn_windows"] = json!({"claude": 0});
+        let (_, reason, status) = inspect(&disabled);
+        assert_eq!(
+            (reason.as_str(), status),
+            ("session_review_reserve", json!(false))
+        );
+
+        let mut missing = window(90.0);
+        missing["meters"]["claude"]["five_hour"]["resets_at_epoch"] = Value::Null;
+        let (_, reason, status) = inspect(&missing);
+        assert_eq!(
+            (reason.as_str(), status),
+            ("session_review_reserve", Value::Null)
+        );
+
+        let mut stale = window(90.0);
+        stale["meters"]["claude"]["stale"] = json!(true);
+        let (_, reason, status) = inspect(&stale);
+        assert_eq!((reason.as_str(), status), ("stale_telemetry", Value::Null));
+
+        let (_, reason, status) = inspect(&window(QUOTA_EXHAUSTED_PCT));
+        assert_eq!((reason.as_str(), status), ("hard_cap", json!(false)));
+
+        let mut held = window(90.0);
+        held["provider_pacing_modes"] = json!({"anthropic": "hold"});
+        let (_, reason, status) = inspect(&held);
+        assert_eq!(
+            (reason.as_str(), status),
+            ("provider_pacing_hold", json!(false))
+        );
     }
 
     #[test]

@@ -4266,9 +4266,19 @@ pub(crate) fn respond_live(
         None
     };
 
-    let toggles_val = toggles
-        .and_then(|store| store.load().ok())
-        .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
+    let toggle_state = toggles.map(ToggleStore::load).transpose();
+    let pre_reset_burn = toggle_state.as_ref().ok().map(|state| {
+        let mut status = snap.status.clone();
+        if let Some(state) = state {
+            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut status, state);
+            crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(state));
+        }
+        crate::dispatch_eval::pre_reset_burn_status(&status, snap.providers, now)
+    });
+    let toggles_val = toggle_state
+        .ok()
+        .flatten()
+        .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
 
     let rag_report = if let Some(rag) = live.and_then(|s| s.rag.as_ref()) {
@@ -4455,6 +4465,10 @@ pub(crate) fn respond_live(
     payload.insert("providers".into(), providers_val);
     payload.insert("colab".into(), colab_pacing);
     payload.insert("toggles".into(), toggles_val);
+    payload.insert(
+        "pre_reset_burn".into(),
+        pre_reset_burn.unwrap_or(Value::Null),
+    );
     payload.insert("rag".into(), rag);
     payload.insert("rag_contents".into(), rag_contents);
     payload.insert("rag_server".into(), rag_server);

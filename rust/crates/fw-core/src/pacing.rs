@@ -1,7 +1,136 @@
+#![forbid(unsafe_code)]
+
 use caseless::Caseless;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+
+pub const DEFAULT_PRE_RESET_BURN_WINDOW_MINS: u64 = 30;
+pub const MIN_PRE_RESET_BURN_WINDOW_MINS: u64 = 0;
+pub const MAX_PRE_RESET_BURN_WINDOW_MINS: u64 = 180;
+pub const QUOTA_EXHAUSTED_PCT: f64 = 100.0;
+const SECONDS_PER_MINUTE: u64 = 60;
+
+/// Resolve the saved setting for a provider, accepting the meter and dashboard aliases.
+pub fn provider_pre_reset_burn_window_mins(profiles: &Value, provider: &str) -> u64 {
+    let names = match provider {
+        "claude" | "anthropic" => ["claude", "anthropic"],
+        "codex" | "openai" => ["codex", "openai"],
+        "antigravity" | "gemini" => ["antigravity", "gemini"],
+        _ => return MIN_PRE_RESET_BURN_WINDOW_MINS,
+    };
+    for name in names {
+        let profile = &profiles[name];
+        if profile["mode"] == "hold" {
+            return MIN_PRE_RESET_BURN_WINDOW_MINS;
+        }
+    }
+    for name in names {
+        let value = &profiles[name]["pre_reset_burn_window_mins"];
+        if !value.is_null() {
+            return value
+                .as_u64()
+                .filter(|&mins| mins <= MAX_PRE_RESET_BURN_WINDOW_MINS)
+                .unwrap_or(MIN_PRE_RESET_BURN_WINDOW_MINS);
+        }
+    }
+    if names[0] == "claude" {
+        DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+    } else {
+        MIN_PRE_RESET_BURN_WINDOW_MINS
+    }
+}
+
+/// Both standard gate meters must be fresh, below exhaustion, and have a future reset.
+pub fn gate_pre_reset_burn_active(
+    profiles: &Value,
+    provider: &str,
+    mut fresh_meter: impl FnMut(&str) -> Option<(f64, f64)>,
+    now_s: f64,
+) -> bool {
+    let window_mins = provider_pre_reset_burn_window_mins(profiles, provider);
+    if window_mins == MIN_PRE_RESET_BURN_WINDOW_MINS {
+        return false;
+    }
+    let mut in_window = false;
+    for window in ["five_hour", "weekly"] {
+        let Some((used_pct, reset_s)) = fresh_meter(window) else {
+            return false;
+        };
+        let reset_in_s = reset_s - now_s;
+        if !(0.0..QUOTA_EXHAUSTED_PCT).contains(&used_pct)
+            || !reset_in_s.is_finite()
+            || reset_in_s <= 0.0
+        {
+            return false;
+        }
+        in_window |= in_pre_reset_burn_window(reset_in_s, window_mins);
+    }
+    in_window
+}
+
+#[cfg(test)]
+mod pre_reset_tests {
+    use super::*;
+
+    #[test]
+    fn queue_gate_requires_fresh_quota_for_both_windows() {
+        let now = 1_000_000.0;
+        let boundary = (DEFAULT_PRE_RESET_BURN_WINDOW_MINS * SECONDS_PER_MINUTE) as f64;
+        let reset = now + boundary;
+        let profiles = json!({});
+        let meters = |week_pct, week_reset: Option<f64>| {
+            move |window: &str| {
+                if window == "five_hour" {
+                    Some((99.5, reset))
+                } else {
+                    week_reset.map(|reset| (week_pct, reset))
+                }
+            }
+        };
+        assert!(gate_pre_reset_burn_active(
+            &profiles,
+            "anthropic",
+            meters(20.0, Some(reset + 1.0)),
+            now
+        ));
+        assert!(!gate_pre_reset_burn_active(
+            &profiles,
+            "anthropic",
+            meters(QUOTA_EXHAUSTED_PCT, Some(reset + 1.0)),
+            now
+        ));
+        assert!(!gate_pre_reset_burn_active(
+            &profiles,
+            "anthropic",
+            meters(20.0, None),
+            now
+        ));
+        let disabled =
+            json!({"claude": {"pre_reset_burn_window_mins": MIN_PRE_RESET_BURN_WINDOW_MINS}});
+        assert!(!gate_pre_reset_burn_active(
+            &disabled,
+            "anthropic",
+            meters(20.0, Some(reset)),
+            now
+        ));
+        assert!(!in_pre_reset_burn_window(
+            boundary + 1.0,
+            DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+        ));
+        assert!(!in_pre_reset_burn_window(
+            0.0,
+            DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+        ));
+    }
+}
+
+/// Check the configured window against a trusted, future reset countdown.
+pub fn in_pre_reset_burn_window(reset_in_s: f64, window_mins: u64) -> bool {
+    window_mins <= MAX_PRE_RESET_BURN_WINDOW_MINS
+        && reset_in_s > 0.0
+        && reset_in_s <= (window_mins * SECONDS_PER_MINUTE) as f64
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
