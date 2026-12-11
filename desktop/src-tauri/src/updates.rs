@@ -1018,7 +1018,7 @@ print('{}')
             "schema_version": 1,
             "enabled": true,
             "removed": false,
-            "repo": "AriJaeKim/fleet-watch",
+            "repo": "AriJaeKim/orbis",
             "current_version": "0.3.0",
             "latest_version": "0.4.0",
             "last_checked_at": "2026-12-10T09:00:00Z",

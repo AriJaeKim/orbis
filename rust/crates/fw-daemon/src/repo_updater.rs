@@ -52,14 +52,14 @@ pub const UPDATER_REMOVE_PATH: &str = "/v1/updater/remove";
 pub const UPDATER_RESTORE_PATH: &str = "/v1/updater/restore";
 
 /// Default GitHub repository (`owner/name`) checked for releases.
-pub const DEFAULT_UPDATER_REPO: &str = "AriJaeKim/fleet-watch";
+pub const DEFAULT_UPDATER_REPO: &str = "AriJaeKim/orbis";
 /// Required URL prefix for GitHub Releases API requests.
 pub const GITHUB_API_REPOS_PREFIX: &str = "https://api.github.com/repos/";
 /// Required URL suffix for GitHub Releases API latest-release requests.
 pub const GITHUB_RELEASES_LATEST_SUFFIX: &str = "/releases/latest";
 /// Canonical GitHub Releases API URL for [`DEFAULT_UPDATER_REPO`].
 pub const GITHUB_RELEASES_LATEST_URL: &str =
-    "https://api.github.com/repos/AriJaeKim/fleet-watch/releases/latest";
+    "https://api.github.com/repos/AriJaeKim/orbis/releases/latest";
 /// Allowed URL prefix for release HTML pages returned by GitHub.
 pub const GITHUB_HTML_URL_PREFIX: &str = "https://github.com/";
 
@@ -1272,8 +1272,8 @@ mod tests {
         fn ok_release(tag_name: &str) -> Arc<Self> {
             let body = serde_json::to_vec(&json!({
                 "tag_name": tag_name,
-                "name": format!("Fleet Watch {tag_name}"),
-                "html_url": format!("https://github.com/AriJaeKim/fleet-watch/releases/tag/{tag_name}"),
+                "name": format!("Orbis {tag_name}"),
+                "html_url": format!("https://github.com/AriJaeKim/orbis/releases/tag/{tag_name}"),
                 "draft": false,
                 "prerelease": false,
             }))
@@ -1386,7 +1386,7 @@ mod tests {
         assert_eq!(body["update_available"], true);
         assert_eq!(
             body["release_url"],
-            "https://github.com/AriJaeKim/fleet-watch/releases/tag/v0.4.2"
+            "https://github.com/AriJaeKim/orbis/releases/tag/v0.4.2"
         );
 
         // Fresh RepoUpdater instance (simulating daemon restart) reads persisted metadata.
@@ -1732,14 +1732,14 @@ mod tests {
     fn release_parsing_handles_valid_draft_malformed_and_upstream_errors() {
         // Valid with v-prefix and html_url.
         let parsed = parse_github_release(
-            br#"{"tag_name":"v1.2.3","html_url":"https://github.com/AriJaeKim/fleet-watch/releases/tag/v1.2.3","draft":false}"#,
+            br#"{"tag_name":"v1.2.3","html_url":"https://github.com/AriJaeKim/orbis/releases/tag/v1.2.3","draft":false}"#,
         )
         .unwrap();
         assert_eq!(parsed.tag_name, "v1.2.3");
         assert_eq!(parsed.version, "1.2.3");
         assert_eq!(
             parsed.html_url.as_deref(),
-            Some("https://github.com/AriJaeKim/fleet-watch/releases/tag/v1.2.3")
+            Some("https://github.com/AriJaeKim/orbis/releases/tag/v1.2.3")
         );
         assert_eq!(compute_update_available("0.1.0", &parsed.version), Some(true));
         assert_eq!(compute_update_available("1.2.3", &parsed.version), Some(false));
@@ -1791,8 +1791,8 @@ mod tests {
 
         // URL validator and curl status trailer parser.
         assert!(validate_github_release_url(GITHUB_RELEASES_LATEST_URL));
-        assert!(!validate_github_release_url("http://api.github.com/repos/AriJaeKim/fleet-watch/releases/latest"));
-        assert!(!validate_github_release_url("https://evil.example/repos/AriJaeKim/fleet-watch/releases/latest"));
+        assert!(!validate_github_release_url("http://api.github.com/repos/AriJaeKim/orbis/releases/latest"));
+        assert!(!validate_github_release_url("https://evil.example/repos/AriJaeKim/orbis/releases/latest"));
         assert!(!validate_github_release_url("https://api.github.com/repos/a/b/c/releases/latest"));
         let split = split_curl_status_trailer(b"{\"tag_name\":\"v0.2.0\"}\n200\n").unwrap();
         assert_eq!(split.status, 200);
@@ -2121,8 +2121,8 @@ mod tests {
                 }
                 let body = serde_json::to_vec(&json!({
                     "tag_name": "v9.9.9",
-                    "name": "Fleet Watch v9.9.9",
-                    "html_url": "https://github.com/AriJaeKim/fleet-watch/releases/tag/v9.9.9",
+                    "name": "Orbis v9.9.9",
+                    "html_url": "https://github.com/AriJaeKim/orbis/releases/tag/v9.9.9",
                     "draft": false,
                     "prerelease": false,
                 }))
