@@ -13,6 +13,7 @@ pub mod managed_policy;
 pub mod maximize_usage;
 pub mod output_compactor;
 pub mod pacing;
+pub mod project_config;
 pub mod provider_capabilities;
 pub mod providers;
 pub mod pulse_spectrum;
