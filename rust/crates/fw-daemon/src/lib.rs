@@ -75,6 +75,7 @@ pub mod sse;
 pub mod standalone_cutover_route;
 mod storage;
 pub mod subprocess_runner;
+mod t3_integration;
 pub mod t3_quota;
 pub mod tailscale;
 pub mod telemetry_sqlite;

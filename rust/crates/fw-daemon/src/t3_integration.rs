@@ -1,0 +1,347 @@
+//! Read-only bridge evidence. Repository commands are inspected, never executed.
+use crate::{
+    live_routes::{LiveServices, LocalServiceProber},
+    t3_quota::{T3QuotaConfig, project_quota},
+    workspace_lease::GLOBAL_COORDINATOR,
+    workspace_routes::WorkspaceRoots,
+    worktrees::WorktreeService,
+};
+use chrono::{DateTime, Utc};
+use fw_core::{
+    project_config::{CommandKind, command_fingerprint, parse_project_config},
+    project_trust::{ProjectTrustStore, TrustStatus},
+    shared_checkout_guard::{ActiveCheckout, check_shared_checkout_operation},
+    storage::VerifiedDir,
+    usage_merge::{
+        EnvironmentUsage, USAGE_CONTRACT_VERSION, UsageSource, UsageSourceFingerprint,
+        UsageSourceStatus, merge_usage,
+    },
+};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub(crate) fn userdata() -> Option<PathBuf> {
+    let home = std::env::var_os("T3CODE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|p| p.join(".t3")))?;
+    Some(home.join("userdata"))
+}
+
+pub(crate) fn state_path() -> Option<PathBuf> {
+    let path = userdata()?.join("statev2.sqlite");
+    // An installation discovered at startup must stay readable. Never create a missing DB.
+    (!matches!(path.try_exists(), Ok(false))).then_some(path)
+}
+
+const UNKNOWN: &str = "active checkout state unavailable";
+pub(crate) fn check_idle(
+    db: &Path,
+    targets: &[&Path],
+    operation: &[&str],
+) -> Result<(), &'static str> {
+    let conn =
+        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| UNKNOWN)?;
+    conn.busy_timeout(Duration::from_millis(100))
+        .map_err(|_| UNKNOWN)?;
+    // Legacy projection_threads doesn't contain v2 threads. Keep archived runs, and
+    // use LEFT JOIN so orphaned active records cannot silently grant permission.
+    let mut query = conn
+        .prepare(
+            "SELECT r.thread_id, json_extract(t.payload_json, '$.worktreePath'),
+                p.workspace_root, p.tracked_folders_json
+         FROM orchestration_v2_projection_runs r
+         LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+         LEFT JOIN projection_projects p ON p.project_id=t.project_id
+         WHERE r.completed_at IS NULL LIMIT 1025",
+        )
+        .map_err(|_| UNKNOWN)?;
+    let mut rows = query.query([]).map_err(|_| UNKNOWN)?;
+    let mut active = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| UNKNOWN)? {
+        let id: String = row.get(0).map_err(|_| UNKNOWN)?;
+        let mut add = |path: &str| {
+            if id.is_empty() || !Path::new(path).is_absolute() || active.len() >= 1024 {
+                return Err(UNKNOWN);
+            }
+            active.push((id.clone(), PathBuf::from(path)));
+            Ok(())
+        };
+        if let Some(path) = row.get::<_, Option<String>>(1).map_err(|_| UNKNOWN)? {
+            add(&path)?;
+        } else {
+            add(row
+                .get_ref(2)
+                .map_err(|_| UNKNOWN)?
+                .as_str()
+                .map_err(|_| UNKNOWN)?)?;
+            let raw: Option<String> = row.get(3).map_err(|_| UNKNOWN)?;
+            if let Some(raw) = raw {
+                if raw.len() > 256 * 1024 {
+                    return Err(UNKNOWN);
+                }
+                let folders: Vec<Value> = serde_json::from_str(&raw).map_err(|_| UNKNOWN)?;
+                for folder in folders {
+                    add(folder["path"].as_str().ok_or(UNKNOWN)?)?;
+                }
+            }
+        }
+    }
+    let checkouts: Vec<_> = active
+        .iter()
+        .map(|(id, path)| ActiveCheckout {
+            thread_id: id,
+            checkout_root: path,
+        })
+        .collect();
+    for target in targets {
+        check_shared_checkout_operation(target, "", operation, &checkouts)
+            .map_err(|_| "checkout busy or unresolved")?;
+    }
+    Ok(())
+}
+
+fn config_summary(root: &Path, store: &ProjectTrustStore) -> Option<Value> {
+    let Ok((trust, config)) = store.inspect_config(root) else {
+        return Some(json!({"status":"unknown"}));
+    };
+    let (file, bytes) = config?;
+    let Some(config) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| parse_project_config(s).ok())
+    else {
+        return Some(json!({"file":file,"status":"invalid"}));
+    };
+    let commands: Vec<_> = config
+        .approvable_commands()
+        .into_iter()
+        .map(|cmd| {
+            let trigger = match cmd.kind {
+                CommandKind::RunOnWorktreeCreate(_) => "runOnWorktreeCreate",
+                CommandKind::RunOnSettle(_) => "runOnSettle",
+                CommandKind::LayoutCreate => "worktreeLayout.create",
+                CommandKind::LayoutRemove => "worktreeLayout.remove",
+            };
+            json!({"trigger":trigger,"fingerprint":command_fingerprint(&cmd.command)})
+        })
+        .collect();
+    let status = match trust {
+        TrustStatus::Trusted => "trusted",
+        TrustStatus::FingerprintMismatch => "fingerprint_mismatch",
+        TrustStatus::Unknown => "unknown",
+        TrustStatus::Untrusted => "untrusted",
+    };
+    Some(json!({"file":file,"status":status,"commands":commands}))
+}
+
+// Cache entries represent different queries. Only the latest summary describes
+// the current scan. Its sources may alias one another across mounted homes.
+fn usage_snapshot(cache: &Value, now: DateTime<Utc>) -> Option<Value> {
+    let (read_at, summary) = cache["entries"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let s = &entry["summary"];
+            Some((s["readAt"].as_str()?.parse::<DateTime<Utc>>().ok()?, s))
+        })
+        .max_by_key(|(stamp, _)| *stamp)?;
+    if read_at > now {
+        return None;
+    }
+    let mut sources = Vec::new();
+    for source in summary["sources"].as_array()? {
+        if source["status"] == "missing" {
+            continue;
+        }
+        if source["status"] != "ok" {
+            return None;
+        }
+        let fp = &source["fingerprint"];
+        sources.push(UsageSource {
+            fingerprint: UsageSourceFingerprint {
+                host_id: fp["hostId"].as_str()?.into(),
+                provider: fp["provider"].as_str()?.into(),
+                resolved_home_path: fp["resolvedHomePath"].as_str()?.into(),
+                volume_id: fp["volumeId"].as_str()?.into(),
+                physical_source_id: fp["physicalSourceId"].as_str().map(str::to_owned),
+            },
+            status: UsageSourceStatus::Complete,
+            distinct_sessions: source["distinctSessions"].as_u64()?,
+        });
+    }
+    let merged = merge_usage(
+        &[EnvironmentUsage {
+            environment_id: "bridge".into(),
+            label: "bridge".into(),
+            contract_version: summary["contractVersion"].as_u64()?.try_into().ok()?,
+            read_at,
+            time_zone: summary["timeZone"].as_str()?.into(),
+            model_filter: None,
+            sources,
+            buckets: vec![],
+        }],
+        USAGE_CONTRACT_VERSION,
+    );
+    if merged.sessions_by_provider.is_empty() {
+        return None;
+    }
+    Some(json!({"readAt":read_at,"sessions":merged.sessions}))
+}
+
+pub(crate) fn status(
+    snapshot: &Value,
+    config: &T3QuotaConfig,
+    now: DateTime<Utc>,
+    live: Option<&LiveServices>,
+    worktrees: Option<&WorktreeService>,
+    roots: Option<&WorkspaceRoots>,
+) -> Value {
+    let service = match live.and_then(|s| s.service_prober.as_deref()) {
+        Some(prober) => prober.probe_services(),
+        None => LocalServiceProber::probe_ports(
+            &[("t3_code", crate::live_routes::DEFAULT_T3_CODE_PORT)],
+            Duration::from_millis(50),
+        ),
+    }
+    .remove("t3_code");
+    let online = service.as_ref().is_some_and(|s| s.up);
+    let projected = project_quota(snapshot, config, now, None);
+    let fresh = projected["accounts"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    let usage = online
+        .then(|| {
+            let dir = VerifiedDir::strict(live?.bridge_userdata.as_deref()?).ok()?;
+            let bytes = dir
+                .bounded_read("usage-summary-cache-v1.json", 4 * 1024 * 1024)
+                .ok()?;
+            usage_snapshot(&serde_json::from_slice(&bytes).ok()?, now)
+        })
+        .flatten();
+    let paths: BTreeSet<_> = worktrees
+        .into_iter()
+        .flat_map(|w| w.project_paths())
+        .chain(roots.into_iter().flat_map(|r| r.project_paths()))
+        .collect();
+    let projects = live.and_then(|s| s.skill_dir.as_ref()).map(|dir| {
+        let store = ProjectTrustStore::new(dir);
+        paths
+            .into_iter()
+            .filter_map(|root| {
+                let mut summary = config_summary(root, &store)?;
+                summary["root"] = json!(root.to_string_lossy());
+                Some(summary)
+            })
+            .collect::<Vec<_>>()
+    });
+    json!({
+        "bridge":service,
+        "quota":{"syncConfirmed":null,"freshness":if online && fresh {"fresh"} else {"unknown"},
+                 "updatedAt":if online && fresh {snapshot.get("updated_at")} else {None}},
+        "usage":usage,"projects":projects,"leases":GLOBAL_COORDINATOR.snapshot()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktrees::{WorktreeError, tests::TempGitFixture};
+
+    #[test]
+    fn compatibility_files_share_fingerprints_but_changes_revoke_trust() {
+        let fix = TempGitFixture::new("example-config");
+        let store = ProjectTrustStore::new(&fix.outside);
+        let summary = || config_summary(&fix.repo, &store).unwrap();
+        let content = r#"{"scripts":[{"name":"example","command":"example command","runOnWorktreeCreate":true,"runOnSettle":true}],"worktreeLayout":{"create":"example create","remove":"example remove"}}"#;
+        assert!(config_summary(&fix.repo, &store).is_none());
+        std::fs::write(fix.repo.join("t3.json"), content).unwrap();
+        let legacy = summary();
+        assert_eq!(legacy["status"], "untrusted");
+        assert_eq!(legacy["commands"].as_array().unwrap().len(), 4);
+        assert!(!legacy.to_string().contains("example command"));
+        store.grant(&fix.repo, &[]).unwrap();
+        assert_eq!(summary()["status"], "trusted");
+        let primary = fix.repo.join("orbis.json");
+        std::fs::write(&primary, content).unwrap();
+        assert_eq!(summary()["file"], "orbis.json");
+        assert_eq!(summary()["commands"], legacy["commands"]);
+        assert_eq!(summary()["status"], "fingerprint_mismatch");
+        store.grant(&fix.repo, &[]).unwrap();
+        std::fs::write(
+            &primary,
+            content.replace("example command", "example changed"),
+        )
+        .unwrap();
+        assert_ne!(summary()["commands"][0], legacy["commands"][0]);
+        assert_eq!(summary()["status"], "fingerprint_mismatch");
+        std::fs::write(&primary, "{").unwrap();
+        assert_eq!(summary()["status"], "invalid");
+    }
+
+    #[test]
+    fn active_bridge_checkout_blocks_create_and_force_remove() {
+        let fix = TempGitFixture::new("example-bridge");
+        let db = fix.outside.join("example.sqlite");
+        let mut service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+        service.bridge_db = Some(db.clone());
+        let create = || service.create("example", "example", None, None);
+        assert!(matches!(create(), Err(WorktreeError::Conflict(_))));
+        assert!(!db.exists());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE orchestration_v2_projection_runs(thread_id,completed_at);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,payload_json);
+        CREATE TABLE projection_projects(project_id,workspace_root,tracked_folders_json);
+        INSERT INTO orchestration_v2_projection_runs VALUES('example',NULL);
+        INSERT INTO orchestration_v2_projection_threads VALUES('example',1,'{\"worktreePath\":null}');").unwrap();
+        assert!(matches!(create(), Err(WorktreeError::Conflict(_))));
+        conn.execute(
+            "INSERT INTO projection_projects VALUES(1,?1,?2)",
+            rusqlite::params![
+                fix.outside.to_str().unwrap(),
+                json!([{"path":fix.repo}]).to_string()
+            ],
+        )
+        .unwrap();
+        assert!(matches!(create(), Err(WorktreeError::Conflict(_))));
+        let set_path = |path: &Path| {
+            conn.execute(
+                "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+                [json!({"worktreePath":path}).to_string()],
+            )
+            .unwrap()
+        };
+        set_path(&fix.outside);
+        create().unwrap();
+        let target = fix.worktree_root.join("example");
+        set_path(&target.join("nested"));
+        assert!(matches!(
+            service.remove("example", true),
+            Err(WorktreeError::Conflict(_))
+        ));
+        assert!(target.join("README.md").is_file());
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET completed_at=1",
+            [],
+        )
+        .unwrap();
+        assert!(service.remove("example", true).unwrap().removed);
+    }
+
+    #[test]
+    fn usage_deduplicates_physical_sources_and_rejects_missing_counts() {
+        let now = Utc::now();
+        let source = |host: &str| {
+            json!({"status":"ok","distinctSessions":4,"fingerprint":{
+                "hostId":host,"provider":"example","resolvedHomePath":"/example","volumeId":host,"physicalSourceId":"example"
+            }})
+        };
+        let mut cache = json!({"entries":[{"summary":{"contractVersion":USAGE_CONTRACT_VERSION,"readAt":now,"timeZone":"UTC","sources":[source("example"),source("example2")]}}]});
+        assert_eq!(usage_snapshot(&cache, now).unwrap()["sessions"], 4);
+        cache["entries"][0]["summary"]["sources"][0]["distinctSessions"] = Value::Null;
+        assert!(usage_snapshot(&cache, now).is_none());
+    }
+}

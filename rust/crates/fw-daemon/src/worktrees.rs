@@ -17,7 +17,7 @@ use crate::{
     storage::{is_reparse_or_symlink, verify_dir_no_reparse},
     subprocess_runner::truncate_utf8_str,
     threads::validate_id,
-    workspace_lease::{with_checkpoint_restore_reservation, with_workspace_lease},
+    workspace_lease::{GLOBAL_COORDINATOR, ReservationKind},
 };
 use fw_core::secrets;
 use fw_meters::ChildGuard;
@@ -1513,6 +1513,7 @@ pub fn create_worktree(
         worktree_id,
         branch_name,
         base_ref,
+        None,
         DEFAULT_GIT_TIMEOUT,
     )
 }
@@ -1523,6 +1524,7 @@ fn create_worktree_with_timeout(
     worktree_id: &str,
     branch_name: &str,
     base_ref: &str,
+    bridge_db: Option<&Path>,
     timeout: Duration,
 ) -> Result<WorktreeInfo, WorktreeError> {
     validate_worktree_id(worktree_id)?;
@@ -1534,7 +1536,7 @@ fn create_worktree_with_timeout(
     let candidate = canonical_root.join(worktree_id);
     verify_direct_child(&canonical_root, &candidate, worktree_id)?;
 
-    with_lifecycle_workspace(&canonical_repo, &candidate, || {
+    with_lifecycle_workspace(&canonical_repo, &candidate, bridge_db, || {
         create_worktree_locked(
             &canonical_repo,
             &canonical_root,
@@ -1549,8 +1551,21 @@ fn create_worktree_with_timeout(
 
 // Reserve the checkout before leasing the owning repo. All lifecycle callers
 // use this order, and the diff-cache mutex is never held while waiting.
-fn with_lifecycle_workspace<R>(repo: &Path, target: &Path, mutate: impl FnOnce() -> R) -> R {
-    with_checkpoint_restore_reservation(target, || with_workspace_lease(repo, mutate))
+fn with_lifecycle_workspace<R>(
+    repo: &Path,
+    target: &Path,
+    bridge_db: Option<&Path>,
+    mutate: impl FnOnce() -> Result<R, WorktreeError>,
+) -> Result<R, WorktreeError> {
+    let _guard = GLOBAL_COORDINATOR
+        .reserve_paths(&[repo, target], ReservationKind::Restore, true)
+        .ok_or_else(|| WorktreeError::Conflict("checkout in use by delegate".into()))?;
+    let _leases = GLOBAL_COORDINATOR.acquire_pair(repo, target);
+    if let Some(db) = bridge_db {
+        crate::t3_integration::check_idle(db, &[repo, target], &["worktree"])
+            .map_err(|reason| WorktreeError::Conflict(reason.into()))?;
+    }
+    mutate()
 }
 
 fn create_worktree_locked(
@@ -1931,6 +1946,7 @@ pub fn remove_worktree_with_options(
         worktree_root,
         worktree_id,
         force,
+        None,
         DEFAULT_GIT_TIMEOUT,
     )
 }
@@ -1940,6 +1956,7 @@ fn remove_worktree_with_options_and_timeout(
     worktree_root: &Path,
     worktree_id: &str,
     force: bool,
+    bridge_db: Option<&Path>,
     timeout: Duration,
 ) -> Result<WorktreeRemoval, WorktreeError> {
     validate_worktree_id(worktree_id)?;
@@ -1948,7 +1965,7 @@ fn remove_worktree_with_options_and_timeout(
     let candidate = canonical_root.join(worktree_id);
     verify_direct_child(&canonical_root, &candidate, worktree_id)?;
 
-    with_lifecycle_workspace(&canonical_repo, &candidate, || {
+    with_lifecycle_workspace(&canonical_repo, &candidate, bridge_db, || {
         remove_worktree_locked(
             &canonical_repo,
             &canonical_root,
@@ -2296,10 +2313,15 @@ pub struct WorktreeService {
     default_diff_max_bytes: usize,
     git_timeout: Duration,
     diff_cache: Arc<Mutex<DiffCache>>,
+    pub(crate) bridge_db: Option<PathBuf>,
     pub(crate) reviews: Option<std::sync::Arc<crate::reviews::ReviewReceipts>>,
 }
 
 impl WorktreeService {
+    pub(crate) fn project_paths(&self) -> &[PathBuf] {
+        &self.allowed_repos
+    }
+
     /// Construct an opt-in [`WorktreeService`] bound to one `worktree_root` and one
     /// allowlisted repository `default_repo`.
     pub fn new(
@@ -2357,6 +2379,7 @@ impl WorktreeService {
             default_diff_max_bytes: DEFAULT_DIFF_MAX_BYTES,
             git_timeout: DEFAULT_GIT_TIMEOUT,
             diff_cache: Arc::default(),
+            bridge_db: None,
             reviews: None,
         })
     }
@@ -2479,6 +2502,7 @@ impl WorktreeService {
             worktree_id,
             branch_name,
             base_ref.unwrap_or("HEAD"),
+            self.bridge_db.as_deref(),
             self.git_timeout,
         )
     }
@@ -2877,6 +2901,7 @@ impl WorktreeService {
             &canonical_root,
             worktree_id,
             force,
+            self.bridge_db.as_deref(),
             self.git_timeout,
         )
     }
@@ -3038,7 +3063,7 @@ pub(crate) mod tests {
         let candidate = fix.worktree_root.join("wt_create_lease");
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
-        let worker = with_workspace_lease(&fix.repo, || {
+        let worker = crate::workspace_lease::with_workspace_lease(&fix.repo, || {
             let worker = thread::spawn(move || {
                 started_tx.send(()).unwrap();
                 done_tx

@@ -838,6 +838,7 @@ enum Resource<'a> {
     DashboardSnapshot,
     Ready,
     T3Quota,
+    IntegrationStatus,
     ColabPacing,
     ColabStatus,
     ColabStart,
@@ -1074,7 +1075,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
         "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
         "/v1/ready" => Some(Resource::Ready),
-        "/v1/t3/quota" => Some(Resource::T3Quota),
+        "/v1/integrations/t3" => Some(Resource::IntegrationStatus),
+        "/v1/integrations/t3/quota-source" | "/v1/t3/quota" => Some(Resource::T3Quota),
         "/v1/colab/pacing" | "/api/colab/pacing" => Some(Resource::ColabPacing),
         crate::regression::REGRESSION_SUMMARY_PATH
         | crate::regression::LEGACY_REGRESSION_SUMMARY_PATH => Some(Resource::RegressionSummary),
@@ -1326,6 +1328,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::DashboardSnapshot
         | Resource::Ready
         | Resource::T3Quota
+        | Resource::IntegrationStatus
         | Resource::ColabPacing
         | Resource::RegressionSummary
         | Resource::ColabStatus
@@ -1472,6 +1475,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::DashboardSnapshot
         | Resource::Ready
         | Resource::T3Quota
+        | Resource::IntegrationStatus
         | Resource::ColabPacing
         | Resource::RegressionSummary
         | Resource::ColabStatus
@@ -2150,6 +2154,7 @@ fn representation(
         Resource::DashboardSnapshot
         | Resource::Ready
         | Resource::T3Quota
+        | Resource::IntegrationStatus
         | Resource::ColabPacing
         | Resource::RegressionSummary
         | Resource::ColabStatus
@@ -5962,6 +5967,14 @@ fn respond_preflighted(
     }
     if res == Resource::Ready {
         return ready_response(head.query, snap, now);
+    }
+    if res == Resource::IntegrationStatus {
+        if head.query.is_some_and(|q| !q.is_empty()) {
+            return error(400, "invalid_query");
+        }
+        return json_response(200, &crate::t3_integration::status(
+            snap.status, t3_quota, now, live_services, worktrees, workspace_roots,
+        ));
     }
     if res == Resource::T3Quota {
         return t3_quota_response(head.query, snap, t3_quota, now);
@@ -9965,6 +9978,67 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn integration_routes_require_auth_and_reuse_quota_contract() {
+        let st = t3_quota_status(NOW);
+        let p = providers();
+        let snap = Snapshot { status: &st, providers: &p };
+        let tok = bearer();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let source = "/v1/integrations/t3/quota-source";
+        for path in ["/v1/integrations/t3", source] {
+            let r = route_at(&get(path, ""), &snap, Some(&tok), at(NOW));
+            assert_unauthorized(&r, path);
+            let post = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
+            assert_eq!(route_at(post.as_bytes(), &snap, Some(&tok), at(NOW)).status, 405);
+        }
+        let response = route_at(&get(source, &hdr), &snap, Some(&tok), at(NOW));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        let b = body(&response);
+        assert_eq!(b, body(&route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW))));
+        assert_eq!(b["version"], 1);
+        assert_eq!(b["accounts"][0]["providerInstanceId"], "claudeAgent");
+        assert_eq!(b["accounts"][1]["windows"][0]["usedPercent"], 0.0);
+        let stale = route_at(&get(source, &hdr), &snap, Some(&tok), at(NOW) + chrono::Duration::days(1));
+        assert_eq!(body(&stale), json!({"version":1,"accounts":[]}));
+    }
+
+    #[test]
+    fn integration_status_distinguishes_offline_missing_and_live() {
+        use crate::live_routes::{LiveServices, LocalServiceStatus, ServiceProbeBackend};
+        struct Probe(bool);
+        impl ServiceProbeBackend for Probe {
+            fn probe_services(&self) -> std::collections::BTreeMap<String, LocalServiceStatus> {
+                [("t3_code".into(), LocalServiceStatus { up:self.0, port:3773, latency_ms:None })].into()
+            }
+        }
+        let request = get("/v1/integrations/t3", &auth(&format!("Bearer {TOKEN}")));
+        let p = providers();
+        let read = |up, status: &Value| {
+            let live = LiveServices::new().with_service_prober(Arc::new(Probe(up)));
+            let snap = Snapshot { status, providers:&p };
+            let r = route_with_live_services(&request, &snap, Some(&live), Some(&bearer()), at(NOW));
+            assert_eq!(r.status, 200);
+            assert!(!String::from_utf8_lossy(&r.body).contains(TOKEN));
+            let b = body(&r);
+            assert_eq!(b["bridge"]["up"], up);
+            assert!(b["usage"].is_null());
+            b
+        };
+        let st = t3_quota_status(NOW);
+        for b in [read(false, &st), read(true, &json!({}))] {
+            assert_eq!(b["quota"], json!({"syncConfirmed":null,"freshness":"unknown","updatedAt":null}));
+        }
+        crate::workspace_lease::with_turn_start_reservation("example-status", || {
+            let b = read(true, &st);
+            assert_eq!(b["quota"]["freshness"], "fresh");
+            assert_eq!(b["quota"]["updatedAt"], NOW);
+            assert!(b["leases"].as_array().unwrap().iter().any(|lease|
+                lease["mode"] == "shared" && lease["path"].as_str().unwrap().to_lowercase().ends_with("example-status")));
+        });
     }
 
     #[test]

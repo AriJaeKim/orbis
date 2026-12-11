@@ -579,9 +579,9 @@ impl DelegateRunnerConfig {
             canonical_paths.insert(name.clone(), canonical);
         }
         validated.program_paths = canonical_paths;
-        Ok(Some(Arc::new(SubprocessAgentRunner::with_config(
-            validated,
-        ))))
+        let mut runner = SubprocessAgentRunner::with_config(validated);
+        runner.bridge_db = crate::t3_integration::state_path();
+        Ok(Some(Arc::new(runner)))
     }
 }
 
@@ -1386,6 +1386,7 @@ where
             .with_fleet_peers(Arc::new(TailscalePeersBackend::new_warmed_with_toggles(
                 crate::toggles::ToggleStore::new(dir),
             )));
+        live_services.bridge_userdata = crate::t3_integration::userdata();
         live_services = live_services.with_fw_dir(&fw_dir);
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
             detect_local_rag_index(Some(&fw_dir), dir, &skill_dir)
@@ -1506,7 +1507,10 @@ where
             .worktrees
             .build_service()
             .map_err(|e| invalid(format!("{WORKTREES_CONFIG_KEY}: {e}")))?
-            .map(Arc::new)
+            .map(|mut service| {
+                service.bridge_db = crate::t3_integration::state_path();
+                Arc::new(service)
+            })
     } else {
         None
     };
