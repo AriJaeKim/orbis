@@ -38784,8 +38784,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function buildLiveProviders(data) {
-    // Normalize native Rust fw-daemon /api/live (status.meters.*) into UI providers shape
-    if (data && data.status && data.status.meters && (!data.providers || !data.providers.claude)) {
+    // Normalize native Rust fw-daemon /api/live (status.meters.*) into UI providers shape.
+    // Note: /api/live also includes provider config entries under data.providers.{claude,codex,...}
+    // without live meter fields (ok/weekly_pct/session_pct), so check for meter hydration rather
+    // than mere key existence and merge into any existing config object.
+    const existingProvs = (data && data.providers && typeof data.providers === "object") ? data.providers : {};
+    const claudeHasMeter = Boolean(existingProvs.claude && (
+      typeof existingProvs.claude.ok === "boolean" ||
+      existingProvs.claude.weekly_pct != null ||
+      existingProvs.claude.session_pct != null
+    ));
+    if (data && data.status && data.status.meters && !claudeHasMeter) {
       const st = data.status;
       const m = st.meters || {};
       const nowEpoch = Date.now() / 1000;
@@ -38797,13 +38806,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const cm = m.claude || {};
       const xm = m.codex || {};
       const gm = m.gemini || {};
-      data.providers = Object.assign({}, data.providers || {}, {
+      const topColab = (data.colab && typeof data.colab === "object" && (data.colab.ok || data.colab.remaining_cu != null || data.colab.banked_cu != null))
+        ? Object.assign({ ok: true, total_cu: data.colab.total_cu != null ? data.colab.total_cu : (data.colab.banked_cu != null ? data.colab.banked_cu : data.colab.remaining_cu) }, data.colab)
+        : null;
+      data.providers = Object.assign({}, existingProvs, {
         status_available: true,
         snapshot_at: st.snapshot_at,
         updated_at: st.updated_at,
         level: st.level || "OK",
         pace_line: st.pace_line || "",
-        claude: {
+        claude: Object.assign({}, existingProvs.claude || {}, {
           ok: Boolean(cm.ok),
           source: cm.source || "statusline",
           stale: Boolean(cm.stale),
@@ -38820,8 +38832,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           weekly_elapsed_pct: st.weekly_elapsed_pct != null ? st.weekly_elapsed_pct : (cm.seven_day ? elapsedPct(cm.seven_day.resets_at_epoch, 7 * 86400) : null),
           weekly_left_m: st.weekly_left_m,
           level: st.level || "OK"
-        },
-        codex: {
+        }),
+        codex: Object.assign({}, existingProvs.codex || {}, {
           ok: Boolean(xm.ok),
           source: xm.source || "app-server",
           plan_type: xm.plan_type || "live",
@@ -38833,8 +38845,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           weekly_resets_at: xm.weekly ? xm.weekly.resets_at : (xm.primary ? xm.primary.resets_at : null),
           weekly_left_s: (xm.weekly || xm.primary) && (xm.weekly || xm.primary).resets_at_epoch ? Math.max(0, Math.round((xm.weekly || xm.primary).resets_at_epoch - nowEpoch)) : null,
           weekly_elapsed_pct: (xm.weekly || xm.primary) ? elapsedPct((xm.weekly || xm.primary).resets_at_epoch, 7 * 86400) : null
-        },
-        gemini: {
+        }),
+        gemini: Object.assign({}, existingProvs.gemini || existingProvs.antigravity || {}, {
           ok: Boolean(gm.ok),
           source: gm.source || "agy_cli",
           stale: Boolean(gm.stale),
@@ -38847,8 +38859,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           weekly_resets_at: gm.secondary ? gm.secondary.resets_at : null,
           weekly_left_s: gm.secondary && gm.secondary.resets_at_epoch ? Math.max(0, Math.round(gm.secondary.resets_at_epoch - nowEpoch)) : null,
           weekly_elapsed_pct: gm.secondary ? elapsedPct(gm.secondary.resets_at_epoch, (gm.secondary.window_min || 10080) * 60) : null
-        },
-        colab: window.__fwColabPacingCache || (data.providers && data.providers.colab) || {}
+        }),
+        colab: Object.assign({}, existingProvs.colab || {}, topColab || {}, window.__fwColabPacingCache || {})
       });
     }
     if (data && window.__fwColabPacingCache && (!data.providers || !data.providers.colab || !data.providers.colab.ok)) {
