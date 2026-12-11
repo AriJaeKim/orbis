@@ -346,6 +346,7 @@ impl ThreadStore {
                             project_id: None,
                         },
                         Some(DELEGATE_RECOVERY_ROLE.into()),
+                        Vec::new(),
                         now,
                     )?;
                 }

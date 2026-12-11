@@ -268,6 +268,24 @@ pub struct ThreadRecord {
     pub archived: bool,
 }
 
+impl ThreadRecord {
+    pub(crate) fn post_clear_messages(&self) -> (&[ThreadMessage], bool) {
+        match self.clear_events.last() {
+            Some(clear) => match self
+                .messages
+                .iter()
+                .position(|m| m.id == clear.handoff_message_id)
+            {
+                Some(idx) => (&self.messages[idx..], true),
+                // Fail closed: if a clear boundary exists but its handoff marker is absent,
+                // never leak pre-clear messages into model context.
+                None => (&[][..], false),
+            },
+            None => (&self.messages[..], false),
+        }
+    }
+}
+
 /// Changes to a thread's display and organization metadata.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1209,7 +1227,15 @@ fn handoff_value_span(
 }
 
 fn sanitize_handoff(summary: &str) -> Result<String, StoreError> {
-    if summary.len() > MAX_SUMMARY_BYTES
+    let summary = redact_portable(summary, MAX_SUMMARY_BYTES)?;
+    if !summary.lines().any(|line| !line.trim().is_empty() && line != secrets::REDACTED) {
+        return Err(StoreError::InvalidInput("handoff must contain safe summary text".into()));
+    }
+    Ok(summary)
+}
+
+pub(crate) fn redact_portable(summary: &str, limit: usize) -> Result<String, StoreError> {
+    if summary.trim().is_empty() || summary.len() > limit
         || summary
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
@@ -1235,14 +1261,8 @@ fn sanitize_handoff(summary: &str) -> Result<String, StoreError> {
         lines.push(clean);
     }
     let summary = lines.join("\n");
-    if summary.len() > MAX_SUMMARY_BYTES
-        || !summary
-            .lines()
-            .any(|line| !line.trim().is_empty() && line != secrets::REDACTED)
-    {
-        return Err(StoreError::InvalidInput(
-            "handoff must contain safe summary text".into(),
-        ));
+    if summary.len() > limit {
+        return Err(StoreError::InvalidInput("handoff too large".into()));
     }
     Ok(summary)
 }
@@ -1989,13 +2009,35 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
         let _guard = self.thread_lock()?;
-        self.create_thread_locked(input, None, now)
+        self.create_thread_locked(input, None, Vec::new(), now)
+    }
+
+    pub(crate) fn import_handoff(
+        &self,
+        title: String,
+        messages: Vec<ThreadMessage>,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, StoreError> {
+        let _guard = self.thread_lock()?;
+        self.create_thread_locked(
+            NewThread {
+                id: None,
+                title,
+                provider: MAIN_CONSOLE_PROVIDER.into(),
+                model: MAIN_CONSOLE_MODEL.into(),
+                project_id: None,
+            },
+            None,
+            messages,
+            now,
+        )
     }
 
     fn create_thread_locked(
         &self,
         input: NewThread,
         role: Option<String>,
+        messages: Vec<ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
         let id = match input.id {
@@ -2036,7 +2078,7 @@ impl ThreadStore {
             model: input.model,
             created_at: stamp.clone(),
             updated_at: stamp,
-            messages: Vec::new(),
+            messages,
             clear_events: Vec::new(),
             project_id: input.project_id,
             role,

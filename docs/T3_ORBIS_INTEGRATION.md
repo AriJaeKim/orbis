@@ -43,6 +43,16 @@ Enable **Orbis** (`fw-daemon`, `fw-mcp`, web/mobile/desktop UI) and **T3 Code** 
 - **Milestone 3 (Follow-up):**
   - Bidirectional thread handoff UI action ("Continue in T3" / "Continue in Orbis") preserving portable context handoff budgets (`handoff_budget`).
 
+### Portable handoff v1
+
+Choose **Export Handoff** in a saved thread's actions. Review the clipboard JSON before pasting it into an external editor as a prompt. To resume in Orbis, choose **Import Handoff**, paste the packet and select **Start new thread**. Import starts no run and grants no permissions. This is a manual exchange.
+
+Both requests require daemon authentication. POST to `/v1/threads/:id/handoff` with `{}` (default target `t3`) or `{"target":"orbis"}`. POST the resulting JSON directly to `/v1/threads/import-handoff`. External producers can use the same format with source `t3` and target `orbis`.
+
+- The envelope contains `schema_version` (1), `source`, `target`, `thread_id`, `title`, nullable `cwd` and `branch`, `truncated`, `summary`, `messages`, `deeplink_or_prompt`, `byte_len` and `token_estimate`. Paths and prompts are informational. Orbis threads have no stored checkout, so both checkout fields export as null.
+- A retained clear summary precedes chronological `{role, content}` messages (user or assistant). No system instructions, run metadata or attachments transfer. Mark rolled-back runs with message metadata `status: "rolled_back"` and a shared `run_id`.
+- Orbis counts the entire compact UTF-8 JSON packet, including both counters. Set `token_estimate` to `ceil(byte_len / 4)` and recalculate until stable. Import limits the raw body to 64,000 bytes and accepts `byte_len` from 1 to 64,000 with a matching token estimate. Whitespace, Unicode escapes and omitted null checkout fields can change the wire size. Import rejects unknown fields and does not require a byte-for-byte match with the Orbis encoding.
+
 ---
 
 ## Verification Plan
