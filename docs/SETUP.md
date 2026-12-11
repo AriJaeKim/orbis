@@ -1,5 +1,21 @@
 # Set up Orbis
 
+## Quick install (prebuilt releases, SHA-256 verified)
+
+Both scripts verify the archive against `SHA256SUMS.txt` before extracting to `~/.fleet-watch/bin` (override with `-InstallDir` / `--dir` or `ORBIS_INSTALL_DIR`). Persistent startup is opt-in (`-InstallService` / `--install-service`).
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1 | iex
+```
+
+**macOS (Apple Silicon) / Linux (x86_64):**
+```sh
+curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh
+```
+
+Preview without writing files using `-DryRun` (PowerShell) or `--dry-run` (sh).
+
 ## Get started from source
 
 From the repository root, build the four native executables with a Rust toolchain that supports edition 2024.
