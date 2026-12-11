@@ -113,6 +113,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "Orbis-linux-x86_64.AppImage",
         ):
             self.assertIn(stable_alias, text, f"Missing stable alias {stable_alias} in release.yml")
+            self.assertIn(f"{stable_alias}.sha256", text, f"Missing checksum for {stable_alias} in release.yml")
 
     def test_preview_workflow_exists_sha_pinned_and_safe(self):
         self.assertTrue(PREVIEW_WORKFLOW_PATH.is_file(), f"Missing {PREVIEW_WORKFLOW_PATH}")
@@ -133,6 +134,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "SHA256SUMS-preview.txt",
         ):
             self.assertIn(preview_asset, text, f"Missing preview asset {preview_asset}")
+
+        # Stdlib-only structural and security assertions (always run even without PyYAML).
+        self.assertRegex(text, r"(?m)^permissions:\r?\n  contents: read\r?$")
+        write_perm_matches = re.findall(r"contents:\s*write", text)
+        self.assertEqual(len(write_perm_matches), 1, "Only publish-preview may request contents: write")
+        checkout_count = len(re.findall(r"uses:\s*actions/checkout@", text))
+        persist_false_count = len(re.findall(r"persist-credentials:\s*false", text))
+        self.assertEqual(checkout_count, persist_false_count, "Every checkout must set persist-credentials: false")
+        self.assertIn("github.ref == 'refs/heads/main'", text)
+        self.assertIn("needs.android-apk-preview.result == 'success'", text)
+        self.assertIn("needs.ios-ipa-preview.result == 'success'", text)
+        self.assertIn("needs.macos-dmg-preview.result == 'success'", text)
+        self.assertRegex(text, r"group:\s*preview-publish\r?\n\s*cancel-in-progress:\s*false")
+        self.assertIn("tag_name: preview", text)
+        self.assertIn("prerelease: true", text)
+        self.assertIn("make_latest: false", text)
+        for run_block in re.findall(r"run:\s*\|\r?\n((?:[ \t]+.*\r?\n?)*)", text):
+            self.assertNotIn("${{ inputs.", run_block, "Never inline workflow_dispatch inputs into run scripts")
 
         if yaml is not None:
             doc = yaml.safe_load(text)

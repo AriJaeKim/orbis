@@ -216,9 +216,12 @@ jobs:
   publish-preview:
     name: Publish Rolling Preview Release
     needs: [android-apk-preview, ios-ipa-preview, macos-dmg-preview]
-    if: ${{ always() && (needs.android-apk-preview.result == 'success' || needs.ios-ipa-preview.result == 'success' || needs.macos-dmg-preview.result == 'success') && needs.android-apk-preview.result != 'failure' && needs.ios-ipa-preview.result != 'failure' && needs.macos-dmg-preview.result != 'failure' }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.android-apk-preview.result == 'success' && needs.ios-ipa-preview.result == 'success' && needs.macos-dmg-preview.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: preview-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     defaults:
@@ -248,6 +251,18 @@ jobs:
           mapfile -t ASSETS < <(find . -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS-preview.txt' -printf '%f\n' | LC_ALL=C sort)
           sha256sum "${ASSETS[@]}" > SHA256SUMS-preview.txt
           sha256sum -c SHA256SUMS-preview.txt
+      - name: Advance preview tag to current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${REPO}/git/ref/tags/preview" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${REPO}/git/refs/tags/preview" \
+              -f sha="${TARGET_SHA}" \
+              -F force=true >/dev/null
+          fi
       - name: Publish rolling preview prerelease
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
