@@ -39096,6 +39096,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const gemini = provs.gemini || {};
 
     const cUnknown = !claude.ok || (claude.session_pct == null && claude.weekly_pct == null);
+    const cNoOpen5h = !cUnknown && claude.session_pct == null && /no open window/i.test(String(provs.pace_line || ""));
     const c5 = (!cUnknown && claude.session_pct != null) ? Number(claude.session_pct) : null;
     const c5Exp = claude.session_elapsed_pct != null ? Number(claude.session_elapsed_pct) : null;
     const c7 = (!cUnknown && claude.weekly_pct != null) ? Number(claude.weekly_pct) : null;
@@ -39152,6 +39153,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         category: "Cloud",
         short: "5h Session",
         bar2Label: "7d Weekly",
+        bar1NaText: cNoOpen5h ? "Idle (no open 5h window)" : null,
         pace: cLevel === "STOP" ? "Hold" : paceFromGate("anthropic", c7, c7Exp, cLevel === "WARN" ? "Slow" : "Auto"),
         win5h: c5,
         expected5h: c5Exp,
@@ -39161,7 +39163,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         liveOnline: !cUnknown,
         remainingText: cUnknown
           ? ("Unknown (" + (claude.error || "no reading") + ")")
-          : (claude.session_left_s != null ? ("5h resets in " + fmtDurShort(claude.session_left_s)) : ("Reset " + fmtClockShort(claude.session_resets_at))),
+          : (claude.session_left_s != null
+              ? ("5h resets in " + fmtDurShort(claude.session_left_s))
+              : (cNoOpen5h
+                  ? "5h idle · next message opens window"
+                  : ("Reset " + fmtClockShort(claude.session_resets_at)))),
         simpleNote: cUnknown
           ? "Meter unavailable — Unknown ≠ 0% enforced"
           : (cLevel === "STOP"
@@ -43495,7 +43501,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const LAYOUTS_KEY = "fw_grid_layout_v2";
   const SECTIONS = [
     { key: "timeline", root: "#tab-quotas", grids: ["#tab-quotas .timeline-stack", "#tab-quotas #overviewLiveWorkStack", "#tab-quotas .fw-proj-primary-grid", "#fwLegacyFleetTimelineDetails .timeline-quota-body"] },
-    { key: "visualizer", root: "#tab-constellation", grids: ["#tab-constellation .orb-workspace", "#tab-constellation .orb-console"] },
+    { key: "visualizer", root: "#tab-constellation", grids: ["#tab-constellation .orb-app", "#tab-constellation .orb-workspace", "#tab-constellation .orb-console"] },
     { key: "monitor", root: "#tab-monitor", grids: ["#tab-monitor > .simple-only.simple-shell", "#tab-monitor > .pro-only.stack", "#tab-monitor .fleet-subpanel"] },
     { key: "safety", root: "#fleet-safety", grids: ["#fleetSafetySimpleSection", "#fleetSafetyProSection"] },
     { key: "fleet", root: "#tab-fleet", grids: ["#tab-fleet > .simple-only.simple-shell", "#tab-fleet > .pro-only.stack", "#tab-fleet .fleet-subpanel"] },
@@ -43684,7 +43690,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const INNER_DETACH_DEFAULT_ROWS = 6;
   const DETACH_CARD_PREFIX = "detached::";
   const INNER_NON_ITEM = ".fw-size-tools,.fw-size-readout,.fw-resize-edge,.fw-grid-drag-handle,.fw-grid-drop-preview,.fw-detach-return-btn,[data-size-card],.fw-size-grid,.panel-head,.orb-panel-head,.kpi-box-head,.simple-status-eyebrow,.fw-proj-header,.orb-stage-header-bar,.fleet-head-row,.fw-declutter-summary,script,style,summary";
-  const HEADER_DRAG_SEL = ".panel-head, .orb-panel-head, .fw-declutter-summary, .kpi-box-head, .fleet-delegate-strip, .fw-proj-header, .orb-stage-header-bar, .simple-status-eyebrow, .simple-rocker-card, .orb-kpi-grid";
+  const HEADER_DRAG_SEL = ".panel-head, .orb-panel-head, .orb-bezel-top, .orb-bezel, .orbit-prompter-top, .fw-declutter-summary, .kpi-box-head, .fleet-delegate-strip, .fw-proj-header, .orb-stage-header-bar, .simple-status-eyebrow, .simple-rocker-card, .orb-kpi-grid";
   const HEADER_INTERACTIVE_SEL = "button, a, input, select, textarea, label, [role='switch'], [role='button'], [role='tab'], .fw-resize-edge, .fw-min-btn, .orb-power-toggle, .fw-quickjump-dismiss-btn, .fw-help-btn, .mini-btn, .keycap-btn, .orb-bar-btn, .orb-guide-btn, .orb-density-pill, .orb-bar-select";
   function clampInt(v, min, max) { return Math.max(min, Math.min(max, Math.round(v))); }
   function getGridGaps(c) {
@@ -44232,10 +44238,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           h: (saved && Number.isFinite(Number(saved.h))) ? Number(saved.h) : startH,
           customH: Boolean(saved && (saved.customH || (saved.h && saved.col != null)))
         };
+        const badgeHost = (el.tagName === "DETAILS" && el.querySelector(":scope > summary")) || el;
         const badge = document.createElement("span");
         badge.className = "fw-size-readout";
         badge.setAttribute("aria-hidden", "true");
-        el.append(badge);
+        badgeHost.append(badge);
         writeCardRect(el, initRect, false);
 
         const dragHandle = document.createElement("button");
@@ -44244,8 +44251,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         dragHandle.setAttribute("aria-label", "Drag card on 2D grid");
         dragHandle.title = "Drag to move card anywhere on the 2D grid";
         dragHandle.innerHTML = '<svg width="14" height="8" viewBox="0 0 14 8" fill="currentColor" aria-hidden="true"><circle cx="2" cy="2" r="1.15"/><circle cx="7" cy="2" r="1.15"/><circle cx="12" cy="2" r="1.15"/><circle cx="2" cy="6" r="1.15"/><circle cx="7" cy="6" r="1.15"/><circle cx="12" cy="6" r="1.15"/></svg>';
-        dragHandle.addEventListener("pointerdown", (ev) => startCardDrag2d(ev, el, c));
-        el.append(dragHandle);
+        dragHandle.addEventListener("pointerdown", (ev) => {
+          ev.stopPropagation();
+          startCardDrag2d(ev, el, c);
+        });
+        dragHandle.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+        });
+        badgeHost.append(dragHandle);
 
         if (!el.dataset.fw2dHeadWired) {
           el.dataset.fw2dHeadWired = "1";
@@ -59330,14 +59344,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   html[data-mode] body.fw-full-edit .fw-size-grid:not([hidden]) {
     background-image:
-      linear-gradient(to right, color-mix(in srgb, var(--gem-accent, #60a5fa) 12%, transparent) 1px, transparent 1px),
-      radial-gradient(circle, color-mix(in srgb, var(--gem-ink-3, #9aa7bd) 22%, transparent) 1px, transparent 1px) !important;
-    background-size: calc((100% + 8px) / 24) 24px, calc((100% + 8px) / 24) 24px !important;
-    background-position: 0 0, 0 12px !important;
+      linear-gradient(to right, color-mix(in srgb, var(--accent, var(--gem-accent, #60a5fa)) 16%, transparent) 1px, transparent 1px),
+      linear-gradient(to bottom, color-mix(in srgb, var(--accent, var(--gem-accent, #60a5fa)) 16%, transparent) 1px, transparent 1px),
+      radial-gradient(circle, color-mix(in srgb, var(--ink, var(--gem-ink, #e3e3e3)) 20%, transparent) 1px, transparent 1.2px) !important;
+    background-size: calc((100% + 8px) / 24) 24px, calc((100% + 8px) / 24) 24px, calc((100% + 8px) / 24) 24px !important;
+    background-position: 0 0, 0 0, calc(((100% + 8px) / 24) / 2) 12px !important;
     border-radius: 16px;
   }
   html[data-mode] body.fw-full-edit #tab-constellation .orb-console.fw-size-grid {
-    background-size: calc((100% + 4px) / 24) 24px, calc((100% + 4px) / 24) 24px !important;
+    background-size: calc((100% + 4px) / 24) 24px, calc((100% + 4px) / 24) 24px, calc((100% + 4px) / 24) 24px !important;
+    background-position: 0 0, 0 0, calc(((100% + 4px) / 24) / 2) 12px !important;
+  }
+  html[data-mode] body.fw-full-edit details[data-size-card] > summary {
+    position: relative !important;
   }
   html[data-mode="default"] body .pro-only.fw-size-grid,
   html[data-mode="vibe"] body .pro-only.fw-size-grid,
@@ -59385,7 +59404,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   html[data-mode] body .fw-grid-drag-handle {
     display: none;
   }
-  html[data-mode] body.fw-full-edit [data-size-card] > .fw-grid-drag-handle {
+  html[data-mode] body.fw-full-edit [data-size-card] > .fw-grid-drag-handle,
+  html[data-mode] body.fw-full-edit details[data-size-card] > summary > .fw-grid-drag-handle {
     position: absolute;
     top: 4px;
     left: 50%;
@@ -62263,7 +62283,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       sSeg.setAttribute("role", "group");
       sSeg.setAttribute("aria-label", "Surface transparency");
       sSeg.style.marginTop = "8px";
-      const curSurf = localStorage.getItem(surfKey) || "standard";
+      const curSurf = localStorage.getItem(surfKey) || "ultra_clear";
       const surfOpts = [
         ["standard", "Standard"],
         ["transparent", "Frosted Glass"],
@@ -86452,7 +86472,7 @@ dialog[open] > .orbis-flow__drawer {
   --u-ink-2: var(--ink-2, #c4c7c5);
   --u-ink-3: var(--ink-3, #9a9d9b);
   --u-accent: var(--accent, #8ab4f8);
-  --u-accent-ink: #0b1b33;
+  --u-accent-ink: var(--gem-accent-ink, #0b1b33);
   --u-accent-soft: var(--accent-soft, rgba(138, 180, 248, 0.15));
   --u-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 14px rgba(0, 0, 0, 0.20);
   --u-shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.35);
@@ -86462,19 +86482,35 @@ dialog[open] > .orbis-flow__drawer {
 }
 :root[data-theme="light"] {
   --u-surface: var(--bg-shell, #f8fafd);
-  --u-card: #ffffff;
-  --u-recess: rgba(15, 23, 42, 0.06);
-  --u-thumb: #ffffff;
+  --u-card: var(--bg-card, #ffffff);
+  --u-recess: color-mix(in srgb, var(--ink, #0f172a) 6%, transparent);
+  --u-thumb: var(--bg-raised, #ffffff);
   --u-line: var(--line, rgba(15, 23, 42, 0.10));
   --u-line-strong: var(--line-strong, rgba(15, 23, 42, 0.18));
   --u-ink: var(--ink, #1f1f1f);
   --u-ink-2: var(--ink-2, #3f4443);
   --u-ink-3: var(--ink-3, #5f6462);
-  --u-accent-ink: #ffffff;
+  --u-accent-ink: var(--gem-accent-ink, #ffffff);
   --u-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 4px 14px rgba(15, 23, 42, 0.06);
   --u-shadow-thumb: 0 1px 2px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.04);
   --u-shadow-sheet: 0 18px 48px rgba(15, 23, 42, 0.20);
   --u-toggle-off: rgba(15, 23, 42, 0.22);
+  --u-toggle-knob: #ffffff;
+}
+:root[data-theme="high-contrast"] {
+  --u-surface: var(--bg-shell, #060709);
+  --u-card: var(--bg-card, #0d0f14);
+  --u-recess: var(--bg-well, #000000);
+  --u-thumb: var(--bg-raised, #171b24);
+  --u-line: var(--line, rgba(255, 255, 255, 0.28));
+  --u-line-strong: var(--line-strong, rgba(255, 255, 255, 0.56));
+  --u-ink: var(--ink, #ffffff);
+  --u-ink-2: var(--ink-2, #e2e7f0);
+  --u-ink-3: var(--ink-3, #b4bece);
+  --u-accent: var(--accent, #ffd000);
+  --u-accent-ink: var(--gem-accent-ink, #000000);
+  --u-accent-soft: var(--accent-soft, rgba(255, 208, 0, 0.22));
+  --u-toggle-off: rgba(255, 255, 255, 0.34);
   --u-toggle-knob: #ffffff;
 }
 
@@ -90365,5 +90401,367 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   window.__fwPollPendingSecrets = pollPendingSecrets;
 })();
 </script>
+<style id="fwThemeAndSurfaceParity20261211Css">
+/* ============================================================================
+   AUTHORITATIVE THEME + SURFACE TRANSPARENCY PARITY (Standard / Transparent / Ultra Clear)
+   1. Ensures legacy hardcoded dark-navy/white surfaces derive from live theme tokens.
+   2. Propagates data-fw-surface="transparent" and "ultra_clear" into --u-* tokens
+      and all panels, cards, rows, drawers, sheets, dialogs, popovers, composer,
+      and Orbis HUD surfaces across Dark, Light, High-Contrast, and Custom Themes.
+   ============================================================================ */
+
+/* 1. Legacy hardcoded dark-navy / light surfaces -> live theme tokens */
+html body .fw-pin-dock,
+html body .orch-t3-drawer,
+html body .orch-t3-card,
+html body .fw-clarify-card,
+html body #fwW4SafetyRules,
+html body #fwW4SafetyRules.panel,
+html body .fw-visual-card,
+html body .fw-auto-tip,
+html body .fw-attach-popover,
+html body .fw-pmf-inspector,
+html body .fw-pmf-pill,
+html body .fwx-chart-card,
+html body .fwx-rag-stat,
+html body .fw-vp-card,
+html body .fw-vp-rag-box,
+html body .fw-proj-detail-card,
+html body .fw-proj-detail-top,
+html body .fw-ov-pin-card,
+html body .fw-routing-rule-card,
+html body .fw-ov-trace-box,
+html body .frc-kpi,
+html body .frc-col {
+  background: var(--u-card, var(--bg-card, var(--gem-surface))) !important;
+  border-color: var(--u-line, var(--line)) !important;
+  color: var(--u-ink, var(--ink)) !important;
+}
+
+html body .orch-t3-head,
+html body .orch-t3-toolbar,
+html body .orch-t3-row,
+html body .orch-t3-preview,
+html body .fw-clarify-q-input,
+html body .fw-inline-traces,
+html body .fw-visual-source,
+html body .fw-secret-input,
+html body .fw-pmf-item,
+html body .fw-pmf-zoom button,
+html body .fw5-pz-ctl,
+html body .fwx-flow-zoom,
+html body #fwW4SafetyRules .fw4-safety-cols > .setting-group,
+html body #fwW4SafetyRules .fwx-rule-card,
+html body #fwW4SafetyRules .tag,
+html body #fwW4SafetyRules .badge,
+html body .frc-file:nth-child(odd) {
+  background: var(--u-recess, var(--bg-raised, var(--gem-surface-2))) !important;
+  border-color: var(--u-line, var(--line)) !important;
+  color: var(--u-ink, var(--ink)) !important;
+}
+
+html body #orchToolsMenu.orch-t3-quick-bar,
+html body #composerToolsMenu.fw-ov-tools-menu {
+  background: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 92%, transparent) !important;
+  border-color: var(--u-line-strong, var(--line-strong)) !important;
+  color: var(--u-ink, var(--ink)) !important;
+}
+
+/* 2. Frosted Glass (data-fw-surface="transparent") theme-derived tokens */
+:root[data-fw-surface="transparent"] {
+  --u-surface: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 54%, transparent);
+  --u-card: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 38%, transparent);
+  --u-recess: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #282a2c)) 34%, transparent);
+  --u-thumb: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #2f3236)) 56%, transparent);
+  --u-surface-blur: blur(18px) saturate(135%);
+}
+:root[data-fw-surface="transparent"][data-theme="light"] {
+  --u-surface: color-mix(in srgb, var(--bg-shell, var(--gem-bg, #f8fafd)) 64%, transparent);
+  --u-card: color-mix(in srgb, var(--bg-card, var(--gem-surface, #ffffff)) 50%, transparent);
+  --u-recess: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #e9eef6)) 46%, transparent);
+  --u-thumb: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #ffffff)) 66%, transparent);
+}
+:root[data-fw-surface="transparent"][data-theme="high-contrast"] {
+  --u-surface: color-mix(in srgb, var(--bg-shell, #060709) 68%, transparent);
+  --u-card: color-mix(in srgb, var(--bg-card, #0d0f14) 52%, transparent);
+  --u-recess: color-mix(in srgb, var(--bg-raised, #171b24) 48%, transparent);
+  --u-thumb: color-mix(in srgb, var(--bg-raised, #171b24) 68%, transparent);
+}
+
+/* 3. Ultra Clear (data-fw-surface="ultra_clear") theme-derived tokens */
+:root[data-fw-surface="ultra_clear"] {
+  --u-surface: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 30%, transparent);
+  --u-card: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent);
+  --u-recess: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #282a2c)) 16%, transparent);
+  --u-thumb: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #2f3236)) 34%, transparent);
+  --u-surface-blur: blur(22px) saturate(145%);
+}
+:root[data-fw-surface="ultra_clear"][data-theme="light"] {
+  --u-surface: color-mix(in srgb, var(--bg-shell, var(--gem-bg, #f8fafd)) 42%, transparent);
+  --u-card: color-mix(in srgb, var(--bg-card, var(--gem-surface, #ffffff)) 28%, transparent);
+  --u-recess: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #e9eef6)) 24%, transparent);
+  --u-thumb: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #ffffff)) 46%, transparent);
+}
+:root[data-fw-surface="ultra_clear"][data-theme="high-contrast"] {
+  --u-surface: color-mix(in srgb, var(--bg-shell, #060709) 46%, transparent);
+  --u-card: color-mix(in srgb, var(--bg-card, #0d0f14) 30%, transparent);
+  --u-recess: color-mix(in srgb, var(--bg-raised, #171b24) 26%, transparent);
+  --u-thumb: color-mix(in srgb, var(--bg-raised, #171b24) 48%, transparent);
+}
+
+/* 4. Apply translucent glass + backdrop blur across EVERY surface family when active */
+:root[data-fw-surface="transparent"] body .panel,
+:root[data-fw-surface="transparent"] body .card,
+:root[data-fw-surface="transparent"] body .fw-card,
+:root[data-fw-surface="transparent"] body .fwm-card,
+:root[data-fw-surface="transparent"] body .fw-section-card,
+:root[data-fw-surface="transparent"] body .fw-proj-card,
+:root[data-fw-surface="transparent"] body .fw-proj-detail-card,
+:root[data-fw-surface="transparent"] body .fw-proj-detail-top,
+:root[data-fw-surface="transparent"] body .fw-wave-card,
+:root[data-fw-surface="transparent"] body .fw-ov-pin-card,
+:root[data-fw-surface="transparent"] body .overview-prov-card,
+:root[data-fw-surface="transparent"] body .prov-card,
+:root[data-fw-surface="transparent"] body .provider-card,
+:root[data-fw-surface="transparent"] body .quota-card,
+:root[data-fw-surface="transparent"] body .prov-block,
+:root[data-fw-surface="transparent"] body .tok-kpi,
+:root[data-fw-surface="transparent"] body .kpi-box,
+:root[data-fw-surface="transparent"] body .simple-status-card,
+:root[data-fw-surface="transparent"] body .simple-rocker-card,
+:root[data-fw-surface="transparent"] body .guidance-strip,
+:root[data-fw-surface="transparent"] body .setting-group,
+:root[data-fw-surface="transparent"] body .settings-group,
+:root[data-fw-surface="transparent"] body .settings-card,
+:root[data-fw-surface="transparent"] body .fleet-delegate-strip,
+:root[data-fw-surface="transparent"] body .machine-swipe-card,
+:root[data-fw-surface="transparent"] body .fw-loops-panel,
+:root[data-fw-surface="transparent"] body .fw-panel,
+:root[data-fw-surface="transparent"] body .fw-declutter-details,
+:root[data-fw-surface="transparent"] body .timeline-quota-details,
+:root[data-fw-surface="transparent"] body details,
+:root[data-fw-surface="transparent"] body .fw-gem-activity-card,
+:root[data-fw-surface="transparent"] body .orch-pipeline-card,
+:root[data-fw-surface="transparent"] body .fw-subs-card,
+:root[data-fw-surface="transparent"] body .orch-compose-card,
+:root[data-fw-surface="transparent"] body #orchPage .orch-compose-card,
+:root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-compose-card,
+:root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-entry[data-kind="user"],
+:root[data-fw-surface="transparent"] body #orchPageDialog .orch-compose-card,
+:root[data-fw-surface="transparent"] body #orchPageDialog .orch-page-head,
+:root[data-fw-surface="transparent"] body #orchPageDialog .orch-msg,
+:root[data-fw-surface="transparent"] body #orchPageDialog .orch-floating-pill,
+:root[data-fw-surface="transparent"] body #orchPageDialog .fw-working-bubble,
+:root[data-fw-surface="transparent"] body .orch-floating-pill,
+:root[data-fw-surface="transparent"] body .fw-chats-floating-pill,
+:root[data-fw-surface="transparent"] body .orch-side-chat-pill,
+:root[data-fw-surface="transparent"] body .fw-ov-pill-bar,
+:root[data-fw-surface="transparent"] body .fw-gemini-chip,
+:root[data-fw-surface="transparent"] body .fw-p3-row,
+:root[data-fw-surface="transparent"] body .list-row,
+:root[data-fw-surface="transparent"] body .switch-row,
+:root[data-fw-surface="transparent"] body .fw-loop-card,
+:root[data-fw-surface="transparent"] body .fw-loop-mini-row,
+:root[data-fw-surface="transparent"] body .fw-sched-card,
+:root[data-fw-surface="transparent"] body .inbox-item,
+:root[data-fw-surface="transparent"] body .inbox-card,
+:root[data-fw-surface="transparent"] body .orch-sub-card,
+:root[data-fw-surface="transparent"] body .fw-ti-node,
+:root[data-fw-surface="transparent"] body .theme-card,
+:root[data-fw-surface="transparent"] body .ob-mode-card,
+:root[data-fw-surface="transparent"] body .fw-rag-opt,
+:root[data-fw-surface="transparent"] body .companion-avatar-opt,
+:root[data-fw-surface="transparent"] body .fw-sb-guide,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-bezel,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-stage-shell,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-stage-bar,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-kpi-grid,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-panel,
+:root[data-fw-surface="transparent"] body #tab-constellation .orbit-prompter,
+:root[data-fw-surface="transparent"] body #tab-constellation .fw5-tile,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-workspace,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-console,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-calm-summary-pill,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-hud-alert,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-stage-hint,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-cam-controls,
+:root[data-fw-surface="transparent"] body #tab-constellation .orb-node-label,
+:root[data-fw-surface="ultra_clear"] body .panel,
+:root[data-fw-surface="ultra_clear"] body .card,
+:root[data-fw-surface="ultra_clear"] body .fw-card,
+:root[data-fw-surface="ultra_clear"] body .fwm-card,
+:root[data-fw-surface="ultra_clear"] body .fw-section-card,
+:root[data-fw-surface="ultra_clear"] body .fw-proj-card,
+:root[data-fw-surface="ultra_clear"] body .fw-proj-detail-card,
+:root[data-fw-surface="ultra_clear"] body .fw-proj-detail-top,
+:root[data-fw-surface="ultra_clear"] body .fw-wave-card,
+:root[data-fw-surface="ultra_clear"] body .fw-ov-pin-card,
+:root[data-fw-surface="ultra_clear"] body .overview-prov-card,
+:root[data-fw-surface="ultra_clear"] body .prov-card,
+:root[data-fw-surface="ultra_clear"] body .provider-card,
+:root[data-fw-surface="ultra_clear"] body .quota-card,
+:root[data-fw-surface="ultra_clear"] body .prov-block,
+:root[data-fw-surface="ultra_clear"] body .tok-kpi,
+:root[data-fw-surface="ultra_clear"] body .kpi-box,
+:root[data-fw-surface="ultra_clear"] body .simple-status-card,
+:root[data-fw-surface="ultra_clear"] body .simple-rocker-card,
+:root[data-fw-surface="ultra_clear"] body .guidance-strip,
+:root[data-fw-surface="ultra_clear"] body .setting-group,
+:root[data-fw-surface="ultra_clear"] body .settings-group,
+:root[data-fw-surface="ultra_clear"] body .settings-card,
+:root[data-fw-surface="ultra_clear"] body .fleet-delegate-strip,
+:root[data-fw-surface="ultra_clear"] body .machine-swipe-card,
+:root[data-fw-surface="ultra_clear"] body .fw-loops-panel,
+:root[data-fw-surface="ultra_clear"] body .fw-panel,
+:root[data-fw-surface="ultra_clear"] body .fw-declutter-details,
+:root[data-fw-surface="ultra_clear"] body .timeline-quota-details,
+:root[data-fw-surface="ultra_clear"] body details,
+:root[data-fw-surface="ultra_clear"] body .fw-gem-activity-card,
+:root[data-fw-surface="ultra_clear"] body .orch-pipeline-card,
+:root[data-fw-surface="ultra_clear"] body .fw-subs-card,
+:root[data-fw-surface="ultra_clear"] body .orch-compose-card,
+:root[data-fw-surface="ultra_clear"] body #orchPage .orch-compose-card,
+:root[data-fw-surface="ultra_clear"] body #orchPage.is-docked-main .orch-compose-card,
+:root[data-fw-surface="ultra_clear"] body #orchPage.is-docked-main .orch-entry[data-kind="user"],
+:root[data-fw-surface="ultra_clear"] body #orchPageDialog .orch-compose-card,
+:root[data-fw-surface="ultra_clear"] body #orchPageDialog .orch-page-head,
+:root[data-fw-surface="ultra_clear"] body #orchPageDialog .orch-msg,
+:root[data-fw-surface="ultra_clear"] body #orchPageDialog .orch-floating-pill,
+:root[data-fw-surface="ultra_clear"] body #orchPageDialog .fw-working-bubble,
+:root[data-fw-surface="ultra_clear"] body .orch-floating-pill,
+:root[data-fw-surface="ultra_clear"] body .fw-chats-floating-pill,
+:root[data-fw-surface="ultra_clear"] body .orch-side-chat-pill,
+:root[data-fw-surface="ultra_clear"] body .fw-ov-pill-bar,
+:root[data-fw-surface="ultra_clear"] body .fw-gemini-chip,
+:root[data-fw-surface="ultra_clear"] body .fw-p3-row,
+:root[data-fw-surface="ultra_clear"] body .list-row,
+:root[data-fw-surface="ultra_clear"] body .switch-row,
+:root[data-fw-surface="ultra_clear"] body .fw-loop-card,
+:root[data-fw-surface="ultra_clear"] body .fw-loop-mini-row,
+:root[data-fw-surface="ultra_clear"] body .fw-sched-card,
+:root[data-fw-surface="ultra_clear"] body .inbox-item,
+:root[data-fw-surface="ultra_clear"] body .inbox-card,
+:root[data-fw-surface="ultra_clear"] body .orch-sub-card,
+:root[data-fw-surface="ultra_clear"] body .fw-ti-node,
+:root[data-fw-surface="ultra_clear"] body .theme-card,
+:root[data-fw-surface="ultra_clear"] body .ob-mode-card,
+:root[data-fw-surface="ultra_clear"] body .fw-rag-opt,
+:root[data-fw-surface="ultra_clear"] body .companion-avatar-opt,
+:root[data-fw-surface="ultra_clear"] body .fw-sb-guide,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-bezel,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-stage-shell,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-stage-bar,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-kpi-grid,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-panel,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orbit-prompter,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .fw5-tile,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-workspace,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-console,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-calm-summary-pill,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-hud-alert,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-stage-hint,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-cam-controls,
+:root[data-fw-surface="ultra_clear"] body #tab-constellation .orb-node-label {
+  background: var(--u-card) !important;
+  border-color: var(--u-line) !important;
+  backdrop-filter: var(--u-surface-blur) !important;
+  -webkit-backdrop-filter: var(--u-surface-blur) !important;
+}
+
+/* 5. Drawers, sidebars, sheets, modals, bars & popovers in Transparent / Ultra Clear */
+:root[data-fw-surface="transparent"] body #fwChatsSidebar,
+:root[data-fw-surface="transparent"] body .fw-chats-sidebar,
+:root[data-fw-surface="transparent"] body #fwRightDrawer,
+:root[data-fw-surface="transparent"] body .inbox-drawer,
+:root[data-fw-surface="transparent"] body .settings-sheet,
+:root[data-fw-surface="transparent"] body .fws-dialog,
+:root[data-fw-surface="transparent"] body dialog[open],
+:root[data-fw-surface="transparent"] body #fwThreadInspectorDialog,
+:root[data-fw-surface="transparent"] body #fwJsonInspectorDialog,
+:root[data-fw-surface="transparent"] body #fwCustomConfigDialog,
+:root[data-fw-surface="transparent"] body #fwLoopEditDialog,
+:root[data-fw-surface="transparent"] body #fwProvUsageDialog,
+:root[data-fw-surface="transparent"] body #fwModelSheet .fw-ms-panel,
+:root[data-fw-surface="transparent"] body .glossary-modal,
+:root[data-fw-surface="transparent"] body .orb-guide-modal,
+:root[data-fw-surface="transparent"] body .onboarding-modal,
+:root[data-fw-surface="transparent"] body .orch-t3-drawer,
+:root[data-fw-surface="transparent"] body .orbis-flow__drawer,
+:root[data-fw-surface="transparent"] body .fw-cmd-modal,
+:root[data-fw-surface="transparent"] body .app-header,
+:root[data-fw-surface="transparent"] body .bottom-nav,
+:root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-topbar,
+:root[data-fw-surface="transparent"] body .mode-switcher-menu,
+:root[data-fw-surface="transparent"] body .orch-delegate-sheet,
+:root[data-fw-surface="transparent"] body .fw-attach-popover,
+:root[data-fw-surface="transparent"] body .toast,
+:root[data-fw-surface="transparent"] body #fwNavMorphGhost.fw-nav-morph-ghost,
+:root[data-fw-surface="transparent"] body #fwOrbChatsBtn.fw-orb-chats-btn,
+:root[data-fw-surface="ultra_clear"] body #fwChatsSidebar,
+:root[data-fw-surface="ultra_clear"] body .fw-chats-sidebar,
+:root[data-fw-surface="ultra_clear"] body #fwRightDrawer,
+:root[data-fw-surface="ultra_clear"] body .inbox-drawer,
+:root[data-fw-surface="ultra_clear"] body .settings-sheet,
+:root[data-fw-surface="ultra_clear"] body .fws-dialog,
+:root[data-fw-surface="ultra_clear"] body dialog[open],
+:root[data-fw-surface="ultra_clear"] body #fwThreadInspectorDialog,
+:root[data-fw-surface="ultra_clear"] body #fwJsonInspectorDialog,
+:root[data-fw-surface="ultra_clear"] body #fwCustomConfigDialog,
+:root[data-fw-surface="ultra_clear"] body #fwLoopEditDialog,
+:root[data-fw-surface="ultra_clear"] body #fwProvUsageDialog,
+:root[data-fw-surface="ultra_clear"] body #fwModelSheet .fw-ms-panel,
+:root[data-fw-surface="ultra_clear"] body .glossary-modal,
+:root[data-fw-surface="ultra_clear"] body .orb-guide-modal,
+:root[data-fw-surface="ultra_clear"] body .onboarding-modal,
+:root[data-fw-surface="ultra_clear"] body .orch-t3-drawer,
+:root[data-fw-surface="ultra_clear"] body .orbis-flow__drawer,
+:root[data-fw-surface="ultra_clear"] body .fw-cmd-modal,
+:root[data-fw-surface="ultra_clear"] body .app-header,
+:root[data-fw-surface="ultra_clear"] body .bottom-nav,
+:root[data-fw-surface="ultra_clear"] body #orchPage.is-docked-main .orch-topbar,
+:root[data-fw-surface="ultra_clear"] body .mode-switcher-menu,
+:root[data-fw-surface="ultra_clear"] body .orch-delegate-sheet,
+:root[data-fw-surface="ultra_clear"] body .fw-attach-popover,
+:root[data-fw-surface="ultra_clear"] body .toast,
+:root[data-fw-surface="ultra_clear"] body #fwNavMorphGhost.fw-nav-morph-ghost,
+:root[data-fw-surface="ultra_clear"] body #fwOrbChatsBtn.fw-orb-chats-btn {
+  background: var(--u-surface) !important;
+  border-color: var(--u-line) !important;
+  backdrop-filter: var(--u-surface-blur) !important;
+  -webkit-backdrop-filter: var(--u-surface-blur) !important;
+}
+
+/* Keep sheet/drawer headers cleanly transparent inside already-blurred drawers */
+:root[data-fw-surface="transparent"] body .fw-chats-sb-head,
+:root[data-fw-surface="transparent"] body .fw-rdrawer-top,
+:root[data-fw-surface="transparent"] body .sheet-head,
+:root[data-fw-surface="transparent"] body .fw-ti-head,
+:root[data-fw-surface="transparent"] body .fw-ji-head,
+:root[data-fw-surface="transparent"] body .fw-ms-head,
+:root[data-fw-surface="transparent"] body .inbox-foot,
+:root[data-fw-surface="ultra_clear"] body .fw-chats-sb-head,
+:root[data-fw-surface="ultra_clear"] body .fw-rdrawer-top,
+:root[data-fw-surface="ultra_clear"] body .sheet-head,
+:root[data-fw-surface="ultra_clear"] body .fw-ti-head,
+:root[data-fw-surface="ultra_clear"] body .fw-ji-head,
+:root[data-fw-surface="ultra_clear"] body .fw-ms-head,
+:root[data-fw-surface="ultra_clear"] body .inbox-foot {
+  background: transparent !important;
+}
+
+/* Tools popovers: frosted & theme-tinted with strong blur so buttons stay readable over chat */
+:root[data-fw-surface="transparent"] body #orchToolsMenu.orch-t3-quick-bar,
+:root[data-fw-surface="transparent"] body #composerToolsMenu.fw-ov-tools-menu {
+  background: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 72%, transparent) !important;
+  backdrop-filter: var(--u-surface-blur) !important;
+  -webkit-backdrop-filter: var(--u-surface-blur) !important;
+}
+:root[data-fw-surface="ultra_clear"] body #orchToolsMenu.orch-t3-quick-bar,
+:root[data-fw-surface="ultra_clear"] body #composerToolsMenu.fw-ov-tools-menu {
+  background: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 54%, transparent) !important;
+  backdrop-filter: var(--u-surface-blur) !important;
+  -webkit-backdrop-filter: var(--u-surface-blur) !important;
+}
+</style>
 </body>
 </html>
