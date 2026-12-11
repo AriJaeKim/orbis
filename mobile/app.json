@@ -1,0 +1,18 @@
+{
+  "expo": {
+    "name": "Orbis",
+    "slug": "orbis-mobile",
+    "version": "0.1.0",
+    "backgroundColor": "#0d0f14",
+    "splash": { "backgroundColor": "#0d0f14" },
+    "android": { "package": "com.orbis.mobile" },
+    "ios": {
+      "bundleIdentifier": "com.orbis.mobile",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Orbis connects to the daemon address you enter.",
+        "NSAppTransportSecurity": { "NSAllowsArbitraryLoads": true }
+      }
+    },
+    "plugins": ["expo-secure-store", ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }]]
+  }
+}
