@@ -799,6 +799,11 @@ mod log_cursor_tests {
 
 /// Mockable boundary for starting and cancelling delegated provider runs.
 pub trait AgentRunner: Send + Sync {
+    /// Active execution slots, including reservations. Unknown if the runner cannot measure load.
+    fn active_delegate_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Return the retained, redacted tail of a managed run, if available.
     fn log_tail(&self, _run_id: &str, _max_bytes: usize) -> Option<(String, bool)> {
         None
@@ -1000,6 +1005,11 @@ impl StubAgentRunner {
 }
 
 impl AgentRunner for StubAgentRunner {
+    fn active_delegate_count(&self) -> Option<usize> {
+        let runs = self.runs.lock().ok()?;
+        Some(runs.values().filter(|entry| !entry.record.state.is_terminal()).count())
+    }
+
     fn start(
         &self,
         request: &RunRequest,
@@ -1495,6 +1505,38 @@ impl CompletionSink for CoordinatedSink {
     }
 }
 
+pub(crate) fn validate_delegate_fields(
+    provider: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<AgentProvider, ServiceError> {
+    let provider = AgentProvider::parse(provider)
+        .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+    if matches!(provider, AgentProvider::Bonsai | AgentProvider::Freehand) {
+        return Err(ServiceError::InvalidInput(format!(
+            "{} CLI permission enforcement is unverified; refusing delegated execution",
+            provider.as_str()
+        )));
+    }
+    validate_model(model)?;
+    if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
+        return Err(ServiceError::InvalidInput(
+            "prompt must be 1..=131072 bytes and non-blank".into(),
+        ));
+    }
+    if provider == AgentProvider::Agy && prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
+        return Err(ServiceError::InvalidInput(format!(
+            "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
+        )));
+    }
+    if prompt.bytes().any(|b| b == 0) {
+        return Err(ServiceError::InvalidInput(
+            "prompt must not contain NUL bytes".into(),
+        ));
+    }
+    Ok(provider)
+}
+
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
@@ -1740,6 +1782,11 @@ impl SessionService {
         Ok(store.get_delegate(id)?)
     }
 
+    /// Each live native delegate consumes one heavy job slot.
+    pub(crate) fn active_delegate_count(&self) -> Option<usize> {
+        self.runner.as_ref()?.active_delegate_count()
+    }
+
     pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {
         let store = self
             .store
@@ -1754,6 +1801,57 @@ impl SessionService {
                 .map(crate::harness_api::redact_text);
         }
         Ok(runs)
+    }
+
+    pub(crate) fn authorized_delegate_mode(
+        &self,
+        parent_thread_id: &str,
+        requested_mode: Option<PermissionMode>,
+    ) -> Result<PermissionMode, ServiceError> {
+        let parent_ceiling = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+            let ceiling = store.permission_ceiling(parent_thread_id).map_err(|error| {
+                match error {
+                    StoreError::Corrupt(ref message)
+                        if message == "parent permission ceiling is missing" =>
+                    {
+                        ServiceError::Conflict("parent_ceiling_uninitialized".into())
+                    }
+                    other => ServiceError::from(other),
+                }
+            })?;
+            PermissionMode::parse(&ceiling).map_err(|e| {
+                ServiceError::InvalidInput(format!("invalid stored parent permission ceiling: {e}"))
+            })?
+        };
+        // `parent_permission_ceiling` remains for request compatibility, but authority comes
+        // from the server-owned parent record so callers cannot raise the ceiling.
+        let permission_mode =
+            PermissionMode::enforce_ceiling(requested_mode, Some(parent_ceiling))
+                .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+
+        let policy = read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| ServiceError::Unavailable("managed_policy_unavailable"))?;
+        if let Some(policy) = policy
+            && let Some(ceiling) = policy.limits.max_runtime_mode
+        {
+            let thread_id = parent_thread_id.to_owned();
+            let events = [DomainEvent::RunCreated {
+                thread_id: thread_id.clone(),
+            }];
+            let modes = HashMap::from([(
+                thread_id.clone(),
+                permission_mode.dispatch_modes().runtime_mode,
+            )]);
+            if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {
+                return Err(ServiceError::RuntimeModeCeiling);
+            }
+        }
+
+        Ok(permission_mode)
     }
 
     /// Persist a new delegate run, build its provider [`CommandPlan`], start it on the
@@ -1795,30 +1893,7 @@ impl SessionService {
             validate_id(id)?;
         }
         validate_id(&input.parent_thread_id)?;
-        let provider = AgentProvider::parse(&input.provider)
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
-        if matches!(provider, AgentProvider::Bonsai | AgentProvider::Freehand) {
-            return Err(ServiceError::InvalidInput(format!(
-                "{} CLI permission enforcement is unverified; refusing delegated execution",
-                provider.as_str()
-            )));
-        }
-        validate_model(&input.model)?;
-        if input.prompt.trim().is_empty() || input.prompt.len() > MAX_PROMPT_BYTES {
-            return Err(ServiceError::InvalidInput(
-                "prompt must be 1..=131072 bytes and non-blank".into(),
-            ));
-        }
-        if provider == AgentProvider::Agy && input.prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
-            return Err(ServiceError::InvalidInput(format!(
-                "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
-            )));
-        }
-        if input.prompt.bytes().any(|b| b == 0) {
-            return Err(ServiceError::InvalidInput(
-                "prompt must not contain NUL bytes".into(),
-            ));
-        }
+        let provider = validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
         if let Some(ref worktree) = input.worktree {
             let trimmed = worktree.trim();
             if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -1840,48 +1915,8 @@ impl SessionService {
             ),
             None => None,
         };
-        let parent_ceiling = {
-            let store = self
-                .store
-                .lock()
-                .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-            let ceiling = store.permission_ceiling(&input.parent_thread_id).map_err(|error| {
-                match error {
-                    StoreError::Corrupt(ref message)
-                        if message == "parent permission ceiling is missing" =>
-                    {
-                        ServiceError::Conflict("parent_ceiling_uninitialized".into())
-                    }
-                    other => ServiceError::from(other),
-                }
-            })?;
-            PermissionMode::parse(&ceiling).map_err(|e| {
-                ServiceError::InvalidInput(format!("invalid stored parent permission ceiling: {e}"))
-            })?
-        };
-        // `parent_permission_ceiling` remains for request compatibility, but authority comes
-        // from the server-owned parent record so callers cannot raise the ceiling.
         let permission_mode =
-            PermissionMode::enforce_ceiling(input.permission_mode, Some(parent_ceiling))
-                .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
-
-        let policy = read_managed_policy_file(&self.managed_policy_path)
-            .map_err(|_| ServiceError::Unavailable("managed_policy_unavailable"))?;
-        if let Some(policy) = policy
-            && let Some(ceiling) = policy.limits.max_runtime_mode
-        {
-            let thread_id = &input.parent_thread_id;
-            let events = [DomainEvent::RunCreated {
-                thread_id: thread_id.clone(),
-            }];
-            let modes = HashMap::from([(
-                thread_id.clone(),
-                permission_mode.dispatch_modes().runtime_mode,
-            )]);
-            if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {
-                return Err(ServiceError::RuntimeModeCeiling);
-            }
-        }
+            self.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode)?;
 
         // Reserve runner capacity BEFORE persisting the delegate record so a 503
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.

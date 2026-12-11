@@ -845,6 +845,8 @@ enum Resource<'a> {
     RegressionSummary,
     TokenEconomics,
     TelemetryResources,
+    DelegationBalance,
+    DelegationBalancePolicy,
     TailscaleStatus,
     StandaloneCutover,
     CoachLessons,
@@ -1080,6 +1082,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         UPDATER_RESTORE_PATH => Some(Resource::UpdaterRestore),
         "/v1/token-economics" => Some(Resource::TokenEconomics),
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
+        "/v1/delegation/balance" => Some(Resource::DelegationBalance),
+        "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
         crate::tailscale::TAILSCALE_STATUS_PATH | crate::tailscale::API_TAILSCALE_STATUS_PATH => {
             Some(Resource::TailscaleStatus)
         }
@@ -1307,6 +1311,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
 
 fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
+        Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Status
         | Resource::Pacing
@@ -1319,6 +1324,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ColabStatus
         | Resource::TokenEconomics
         | Resource::TelemetryResources
+        | Resource::DelegationBalance
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -1446,6 +1452,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
 
 fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
+        Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
         | Resource::Status
         | Resource::Pacing
@@ -1458,6 +1465,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ColabStatus
         | Resource::TokenEconomics
         | Resource::TelemetryResources
+        | Resource::DelegationBalance
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -1595,6 +1603,7 @@ fn method_carries_body(method: &str) -> bool {
 
 fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
     match res {
+        Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate => MAX_DISPATCH_EVAL_BODY_BYTES,
         Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
@@ -2131,6 +2140,8 @@ fn representation(
         | Resource::ColabSettings
         | Resource::TokenEconomics
         | Resource::TelemetryResources
+        | Resource::DelegationBalance
+        | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -2587,6 +2598,8 @@ fn preflight_head<'a>(
             res,
             Resource::TokenEconomics
                 | Resource::TelemetryResources
+                | Resource::DelegationBalance
+                | Resource::DelegationBalancePolicy
                 | Resource::TailscaleStatus
                 | Resource::StandaloneCutover
                 | Resource::CoachLessons
@@ -2776,7 +2789,7 @@ struct ClearThreadBody {
     handoff_summary: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CreateDelegateBody {
     #[serde(default)]
@@ -2800,6 +2813,10 @@ struct CreateDelegateBody {
     repo_path: Option<String>,
     /// Omitted requests use the supervised default, subject to the stored parent ceiling.
     permission_mode: Option<crate::runner::PermissionMode>,
+    #[serde(default)]
+    target_node: Option<String>,
+    #[serde(default)]
+    required_capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -3701,6 +3718,216 @@ fn legacy_thread_id_query(query: Option<&str>) -> Result<String, &'static str> {
     id.ok_or("missing_id")
 }
 
+#[derive(Default)]
+struct BalanceContext<'a> {
+    balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
+    live: Option<&'a crate::live_routes::LiveServices>,
+    authenticated: bool,
+    telemetry: Option<&'a crate::resource_telemetry::ResourceTelemetry>,
+}
+
+enum DelegatePlacement {
+    Local(Response),
+    Remote {
+        endpoint: crate::workload_balancer::PeerEndpoint,
+        id: String,
+        input: Box<CreateDelegateBody>,
+    },
+}
+
+fn place_delegate(
+    head: &Head<'_>,
+    svc: &SessionService,
+    snap: &Snapshot<'_>,
+    toggles: Option<&ToggleStore>,
+    auto_policy: Option<&AutoPolicyStore>,
+    balance: BalanceContext<'_>,
+    now: DateTime<Utc>,
+) -> Result<DelegatePlacement, Response> {
+    let mut input: CreateDelegateBody = parse_json_body(head.body)?;
+    let isolation = match crate::runner::validate_isolation(
+        input.isolation.as_deref(),
+        input.base_branch.as_deref(),
+        input.repo_path.as_deref(),
+        input.worktree.is_some(),
+    ) {
+        Ok(isolation) => isolation,
+        Err(_) => return Err(error(400, "invalid_isolation")),
+    };
+    let (provider, model, effort) = if input.provider == "auto" {
+        if !matches!(input.model.as_deref(), None | Some("auto")) {
+            return Err(error(400, "auto_delegate_requires_auto_model"));
+        }
+        if input.prompt.trim().is_empty()
+            || input.prompt.len() > crate::runner::MAX_PROMPT_BYTES
+            || input.prompt.contains('\0')
+        {
+            return Err(error(400, "invalid_prompt"));
+        }
+        let rules = match toggles.map(ToggleStore::load).transpose() {
+            Ok(Some(state)) => state.auto_routing_rules,
+            Ok(None) => crate::auto_task_routing::default_rules(),
+            Err(_) => return Err(error(503, "auto_routing_unavailable")),
+        };
+        let policy = match auto_policy.map(AutoPolicyStore::load).transpose() {
+            Ok(policy) => policy.unwrap_or_default(),
+            Err(_) => return Err(error(503, "auto_policy_unavailable")),
+        };
+        if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off {
+            return Err(error(409, "auto_delegate_disabled"));
+        }
+        let route_policy = crate::auto_router::AutoRoutePolicy::from_policy_and_prompt(
+            &policy,
+            &input.prompt,
+            &[],
+            None,
+        );
+        if route_policy.requires_action_confirmation {
+            return Err(error(409, "auto_delegate_requires_confirmation"));
+        }
+        let rule = crate::auto_task_routing::resolve_rule(
+            &rules,
+            &input.prompt,
+            &[],
+            route_policy.is_high_risk,
+        );
+        match crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now) {
+            Ok(route) => (route.provider, route.model, Some(route.effort)),
+            Err(code) => return Err(error(503, code)),
+        }
+    } else {
+        let Some(model) = input.model.clone() else {
+            return Err(error(400, "invalid_request"));
+        };
+        (input.provider.clone(), model, None)
+    };
+    use crate::workload_balancer::{BalanceDecision, valid_capabilities};
+    let target = match input.target_node.as_deref() {
+        None if input.required_capabilities.is_empty() => None,
+        Some("auto" | "local") if valid_capabilities(&input.required_capabilities) => {
+            input.target_node.as_deref()
+        }
+        _ => return Err(error(400, "invalid_delegate_placement")),
+    };
+    if let Some(target) = target {
+        if !balance.authenticated {
+            return Err(error(401, "unauthorized"));
+        }
+        let Some(balancer) = balance.balancer else {
+            return Err(error(503, "balance_unavailable"));
+        };
+        if let Some(id) = &input.id {
+            if validate_id(id).is_err() {
+                return Err(error(400, "invalid_id"));
+            }
+            balancer.check_remote_claim(id, None, now)?;
+        }
+        let local_only = target == "local" || input.worktree.is_some() || input.repo_path.is_some();
+        let mut requirements = input.required_capabilities.clone();
+        let provider_capability = format!("provider:{provider}");
+        if !requirements.contains(&provider_capability) {
+            requirements.push(provider_capability);
+        }
+        if !valid_capabilities(&requirements) {
+            return Err(error(400, "invalid_delegate_placement"));
+        }
+        let placement = balancer.snapshot(
+            balance.live,
+            Some(svc),
+            balance.telemetry,
+            local_only,
+            &requirements,
+        )?;
+        match placement.decision {
+            BalanceDecision::Saturated { .. } => {
+                return Err(json_response(
+                    503,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION, "error": {"code": "delegation_saturated"},
+                        "decision": placement.decision,
+                    }),
+                ));
+            }
+            BalanceDecision::Selected { node_id, .. } if node_id != "local" => {
+                let Some(endpoint) = placement.endpoints.get(&node_id) else {
+                    return Err(error(503, "balance_peer_unavailable"));
+                };
+                crate::runner::validate_delegate_fields(&provider, &model, &input.prompt)
+                    .map_err(map_service_error)?;
+                match svc.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode) {
+                    Ok(mode) => input.permission_mode = Some(mode),
+                    Err(err) => return Err(map_service_error(err)),
+                }
+                let id = match input.id.take() {
+                    Some(id) => id,
+                    None => match crate::threads::generate_id("del") {
+                        Ok(id) => id,
+                        Err(err) => return Err(map_service_error(err.into())),
+                    },
+                };
+                input.id = Some(id.clone());
+                input.target_node = Some("local".into());
+                if input.provider == "auto" {
+                    input.required_capabilities = requirements;
+                }
+                match svc.get_delegate(&id) {
+                    Ok(_) => return Err(error(409, "delegate_id_already_exists")),
+                    Err(ServiceError::NotFound(_)) => {}
+                    Err(err) => return Err(map_service_error(err)),
+                }
+                return Ok(DelegatePlacement::Remote {
+                    endpoint: endpoint.clone(),
+                    id,
+                    input: Box::new(input),
+                });
+            }
+            BalanceDecision::Selected { .. } => {}
+        }
+    }
+    match svc.create_delegate_isolated(
+        StartDelegateRequest {
+            id: input.id,
+            parent_thread_id: input.parent_thread_id,
+            provider,
+            model,
+            prompt: input.prompt,
+            worktree: input.worktree,
+            permission_mode: input.permission_mode,
+            parent_permission_ceiling: None,
+        },
+        isolation,
+        effort,
+        now,
+    ) {
+        Ok((delegate, command_plan, provisioned)) => {
+            if let Some(balancer) = balance.balancer {
+                balancer.record_dispatch("local");
+            }
+
+            let isolation = match provisioned {
+                Some(worktree) => json!({
+                    "mode": "worktree",
+                    "worktree_id": worktree.id,
+                    "branch": worktree.branch,
+                    "path": worktree.path,
+                }),
+                None => json!({"mode": "none"}),
+            };
+            let mut payload = json!({
+                "schema_version": SCHEMA_VERSION,
+                "delegate": delegate,
+                "command_plan": command_plan,
+                "isolation": isolation,
+            });
+            if input.target_node.is_some() {
+                payload["target_node"] = json!("local");
+            }
+            Ok(DelegatePlacement::Local(json_response(201, &payload)))
+        }
+        Err(e) => Err(map_service_error(e)),
+    }
+}
+
 fn respond_session(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -3945,99 +4172,9 @@ fn respond_session(
             }
         }
         (Resource::Delegates, "POST") => {
-            let input: CreateDelegateBody = match parse_json_body(head.body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            let isolation = match crate::runner::validate_isolation(
-                input.isolation.as_deref(),
-                input.base_branch.as_deref(),
-                input.repo_path.as_deref(),
-                input.worktree.is_some(),
-            ) {
-                Ok(isolation) => isolation,
-                Err(_) => return error(400, "invalid_isolation"),
-            };
-            let (provider, model, effort) = if input.provider == "auto" {
-                if !matches!(input.model.as_deref(), None | Some("auto")) {
-                    return error(400, "auto_delegate_requires_auto_model");
-                }
-                if input.prompt.trim().is_empty()
-                    || input.prompt.len() > crate::runner::MAX_PROMPT_BYTES
-                    || input.prompt.contains('\0')
-                {
-                    return error(400, "invalid_prompt");
-                }
-                let rules = match toggles.map(ToggleStore::load).transpose() {
-                    Ok(Some(state)) => state.auto_routing_rules,
-                    Ok(None) => crate::auto_task_routing::default_rules(),
-                    Err(_) => return error(503, "auto_routing_unavailable"),
-                };
-                let policy = match auto_policy.map(AutoPolicyStore::load).transpose() {
-                    Ok(policy) => policy.unwrap_or_default(),
-                    Err(_) => return error(503, "auto_policy_unavailable"),
-                };
-                if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off {
-                    return error(409, "auto_delegate_disabled");
-                }
-                let route_policy = crate::auto_router::AutoRoutePolicy::from_policy_and_prompt(
-                    &policy, &input.prompt, &[], None,
-                );
-                if route_policy.requires_action_confirmation {
-                    return error(409, "auto_delegate_requires_confirmation");
-                }
-                let rule = crate::auto_task_routing::resolve_rule(
-                    &rules,
-                    &input.prompt,
-                    &[],
-                    route_policy.is_high_risk,
-                );
-                match crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now) {
-                    Ok(route) => (route.provider, route.model, Some(route.effort)),
-                    Err(code) => return error(503, code),
-                }
-            } else {
-                let Some(model) = input.model else {
-                    return error(400, "invalid_request");
-                };
-                (input.provider, model, None)
-            };
-            match svc.create_delegate_isolated(
-                StartDelegateRequest {
-                    id: input.id,
-                    parent_thread_id: input.parent_thread_id,
-                    provider,
-                    model,
-                    prompt: input.prompt,
-                    worktree: input.worktree,
-                    permission_mode: input.permission_mode,
-                    parent_permission_ceiling: None,
-                },
-                isolation,
-                effort,
-                now,
-            ) {
-                Ok((delegate, command_plan, provisioned)) => {
-                    let isolation = match provisioned {
-                        Some(worktree) => json!({
-                            "mode": "worktree",
-                            "worktree_id": worktree.id,
-                            "branch": worktree.branch,
-                            "path": worktree.path,
-                        }),
-                        None => json!({"mode": "none"}),
-                    };
-                    json_response(
-                        201,
-                        &json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "delegate": delegate,
-                            "command_plan": command_plan,
-                            "isolation": isolation,
-                        }),
-                    )
-                }
-                Err(e) => map_service_error(e),
+            match place_delegate(head, svc, snap, toggles, auto_policy, BalanceContext::default(), now) {
+                Ok(DelegatePlacement::Local(response)) | Err(response) => response,
+                Ok(DelegatePlacement::Remote { .. }) => error(503, "balance_unavailable"),
             }
         }
         (Resource::WakeInbox, "GET" | "HEAD") => {
@@ -5229,6 +5366,7 @@ fn route_full(
                     now,
                     None,
                     None,
+                    None,
                 )
             }
         }
@@ -5289,6 +5427,7 @@ fn respond_preflighted(
     now: DateTime<Utc>,
     host_memory: Option<MemorySnapshot>,
     resource_telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+    workload_balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
 ) -> Response {
     match res {
         Resource::McpConfigs | Resource::McpServers => {
@@ -5796,6 +5935,11 @@ fn respond_preflighted(
             now,
         );
     }
+    if matches!(res, Resource::DelegationBalance | Resource::DelegationBalancePolicy) {
+        return crate::workload_balancer::respond(
+            head, workload_balancer, live_services, sessions, resource_telemetry,
+        );
+    }
     if res == Resource::TelemetryResources {
         let value = resource_telemetry
             .map(crate::resource_telemetry::ResourceTelemetry::snapshot)
@@ -5992,6 +6136,7 @@ pub struct LoopbackServer {
     t3_quota: T3QuotaConfig,
     token_economics: Arc<crate::token_economics::TokenEconomicsCache>,
     resource_telemetry: Option<crate::resource_telemetry::ResourceTelemetry>,
+    workload_balancer: Option<crate::workload_balancer::WorkloadBalancer>,
     colab_budget_paths: Option<Vec<PathBuf>>,
     coach_lessons_path: Option<PathBuf>,
     license: Option<LicenseConfig>,
@@ -6026,6 +6171,7 @@ pub struct LoopbackServer {
     active_connections: Arc<AtomicUsize>,
     max_active_connections: usize,
     active_web_prompts: Arc<AtomicUsize>,
+    active_peer_dispatches: Arc<AtomicUsize>,
     active_script_runs: Arc<AtomicUsize>,
     active_trace_sse: Arc<AtomicUsize>,
     active_secret_waits: Arc<AtomicUsize>,
@@ -6096,6 +6242,7 @@ impl LoopbackServer {
             t3_quota: T3QuotaConfig::default(),
             token_economics: Arc::new(crate::token_economics::TokenEconomicsCache::spawn(None, None)),
             resource_telemetry: None,
+            workload_balancer: None,
             colab_budget_paths: None,
             coach_lessons_path: None,
             license: None,
@@ -6130,6 +6277,7 @@ impl LoopbackServer {
             active_connections: Arc::new(AtomicUsize::new(0)),
             max_active_connections: MAX_ACTIVE_CONNECTIONS,
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
+            active_peer_dispatches: Arc::new(AtomicUsize::new(0)),
             active_script_runs: Arc::new(AtomicUsize::new(0)),
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
             active_secret_waits: Arc::new(AtomicUsize::new(0)),
@@ -6165,6 +6313,11 @@ impl LoopbackServer {
         self.token_economics = Arc::new(crate::token_economics::TokenEconomicsCache::spawn(
             path, rates,
         ));
+        self
+    }
+
+    pub(crate) fn with_workload_balancer(mut self, dir: PathBuf) -> Self {
+        self.workload_balancer = Some(crate::workload_balancer::WorkloadBalancer::new(dir));
         self
     }
 
@@ -6555,6 +6708,7 @@ impl LoopbackServer {
                         None,
                         self.environment,
                         Utc::now(),
+                        None,
                         None,
                         None,
                     )
@@ -6984,6 +7138,35 @@ impl LoopbackServer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_deref()
                     == Some(id));
+            if res == Resource::Delegates && head.method == "POST" {
+                let response = match sessions {
+                    Some(svc) => place_delegate(
+                        &head, svc, snap, self.toggles.as_ref(), self.auto_policy.as_ref(),
+                        BalanceContext {
+                            balancer: self.workload_balancer.as_ref(),
+                            live: self.live_services.as_ref(),
+                            telemetry: self.resource_telemetry.as_ref(),
+                            authenticated: self.token.is_some(),
+                        },
+                        Utc::now(),
+                    ),
+                    None => Err(error(503, "sessions_unavailable")),
+                };
+                match response {
+                    Ok(DelegatePlacement::Remote { endpoint, id, input }) => {
+                        self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input);
+                    }
+                    Ok(DelegatePlacement::Local(response)) | Err(response) => {
+                        if (200..300).contains(&response.status)
+                            && let Some(live) = self.live_services.as_ref()
+                        {
+                            live.invalidate_live_cache();
+                        }
+                        write_response(&mut stream, response);
+                    }
+                }
+                return Ok(true);
+            }
             let mut response = if is_removing_verified {
                 error(409, "verification_in_progress")
             } else if matches!(res, Resource::ProviderPacingMode | Resource::ProviderAuth) {
@@ -7048,6 +7231,7 @@ impl LoopbackServer {
                     Utc::now(),
                     host_memory,
                     self.resource_telemetry.as_ref(),
+                    self.workload_balancer.as_ref(),
                 )
             };
             if is_head {
@@ -7062,6 +7246,55 @@ impl LoopbackServer {
         }
         drop(conn_slot);
         Ok(true)
+    }
+
+    fn serve_peer_dispatch(
+        &self,
+        stream: &mut TcpStream,
+        conn_slot: ActiveSlotGuard,
+        endpoint: crate::workload_balancer::PeerEndpoint,
+        id: String,
+        input: CreateDelegateBody,
+    ) {
+        const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
+        let Some(slot) =
+            try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
+        else {
+            write_response(stream, error(429, "peer_dispatch_busy"));
+            return;
+        };
+        let Some(balancer) = &self.workload_balancer else {
+            write_response(stream, error(503, "balance_unavailable"));
+            return;
+        };
+        let Ok(mut reply_stream) = stream.try_clone() else {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+            return;
+        };
+        let node = endpoint.name.clone();
+        if let Err(response) = balancer.check_remote_claim(&id, Some(&node), Utc::now()) {
+            write_response(stream, response);
+            return;
+        }
+        let live = self.live_services.clone();
+        let worker = std::thread::Builder::new()
+            .name("fw-peer-dispatch".into())
+            .spawn(move || {
+                let _conn_slot = conn_slot;
+                let _slot = slot;
+                let response = crate::tailnet_dispatch::dispatch(&endpoint, &id, &input);
+                if (200..300).contains(&response.status)
+                    && let Some(live) = live
+                {
+                    live.invalidate_live_cache();
+                }
+                write_response(&mut reply_stream, response);
+            });
+        if worker.is_ok() {
+            balancer.record_dispatch(&node);
+        } else {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+        }
     }
 
     /// Validate the prompt on the poll thread, then run inference on a bounded worker
@@ -8506,6 +8739,135 @@ mod tests {
             Some(&bearer()),
             at(NOW),
         )
+    }
+
+    fn balance_request(server: &LoopbackServer, svc: &SessionService, raw: &[u8]) -> (u16, Value) {
+        let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket.write_all(raw).unwrap();
+        let snap = Snapshot {
+            status: &status(),
+            providers: &providers(),
+        };
+        assert!(server.serve_one_with_sessions(&snap, Some(svc)).unwrap());
+        let mut wire = String::new();
+        socket.read_to_string(&mut wire).unwrap();
+        let (headers, payload) = wire.split_once("\r\n\r\n").unwrap();
+        (
+            headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
+            serde_json::from_str(payload).unwrap(),
+        )
+    }
+
+    #[test]
+    fn delegation_balance_routes_require_auth_and_validate_atomic_policy_updates() {
+        const PATH: &str = "/v1/delegation/balance";
+        const POLICY: &str = "/v1/delegation/balance/policy";
+        let (root, svc, _) = session_harness();
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_workload_balancer(root.clone());
+        let header = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: &[u8]| balance_request(&server, &svc, raw);
+        let put =
+            |hdr, value: &Value| json_request("PUT", POLICY, hdr, value.to_string().as_bytes());
+        assert_eq!(send(&get(PATH, "")).0, 401);
+        let original = send(&get(PATH, &header));
+        assert_eq!(original.0, 200);
+        assert_eq!(original.1["nodes"][0]["load_status"], "unknown");
+        assert_eq!(original.1["nodes"][0]["ram_pct"], Value::Null);
+        assert_eq!(original.1["nodes"][0]["cpu_pct"], Value::Null);
+        assert_eq!(original.1["decision"]["status"], "saturated");
+
+        let mut policy = original.1["policy"].clone();
+        policy["max_ram_pct"] = json!(72.0);
+        policy["node_weights"]["workstation.example.ts.net"] = json!(2.0);
+        policy["peers"]["workstation.example.ts.net"] = json!({"port": 8444});
+        assert_eq!(send(&put("", &policy)).0, 401);
+        assert_eq!(send(&put(&header, &policy)).0, 200);
+        let after = send(&get(PATH, &header));
+        assert_eq!(after.1["policy"], policy);
+        assert_eq!(after.1["nodes"][1]["load_status"], "unknown");
+        assert_eq!(after.1["nodes"][1]["active_heavy_jobs"], Value::Null);
+        for (key, value) in [
+            ("max_cpu_pct", json!(101)),
+            ("max_heavy_jobs", json!(0)),
+            ("anti_pin_spread_penalty", json!(-1)),
+            ("node_weights", json!({"local": 0})),
+            ("peers", json!({"localhost": {"port": 8444}})),
+            ("unknown", json!(true)),
+        ] {
+            let mut invalid = policy.clone();
+            invalid[key] = value;
+            assert_eq!(send(&put(&header, &invalid)).0, 400, "{key}");
+        }
+        let restarted = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_workload_balancer(root.clone());
+        assert_eq!(
+            balance_request(&restarted, &svc, &get(PATH, &header)).1["policy"],
+            policy
+        );
+        let no_token = LoopbackServer::bind(0, None)
+            .unwrap()
+            .with_workload_balancer(root.clone());
+        assert_eq!(balance_request(&no_token, &svc, &get(PATH, &header)).0, 401);
+        assert_eq!(
+            balance_request(&no_token, &svc, &put(&header, &policy)).0,
+            401
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn auto_delegate_admits_local_work_and_stops_at_the_live_job_cap() {
+        let (root, svc, stub) = session_harness();
+        let mut server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_workload_balancer(root.clone());
+        server.resource_telemetry = Some(
+            crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32.0, 17.0),
+        );
+        let header = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: &[u8]| balance_request(&server, &svc, raw);
+        let mut policy =
+            serde_json::to_value(crate::workload_balancer::BalancePolicy::default()).unwrap();
+        policy["max_heavy_jobs"] = json!(1);
+        policy["local_capabilities"] = json!(["provider:codex"]);
+        assert_eq!(
+            send(&json_request(
+                "PUT",
+                "/v1/delegation/balance/policy",
+                &header,
+                policy.to_string().as_bytes()
+            ))
+            .0,
+            200
+        );
+        assert_eq!(send(&post("/v1/threads", &header, br#"{"id":"thr_balance","title":"Balance","provider":"codex","model":"gpt-6.2-sol"}"#)).0, 201);
+        let run = |id| {
+            let payload = json!({
+                "id": id, "parent_thread_id": "thr_balance", "provider": "codex",
+                "model": "gpt-6.2-sol", "prompt": "Run tests", "target_node": "auto",
+            });
+            send(&post(
+                "/v1/delegates",
+                &header,
+                payload.to_string().as_bytes(),
+            ))
+        };
+        let started = run("del_one");
+        assert_eq!(started.0, 201, "{}", started.1);
+        assert_eq!(started.1["target_node"], "local");
+        let saturated = run("del_two");
+        assert_eq!(saturated.0, 503);
+        assert_eq!(saturated.1["error"]["code"], "delegation_saturated");
+        assert!(svc.get_delegate("del_two").is_err());
+        stub.finish_success("del_one", "done").unwrap();
+        assert_eq!(run("del_two").0, 201);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
