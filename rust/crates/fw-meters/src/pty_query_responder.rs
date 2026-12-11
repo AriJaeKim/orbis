@@ -1,7 +1,7 @@
 //! Replies to terminal capability queries in headless PTY output.
 //!
-//! Clean-room implementation inspired by §NousResearch/hermes-agent§ (MIT),
-//! §terminal_backends/pty_query_responder.py§.
+//! Clean-room implementation inspired by `NousResearch/hermes-agent` (MIT),
+//! `terminal_backends/pty_query_responder.py`.
 //! Copyright (c) 2025 Nous Research. See NOTICE.
 
 #![forbid(unsafe_code)]

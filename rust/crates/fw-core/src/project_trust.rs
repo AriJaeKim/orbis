@@ -15,7 +15,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::storage::{LOCK_WAIT, VerifiedDir, lock_sidecar};
+use crate::{
+    project_config::{ORBIS_PROJECT_FILE_NAME, T3_PROJECT_FILE_NAME},
+    storage::{lock_sidecar, VerifiedDir, LOCK_WAIT},
+};
 
 pub const MAX_TRUSTED_PROJECTS: usize = 1024;
 pub const MAX_PROJECT_FILES: usize = 256;
@@ -26,7 +29,8 @@ const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STORE_VERSION: u32 = 1;
 const STORE_FILE: &str = "project-trust.json";
 const LOCK_FILE: &str = "project-trust.lock";
-const OPTIONAL_PROJECT_CONFIGS: &[&str] = &[".orbis.json", "t3.json"];
+const OPTIONAL_PROJECT_CONFIGS: &[&str] =
+    &[ORBIS_PROJECT_FILE_NAME, ".orbis.json", T3_PROJECT_FILE_NAME];
 
 type Fingerprint = [u8; SHA256_DIGEST_BYTES];
 
@@ -311,13 +315,13 @@ mod tests {
         let sandbox = Sandbox::new();
         let root = sandbox.directory("repo");
         let store = ProjectTrustStore::new(sandbox.directory("state"));
-        let config = root.join(".orbis.json");
+        let config = root.join(ORBIS_PROJECT_FILE_NAME);
         fs::write(&config, b"one").unwrap();
         store.grant(&root, &[]).unwrap();
         fs::write(&config, b"two").unwrap();
         assert_eq!(store.status(&root, &[]), TrustStatus::FingerprintMismatch);
         store.grant(&root, &[]).unwrap();
-        let added = root.join("t3.json");
+        let added = root.join(T3_PROJECT_FILE_NAME);
         fs::write(&added, b"").unwrap();
         assert_eq!(store.status(&root, &[]), TrustStatus::FingerprintMismatch);
         store.grant(&root, &[]).unwrap();

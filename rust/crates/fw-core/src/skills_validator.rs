@@ -334,17 +334,27 @@ fn unsafe_reference(destination: &str) -> bool {
     unsafe_local_path(&unescaped)
 }
 
-fn unsafe_local_path(destination: &str) -> bool {
-    let path = destination.split(['#', '?']).next().unwrap_or_default();
-    let Some(decoded) = decode_percent_escapes(path) else {
-        return true;
-    };
+fn has_unsafe_path_parts(decoded: &str) -> bool {
     decoded.starts_with(['/', '\\'])
         || decoded.contains([':', '%'])
         || decoded.chars().any(char::is_control)
         || decoded.split(['/', '\\']).any(|part| {
-            part == ".." || part.trim_end_matches([' ', '.']).is_empty() && part.starts_with("..")
+            part == ".." || (part.trim_end_matches([' ', '.']).is_empty() && part.starts_with(".."))
         })
+}
+
+fn unsafe_local_path(destination: &str) -> bool {
+    let Some(full_decoded) = decode_percent_escapes(destination) else {
+        return true;
+    };
+    if has_unsafe_path_parts(&full_decoded) {
+        return true;
+    }
+    let path = destination.split(['#', '?']).next().unwrap_or_default();
+    let Some(decoded) = decode_percent_escapes(path) else {
+        return true;
+    };
+    has_unsafe_path_parts(&decoded)
 }
 
 static HTML_ENTITY: LazyLock<Regex> =
@@ -393,11 +403,9 @@ mod tests {
     #[test]
     fn supports_crlf_quoted_fields_and_block_descriptions() {
         let text = "---\r\n\"name\": 'docs_2' # comment\r\ndescription: >-\r\n  Write docs.\r\n  Review drafts.\r\nmetadata:\r\n  author: team\r\n---\r\n# Docs\r\n";
-        assert!(
-            validate_skill(text.as_bytes(), Some("docs_2"))
-                .issues
-                .is_empty()
-        );
+        assert!(validate_skill(text.as_bytes(), Some("docs_2"))
+            .issues
+            .is_empty());
     }
 
     #[test]
@@ -495,6 +503,8 @@ mod tests {
             "%252e%252e/secret",
             "&#46;&#46;/key",
             "<assets/.. /secret>",
+            "x#/../../secret",
+            "a?/../../../etc/passwd",
         ] {
             let result = validate(&format!("[file]({destination})"));
             assert!(
