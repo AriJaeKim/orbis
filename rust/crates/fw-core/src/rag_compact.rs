@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fmt;
 
 /// Largest quantization level. Levels are symmetric (`-QUANT_MAX..=QUANT_MAX`); `i8::MIN` is never
@@ -34,6 +35,8 @@ const QUANT_COMPONENT_BYTES: u64 = size_of::<i8>() as u64;
 /// Bytes of per-vector quantization metadata (the step size).
 const SCALE_BYTES: u64 = size_of::<f32>() as u64;
 const QUANT_MAX_F32: f32 = QUANT_MAX as f32;
+/// Components per block in the dot product and squared norm loop.
+const DOT_BLOCK_COMPONENTS: usize = 16;
 
 // A dot product of two maximum-length vectors of extreme levels must fit the `i32` accumulators
 // used by the scoring loops. Raising `MAX_DIMENSIONS` past that point fails the build here.
@@ -122,18 +125,39 @@ fn dequantize_codes(codes: &[i8], scale: f32) -> Vec<f32> {
 /// Returns `(a . b, b . b)` in one pass. Callers guarantee equal lengths within
 /// [`MAX_DIMENSIONS`], which the build-time assertion above proves cannot overflow `i32`.
 fn dot_and_norm_sq(a: &[i8], b: &[i8]) -> (i32, i32) {
-    a.iter()
-        .zip(b)
-        .fold((0_i32, 0_i32), |(dot, norm_sq), (x, y)| {
-            let y = i32::from(*y);
-            (dot + i32::from(*x) * y, norm_sq + y * y)
-        })
+    let a_blocks = a.chunks_exact(DOT_BLOCK_COMPONENTS);
+    let b_blocks = b.chunks_exact(DOT_BLOCK_COMPONENTS);
+    let remainder = a_blocks.remainder().iter().zip(b_blocks.remainder());
+    let (mut dot, mut norm_sq) = (0, 0);
+    for (a_block, b_block) in a_blocks.zip(b_blocks) {
+        let a_block: &[i8; DOT_BLOCK_COMPONENTS] = a_block.try_into().expect("exact dot block");
+        let b_block: &[i8; DOT_BLOCK_COMPONENTS] = b_block.try_into().expect("exact dot block");
+        // Keep the fixed-width block unrolled even in the size-optimized release profile.
+        macro_rules! accumulate {
+            ($($component:literal),+) => {
+                $(
+                    let y = i32::from(b_block[$component]);
+                    dot += i32::from(a_block[$component]) * y;
+                    norm_sq += y * y;
+                )+
+            };
+        }
+        accumulate!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    }
+    for (&x, &y) in remainder {
+        let y = i32::from(y);
+        dot += i32::from(x) * y;
+        norm_sq += y * y;
+    }
+    (dot, norm_sq)
 }
 
 fn cosine_from_parts(dot: i32, norm_sq_a: i32, norm_sq_b: i32) -> f32 {
-    if norm_sq_a == 0 || norm_sq_b == 0 {
+    // A zero norm implies a zero dot product.
+    if dot == 0 {
         return 0.0;
     }
+    // Keep the single square root and division so rounding at f32 score ties stays identical.
     let denominator = (f64::from(norm_sq_a) * f64::from(norm_sq_b)).sqrt();
     (f64::from(dot) / denominator).clamp(-1.0, 1.0) as f32
 }
@@ -297,15 +321,21 @@ impl QuantizedIndex {
             });
         }
         let limit = top_k.min(self.len()).min(MAX_TOP_K);
-        let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
         if limit == 0 {
-            return Ok(hits);
+            return Ok(Vec::new());
         }
         let (query_norm_sq, _) = dot_and_norm_sq(&query.codes, &query.codes);
+        if query_norm_sq == 0 {
+            return Ok(zero_score_hits(0..limit));
+        }
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
         for (row, codes) in self.codes.chunks_exact(self.dimensions).enumerate() {
             let (dot, row_norm_sq) = dot_and_norm_sq(&query.codes, codes);
-            let score = cosine_from_parts(dot, query_norm_sq, row_norm_sq);
             let full = hits.len() == limit;
+            if full && dot < 0 && hits.last().is_some_and(|worst| worst.score >= 0.0) {
+                continue;
+            }
+            let score = cosine_from_parts(dot, query_norm_sq, row_norm_sq);
             if full && hits.last().is_some_and(|worst| worst.score >= score) {
                 continue;
             }
@@ -358,21 +388,35 @@ impl QuantizedIndex {
             return Ok(Vec::new());
         }
 
-        let query_bits = BinaryPrefilter::pack_query(query);
+        let (query_norm_sq, _) = dot_and_norm_sq(&query.codes, &query.codes);
         let candidate_limit = limit
             .saturating_mul(oversample_factor.max(1))
             .min(self.len());
-        let candidate_rows = prefilter.top_hamming_indices(&query_bits, candidate_limit)?;
+        if query_norm_sq == 0 && candidate_limit == self.len() {
+            return Ok(zero_score_hits(0..limit));
+        }
 
-        let (query_norm_sq, _) = dot_and_norm_sq(&query.codes, &query.codes);
+        let query_bits = BinaryPrefilter::pack_query(query);
+        let mut candidate_rows = prefilter.top_hamming_indices(&query_bits, candidate_limit)?;
+        if query_norm_sq == 0 {
+            // A partial Hamming shortlist still determines which tied rows are eligible.
+            if limit < candidate_rows.len() {
+                candidate_rows.select_nth_unstable(limit - 1);
+                candidate_rows.truncate(limit);
+            }
+            candidate_rows.sort_unstable();
+            return Ok(zero_score_hits(candidate_rows));
+        }
         let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
 
         for row in candidate_rows {
             let codes = &self.codes[row * self.dimensions..(row + 1) * self.dimensions];
             let (dot, row_norm_sq) = dot_and_norm_sq(&query.codes, codes);
-            let score = cosine_from_parts(dot, query_norm_sq, row_norm_sq);
-
             let full = hits.len() == limit;
+            if full && dot < 0 && hits.last().is_some_and(|worst| worst.score >= 0.0) {
+                continue;
+            }
+            let score = cosine_from_parts(dot, query_norm_sq, row_norm_sq);
             if full
                 && hits.last().is_some_and(|worst| {
                     worst.score > score || (worst.score == score && worst.row < row)
@@ -441,8 +485,46 @@ impl QuantizedIndex {
     }
 }
 
+fn zero_score_hits(rows: impl IntoIterator<Item = usize>) -> Vec<SearchHit> {
+    rows.into_iter()
+        .map(|row| SearchHit { row, score: 0.0 })
+        .collect()
+}
+
 /// Bits packed into each `u64` word of a [`BinaryPrefilter`] row.
 const BITS_PER_WORD: usize = u64::BITS as usize;
+
+fn pack_sign_word(codes: &[i8]) -> u64 {
+    codes
+        .iter()
+        .enumerate()
+        .fold(0, |word, (bit, &code)| word | (u64::from(code >= 0) << bit))
+}
+
+#[inline]
+fn hamming_distance(row: &[u64], query: &[u64]) -> u32 {
+    match (row, query) {
+        ([a, b, c, d, e, f], [qa, qb, qc, qd, qe, qf]) => {
+            (a ^ qa).count_ones()
+                + (b ^ qb).count_ones()
+                + (c ^ qc).count_ones()
+                + (d ^ qd).count_ones()
+                + (e ^ qe).count_ones()
+                + (f ^ qf).count_ones()
+        }
+        ([a, b, c, d], [qa, qb, qc, qd]) => {
+            (a ^ qa).count_ones()
+                + (b ^ qb).count_ones()
+                + (c ^ qc).count_ones()
+                + (d ^ qd).count_ones()
+        }
+        _ => row
+            .iter()
+            .zip(query)
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum(),
+    }
+}
 
 /// Opt-in 1-bit sign-quantization sidecar for [`QuantizedIndex`].
 ///
@@ -464,15 +546,9 @@ impl BinaryPrefilter {
         let dims = index.dimensions;
         let words_per_row = dims.div_ceil(BITS_PER_WORD);
         let row_count = index.len();
-        let mut packed = vec![0_u64; row_count * words_per_row];
-
-        for (row_idx, codes) in index.codes.chunks_exact(dims).enumerate() {
-            let base = row_idx * words_per_row;
-            for (j, &code) in codes.iter().enumerate() {
-                if code >= 0 {
-                    packed[base + j / BITS_PER_WORD] |= 1_u64 << (j % BITS_PER_WORD);
-                }
-            }
+        let mut packed = Vec::with_capacity(row_count * words_per_row);
+        for codes in index.codes.chunks_exact(dims) {
+            packed.extend(codes.chunks(BITS_PER_WORD).map(pack_sign_word));
         }
 
         Self {
@@ -506,15 +582,11 @@ impl BinaryPrefilter {
 
     /// Packs a [`QuantizedVector`]'s `i8` codes into sign-bit `u64` words.
     pub fn pack_query(query: &QuantizedVector) -> Vec<u64> {
-        let codes = query.codes();
-        let words = codes.len().div_ceil(BITS_PER_WORD);
-        let mut packed = vec![0_u64; words];
-        for (j, &code) in codes.iter().enumerate() {
-            if code >= 0 {
-                packed[j / BITS_PER_WORD] |= 1_u64 << (j % BITS_PER_WORD);
-            }
-        }
-        packed
+        query
+            .codes()
+            .chunks(BITS_PER_WORD)
+            .map(pack_sign_word)
+            .collect()
     }
 
     /// Returns up to `candidate_limit` row indices with the smallest Hamming distance to
@@ -535,21 +607,26 @@ impl BinaryPrefilter {
             return Ok(Vec::new());
         }
 
-        let mut candidates: Vec<(u32, usize)> = Vec::with_capacity(self.row_count);
+        let mut candidates = BinaryHeap::with_capacity(limit);
         for (row, words) in self.packed.chunks_exact(self.words_per_row).enumerate() {
-            let mut dist = 0_u32;
-            for (a, b) in words.iter().zip(query_bits) {
-                dist += (a ^ b).count_ones();
+            let distance = hamming_distance(words, query_bits);
+            if candidates.len() < limit {
+                candidates.push((distance, row));
+            } else {
+                let mut worst = candidates.peek_mut().expect("nonempty candidate heap");
+                // Tied distances lose to earlier row indices because the scan is ascending.
+                if distance >= worst.0 {
+                    continue;
+                }
+                *worst = (distance, row);
             }
-            candidates.push((dist, row));
         }
 
-        if limit < candidates.len() {
-            candidates.select_nth_unstable(limit - 1);
-            candidates.truncate(limit);
-        }
-        candidates.sort_unstable();
-        Ok(candidates.into_iter().map(|(_, row)| row).collect())
+        Ok(candidates
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect())
     }
 }
 
@@ -634,6 +711,10 @@ mod tests {
 
     /// Width of a common small sentence-embedding model.
     const TEST_DIMENSIONS: usize = 384;
+    const SMALL_EMBEDDING_DIMENSIONS: usize = 256;
+    const UNALIGNED_EMBEDDING_DIMENSIONS: usize = BITS_PER_WORD + DOT_BLOCK_COMPONENTS + 1;
+    const PACKING_TEST_ROW_COUNT: usize = 32;
+    const SEARCH_TEST_ROW_COUNT: usize = MAX_TOP_K + 2;
     const MIN_BYTE_REDUCTION: f64 = 3.5;
     const MIN_COSINE_AGREEMENT: f64 = 0.99;
 
@@ -1372,5 +1453,203 @@ mod tests {
                 actual: 4,
             })
         );
+    }
+
+    fn reference_pack(codes: &[i8]) -> Vec<u64> {
+        let mut packed = vec![0; codes.len().div_ceil(BITS_PER_WORD)];
+        for (component, &code) in codes.iter().enumerate() {
+            if code >= 0 {
+                packed[component / BITS_PER_WORD] |= 1_u64 << (component % BITS_PER_WORD);
+            }
+        }
+        packed
+    }
+
+    fn reference_hamming(index: &QuantizedIndex, query_bits: &[u64], limit: usize) -> Vec<usize> {
+        let mut candidates: Vec<_> = (0..index.len())
+            .map(|row| {
+                let distance: u32 = reference_pack(index.row_codes(row).unwrap())
+                    .iter()
+                    .zip(query_bits)
+                    .map(|(a, b)| (a ^ b).count_ones())
+                    .sum();
+                (distance, row)
+            })
+            .collect();
+        candidates.sort_unstable();
+        candidates
+            .into_iter()
+            .take(limit)
+            .map(|(_, row)| row)
+            .collect()
+    }
+
+    fn reference_search(
+        index: &QuantizedIndex,
+        query: &QuantizedVector,
+        candidates: impl IntoIterator<Item = usize>,
+        limit: usize,
+    ) -> Vec<(usize, u32)> {
+        let mut hits: Vec<_> = candidates
+            .into_iter()
+            .map(|row| {
+                let codes = index.row_codes(row).unwrap();
+                let query_codes = query.codes();
+                let dot: i32 = query_codes
+                    .iter()
+                    .zip(codes)
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                    .sum();
+                let norm_sq = |levels: &[i8]| {
+                    levels
+                        .iter()
+                        .map(|&code| i32::from(code).pow(2))
+                        .sum::<i32>()
+                };
+                let denominator =
+                    (f64::from(norm_sq(query_codes)) * f64::from(norm_sq(codes))).sqrt();
+                let score = if denominator == 0.0 {
+                    0.0
+                } else {
+                    (f64::from(dot) / denominator).clamp(-1.0, 1.0) as f32
+                };
+                (row, score)
+            })
+            .collect();
+        hits.sort_unstable_by(|(a_row, a_score), (b_row, b_score)| {
+            b_score.total_cmp(a_score).then_with(|| a_row.cmp(b_row))
+        });
+        hits.into_iter()
+            .take(limit.min(MAX_TOP_K))
+            .map(|(row, score)| (row, score.to_bits()))
+            .collect()
+    }
+
+    #[test]
+    fn packing_and_hamming_match_scalar_references() {
+        let mut rng = TestRng(0xA4C9_1DEF);
+        for dimensions in [
+            SMALL_EMBEDDING_DIMENSIONS,
+            TEST_DIMENSIONS,
+            UNALIGNED_EMBEDDING_DIMENSIONS,
+            TEST_DIMENSIONS - 1,
+        ] {
+            let mut index = QuantizedIndex::new(dimensions).unwrap();
+            let nonnegative = vec![1.0; dimensions];
+            let negative = vec![-1.0; dimensions];
+            for values in [&negative, &negative, &nonnegative, &nonnegative] {
+                index.push(values).unwrap();
+            }
+            for _ in index.len()..PACKING_TEST_ROW_COUNT {
+                index.push(&rng.vector(dimensions)).unwrap();
+            }
+            let prefilter = index.binary_prefilter();
+            let expected: Vec<_> = (0..index.len())
+                .flat_map(|row| reference_pack(index.row_codes(row).unwrap()))
+                .collect();
+            assert_eq!(prefilter.packed, expected, "{dimensions} dimensions");
+
+            for values in [nonnegative, vec![0.0; dimensions], rng.vector(dimensions)] {
+                let query = QuantizedVector::quantize(&values).unwrap();
+                let expected = reference_pack(query.codes());
+                let actual = BinaryPrefilter::pack_query(&query);
+                assert_eq!(actual, expected, "{dimensions} dimensions");
+                for limit in [0, 1, 2, index.len(), usize::MAX] {
+                    assert_eq!(
+                        prefilter.top_hamming_indices(&actual, limit).unwrap(),
+                        reference_hamming(&index, &expected, limit),
+                        "{dimensions} dimensions, limit {limit}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_paths_match_scalar_reference_bit_for_bit() {
+        let mut rng = TestRng(0xE17A_995D);
+        let bits = |hits: Vec<SearchHit>| {
+            hits.into_iter()
+                .map(|hit| (hit.row, hit.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        for dimensions in [
+            SMALL_EMBEDDING_DIMENSIONS,
+            TEST_DIMENSIONS,
+            UNALIGNED_EMBEDDING_DIMENSIONS,
+            MAX_DIMENSIONS,
+        ] {
+            let mut index = QuantizedIndex::new(dimensions).unwrap();
+            let positive = vec![1.0; dimensions];
+            let negative = vec![-1.0; dimensions];
+            let zero = vec![0.0; dimensions];
+            for values in [&negative, &negative, &positive, &zero, &positive] {
+                index.push(values).unwrap();
+            }
+            let row_count = if dimensions == UNALIGNED_EMBEDDING_DIMENSIONS {
+                SEARCH_TEST_ROW_COUNT
+            } else {
+                PACKING_TEST_ROW_COUNT
+            };
+            for _ in index.len()..row_count {
+                index.push(&rng.vector(dimensions)).unwrap();
+            }
+            let prefilter = index.binary_prefilter();
+            let zero_query = QuantizedVector::quantize(&zero).unwrap();
+            assert_eq!(
+                bits(
+                    index
+                        .search_with_prefilter(&prefilter, &zero_query, 1, 1)
+                        .unwrap()
+                ),
+                vec![(2, 0.0_f32.to_bits())],
+            );
+            for values in [positive, negative, zero, rng.vector(dimensions)] {
+                let query = QuantizedVector::quantize(&values).unwrap();
+                let query_bits = reference_pack(query.codes());
+                for limit in [0, 1, 3, index.len(), usize::MAX] {
+                    assert_eq!(
+                        bits(index.search(&query, limit).unwrap()),
+                        reference_search(&index, &query, 0..index.len(), limit),
+                        "{dimensions} dimensions, limit {limit}",
+                    );
+                    for oversample in [0, 2, usize::MAX] {
+                        let candidate_limit = limit
+                            .min(MAX_TOP_K)
+                            .saturating_mul(oversample.max(1))
+                            .min(index.len());
+                        let candidates = reference_hamming(&index, &query_bits, candidate_limit);
+                        assert_eq!(
+                            bits(
+                                index
+                                    .search_with_prefilter(&prefilter, &query, limit, oversample)
+                                    .unwrap()
+                            ),
+                            reference_search(&index, &query, candidates, limit),
+                            "{dimensions} dimensions, limit {limit}, oversample {oversample}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_preserves_cosine_tie_at_rounding_midpoint() {
+        const FULL_MAGNITUDE_COMPONENTS: usize = 2080;
+        // Both squared norms are 2^25. Swapping 0 and 1 reduces the dot by one, yielding
+        // a midpoint that rounds to 1.0. Splitting the denominator would round it down.
+        let mut values = vec![f32::from(QUANT_MAX); FULL_MAGNITUDE_COMPONENTS];
+        values.extend([78.0, 5.0, 1.0, 1.0, 0.0, 1.0]);
+        let query = QuantizedVector::quantize(&values).unwrap();
+        let mut index = QuantizedIndex::new(values.len()).unwrap();
+        let dimensions = values.len();
+        values.swap(dimensions - 2, dimensions - 1);
+        index.push(&values).unwrap();
+        index.push(&query.dequantize()).unwrap();
+
+        let expected = vec![SearchHit { row: 0, score: 1.0 }];
+        assert_eq!(index.search(&query, 1).unwrap(), expected);
+        assert_eq!(index.search_binary_rescore(&query, 1, 2).unwrap(), expected,);
     }
 }
