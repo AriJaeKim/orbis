@@ -702,7 +702,7 @@ fn loopback_url_port(url: &str) -> Option<u16> {
     port_str.parse::<u16>().ok()
 }
 
-fn default_fw_dir() -> Option<PathBuf> {
+pub(crate) fn default_fw_dir() -> Option<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home).join(".fleet-watch"))
@@ -5090,6 +5090,7 @@ pub struct WebHostConfig {
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
     pub(crate) task_routing_toggles: Option<ToggleStore>,
+    pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
 }
 
@@ -5320,6 +5321,7 @@ impl WebHostConfig {
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,
             task_routing_toggles: None,
+            local_llm: Arc::default(),
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
         }
     }
