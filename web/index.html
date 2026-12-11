@@ -66064,7 +66064,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       orchItems.map((it) => [it.id || "", it.title || "", it.status || "", it.meta || "", it.text || ""])
     ]);
     if (existing && sig === lastMainFeedSig) {
-      if (ts.firstChild !== existing) ts.prepend(existing);
+      if (ts.lastChild !== existing) ts.appendChild(existing);
       return;
     }
     lastMainFeedSig = sig;
@@ -66150,7 +66150,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     }
 
-    if (ts.firstChild !== box) ts.prepend(box);
+    if (ts.lastChild !== box) ts.appendChild(box);
   }
   window.addEventListener("fw:orch-prompt-finished", () => {
     try { renderMainConsoleLiveFeed(); } catch (_) {}
