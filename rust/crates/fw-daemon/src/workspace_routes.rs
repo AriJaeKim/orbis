@@ -96,6 +96,10 @@ pub struct WorkspaceRoots {
 }
 
 impl WorkspaceRoots {
+    pub(crate) fn project_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.roots.values()
+    }
+
     /// Construct an empty workspace root registry (fail-closed).
     pub fn new() -> Self {
         Self::default()

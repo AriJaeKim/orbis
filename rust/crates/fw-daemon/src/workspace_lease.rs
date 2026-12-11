@@ -18,6 +18,8 @@ pub enum ReservationKind {
     Restore,
     /// Shared with other turn startups; waits out overlapping restores.
     TurnStart,
+    /// A running child. Lifecycle requests must refuse rather than wait for cancellation.
+    Delegate,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +71,25 @@ impl WorkspaceCoordinator {
 
     /// Acquires a per-`cwd` non-reentrant exclusive lease and returns an RAII guard.
     pub fn acquire_lease<'a>(&'a self, cwd: impl AsRef<Path>) -> WorkspaceLeaseGuard<'a> {
-        let key = workspace_key(cwd.as_ref());
+        self.acquire_key(workspace_key(cwd.as_ref()))
+    }
+
+    // Resolve once and deduplicate aliases before taking non-reentrant locks.
+    pub(crate) fn acquire_pair(
+        &self,
+        repo: &Path,
+        target: &Path,
+    ) -> (WorkspaceLeaseGuard<'_>, Option<WorkspaceLeaseGuard<'_>>) {
+        let repo = workspace_key(repo);
+        let target = workspace_key(target);
+        let distinct = repo != target;
+        (
+            self.acquire_key(repo),
+            distinct.then(|| self.acquire_key(target)),
+        )
+    }
+
+    fn acquire_key(&self, key: Vec<OsString>) -> WorkspaceLeaseGuard<'_> {
         let entry = {
             let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map
@@ -114,18 +134,42 @@ impl WorkspaceCoordinator {
         cwd: impl AsRef<Path>,
         kind: ReservationKind,
     ) -> WorkspaceReservationGuard<'a> {
-        let canonical = workspace_key(cwd.as_ref());
-        let mut probe = Reservation {
-            id: 0,
-            cwd: canonical,
-            kind,
-        };
-        let mut state = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
-        while state
-            .active
+        self.reserve_paths(&[cwd.as_ref()], kind, false)
+            .expect("blocking reservation")
+    }
+
+    // Acquire the complete set atomically so reversed repo/target pairs cannot deadlock.
+    pub(crate) fn reserve_paths(
+        &self,
+        paths: &[&Path],
+        kind: ReservationKind,
+        reject_delegate: bool,
+    ) -> Option<WorkspaceReservationGuard<'_>> {
+        let probes: Vec<_> = paths
             .iter()
-            .any(|held| reservations_conflict(held, &probe))
-        {
+            .map(|path| Reservation {
+                id: 0,
+                cwd: workspace_key(path),
+                kind,
+            })
+            .collect();
+        let mut state = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let mut wait = false;
+            for held in &state.active {
+                if probes
+                    .iter()
+                    .any(|probe| reservations_conflict(held, probe))
+                {
+                    if reject_delegate && held.kind == ReservationKind::Delegate {
+                        return None;
+                    }
+                    wait = true;
+                }
+            }
+            if !wait {
+                break;
+            }
             state = self
                 .reservation_cv
                 .wait(state)
@@ -133,14 +177,15 @@ impl WorkspaceCoordinator {
         }
         state.next_id = state.next_id.wrapping_add(1);
         let id = state.next_id;
-        probe.id = id;
-        state.active.push(probe);
+        state
+            .active
+            .extend(probes.into_iter().map(|probe| Reservation { id, ..probe }));
         drop(state);
 
-        WorkspaceReservationGuard {
+        Some(WorkspaceReservationGuard {
             coordinator: self,
             id,
-        }
+        })
     }
 
     /// Runs `f` exclusively over every overlapping workspace while checkpoint files are restored.
@@ -153,6 +198,26 @@ impl WorkspaceCoordinator {
     pub fn with_turn_start<R>(&self, cwd: impl AsRef<Path>, f: impl FnOnce() -> R) -> R {
         let _guard = self.reserve(cwd, ReservationKind::TurnStart);
         f()
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        // Report canonical paths only, never thread metadata or pending waiters.
+        let path = |parts: &[OsString]| parts.iter().collect::<std::path::PathBuf>();
+        let leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<_> = leases
+            .iter()
+            .filter(|(_, entry)| entry.state.lock().unwrap_or_else(|e| e.into_inner()).held)
+            .map(|(key, _)| json!({"path":path(key).to_string_lossy(),"mode":"exclusive"}))
+            .collect();
+        let reservations = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
+        entries.extend(reservations.active.iter().map(|r| {
+            json!({
+                "path":path(&r.cwd).to_string_lossy(),
+                "mode":if r.kind == ReservationKind::Restore {"exclusive"} else {"shared"}
+            })
+        }));
+        entries
     }
 
     fn release_lease(&self, key: &[OsString], entry: &Arc<LeaseEntry>) {
@@ -203,7 +268,7 @@ impl Drop for WorkspaceReservationGuard<'_> {
     }
 }
 
-static GLOBAL_COORDINATOR: LazyLock<WorkspaceCoordinator> =
+pub(crate) static GLOBAL_COORDINATOR: LazyLock<WorkspaceCoordinator> =
     LazyLock::new(WorkspaceCoordinator::new);
 
 /// Runs `f` while holding the global per-`cwd` non-reentrant workspace lease.

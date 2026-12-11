@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     project_config::{ORBIS_PROJECT_FILE_NAME, T3_PROJECT_FILE_NAME},
-    storage::{lock_sidecar, VerifiedDir, LOCK_WAIT},
+    storage::{LOCK_WAIT, VerifiedDir, lock_sidecar},
 };
 
 pub const MAX_TRUSTED_PROJECTS: usize = 1024;
@@ -31,6 +31,9 @@ const STORE_FILE: &str = "project-trust.json";
 const LOCK_FILE: &str = "project-trust.lock";
 const OPTIONAL_PROJECT_CONFIGS: &[&str] =
     &[ORBIS_PROJECT_FILE_NAME, ".orbis.json", T3_PROJECT_FILE_NAME];
+
+/// Preferred filename and the exact bytes covered by the trust check.
+pub type InspectedConfig = (&'static str, Vec<u8>);
 
 type Fingerprint = [u8; SHA256_DIGEST_BYTES];
 
@@ -96,6 +99,27 @@ impl ProjectTrustStore {
                 TrustStatus::FingerprintMismatch
             },
         )
+    }
+
+    /// Return the preferred root config from the same reads used to check the grant.
+    /// Untrusted bytes are for bounded, inert inspection only.
+    pub fn inspect_config(
+        &self,
+        root: &Path,
+    ) -> io::Result<(TrustStatus, Option<InspectedConfig>)> {
+        let root = canonical_directory(root)?;
+        let mut selected = None;
+        let actual = fingerprint_with_config(&root, &[], &mut selected)?;
+        let grants = canonical_directory(&self.directory)
+            .and_then(|path| VerifiedDir::strict(&path))
+            .and_then(|directory| read_projects(&directory));
+        let status = match grants.as_ref().map(|projects| projects.get(&root)) {
+            Ok(Some(expected)) if expected == &actual => TrustStatus::Trusted,
+            Ok(Some(_)) => TrustStatus::FingerprintMismatch,
+            Ok(None) => TrustStatus::Untrusted,
+            Err(_) => TrustStatus::Unknown,
+        };
+        Ok((status, selected))
     }
 
     /// Grants or renews trust for the observed contents. Call after explicit approval.
@@ -186,6 +210,14 @@ fn read_projects(directory: &VerifiedDir) -> io::Result<BTreeMap<PathBuf, Finger
 }
 
 fn project_fingerprint(root: &Path, required_files: &[&Path]) -> io::Result<Fingerprint> {
+    fingerprint_with_config(root, required_files, &mut None)
+}
+
+fn fingerprint_with_config(
+    root: &Path,
+    required_files: &[&Path],
+    selected: &mut Option<InspectedConfig>,
+) -> io::Result<Fingerprint> {
     if required_files.len() > MAX_PROJECT_FILES - OPTIONAL_PROJECT_CONFIGS.len() {
         return Err(invalid_data("project file limit reached"));
     }
@@ -232,7 +264,14 @@ fn project_fingerprint(root: &Path, required_files: &[&Path]) -> io::Result<Fing
         match directory.bounded_read(leaf, MAX_PROJECT_FILE_BYTES) {
             Ok(bytes) => {
                 hash.update(b"present");
-                hash.update(Sha256::digest(bytes));
+                hash.update(Sha256::digest(&bytes));
+                match name {
+                    ORBIS_PROJECT_FILE_NAME => *selected = Some((ORBIS_PROJECT_FILE_NAME, bytes)),
+                    T3_PROJECT_FILE_NAME if selected.is_none() => {
+                        *selected = Some((T3_PROJECT_FILE_NAME, bytes))
+                    }
+                    _ => {}
+                }
             }
             Err(error) if !required && error.kind() == io::ErrorKind::NotFound => {
                 hash.update(b"missing");

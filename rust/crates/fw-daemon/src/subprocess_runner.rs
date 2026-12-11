@@ -1077,6 +1077,7 @@ impl Drop for OutputDispatchGuard {
 /// Production-grade, shell-free [`AgentRunner`] that spawns allowlisted external agent CLIs
 /// directly via [`std::process::Command`].
 pub struct SubprocessAgentRunner {
+    pub(crate) bridge_db: Option<PathBuf>,
     instance_id: u64,
     config: SubprocessRunnerConfig,
     runs: Arc<Mutex<RunsState>>,
@@ -1096,6 +1097,7 @@ impl SubprocessAgentRunner {
 
     pub fn with_config(config: SubprocessRunnerConfig) -> Self {
         Self {
+            bridge_db: None,
             instance_id: NEXT_RUNNER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             config,
             runs: Arc::new(Mutex::new(RunsState {
@@ -1340,6 +1342,19 @@ impl AgentRunner for SubprocessAgentRunner {
             }
         }
         let resolved_program = validate_plan_for_spawn(plan, &self.config)?;
+        let workspace = if let Some(cwd) = &plan.cwd {
+            let reservation = crate::workspace_lease::GLOBAL_COORDINATOR.reserve(
+                cwd,
+                crate::workspace_lease::ReservationKind::Delegate,
+            );
+            if let Some(db) = &self.bridge_db {
+                crate::t3_integration::check_idle(db, cwd, &request.parent_thread_id, &["delegate"])
+                    .map_err(|reason| RunnerError::ExecutionFailed(reason.into()))?;
+            }
+            Some(reservation)
+        } else {
+            None
+        };
 
         let mut generation = [0; 16];
         getrandom::fill(&mut generation).map_err(|err| {
@@ -1562,6 +1577,9 @@ impl AgentRunner for SubprocessAgentRunner {
         let max_retained_finished_runs = self.config.max_retained_finished_runs;
         let runs_weak = Arc::downgrade(&self.runs);
 
+        // Keep a second reference until monitor startup succeeds or abort reaps the child.
+        let workspace = Arc::new(workspace);
+        let monitor_workspace = Arc::clone(&workspace);
         let monitor_entry = Arc::clone(&entry);
         let monitor_spawn = thread::Builder::new()
             .name(format!("fw-subproc-mon-{}", truncate_utf8_str(&run_id, 16)))
@@ -1592,6 +1610,7 @@ impl AgentRunner for SubprocessAgentRunner {
                     .ok()
                     .and_then(|mut slot| slot.take());
                 drop(guard);
+                drop(monitor_workspace);
 
                 let (state, exit_code, timed_out, cancelled, summary) = match reason {
                     ExitReason::Cancelled => (
@@ -3086,6 +3105,81 @@ mod tests {
         assert!(out.stdout.contains("🦀中éA"));
 
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn delegate_exempts_only_its_active_parent() {
+        let fix = crate::worktrees::tests::TempGitFixture::new("example-requester");
+        let db = fix.outside.join("example.sqlite");
+        let conn = crate::t3_integration::tests::active_parent(&db);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES(1,?1,NULL)",
+            [fix.repo.to_str().unwrap()],
+        )
+        .unwrap();
+        let mut runner = runner_for_helper(30_000);
+        runner.bridge_db = Some(db);
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink::new(tx));
+        let mut plan = helper_plan("echo", "hello");
+        plan.cwd = Some(fix.repo.clone());
+        runner
+            .start(&sample_request("allowed", "hello"), &plan, sink.clone())
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap().state,
+            DelegateState::Completed
+        );
+
+        conn.execute_batch(
+            "INSERT INTO orchestration_v2_projection_threads VALUES('other',1,'{}');
+             INSERT INTO orchestration_v2_projection_runs VALUES('other',NULL);",
+        )
+        .unwrap();
+        assert!(matches!(
+            runner.start(&sample_request("blocked", "hello"), &plan, sink),
+            Err(RunnerError::ExecutionFailed(reason)) if reason == "checkout busy or unresolved"
+        ));
+    }
+
+    #[test]
+    fn delegate_without_cwd_skips_bridge_admission() {
+        let fix = crate::worktrees::tests::TempGitFixture::new("example-no-cwd");
+        let mut runner = runner_for_helper(30_000);
+        runner.bridge_db = Some(fix.outside.join("missing.sqlite"));
+        let (tx, rx) = mpsc::channel();
+        runner
+            .start(
+                &sample_request("no-cwd", "hello"),
+                &helper_plan("echo", "hello"),
+                Arc::new(ChannelSink::new(tx)),
+            )
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap().state,
+            DelegateState::Completed
+        );
+    }
+
+    #[test]
+    fn delegate_holds_checkout_until_reaped() {
+        let fix = crate::worktrees::tests::TempGitFixture::new("example-delegate");
+        let service = crate::worktrees::WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+        service.create("example", "example", None, None).unwrap();
+        let runner = runner_for_helper(30_000);
+        let (tx, rx) = mpsc::channel();
+        let mut plan = helper_plan("hang", "hang");
+        plan.cwd = Some(fix.worktree_root.join("example"));
+        let req = sample_request("example", "hang");
+        runner.start(&req, &plan, Arc::new(ChannelSink::new(tx))).unwrap();
+        assert!(matches!(
+            service.remove("example", true),
+            Err(crate::worktrees::WorktreeError::Conflict(_))
+        ));
+        assert!(fix.worktree_root.join("example/README.md").is_file());
+        runner.cancel("example").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().state, DelegateState::Cancelled);
+        assert!(service.remove("example", true).unwrap().removed);
     }
 
     #[test]
