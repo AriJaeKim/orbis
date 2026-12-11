@@ -33995,9 +33995,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         try { await window.__fwEnsureConversationThread(promptText); } catch (_) {}
       }
       const promptId = (opts && opts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
+      const originThreadId = String(window.__fwActiveChatThreadId || "");
       const userEntry = adhocSend ? null : ((opts && opts.existingEntry) || addEntry("user", "You", promptText));
-      if (!adhocSend && typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
-        window.__fwRecordLocalThreadMessage(window.__fwActiveChatThreadId, "user", promptText);
+      if (!adhocSend && typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId) {
+        window.__fwRecordLocalThreadMessage(originThreadId, "user", promptText);
       }
       window.__fwLastPromptText = promptText;
       activeLivePromptId = promptId;
@@ -34035,16 +34036,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const modName = result.model || result.executed_model || "";
           const label = [provName, modName].filter(Boolean).join(" · ") || "Fleet Watch";
           const turnRagTrace = result.rag_trace || result.rag || null;
-          addEntry("assistant", label, result.reply, {
-            provider: provName,
-            model: modName,
-            latency_ms: result.latency_ms,
-            thinking: result.thinking || result.reasoning || "",
-            rag_trace: turnRagTrace,
-            rag_context_preview: result.rag_context_preview || ""
-          });
-          if (typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
-            window.__fwRecordLocalThreadMessage(window.__fwActiveChatThreadId, "assistant", result.reply, label, turnRagTrace);
+          const stillOnOrigin = !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
+          if (stillOnOrigin) {
+            addEntry("assistant", label, result.reply, {
+              provider: provName,
+              model: modName,
+              latency_ms: result.latency_ms,
+              thinking: result.thinking || result.reasoning || "",
+              rag_trace: turnRagTrace,
+              rag_context_preview: result.rag_context_preview || ""
+            });
+          } else {
+            latestWorkSnapshot = null;
+          }
+          if (typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId) {
+            window.__fwRecordLocalThreadMessage(originThreadId, "assistant", result.reply, label, turnRagTrace);
           }
           const sec = result.latency_ms ? (result.latency_ms / 1000).toFixed(1) + "s" : "ok";
           setStatus("Ready (" + sec + ")", "ok", modName || "bonsai", "live");
@@ -52875,17 +52881,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
       if (resp.ok && data.ok && data.reply) {
-        if (data && data.ok && (data.ad_hoc || data.detached)) {
-        const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
-        $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
-        $("composerOutputBody").textContent = ahId
-          ? ("Started separate Ad-Hoc thread (" + ahId + ").")
-          : "Started separate Ad-Hoc thread.";
-        showToast("Ad-Hoc thread created");
-        return Object.assign({}, data, { ad_hoc: true, prompt_id: data.prompt_id || activePromptId });
-      }
-
-      const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
+        const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
         p.prompts.push({
           text: "↳ " + data.reply,
           orch: (data.model || data.provider || "live") + " · " + sec,
@@ -65492,7 +65488,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
           if (targetStream) {
             if (wasOnMainConsole) {
-              try { window.__fwSavedMainConsoleHtml = targetStream.innerHTML; } catch (_) {}
+              saveMainConsoleSnapshot();
             }
             renderSubsConsoleStream(targetStream);
           }

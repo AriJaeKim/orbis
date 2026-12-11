@@ -12779,7 +12779,7 @@ mod tests {
         assert!(args.contains(&"--output-format".to_owned()));
         assert!(args.contains(&"json".to_owned()));
         assert!(args.contains(&"--disable-slash-commands".to_owned()));
-        assert!(args.contains(&"52s".to_owned()));
+        assert!(args.contains(&"4792s".to_owned()));
         assert!(args.contains(&"gemini-4-hydrogen".to_owned()));
         assert!(args.contains(&"--effort".to_owned()));
         assert!(args.contains(&"low".to_owned()));
