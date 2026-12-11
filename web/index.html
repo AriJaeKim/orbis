@@ -16279,6 +16279,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </select>
                 <button type="button" class="orb-bar-btn" id="orb-btn-legend" aria-expanded="false" aria-controls="orbStageLegend" title="Show or hide Orbis Legend">Legend</button>
                 <button type="button" class="orb-bar-btn is-active" id="orb-btn-projects" aria-pressed="true" title="Toggle Projects orbital ring"><span class="orb-led" id="orb-led-projects"></span><span>Projects</span></button>
+                <button type="button" class="orb-bar-btn is-active" id="orb-btn-ring-motion" aria-pressed="true" title="Toggle independent rotation for each orbital ring"><span class="orb-led" id="orb-led-ring-motion"></span><span>Ring Motion</span></button>
                 <button type="button" class="orb-bar-btn" id="orb-btn-live-feed" aria-expanded="false" aria-controls="orbLiveFeedCard" title="Show or hide Live Telemetry Feed and ring filters"><span class="orb-led"></span><span>Live Feed</span></button>
                 <span class="orb-real-live-badge" id="orb-real-live-badge" role="status" title="Orbit traffic comes only from real /api/live and /api/prompt/trace activity. Zero simulated traffic.">&#9679; REAL LIVE</span>
                 <button type="button" class="orb-guide-btn" id="orb-btn-guide" aria-haspopup="dialog" aria-controls="orbGuideBackdrop" title="Open Visualizer Controls Guide">? Guide</button>
@@ -28222,6 +28223,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       hoveredId: null,
       theme: state.theme || "dark",
       autoOrbit: true,
+      ringMotion: !(reducedMotionMQ ? reducedMotionMQ.matches : false),
+      ringAngles: { inner: 0, mid: 0, outer: 0, projects: 0 },
       manualPaused: false,
       reducedMotion: reducedMotionMQ ? reducedMotionMQ.matches : false,
       docHidden: document.hidden === true,
@@ -30447,7 +30450,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         pivot.add(sweepMesh);
 
         scene.add(pivot);
-        orbitalRings.push({ spec, baseRadius, pivot, torusMesh, torusMat, loopMat, tickMat, sweepMesh, sweepMat });
+        orbitalRings.push({ spec, baseRadius, pivot, torusMesh, torusMat, loopLine, loopMat, ticksMesh, tickMat, sweepMesh, sweepMat });
       });
     }
 
@@ -31273,18 +31276,39 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const mixChanged = Math.abs(mix - prevMix) > 0.0005 || dt === 0;
       let activePulseCount = 0;
 
+      const RING_ROTATION_SPEED_RAD_PER_SEC = {
+        inner: 0.24,
+        mid: -0.17,
+        outer: 0.11,
+        projects: -0.08
+      };
+      const RING_ROTATION_FLASHY_MULT = 1.45;
+      const ringMotionActive = !!oState.ringMotion;
+      if (ringMotionActive && dt > 0) {
+        const speedMult = isFlashy ? RING_ROTATION_FLASHY_MULT : 1.0;
+        Object.keys(RING_ROTATION_SPEED_RAD_PER_SEC).forEach((k) => {
+          oState.ringAngles[k] = (oState.ringAngles[k] || 0) + dt * RING_ROTATION_SPEED_RAD_PER_SEC[k] * speedMult;
+        });
+      }
+
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
         const nodeFiring = isNodeFiring(n);
-        if (hasRealActivity && nodeFiring && !n.isThread && n.shell !== "core" && !is2D && typeof n.ringAngle === "number" && RING_TILTS[n.shell]) {
+        const shellSpin = (n.shell !== "core" && oState.ringAngles && typeof oState.ringAngles[n.shell] === "number")
+          ? oState.ringAngles[n.shell]
+          : 0;
+        if (!n.isThread && n.shell !== "core" && typeof n.ringAngle === "number" && RING_TILTS[n.shell] && (shellSpin !== 0 || (hasRealActivity && nodeFiring && !is2D))) {
           const r3 = SHELL_META[n.shell].r3;
+          const r2 = SHELL_META[n.shell].r2;
           const tilt = RING_TILTS[n.shell];
-          const dAng = Math.sin(t * 0.55 + i * 0.9) * 0.018 * mix;
-          const a = n.ringAngle + dAng;
+          const dAng = (hasRealActivity && nodeFiring && !is2D) ? (Math.sin(t * 0.55 + i * 0.9) * 0.018 * mix) : 0;
+          const a = n.ringAngle + shellSpin + dAng;
           const p3Live = rotateTilt(Math.cos(a) * r3, 0, Math.sin(a) * r3, tilt.rx, tilt.rz);
-          n.cur.x = n.p2.x + (p3Live.x - n.p2.x) * mix;
-          n.cur.y = n.p2.y + (p3Live.y - n.p2.y) * mix;
-          n.cur.z = n.p2.z + (p3Live.z - n.p2.z) * mix;
+          const p2LiveX = Math.cos(a) * r2;
+          const p2LiveZ = Math.sin(a) * r2;
+          n.cur.x = p2LiveX + (p3Live.x - p2LiveX) * mix;
+          n.cur.y = p3Live.y * mix;
+          n.cur.z = p2LiveZ + (p3Live.z - p2LiveZ) * mix;
         } else {
           n.cur.x = n.p2.x + (n.p3.x - n.p2.x) * mix;
           n.cur.y = n.p2.y + (n.p3.y - n.p2.y) * mix;
@@ -31318,13 +31342,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         r.pivot.rotation.z = r.spec.tilt.rz * mix;
         const scaleR = (r.spec.r2 + (r.spec.radius - r.spec.r2) * mix) / (r.baseRadius || r.spec.radius);
         r.pivot.scale.setScalar(scaleR);
-        r.sweepMesh.visible = isFlashy && oState.density !== "calm" && hasRealActivity;
+        const ringSpin = (oState.ringAngles && typeof oState.ringAngles[r.spec.key] === "number")
+          ? oState.ringAngles[r.spec.key]
+          : 0;
+        if (r.torusMesh) r.torusMesh.rotation.y = -ringSpin;
+        if (r.loopLine) r.loopLine.rotation.y = -ringSpin;
+        if (r.ticksMesh) r.ticksMesh.rotation.y = -ringSpin;
+        r.sweepMesh.visible = isFlashy && oState.density !== "calm" && (hasRealActivity || ringMotionActive);
         if (r.sweepMesh.visible) {
-          r.sweepMesh.rotation.y = t * r.spec.speed;
+          r.sweepMesh.rotation.y = -ringSpin + t * r.spec.speed;
         }
       });
 
-      if (mixChanged || (hasRealActivity && !is2D && dt > 0)) {
+      if (mixChanged || (ringMotionActive && dt > 0) || (hasRealActivity && !is2D && dt > 0)) {
         updateEdgeCurvesGeometry();
       }
 
@@ -32063,6 +32093,30 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     }
     window.setTimeout(() => applyProjectsRingVisibility(projectsRingVisible), 120);
+
+    const btnRingMotion = $("orb-btn-ring-motion");
+    const RING_MOTION_STORAGE_KEY = "fw_orb_ring_motion_v1";
+    try {
+      const savedRingMotion = localStorage.getItem(RING_MOTION_STORAGE_KEY);
+      if (savedRingMotion === "0") oState.ringMotion = false;
+      else if (savedRingMotion === "1") oState.ringMotion = true;
+    } catch (_) {}
+    function applyRingMotion(enabled) {
+      oState.ringMotion = !!enabled;
+      if (btnRingMotion) {
+        btnRingMotion.classList.toggle("is-active", oState.ringMotion);
+        btnRingMotion.setAttribute("aria-pressed", oState.ringMotion ? "true" : "false");
+      }
+      requestRenderOnce();
+    }
+    if (btnRingMotion) {
+      btnRingMotion.addEventListener("click", () => {
+        applyRingMotion(!oState.ringMotion);
+        try { localStorage.setItem(RING_MOTION_STORAGE_KEY, oState.ringMotion ? "1" : "0"); } catch (_) {}
+        showToast(oState.ringMotion ? "Orbis ring motion ON" : "Orbis ring motion OFF");
+      });
+    }
+    applyRingMotion(oState.ringMotion);
 
     dom.btnPause.addEventListener("click", () => {
       if (oState.reducedMotion && !oState.manualPaused) {
