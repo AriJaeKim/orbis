@@ -2781,6 +2781,8 @@ struct CreateDelegateBody {
     /// Repository to branch the isolated worktree from (default: the configured repo).
     #[serde(default)]
     repo_path: Option<String>,
+    /// Omitted requests use the supervised default, subject to the stored parent ceiling.
+    permission_mode: Option<crate::runner::PermissionMode>,
 }
 
 #[derive(Deserialize)]
@@ -3645,6 +3647,7 @@ fn map_service_error(err: ServiceError) -> Response {
         ServiceError::NotFound(_) => error(404, "not_found"),
         ServiceError::Conflict(_) => error(409, "conflict"),
         ServiceError::RunnerUnconfigured => error(501, "runner_unconfigured"),
+        ServiceError::RuntimeModeCeiling => error(403, "runtime_mode_ceiling_exceeded"),
         ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }) => {
             error(503, "runner_at_capacity")
         }
@@ -3990,7 +3993,7 @@ fn respond_session(
                     model,
                     prompt: input.prompt,
                     worktree: input.worktree,
-                    permission_mode: None,
+                    permission_mode: input.permission_mode,
                     parent_permission_ceiling: None,
                 },
                 isolation,
@@ -5350,7 +5353,10 @@ fn respond_preflighted(
     }
     if res == Resource::WebPrompt {
         let web_with_threads = web_host.zip(sessions).map(|(config, sessions)| {
-            config.clone().with_prompt_threads(sessions.thread_store())
+            config
+                .clone()
+                .with_prompt_threads(sessions.thread_store())
+                .with_prompt_wake_inbox(sessions.wake_inbox())
         });
         return respond_api_prompt_with_all_stores(
             head.query,
@@ -6623,7 +6629,9 @@ impl LoopbackServer {
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
                 if let Some(sessions) = sessions {
-                    web_host_owned = web_host_owned.with_prompt_threads(sessions.thread_store());
+                    web_host_owned = web_host_owned
+                        .with_prompt_threads(sessions.thread_store())
+                        .with_prompt_wake_inbox(sessions.wake_inbox());
                 }
                 let auto_policy_owned = self.auto_policy.clone();
                 let provider_eval_owned = self.provider_eval.clone();
