@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.FleetWatch" parent="android:Theme.Material.NoActionBar">
-        <item name="android:colorPrimary">#0B1020</item>
-        <item name="android:colorPrimaryDark">#070B16</item>
+        <item name="android:colorPrimary">#0B0F17</item>
+        <item name="android:colorPrimaryDark">#0B0F17</item>
         <item name="android:colorAccent">#38BDF8</item>
-        <item name="android:windowBackground">#0B1020</item>
-        <item name="android:statusBarColor">#070B16</item>
-        <item name="android:navigationBarColor">#070B16</item>
+        <item name="android:windowBackground">#0B0F17</item>
+        <item name="android:statusBarColor">#0B0F17</item>
+        <item name="android:navigationBarColor">#0B0F17</item>
     </style>
 </resources>

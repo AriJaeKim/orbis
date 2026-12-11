@@ -13,6 +13,12 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInstaller;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.HapticFeedbackConstants;
+import android.widget.ScrollView;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -63,9 +69,9 @@ import java.nio.charset.StandardCharsets;
 public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
-    private static final String APP_VERSION = "0.1.5";
-    private static final String CANVAS_BG_COLOR = "#131314";
-    private static final String OVERLAY_BG_COLOR = "#F2131314";
+    private static final String APP_VERSION = "0.1.7";
+    private static final String CANVAS_BG_COLOR = "#0B0F17";
+    private static final int ACCENT = 0xFF38BDF8;
     private static final int MAX_REDIRECTS = 2;
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
@@ -74,17 +80,18 @@ public final class MainActivity extends Activity {
     private static final int SETTINGS_ITEM_UPDATE_APK = 2;
     private static final int SETTINGS_ITEM_BUBBLES = 3;
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
-    private static final float PILL_TEXT_SIZE_SP = 15f;
-    private static final int PILL_PADDING_H_DP = 12;
-    private static final int PILL_PADDING_V_DP = 7;
-    private static final int PILL_MARGIN_START_DP = 6;
     private volatile boolean updating = false;
 
     private WebView webView;
     private ValueCallback<Uri[]> pendingFileChooserCallback;
     private PermissionRequest pendingAudioPermissionRequest;
     private boolean voiceRecognitionInFlight;
-    private LinearLayout errorOverlay;
+    private View errorOverlay;
+    private TextView errorTitle;
+    private View progress;
+    private long exitDeadline;
+    private ConnectivityManager connectivity;
+    private boolean certificateFailure;
     private TextView errorDetail;
     private TextView errorAction;
     private final ConnectionStateDecider connectionState = new ConnectionStateDecider();
@@ -97,7 +104,14 @@ public final class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor(CANVAS_BG_COLOR));
-        root.setFitsSystemWindows(true);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            getWindow().setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::onBackPressed);
+        }
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 Insets bars = insets.getInsets(
@@ -128,6 +142,12 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
+        progress = new View(this);
+        progress.setBackgroundColor(ACCENT);
+        progress.setPivotX(0);
+        progress.setVisibility(View.GONE);
+        root.addView(progress, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(2), Gravity.TOP));
         setContentView(root);
         loadSavedUrl();
     }
@@ -151,6 +171,13 @@ public final class MainActivity extends Activity {
         cookies.setAcceptThirdPartyCookies(view, false);
 
         view.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView web, int percent) {
+                if (progress.getVisibility() == View.VISIBLE) {
+                    progress.setScaleX(Math.max(progress.getScaleX(), percent / 100f));
+                }
+            }
+
             @Override
             public boolean onJsPrompt(WebView web, String url, String message, String value, JsPromptResult result) {
                 if (message != null && message.startsWith(PhoneSettingsBridge.PREFIX)) {
@@ -264,11 +291,23 @@ public final class MainActivity extends Activity {
                 clearPendingAudioPermissionRequest();
                 currentNavigationUrl = url != null ? url : "";
                 currentNavigationId = connectionState.onNavigationStarted();
+                certificateFailure = false;
+                exitDeadline = 0;
+                progress.animate().cancel();
+                progress.setScaleX(0.05f);
+                progress.setAlpha(1f);
+                progress.setVisibility(View.VISIBLE);
             }
 
             @Override
             public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
+                if (!currentNavigationUrl.equals(url) || !connectionState.onPageFinished(currentNavigationId)) {
+                    return;
+                }
+                progress.setScaleX(1f);
+                progress.animate().alpha(0f).setDuration(180)
+                        .withEndAction(() -> progress.setVisibility(View.GONE)).start();
                 String server = savedUrl(MainActivity.this);
                 if (PhoneSettingsBridge.isAllowed(server, url, v.getUrl(),
                         !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this))) {
@@ -278,9 +317,8 @@ public final class MainActivity extends Activity {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && BubblePage.isDocument(server, url)) {
                     BubbleWebView.attach(v, server, null);
                 }
-                if (url != null && url.equals(currentNavigationUrl)
-                        && ApkUpdateVerifier.isSameOrigin(server, url)
-                        && connectionState.onPageFinished(currentNavigationId)) {
+                if (ApkUpdateVerifier.isSameOrigin(server, url)) {
+                    webView.setVisibility(View.VISIBLE);
                     errorOverlay.setVisibility(View.GONE);
                 }
             }
@@ -288,10 +326,17 @@ public final class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
-                    CharSequence desc = error != null ? error.getDescription() : "Unable to reach server";
-                    int code = error != null ? error.getErrorCode() : 0;
-                    connectionState.onMainFrameFailure(currentNavigationId);
-                    showOfflineError(code, false, String.valueOf(desc));
+                    if (!certificateFailure) showOfflineError(error != null ? error.getErrorCode() : 0, false);
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
+                if (!request.isForMainFrame()) return;
+                boolean vpnBlocked = response.getStatusCode() == 403 && isCleartextUrl(request.getUrl().toString())
+                        && !hasActiveVpnTransport(MainActivity.this);
+                if (vpnBlocked || response.getStatusCode() >= 500) {
+                    showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
                 }
             }
 
@@ -302,9 +347,8 @@ public final class MainActivity extends Activity {
                 if (failingUrl != null && !ApkUpdateVerifier.isSameOrigin(savedUrl(MainActivity.this), failingUrl)) {
                     return;
                 }
-                connectionState.onMainFrameFailure(currentNavigationId);
-                showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true,
-                        error != null ? error.toString() : "TLS certificate error");
+                certificateFailure = true;
+                showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true);
             }
         });
     }
@@ -332,7 +376,7 @@ public final class MainActivity extends Activity {
         ));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) items.add("Page bubbles");
         new AlertDialog.Builder(this)
-                .setTitle("Fleet Watch v" + APP_VERSION + " — Settings")
+                .setTitle("Orbis v" + APP_VERSION + " — Settings")
                 .setItems(items.toArray(new String[0]), (dialog, which) -> {
                     if (which == SETTINGS_ITEM_SERVER_URL) {
                         showUrlDialog();
@@ -351,7 +395,8 @@ public final class MainActivity extends Activity {
     private final PhoneSettingsBridge phoneSettings = new PhoneSettingsBridge(APP_VERSION,
             this::showSettingsDialog, this::showUrlDialog, this::reloadPage, this::triggerApkUpdate,
             this::getPageBubblesEnabled, this::setPageBubblesEnabled,
-            this::isVoiceInputAvailable, this::startVoiceInput);
+            this::isVoiceInputAvailable, this::startVoiceInput,
+            () -> webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK));
 
     private boolean getPageBubblesEnabled() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
@@ -542,10 +587,7 @@ public final class MainActivity extends Activity {
             if (webView != null) {
                 webView.stopLoading();
             }
-            showOfflineError(
-                    ConnectionStateDecider.ERROR_CONNECT,
-                    false,
-                    "Connect Tailscale VPN before using a direct 100.x Tailscale IP");
+            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
             return;
         }
         String current = webView != null ? webView.getUrl() : null;
@@ -561,7 +603,7 @@ public final class MainActivity extends Activity {
         if (!isValidUrl(base)) {
             Toast.makeText(
                     this,
-                    "Set a valid https:// or Tailscale IP Fleet Watch URL first",
+                    "Set a valid https:// or Tailscale IP Orbis URL first",
                     Toast.LENGTH_LONG).show();
             showUrlDialog();
             return;
@@ -741,84 +783,85 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private TextView makePill(String label, View.OnClickListener listener) {
-        TextView btn = new TextView(this);
-        btn.setText(label);
-        btn.setTextColor(Color.parseColor("#E0F2FE"));
-        btn.setTextSize(PILL_TEXT_SIZE_SP);
-        btn.setGravity(Gravity.CENTER);
-        btn.setBackgroundColor(Color.parseColor("#CC0F172A"));
-        int padH = dp(PILL_PADDING_H_DP);
-        int padV = dp(PILL_PADDING_V_DP);
-        btn.setPadding(padH, padV, padH, padV);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dp(PILL_MARGIN_START_DP), 0, 0, 0);
-        btn.setLayoutParams(lp);
-        btn.setOnClickListener(listener);
-        return btn;
+    private GradientDrawable rounded(int color, int radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(color);
+        background.setCornerRadius(dp(radius));
+        return background;
     }
 
-    private LinearLayout buildErrorOverlay() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER);
-        box.setBackgroundColor(Color.parseColor(OVERLAY_BG_COLOR));
-        int pad = dp(28);
-        box.setPadding(pad, pad, pad, pad);
-
-        TextView title = new TextView(this);
-        title.setText("Fleet Watch Offline");
-        title.setTextColor(Color.parseColor("#F8FAFC"));
-        title.setTextSize(22f);
-        title.setGravity(Gravity.CENTER);
-        box.addView(title);
-
-        errorDetail = new TextView(this);
-        errorDetail.setText("");
-        errorDetail.setTextColor(Color.parseColor("#94A3B8"));
-        errorDetail.setTextSize(14f);
-        errorDetail.setGravity(Gravity.CENTER);
-        errorDetail.setPadding(0, dp(12), 0, dp(20));
-        box.addView(errorDetail);
-
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.CENTER);
-        errorAction = makePill("Retry", v -> loadSavedUrl());
-        actions.addView(errorAction);
-        actions.addView(makePill("Settings", v -> showSettingsDialog()));
-        box.addView(actions);
-        return box;
+    private TextView cardText(String label, int size, int color) {
+        TextView text = new TextView(this);
+        text.setText(label);
+        text.setTextSize(size);
+        text.setTextColor(color);
+        text.setGravity(Gravity.CENTER);
+        return text;
     }
 
-    private void showOfflineError(int webErrorCode, boolean tlsFailure, String detail) {
+    private View buildErrorOverlay() {
+        ScrollView overlay = new ScrollView(this);
+        overlay.setFillViewport(true);
+        overlay.setBackgroundColor(Color.parseColor(CANVAS_BG_COLOR));
+        LinearLayout center = new LinearLayout(this);
+        center.setGravity(Gravity.CENTER);
+        center.setPadding(dp(20), dp(20), dp(20), dp(20));
+        overlay.addView(center);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(24), dp(28), dp(24), dp(16));
+        GradientDrawable surface = rounded(0xFF151D2B, 22);
+        surface.setStroke(dp(1), 0xFF26354B);
+        card.setBackground(surface);
+        center.addView(card, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+
+        errorTitle = cardText("", 22, Color.WHITE);
+        errorTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        card.addView(errorTitle);
+        errorDetail = cardText("", 15, 0xFFB7C5D9);
+        errorDetail.setPadding(0, dp(12), 0, dp(24));
+        card.addView(errorDetail);
+        errorAction = cardText("Retry", 16, 0xFF0B0F17);
+        errorAction.setBackground(rounded(ACCENT, 24));
+        errorAction.setMinHeight(dp(48));
+        card.addView(errorAction);
+        TextView settings = cardText("Switch server / Settings", 15, ACCENT);
+        settings.setMinHeight(dp(52));
+        settings.setOnClickListener(v -> showSettingsDialog());
+        card.addView(settings);
+        return overlay;
+    }
+
+    private void showOfflineError(int code, boolean tlsFailure) {
         String url = savedUrl(this);
         ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
-                !url.isEmpty(), webErrorCode, tlsFailure, url);
+                !url.isEmpty(), code, tlsFailure, url);
+        connectionState.onMainFrameFailure(currentNavigationId, decision.action);
+        progress.animate().cancel();
+        progress.setVisibility(View.GONE);
+        webView.setVisibility(View.INVISIBLE);
+        errorAction.setEnabled(true);
+        errorAction.setAlpha(1f);
+        errorAction.setText("Retry");
+        errorAction.setOnClickListener(v -> loadSavedUrl());
         switch (decision.action) {
             case SET_SERVER_URL:
-                errorDetail.setText("Set your Fleet Watch server URL to connect.");
+                errorTitle.setText("Connect to Orbis");
+                errorDetail.setText("Enter your server address to get started.");
                 errorAction.setText("Set server URL");
                 errorAction.setOnClickListener(v -> showUrlDialog());
                 break;
             case CHECK_SERVER_CERTIFICATE:
-                errorDetail.setText("Check the configured Fleet Watch server certificate, then retry.");
-                errorAction.setText("Check server certificate");
-                errorAction.setOnClickListener(v -> showUrlDialog());
+                errorTitle.setText("Certificate error");
+                errorDetail.setText("Check your server address and certificate before retrying.");
                 break;
-            case RETRY_CONNECTION:
             default:
-                String guidance = decision.showTailscaleGuidance
-                        ? "Turn on Tailscale on your phone, then retry.\n"
-                        : "Retry the connection to your Fleet Watch server.\n";
-                errorDetail.setText(guidance + url);
-                errorAction.setText("Retry");
-                errorAction.setOnClickListener(v -> loadSavedUrl());
-                break;
+                errorTitle.setText("Orbis is offline");
+                errorDetail.setText(decision.showTailscaleGuidance
+                        ? "Check that Tailscale is on and your server is online."
+                        : "Check your connection and make sure your server is online.");
         }
-        errorDetail.append("\n(" + detail + ")");
         errorOverlay.setVisibility(View.VISIBLE);
     }
 
@@ -850,16 +893,19 @@ public final class MainActivity extends Activity {
     private void loadSavedUrl() {
         String saved = savedUrl(this);
         if (saved.isEmpty()) {
-            showOfflineError(0, false, "Server URL not configured");
+            showOfflineError(0, false);
             showUrlDialog();
             return;
         }
         if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            showOfflineError(
-                    ConnectionStateDecider.ERROR_CONNECT,
-                    false,
-                    "Connect Tailscale VPN before using a direct 100.x Tailscale IP");
+            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
             return;
+        }
+        if (errorOverlay.getVisibility() == View.VISIBLE) {
+            errorTitle.setText("Reconnecting?");
+            errorDetail.setText("Connecting to your Orbis server");
+            errorAction.setEnabled(false);
+            errorAction.setAlpha(0.5f);
         }
         webView.loadUrl(saved);
     }
@@ -888,14 +934,14 @@ public final class MainActivity extends Activity {
         input.setText(savedUrl(this));
 
         new AlertDialog.Builder(this)
-                .setTitle("Fleet Watch v" + APP_VERSION + " — Server URL")
+                .setTitle("Orbis v" + APP_VERSION + " — Server URL")
                 .setView(input)
                 .setPositiveButton(R.string.action_save, (d, which) -> {
                     String candidate = input.getText().toString().trim();
                     if (!isValidUrl(candidate)) {
                         Toast.makeText(
                                 this,
-                                "Enter a valid https:// or Tailscale IP Fleet Watch URL",
+                                "Enter a valid https:// or Tailscale IP Orbis URL",
                                 Toast.LENGTH_LONG).show();
                         return;
                     }
@@ -928,6 +974,64 @@ public final class MainActivity extends Activity {
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    // The default network includes the app's VPN. Only retry a failed load, never a live session.
+    private final class ReconnectCallback extends ConnectivityManager.NetworkCallback {
+        private Network lastNetwork;
+        private boolean validated;
+
+        @Override
+        public void onLost(Network network) {
+            if (network.equals(lastNetwork)) lastNetwork = null;
+        }
+
+        @Override
+        public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            boolean ready = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            boolean restored = !network.equals(lastNetwork) || (ready && !validated);
+            lastNetwork = network;
+            validated = ready;
+            if (this != networkCallback || !restored || isFinishing() || isDestroyed()) return;
+            if (connectionState.takeNetworkRetry(!isCleartextUrl(savedUrl(MainActivity.this))
+                    || hasActiveVpnTransport(MainActivity.this))) {
+                loadSavedUrl();
+            }
+        }
+    }
+
+    private ReconnectCallback networkCallback;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity != null) {
+            try {
+                networkCallback = new ReconnectCallback();
+                connectivity.registerDefaultNetworkCallback(networkCallback, new Handler(Looper.getMainLooper()));
+            } catch (RuntimeException unavailable) {
+                connectivity = null; // Manual retry remains available if callback registration is denied.
+            }
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        exitDeadline = 0;
+        CookieManager.getInstance().flush();
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (connectivity != null) {
+            connectivity.unregisterNetworkCallback(networkCallback);
+            networkCallback = null;
+            connectivity = null;
+        }
+        CookieManager.getInstance().flush();
+        super.onStop();
     }
 
     @Override
@@ -1050,9 +1154,13 @@ public final class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
+            exitDeadline = 0;
             webView.goBack();
+        } else if (SystemClock.elapsedRealtime() < exitDeadline) {
+            finish();
         } else {
-            super.onBackPressed();
+            exitDeadline = SystemClock.elapsedRealtime() + 2000;
+            Toast.makeText(this, "Press back again to exit", Toast.LENGTH_SHORT).show();
         }
     }
 

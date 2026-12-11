@@ -65,13 +65,23 @@ final class ConnectionStateDecider {
         }
     }
 
+    private boolean waitingForNetwork;
+
+    boolean takeNetworkRetry(boolean transportAllowed) {
+        if (!waitingForNetwork || !transportAllowed) return false;
+        waitingForNetwork = false;
+        return true;
+    }
+
     long onNavigationStarted() {
+        waitingForNetwork = false;
         return ++currentNavigationId;
     }
 
-    void onMainFrameFailure(long navigationId) {
+    void onMainFrameFailure(long navigationId, Action action) {
         if (navigationId == currentNavigationId) {
             failedNavigationId = navigationId;
+            waitingForNetwork = action == Action.RETRY_CONNECTION;
         }
     }
 

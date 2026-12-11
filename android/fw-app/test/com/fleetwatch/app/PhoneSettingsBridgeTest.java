@@ -13,20 +13,21 @@ public final class PhoneSettingsBridgeTest {
         List<String> voiceLangs = new ArrayList<>();
         boolean[] enabled = {false};
         boolean[] voiceAvailable = {true};
-        PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.5",
+        PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.7",
                 () -> actions.add("settings"), () -> actions.add("server"),
                 () -> actions.add("reload"), () -> actions.add("update"),
                 () -> enabled[0], value -> enabled[0] = value,
                 () -> voiceAvailable[0], lang -> {
                     voiceLangs.add(lang == null ? "<default>" : lang);
                     return voiceAvailable[0];
-                });
-        expect("0.1.5", call(bridge, "getAppVersion", ""));
+                }, () -> actions.add("tick"));
+        expect("0.1.7", call(bridge, "getAppVersion", ""));
         expect("", call(bridge, "openPhoneSettings", ""));
         expect("", call(bridge, "openServerUrl", ""));
         expect("", call(bridge, "reloadPage", ""));
         expect("", call(bridge, "updateApk", ""));
-        expect(List.of("settings", "server", "reload", "update"), actions);
+        expect("", call(bridge, "hapticTick", ""));
+        expect(List.of("settings", "server", "reload", "update", "tick"), actions);
         expect("false", call(bridge, "getPageBubblesEnabled", ""));
         expect("", call(bridge, "setPageBubblesEnabled", "true"));
         expect("true", call(bridge, "getPageBubblesEnabled", ""));
@@ -47,6 +48,7 @@ public final class PhoneSettingsBridgeTest {
         String update = PhoneSettingsBridge.PREFIX + "updateApk";
         for (String blocked : new String[]{null, "about:blank", "https://other.example/",
                 "https://fleet.example/", SERVER + "/login", SERVER + "/?untrusted=1"}) {
+            expect(null, bridge.invoke(SERVER, blocked, PAGE, true, PhoneSettingsBridge.PREFIX + "hapticTick", ""));
             expect(null, bridge.invoke(SERVER, blocked, PAGE, true, update, ""));
             expect(null, bridge.invoke(SERVER, PAGE, blocked, true, update, ""));
             expect(null, bridge.invoke(SERVER, blocked, PAGE, true,
@@ -70,7 +72,7 @@ public final class PhoneSettingsBridgeTest {
     private static void testScriptContract() {
         String script = PhoneSettingsBridge.script("\"" + PAGE + "\"");
         expect(true, script.contains(PhoneSettingsBridge.PREFIX));
-        for (String method : List.of("getAppVersion", "openPhoneSettings", "openServerUrl",
+        for (String method : List.of("hapticTick", "getAppVersion", "openPhoneSettings", "openServerUrl",
                 "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled",
                 "isVoiceInputAvailable", "startVoiceInput")) {
             if (!script.contains(method + ":") || !script.contains("call('" + method + "'")) {

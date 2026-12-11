@@ -84,11 +84,21 @@ public final class ConnectionStateDeciderTest {
     private static void stalePageFinishDoesNotClearFailure() {
         ConnectionStateDecider state = new ConnectionStateDecider();
         long failedNavigation = state.onNavigationStarted();
-        state.onMainFrameFailure(failedNavigation);
+        state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.RETRY_CONNECTION);
         equal(false, state.onPageFinished(failedNavigation));
 
+        state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.CHECK_SERVER_CERTIFICATE);
+        equal(false, state.takeNetworkRetry(true));
+        state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.SET_SERVER_URL);
+        equal(false, state.takeNetworkRetry(true));
+        state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.RETRY_CONNECTION);
+        equal(false, state.takeNetworkRetry(false));
+        equal(true, state.takeNetworkRetry(true));
+        equal(false, state.takeNetworkRetry(true));
+        state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.RETRY_CONNECTION);
         long retryNavigation = state.onNavigationStarted();
         equal(false, state.onPageFinished(failedNavigation));
+        equal(false, state.takeNetworkRetry(true));
         equal(true, state.onPageFinished(retryNavigation));
     }
 
