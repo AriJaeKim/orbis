@@ -445,7 +445,7 @@ enum WindowReading {
     /// Window slot is present but unreadable/invalid (bad reset timestamp or invalid/missing `pct`).
     Invalid,
     /// Valid, non-expired utilization percentage.
-    Valid(QuotaWindow),
+    Valid(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -463,12 +463,7 @@ impl QuotaWindow {
     }
 }
 
-fn read_window(
-    window: &Value,
-    expected_min: Option<u64>,
-    duration_mins: u64,
-    now_s: f64,
-) -> WindowReading {
+fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowReading {
     if window.is_null() {
         return WindowReading::Absent;
     }
@@ -486,7 +481,6 @@ fn read_window(
     if obj.get("reset_passed") == Some(&Value::Bool(true)) {
         return WindowReading::Expired;
     }
-    let mut reset = None;
     if let Some(epoch_val) = obj.get("resets_at_epoch").filter(|v| !v.is_null()) {
         let Some(epoch_s) = epoch_val.as_f64().filter(|t| t.is_finite() && *t > 0.0) else {
             return WindowReading::Invalid;
@@ -494,7 +488,6 @@ fn read_window(
         if epoch_s <= now_s {
             return WindowReading::Expired;
         }
-        reset = Some(epoch_s);
     }
     if let Some(resets_val) = obj.get("resets_at").filter(|v| !v.is_null()) {
         let Some(reset_s) = parse_timestamp_s(resets_val) else {
@@ -503,20 +496,27 @@ fn read_window(
         if reset_s <= now_s {
             return WindowReading::Expired;
         }
-        if reset.is_some_and(|epoch| (epoch - reset_s).abs() > RESET_ROUNDING_TOLERANCE_S) {
-            return WindowReading::Invalid;
-        }
-        reset = Some(reset.map_or(reset_s, |epoch| epoch.max(reset_s)));
     }
     match obj.get("pct").and_then(valid_pct) {
-        Some(pct) => WindowReading::Valid(QuotaWindow {
-            pct,
-            reset_in_s: reset
-                .map(|at| at - now_s)
-                .filter(|&seconds| seconds <= duration_mins as f64 * SECONDS_PER_MINUTE),
-        }),
+        Some(pct) => WindowReading::Valid(pct),
         None => WindowReading::Invalid,
     }
+}
+
+/// Extract the countdown from a window that has passed `read_window`. If the two
+/// timestamp encodings disagree, the usage percentage still applies to normal pacing.
+fn reset_countdown_s(window: &Value, now_s: f64, duration_mins: u64) -> Option<f64> {
+    let epoch = window["resets_at_epoch"].as_f64();
+    let timestamp = parse_timestamp_s(&window["resets_at"]);
+    let reset_at = match (epoch, timestamp) {
+        (Some(epoch), Some(timestamp)) => {
+            ((epoch - timestamp).abs() <= RESET_ROUNDING_TOLERANCE_S)
+                .then_some(epoch.max(timestamp))
+        }
+        _ => epoch.or(timestamp),
+    }?;
+    let seconds = reset_at - now_s;
+    (seconds <= duration_mins as f64 * SECONDS_PER_MINUTE).then_some(seconds)
 }
 
 /// Evaluates structured window slots in order before falling back to a flattened
@@ -529,8 +529,13 @@ fn resolve_window_group(
     now_s: f64,
 ) -> Result<Option<QuotaWindow>, &'static str> {
     for (slot, expected_min) in slots {
-        match read_window(slot, *expected_min, duration_mins, now_s) {
-            WindowReading::Valid(pct) => return Ok(Some(pct)),
+        match read_window(slot, *expected_min, now_s) {
+            WindowReading::Valid(pct) => {
+                return Ok(Some(QuotaWindow {
+                    pct,
+                    reset_in_s: reset_countdown_s(slot, now_s, duration_mins),
+                }));
+            }
             WindowReading::Expired => return Err("stale_telemetry"),
             WindowReading::Invalid => return Err("unknown_telemetry"),
             WindowReading::Absent | WindowReading::WrongDuration => {}
@@ -824,7 +829,7 @@ pub(crate) fn known_quota_exhausted(
 fn pre_reset_burn_window_mins(status: &Value, provider: ProviderKind) -> u64 {
     provider_entry(&status["provider_pre_reset_burn_windows"], provider)
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
+        .unwrap_or({
             if provider == ProviderKind::Claude {
                 DEFAULT_PRE_RESET_BURN_WINDOW_MINS
             } else {
@@ -1418,6 +1423,11 @@ mod tests {
             (reason.as_str(), status),
             ("session_review_reserve", Value::Null)
         );
+
+        let mut conflicting_reset = window(90.0);
+        conflicting_reset["meters"]["claude"]["five_hour"]["resets_at"] = json!(at_s + deadline_s + 2);
+        let (_, reason, status) = inspect(&conflicting_reset);
+        assert_eq!((reason.as_str(), status), ("session_review_reserve", Value::Null));
 
         let mut stale = window(90.0);
         stale["meters"]["claude"]["stale"] = json!(true);
