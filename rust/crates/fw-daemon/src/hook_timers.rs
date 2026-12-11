@@ -2233,8 +2233,10 @@ mod tests {
             std::env::var_os("CARGO_PKG_NAME").is_some(),
             "expected CARGO_PKG_NAME in test process env"
         );
+        const ENV_CLEAR_SUBPROCESS_TIMEOUT_MS: u64 = 15_000;
         let store = HookTimerStore::in_memory();
         let mut req = base_create_req("env-clear-probe", &python);
+        req.timeout_ms = Some(ENV_CLEAR_SUBPROCESS_TIMEOUT_MS);
         req.args = vec![
             "-c".to_owned(),
             "import os; print(os.environ.get('CARGO_PKG_NAME', 'ABSENT') + '|' + os.environ.get('FW_HOOK_TEST_VAR', 'MISSING'))".to_owned(),

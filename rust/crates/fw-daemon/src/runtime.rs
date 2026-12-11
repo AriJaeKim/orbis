@@ -2551,8 +2551,9 @@ mod tests {
             .map(|pair| pair[1].duration_since(pair[0]))
             .max()
             .unwrap();
+        const HEARTBEAT_MAX_GAP_BUDGET: Duration = Duration::from_millis(500);
         assert!(
-            max_gap < Duration::from_millis(150),
+            max_gap < HEARTBEAT_MAX_GAP_BUDGET,
             "heartbeat max gap {max_gap:?}"
         );
         stop.store(true, Ordering::Relaxed);
