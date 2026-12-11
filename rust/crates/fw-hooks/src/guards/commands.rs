@@ -232,7 +232,8 @@ pub(super) fn evaluate(
         .iter()
         .copied()
         .chain(variants.iter().map(String::as_str));
-    let coach = shell && texts.clone().any(|text| coach_owner_request(text, 0));
+    let coach = shell
+        && (coach_owner_request(cmd, 0) || texts.clone().any(|text| coach_owner_request(text, 0)));
     let owner = || {
         envelope(
             COMMANDS,

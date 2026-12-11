@@ -589,6 +589,13 @@ mod tests {
             check("Bash", &format!("{cmd}{pad}"), "deny", reason);
             check("Bash", &format!("{pad}{cmd}"), "deny", reason);
         }
+        let half = " ".repeat(30_000);
+        check(
+            "Bash",
+            &format!("{half}python tools/coach_lessons.py approve L1{half}"),
+            "deny",
+            "coach-owner-decision",
+        );
     }
 
     #[test]
