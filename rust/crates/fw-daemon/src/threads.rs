@@ -5,6 +5,8 @@
 //! NTFS reparse point sits in the directory chain; every read uses strict JSON parsing
 //! (rejecting duplicate keys, non-finite numbers, unknown fields, and wrong schema
 //! versions) and fails closed on malformed data or unsafe IDs.
+//!
+//! Submission deduplication is inspired by earendil-works/pi (MIT License, see NOTICE).
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -21,12 +23,75 @@ use fw_core::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+
+/// Maximum number of successfully queued request IDs retained per daemon.
+pub const MAX_TRACKED_REQUEST_IDS: usize = 1024;
+/// Seconds a successful request ID stays eligible for deduplication, subject to capacity.
+pub const REQUEST_ID_DEDUP_TTL_SECS: u64 = 300;
+
+/// Delivery policy for a follow-up submitted when the target has no running turn.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleDispatchMode {
+    #[default]
+    Queue,
+    #[serde(rename = "reject")]
+    RejectWhenIdle,
+}
+
+impl IdleDispatchMode {
+    pub(crate) fn rejects(self, target_active: bool) -> bool {
+        self == Self::RejectWhenIdle && !target_active
+    }
+}
+
+#[derive(Debug)]
+struct RecordedSubmission {
+    thread_id: String,
+    request_id: String,
+    accepted_at: Instant,
+}
+
+/// A process-local FIFO of accepted follow-ups. Callers synchronize lookup, enqueue
+/// and recording under the same lock so a retry cannot submit the same action twice.
+#[derive(Debug, Default)]
+pub struct SubmissionDeduplicator {
+    accepted: VecDeque<RecordedSubmission>,
+}
+
+impl SubmissionDeduplicator {
+    pub(crate) fn contains(&mut self, thread_id: &str, request_id: &str, now: Instant) -> bool {
+        let ttl = Duration::from_secs(REQUEST_ID_DEDUP_TTL_SECS);
+        while self
+            .accepted
+            .front()
+            .is_some_and(|entry| now.saturating_duration_since(entry.accepted_at) >= ttl)
+        {
+            self.accepted.pop_front();
+        }
+        self.accepted
+            .iter()
+            .any(|entry| entry.thread_id == thread_id && entry.request_id == request_id)
+    }
+
+    pub(crate) fn record_accepted(&mut self, thread_id: &str, request_id: &str, now: Instant) {
+        if self.accepted.len() == MAX_TRACKED_REQUEST_IDS {
+            self.accepted.pop_front();
+        }
+        self.accepted.push_back(RecordedSubmission {
+            thread_id: thread_id.to_owned(),
+            request_id: request_id.to_owned(),
+            accepted_at: now,
+        });
+    }
+}
 
 /// Current on-disk schema version for persisted thread and delegate envelopes.
 pub const STORE_SCHEMA_VERSION: u8 = 1;
@@ -2889,6 +2954,34 @@ impl ThreadStore {
 mod tests {
     use super::*;
     use crate::storage::tests::{RedirectFixture, temp_root};
+
+    #[test]
+    fn submission_dedup_is_thread_scoped_with_an_exact_ttl() {
+        let mut dedup = SubmissionDeduplicator::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(REQUEST_ID_DEDUP_TTL_SECS);
+        assert!(!dedup.contains("thread-a", "req", now));
+        dedup.record_accepted("thread-a", "req", now);
+        assert!(!dedup.contains("thread-b", "req", now));
+        assert!(dedup.contains("thread-a", "req", now + ttl - Duration::from_nanos(1)));
+        assert!(!dedup.contains("thread-a", "req", now + ttl));
+        assert!(dedup.accepted.is_empty());
+    }
+
+    #[test]
+    fn submission_dedup_evicts_oldest_without_refresh_on_duplicate() {
+        let mut dedup = SubmissionDeduplicator::default();
+        let now = Instant::now();
+        for index in 0..MAX_TRACKED_REQUEST_IDS {
+            dedup.record_accepted("thread", &format!("req-{index}"), now);
+        }
+        assert!(dedup.contains("thread", "req-0", now));
+        dedup.record_accepted("thread", "new-req", now);
+        assert_eq!(dedup.accepted.len(), MAX_TRACKED_REQUEST_IDS);
+        assert!(!dedup.contains("thread", "req-0", now));
+        assert!(dedup.contains("thread", "req-1", now));
+        assert!(dedup.contains("thread", "new-req", now));
+    }
 
     #[test]
     fn main_console_is_created_on_open_and_listed_first() {

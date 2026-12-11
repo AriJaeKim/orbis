@@ -1,15 +1,16 @@
 //! Restart continuation decisions: after a daemon restart, which interrupted runs resume and
 //! which are marked failed, with crash-loop protection.
 //!
-//! Portions derived from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
+//! Portions derived from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.).
+//! The restart limit is also inspired by earendil-works/pi (MIT License, see NOTICE).
 //!
 //! This is the pure decision core of t3code's `orchestration-v2/RestartContinuation.ts`. It does
 //! no I/O: callers gather a [`RestartInput`] snapshot for one thread and act on the returned
 //! [`Decision`].
 //!
 //! Guarantees:
-//! * A run that keeps crashing the daemon is retried at most [`MAX_CONTINUATION_CHAIN`] times
-//!   within [`CONTINUATION_LOOP_WINDOW_MS`]; past that it is marked failed, never restarted again.
+//! * A run that keeps crashing the daemon is retried at most [`DEFAULT_MAX_CONSECUTIVE_RESTARTS`]
+//!   times within [`CRASH_LOOP_WINDOW_SECS`]; at the cap it is marked failed.
 //! * Stale crash records cannot wake settled, archived, deleted or snoozed threads, and a settled
 //!   run (completed or waiting) only continues when live evidence shows open awaited work.
 //! * A delegated child run resumes in its own thread under identifiers keyed by its own run id,
@@ -17,10 +18,11 @@
 #![forbid(unsafe_code)]
 
 /// Maximum consecutive restart continuations of one run chain before giving up.
-pub const MAX_CONTINUATION_CHAIN: u32 = 3;
-/// Only continuations requested inside this window (ms) count toward the chain cap.
-pub const CONTINUATION_LOOP_WINDOW_MS: i64 = 5 * MS_PER_MINUTE;
-const MS_PER_MINUTE: i64 = 60 * 1_000;
+pub const DEFAULT_MAX_CONSECUTIVE_RESTARTS: u32 = 3;
+/// Only continuations requested within this many seconds count toward the chain cap.
+pub const CRASH_LOOP_WINDOW_SECS: i64 = 300;
+const MS_PER_SECOND: i64 = 1_000;
+pub(crate) const CRASH_LOOP_WINDOW_MS: i64 = CRASH_LOOP_WINDOW_SECS * MS_PER_SECOND;
 /// Prefix of the deterministic message id used for a continuation prompt.
 pub const CONTINUATION_MESSAGE_PREFIX: &str = "message:restart-continuation:";
 /// Prefix of the deterministic command id used for a continuation dispatch.
@@ -148,10 +150,11 @@ pub enum SkipReason {
 }
 
 /// Why an interrupted run is marked failed instead of resumed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailReason {
     /// The run kept crashing the daemon; the retry cap is reached.
-    CrashLoopCap,
+    CrashLoopHalted,
     /// The user, or the parent that delegated the task, stopped the run.
     StopRequested,
     /// No live turn or resumable provider thread to continue.
@@ -221,15 +224,17 @@ pub fn continuation_blocked(
 
 /// Number of consecutive continuations behind `source` inside the loop window.
 pub fn continuation_chain_length(runs: &[RunRecord], source: &RunRecord) -> u32 {
-    let window_start =
-        source.completed_at_ms.unwrap_or(source.requested_at_ms) - CONTINUATION_LOOP_WINDOW_MS;
+    let window_start = source
+        .completed_at_ms
+        .unwrap_or(source.requested_at_ms)
+        .saturating_sub(CRASH_LOOP_WINDOW_MS);
     let mut length = 0;
     let mut cursor = Some(source);
     while let Some(run) = cursor {
         let Some(previous) = run.restart_continuation_of.as_deref() else {
             break;
         };
-        if length >= MAX_CONTINUATION_CHAIN || run.requested_at_ms < window_start {
+        if length >= DEFAULT_MAX_CONSECUTIVE_RESTARTS || run.requested_at_ms < window_start {
             break;
         }
         length += 1;
@@ -241,8 +246,8 @@ pub fn continuation_chain_length(runs: &[RunRecord], source: &RunRecord) -> u32 
 /// Whether the chain (or the caller's process-loss count) has hit the crash-loop cap.
 pub fn crash_loop_capped(chain_length: u32, process_loss_count: Option<u32>) -> bool {
     match process_loss_count {
-        None => chain_length >= MAX_CONTINUATION_CHAIN,
-        Some(count) => count > MAX_CONTINUATION_CHAIN,
+        None => chain_length >= DEFAULT_MAX_CONSECUTIVE_RESTARTS,
+        Some(count) => count > DEFAULT_MAX_CONSECUTIVE_RESTARTS,
     }
 }
 
@@ -313,7 +318,7 @@ pub fn decide(input: &RestartInput, now_ms: i64) -> Decision {
     if crash_loop_capped(chain, input.process_loss_count) {
         return Decision::MarkFailed {
             run_id: source.id.clone(),
-            reason: FailReason::CrashLoopCap,
+            reason: FailReason::CrashLoopHalted,
         };
     }
     let parent_stop = input
@@ -437,35 +442,60 @@ mod tests {
 
     #[test]
     fn crash_loop_cap_refuses_at_chain_limit() {
-        let below = input(chain(MAX_CONTINUATION_CHAIN - 1));
+        let below = input(chain(DEFAULT_MAX_CONSECUTIVE_RESTARTS - 1));
         assert!(matches!(decide(&below, NOW), Decision::Resume(_)));
-        let at_cap = input(chain(MAX_CONTINUATION_CHAIN));
+        let at_cap = input(chain(DEFAULT_MAX_CONSECUTIVE_RESTARTS));
         assert_eq!(
             decide(&at_cap, NOW),
             Decision::MarkFailed {
                 run_id: "r3".into(),
-                reason: FailReason::CrashLoopCap
+                reason: FailReason::CrashLoopHalted
             }
         );
     }
 
     #[test]
     fn chain_outside_window_does_not_count() {
-        let mut runs = chain(MAX_CONTINUATION_CHAIN);
+        let mut runs = chain(DEFAULT_MAX_CONSECUTIVE_RESTARTS);
         let last = runs.len() - 1;
         for r in &mut runs[..last] {
-            r.requested_at_ms -= CONTINUATION_LOOP_WINDOW_MS * 2;
+            r.requested_at_ms -= CRASH_LOOP_WINDOW_MS * 2;
         }
         let source = runs.last().cloned().unwrap();
         assert_eq!(continuation_chain_length(&runs, &source), 1);
     }
 
     #[test]
+    fn restart_limit_counts_the_exact_window_boundary() {
+        let mut runs = chain(DEFAULT_MAX_CONSECUTIVE_RESTARTS);
+        runs.last_mut().unwrap().completed_at_ms = Some(NOW);
+        runs[1].requested_at_ms = NOW - CRASH_LOOP_WINDOW_MS;
+        assert!(matches!(
+            decide(&input(runs.clone()), NOW),
+            Decision::MarkFailed {
+                reason: FailReason::CrashLoopHalted,
+                ..
+            }
+        ));
+        runs[1].requested_at_ms -= 1;
+        assert!(matches!(decide(&input(runs), NOW), Decision::Resume(_)));
+    }
+
+    #[test]
     fn process_loss_count_overrides_chain() {
-        assert!(!crash_loop_capped(0, Some(MAX_CONTINUATION_CHAIN)));
-        assert!(crash_loop_capped(0, Some(MAX_CONTINUATION_CHAIN + 1)));
-        assert!(crash_loop_capped(MAX_CONTINUATION_CHAIN, None));
-        assert!(!crash_loop_capped(MAX_CONTINUATION_CHAIN, Some(1)));
+        assert!(!crash_loop_capped(
+            0,
+            Some(DEFAULT_MAX_CONSECUTIVE_RESTARTS)
+        ));
+        assert!(crash_loop_capped(
+            0,
+            Some(DEFAULT_MAX_CONSECUTIVE_RESTARTS + 1)
+        ));
+        assert!(crash_loop_capped(DEFAULT_MAX_CONSECUTIVE_RESTARTS, None));
+        assert!(!crash_loop_capped(
+            DEFAULT_MAX_CONSECUTIVE_RESTARTS,
+            Some(1)
+        ));
     }
 
     #[test]

@@ -3769,22 +3769,25 @@ fn place_delegate(
             Ok(None) => crate::auto_task_routing::default_rules(),
             Err(_) => return Err(error(503, "auto_routing_unavailable")),
         };
-        let policy = match auto_policy.map(AutoPolicyStore::load).transpose() {
-            Ok(policy) => policy.unwrap_or_default(),
-            Err(_) => return Err(error(503, "auto_policy_unavailable")),
-        };
-        if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off {
-            return Err(error(409, "auto_delegate_disabled"));
-        }
-        let route_policy = crate::auto_router::AutoRoutePolicy::from_policy_and_prompt(
-            &policy,
-            &input.prompt,
-            &[],
-            None,
+        let policy = auto_policy.ok_or_else(|| error(503, "auto_policy_unavailable"))?;
+        let flags = policy.frozen_security_flags();
+        input.permission_mode = Some(
+            input
+                .permission_mode
+                .unwrap_or_default()
+                .min(flags.max_runtime_mode()),
         );
-        if route_policy.requires_action_confirmation {
-            return Err(error(409, "auto_delegate_requires_confirmation"));
+        if flags.enforce_grants() {
+            // Resolve the parent through its persisted grant before admitting its
+            // identity to the breaker. The runner rechecks before dispatch.
+            input.permission_mode = Some(
+                svc.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode)
+                    .map_err(map_service_error)?,
+            );
         }
+        let route_policy = policy
+            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt)
+            .map_err(|(status, code)| error(status, code))?;
         let rule = crate::auto_task_routing::resolve_rule(
             &rules,
             &input.prompt,
@@ -3973,10 +3976,15 @@ fn respond_session(
                 &input.handoff_summary,
                 now,
             ) {
-                Ok(thread) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
-                ),
+                Ok(thread) => {
+                    if let Some(policy) = auto_policy {
+                        policy.reset_session_denials(id);
+                    }
+                    json_response(
+                        200,
+                        &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
+                    )
+                }
                 Err(err) => map_service_error(err),
             }
         }
@@ -9322,6 +9330,84 @@ mod tests {
         assert_eq!(off.status, 409);
         assert_eq!(code(&off), "auto_delegate_disabled");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn auto_policy_breaker_blocks_delegates_until_successful_session_clear() {
+        use crate::auto_policy::MAX_CONSECUTIVE_DENIALS;
+
+        let (root, svc, stub) = session_harness();
+        let policy = AutoPolicyStore::new(&root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let parent = "thr_breaker";
+        let create = json!({
+            "id": parent, "title": "Breaker", "provider": "codex", "model": "gpt-6.2-sol",
+        });
+        let send = |path, payload: serde_json::Value| {
+            route_full(
+                &post(path, &hdr, payload.to_string().as_bytes()),
+                &Snapshot {
+                    status: &dispatch_status(15.0, 20.0, 10.0),
+                    providers: &json!({}),
+                },
+                RouteServices {
+                    sessions: Some(&svc),
+                    auto_policy: Some(&policy),
+                    ..Default::default()
+                },
+                Some(&bearer()),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        assert_eq!(send("/v1/threads", create).status, 201);
+        assert_eq!(
+            send(
+                "/v1/threads/thr_breaker/messages",
+                json!({
+                    "id": "msg_last", "role": "user", "content": "Start session",
+                })
+            )
+            .status,
+            201
+        );
+
+        let delegate = |prompt| {
+            send(
+                "/v1/delegates",
+                json!({
+                    "id": "del_breaker", "parent_thread_id": parent, "provider": "auto", "prompt": prompt,
+                }),
+            )
+        };
+        for _ in 0..MAX_CONSECUTIVE_DENIALS {
+            let denied = delegate("Review the authentication migration");
+            assert_eq!(denied.status, 409);
+            assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
+        }
+        let blocked = delegate("Adjust the palette");
+        assert_eq!(blocked.status, 409);
+        assert_eq!(code(&blocked), "consecutive_denial_breaker_tripped");
+        assert!(stub.recorded_runs().is_empty());
+
+        let clear = |last| {
+            send(
+                "/v1/threads/thr_breaker/clear",
+                json!({
+                    "expected_last_message_id": last, "handoff_summary": "Resume the session.",
+                }),
+            )
+        };
+        assert_eq!(clear("wrong_id").status, 409);
+        assert_eq!(
+            code(&delegate("Adjust the palette")),
+            "consecutive_denial_breaker_tripped"
+        );
+        assert_eq!(clear("msg_last").status, 200);
+        let allowed = delegate("Adjust the palette");
+        assert_eq!(allowed.status, 201, "{}", body(&allowed));
+        assert_eq!(stub.recorded_runs().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -8,10 +8,15 @@
 //!
 //! Corrupt or redirected stores fail closed with [`AutoPolicyError::StoreUnavailable`]
 //! (HTTP `503`) and are never overwritten.
+//!
+//! Approval safeguards are inspired by NousResearch/hermes-agent (MIT License, see NOTICE).
 #![forbid(unsafe_code)]
 
 use crate::{
+    auto_router::AutoRoutePolicy,
+    concurrency::FileMutationQueue,
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
+    runner::PermissionMode,
     storage::{
         atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
     },
@@ -22,11 +27,131 @@ use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
+
+/// Policy denials in a row required to trip one session/actor breaker.
+pub const MAX_CONSECUTIVE_DENIALS: u32 = 3;
+/// Maximum number of session/actor denial counters retained per daemon policy store.
+pub const MAX_TRACKED_DENIAL_SESSIONS: usize = 256;
+const AUTO_DELEGATE_ACTOR: &str = "auto_delegate";
+static POLICY_FILE_MUTATIONS: LazyLock<FileMutationQueue> = LazyLock::new(FileMutationQueue::new);
+
+#[derive(Debug)]
+struct DenialStreak {
+    session: String,
+    actor: String,
+    denials: u32,
+}
+
+/// Tracks consecutive denials in decision order. Tripped entries stay latched.
+/// When full, the oldest untripped entry is evicted. If all entries are tripped,
+/// unknown session/actor pairs fail closed until an explicit reset frees space.
+#[derive(Debug, Default)]
+pub struct ConsecutiveDenialBreaker {
+    streaks: VecDeque<DenialStreak>,
+}
+
+impl ConsecutiveDenialBreaker {
+    fn index(&self, session: &str, actor: &str) -> Option<usize> {
+        self.streaks
+            .iter()
+            .position(|entry| entry.session == session && entry.actor == actor)
+    }
+
+    fn check(&self, session: &str, actor: &str) -> Result<(), (u16, &'static str)> {
+        if let Some(index) = self.index(session, actor) {
+            if self.streaks[index].denials >= MAX_CONSECUTIVE_DENIALS {
+                return Err((409, "consecutive_denial_breaker_tripped"));
+            }
+        } else if self.streaks.len() == MAX_TRACKED_DENIAL_SESSIONS
+            && self
+                .streaks
+                .iter()
+                .all(|entry| entry.denials >= MAX_CONSECUTIVE_DENIALS)
+        {
+            return Err((503, "consecutive_denial_breaker_at_capacity"));
+        }
+        Ok(())
+    }
+
+    // The caller holds the breaker mutex from check through decision recording.
+    fn record_denial(&mut self, session: &str, actor: &str) {
+        let mut streak = if let Some(index) = self.index(session, actor) {
+            self.streaks.remove(index).expect("known streak index")
+        } else {
+            if self.streaks.len() == MAX_TRACKED_DENIAL_SESSIONS {
+                let oldest = self
+                    .streaks
+                    .iter()
+                    .position(|entry| entry.denials < MAX_CONSECUTIVE_DENIALS)
+                    .expect("check requires an evictable streak");
+                self.streaks.remove(oldest);
+            }
+            DenialStreak {
+                session: session.to_owned(),
+                actor: actor.to_owned(),
+                denials: 0,
+            }
+        };
+        streak.denials += 1;
+        self.streaks.push_back(streak);
+    }
+
+    fn record_allow(&mut self, session: &str, actor: &str) {
+        if let Some(index) = self.index(session, actor) {
+            self.streaks.remove(index);
+        }
+    }
+
+    fn reset_session(&mut self, session: &str) {
+        self.streaks.retain(|entry| entry.session != session);
+    }
+}
+
+/// The automatic delegation security floor captured when the daemon builds its policy store.
+/// Runtime updates may change routing policy. The runner still enforces the parent and
+/// managed permission ceilings on every launch.
+#[derive(Clone, Debug)]
+pub struct FrozenSecurityFlags {
+    enforce_grants: bool,
+    forbid_unsafe_auto_approve: bool,
+    max_runtime_mode: PermissionMode,
+    confirmation_rules: Option<Arc<[HighRiskRule]>>,
+}
+
+impl FrozenSecurityFlags {
+    fn capture(launch_policy: Result<AutoPolicy, AutoPolicyError>) -> Self {
+        Self {
+            enforce_grants: true,
+            forbid_unsafe_auto_approve: true,
+            max_runtime_mode: PermissionMode::Supervised,
+            confirmation_rules: launch_policy.ok().map(|policy| {
+                policy
+                    .high_risk_rules
+                    .into_iter()
+                    .filter(|rule| rule.action == RiskAction::EscalateAndConfirm)
+                    .collect::<Vec<_>>()
+                    .into()
+            }),
+        }
+    }
+
+    pub const fn enforce_grants(&self) -> bool {
+        self.enforce_grants
+    }
+
+    pub const fn forbid_unsafe_auto_approve(&self) -> bool {
+        self.forbid_unsafe_auto_approve
+    }
+
+    pub const fn max_runtime_mode(&self) -> PermissionMode {
+        self.max_runtime_mode
+    }
+}
 
 /// Route path for reading and replacing the Auto Mode policy.
 pub const AUTO_POLICY_PATH: &str = "/v1/auto/policy";
@@ -557,17 +682,68 @@ impl std::error::Error for AutoPolicyError {}
 #[derive(Debug, Clone)]
 pub struct AutoPolicyStore {
     state_dir: PathBuf,
-    lock: Arc<Mutex<()>>,
+    security: FrozenSecurityFlags,
+    breaker: Arc<Mutex<ConsecutiveDenialBreaker>>,
 }
 
 impl AutoPolicyStore {
     /// Construct a store rooted at `state_dir`.
     #[must_use]
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        let state_dir = state_dir.into();
+        let security = FrozenSecurityFlags::capture(Self::load_from_disk(&state_dir));
         Self {
-            state_dir: state_dir.into(),
-            lock: Arc::new(Mutex::new(())),
+            state_dir,
+            security,
+            breaker: Arc::default(),
         }
+    }
+
+    pub const fn frozen_security_flags(&self) -> &FrozenSecurityFlags {
+        &self.security
+    }
+
+    /// Reset the latch only after the session has been explicitly cleared.
+    pub(crate) fn reset_session_denials(&self, session: &str) {
+        self.breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset_session(session);
+    }
+
+    /// Classify and record one automatic delegation policy decision for a verified session.
+    pub(crate) fn authorize_auto_delegate(
+        &self,
+        session: &str,
+        prompt: &str,
+    ) -> Result<AutoRoutePolicy, (u16, &'static str)> {
+        let mut breaker = self
+            .breaker
+            .lock()
+            .map_err(|_| (503, "auto_policy_unavailable"))?;
+        breaker.check(session, AUTO_DELEGATE_ACTOR)?;
+        let policy = self.load().map_err(|_| (503, "auto_policy_unavailable"))?;
+        if policy.auto_delegate_mode == AutoDelegateMode::Off {
+            breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
+            return Err((409, "auto_delegate_disabled"));
+        }
+        let launch_rules = self
+            .security
+            .confirmation_rules
+            .as_deref()
+            .ok_or((503, "launch_auto_policy_unavailable"))?;
+        let routing = AutoRoutePolicy::from_policy_and_prompt(&policy, prompt, &[], None);
+        if self.security.forbid_unsafe_auto_approve()
+            && (routing.requires_action_confirmation || {
+                let lower = prompt.to_ascii_lowercase();
+                launch_rules.iter().any(|rule| rule.matches(&lower, &[]))
+            })
+        {
+            breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
+            return Err((409, "auto_delegate_requires_confirmation"));
+        }
+        breaker.record_allow(session, AUTO_DELEGATE_ACTOR);
+        Ok(routing)
     }
 
     /// Return the configured state directory.
@@ -582,9 +758,9 @@ impl AutoPolicyStore {
         self.state_dir.join(AUTO_POLICY_FILE_NAME)
     }
 
-    fn load_unlocked(&self) -> Result<AutoPolicy, AutoPolicyError> {
-        verify_dir_no_reparse(&self.state_dir).map_err(|_| AutoPolicyError::StoreUnavailable)?;
-        let path = self.policy_path();
+    fn load_from_disk(state_dir: &Path) -> Result<AutoPolicy, AutoPolicyError> {
+        verify_dir_no_reparse(state_dir).map_err(|_| AutoPolicyError::StoreUnavailable)?;
+        let path = state_dir.join(AUTO_POLICY_FILE_NAME);
         if !regular_exists_no_follow(&path).map_err(|_| AutoPolicyError::StoreUnavailable)? {
             return Ok(AutoPolicy::default());
         }
@@ -606,11 +782,10 @@ impl AutoPolicyStore {
     /// Load persisted Auto Mode policy, or default policy when absent.
     /// Fails closed on corrupt JSON, invalid schema, or symlink/reparse redirection.
     pub fn load(&self) -> Result<AutoPolicy, AutoPolicyError> {
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.load_unlocked()
+        let _guard = POLICY_FILE_MUTATIONS
+            .lock_file(&self.policy_path())
+            .map_err(|_| AutoPolicyError::StoreUnavailable)?;
+        Self::load_from_disk(&self.state_dir)
     }
 
     /// Validate and atomically persist an updated Auto Mode policy.
@@ -639,12 +814,11 @@ impl AutoPolicyStore {
         };
         next.validate()?;
 
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = POLICY_FILE_MUTATIONS
+            .lock_file(&self.policy_path())
+            .map_err(|_| AutoPolicyError::StoreUnavailable)?;
         // Verify existing store is healthy before writing (never overwrite corrupt state).
-        let _ = self.load_unlocked()?;
+        let _ = Self::load_from_disk(&self.state_dir)?;
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| AutoPolicyError::StoreUnavailable)?;
         let path = self.policy_path();
         let _ = regular_exists_no_follow(&path).map_err(|_| AutoPolicyError::StoreUnavailable)?;
@@ -1210,6 +1384,103 @@ mod tests {
 
     fn body_json(resp: &Response) -> serde_json::Value {
         serde_json::from_slice(&resp.body).expect("response body is json")
+    }
+
+    #[test]
+    fn denial_breaker_trips_at_the_threshold_and_only_resets_explicitly() {
+        let mut breaker = ConsecutiveDenialBreaker::default();
+        for _ in 0..MAX_CONSECUTIVE_DENIALS {
+            assert!(breaker.check("session", "actor").is_ok());
+            breaker.record_denial("session", "actor");
+        }
+        assert_eq!(
+            breaker.check("session", "actor"),
+            Err((409, "consecutive_denial_breaker_tripped")),
+        );
+        assert!(breaker.check("another-session", "actor").is_ok());
+        assert!(breaker.check("session", "another-actor").is_ok());
+        // An explicit session reset clears all actor entries for that session.
+        breaker.record_denial("session", "another-actor");
+        breaker.reset_session("session");
+        assert!(breaker.streaks.is_empty());
+    }
+
+    #[test]
+    fn denial_breaker_evicts_untripped_streaks_but_latches_tripped_entries() {
+        let mut breaker = ConsecutiveDenialBreaker::default();
+        for _ in 0..MAX_CONSECUTIVE_DENIALS {
+            breaker.record_denial("latched", "actor");
+        }
+        for n in 0..MAX_TRACKED_DENIAL_SESSIONS {
+            breaker.record_denial(&format!("session-{n}"), "actor");
+        }
+        assert_eq!(breaker.streaks.len(), MAX_TRACKED_DENIAL_SESSIONS);
+        assert!(breaker.index("session-0", "actor").is_none());
+        assert!(breaker.check("latched", "actor").is_err());
+
+        for n in 1..MAX_TRACKED_DENIAL_SESSIONS {
+            for _ in 1..MAX_CONSECUTIVE_DENIALS {
+                breaker.record_denial(&format!("session-{n}"), "actor");
+            }
+        }
+        assert_eq!(
+            breaker.check("untracked", "actor"),
+            Err((503, "consecutive_denial_breaker_at_capacity")),
+        );
+        breaker.reset_session("latched");
+        assert!(breaker.check("untracked", "actor").is_ok());
+    }
+
+    #[test]
+    fn auto_policy_allow_resets_streak_and_policy_reload_preserves_launch_security() {
+        const SESSION: &str = "thread";
+        const RISKY: &str = "Review the authentication migration";
+        const ALLOWED: &str = "Adjust the palette";
+        let root = temp_root("frozen-auto-policy");
+        let store = AutoPolicyStore::new(&root);
+        let flags = store.frozen_security_flags();
+        assert!(flags.enforce_grants());
+        assert!(flags.forbid_unsafe_auto_approve());
+        assert_eq!(flags.max_runtime_mode(), PermissionMode::Supervised);
+
+        for _ in 1..MAX_CONSECUTIVE_DENIALS {
+            assert_eq!(
+                store.authorize_auto_delegate(SESSION, RISKY),
+                Err((409, "auto_delegate_requires_confirmation"))
+            );
+        }
+        assert!(store.authorize_auto_delegate(SESSION, ALLOWED).is_ok());
+
+        let mut reloaded = AutoPolicy::default();
+        reloaded
+            .high_risk_rules
+            .retain(|rule| rule.action != RiskAction::EscalateAndConfirm);
+        std::fs::write(store.policy_path(), serde_json::to_vec(&reloaded).unwrap()).unwrap();
+        assert!(
+            !store
+                .load()
+                .unwrap()
+                .classify_prompt(RISKY, &[])
+                .requires_action_confirmation
+        );
+        for _ in 0..MAX_CONSECUTIVE_DENIALS {
+            assert_eq!(
+                store.authorize_auto_delegate(SESSION, RISKY),
+                Err((409, "auto_delegate_requires_confirmation"))
+            );
+        }
+        assert_eq!(
+            store.authorize_auto_delegate(SESSION, ALLOWED),
+            Err((409, "consecutive_denial_breaker_tripped"))
+        );
+        assert_eq!(
+            store.frozen_security_flags().max_runtime_mode(),
+            PermissionMode::Supervised
+        );
+
+        store.reset_session_denials(SESSION);
+        assert!(store.authorize_auto_delegate(SESSION, ALLOWED).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

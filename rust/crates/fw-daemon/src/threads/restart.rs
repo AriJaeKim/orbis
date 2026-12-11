@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::restart_continuation::{
-    ContinuationPlan, Decision, FailReason, LiveEvidence, MAX_CONTINUATION_CHAIN, ParentLink,
-    RestartInput, RunRecord, RunStatus, StopEvidence, ThreadState, decide,
+    ContinuationPlan, DEFAULT_MAX_CONSECUTIVE_RESTARTS, Decision, FailReason, LiveEvidence,
+    ParentLink, RestartInput, RunRecord, RunStatus, StopEvidence, ThreadState, decide,
 };
 
 const MAX_RESTART_RECORD_BYTES: usize = 4096;
@@ -31,7 +31,8 @@ impl ThreadStore {
         match read(path, MAX_RESTART_RECORD_BYTES) {
             Ok(raw) => {
                 let record: RecordedRun = parse_strict_record(&raw, MAX_RESTART_RECORD_BYTES)?;
-                if record.runs.is_empty() || record.runs.len() > MAX_CONTINUATION_CHAIN as usize + 1
+                if record.runs.is_empty()
+                    || record.runs.len() > DEFAULT_MAX_CONSECUTIVE_RESTARTS as usize + 1
                 {
                     return Err(StoreError::Corrupt(
                         "invalid restart run history length".into(),
@@ -74,7 +75,7 @@ impl ThreadStore {
                     }
                 },
             )?;
-        if runs.len() > MAX_CONTINUATION_CHAIN as usize {
+        if runs.len() > DEFAULT_MAX_CONSECUTIVE_RESTARTS as usize {
             runs.remove(0);
         }
         runs.push(RunRecord {
@@ -215,7 +216,7 @@ impl ThreadStore {
                     thread_id,
                     &plan.message_id,
                     RESUME_NOTE,
-                    Some(&plan),
+                    Some(serde_json::to_value(&plan).map_err(io::Error::other)?),
                     now,
                 )?;
                 record = RecordedRun {
@@ -224,7 +225,7 @@ impl ThreadStore {
                 };
                 Self::write_recorded_run(path, &record)
             }
-            Decision::MarkFailed { run_id, .. } => {
+            Decision::MarkFailed { run_id, reason } => {
                 let mut runs = input.runs;
                 runs.last_mut().expect("validated restart history").status = RunStatus::Failed;
                 record = RecordedRun {
@@ -232,7 +233,13 @@ impl ThreadStore {
                     continuation: None,
                 };
                 Self::write_recorded_run(path, &record)?;
-                self.append_restart_note(thread_id, &run_id, FAILED_NOTE, None, now)
+                self.append_restart_note(
+                    thread_id,
+                    &run_id,
+                    FAILED_NOTE,
+                    Some(serde_json::json!({"reason": reason})),
+                    now,
+                )
             }
             Decision::Skip(_) => Ok(()),
         }
@@ -243,16 +250,12 @@ impl ThreadStore {
         thread_id: &str,
         key: &str,
         content: &str,
-        plan: Option<&ContinuationPlan>,
+        metadata: Option<serde_json::Value>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         // Thread message IDs are path-safe and length-limited. Keep the exact
         // continuation IDs in metadata and use a deterministic safe log key.
         let id = restart_id("restart_", key);
-        let metadata = plan
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(io::Error::other)?;
         match self.append_message_locked(
             thread_id,
             id,
@@ -346,7 +349,13 @@ impl ThreadStore {
                         now,
                     )?;
                 }
-                self.append_restart_note(&child_id, &plan.message_id, RESUME_NOTE, Some(&plan), now)?;
+                self.append_restart_note(
+                    &child_id,
+                    &plan.message_id,
+                    RESUME_NOTE,
+                    Some(serde_json::to_value(&plan).map_err(io::Error::other)?),
+                    now,
+                )?;
                 run.restart_continuation = Some(plan);
                 RESUME_NOTE.into()
             }
@@ -366,7 +375,7 @@ impl ThreadStore {
 mod tests {
     use super::*;
     use crate::restart_continuation::{
-        CONTINUATION_COMMAND_PREFIX, CONTINUATION_LOOP_WINDOW_MS, CONTINUATION_MESSAGE_PREFIX,
+        CONTINUATION_COMMAND_PREFIX, CONTINUATION_MESSAGE_PREFIX, CRASH_LOOP_WINDOW_MS,
     };
 
     const THREAD: &str = "recovery-thread";
@@ -494,7 +503,7 @@ mod tests {
     #[test]
     fn crash_loop_at_cap_marks_run_failed_and_stays_failed() {
         let mut fixture = Fixture::new();
-        for _ in 0..MAX_CONTINUATION_CHAIN {
+        for _ in 0..DEFAULT_MAX_CONSECUTIVE_RESTARTS {
             fixture.start();
             fixture.boot();
             assert!(fixture.record().continuation.is_some());
@@ -508,18 +517,23 @@ mod tests {
         assert_eq!(run.id, capped_id);
         assert_eq!(run.status, RunStatus::Failed);
         assert!(record.continuation.is_none());
-        assert_eq!(before.messages.last().unwrap().content, FAILED_NOTE);
+        let failure = before.messages.last().unwrap();
+        assert_eq!(failure.content, FAILED_NOTE);
+        assert_eq!(
+            failure.metadata,
+            Some(serde_json::json!({"reason": "crash_loop_halted"}))
+        );
         assert_eq!(fixture.thread(), before);
     }
 
     #[test]
     fn old_crashes_age_out_of_the_live_chain() {
         let mut fixture = Fixture::new();
-        for _ in 0..MAX_CONTINUATION_CHAIN {
+        for _ in 0..DEFAULT_MAX_CONSECUTIVE_RESTARTS {
             fixture.start();
             fixture.boot();
         }
-        fixture.now += chrono::Duration::milliseconds(CONTINUATION_LOOP_WINDOW_MS);
+        fixture.now += chrono::Duration::milliseconds(CRASH_LOOP_WINDOW_MS);
         fixture.start();
         fixture.boot();
         assert!(fixture.record().continuation.is_some());

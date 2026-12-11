@@ -63,7 +63,11 @@ use crate::{
         read as storage_read, regular, regular_exists_no_follow, verify_dir_no_reparse,
         verify_file_no_reparse, verify_parent_no_reparse,
     },
-    threads::{MAX_MESSAGE_CONTENT_BYTES, NewMessage, StoreError, ThreadMessage, ThreadRecord, ThreadStore, validate_model},
+    threads::{
+        IdleDispatchMode, MAX_MESSAGE_CONTENT_BYTES, NewMessage, StoreError,
+        SubmissionDeduplicator, ThreadMessage, ThreadRecord, ThreadStore, validate_id,
+        validate_model,
+    },
     toggles::{ToggleState, ToggleStore},
 };
 use chrono::{DateTime, Utc};
@@ -1421,6 +1425,7 @@ struct SteerBucket {
 #[derive(Debug, Default)]
 struct SteerQueueInner {
     buckets: BTreeMap<String, SteerBucket>,
+    submissions: SubmissionDeduplicator,
     seq_counter: u64,
 }
 
@@ -1443,6 +1448,28 @@ impl PromptSteerQueue {
         message: &str,
         now: DateTime<Utc>,
     ) -> Result<(PromptSteerItem, usize), (u16, &'static str)> {
+        self.enqueue_submission(
+            target_id,
+            message,
+            now,
+            None,
+            IdleDispatchMode::Queue,
+            false,
+        )
+    }
+
+    fn enqueue_submission(
+        &self,
+        target_id: &str,
+        message: &str,
+        now: DateTime<Utc>,
+        request_id: Option<&str>,
+        when_idle: IdleDispatchMode,
+        target_active: bool,
+    ) -> Result<(PromptSteerItem, usize), (u16, &'static str)> {
+        if request_id.is_some_and(|id| validate_id(id).is_err()) {
+            return Err((400, "invalid_request_id"));
+        }
         if !is_valid_thread_output_id(target_id) {
             return Err((400, "invalid_id"));
         }
@@ -1470,6 +1497,13 @@ impl PromptSteerQueue {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let admitted_at = Instant::now();
+        if request_id.is_some_and(|id| inner.submissions.contains(target_id, id, admitted_at)) {
+            return Err((409, "duplicate_request_id"));
+        }
+        if when_idle.rejects(target_active) {
+            return Err((409, "thread_idle"));
+        }
         if !inner.buckets.contains_key(target_id) && inner.buckets.len() >= MAX_STEER_QUEUES
             && let Some(evict_key) = inner
                 .buckets
@@ -1495,6 +1529,11 @@ impl PromptSteerQueue {
         bucket.items.push_back(item.clone());
         bucket.updated_seq = seq;
         let count = bucket.items.len();
+        if let Some(id) = request_id {
+            inner
+                .submissions
+                .record_accepted(target_id, id, admitted_at);
+        }
         Ok((item, count))
     }
 
@@ -9292,6 +9331,10 @@ struct PromptSteerRequest {
     prompt: Option<String>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(rename = "requestId")]
+    request_id: Option<String>,
+    #[serde(default, rename = "whenIdle")]
+    when_idle: IdleDispatchMode,
 }
 
 fn pick_single_non_empty_field<'a>(
@@ -9356,6 +9399,7 @@ fn parse_prompt_steer_query(query: Option<&str>) -> Result<(&str, bool), &'stati
 }
 
 /// Handle `GET` / `HEAD` / `POST` `/api/prompt/steer`.
+/// POST accepts `requestId` for retry deduplication and `whenIdle: "reject"` for thread targets.
 pub fn respond_prompt_steer(
     method: &str,
     query: Option<&str>,
@@ -9435,14 +9479,43 @@ pub fn respond_prompt_steer(
                 Ok(msg) => msg,
                 Err((status, code)) => return error(status, code),
             };
-            let (item, queued_count) = match cfg.prompt_steer_queue.enqueue(target_id, raw_message, now) {
+            let reject_when_idle = req.when_idle == IdleDispatchMode::RejectWhenIdle;
+            if reject_when_idle && req.thread_id.is_none() && req.prompt_id.is_some() {
+                return error(400, "thread_id_required_for_when_idle");
+            }
+            let enqueue = |target_active| {
+                cfg.prompt_steer_queue.enqueue_submission(
+                    target_id,
+                    raw_message,
+                    now,
+                    req.request_id.as_deref(),
+                    req.when_idle,
+                    target_active,
+                )
+            };
+            let submit = if reject_when_idle {
+                // Keep the running-state check and queue insertion atomic with respect
+                // to thread start, interrupt and finish.
+                let active = cfg
+                    .active_thread_prompts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let running = active
+                    .get(target_id)
+                    .is_some_and(|state| state.signal.load(Ordering::Acquire) == PROMPT_RUNNING);
+                enqueue(running)
+            } else {
+                enqueue(false)
+            };
+            let (item, queued_count) = match submit {
                 Ok(res) => res,
                 Err((status, code)) => return error(status, code),
             };
             // `after: usize::MAX` checks the trace's state without cloning its events.
             let trace = cfg.prompt_trace_store.snapshot(target_id, Some(usize::MAX));
-            let target_active =
-                cfg.is_thread_prompt_active(target_id) || (trace.found && !trace.done);
+            let target_active = reject_when_idle
+                || cfg.is_thread_prompt_active(target_id)
+                || (trace.found && !trace.done);
             let delivery = if target_active {
                 STEER_DELIVERY_ACTIVE_TURN
             } else {
@@ -14531,6 +14604,87 @@ mod tests {
         assert!(bounded.detail.chars().count() <= MAX_TRACE_DETAIL_CHARS);
         assert!(!bounded.detail.contains("sk-ant-"));
         assert!(bounded.detail.contains("<redacted>"));
+    }
+
+    #[test]
+    fn threads_follow_up_rejects_idle_and_deduplicates_admitted_request_ids() {
+        let cfg = WebHostConfig::new();
+        let now = Utc::now();
+        let send = |thread, request, mode| {
+            let body = json!({
+                "thread_id": thread, "message": "Follow up", "requestId": request, "whenIdle": mode,
+            });
+            respond_prompt_steer("POST", None, body.to_string().as_bytes(), Some(&cfg), now)
+        };
+        let thread = "thr_follow_up";
+        let reply = send(thread, "req-1", "reject");
+        assert_eq!(reply.status, 409);
+        assert_eq!(parse_json_body(&reply)["error"]["code"], "thread_idle");
+        assert!(cfg.prompt_steer_queue.list(thread).is_empty());
+
+        let active = cfg.begin_thread_prompt(thread).unwrap();
+        let reply = send(thread, "req-1", "reject");
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            parse_json_body(&reply)["delivery"],
+            STEER_DELIVERY_ACTIVE_TURN
+        );
+        assert_eq!(cfg.prompt_steer_queue.drain(thread).len(), 1);
+        assert!(active.finish());
+
+        let reply = send(thread, "req-1", "reject");
+        assert_eq!(reply.status, 409);
+        assert_eq!(
+            parse_json_body(&reply)["error"]["code"],
+            "duplicate_request_id"
+        );
+        assert!(cfg.prompt_steer_queue.list(thread).is_empty());
+
+        let reply = send(thread, "req-2", "reject");
+        assert_eq!(parse_json_body(&reply)["error"]["code"], "thread_idle");
+        let reply = send("thr_other", "req-1", "queue");
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            parse_json_body(&reply)["delivery"],
+            STEER_DELIVERY_NEXT_TURN
+        );
+
+        let reply = send(thread, "../bad", "queue");
+        assert_eq!(reply.status, 400);
+        assert_eq!(
+            parse_json_body(&reply)["error"]["code"],
+            "invalid_request_id"
+        );
+    }
+
+    #[test]
+    fn threads_follow_up_records_only_the_successful_concurrent_submission() {
+        let queue = PromptSteerQueue::new();
+        let now = Utc::now();
+        let enqueue = || {
+            queue.enqueue_submission(
+                "thread",
+                "Follow up",
+                now,
+                Some("request"),
+                IdleDispatchMode::Queue,
+                false,
+            )
+        };
+        for _ in 0..MAX_QUEUED_STEERS {
+            queue.enqueue("thread", "Earlier input", now).unwrap();
+        }
+        assert_eq!(enqueue(), Err((429, "steer_queue_full")));
+        assert_eq!(queue.drain("thread").len(), MAX_QUEUED_STEERS);
+
+        std::thread::scope(|scope| {
+            let submit = scope.spawn(enqueue);
+            let other = enqueue();
+            let results = [other, submit.join().unwrap()];
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            assert!(results.contains(&Err((409, "duplicate_request_id"))));
+        });
+        assert_eq!(queue.list("thread").len(), 1);
     }
 
     #[test]
