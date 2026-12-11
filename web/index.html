@@ -27834,15 +27834,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       { id: "notify-bus", label: "Notify Bus", shell: "outer", ring: 3, accent: "muted", baseLoad: null, baseLat: "—",
         desc: "Event fan-out channel delivering status handoffs and threshold alerts." },
 
-      /* Ring 04 — Active Projects (4, toggleable) */
-      { id: "proj-web-app", label: "Sample Web App", shell: "projects", ring: 4, accent: "accent", baseLoad: null, baseLat: "—",
-        desc: "Frontend web application, component library, and interactive UI workflows." },
-      { id: "proj-orbis", label: "Orbis Core", shell: "projects", ring: 4, accent: "gold", baseLoad: null, baseLat: "—",
-        desc: "Local Rust daemon, desktop shell, mobile companion, and live webview dashboard." },
-      { id: "proj-api-svc", label: "API Service", shell: "projects", ring: 4, accent: "info", baseLoad: null, baseLat: "—",
-        desc: "Backend HTTP service, auth guards, and automated verification suite." },
-      { id: "proj-docs-ops", label: "Docs & Ops", shell: "projects", ring: 4, accent: "violet", baseLoad: null, baseLat: "—",
-        desc: "Documentation, CI workflows, and scheduled maintenance automations." }
+      /* Ring 04 — Active Projects (4 dynamic slots hydrated from real configured projects) */
+      { id: "proj-web-app", label: "Project Slot 1", shell: "projects", ring: 4, accent: "accent", baseLoad: null, baseLat: "—",
+        desc: "No project assigned yet. Add a project in Projects to populate this orbit slot." },
+      { id: "proj-orbis", label: "Project Slot 2", shell: "projects", ring: 4, accent: "gold", baseLoad: null, baseLat: "—",
+        desc: "No project assigned yet. Add a project in Projects to populate this orbit slot." },
+      { id: "proj-api-svc", label: "Project Slot 3", shell: "projects", ring: 4, accent: "info", baseLoad: null, baseLat: "—",
+        desc: "No project assigned yet. Add a project in Projects to populate this orbit slot." },
+      { id: "proj-docs-ops", label: "Project Slot 4", shell: "projects", ring: 4, accent: "violet", baseLoad: null, baseLat: "—",
+        desc: "No project assigned yet. Add a project in Projects to populate this orbit slot." }
     ];
 
     const RAW_EDGES = [
@@ -29388,51 +29388,48 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         isOff: false
       });
 
-      // Ring 04 — Active Projects (live status so they never render [?])
-      setN("proj-web-app", {
-        label: "Sample Web App",
-        desc: "Frontend web application, component library, and interactive UI workflows.",
-        loadText: "P1",
-        latText: "DEV",
-        status: "ACTIVE",
-        tone: "ok",
-        colorKey: "accent",
-        isUnknown: false,
-        isOff: false
-      });
-      setN("proj-orbis", {
-        label: "Orbis Core",
-        desc: "Local Rust daemon, desktop shell, mobile companion, and live webview dashboard.",
-        loadText: "LIVE",
-        latText: "MAIN",
-        status: "ACTIVE",
-        tone: "ok",
-        colorKey: "gold",
-        isUnknown: false,
-        isOff: false
-      });
-      setN("proj-api-svc", {
-        label: "API Service",
-        desc: "Backend HTTP service, auth guards, and automated verification suite.",
-        loadText: "STG",
-        latText: "READY",
-        status: "READY",
-        tone: "ok",
-        colorKey: "info",
-        isUnknown: false,
-        isOff: false
-      });
-      setN("proj-docs-ops", {
-        label: "Docs & Ops",
-        desc: "Documentation, CI workflows, and scheduled maintenance automations.",
-        loadText: "OK",
-        latText: "READY",
-        status: "READY",
-        tone: "ok",
-        colorKey: "violet",
-        isUnknown: false,
-        isOff: false
-      });
+      // Ring 04 — Active Projects (hydrated strictly from real configured projects; never fake samples)
+      const ORBIT_PROJECT_SLOT_IDS = ["proj-web-app", "proj-orbis", "proj-api-svc", "proj-docs-ops"];
+      const ORBIT_PROJECT_SLOT_COLORS = ["accent", "gold", "info", "violet"];
+      const realProjects = (
+        Array.isArray(data && data.projects) && data.projects.length
+          ? data.projects
+          : (window.FW_PROJECTS_API && typeof window.FW_PROJECTS_API.list === "function"
+              ? window.FW_PROJECTS_API.list()
+              : [])
+      ).filter((p) => p && typeof p === "object" && p.name);
+      for (let i = 0; i < ORBIT_PROJECT_SLOT_IDS.length; i++) {
+        const slotId = ORBIT_PROJECT_SLOT_IDS[i];
+        const colorKey = ORBIT_PROJECT_SLOT_COLORS[i];
+        const proj = realProjects[i];
+        if (proj) {
+          const prio = proj.priority != null ? ("P" + proj.priority) : "LIVE";
+          const st = String(proj.status || "active").toUpperCase();
+          setN(slotId, {
+            label: String(proj.name).slice(0, 28),
+            desc: String(proj.goal || proj.repoTag || "Configured Orbis project."),
+            loadText: prio,
+            latText: st,
+            status: st,
+            tone: st === "PAUSED" ? "warn" : "ok",
+            colorKey,
+            isUnknown: false,
+            isOff: false
+          });
+        } else {
+          setN(slotId, {
+            label: "Open Slot " + (i + 1),
+            desc: "No project configured in this slot. Add a project in Projects.",
+            loadText: "—",
+            latText: "—",
+            status: "UNASSIGNED",
+            tone: "muted",
+            colorKey: "muted",
+            isUnknown: false,
+            isOff: true
+          });
+        }
+      }
 
       // REAL LIVE firing: strictly active agents, active prompt runs, running gate jobs, and active remote tasks
       computeSustainedFiringFromRuntime(data);
@@ -51837,116 +51834,28 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 (function () {
   const STORAGE_KEY = "fw.projects.v1";
 
-  const DEFAULT_PROJECTS = [
-    {
-      id: "proj-sample-web",
-      name: "Sample Web App",
-      priority: 1,
-      status: "active",
-      repoTag: "sample-web-app · Frontend",
-      matchTerms: ["web", "frontend", "ui", "app"],
-      pinnedProject: true,
-      pinnedOverview: true,
-      orchestrator: "Automatic",
-      goal: "Build and polish a responsive web application with accessible UI components and automated regression checks.",
-      queue: [
-        { id: "q-web-1", title: "Audit responsive layout across desktop and mobile viewports", status: "in_progress" },
-        { id: "q-web-2", title: "Add unit tests for interactive form validation", status: "queued" },
-        { id: "q-web-3", title: "Verify production bundle size and accessibility checks", status: "queued" }
-      ],
-      timeline: [
-        { id: "m-web-1", title: "Core UI components ready", date: "Milestone 1", status: "done" },
-        { id: "m-web-2", title: "Integration tests green", date: "Milestone 2", status: "in_progress" },
-        { id: "m-web-3", title: "v1.0 release candidate", date: "Milestone 3", status: "planned" }
-      ],
-      docs: [
-        { id: "d-web-1", title: "Architecture Overview", ref: "docs/ARCHITECTURE.md" },
-        { id: "d-web-2", title: "UI Design Guidelines", ref: "docs/UI_GUIDE.md" }
-      ],
-      rules: [
-        { id: "r-web-1", scope: "Quality", text: "Require passing unit tests and lint checks before merging changes", enabled: true },
-        { id: "r-web-2", scope: "Safety", text: "Production deploys always require explicit human confirmation", enabled: true }
-      ],
-      threads: [
-        { id: "t-web-1", title: "Project Orchestrator (Automatic)", role: "Orchestrator", status: "working" },
-        { id: "t-web-2", title: "Frontend Implementation Lane", role: "Implementation", status: "waiting" }
-      ],
-      prompts: []
-    },
-    {
-      id: "proj-api-service",
-      name: "API Service",
-      priority: 2,
-      status: "active",
-      repoTag: "api-service · Backend",
-      matchTerms: ["api", "backend", "daemon", "service", "verify"],
-      pinnedProject: true,
-      pinnedOverview: true,
-      orchestrator: "Automatic",
-      goal: "Maintain a fast, secure local-first API service with strict input validation and deterministic test coverage.",
-      queue: [
-        { id: "q-api-1", title: "Verify health check and bearer auth edge cases", status: "in_progress" },
-        { id: "q-api-2", title: "Benchmark request latency under concurrent load", status: "queued" }
-      ],
-      timeline: [
-        { id: "m-api-1", title: "Core endpoints and auth layer live", date: "Milestone 1", status: "done" },
-        { id: "m-api-2", title: "End-to-end soak verification", date: "Milestone 2", status: "in_progress" },
-        { id: "m-api-3", title: "v1.0 release packaging", date: "Milestone 3", status: "planned" }
-      ],
-      docs: [
-        { id: "d-api-1", title: "API Reference", ref: "docs/API.md" },
-        { id: "d-api-2", title: "Security & Privacy Model", ref: "docs/SECURITY.md" }
-      ],
-      rules: [
-        { id: "r-api-1", scope: "Pacing", text: "Orchestrators stay responsive even while background workers respect quota limits", enabled: true },
-        { id: "r-api-2", scope: "Security", text: "Validate all untrusted paths and request bounds fail-closed", enabled: true }
-      ],
-      threads: [
-        { id: "t-api-1", title: "API Orchestrator (Automatic)", role: "Orchestrator", status: "working" },
-        { id: "t-api-2", title: "Verification & Testing Lane", role: "Verification", status: "waiting" }
-      ],
-      prompts: []
-    },
-    {
-      id: "proj-local-compute",
-      name: "Local Compute",
-      priority: 3,
-      status: "goal",
-      repoTag: "local-llm · Offload",
-      matchTerms: ["local", "ollama", "bonsai", "compute"],
-      pinnedProject: false,
-      pinnedOverview: false,
-      orchestrator: "Automatic",
-      goal: "Route lightweight summarization, search, and verification tasks to local LLMs to conserve cloud provider quota.",
-      queue: [
-        { id: "q-loc-1", title: "Verify local LLM loopback endpoint readiness", status: "queued" }
-      ],
-      timeline: [
-        { id: "m-loc-1", title: "Local loopback provider connected", date: "Milestone 1", status: "done" },
-        { id: "m-loc-2", title: "Automatic fallback routing tuned", date: "Milestone 2", status: "planned" }
-      ],
-      docs: [
-        { id: "d-loc-1", title: "Provider Configuration", ref: "docs/PROVIDERS_SCHEMA.md" }
-      ],
-      rules: [
-        { id: "r-loc-1", scope: "Safety", text: "Keep local inference bound to loopback (127.0.0.1) by default", enabled: true }
-      ],
-      threads: [
-        { id: "t-loc-1", title: "Local LLM Health Monitor", role: "Local Inference", status: "waiting" }
-      ],
-      prompts: []
-    }
-  ];
+  const DEFAULT_PROJECTS = [];
+  const LEGACY_SAMPLE_PROJECT_IDS = new Set([
+    "proj-sample-web",
+    "proj-api-service",
+    "proj-local-compute"
+  ]);
 
   function loadProjects() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length) return parsed;
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed.filter((p) => p && !LEGACY_SAMPLE_PROJECT_IDS.has(p.id));
+          if (cleaned.length !== parsed.length) {
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned)); } catch (_) {}
+          }
+          return cleaned;
+        }
       }
     } catch (_) {}
-    return JSON.parse(JSON.stringify(DEFAULT_PROJECTS));
+    return DEFAULT_PROJECTS.slice();
   }
 
   let projects = loadProjects();
