@@ -396,7 +396,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     assert_eq!(responses[1]["id"], "p1");
     assert_eq!(responses[1]["result"], json!({}));
 
-    // 3. tools/list lists the 6 base read-only tools, request_secret, mcp_server_update, 4 delegate tools, and 13 orchestration tools;
+    // 3. tools/list lists the 6 base read-only tools, request_secret, 4 delegate tools, 13 orchestration tools, and 6 device/preview tools;
     // every tool has additionalProperties=false
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -416,7 +416,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "task_cancel"
         ]
     );
-    assert_eq!(names.len(), 24);
+    assert_eq!(names.len(), 30);
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
@@ -429,6 +429,18 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             assert_eq!(t["annotations"]["readOnlyHint"], true);
             assert_eq!(t["annotations"]["destructiveHint"], false);
         }
+    }
+    let action_tools = [
+        "device_screenshot",
+        "device_action",
+        "preview_open",
+        "preview_screenshot",
+    ];
+    for t in &tools[24..] {
+        let name = t["name"].as_str().unwrap();
+        let expected_read_only = !action_tools.contains(&name);
+        assert_eq!(t["annotations"]["readOnlyHint"], expected_read_only, "{name}");
+        assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
     }
 
     // notifications/cancelled recorded both notices
@@ -1013,7 +1025,7 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
         .collect();
     assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "fw");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 30);
     assert_eq!(lines[2]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[3]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[4]["result"]["structuredContent"]["matched"], 1);

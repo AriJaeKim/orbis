@@ -3,10 +3,12 @@
 pub mod collab_tools;
 mod daemon_client;
 pub mod delegate_tools;
+pub mod device_tools;
 pub mod lesson_tools;
 pub mod mcp_manager_tools;
 mod orchestrator_tools;
 pub mod pace_status;
+pub mod preview_tools;
 pub mod queue_status;
 pub mod rag_search;
 mod schedule_tools;
@@ -186,6 +188,8 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
     tools.extend(thread_tools::NAMES.iter().map(|name| thread_tools::tool(name)));
     tools.extend(schedule_tools::NAMES.iter().map(|name| schedule_tools::tool(name)));
     tools.extend(worktree_tools::NAMES.iter().map(|name| worktree_tools::tool(name)));
+    tools.extend(device_tools::descriptors());
+    tools.extend(preview_tools::descriptors());
     tools
 }
 
@@ -215,6 +219,12 @@ pub fn call_tool(
         name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(name, args, skill_dir),
         name if schedule_tools::NAMES.contains(&name) => schedule_tools::handle_call(name, args, skill_dir),
         name if worktree_tools::NAMES.contains(&name) => worktree_tools::handle_call(name, args, skill_dir),
+        name if device_tools::is_device_tool(name) => {
+            device_tools::handle_call(name, args, skill_dir)
+        }
+        name if preview_tools::is_preview_tool(name) => {
+            preview_tools::handle_call(name, args, skill_dir)
+        }
         _ => Err(BadArguments("unknown tool".to_owned())),
     }
 }

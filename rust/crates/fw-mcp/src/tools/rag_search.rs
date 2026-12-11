@@ -174,7 +174,7 @@ impl fmt::Debug for LocalApiEndpoint {
 
 /// Failure category for loopback `fw-daemon` communication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DaemonError {
+pub(crate) enum DaemonError {
     Unreachable,
     Timeout,
     AuthRejected,
@@ -184,7 +184,7 @@ pub(super) enum DaemonError {
 }
 
 impl DaemonError {
-    pub(super) fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Unreachable => "daemon_unreachable",
             Self::Timeout => "daemon_timeout",
@@ -995,7 +995,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-pub(super) fn loopback_request(
+pub(crate) fn loopback_request(
     endpoint: &LocalApiEndpoint,
     method: &str,
     route: &str,
