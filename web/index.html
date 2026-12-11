@@ -26877,8 +26877,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const wts = Array.isArray(wtRaw) ? wtRaw : (wtRaw && Array.isArray(wtRaw.items) ? wtRaw.items : []);
     const wtCount = (wtRaw && typeof wtRaw.total_count === "number" && isFinite(wtRaw.total_count)) ? wtRaw.total_count : wts.length;
     const collabRaw = liveData && (liveData.collab != null ? liveData.collab : liveData.recent_activity);
-    const collab = Array.isArray(collabRaw) ? collabRaw : (collabRaw && Array.isArray(collabRaw.entries) ? collabRaw.entries : []);
-    const collabCount = (collabRaw && typeof collabRaw.total_count === "number" && isFinite(collabRaw.total_count)) ? collabRaw.total_count : collab.length;
+    const collab = Array.isArray(collabRaw)
+      ? collabRaw
+      : (collabRaw && Array.isArray(collabRaw.items)
+        ? collabRaw.items
+        : (collabRaw && Array.isArray(collabRaw.entries) ? collabRaw.entries : []));
+    const collabCount = (collabRaw && typeof collabRaw.total_count === "number" && isFinite(collabRaw.total_count))
+      ? collabRaw.total_count
+      : ((collabRaw && typeof collabRaw.count === "number" && isFinite(collabRaw.count)) ? collabRaw.count : collab.length);
     if ($("pipelineWtCountTag")) $("pipelineWtCountTag").textContent = wtCount + " wt · " + collabCount + " collab";
     const wtHost = $("fleetWorktreesList");
     if (wtHost) {
@@ -38844,7 +38850,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         },
         colab: window.__fwColabPacingCache || (data.providers && data.providers.colab) || {}
       });
-      if (!window.__fwColabPacingFetching && (!window.__fwColabPacingCache || (Date.now() - (window.__fwColabPacingAt || 0)) > 25000)) {
+    }
+    if (data && window.__fwColabPacingCache && (!data.providers || !data.providers.colab || !data.providers.colab.ok)) {
+      data.providers = Object.assign({}, data.providers || {}, { colab: window.__fwColabPacingCache });
+    }
+    if (!window.__fwColabPacingFetching && (!window.__fwColabPacingCache || (Date.now() - (window.__fwColabPacingAt || 0)) > 25000)) {
         window.__fwColabPacingFetching = true;
         fetch("/v1/colab/pacing").then((r) => (r.ok ? r.json() : null)).then((j) => {
           if (j && typeof j === "object") {
@@ -39062,7 +39072,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (typeof window.__fwRefreshColabStatus === "function") {
         window.__fwRefreshColabStatus(false);
       }
-    }
     window.liveData = window.__fwLiveSnapshot = data;
     if (typeof window.__fwAiRoutingNotify === "function") {
       try { window.__fwAiRoutingNotify(); } catch (_) {}
@@ -65708,13 +65717,44 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function setDrawerOpen(open) {
     if (!sidebar) return;
-    sidebar.classList.toggle("is-open", !!open);
-    if (backdrop) backdrop.hidden = !open;
+    const isOpen = !!open;
+    sidebar.classList.remove("is-dragging");
+    sidebar.style.removeProperty("transform");
+    sidebar.style.removeProperty("transition");
+    if (backdrop) {
+      backdrop.classList.remove("is-dragging", "is-closing");
+      backdrop.style.removeProperty("opacity");
+      backdrop.style.removeProperty("transition");
+    }
+    const overlayOpen = !!(document.getElementById("orchPageOverlay") && document.getElementById("orchPageOverlay").open);
+    if (window.innerWidth >= 1024 && !overlayOpen) {
+      sidebar.classList.remove("is-open");
+      if (backdrop) backdrop.hidden = true;
+      if (typeof window.__fwSetDesktopSidebarCollapsed === "function") {
+        window.__fwSetDesktopSidebarCollapsed(!isOpen);
+      }
+      return;
+    }
+    if (isOpen && typeof window.__fwOpenLeftDrawer === "function") {
+      window.__fwOpenLeftDrawer();
+      return;
+    }
+    if (!isOpen && typeof window.__fwCloseLeftDrawer === "function") {
+      window.__fwCloseLeftDrawer();
+      return;
+    }
+    sidebar.classList.toggle("is-open", isOpen);
+    if (backdrop) backdrop.hidden = !isOpen;
   }
 
   if (toggleBtn) toggleBtn.addEventListener("click", () => setDrawerOpen(true));
   if (closeBtn) closeBtn.addEventListener("click", () => setDrawerOpen(false));
   if (backdrop) backdrop.addEventListener("click", () => setDrawerOpen(false));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && sidebar && sidebar.classList.contains("is-open")) {
+      setDrawerOpen(false);
+    }
+  });
 
   function openInspector() {
     const dlg = document.getElementById("fwThreadInspectorDialog");
@@ -66866,10 +66906,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     });
 
-    const collab = (window.liveData && Array.isArray(window.liveData.collab)) ? window.liveData.collab : [];
+    const rawCollabFeed = window.liveData && window.liveData.collab;
+    const collab = Array.isArray(rawCollabFeed)
+      ? rawCollabFeed
+      : (rawCollabFeed && Array.isArray(rawCollabFeed.items)
+        ? rawCollabFeed.items
+        : (rawCollabFeed && Array.isArray(rawCollabFeed.entries) ? rawCollabFeed.entries : []));
     collab.slice(-5).reverse().forEach((c, idx) => {
       if (!c) return;
-      const heading = String(c.heading || c.title || c.author || "Orchestrator").trim();
+      const heading = String(c.heading || c.title || c.author || (c.agent ? ("[" + c.agent + "] " + (c.type || "STATUS")) : "Orchestrator")).trim();
       const body = String(c.summary || c.body || c.text || "").trim();
       if (!body) return;
       const key = "collab:" + (c.id || idx) + ":" + heading.slice(0, 32);
@@ -69009,12 +69054,22 @@ details.new-advanced-menu > summary:hover {
 
   function openDrawer(open) {
     if (!sidebar) return;
+    sidebar.classList.remove("is-dragging");
+    sidebar.style.removeProperty("transform");
+    sidebar.style.removeProperty("transition");
+    if (backdrop) {
+      backdrop.classList.remove("is-dragging", "is-closing");
+      backdrop.style.removeProperty("opacity");
+      backdrop.style.removeProperty("transition");
+    }
     const overlayOpen = !!(document.getElementById("orchPageOverlay") && document.getElementById("orchPageOverlay").open);
     if (window.innerWidth >= 1024 && !overlayOpen) {
+      restoreFromOverlay(backdrop, _bdOrig);
+      restoreFromOverlay(sidebar, _sbOrig);
       if (backdrop) backdrop.hidden = true;
       sidebar.classList.remove("is-open");
-      if (open && typeof window.__fwSetDesktopSidebarCollapsed === "function") {
-        window.__fwSetDesktopSidebarCollapsed(false);
+      if (typeof window.__fwSetDesktopSidebarCollapsed === "function") {
+        window.__fwSetDesktopSidebarCollapsed(!open);
       }
       return;
     }
@@ -69033,6 +69088,20 @@ details.new-advanced-menu > summary:hover {
         restoreFromOverlay(sidebar, _sbOrig);
       }
     }
+  }
+  if (window.matchMedia) {
+    const deskMq = window.matchMedia("(min-width: 1024px)");
+    const syncDesktopReparent = () => {
+      const overlayOpen = !!(document.getElementById("orchPageOverlay") && document.getElementById("orchPageOverlay").open);
+      if (deskMq.matches && !overlayOpen) {
+        restoreFromOverlay(backdrop, _bdOrig);
+        restoreFromOverlay(sidebar, _sbOrig);
+        if (backdrop) backdrop.hidden = true;
+        if (sidebar) sidebar.classList.remove("is-open");
+      }
+    };
+    if (typeof deskMq.addEventListener === "function") deskMq.addEventListener("change", syncDesktopReparent);
+    else if (typeof deskMq.addListener === "function") deskMq.addListener(syncDesktopReparent);
   }
   window.__fwOpenLeftDrawer = () => openDrawer(true);
   window.__fwCloseLeftDrawer = () => openDrawer(false);
@@ -70127,7 +70196,8 @@ html, body {
     grid-column: 1 / -1 !important;
     width: 100% !important;
   }
-  #tab-overview .fw-chats-shell.is-sidebar-collapsed .fw-chats-sidebar {
+  #tab-overview .fw-chats-shell.is-sidebar-collapsed .fw-chats-sidebar,
+  html body.fw-left-sb-collapsed #fwChatsSidebar {
     display: none !important;
     opacity: 0;
     pointer-events: none;
@@ -82856,8 +82926,10 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const canvas = this.dom.canvas;
       if (!wrap || !canvas) return;
       const rect = wrap.getBoundingClientRect();
-      const w = Math.max(LIMITS_CONFIG.MIN_CANVAS_WIDTH_PX, Math.round(rect.width || wrap.clientWidth || LIMITS_CONFIG.MIN_CANVAS_WIDTH_PX));
-      const h = Math.max(LIMITS_CONFIG.MIN_CANVAS_HEIGHT_PX, Math.round(rect.height || wrap.clientHeight || LIMITS_CONFIG.MIN_CANVAS_HEIGHT_PX));
+      const rawW = Math.round(rect.width || wrap.clientWidth || ZERO);
+      const rawH = Math.round(rect.height || wrap.clientHeight || ZERO);
+      const w = rawW > ZERO ? rawW : LIMITS_CONFIG.MIN_CANVAS_WIDTH_PX;
+      const h = rawH > ZERO ? rawH : LIMITS_CONFIG.MIN_CANVAS_HEIGHT_PX;
       const dpr = clamp(window.devicePixelRatio || ONE, ONE, ORBIT_GEOMETRY.MAX_DPR);
 
       this.canvasWidth = w;
@@ -82873,8 +82945,9 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
     _hitTestCanvas(clientX, clientY) {
       const rect = this.dom.canvas.getBoundingClientRect();
-      const x = clientX - rect.left;
-      const y = clientY - rect.top;
+      if (rect.width <= ZERO || rect.height <= ZERO) return null;
+      const x = (clientX - rect.left) * (this.canvasWidth / rect.width);
+      const y = (clientY - rect.top) * (this.canvasHeight / rect.height);
       /* hitNodes is ordered back-to-front; iterate reverse so closest node wins */
       for (let i = this.hitNodes.length - ONE; i >= ZERO; i -= ONE) {
         const node = this.hitNodes[i];
