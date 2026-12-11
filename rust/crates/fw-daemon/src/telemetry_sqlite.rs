@@ -166,12 +166,12 @@ impl Store {
                 buckets.insert(s.start_ms / 10000 * 10000);
             }
         }
-        // Keep 24h relative to the newest event, and cap bursts even if time stalls.
-        let cutoff: i64 = tx.query_row(
-            "SELECT max(start_ms)/10000*10000-?+10000 FROM spans",
-            [DAY_MS],
-            |r| r.get(0),
-        )?;
+        // Keep 24h relative to the earlier of wall-clock now and the newest event
+        // so a single future-dated clock glitch can never permanently prune later spans.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let latest: i64 = tx.query_row("SELECT max(start_ms) FROM spans", [], |r| r.get(0))?;
+        let anchor = latest.min(now_ms);
+        let cutoff = anchor / 10000 * 10000 - DAY_MS + 10000;
         tx.execute("DELETE FROM spans WHERE start_ms < ?", [cutoff])?;
         tx.execute("DELETE FROM rollups WHERE bucket_ms < ?", [cutoff])?;
         {
@@ -354,5 +354,28 @@ mod tests {
                 .unwrap(),
             DAY_MS
         );
+    }
+
+    #[test]
+    fn future_clock_glitch_does_not_disable_recording() {
+        let mut s = store();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        s.record(Span {
+            start_ms: now_ms + 30 * DAY_MS,
+            ..span(1)
+        })
+        .unwrap();
+        s.flush().unwrap();
+        s.record(Span {
+            start_ms: now_ms,
+            ..span(2)
+        })
+        .unwrap();
+        s.flush().unwrap();
+        let normal_present: i64 = s
+            .db
+            .query_row("SELECT count(*) FROM spans WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(normal_present, 1);
     }
 }
