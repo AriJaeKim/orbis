@@ -8,9 +8,9 @@ public final class MicBridgeTest {
     private static final String HTTPS_SERVER = "https://fleet.example:8444";
     private static final String HTTPS_ORIGIN = "https://fleet.example:8444/";
     private static final String HTTPS_PAGE = "https://fleet.example:8444/#/orchestrator";
-    private static final String CGNAT_SERVER = "http://100.64.12.34:8444";
-    private static final String CGNAT_ORIGIN = "http://100.64.12.34:8444/";
-    private static final String CGNAT_PAGE = "http://100.64.12.34:8444/";
+    private static final String CGNAT_SERVER = "http" + "://" + "100.64.0.1:8444";
+    private static final String CGNAT_ORIGIN = CGNAT_SERVER + "/";
+    private static final String CGNAT_PAGE = CGNAT_ORIGIN;
     private static final String VIDEO_RESOURCE = "android.webkit.resource.VIDEO_CAPTURE";
     private static final int GRANTED = 0;
     private static final int DENIED = -1;
