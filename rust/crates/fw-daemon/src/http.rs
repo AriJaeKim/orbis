@@ -763,6 +763,9 @@ enum Resource<'a> {
     License,
     LicenseImport,
     Toggles,
+    McpConfigs,
+    McpServers,
+    McpServer(&'a str),
     ProviderPacingMode,
     ProviderAuth,
     CustomProviders,
@@ -944,6 +947,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/pacing" => Some(Resource::Pacing),
         "/v1/providers" => Some(Resource::Providers),
         TOGGLES_PATH | "/api/toggles" => Some(Resource::Toggles),
+        crate::mcp_manager::COLLECTION => Some(Resource::McpConfigs),
+        crate::mcp_manager::SERVERS => Some(Resource::McpServers),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
         "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
@@ -1005,6 +1010,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         | "/v1/backlog"
         | "/api/backlog" => Some(Resource::FeatureRequests),
         _ => {
+            if let Some(name) = path.strip_prefix(crate::mcp_manager::SERVER_PREFIX) {
+                return Some(Resource::McpServer(name));
+            }
             if let Some(rest) = path
                 .strip_prefix("/v1/threads/")
                 .or_else(|| path.strip_prefix("/api/threads/"))
@@ -1218,6 +1226,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ProviderIngest => "POST",
         Resource::PromptSteer => "GET, HEAD, POST",
         Resource::Toggles => "GET, HEAD, POST, PATCH",
+        Resource::McpConfigs => "GET",
+        Resource::McpServers => "POST",
+        Resource::McpServer(_) => "DELETE",
         Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
         Resource::ProviderPacingMode => "POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy => "GET, HEAD, PUT",
@@ -1343,6 +1354,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ProviderIngest => method == "POST",
         Resource::PromptSteer => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Toggles => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
+        Resource::McpConfigs => method == "GET",
+        Resource::McpServers => method == "POST",
+        Resource::McpServer(_) => method == "DELETE",
         Resource::DispatchLedger => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
         Resource::ProviderPacingMode => method == "POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy => {
@@ -1435,6 +1449,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,
         Resource::SecretsCancel(_) | Resource::SecretsConsume(_) => MAX_SECRET_ACTION_BODY_BYTES,
         Resource::Toggles => MAX_TOGGLES_BODY_BYTES,
+        Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
         Resource::WebPrompt => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
@@ -1963,6 +1978,9 @@ fn representation(
         | Resource::License
         | Resource::LicenseImport
         | Resource::Toggles
+        | Resource::McpConfigs
+        | Resource::McpServers
+        | Resource::McpServer(_)
         | Resource::ProviderPacingMode
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
@@ -2357,8 +2375,16 @@ fn preflight_head<'a>(
         }
         None => return Err(error(404, "not_found")),
     };
-    if matches!(res, Resource::WakeStatus | Resource::WakePoll)
-        && !token.is_some_and(|token| token.authorizes(head.authorization))
+    // MCP configs can configure processes that provider CLIs may launch. Require the
+    // private local API bearer even when this listener also accepts browser cookies.
+    if matches!(
+        res,
+        Resource::WakeStatus
+            | Resource::WakePoll
+            | Resource::McpConfigs
+            | Resource::McpServers
+            | Resource::McpServer(_)
+    ) && !token.is_some_and(|token| token.authorizes(head.authorization))
     {
         return Err(error(401, "unauthorized"));
     }
@@ -4836,6 +4862,13 @@ fn respond_preflighted(
     now: DateTime<Utc>,
     host_memory: Option<MemorySnapshot>,
 ) -> Response {
+    match res {
+        Resource::McpConfigs | Resource::McpServers => {
+            return crate::mcp_manager::respond(head, None);
+        }
+        Resource::McpServer(name) => return crate::mcp_manager::respond(head, Some(name)),
+        _ => {}
+    }
     if res == Resource::CoachLessons {
         return crate::coach_lessons::respond(
             head,
@@ -6336,6 +6369,36 @@ mod tests {
         json!({"anthropic": {"api_key_env": "ANTHROPIC_API_KEY", "api_key_present": true,
             "api_key": concat!("sk-ant-", "should-never-appear"), "enabled": true}})
     }
+    #[test]
+    fn mcp_manager_requires_bearer_and_checks_route_methods() {
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        for (method, path, expected) in [
+            ("GET", "/v1/mcp", Resource::McpConfigs),
+            ("POST", "/v1/mcp/servers", Resource::McpServers),
+            (
+                "DELETE",
+                "/v1/mcp/servers/example?targets=codex",
+                Resource::McpServer("example"),
+            ),
+        ] {
+            let raw = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let head = parse_head(raw.as_bytes()).unwrap();
+            for bearer in [None, Some(&token)] {
+                let result = preflight_head(&head, bearer, false, false, true, false);
+                assert_eq!(result.err().unwrap().status, 401);
+            }
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n"
+            );
+            let head = parse_head(raw.as_bytes()).unwrap();
+            let result = preflight_head(&head, Some(&token), false, false, true, false);
+            assert!(result.is_ok_and(|resource| resource == expected));
+        }
+        let head = parse_head(b"GET /v1/mcp/servers HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n").unwrap();
+        let result = preflight_head(&head, Some(&token), false, false, false, false);
+        assert_eq!(result.err().unwrap().status, 405);
+    }
+
     fn get(path: &str, extra: &str) -> Vec<u8> {
         format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{extra}\r\n").into_bytes()
     }

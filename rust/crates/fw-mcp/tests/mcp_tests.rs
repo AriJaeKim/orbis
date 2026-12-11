@@ -396,12 +396,12 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     assert_eq!(responses[1]["id"], "p1");
     assert_eq!(responses[1]["result"], json!({}));
 
-    // 3. tools/list lists the 6 base read-only tools, request_secret, 4 delegate tools, and 13 orchestration tools;
+    // 3. tools/list lists the 6 base read-only tools, request_secret, mcp_server_update, 4 delegate tools, and 13 orchestration tools;
     // every tool has additionalProperties=false
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
-        &names[..11],
+        &names[..12],
         &[
             "usage_status",
             "queue_status",
@@ -409,6 +409,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "pace_status",
             "rag_search",
             "request_secret",
+            "mcp_server_update",
             "team_gate",
             "delegate_task",
             "task_status",
@@ -416,18 +417,22 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "task_cancel"
         ]
     );
-    assert_eq!(names.len(), 24);
+    assert_eq!(names.len(), 25);
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
-    for t in &tools[..7] {
+    for t in &tools[..8] {
         let name = t["name"].as_str().unwrap();
         if name == "request_secret" {
             assert_eq!(t["annotations"]["readOnlyHint"], false);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
+        } else if name == "mcp_server_update" {
+            assert_eq!(t["annotations"]["readOnlyHint"], false);
+            assert_eq!(t["annotations"]["destructiveHint"], true);
         } else {
             assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
         }
-        assert_eq!(t["annotations"]["destructiveHint"], false);
     }
 
     // notifications/cancelled recorded both notices
@@ -1012,7 +1017,7 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
         .collect();
     assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "fw");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 25);
     assert_eq!(lines[2]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[3]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[4]["result"]["structuredContent"]["matched"], 1);

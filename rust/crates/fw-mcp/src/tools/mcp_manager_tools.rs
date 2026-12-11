@@ -1,0 +1,302 @@
+//! MCP front end for the daemon's bearer-authenticated local config manager.
+
+use super::{
+    rag_search::{load_local_api, loopback_request, DaemonError},
+    BadArguments, ToolOutput,
+};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const TARGETS: [&str; 4] = ["claude", "claude-settings", "codex", "antigravity"];
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn descriptor() -> Value {
+    json!({
+        "name": "mcp_server_update",
+        "description": "List local CLI MCP registrations with redacted environment values, upsert a stdio registration, or remove a registration. Select targets explicitly for upsert. List and remove use all targets when omitted.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": true,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "upsert", "remove"] },
+                "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+                "command": { "type": "string" },
+                "args": { "type": "array", "items": { "type": "string" } },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "targets": {
+                    "type": "array", "items": { "type": "string", "enum": TARGETS },
+                    "minItems": 1, "uniqueItems": true
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    List {
+        targets: Option<Vec<String>>,
+    },
+    Upsert {
+        name: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        targets: Vec<String>,
+    },
+    Remove {
+        name: String,
+        targets: Option<Vec<String>>,
+    },
+}
+
+struct Request {
+    method: &'static str,
+    route: String,
+    body: String,
+}
+
+fn validate_targets(targets: &[String]) -> Result<(), BadArguments> {
+    if targets.is_empty()
+        || targets.iter().any(|id| !TARGETS.contains(&id.as_str()))
+        || targets.iter().collect::<BTreeSet<_>>().len() != targets.len()
+    {
+        return Err(BadArguments(
+            "targets must be unique supported CLI config names".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<(), BadArguments> {
+    if name.is_empty()
+        || name.len() > 64
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(BadArguments("invalid MCP server name".into()));
+    }
+    Ok(())
+}
+
+fn target_filter(route: &mut String, targets: Option<Vec<String>>) -> Result<(), BadArguments> {
+    if let Some(targets) = targets {
+        validate_targets(&targets)?;
+        route.push_str("?targets=");
+        route.push_str(&targets.join(","));
+    }
+    Ok(())
+}
+
+fn request(args: &Map<String, Value>) -> Result<Request, BadArguments> {
+    let action: Action = serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|_| BadArguments("invalid MCP server update arguments".into()))?;
+    let (method, route, body) = match action {
+        Action::List { targets } => {
+            let mut route = "/v1/mcp".to_owned();
+            target_filter(&mut route, targets)?;
+            ("GET", route, String::new())
+        }
+        Action::Upsert {
+            name,
+            command,
+            args,
+            env,
+            targets,
+        } => {
+            validate_name(&name)?;
+            validate_targets(&targets)?;
+            let body = json!({"name": name, "command": command, "args": args, "env": env, "targets": targets}).to_string();
+            if body.len() > MAX_BODY_BYTES {
+                return Err(BadArguments("MCP server update is too large".into()));
+            }
+            ("POST", "/v1/mcp/servers".to_owned(), body)
+        }
+        Action::Remove { name, targets } => {
+            validate_name(&name)?;
+            let mut route = format!("/v1/mcp/servers/{name}");
+            target_filter(&mut route, targets)?;
+            ("DELETE", route, String::new())
+        }
+    };
+    Ok(Request {
+        method,
+        route,
+        body,
+    })
+}
+
+pub fn handle_call(
+    skill_dir: &Path,
+    args: &Map<String, Value>,
+) -> Result<ToolOutput, BadArguments> {
+    let request = request(args)?;
+    let result = load_local_api(skill_dir).and_then(|endpoint| {
+        loopback_request(
+            &endpoint,
+            request.method,
+            &request.route,
+            &request.body,
+            Instant::now() + TIMEOUT,
+        )
+        .map_err(|err| match err {
+            DaemonError::Unavailable => "mcp_manager_unavailable",
+            other => other.reason(),
+        })
+    });
+    Ok(match result {
+        Ok(payload) => ToolOutput {
+            payload,
+            is_error: false,
+        },
+        Err(reason) => ToolOutput {
+            payload: json!({"available": false, "reason": reason}),
+            is_error: true,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn constructs_all_three_operations() {
+        let list = json!({"action": "list", "targets": ["codex", "claude-settings"]});
+        let get = request(list.as_object().unwrap()).unwrap();
+        assert_eq!(
+            (get.method, get.route.as_str(), get.body.as_str()),
+            ("GET", "/v1/mcp?targets=codex,claude-settings", "")
+        );
+
+        let upsert = json!({"action": "upsert", "name": "example", "command": "example-client", "targets": ["codex"]});
+        let post = request(upsert.as_object().unwrap()).unwrap();
+        assert_eq!(
+            (post.method, post.route.as_str()),
+            ("POST", "/v1/mcp/servers")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&post.body).unwrap(),
+            json!({
+                "name": "example", "command": "example-client", "args": [], "env": {}, "targets": ["codex"]
+            })
+        );
+
+        let remove = json!({"action": "remove", "name": "a.b-c_1", "targets": ["antigravity"]});
+        let delete = request(remove.as_object().unwrap()).unwrap();
+        assert_eq!(
+            (delete.method, delete.route.as_str(), delete.body.as_str()),
+            ("DELETE", "/v1/mcp/servers/a.b-c_1?targets=antigravity", "")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_parameters_before_contacting_daemon() {
+        for args in [
+            json!({"action": "list", "name": "unused"}),
+            json!({"action": "upsert", "name": "sample", "command": "sample"}),
+            json!({"action": "upsert", "name": "sample", "command": "sample", "targets": ["claude", "claude"]}),
+            json!({"action": "list", "targets": ["codex&other=1"]}),
+            json!({"action": "remove", "name": "../example"}),
+            json!({"action": "remove", "name": "%2e%2e"}),
+            json!({"action": "remove", "name": ".."}),
+            json!({"action": "remove", "name": "a\r\nX-Header: value"}),
+        ] {
+            assert!(handle_call(Path::new("unused"), args.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn forwards_only_to_local_daemon_and_returns_its_redacted_inventory() {
+        let root = std::env::temp_dir().join(format!(
+            "fw-mcp-manager-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("daemon")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token = "synthetic-loopback-test-credential";
+        fs::write(
+            root.join("daemon/local-api.json"),
+            json!({"http_port": listener.local_addr().unwrap().port(), "token": token}).to_string(),
+        )
+        .unwrap();
+        let receipt =
+            json!({"servers": [{"name": "example", "target": "codex", "env": {"DEMO": "***"}}]});
+        assert!(load_local_api(&root).is_ok());
+        let reply = receipt.to_string();
+        // Keep listener acceptance bounded in case the call fails before opening a socket.
+        let output = thread::scope(|scope| {
+            let call = scope.spawn(|| {
+                let args = json!({"action": "list", "targets": ["codex"]});
+                handle_call(&root, args.as_object().unwrap()).unwrap()
+            });
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("test daemon did not receive request: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut head = String::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            assert!(head.starts_with("GET /v1/mcp?targets=codex HTTP/1.1\r\n"));
+            assert!(head.contains(&format!("Authorization: Bearer {token}\r\n")));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            call.join().unwrap()
+        });
+        fs::remove_dir_all(root).unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.payload, receipt);
+    }
+}

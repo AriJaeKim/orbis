@@ -29,6 +29,7 @@ pub mod http;
 mod ledger;
 mod license;
 pub mod live_routes;
+mod mcp_manager;
 mod meters;
 pub mod model_catalog_routes;
 pub mod modular_choices;

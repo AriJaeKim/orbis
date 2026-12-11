@@ -995,7 +995,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn loopback_request(
+pub(super) fn loopback_request(
     endpoint: &LocalApiEndpoint,
     method: &str,
     route: &str,
