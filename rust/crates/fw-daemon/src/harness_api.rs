@@ -356,6 +356,8 @@ struct PromptBody {
     #[serde(default)]
     system: Option<String>,
     #[serde(default)]
+    tools: Vec<Value>,
+    #[serde(default)]
     max_tokens: Option<u32>,
     #[serde(default)]
     temperature: Option<f64>,
@@ -752,6 +754,7 @@ impl HarnessService {
         // Stateless callers that omit `thread_id` never see any thread history; the Main
         // Console is only loaded when explicitly named.
         let target_thread_id = input.thread_id.as_deref();
+        let mut window = None;
         let messages = match target_thread_id {
             None => {
                 let mut messages = Vec::with_capacity(2);
@@ -776,6 +779,14 @@ impl HarnessService {
                     }
                     Err(_) => return Err(error(500, "internal_error")),
                 };
+                window = Some(format!(
+                    "{thread_id}:{}:{}",
+                    thread.created_at,
+                    thread
+                        .clear_events
+                        .last()
+                        .map_or("", |e| e.cleared_at.as_str())
+                ));
                 let budget = input
                     .max_context_bytes
                     .unwrap_or(DEFAULT_THREAD_CONTEXT_BYTES);
@@ -791,6 +802,8 @@ impl HarnessService {
             }
         };
         let mut request = NativeChatRequest::new(provider, messages);
+        request.prompt_window = window;
+        request.tools = input.tools;
         request.max_tokens = input.max_tokens;
         request.temperature = input.temperature;
         // Sampling ranges and NUL bytes are checked here, before a slot, a worker thread

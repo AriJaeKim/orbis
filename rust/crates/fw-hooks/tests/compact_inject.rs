@@ -323,6 +323,44 @@ fn dedup_state_is_bounded() {
 }
 
 #[test]
+fn compact_session_start_replays_context_without_rewinding_events() {
+    let dir = skill_with_status("refresh");
+    let skill = dir.path();
+    let cfg = InjectConfig::compact_defaults();
+    let first = context_of(&hook_stdout(skill, "s", &cfg));
+    assert!(!first.is_empty());
+    assert_eq!(context_of(&hook_stdout(skill, "other", &cfg)), first);
+    append_event(skill, "weekly crossed 50%");
+    assert_eq!(
+        context_of(&hook_stdout(skill, "s", &cfg)),
+        "weekly crossed 50%"
+    );
+    let mut out = Vec::new();
+    uh::run_io_cfg(
+        skill,
+        &br#"{"session_id":"s","hook_event_name":"SessionStart","source":"compact"}"#[..],
+        &mut out,
+        &cfg,
+    );
+    assert_eq!(context_of(&out), first);
+    assert!(hook_stdout(skill, "s", &cfg).is_empty());
+}
+
+#[test]
+fn zero_dedup_ttl_does_not_reemit_pace_on_prompt_submit() {
+    let dir = skill_with_status("zero-ttl-no-reemit");
+    let skill = dir.path();
+    let mut cfg = InjectConfig::compact_defaults();
+    cfg.dedup_ttl_s = 0.0;
+    let first = context_of(&hook_stdout(skill, "s", &cfg));
+    assert!(!first.is_empty());
+    assert!(
+        hook_stdout(skill, "s", &cfg).is_empty(),
+        "dedup_ttl_s=0 must not force pace re-emission on ordinary UserPromptSubmit"
+    );
+}
+
+#[test]
 fn end_to_end_dedup_suppresses_repeated_event_and_emits_new_one() {
     let dir = skill_with_status("dedup");
     let skill = dir.path();
