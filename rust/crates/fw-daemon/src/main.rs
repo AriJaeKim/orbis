@@ -1,5 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-use fw_daemon::{live_status, runtime, service, updater};
+use fw_daemon::{live_status, runtime, service, shell_env, updater};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -228,6 +228,7 @@ fn execute() -> io::Result<Value> {
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
+            shell_env::hydrate_login_shell_env();
             runtime::install_signals()?;
             if runtime::run_configured(
                 &dir,

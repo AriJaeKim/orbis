@@ -53,6 +53,7 @@ pub mod runtime;
 pub mod schedules;
 pub mod secrets_prompt;
 pub mod service;
+pub mod shell_env;
 mod slot_refill_publisher;
 pub mod sse;
 pub mod standalone_cutover_route;
