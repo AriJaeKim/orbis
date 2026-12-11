@@ -7,6 +7,7 @@ pub mod antigravity_usage_limits;
 mod byok;
 pub mod claude_usage_limits;
 mod compact;
+pub mod credential_pool;
 mod io;
 mod ledger;
 mod meter;
