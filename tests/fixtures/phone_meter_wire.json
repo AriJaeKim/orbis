@@ -1,0 +1,35 @@
+{
+  "session": "0123456789abcdef0123456789abcdef",
+  "envelope": {
+    "version": 1,
+    "request_id": "0123456789abcdef0123456789abcdef0000000000000001",
+    "source_revision": 1,
+    "snapshot_remaining_s": 10,
+    "rows": [
+      {"provider": "anthropic", "window": "five_hour", "usage_percent": 0, "current_remaining_s": 0},
+      {"provider": "anthropic", "window": "weekly", "usage_percent": 12.5, "current_remaining_s": 3},
+      {"provider": "openai", "window": "five_hour", "usage_percent": 25, "current_remaining_s": 60},
+      {"provider": "openai", "window": "weekly", "usage_percent": null, "current_remaining_s": null}
+    ]
+  },
+  "cases": [
+    {"name": "genuine zero at inclusive source boundary", "steps": [["begin", 1000], ["accept", 1000]], "values": [0, 12.5, 25, null], "invalidated": false},
+    {"name": "source expires one millisecond later", "steps": [["begin", 1000], ["accept", 1000], ["check", 1001, true]], "values": [null, 12.5, 25, null], "invalidated": false},
+    {"name": "full round trip deducted on receipt", "steps": [["begin", 1000], ["accept", 2000]], "values": [null, 12.5, 25, null], "invalidated": false},
+    {"name": "row remains current at inclusive deadline", "steps": [["begin", 1000], ["accept", 2000], ["check", 4000, true]], "values": [null, 12.5, 25, null], "invalidated": false},
+    {"name": "row expires independently", "steps": [["begin", 1000], ["accept", 2000], ["check", 4001, true]], "values": [null, null, 25, null], "invalidated": false},
+    {"name": "snapshot current just before exclusive expiry", "steps": [["begin", 1000], ["accept", 2000], ["check", 10999, true]], "values": [null, null, 25, null], "invalidated": false},
+    {"name": "snapshot expires exactly at deadline", "steps": [["begin", 1000], ["accept", 2000], ["check", 11000, true]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "maximum round trip", "steps": [["begin", 1000], ["accept", 6000]], "values": [null, null, 25, null], "invalidated": false},
+    {"name": "timeout fails closed", "steps": [["begin", 1000], ["accept", 6001]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "rollback stays unknown", "steps": [["begin", 1000], ["accept", 2000], ["check", 1999, true], ["check", 2001, true]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "disconnect and reconnect never revive", "steps": [["begin", 1000], ["accept", 2000], ["check", 2001, false], ["check", 2002, true]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "pause clears and consumes pending request", "steps": [["begin", 1000], ["invalidate", 1100], ["accept", 1200]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "unsolicited response rejected", "steps": [["accept", 1000]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "response is consumed once", "steps": [["begin", 1000], ["accept", 1000], ["accept", 1000]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "overlapping requests cancelled", "steps": [["begin", 1000], ["begin", 1001], ["accept", 1002]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "render while first request pending", "steps": [["begin", 1000], ["check", 1200, true], ["accept", 2000]], "values": [null, 12.5, 25, null], "invalidated": false},
+    {"name": "later stale response cannot use a new correlation", "steps": [["begin", 1000], ["accept", 1000], ["begin", 2000], ["accept", 2001]], "values": [null, null, null, null], "invalidated": true},
+    {"name": "restarting needs a fresh process nonce", "steps": [["begin", 1000], ["accept", 1000], ["restart", "fedcba9876543210fedcba9876543210"], ["begin", 2000], ["accept", 2000]], "values": [null, null, null, null], "invalidated": true}
+  ]
+}

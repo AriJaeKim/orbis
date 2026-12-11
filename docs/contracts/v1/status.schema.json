@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fleet Watch daemon status and saved meters v1",
+  "type": "object",
+  "required": [
+    "updated_at",
+    "pid",
+    "pace_line",
+    "level",
+    "weekly_pct",
+    "weekly_left_m",
+    "weekly_elapsed_pct",
+    "session_pct",
+    "session_window",
+    "session_window_src",
+    "session_left_m",
+    "session_budget_m",
+    "session_budget_src",
+    "reset",
+    "reset_src",
+    "reading",
+    "interval_s",
+    "error"
+  ],
+  "properties": {
+    "updated_at": {"type": "string", "format": "date-time"},
+    "snapshot_at": {"type": "string", "format": "date-time"},
+    "pid": {"type": "integer", "minimum": 1},
+    "pace_line": {"type": ["string", "null"]},
+    "level": {"enum": ["OK", "SLOW", "HOLD", "STOP", null]},
+    "weekly_pct": {"type": ["number", "null"]},
+    "weekly_left_m": {"type": ["number", "null"]},
+    "weekly_elapsed_pct": {"type": ["number", "null"]},
+    "session_pct": {"type": ["number", "null"]},
+    "session_window": {"type": ["string", "null"]},
+    "session_window_src": {"type": ["string", "null"]},
+    "session_left_m": {"type": ["number", "null"]},
+    "session_budget_m": {"type": ["number", "null"]},
+    "session_budget_src": {"type": ["string", "null"]},
+    "reset": {"type": ["string", "null"], "format": "date-time"},
+    "reset_src": {"type": ["string", "null"]},
+    "reading": {"type": ["string", "null"]},
+    "interval_s": {"type": "number"},
+    "error": {"type": ["string", "null"]},
+    "work_days": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 6}},
+    "meters": {"type": ["object", "null"], "additionalProperties": {"$ref": "#/$defs/daemonMeter"}},
+    "gemini_meter": {"type": ["object", "null"]},
+    "version": {"type": ["string", "null"]},
+    "update": {
+      "type": ["object", "null"],
+      "properties": {
+        "available": {"type": "boolean"},
+        "status": {"type": ["string", "null"]},
+        "latest": {"type": ["string", "null"]},
+        "installed": {"type": ["string", "null"]},
+        "message": {"type": ["string", "null"]},
+        "error": {"type": ["string", "null"]},
+        "last_check": {"type": ["string", "null"]},
+        "notes": {"type": ["string", "null"]}
+      }
+    },
+    "remote": {"type": "object"}
+  },
+  "$defs": {
+    "window": {
+      "type": "object",
+      "required": ["pct"],
+      "properties": {
+        "pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "resets_at": {"type": "string", "format": "date-time"},
+        "resets_at_epoch": {"type": "integer"},
+        "reset_passed": {"type": "boolean"},
+        "window_min": {"type": "integer", "minimum": 1}
+      }
+    },
+    "meter": {
+      "type": "object",
+      "required": ["ok"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "source": {"type": "string"},
+        "error": {"type": "string"},
+        "as_of": {"type": "string", "format": "date-time"},
+        "age_min": {"type": "number"},
+        "cc_version": {"type": "string"},
+        "written_by": {"type": "string"},
+        "reset_invalid": {"type": "boolean"},
+        "limit_id": {"type": "string"},
+        "plan_type": {"type": "string"},
+        "limit_reached": {"type": "string"},
+        "advertised_min": {"type": "array", "items": {"type": ["integer", "null"]}},
+        "five_hour": {"$ref": "#/$defs/window"},
+        "seven_day": {"$ref": "#/$defs/window"},
+        "weekly": {"$ref": "#/$defs/window"},
+        "primary": {"$ref": "#/$defs/window"},
+        "secondary": {"$ref": "#/$defs/window"},
+        "checked_at": {"type": ["string", "null"], "format": "date-time"}
+      }
+    },
+    "daemonMeter": {
+      "type": "object",
+      "required": ["ok", "checked_at", "stale"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "source": {"type": "string"},
+        "error": {"type": "string"},
+        "as_of": {"type": "string", "format": "date-time"},
+        "age_min": {"type": "number"},
+        "cc_version": {"type": "string"},
+        "written_by": {"type": "string"},
+        "reset_invalid": {"type": "boolean"},
+        "limit_id": {"type": "string"},
+        "plan_type": {"type": "string"},
+        "limit_reached": {"type": "string"},
+        "advertised_min": {"type": "array", "items": {"type": ["integer", "null"]}},
+        "five_hour": {"$ref": "#/$defs/window"},
+        "seven_day": {"$ref": "#/$defs/window"},
+        "weekly": {"$ref": "#/$defs/window"},
+        "primary": {"$ref": "#/$defs/window"},
+        "secondary": {"$ref": "#/$defs/window"},
+        "checked_at": {"type": ["string", "null"], "format": "date-time"},
+        "stale": {"type": "boolean"},
+        "shadow_diagnostic": {"type": ["object", "null"], "description": "Shadow-only age diagnostic from observation_provenance; never feeds pacing or dispatch decisions."},
+        "last_ok": {"$ref": "#/$defs/meter"}
+      }
+    },
+    "statuslineMeter": {"$ref": "#/$defs/savedMeterRecord", "properties": {"source": {"const": "statusline"}}},
+    "savedMeterRecord": {
+      "type": "object",
+      "required": ["v", "source", "written_at", "observed_at", "session_id", "rate_limits"],
+      "properties": {
+        "v": {"const": 1},
+        "source": {"enum": ["statusline", "get_usage"]},
+        "written_at": {"type": "number"},
+        "observed_at": {"type": "number"},
+        "hook_receipt_at": {"type": "number", "description": "Wall-clock time (Unix epoch seconds) when the status line hook fired; always present for statusline writes."},
+        "observation_provenance": {"type": "string", "description": "How observed_at was determined: TranscriptMtimeProxy (session transcript mtime, capped at now) or HookReceiptTime (hook fired but no usable mtime)."},
+        "session_id": {"type": ["string", "null"]},
+        "rate_limits": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["used_percentage"],
+            "properties": {
+              "used_percentage": {"type": ["number", "string"]},
+              "resets_at": {"type": ["number", "string"]}
+            }
+          }
+        },
+        "cc_version": {"type": "string"}
+      }
+    }
+  }
+}

@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "role": "peer",
+  "integrations": {"t3": {"enabled": false}},
+  "codex_t3": null,
+  "thread_identity": {
+    "roster_path": ""
+  },
+  "roots": {
+    "references": []
+  },
+  "modules": {
+    "usage_advisory": {
+      "enabled": false,
+      "status_path": "",
+      "state_root": "",
+      "warning_percent": 90,
+      "stale_seconds": 600,
+      "cooldown_seconds": 3600
+    },
+    "compaction_log": {
+      "enabled": false,
+      "state_root": "",
+      "models": [],
+      "keep_rows": 200,
+      "idle_diagnostic": false
+    },
+    "clear_wake": {
+      "enabled": false,
+      "reminder": "verify-checkpoint"
+    },
+    "compact_nudge": {
+      "enabled": false,
+      "threshold_tokens": 150000,
+      "cooldown_seconds": 600,
+      "state_root": ""
+    },
+    "lesson_prompt_inject": {
+      "enabled": false,
+      "skill_dir": "",
+      "coach_path": ""
+    },
+    "post_followups": {
+      "enabled": false,
+      "success_tools": [],
+      "memory_root": ""
+    },
+    "ps_reply_check": {
+      "enabled": false,
+      "target_shell": "none"
+    },
+    "guard_commands": {
+      "enabled": false,
+      "on_error": "ask",
+      "coach_decision": "ask",
+      "rules": []
+    },
+    "guard_protected_branches": {
+      "enabled": false,
+      "on_error": "ask",
+      "branches": [],
+      "tools": [
+        "Bash",
+        "PowerShell"
+      ],
+      "action": "deny",
+      "message": "",
+      "unqualified_push": "ask"
+    },
+    "guard_paths": {
+      "enabled": false,
+      "on_error": "ask",
+      "rules": []
+    },
+    "auto_clear": {
+      "enabled": false,
+      "trigger": "ladder",
+      "state_root": "",
+      "bookmark_path": "",
+      "handoff_path": "",
+      "soft_compactions": 3,
+      "cap_compactions": 4,
+      "force_compactions": 6,
+      "token_limit": 0,
+      "compact_token_limit": 0,
+      "compact_mode": "off",
+      "compact_schedule": null,
+      "post_compact_clear_cached_tokens": 0,
+      "soft_token_pct": 90,
+      "force_token_pct": 100,
+      "metric_path": "",
+      "metric_field": "",
+      "reset_mode": "prompt",
+      "t3_thread_id": "",
+      "t3_source_conversation_id": "",
+      "t3_state_path": "",
+      "clear_safety_gate": false,
+      "gate_queue_path": "",
+      "clear_defer_max_s": 0
+    },
+    "auto_restore": {
+      "enabled": false,
+      "state_root": "",
+      "bookmark_path": "",
+      "handoff_path": "",
+      "notes_path": "",
+      "status_path": "",
+      "only_thread_id": "",
+      "restore_on_preinvocation": false,
+      "mask_repeated_observations": false,
+      "mask_oversized_observations": false,
+      "mask_stale_observations": false,
+      "observation_max_bytes": 512,
+      "observation_max_lines": 8,
+      "observation_keep_recent": 2,
+      "max_context_chars": 10000
+    },
+    "handoff_snapshot": {
+      "enabled": false,
+      "handoff_path": "",
+      "state_root": "",
+      "max_bytes": 4096,
+      "excerpt_chars": 1500,
+      "manual_handoff": "preserve",
+      "workspace_state": true,
+      "verification_receipts_dir": "",
+      "dispatch_ledger_path": "",
+      "dispatch_ledger_max_items": 8
+    }
+  },
+  "limits": {
+    "input_bytes": 1048576,
+    "output_bytes": 16384,
+    "reference_bytes": 65536,
+    "state_bytes": 65536,
+    "history_rows": 200,
+    "stale_seconds": 600,
+    "timer_seconds": 600,
+    "stop_retries": 1,
+    "timeout_seconds": 5,
+    "codex_sqlite_busy_ms": 500,
+    "codex_sqlite_deadline_ms": 1000,
+    "t3_state_busy_ms": 500,
+    "t3_state_deadline_ms": 1000,
+    "codex_rollout_header_bytes": 131072,
+    "codex_rollout_tail_bytes": 524288,
+    "codex_handoff_max_lines": 20,
+    "codex_handoff_max_bytes": 8000,
+    "codex_bindings_min": 1,
+    "codex_bindings_max": 64,
+    "codex_path_max_chars": 4096,
+    "codex_pending_intent_stale_seconds": 900,
+    "verification_scan_files": 4096,
+    "verification_receipt_reads": 8,
+    "verification_receipt_bytes": 262144,
+    "dispatch_ledger_bytes": 1048576
+  }
+}

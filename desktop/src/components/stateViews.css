@@ -1,0 +1,170 @@
+/* Consistent Empty, Loading & Error States (Anti-AI-Slop Phase 4a: Item 33)
+ * Skeleton rows matching .fw-hairline-row geometry, actionable error banners
+ * (never raw JSON blobs), and concise emoji-free operational empty states.
+ */
+
+.fw-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fw-space-1, 4px);
+  width: 100%;
+}
+
+.fw-skeleton-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fw-space-3, 12px);
+  min-height: 36px;
+}
+
+.fw-skeleton-bar {
+  display: block;
+  height: 12px;
+  border-radius: var(--fw-radius-sm, 4px);
+  background: var(--fw-surface-2, #171b22);
+  animation: fw-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.fw-skeleton-bar--primary {
+  width: 56%;
+}
+
+.fw-skeleton-bar--meta {
+  width: 72px;
+  flex-shrink: 0;
+}
+
+@keyframes fw-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.fw-error-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fw-space-2, 8px);
+  padding: var(--fw-space-3, 12px);
+  background: var(--fw-surface-1, #111419);
+  border: 1px solid var(--fw-bad, #f2686b);
+  border-radius: var(--fw-radius-md, 8px);
+  color: var(--fw-text-primary, #e6ebf5);
+  font-family: var(--fw-font-sans, Inter, "Segoe UI", system-ui, -apple-system, sans-serif);
+}
+
+.fw-error-banner-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fw-space-2, 8px);
+}
+
+.fw-error-banner-icon {
+  color: var(--fw-bad, #f2686b);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.fw-error-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fw-space-1, 4px);
+  min-width: 0;
+}
+
+.fw-error-banner-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fw-text-primary, #e6ebf5);
+}
+
+.fw-error-banner-message {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fw-text-secondary, #a8b2c3);
+}
+
+.fw-error-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--fw-space-2, 8px);
+}
+
+.fw-state-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--fw-space-1, 4px) var(--fw-space-3, 12px);
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: var(--fw-radius-sm, 4px);
+  background: var(--fw-surface-2, #171b22);
+  color: var(--fw-text-primary, #e6ebf5);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--fw-transition-fast, 100ms cubic-bezier(0.2, 0, 0, 1));
+}
+
+.fw-state-btn:hover {
+  background: var(--fw-surface-hover, #1e232c);
+}
+
+.fw-state-btn--primary {
+  border-color: var(--fw-accent, #5aa9ff);
+}
+
+.fw-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--fw-space-2, 8px);
+  padding: var(--fw-space-4, 16px);
+  background: var(--fw-surface-1, #111419);
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: var(--fw-radius-md, 8px);
+  color: var(--fw-text-primary, #e6ebf5);
+  font-family: var(--fw-font-sans, Inter, "Segoe UI", system-ui, -apple-system, sans-serif);
+}
+
+.fw-empty-state-head {
+  display: flex;
+  align-items: center;
+  gap: var(--fw-space-2, 8px);
+}
+
+.fw-empty-state-icon {
+  color: var(--fw-text-muted, #7c8698);
+  flex-shrink: 0;
+}
+
+.fw-empty-state-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fw-text-primary, #e6ebf5);
+}
+
+.fw-empty-state-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fw-text-muted, #7c8698);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fw-skeleton-bar {
+    animation: none !important;
+    opacity: 0.7;
+  }
+
+  .fw-state-btn {
+    transition-duration: 0.01ms !important;
+  }
+}

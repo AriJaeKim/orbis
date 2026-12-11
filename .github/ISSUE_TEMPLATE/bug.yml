@@ -1,0 +1,55 @@
+name: Bug report
+description: Report something in Fleet Watch that does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here: use the private advisory link instead (see SECURITY.md).
+        Remove transcripts, tokens, ntfy topics, `config.json` contents, user names and identifying paths from
+        everything you paste below.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest clean steps that show the problem.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Fleet Watch version or commit
+      description: The contents of VERSION, or the commit SHA of your checkout.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and Python version
+      placeholder: e.g. Windows 11, Python 3.12.4
+    validations:
+      required: true
+  - type: dropdown
+    id: install-mode
+    attributes:
+      label: Install mode
+      options:
+        - Source checkout (Cargo build)
+        - Windows build
+        - Not installed (running from a checkout)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs
+      description: Relevant output with personal data removed.
+      render: text

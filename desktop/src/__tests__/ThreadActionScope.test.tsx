@@ -1,0 +1,169 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ThreadChange } from "../daemonApi";
+import { LONG_PRESS_MS, LONG_PRESS_MOVE_THRESHOLD_PX } from "../ThreadActionScope";
+import { ThreadsWorkspaceDrawer } from "../ThreadsWorkspace";
+import { fromDaemonThreads, type ThreadFilter } from "../threadsWorkspaceModel";
+
+const older = {
+  id: "older-thread", title: "Older", provider: "codex", model: "test",
+  updated_at: "2026-12-01T00:00:00Z",
+};
+const newer = { ...older, id: "newer-thread", title: "Newer", updated_at: "2026-12-02T00:00:00Z" };
+
+function pointer(target: Window | Element, name: string, x = 0, y = 0) {
+  const event = new MouseEvent(name, { button: 0, clientX: x, clientY: y, bubbles: true });
+  Object.defineProperties(event, {
+    pointerId: { value: 1 }, pointerType: { value: "touch" }, isPrimary: { value: true },
+  });
+  fireEvent(target, event);
+}
+
+function setup() {
+  const change = vi.fn();
+  const select = vi.fn();
+  function TestDrawer() {
+    const [records, setRecords] = useState([newer, older]);
+    const [filter, setFilter] = useState<ThreadFilter>("all");
+    return <ThreadsWorkspaceDrawer
+      threads={fromDaemonThreads(records)} selectedThreadId={null} nowEpochS={1_799_000_000}
+      onSelectThread={select} onCreateThread={() => undefined} filter={filter} onFilterChange={setFilter}
+      onChangeThread={async (id: string, action: ThreadChange) => {
+        change(id, action);
+        setRecords((previous) => action.type === "delete"
+          ? previous.filter((item) => item.id !== id)
+          : previous.map((item) => item.id === id ? { ...item, ...action.patch } : item));
+      }}
+    />;
+  }
+  const view = render(<TestDrawer />);
+  const row = (id = older.id) => view.container.querySelector<HTMLButtonElement>(`[data-thread-id="${id}"]`)!;
+  return {
+    change, select, row,
+    order: () => Array.from(view.container.querySelectorAll<HTMLElement>("[data-thread-id]"), (el) => el.dataset.threadId),
+    open: () => fireEvent.contextMenu(row(), { button: 2 }),
+  };
+}
+
+describe("thread context actions", () => {
+  beforeEach(() => {
+    // JSDOM omits the native dialog methods. Production uses the browser's top layer.
+    vi.stubGlobal("TextEncoder", TextEncoder);
+    Object.defineProperties(HTMLDialogElement.prototype, {
+      showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
+      close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; } },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+    Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+  });
+
+  it("opens after the hold threshold and ignores the resulting row click", () => {
+    vi.useFakeTimers();
+    const { row, select } = setup();
+    pointer(row(), "pointerdown");
+    act(() => vi.advanceTimersByTime(LONG_PRESS_MS - 1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByRole("dialog", { name: "Thread actions" })).toBeTruthy();
+    pointer(window, "pointerup");
+    fireEvent.click(row(), { detail: 1 });
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it.each(["scroll", "pointermove", "pointerup", "pointercancel"])("cancels the hold on %s", (eventName) => {
+    vi.useFakeTimers();
+    const { row, select } = setup();
+    pointer(row(), "pointerdown");
+    if (eventName === "scroll") fireEvent.scroll(row().parentElement!);
+    else pointer(window, eventName, LONG_PRESS_MOVE_THRESHOLD_PX + 1);
+    act(() => vi.advanceTimersByTime(LONG_PRESS_MS));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(row());
+    expect(select).toHaveBeenCalledWith(older.id);
+  });
+
+  it("opens immediately on desktop right-click and edits the title inline", async () => {
+    const { open, change, row } = setup();
+    open();
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("Rename"));
+    fireEvent.change(screen.getByRole("textbox", { name: "Thread title" }), { target: { value: " New name " } });
+    await act(async () => { fireEvent.click(screen.getByText("Save")); });
+    expect(change).toHaveBeenCalledWith(older.id, { type: "update", patch: { title: "New name" } });
+    expect(row().textContent).toContain("New name");
+  });
+
+  it("pins the older thread to the top and restores recency order after unpinning", async () => {
+    const { open, change, order } = setup();
+    expect(order()).toEqual([newer.id, older.id]);
+    open();
+    await act(async () => { fireEvent.click(screen.getByText("Pin")); });
+    expect(change).toHaveBeenLastCalledWith(older.id, { type: "update", patch: { pinned: true } });
+    expect(order()).toEqual([older.id, newer.id]);
+    open();
+    await act(async () => { fireEvent.click(screen.getByText("Unpin")); });
+    expect(change).toHaveBeenLastCalledWith(older.id, { type: "update", patch: { pinned: false } });
+    expect(order()).toEqual([newer.id, older.id]);
+  });
+
+  it("marks and clears a favorite", async () => {
+    const { open, change, row } = setup();
+    open();
+    await act(async () => { fireEvent.click(screen.getByText("Star")); });
+    expect(change).toHaveBeenLastCalledWith(older.id, { type: "update", patch: { starred: true } });
+    expect(row().textContent).toContain("Starred");
+    open();
+    await act(async () => { fireEvent.click(screen.getByText("Unstar")); });
+    expect(change).toHaveBeenLastCalledWith(older.id, { type: "update", patch: { starred: false } });
+    expect(row().textContent).not.toContain("Starred");
+  });
+
+  it("moves a thread to Archived and unarchives it", async () => {
+    const { open, change, order } = setup();
+    open();
+    await act(async () => { fireEvent.click(screen.getByText("Archive")); });
+    expect(change).toHaveBeenLastCalledWith(older.id, { type: "update", patch: { archived: true } });
+    expect(order()).toEqual([newer.id]);
+    fireEvent.click(screen.getByText("Archived"));
+    expect(order()).toEqual([older.id]);
+    open();
+    await act(async () => { fireEvent.click(screen.getByText("Unarchive")); });
+    expect(change).toHaveBeenLastCalledWith(older.id, { type: "update", patch: { archived: false } });
+    expect(order()).toEqual([]);
+  });
+
+  it("copies the exact thread ID and displays a toast", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const { open, change } = setup();
+      open();
+      await act(async () => { fireEvent.click(screen.getByText("Copy Thread ID")); });
+      expect(writeText).toHaveBeenCalledWith(older.id);
+      expect(screen.getByText("Thread ID copied")).toBeTruthy();
+      expect(change).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("requires explicit confirmation before permanent deletion", async () => {
+    const { open, change, order } = setup();
+    open();
+    fireEvent.click(screen.getByText("Delete"));
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Delete"));
+    await act(async () => { fireEvent.click(screen.getByText("Delete permanently")); });
+    expect(change).toHaveBeenCalledExactlyOnceWith(older.id, { type: "delete" });
+    expect(order()).toEqual([newer.id]);
+  });
+});

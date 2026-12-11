@@ -1,0 +1,651 @@
+"""Unit tests for tools/rust_live_doctor.py.
+
+    python -I -X utf8 -m unittest tests/test_rust_live_doctor.py
+"""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import rust_live_doctor as doctor  # noqa: E402
+
+
+def _write_file(path: Path, data: bytes | str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, bytes):
+        path.write_bytes(data)
+    else:
+        path.write_text(data, encoding="utf-8", newline="\n")
+    return path
+
+
+def _make_healthy_env(
+    root: Path,
+    *,
+    use_exe: bool = False,
+    mcp_key: str = "fleet-watch",
+) -> tuple[Path, Path]:
+    home = root / "home"
+    install_dir = root / "bin"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    suffix = ".exe" if use_exe else ""
+
+    for name in doctor.REQUIRED_BINARIES:
+        bin_path = _write_file(install_dir / f"{name}{suffix}", b"#!/bin/sh\necho ok\n")
+        if os.name != "nt":
+            os.chmod(bin_path, 0o755)
+
+    settings = {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{install_dir / ('fw-hook-shim' + suffix)} pre-tool",
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{install_dir / ('fw-hook-shim' + suffix)} stop",
+                        }
+                    ]
+                }
+            ],
+        }
+    }
+    _write_file(home / ".claude" / "settings.json", json.dumps(settings, indent=2))
+
+    claude_json = {
+        "mcpServers": {
+            mcp_key: {
+                "command": str(install_dir / f"fw-mcp{suffix}"),
+                "args": ["--stdio"],
+            }
+        }
+    }
+    _write_file(home / ".claude.json", json.dumps(claude_json, indent=2))
+    return home, install_dir
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = doctor.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+READY_OK_BODY = json.dumps(
+    {"schema_version": 1, "ready": True, "ready_reason": "fresh", "snapshot_age_s": 1.5}
+).encode("utf-8")
+
+
+class _ReadyServer:
+    def __init__(
+        self,
+        status_code: int = 200,
+        body: bytes = b'{"schema_version":1,"ready":true}',
+        *,
+        location: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.body = body
+        self.paths_seen: list[str] = []
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                parent.paths_seen.append(self.path)
+                self.send_response(parent.status_code)
+                if location is not None:
+                    self.send_header("Location", location)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(parent.body)))
+                self.end_headers()
+                self.wfile.write(parent.body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _ReadyServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
+
+
+class RustLiveDoctorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="fw-rust-doc-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_healthy_pass_bare_and_exe_and_deterministic_json(self) -> None:
+        for use_exe in (False, True):
+            sub = self.tmp / ("exe" if use_exe else "bare")
+            home, install_dir = _make_healthy_env(sub, use_exe=use_exe, mcp_key="cuw")
+            code1, out1, err1 = _run_cli(
+                ["--home", str(home), "--install-dir", str(install_dir), "--json"]
+            )
+            code2, out2, err2 = _run_cli(
+                ["--home", str(home), "--install-dir", str(install_dir), "--json"]
+            )
+            self.assertEqual(code1, 0, out1 + err1)
+            self.assertEqual(code2, 0)
+            self.assertEqual(out1, out2, "JSON output must be byte-for-byte deterministic")
+            self.assertEqual(err1, "")
+            data = json.loads(out1)
+            self.assertEqual(data["overall"], "pass")
+            self.assertEqual(data["checks"]["binaries"]["status"], "pass")
+            self.assertEqual(data["checks"]["claude_hooks"]["rust_hook_count"], 2)
+            self.assertEqual(data["checks"]["claude_hooks"]["legacy_python_hook_count"], 0)
+            self.assertEqual(data["checks"]["claude_mcp"]["rust_mcp_count"], 1)
+            self.assertEqual(data["checks"]["manifest"]["status"], "skipped")
+            self.assertEqual(data["checks"]["daemon_probe"]["status"], "skipped")
+
+        # Human summary mode
+        home, install_dir = _make_healthy_env(self.tmp / "human")
+        code, out, err = _run_cli(["--home", str(home), "--install-dir", str(install_dir)])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("PASS", out)
+        self.assertIn("[PASS] binaries (4/4 ok)", out)
+        self.assertIn("[SKIPPED] daemon_probe", out)
+
+    def test_binaries_failures(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "missing-bin")
+        (install_dir / "fw-mcp").unlink()
+        report, code = doctor.run_doctor(home=home, install_dir=install_dir)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["checks"]["binaries"]["status"], "fail")
+        self.assertEqual(report["checks"]["binaries"]["binaries"]["fw-mcp"]["reason"], "missing")
+
+        # Empty binary
+        home2, install_dir2 = _make_healthy_env(self.tmp / "empty-bin")
+        (install_dir2 / "fw-daemon").write_bytes(b"")
+        report2, code2 = doctor.run_doctor(home=home2, install_dir=install_dir2)
+        self.assertEqual(code2, 1)
+        self.assertEqual(
+            report2["checks"]["binaries"]["binaries"]["fw-daemon"]["reason"], "empty_file"
+        )
+
+        # Missing install dir
+        report3, code3 = doctor.run_doctor(home=home2, install_dir=self.tmp / "does-not-exist")
+        self.assertEqual(code3, 1)
+        self.assertEqual(report3["checks"]["binaries"]["reason"], "install_dir_missing")
+
+        # Non-executable binary
+        home4, install_dir4 = _make_healthy_env(self.tmp / "noexec-bin")
+        with mock.patch("os.access", return_value=False):
+            report4, code4 = doctor.run_doctor(home=home4, install_dir=install_dir4)
+        self.assertEqual(code4, 1)
+        self.assertEqual(
+            report4["checks"]["binaries"]["binaries"]["fleet-watch"]["reason"], "not_executable"
+        )
+
+    def test_claude_hooks_legacy_and_corrupt(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "legacy-hook")
+        settings = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "hooks": [
+                            {"type": "command", "command": "fw-hook-shim pre-tool"},
+                            {"type": "command", "command": "python3 /opt/fw/usage_hook.py"},
+                        ]
+                    }
+                ]
+            }
+        }
+        _write_file(home / ".claude" / "settings.json", json.dumps(settings))
+        report, code = doctor.run_doctor(home=home, install_dir=install_dir)
+        self.assertEqual(code, 1)
+        hooks = report["checks"]["claude_hooks"]
+        self.assertEqual(hooks["status"], "fail")
+        self.assertEqual(hooks["reason"], "legacy_python_hooks_present")
+        self.assertEqual(hooks["rust_hook_count"], 1)
+        self.assertEqual(hooks["legacy_python_hook_count"], 1)
+
+        # Corrupt JSON
+        _write_file(home / ".claude" / "settings.json", "{not-json")
+        report_bad, code_bad = doctor.run_doctor(home=home, install_dir=install_dir)
+        self.assertEqual(code_bad, 1)
+        self.assertTrue(report_bad["checks"]["claude_hooks"]["reason"].startswith("invalid_json"))
+
+        # Missing file
+        (home / ".claude" / "settings.json").unlink()
+        report_miss, code_miss = doctor.run_doctor(home=home, install_dir=install_dir)
+        self.assertEqual(code_miss, 1)
+        self.assertEqual(report_miss["checks"]["claude_hooks"]["reason"], "missing")
+
+    def test_claude_mcp_legacy_missing_and_corrupt(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "legacy-mcp")
+        _write_file(
+            home / ".claude.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "cuw": {
+                            "command": "python",
+                            "args": ["usage-ledger/scripts/collab_mcp.py"],
+                        }
+                    }
+                }
+            ),
+        )
+        report, code = doctor.run_doctor(home=home, install_dir=install_dir)
+        self.assertEqual(code, 1)
+        mcp = report["checks"]["claude_mcp"]
+        self.assertEqual(mcp["status"], "fail")
+        self.assertEqual(mcp["reason"], "legacy_python_mcp_entry")
+        self.assertEqual(mcp["legacy_python_mcp_count"], 1)
+
+        # Missing fleet-watch/cuw entry
+        _write_file(
+            home / ".claude.json",
+            json.dumps({"mcpServers": {"other-tool": {"command": "other-bin"}}}),
+        )
+        report2, code2 = doctor.run_doctor(home=home, install_dir=install_dir)
+        self.assertEqual(code2, 1)
+        self.assertEqual(report2["checks"]["claude_mcp"]["reason"], "no_fleet_watch_mcp_entry")
+
+        # Corrupt JSON
+        _write_file(home / ".claude.json", "[1, 2, 3]")
+        report3, code3 = doctor.run_doctor(home=home, install_dir=install_dir)
+        self.assertEqual(code3, 1)
+        self.assertIn("invalid_schema", report3["checks"]["claude_mcp"]["reason"])
+
+    def test_manifest_verification_list_and_dict_and_failures(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "manifest-ok")
+        b1 = _write_file(self.tmp / "manifest-ok" / "bk" / "settings.bak", b'{"hooks":{}}\n')
+        b2 = _write_file(self.tmp / "manifest-ok" / "bk" / "claude.bak", b'{"mcpServers":{}}\n')
+        h1 = hashlib.sha256(b1.read_bytes()).hexdigest()
+        h2 = hashlib.sha256(b2.read_bytes()).hexdigest()
+
+        # List schema
+        manifest_list = _write_file(
+            self.tmp / "manifest-ok" / "rollback.json",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": [
+                        {"backup_path": "bk/settings.bak", "sha256": h1},
+                        {"backup_path": str(b2), "sha256": h2.upper()},
+                    ],
+                }
+            ),
+        )
+        report, code = doctor.run_doctor(home=home, install_dir=install_dir, manifest=manifest_list)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["checks"]["manifest"]["status"], "pass")
+        self.assertEqual(report["checks"]["manifest"]["verified_count"], 2)
+
+        # Dict schema
+        manifest_dict = _write_file(
+            self.tmp / "manifest-ok" / "rollback_dict.json",
+            json.dumps(
+                {
+                    "files": {
+                        "bk/settings.bak": h1,
+                        "bk/claude.bak": {"sha256": h2},
+                    }
+                }
+            ),
+        )
+        report_d, code_d = doctor.run_doctor(
+            home=home, install_dir=install_dir, manifest=manifest_dict
+        )
+        self.assertEqual(code_d, 0)
+        self.assertEqual(report_d["checks"]["manifest"]["status"], "pass")
+
+        # Tampered backup file -> sha256_mismatch
+        b1.write_bytes(b"tampered")
+        report_bad, code_bad = doctor.run_doctor(
+            home=home, install_dir=install_dir, manifest=manifest_list
+        )
+        self.assertEqual(code_bad, 1)
+        self.assertEqual(report_bad["checks"]["manifest"]["status"], "fail")
+        reasons = {e["path"]: e["reason"] for e in report_bad["checks"]["manifest"]["entries"]}
+        self.assertEqual(reasons["bk/settings.bak"], "sha256_mismatch")
+
+        # Missing backup file
+        b1.unlink()
+        report_miss, code_miss = doctor.run_doctor(
+            home=home, install_dir=install_dir, manifest=manifest_list
+        )
+        self.assertEqual(code_miss, 1)
+        reasons_m = {e["path"]: e["reason"] for e in report_miss["checks"]["manifest"]["entries"]}
+        self.assertEqual(reasons_m["bk/settings.bak"], "missing_backup_file")
+
+        # Invalid schema (bad hex)
+        bad_schema = _write_file(
+            self.tmp / "manifest-ok" / "bad_schema.json",
+            json.dumps({"files": [{"backup_path": "bk/claude.bak", "sha256": "not-hex"}]}),
+        )
+        report_s, code_s = doctor.run_doctor(home=home, install_dir=install_dir, manifest=bad_schema)
+        self.assertEqual(code_s, 1)
+        self.assertIn("invalid_schema", report_s["checks"]["manifest"]["reason"])
+
+        # Missing manifest file
+        report_nf, code_nf = doctor.run_doctor(
+            home=home, install_dir=install_dir, manifest=self.tmp / "no-such-manifest.json"
+        )
+        self.assertEqual(code_nf, 1)
+        self.assertEqual(report_nf["checks"]["manifest"]["reason"], "missing")
+
+    def test_daemon_probe_loopback_pass_and_fail(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "probe-ok")
+        with _ReadyServer(200, READY_OK_BODY) as srv:
+            # Passing URL directly to --probe-daemon
+            code, out, err = _run_cli(
+                [
+                    "--home",
+                    str(home),
+                    "--install-dir",
+                    str(install_dir),
+                    "--probe-daemon",
+                    srv.url,
+                    "--json",
+                ]
+            )
+            self.assertEqual(code, 0, out + err)
+            data = json.loads(out)
+            self.assertEqual(data["checks"]["daemon_probe"]["status"], "pass")
+            self.assertEqual(data["checks"]["daemon_probe"]["http_status"], 200)
+            self.assertEqual(srv.paths_seen, ["/v1/ready"])
+
+            # Passing --probe-daemon with --daemon-url
+            code2, out2, _ = _run_cli(
+                [
+                    "--home",
+                    str(home),
+                    "--install-dir",
+                    str(install_dir),
+                    "--daemon-url",
+                    srv.url,
+                    "--probe-daemon",
+                    "--json",
+                ]
+            )
+            self.assertEqual(code2, 0)
+            self.assertEqual(json.loads(out2)["checks"]["daemon_probe"]["status"], "pass")
+
+        # Non-200 response -> FAIL (exit 1)
+        with _ReadyServer(503, b'{"status":"starting"}') as srv503:
+            code3, out3, _ = _run_cli(
+                [
+                    "--home",
+                    str(home),
+                    "--install-dir",
+                    str(install_dir),
+                    "--probe-daemon",
+                    srv503.url,
+                    "--json",
+                ]
+            )
+            self.assertEqual(code3, 1)
+            data3 = json.loads(out3)
+            self.assertEqual(data3["checks"]["daemon_probe"]["status"], "fail")
+            self.assertEqual(data3["checks"]["daemon_probe"]["http_status"], 503)
+
+    def test_daemon_probe_blocks_redirect_without_leaking_token(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "probe-redirect")
+        token = "sk-ant-secret123"
+        metadata_host = "169.254.169.254"
+        location = f"http://{metadata_host}/latest/meta-data?token={token}"
+        connect = socket.create_connection
+
+        with _ReadyServer(302, b"", location=location) as srv:
+            def connect_to_server(address, *args, **kwargs):
+                self.assertEqual(address, ("127.0.0.1", srv.port))
+                return connect(address, *args, **kwargs)
+
+            with mock.patch("socket.create_connection", side_effect=connect_to_server):
+                code, out, _ = _run_cli(
+                    ["--home", str(home), "--install-dir", str(install_dir),
+                     "--probe-daemon", srv.url, "--json"]
+                )
+
+            self.assertEqual(srv.paths_seen, ["/v1/ready"])
+
+        self.assertNotIn(token, out)
+        self.assertEqual(code, 1)
+        probe = json.loads(out)["checks"]["daemon_probe"]
+        self.assertEqual(probe["status"], "fail")
+        self.assertEqual(probe["http_status"], 302)
+
+    def _probe(self, status_code: int, body: bytes) -> dict:
+        with _ReadyServer(status_code, body) as srv:
+            return doctor.check_daemon_probe(srv.url, timeout_s=doctor.MAX_DAEMON_TIMEOUT_S)
+
+    def test_readiness_supported_ready_true_passes(self) -> None:
+        probe = self._probe(200, READY_OK_BODY)
+        self.assertEqual(probe["status"], "pass")
+        self.assertIsNone(probe["reason"])
+        self.assertNotIn("failure_kind", probe)
+
+    def test_readiness_bad_payloads_fail_as_payload_errors(self) -> None:
+        over = json.dumps(
+            {"schema_version": 1, "ready": True, "pad": "x" * doctor.MAX_PROBE_BODY_BYTES}
+        ).encode("utf-8")
+        cases = {
+            "html": (b"<html><body>ok</body></html>", "readiness_body_not_json"),
+            "ready_false": (b'{"schema_version":1,"ready":false}', "readiness_not_ready"),
+            "ready_truthy_non_bool": (b'{"schema_version":1,"ready":1}', "readiness_not_ready"),
+            "ready_missing": (b'{"schema_version":1}', "readiness_not_ready"),
+            "schema_unsupported": (b'{"schema_version":2,"ready":true}', "readiness_schema_version_unsupported"),
+            "schema_missing": (b'{"ready":true}', "readiness_schema_version_unsupported"),
+            "schema_bool": (b'{"schema_version":true,"ready":true}', "readiness_schema_version_unsupported"),
+            "schema_string": (b'{"schema_version":"1","ready":true}', "readiness_schema_version_unsupported"),
+            "malformed": (b'{"schema_version":1,"ready":tru', "readiness_body_not_json"),
+            "duplicate_key": (b'{"schema_version":1,"ready":false,"ready":true}', "readiness_body_not_json"),
+            "nan_constant": (b'{"schema_version":NaN,"ready":true}', "readiness_body_not_json"),
+            "not_object": (b"[true]", "readiness_body_not_object"),
+            "not_utf8": (b'{"schema_version":1,"ready":true,"x":"\xff"}', "readiness_body_not_utf8"),
+            "oversized": (over, "readiness_body_too_large"),
+        }
+        for name, (body, reason) in cases.items():
+            with self.subTest(case=name):
+                probe = self._probe(200, body)
+                self.assertEqual(probe["status"], "fail")
+                self.assertEqual(probe["http_status"], 200)
+                self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_READINESS_PAYLOAD)
+                self.assertTrue(probe["reason"].startswith(reason), probe["reason"])
+                self.assertLessEqual(len(probe["body_excerpt"]), doctor.PROBE_EXCERPT_CHARS)
+
+    def test_readiness_body_exactly_at_ceiling_is_not_oversized(self) -> None:
+        prefix = b'{"schema_version":1,"ready":true,"pad":"'
+        suffix = b'"}'
+        body = prefix + b"x" * (doctor.MAX_PROBE_BODY_BYTES - len(prefix) - len(suffix)) + suffix
+        self.assertEqual(len(body), doctor.MAX_PROBE_BODY_BYTES)
+        self.assertEqual(self._probe(200, body)["status"], "pass")
+
+    def test_readiness_http_401_and_503_stay_http_status_failures(self) -> None:
+        for code, body in (
+            (401, b'{"schema_version":1,"error":{"code":"unauthorized"}}'),
+            (503, b'{"schema_version":1,"ready":false,"ready_reason":"stale"}'),
+            (503, b'{"schema_version":1,"ready":true}'),
+        ):
+            with self.subTest(code=code, body=body):
+                probe = self._probe(code, body)
+                self.assertEqual(probe["status"], "fail")
+                self.assertEqual(probe["http_status"], code)
+                self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_HTTP_STATUS)
+                self.assertEqual(probe["reason"], f"http_error_{code}")
+
+    def test_readiness_payload_failure_visible_in_cli_and_excerpt_redacted(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "probe-payload")
+        secret = "sk-ant-payloadsecret123"
+        body = f"<html>Bearer {secret}</html>".encode("utf-8")
+        with _ReadyServer(200, body) as srv:
+            code, out, _ = _run_cli(
+                ["--home", str(home), "--install-dir", str(install_dir),
+                 "--probe-daemon", srv.url, "--json"]
+            )
+            _, human, _ = _run_cli(
+                ["--home", str(home), "--install-dir", str(install_dir),
+                 "--probe-daemon", srv.url]
+            )
+        self.assertEqual(code, 1)
+        probe = json.loads(out)["checks"]["daemon_probe"]
+        self.assertEqual(probe["failure_kind"], doctor.PROBE_FAILURE_READINESS_PAYLOAD)
+        self.assertEqual(probe["reason"], "readiness_body_not_json")
+        self.assertNotIn(secret, out)
+        self.assertNotIn(secret, human)
+        self.assertIn("readiness_body_not_json", human)
+
+    def test_loopback_only_enforcement_rejects_non_loopback_with_exit_2(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "loopback")
+        for ok_url in (
+            "http://127.0.0.1:8787",
+            "http://localhost:8787/ignored",
+            "https://[::1]:8787",
+        ):
+            self.assertTrue(doctor.validate_loopback_daemon_url(ok_url).endswith("/v1/ready"))
+
+        bad_urls = (
+            "https://example.com:8787",
+            "http://203.0.113.8:8787",
+            "http://198.51.100.1:8787",
+            "http://0.0.0.0:8787",
+            "http://127.0.0.2:8787",
+            "file:///etc/hosts",
+            "http://user:pass@127.0.0.1:8787",
+            "http://127.0.0.1:0",
+        )
+        for bad in bad_urls:
+            with self.subTest(url=bad):
+                code, out, _ = _run_cli(
+                    [
+                        "--home",
+                        str(home),
+                        "--install-dir",
+                        str(install_dir),
+                        "--probe-daemon",
+                        bad,
+                        "--json",
+                    ]
+                )
+                self.assertEqual(code, 2, f"expected exit 2 for {bad}, got {code}: {out}")
+                self.assertEqual(json.loads(out)["overall"], "error")
+
+        # Invalid timeout (> 2.0 or <= 0)
+        for bad_timeout in ("0", "-1", "2.5"):
+            code, _, _ = _run_cli(
+                [
+                    "--home",
+                    str(home),
+                    "--install-dir",
+                    str(install_dir),
+                    "--probe-daemon",
+                    "http://127.0.0.1:8787",
+                    "--daemon-timeout",
+                    bad_timeout,
+                    "--json",
+                ]
+            )
+            self.assertEqual(code, 2)
+
+    def test_secret_redaction_never_leaks_tokens_or_authorization_or_api_key(self) -> None:
+        home, install_dir = _make_healthy_env(self.tmp / "redact")
+        bearer_val = "tok_" + "A1b2C3d4E5f6G7h8"
+        api_key_val = "key_" + "Z9y8X7w6V5u4T3s2"
+        auth_val = "hdr_" + "M1n2O3p4Q5r6S7t8"
+
+        # Put secrets in a legacy python hook command and in daemon /v1/ready body
+        _write_file(
+            home / ".claude" / "settings.json",
+            json.dumps(
+                {
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "hooks": [
+                                    {"type": "command", "command": "fw-hook-shim pre"},
+                                    {
+                                        "type": "command",
+                                        "command": (
+                                            f"python3 hook.py --header 'Authorization: Bearer {bearer_val}' "
+                                            f"api_key={api_key_val}"
+                                        ),
+                                    },
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ),
+        )
+
+        body = json.dumps(
+            {
+                "ready": True,
+                "Authorization": f"Bearer {auth_val}",
+                "api_key": api_key_val,
+            }
+        ).encode("utf-8")
+
+        with _ReadyServer(200, body) as srv:
+            code, out_json, _ = _run_cli(
+                [
+                    "--home",
+                    str(home),
+                    "--install-dir",
+                    str(install_dir),
+                    "--probe-daemon",
+                    srv.url,
+                    "--json",
+                ]
+            )
+            self.assertEqual(code, 1)
+            for secret in (bearer_val, api_key_val, auth_val):
+                self.assertNotIn(secret, out_json)
+            self.assertIn(doctor.REDACTED, out_json)
+
+        # Direct redact_obj check for Authorization / api_key keys
+        sanitized = doctor.redact_obj(
+            {
+                "Authorization": f"Bearer {auth_val}",
+                "api_key": api_key_val,
+                "nested": {"X-Api-Key": api_key_val, "safe": "ok"},
+            }
+        )
+        self.assertEqual(sanitized["Authorization"], doctor.REDACTED)
+        self.assertEqual(sanitized["api_key"], doctor.REDACTED)
+        self.assertEqual(sanitized["nested"]["X-Api-Key"], doctor.REDACTED)
+        self.assertEqual(sanitized["nested"]["safe"], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

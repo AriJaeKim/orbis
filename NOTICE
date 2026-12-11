@@ -1,0 +1,21 @@
+Fleet Watch
+Copyright (c) 2026 AriJaeKim
+
+This project is licensed under the MIT License. See LICENSE for license terms.
+
+Third-Party Notices
+-------------------
+Core runtime (watcher, desktop UI, installer, MCP servers, hooks, and tooling):
+Fleet Watch's core runtime uses the Python standard library only (including
+Tkinter/Tcl/Tk provided by the Python installation) and bundles no third-party
+Python runtime dependencies.
+
+Optional Windows standalone distribution builds (tools/build_windows.py):
+Frozen Windows release packages bundle Python and the following build/runtime
+packages when constructed by maintainers:
+- PyInstaller (https://pyinstaller.org/)
+- Pillow (https://python-pillow.org/)
+- tzdata (https://github.com/python/tzdata)
+
+Original bundled visual assets:
+Bundled icons and documentation screenshots are original project assets.

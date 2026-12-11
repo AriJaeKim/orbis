@@ -1,0 +1,265 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    mem::{offset_of, size_of},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem as nt},
+    Win32::{
+        Foundation::*,
+        Storage::FileSystem::*,
+        System::{
+            IO::IO_STATUS_BLOCK, Registry::*, SystemInformation::GetTickCount64, Threading::*,
+        },
+    },
+};
+
+fn check(status: NTSTATUS) -> io::Result<()> {
+    if status == STATUS_DELETE_PENDING {
+        // The default translation can collapse this transient state into access denied.
+        Err(io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32))
+    } else if status < 0 {
+        Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ))
+    } else {
+        Ok(())
+    }
+}
+const RW: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+pub(super) fn root(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .share_mode(RW)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
+    let mut wide: Vec<_> = leaf.encode_utf16().collect();
+    let length = u16::try_from(wide.len() * 2).map_err(|_| unsafe_path())?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as _,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let (access, share, disp) = match mode {
+        Mode::Directory => (FILE_TRAVERSE, RW, nt::FILE_OPEN),
+        Mode::Probe => (0, RW | FILE_SHARE_DELETE, nt::FILE_OPEN),
+        Mode::Read => (FILE_READ_DATA, RW | FILE_SHARE_DELETE, nt::FILE_OPEN),
+        Mode::Rotate => (DELETE, RW, nt::FILE_OPEN),
+        Mode::Stage => (GENERIC_WRITE | DELETE, 0, nt::FILE_CREATE),
+        Mode::Legacy => (GENERIC_WRITE | DELETE, RW, nt::FILE_CREATE),
+        Mode::Append => (FILE_APPEND_DATA, RW, nt::FILE_OPEN_IF),
+        Mode::Sidecar => (GENERIC_READ | GENERIC_WRITE, RW, nt::FILE_OPEN_IF),
+        Mode::Cleanup => (FILE_READ_DATA | DELETE, FILE_SHARE_READ, nt::FILE_OPEN),
+    };
+    let mut handle = null_mut();
+    let mut ios = IO_STATUS_BLOCK::default();
+    let options = nt::FILE_SYNCHRONOUS_IO_NONALERT
+        | nt::FILE_OPEN_REPARSE_POINT
+        | if mode == Mode::Directory {
+            nt::FILE_DIRECTORY_FILE
+        } else {
+            nt::FILE_NON_DIRECTORY_FILE
+        };
+    // OBJECT_ATTRIBUTES and its UTF-16 buffer live until this synchronous call returns.
+    check(unsafe {
+        nt::NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            &attrs,
+            &mut ios,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share,
+            disp,
+            options,
+            null(),
+            0,
+        )
+    })?;
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+pub(super) fn id(file: &File, dir: bool) -> io::Result<(u64, u64)> {
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow);
+    if index == 0
+        || i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
+        || !dir
+            && (i.nNumberOfLinks != 1
+                || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK)
+    {
+        return Err(unsafe_path());
+    }
+    Ok((i.dwVolumeSerialNumber.into(), index))
+}
+pub(super) fn rename(parent: &File, _: &str, file: &File, dst: &str) -> io::Result<()> {
+    let name: Vec<_> = dst.encode_utf16().collect();
+    let offset = offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
+    let bytes = (offset + name.len() * 2).max(size_of::<nt::FILE_RENAME_INFORMATION>());
+    // usize storage provides the alignment of HANDLE in the variable-length NT record.
+    let mut record = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let raw = record.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+    unsafe {
+        (*raw).Anonymous.ReplaceIfExists = true;
+        (*raw).RootDirectory = parent.as_raw_handle();
+        (*raw).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            record.as_mut_ptr().cast::<u8>().add(offset).cast(),
+            name.len(),
+        );
+        check(nt::NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut IO_STATUS_BLOCK::default(),
+            raw.cast(),
+            bytes as _,
+            nt::FileRenameInformation,
+        ))
+    }
+}
+pub(super) fn remove(_: &File, _: &str, file: &File) -> io::Result<()> {
+    let disposition = nt::FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    check(unsafe {
+        nt::NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut IO_STATUS_BLOCK::default(),
+            (&disposition as *const nt::FILE_DISPOSITION_INFORMATION).cast(),
+            size_of_val(&disposition) as _,
+            nt::FileDispositionInformation,
+        )
+    })
+}
+pub(super) fn try_lock(file: &File) -> io::Result<()> {
+    if unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut Default::default(),
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+pub(super) fn host() -> Option<String> {
+    let mut guid = [0u16; 128];
+    let mut size = size_of_val(&guid) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows_sys::core::w!("SOFTWARE\\Microsoft\\Cryptography"),
+            windows_sys::core::w!("MachineGuid"),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            guid.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if code != 0 {
+        return None;
+    }
+    let guid = String::from_utf16(&guid[..guid.iter().position(|&c| c == 0)?]).ok()?;
+    let guid = guid.trim().to_lowercase();
+    if guid.is_empty() {
+        return None;
+    }
+    let hash = format!("{:x}", Sha256::digest(format!("usage-lock:{guid}")));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    let uptime = unsafe { GetTickCount64() } as f64 / 1000.;
+    if now < uptime {
+        return None;
+    }
+    Some(format!(
+        "Windows:{}:{}",
+        &hash[..32],
+        (now - uptime) as u64 / 10
+    ))
+}
+pub(super) fn local(dir: &File, _: &Path) -> bool {
+    let mut path = vec![0u16; 32768];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            dir.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as _,
+            VOLUME_NAME_DOS,
+        )
+    };
+    if n == 0 || n as usize >= path.len() {
+        return false;
+    }
+    let path_str = String::from_utf16_lossy(&path[..n as usize]);
+    if !path_str
+        .strip_prefix(r"\\?\")
+        .is_some_and(|tail| tail.as_bytes().get(1) == Some(&b':'))
+    {
+        return false;
+    }
+    let mut volume = vec![0u16; 32768];
+    unsafe {
+        GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume.len() as _) != 0
+            && GetDriveTypeW(volume.as_ptr()) == 3
+    }
+}
+/// FILETIME ticks (100 ns) per second, and seconds from 1601-01-01 to the UNIX epoch.
+const FILETIME_TICKS_PER_S: u64 = 10_000_000;
+const FILETIME_UNIX_EPOCH_S: u64 = 11_644_473_600;
+pub(super) fn start_time_s(pid: u32) -> Option<u64> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    let ok = unsafe {
+        let ok = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(process);
+        ok
+    };
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (ok && ticks != 0)
+        .then(|| (ticks / FILETIME_TICKS_PER_S).checked_sub(FILETIME_UNIX_EPOCH_S))
+        .flatten()
+        .filter(|&s| s > 0)
+}
+pub(super) fn dead(pid: u32) -> bool {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    let mut code = 0;
+    unsafe {
+        let ended = GetExitCodeProcess(process, &mut code) != 0 && code != 259;
+        CloseHandle(process);
+        ended
+    }
+}

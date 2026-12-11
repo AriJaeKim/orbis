@@ -1,0 +1,137 @@
+/* Compact side-chats and active subagents strip pinned above the OrchestratorPage composer. */
+
+.orch-sidechats-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px var(--orch-gutter, 16px);
+  background: var(--panel, #121826);
+  border-top: 1px solid var(--line, #243049);
+  min-width: 0;
+}
+
+.orch-sidechats-list {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.orch-sidechats-list::-webkit-scrollbar {
+  display: none;
+}
+
+.orch-sidechat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  max-width: 180px;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  color: var(--muted, #8b97ad);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.orch-sidechat-chip:hover {
+  color: var(--text, #e6ebf5);
+  border-color: var(--muted, #8b97ad);
+}
+
+.orch-sidechat-chip[aria-current="true"] {
+  color: var(--text, #e6ebf5);
+  border-color: var(--accent, #38d39f);
+  background: rgba(56, 211, 159, 0.12);
+}
+
+.orch-sidechat-chip:focus-visible,
+.orch-sidechats-inspect-btn:focus-visible {
+  outline: 2px solid var(--accent, #38d39f);
+  outline-offset: 2px;
+}
+
+.orch-sidechat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.orch-sidechat-dot--working {
+  background: var(--info, #5aa9ff);
+}
+
+.orch-sidechat-dot--completed {
+  background: var(--ok, #38d39f);
+}
+
+.orch-sidechat-dot--failed {
+  background: var(--bad, #f2686b);
+}
+
+.orch-sidechat-dot--waiting {
+  background: var(--warn, #f5b84b);
+}
+
+.orch-sidechat-dot--idle {
+  background: var(--muted, #8b97ad);
+}
+
+.orch-sidechat-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orch-sidechat-unread {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(90, 169, 255, 0.2);
+  color: var(--info, #5aa9ff);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.orch-sidechats-inspect-btn {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: transparent;
+  color: var(--muted, #8b97ad);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.orch-sidechats-inspect-btn:hover {
+  color: var(--text, #e6ebf5);
+  border-color: var(--muted, #8b97ad);
+}
+
+@media (forced-colors: active) {
+  .orch-sidechat-chip,
+  .orch-sidechats-inspect-btn {
+    border-color: ButtonText;
+  }
+}

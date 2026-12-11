@@ -1,0 +1,370 @@
+use super::*;
+use crate::ledger::read_ledger_file;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fw-meters-scan-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn claude(n: u64) -> Value {
+    json!({
+        "type":"assistant","requestId":format!("req-{n}"),"timestamp":"2026-12-05T00:00:01Z",
+        "message":{"id":format!("msg-{n}"),"model":"claude-model",
+            "usage":{"input_tokens":n,"output_tokens":1}}
+    })
+}
+
+fn usage(tokens: u64) -> Value {
+    json!({
+        "input_tokens":tokens,"cached_input_tokens":0,"cache_write_input_tokens":0,
+        "output_tokens":0,"reasoning_output_tokens":0,"total_tokens":tokens
+    })
+}
+
+fn codex_response(id: &str, tokens: u64) -> Value {
+    json!({
+        "timestamp":"2026-12-05T00:00:01Z","type":"token_usage_record",
+        "payload":{"thread_id":"thread-1","response_id":id,"model":"model-a","usage":usage(tokens)}
+    })
+}
+
+fn codex_legacy(last: u64, total: u64) -> Value {
+    json!({
+        "timestamp":"2026-12-05T00:00:02Z","type":"event_msg",
+        "payload":{"type":"token_count","info":{
+            "last_token_usage":usage(last),"total_token_usage":usage(total)}}
+    })
+}
+
+fn lines(rows: &[Value]) -> String {
+    rows.iter().map(|row| format!("{row}\n")).collect()
+}
+
+fn append(path: &Path, text: &str) {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+fn full(path: &Path, format: LedgerFormat) -> Ledger {
+    read_ledger_file(path, format).unwrap()
+}
+
+fn fresh(path: &Path, format: LedgerFormat) -> IncrementalScan {
+    ScanCache::new().scan_file(path, format).unwrap()
+}
+
+#[test]
+fn append_only_resume_reads_only_appended_bytes_and_matches_full_rescan() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    let first = lines(&[claude(1), claude(2), claude(3)]);
+    std::fs::write(&path, &first).unwrap();
+
+    let mut cache = ScanCache::new();
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, 0);
+    assert_eq!(scan.bytes_read, first.len() as u64);
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+
+    let more = lines(&[claude(4), claude(5)]);
+    append(&path, &more);
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, first.len() as u64);
+    assert_eq!(scan.bytes_read, more.len() as u64);
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+    assert_eq!(scan.ledger, fresh(&path, LedgerFormat::Claude).ledger);
+    assert_eq!(scan.ledger.tokens().total(), Some(1 + 2 + 3 + 4 + 5 + 5));
+
+    let idle = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(idle.bytes_read, 0);
+    assert_eq!(idle.ledger, scan.ledger);
+}
+
+#[test]
+fn codex_pending_state_survives_resume_through_a_saved_cache() {
+    let dir = TempDir::new();
+    let path = dir.path("rollout.jsonl");
+    let cache_path = dir.path(SCAN_CACHE_FILE_NAME);
+    std::fs::write(
+        &path,
+        lines(&[
+            json!({"type":"turn_context","payload":{"model":"requested"}}),
+            codex_response("response-1", 100),
+        ]),
+    )
+    .unwrap();
+    let mut cache = ScanCache::load(&cache_path);
+    assert_eq!(cache.load_status(), CacheLoad::Missing);
+    cache.scan_file(&path, LedgerFormat::Codex).unwrap();
+    cache.save(&cache_path).unwrap();
+
+    // The legacy count pairs with a response read before the boundary.
+    append(
+        &path,
+        &lines(&[
+            codex_legacy(100, 100),
+            codex_response("response-2", 40),
+            codex_legacy(40, 140),
+            codex_legacy(7, 147),
+        ]),
+    );
+    let mut cache = ScanCache::load(&cache_path);
+    assert_eq!(cache.load_status(), CacheLoad::Loaded { dropped: 0 });
+    let scan = cache.scan_file(&path, LedgerFormat::Codex).unwrap();
+    assert!(scan.resumed_from > 0);
+    let expected = full(&path, LedgerFormat::Codex);
+    assert_eq!(scan.ledger, expected);
+    assert_eq!(expected.tokens().total(), Some(147));
+}
+
+#[test]
+fn truncation_triggers_a_full_rescan() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    std::fs::write(&path, lines(&[claude(1), claude(2), claude(3)])).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+
+    std::fs::write(&path, lines(&[claude(1)])).unwrap();
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, 0);
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+    assert_eq!(scan.ledger.tokens().total(), Some(2));
+}
+
+#[test]
+fn same_length_rewrite_of_the_prefix_triggers_a_full_rescan() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    std::fs::write(&path, lines(&[claude(1), claude(2)])).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+
+    // Same byte length, different counts, then an append.
+    std::fs::write(&path, lines(&[claude(8), claude(9), claude(3)])).unwrap();
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, 0);
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+    assert_eq!(scan.ledger.tokens().total(), Some(8 + 9 + 3 + 3));
+}
+
+#[test]
+fn rewrite_past_the_prefix_guard_is_caught_by_the_tail_guard() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    let rows: Vec<Value> = (10..80).map(claude).collect();
+    let original = lines(&rows);
+    assert!(original.len() as u64 > 2 * GUARD_BYTES);
+    std::fs::write(&path, &original).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+
+    let edited = original.replace("\"input_tokens\":79", "\"input_tokens\":99");
+    assert_eq!(edited.len(), original.len());
+    std::fs::write(&path, edited).unwrap();
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, 0);
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+}
+
+#[test]
+fn rotation_to_a_new_file_triggers_a_full_rescan() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    std::fs::write(&path, lines(&[claude(1), claude(2)])).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+
+    std::fs::rename(&path, dir.path("t.jsonl.1")).unwrap();
+    std::fs::write(&path, lines(&[claude(5), claude(6), claude(7)])).unwrap();
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, 0);
+    assert_eq!(scan.ledger.tokens().total(), Some(5 + 6 + 7 + 3));
+}
+
+#[test]
+fn unterminated_trailing_line_is_held_back_until_its_newline_arrives() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    let head = lines(&[claude(1), claude(2)]);
+    let third = claude(3).to_string();
+    let (part_a, part_b) = third.split_at(third.len() / 2);
+    std::fs::write(&path, format!("{head}{part_a}")).unwrap();
+
+    let mut cache = ScanCache::new();
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.ledger.entries().len(), 2);
+    assert_eq!(scan.pending_tail_bytes, part_a.len() as u64);
+
+    // Still unterminated: the offset stays at the last newline.
+    append(&path, part_b);
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, head.len() as u64);
+    assert_eq!(scan.ledger.entries().len(), 2);
+    assert_eq!(scan.pending_tail_bytes, third.len() as u64);
+
+    append(&path, "\n");
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.resumed_from, head.len() as u64);
+    assert_eq!(scan.pending_tail_bytes, 0);
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+    assert_eq!(scan.ledger.entries().len(), 3);
+}
+
+#[test]
+fn corrupt_or_wrong_version_cache_falls_back_to_full_rescan() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    let cache_path = dir.path(SCAN_CACHE_FILE_NAME);
+    std::fs::write(&path, lines(&[claude(1), claude(2)])).unwrap();
+    let expected = full(&path, LedgerFormat::Claude);
+
+    for contents in [
+        "{not json".to_owned(),
+        String::new(),
+        json!({"version":SCAN_CACHE_VERSION + 1,"files":[]}).to_string(),
+        json!({"version":SCAN_CACHE_VERSION,"files":"nope"}).to_string(),
+    ] {
+        std::fs::write(&cache_path, contents).unwrap();
+        let mut cache = ScanCache::load(&cache_path);
+        assert_eq!(cache.load_status(), CacheLoad::Discarded);
+        assert!(cache.is_empty());
+        let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(scan.resumed_from, 0);
+        assert_eq!(scan.ledger, expected);
+    }
+}
+
+#[test]
+fn tampered_entries_are_dropped_individually_and_rescanned() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    let cache_path = dir.path(SCAN_CACHE_FILE_NAME);
+    std::fs::write(&path, lines(&[claude(1), claude(2)])).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    cache.save(&cache_path).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+
+    let tamper: [fn(&mut Value); 4] = [
+        |entry| entry["prefix_sha256"] = json!("zz"),
+        |entry| entry["state"]["entries"][0]["model"] = json!("bad model!"),
+        |entry| entry["state"]["identities"][0][2] = json!(42),
+        |entry| entry["state"]["entries"][0]["tokens"]["input"] = json!(u64::MAX),
+    ];
+    for edit in tamper {
+        let mut document = saved.clone();
+        edit(&mut document["files"][0]);
+        std::fs::write(&cache_path, document.to_string()).unwrap();
+        let mut cache = ScanCache::load(&cache_path);
+        assert_eq!(cache.load_status(), CacheLoad::Loaded { dropped: 1 });
+        let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(scan.resumed_from, 0);
+        assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+    }
+}
+
+#[test]
+fn save_is_atomic_and_round_trips_through_the_versioned_file_name() {
+    let dir = TempDir::new();
+    let a = dir.path("a.jsonl");
+    let b = dir.path("b.jsonl");
+    std::fs::write(&a, lines(&[claude(1)])).unwrap();
+    std::fs::write(&b, lines(&[claude(2)])).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&a, LedgerFormat::Claude).unwrap();
+    cache.scan_file(&b, LedgerFormat::Claude).unwrap();
+    cache.save_dir(&dir.0).unwrap();
+    cache.save_dir(&dir.0).unwrap();
+
+    let names: Vec<String> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.contains(&SCAN_CACHE_FILE_NAME.to_owned()));
+    assert!(
+        !names.iter().any(|name| name.contains(".tmp-")),
+        "{names:?}"
+    );
+
+    let loaded = ScanCache::load_dir(&dir.0);
+    assert_eq!(loaded.load_status(), CacheLoad::Loaded { dropped: 0 });
+    assert_eq!(loaded.len(), 2);
+}
+
+#[test]
+fn scan_errors_drop_cached_state_and_formats_are_cached_separately() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    std::fs::write(&path, lines(&[claude(1)])).unwrap();
+    let mut cache = ScanCache::new();
+    cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    cache.scan_file(&path, LedgerFormat::Codex).unwrap();
+    assert_eq!(cache.len(), 2);
+
+    append(&path, "{broken\n");
+    assert_eq!(
+        cache.scan_file(&path, LedgerFormat::Claude),
+        Err(LedgerError::InvalidRecord)
+    );
+    assert_eq!(cache.len(), 1);
+    cache.forget(&path, LedgerFormat::Codex);
+    assert!(cache.is_empty());
+    assert_eq!(
+        cache.scan_file(&dir.path("missing.jsonl"), LedgerFormat::Claude),
+        Err(LedgerError::Unavailable)
+    );
+}
+
+#[test]
+fn leading_bom_is_stripped_only_at_byte_zero() {
+    let dir = TempDir::new();
+    let path = dir.path("t.jsonl");
+    std::fs::write(&path, format!("\u{feff}{}", lines(&[claude(1)]))).unwrap();
+    let mut cache = ScanCache::new();
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+    append(&path, &lines(&[claude(2)]));
+    let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+    assert!(scan.resumed_from > 0);
+    assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+}
+
+#[test]
+fn guard_windows_track_the_first_and_last_guard_bytes() {
+    let data: Vec<u8> = (0..3 * GUARD_BYTES as usize + 17)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let limit = GUARD_BYTES as usize;
+    for chunk in [1, 7, 100, limit - 1, limit, limit + 3, data.len()] {
+        let mut windows = GuardWindows::default();
+        for part in data.chunks(chunk) {
+            windows.push(part);
+        }
+        assert_eq!(windows.prefix, data[..limit]);
+        assert_eq!(windows.tail, data[data.len() - limit..]);
+    }
+}

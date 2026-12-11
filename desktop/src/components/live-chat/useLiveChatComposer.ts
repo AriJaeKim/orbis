@@ -1,0 +1,353 @@
+import { useEffect, useId, useReducer, useRef, useState } from "react";
+import { isOrchestratorLockedAutomatic, type UiComplexityMode } from "../../releaseUx";
+import type { LiveChatComposerViewProps } from "./LiveChatComposerPanel";
+import {
+  clearThreadWithHandoff,
+  createInitialLiveChatState,
+  liveChatReducer,
+  type ThreadApiOptions,
+} from "./liveChatState";
+import {
+  ChatSubmissionRejectedError,
+  type ChatRunScope,
+  ChatSendRequest,
+  type ClearHandoffResponse,
+  type LiveChatState,
+  type ToolDecisionHandler,
+} from "./types";
+
+export interface LiveChatComposerPanelProps {
+  threadId: string;
+  initialState?: Partial<Omit<LiveChatState, "threadId">>;
+  apiOptions?: ThreadApiOptions;
+  /** Deliver scoped events until the run ends. Resolve at EOF and release the subscription on abort. */
+  onSend?: (request: ChatSendRequest) => Promise<void>;
+  onCancelRun?: (runId: string) => Promise<void> | void;
+  onApproveTool?: ToolDecisionHandler;
+  onRejectTool?: ToolDecisionHandler;
+  onClearWithHandoff?: (threadId: string) => Promise<ClearHandoffResponse>;
+  onCompactNow?: () => Promise<{ usedTokens: number | null; notice?: string } | void> | void;
+  /** Active UI mode: Default/Creative/Vibe locks Orchestrator routing to Automatic. */
+  experienceMode?: UiComplexityMode;
+}
+
+interface ActiveRun {
+  scope: ChatRunScope;
+  controller: AbortController;
+  decisions: Map<string, "pending" | "acknowledged">;
+  completed: boolean;
+  cancelling: boolean;
+  settled: Promise<void>;
+  resolveSettled: () => void;
+}
+
+export function useLiveChatComposer({
+  threadId,
+  initialState,
+  apiOptions,
+  onSend,
+  onCancelRun,
+  onApproveTool,
+  onRejectTool,
+  onClearWithHandoff,
+  onCompactNow,
+  experienceMode,
+}: LiveChatComposerPanelProps): LiveChatComposerViewProps {
+  const lockedAuto = experienceMode !== undefined && isOrchestratorLockedAutomatic(experienceMode);
+  const [state, dispatch] = useReducer(
+    liveChatReducer,
+    threadId,
+    (id) => createInitialLiveChatState(id, initialState),
+  );
+  const [pendingToolIds, setPendingToolIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [cancellingRun, setCancellingRun] = useState(false);
+  const id = useId();
+  const seq = useRef(1);
+  const activeRun = useRef<ActiveRun | null>(null);
+  const clearing = useRef(false);
+  const cancelling = useRef(false);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const run = activeRun.current;
+      activeRun.current = null;
+      run?.controller.abort();
+    };
+  }, []);
+
+  function closeRun(run: ActiveRun) {
+    activeRun.current = null;
+    run.controller.abort();
+    setPendingToolIds(new Set());
+  }
+
+  async function handleSend() {
+    const prompt = state.draft.trim();
+    if (!onSend || activeRun.current || state.streamingRunId !== null || clearing.current || cancelling.current) return;
+    if (!prompt && state.attachments.length === 0) return;
+
+    const runId = `run-${id}-${seq.current++}`;
+    const scope = { threadId, runId, messageId: `msg-asst-${runId}` };
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    const run: ActiveRun = {
+      scope,
+      controller: new AbortController(),
+      decisions: new Map(),
+      completed: false,
+      cancelling: false,
+      settled,
+      resolveSettled,
+    };
+    activeRun.current = run;
+    const userMessageId = `msg-user-${runId}`;
+    let accepted = false;
+    function markAccepted() {
+      if (accepted) return;
+      accepted = true;
+      dispatch({ type: "SUBMISSION_ACCEPTED", userMessageId });
+    }
+    dispatch({
+      type: "SEND_PROMPT",
+      runId,
+      userMessageId,
+      assistantMessageId: scope.messageId,
+      createdAt: new Date().toISOString(),
+    });
+
+    function finish(error?: string) {
+      if (activeRun.current !== run) return;
+      if (run.cancelling) {
+        closeRun(run);
+        dispatch({ type: "CANCEL_RUN" });
+        return;
+      }
+      if (error === undefined) {
+        if (!accepted) {
+          // Stream ended with no acknowledgement either way: delivery unknown, never retransmit.
+          failSubmission("unknown", "Delivery unconfirmed: the host never acknowledged this message.");
+          return;
+        }
+        run.completed = true;
+        closeRun(run);
+        dispatch({ type: "COMPLETE_STREAM", messageId: scope.messageId });
+      } else if (accepted) {
+        closeRun(run);
+        dispatch({ type: "STREAM_INTERRUPTED", assistantMessageId: scope.messageId, reason: error });
+      } else {
+        failSubmission("unknown", error);
+      }
+    }
+
+    function failSubmission(outcome: "rejected" | "unknown", reason: string) {
+      if (activeRun.current === run) closeRun(run);
+      dispatch({ type: "SUBMISSION_FAILED", userMessageId, assistantMessageId: scope.messageId, outcome, reason });
+    }
+
+    function reject(reason: string) {
+      if (activeRun.current !== run) return;
+      if (run.cancelling) {
+        closeRun(run);
+        dispatch({ type: "CANCEL_RUN" });
+        return;
+      }
+      failSubmission("rejected", reason);
+    }
+
+    try {
+      await onSend({
+        ...scope,
+        prompt,
+        attachments: [...state.attachments],
+        config: lockedAuto
+          ? { ...state.config, family: "auto", model: "auto", autoDelegate: "auto" }
+          : { ...state.config },
+        signal: run.controller.signal,
+        onStreamEvent(event) {
+          if (activeRun.current !== run || event.threadId !== threadId ||
+              event.runId !== runId || event.messageId !== scope.messageId) return;
+          switch (event.type) {
+            case "accepted":
+              markAccepted();
+              break;
+            case "rejected":
+              if (!accepted) reject(event.reason || "The host rejected this message.");
+              break;
+            case "chunk":
+              markAccepted();
+              dispatch({ type: "APPEND_STREAM_CHUNK", messageId: scope.messageId, chunk: event.chunk });
+              break;
+            case "tool_call":
+              markAccepted();
+              if (event.card.status === "approved" || event.card.status === "rejected") return;
+              if (event.card.status === "pending_approval" && run.decisions.get(event.card.id) === "acknowledged") return;
+              dispatch({ type: "UPSERT_TOOL_CALL", messageId: scope.messageId, card: event.card });
+              break;
+            case "complete":
+              markAccepted();
+              finish();
+              break;
+            case "error":
+              finish(event.error || "Live stream failed.");
+              break;
+          }
+        },
+      });
+      finish();
+    } catch (err) {
+      if (!accepted && err instanceof ChatSubmissionRejectedError) reject(err.message);
+      else finish(err instanceof Error ? err.message : "Live stream failed.");
+    } finally {
+      run.resolveSettled();
+    }
+  }
+
+  async function handleCancel() {
+    const run = activeRun.current;
+    const runId = run?.scope.runId ?? state.streamingRunId;
+    if (!runId || cancelling.current) return;
+
+    if (!onCancelRun) {
+      if (!run) {
+        dispatch({ type: "SET_ERROR", error: "Host cancel handler is unavailable for this active run." });
+        return;
+      }
+      cancelling.current = true;
+      setCancellingRun(true);
+      run.cancelling = true;
+      dispatch({ type: "SET_ERROR", error: null });
+      run.controller.abort();
+      try {
+        await run.settled;
+      } finally {
+        cancelling.current = false;
+        if (mounted.current) setCancellingRun(false);
+      }
+      return;
+    }
+
+    cancelling.current = true;
+    setCancellingRun(true);
+    dispatch({ type: "SET_ERROR", error: null });
+    try {
+      await onCancelRun(runId);
+      if (!mounted.current) return;
+      if (run && activeRun.current === run) {
+        closeRun(run);
+      }
+      dispatch({ type: "CANCEL_RUN" });
+    } catch (err) {
+      if (!mounted.current) return;
+      dispatch({ type: "SET_ERROR", error: err instanceof Error ? err.message : "Failed to cancel run." });
+    } finally {
+      cancelling.current = false;
+      if (mounted.current) setCancellingRun(false);
+    }
+  }
+
+  async function handleToolDecision(
+    messageId: string,
+    toolCallId: string,
+    decision: "approved" | "rejected",
+    authorize: ToolDecisionHandler,
+  ) {
+    const run = activeRun.current;
+    if (!run || cancelling.current || run.scope.messageId !== messageId || run.decisions.has(toolCallId)) return;
+    const card = state.messages.find((message) => message.id === messageId)
+      ?.toolCalls?.find((toolCall) => toolCall.id === toolCallId);
+    if (card?.status !== "pending_approval") return;
+
+    run.decisions.set(toolCallId, "pending");
+    setPendingToolIds((pending) => new Set([...pending, toolCallId]));
+    dispatch({ type: "SET_ERROR", error: null });
+    try {
+      const ack = await authorize({ threadId, runId: run.scope.runId, toolCallId });
+      if (activeRun.current !== run && !run.completed) return;
+      if (ack?.acknowledged !== true) throw new Error("The host did not acknowledge the tool decision.");
+      run.decisions.set(toolCallId, "acknowledged");
+      dispatch({ type: "DECIDE_TOOL_APPROVAL", messageId, cardId: toolCallId, decision, decidedAt: new Date().toISOString() });
+    } catch (err) {
+      if (activeRun.current !== run && (!run.completed || activeRun.current || clearing.current)) return;
+      run.decisions.delete(toolCallId);
+      dispatch({ type: "SET_ERROR", error: err instanceof Error ? err.message : "Host rejected the tool decision." });
+    } finally {
+      if (activeRun.current === run) {
+        setPendingToolIds((pending) => {
+          const remaining = new Set(pending);
+          remaining.delete(toolCallId);
+          return remaining;
+        });
+      }
+    }
+  }
+
+  const clearThread = onClearWithHandoff ?? (apiOptions?.fetchImpl
+    ? (id: string) => clearThreadWithHandoff(id, apiOptions)
+    : undefined);
+
+  async function handleClearWithHandoff() {
+    if (!clearThread || activeRun.current || state.streamingRunId !== null ||
+        cancelling.current || state.context.compacting || state.context.clearing || clearing.current) return;
+    clearing.current = true;
+    dispatch({ type: "CLEAR_HANDOFF_START" });
+    try {
+      const result = await clearThread(threadId);
+      dispatch({
+        type: "CLEAR_HANDOFF_DONE",
+        handoffSummary: result.handoffSummary,
+        usedTokens: result.usedTokens ?? null,
+        createdAt: new Date().toISOString(),
+        messageId: `handoff-${id}-${seq.current++}`,
+      });
+    } catch (err) {
+      dispatch({ type: "CLEAR_HANDOFF_FAILED", error: err instanceof Error ? err.message : "Failed to clear thread with handoff." });
+    } finally {
+      clearing.current = false;
+    }
+  }
+
+  async function handleCompact() {
+    dispatch({ type: "COMPACT_START" });
+    try {
+      const res = await onCompactNow?.();
+      dispatch({
+        type: "COMPACT_DONE",
+        usedTokens: res && "usedTokens" in res ? res.usedTokens : state.context.usedTokens,
+        notice: res && "notice" in res ? res.notice : undefined,
+      });
+    } catch (err) {
+      dispatch({ type: "COMPACT_FAILED", error: err instanceof Error ? err.message : "Failed to compact context." });
+    }
+  }
+
+  return {
+    state,
+    dispatch,
+    experienceMode,
+    pendingToolIds,
+    cancellingRun,
+    onSend: onSend && handleSend,
+    onCancelRun: handleCancel,
+    onApproveTool: activeRun.current && !cancellingRun && onApproveTool
+      ? (messageId, cardId) => handleToolDecision(messageId, cardId, "approved", onApproveTool)
+      : undefined,
+    onRejectTool: activeRun.current && !cancellingRun && onRejectTool
+      ? (messageId, cardId) => handleToolDecision(messageId, cardId, "rejected", onRejectTool)
+      : undefined,
+    onClearWithHandoff: clearThread && handleClearWithHandoff,
+    onCompactNow: handleCompact,
+    onRestoreSubmission: (messageId) => dispatch({ type: "RESTORE_SUBMISSION", messageId }),
+    onToggleVoice: () => {
+      if (state.voice.status === "unavailable") return;
+      dispatch({
+        type: "SET_VOICE_STATE",
+        voice: { ...state.voice, status: state.voice.status === "listening" ? "ready" : "listening" },
+      });
+    },
+  };
+}

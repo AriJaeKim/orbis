@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fleet Watch per-tool hook decision v1",
+  "description": "JSON decision and context envelopes. Empty Usage Ledger stdout is transport silence and is outside this schema.",
+  "anyOf": [
+    {"$ref": "#/$defs/context"},
+    {"$ref": "#/$defs/dispatchDeny"},
+    {"$ref": "#/$defs/adapterPreTool"},
+    {"$ref": "#/$defs/adapterEmpty"}
+  ],
+  "$defs": {
+    "context": {
+      "type": "object",
+      "required": ["hookSpecificOutput"],
+      "properties": {
+        "hookSpecificOutput": {
+          "type": "object",
+          "required": ["hookEventName", "additionalContext"],
+          "properties": {
+            "hookEventName": {"enum": ["UserPromptSubmit", "PostToolUse", "SessionStart"]},
+            "additionalContext": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "dispatchDeny": {
+      "type": "object",
+      "required": ["hookSpecificOutput"],
+      "properties": {
+        "hookSpecificOutput": {
+          "type": "object",
+          "required": ["hookEventName", "permissionDecision", "permissionDecisionReason"],
+          "properties": {
+            "hookEventName": {"const": "PreToolUse"},
+            "permissionDecision": {"const": "deny"},
+            "permissionDecisionReason": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "adapterPreTool": {
+      "type": "object",
+      "required": ["hookSpecificOutput"],
+      "properties": {
+        "hookSpecificOutput": {
+          "type": "object",
+          "required": ["hookEventName", "permissionDecision", "permissionDecisionReason"],
+          "properties": {
+            "hookEventName": {"const": "PreToolUse"},
+            "permissionDecision": {"enum": ["ask", "deny"]},
+            "permissionDecisionReason": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "adapterEmpty": {"type": "object", "maxProperties": 0}
+  }
+}

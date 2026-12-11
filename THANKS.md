@@ -1,0 +1,73 @@
+# Special Thanks
+
+Orbis stands on the shoulders of a huge amount of open-source software, open-weight models, and thoughtful developer tooling. This project would not exist without the maintainers, researchers, and communities behind the projects below.
+
+For formal copyright and third-party notices bundled in release archives, see [NOTICE](NOTICE) and [LICENSE](LICENSE).
+
+## Testers
+
+Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
+
+- Hackcasual
+- My Wife
+- Phoebe
+- Syamn
+- Yangff
+- M1ck
+- Kiba
+- Brian Bonnet
+- Jalen Cope
+- Ash
+- Chris Dawson
+- Brian Dawson
+- Alan Barasch
+
+## Rust Ecosystem
+
+- **[serde](https://github.com/serde-rs/serde) & [serde_json](https://github.com/serde-rs/json)** — Fast, reliable serialization and JSON handling across the Rust CLI, daemon, hooks, meters, and MCP crates.
+- **[chrono](https://github.com/chronotope/chrono) & [jiff](https://github.com/BurntSushi/jiff)** — Date, time, and system timezone handling for provider quota reset windows and pacing math.
+- **[flate2](https://github.com/rust-lang/flate2-rs) & [miniz_oxide](https://github.com/Frommi/miniz_oxide)** — Pure-Rust deflate/gzip compression for release archive verification and backups.
+- **[ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) & [sha2](https://github.com/RustCrypto/hashes)** — Ed25519 signature verification and SHA-256 hashing for signed updates and evidence receipts.
+- **[regex](https://github.com/rust-lang/regex)** — Fast regular-expression matching for secret redaction and hook guards.
+- **[windows-sys](https://github.com/microsoft/windows-rs)** — Direct Windows API bindings for file locking, headless process management, and system diagnostics.
+
+## Desktop & Web
+
+- **[Tauri v2](https://github.com/tauri-apps/tauri)** (`tauri-apps/tauri`) — Lightweight native desktop shell wrapping the local Orbis web UI and daemon endpoints.
+- **[React](https://github.com/facebook/react)** — Component model powering the desktop and phone-first web interface.
+- **[Vite](https://github.com/vitejs/vite)** — Fast development server and production frontend bundler.
+- **[TypeScript](https://github.com/microsoft/TypeScript)** — Static typing across the desktop and web UI.
+- **[Vitest](https://github.com/vitest-dev/vitest)** — Fast unit and component testing for the frontend.
+
+## Local AI & Embeddings
+
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (`ggml-org/llama.cpp`) — Local GGUF inference and embedding server runtime that makes running models on your own hardware practical.
+- **[Qwen](https://github.com/QwenLM/Qwen)** — Open-weight models used in local agent, summarization, and assistant workflows.
+- **[Unsloth](https://github.com/unslothai/unsloth)** — Accessible fine-tuning and GGUF quantization tooling for local model experimentation.
+- **[BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5)** — Compact, fast text embeddings powering local hybrid code, doc, and thread search.
+- **[Ollama](https://github.com/ollama/ollama)** — Clean local model serving and runtime support.
+
+## Infrastructure & Design Inspiration
+
+- **[Tailscale](https://tailscale.com/)** — Private mesh networking and HTTPS so you can check and steer your own machines from your phone without exposing ports to the public internet.
+- **[SQLite FTS5](https://www.sqlite.org/fts5.html)** — Rock-solid embedded storage and full-text search for local docs, symbol indexes, and thread/channel history.
+- **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)** — Open standard connecting Orbis's read-only usage and coordination tools to AI coding clients.
+- **[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)** — Coding agent, lifecycle hooks, and status-line patterns that helped inspire Orbis's pacing and safety tooling.
+- **[OpenAI Codex CLI](https://github.com/openai/codex)** — Open-source terminal coding agent and workflow conventions.
+- **[Gemini / Antigravity CLI](https://github.com/google-gemini/gemini-cli)** — Gemini agent CLI workflows and multi-provider orchestration support.
+- **T3 Code** — Thread-centric multi-agent desktop workflow and orchestration inspiration.
+
+## X Posts, Write-Ups & Community Concepts
+
+A lot of what shaped Orbis started as a single idea someone shared in public — a post on X, a technical write-up, or a pattern discussed across the AI engineering community. Thank you to everyone who builds and shares their work openly.
+
+- **Hybrid Search & Reciprocal Rank Fusion (RRF)** — Combining SQLite FTS5 keyword matching with local vector embeddings so code and thread lookup stays fast and offline.
+- **Context Lifecycle Hooks & Handoff Snapshots** — Community patterns for keeping long-running agent sessions bounded, clearable, and recoverable without losing state.
+- **Fail-Closed Gates & Quota Pacing** — Treating unknown telemetry as unknown (never zero) and pacing work evenly across provider reset windows.
+- *Add X posts, threads, handles, or concept credits below as new ideas land in Orbis (strip tracking query parameters like `?s=` or `?t=` from links).*
+
+---
+
+## Keep Adding to This List
+
+Contributors and maintainers: whenever Orbis adopts a new crate, package, model, or tool — or builds on an X post, write-up, or concept shared by someone else — please append a short line in the matching section above (or add a new section) in the same PR.

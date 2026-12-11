@@ -1,0 +1,70 @@
+exit=0
+--stdout--
+{
+  "available": true,
+  "lines": [
+    "Claude: wk 40% (max 41%) | even 56.6% | gap -16.6 | under, band 4.2 | reset 2026-12-07T17:00Z (3d00h) | age 5m",
+    "Gemini: wk 80% (max 81%) | even 28.3% | gap +51.7 | over, band 7.1 | reset 2026-12-09T17:00Z (5d00h) | age 5m",
+    "Codex: unknown (stale, age 60m) | BURN"
+  ],
+  "now": "2026-12-04T17:00:00+00:00",
+  "ok": true,
+  "providers": [
+    {
+      "age_s": 300.0,
+      "band_pts": 4.2,
+      "burn_mode": false,
+      "display_name": "Claude",
+      "even_pct": 56.6,
+      "gap_pts": -16.6,
+      "known": true,
+      "level": "normal",
+      "line": "Claude: wk 40% (max 41%) | even 56.6% | gap -16.6 | under, band 4.2 | reset 2026-12-07T17:00Z (3d00h) | age 5m",
+      "provider": "anthropic",
+      "reason": null,
+      "reset_at": "2026-12-07T17:00Z",
+      "reset_in_s": 259200.0,
+      "state": "under",
+      "upper_pct": 41.0,
+      "used_pct": 40.0
+    },
+    {
+      "age_s": 300.0,
+      "band_pts": 7.1,
+      "burn_mode": false,
+      "display_name": "Gemini",
+      "even_pct": 28.3,
+      "gap_pts": 51.7,
+      "known": true,
+      "level": "normal",
+      "line": "Gemini: wk 80% (max 81%) | even 28.3% | gap +51.7 | over, band 7.1 | reset 2026-12-09T17:00Z (5d00h) | age 5m",
+      "provider": "gemini",
+      "reason": null,
+      "reset_at": "2026-12-09T17:00Z",
+      "reset_in_s": 432000.0,
+      "state": "over",
+      "upper_pct": 81.0,
+      "used_pct": 80.0
+    },
+    {
+      "age_s": 3600.0,
+      "band_pts": null,
+      "burn_mode": true,
+      "display_name": "Codex",
+      "even_pct": null,
+      "gap_pts": null,
+      "known": false,
+      "level": "unknown",
+      "line": "Codex: unknown (stale, age 60m) | BURN",
+      "provider": "openai",
+      "reason": "stale",
+      "reset_at": null,
+      "reset_in_s": null,
+      "state": "unknown",
+      "upper_pct": null,
+      "used_pct": null
+    }
+  ],
+  "schema_version": 1
+}
+--stderr--

@@ -1,0 +1,827 @@
+//! Project a local T3 UsageSummary into aggregate token and estimated cost figures.
+
+use crate::{http::SCHEMA_VERSION, storage};
+use fw_core::{
+    json::{Limits, parse_strict},
+    secrets,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, RwLock},
+    thread::{self, JoinHandle},
+    time::SystemTime,
+};
+
+const MAX_SUMMARY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SUMMARY_DEPTH: usize = 32;
+const MAX_LABEL_BYTES: usize = 128;
+const SUPPORTED_CONTRACT_VERSIONS: std::ops::RangeInclusive<u32> = 4..=6;
+// Allow minor floating-point rounding drift when reconciling category subtotals against a bucket's charge.
+const CATEGORY_COST_TOLERANCE_USD: f64 = 1e-6;
+
+// Only deserialize fields used in the response. T3 also carries source paths,
+// host fingerprints and access requests, which are never projected.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageSummary {
+    contract_version: u32,
+    buckets: Vec<Bucket>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Provider {
+    Antigravity,
+    Claude,
+    Codex,
+    Cursor,
+    Grok,
+    Muse,
+    Opencode,
+    Pi,
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl Provider {
+    fn label(&self) -> &str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Grok => "grok",
+            Self::Muse => "muse",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+            Self::Other(provider) => model_label(provider),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum CostSource {
+    ModelPriced,
+    ProviderReported,
+    Unpriced,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Bucket {
+    provider: Provider,
+    model: String,
+    totals: Tokens,
+    cost_usd: f64,
+    cache_savings_usd: f64,
+    category_cost_usd: Option<CategoryCost>,
+    cost_source: CostSource,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Tokens {
+    #[serde(rename(deserialize = "uncachedInputTokens"))]
+    uncached_input_tokens: u64,
+    #[serde(rename(deserialize = "cachedInputTokens"))]
+    cached_input_tokens: u64,
+    #[serde(rename(deserialize = "cacheCreationTokens"))]
+    cache_write_tokens: u64,
+    #[serde(rename(deserialize = "outputTokens"))]
+    output_tokens: u64,
+    #[serde(rename(deserialize = "reasoningTokens"))]
+    reasoning_tokens: u64,
+}
+
+impl Tokens {
+    fn add(&mut self, other: &Self) -> Option<()> {
+        self.uncached_input_tokens = self
+            .uncached_input_tokens
+            .checked_add(other.uncached_input_tokens)?;
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .checked_add(other.cached_input_tokens)?;
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .checked_add(other.cache_write_tokens)?;
+        self.output_tokens = self.output_tokens.checked_add(other.output_tokens)?;
+        self.reasoning_tokens = self.reasoning_tokens.checked_add(other.reasoning_tokens)?;
+        Some(())
+    }
+
+    fn input(&self) -> Option<u64> {
+        self.uncached_input_tokens
+            .checked_add(self.cached_input_tokens)?
+            .checked_add(self.cache_write_tokens)
+    }
+
+    fn processed(&self) -> Option<u64> {
+        // T3 counts reasoning inside output, and cache writes inside input.
+        self.input()?.checked_add(self.output_tokens)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct CategoryCost {
+    input: f64,
+    #[serde(rename(deserialize = "cacheRead"))]
+    cache_read: f64,
+    #[serde(rename(deserialize = "cacheWrite"))]
+    cache_write: f64,
+    output: f64,
+}
+
+impl CategoryCost {
+    fn subtotal(&self) -> Option<f64> {
+        let sum = add_usd(0.0, self.input)?;
+        let sum = add_usd(sum, self.cache_read)?;
+        let sum = add_usd(sum, self.cache_write)?;
+        add_usd(sum, self.output)
+    }
+
+    fn add(&mut self, other: &Self) -> Option<()> {
+        self.input = add_usd(self.input, other.input)?;
+        self.cache_read = add_usd(self.cache_read, other.cache_read)?;
+        self.cache_write = add_usd(self.cache_write, other.cache_write)?;
+        self.output = add_usd(self.output, other.output)?;
+        Some(())
+    }
+}
+
+fn add_usd(total: f64, amount: f64) -> Option<f64> {
+    let sum = total + amount;
+    (amount >= 0.0 && sum.is_finite()).then_some(sum)
+}
+
+#[derive(Default)]
+struct Aggregate {
+    tokens: Tokens,
+    has_unpriced_bucket: bool,
+    unpriced_tokens: u64,
+    cost_usd: f64,
+    cache_savings_usd: f64,
+    category_cost: CategoryCost,
+}
+
+#[derive(Serialize)]
+struct Economics {
+    #[serde(flatten)]
+    tokens: Tokens,
+    processed_tokens: u64,
+    cache_hit_pct: Option<f64>,
+    cost_complete: bool,
+    unpriced_tokens: u64,
+    total_cost_usd: Option<f64>,
+    cache_savings_usd: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Payload {
+    schema_version: u8,
+    available: bool,
+    #[serde(flatten)]
+    totals: Economics,
+    cost_by_type: Option<Value>,
+    by_provider: Vec<Value>,
+    by_model: Vec<Value>,
+}
+
+impl Aggregate {
+    fn add(&mut self, bucket: &Bucket) -> Option<()> {
+        self.tokens.add(&bucket.totals)?;
+        if matches!(bucket.cost_source, CostSource::Unpriced) {
+            self.has_unpriced_bucket = true;
+            self.unpriced_tokens = self
+                .unpriced_tokens
+                .checked_add(bucket.totals.processed()?)?;
+            return Some(());
+        }
+        self.cost_usd = add_usd(self.cost_usd, bucket.cost_usd)?;
+        self.cache_savings_usd = add_usd(self.cache_savings_usd, bucket.cache_savings_usd)?;
+        if let Some(category) = &bucket.category_cost_usd {
+            let subtotal = category.subtotal()?;
+            if subtotal <= bucket.cost_usd + CATEGORY_COST_TOLERANCE_USD {
+                self.category_cost.add(category)?;
+            }
+        }
+        Some(())
+    }
+
+    fn finish(self) -> Option<Economics> {
+        let input = self.tokens.input()?;
+        let cost_complete = !self.has_unpriced_bucket;
+        Some(Economics {
+            processed_tokens: self.tokens.processed()?,
+            cache_hit_pct: (input > 0)
+                .then(|| self.tokens.cached_input_tokens as f64 / input as f64 * 100.0),
+            tokens: self.tokens,
+            cost_complete,
+            unpriced_tokens: self.unpriced_tokens,
+            total_cost_usd: cost_complete.then_some(self.cost_usd),
+            cache_savings_usd: cost_complete.then_some(self.cache_savings_usd),
+        })
+    }
+}
+
+fn model_label(model: &str) -> &str {
+    // Allow ordinary model IDs and a single provider namespace. Drop path-like
+    // strings, URL-like strings and credential material even in the model field.
+    let mut segments = model.split('/');
+    let identifier = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b))
+    };
+    let windows_drive =
+        matches!(model.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    if model.len() <= MAX_LABEL_BYTES
+        && !windows_drive
+        && segments.next().is_some_and(identifier)
+        && segments.next().is_none_or(identifier)
+        && segments.next().is_none()
+        && !secrets::looks_like_raw_secret(model, false)
+    {
+        model
+    } else {
+        secrets::REDACTED
+    }
+}
+
+fn project(bytes: &[u8]) -> Option<Value> {
+    let value = parse_strict(
+        bytes,
+        Limits {
+            max_bytes: MAX_SUMMARY_BYTES,
+            max_depth: MAX_SUMMARY_DEPTH,
+        },
+    )
+    .ok()?;
+    // serde structs can also decode positional arrays. T3 carries named objects.
+    for bucket in value.get("buckets")?.as_array()? {
+        if !bucket.get("totals").is_some_and(Value::is_object)
+            || bucket
+                .get("categoryCostUsd")
+                .is_some_and(|v| !v.is_object())
+        {
+            return None;
+        }
+    }
+    let summary: UsageSummary = serde_json::from_value(value).ok()?;
+    if !SUPPORTED_CONTRACT_VERSIONS.contains(&summary.contract_version)
+        || summary.buckets.is_empty()
+    {
+        return None;
+    }
+
+    let mut total = Aggregate::default();
+    let mut providers = BTreeMap::<_, Aggregate>::new();
+    let mut models = BTreeMap::<_, Aggregate>::new();
+    for bucket in &summary.buckets {
+        total.add(bucket)?;
+        let provider = bucket.provider.label();
+        providers.entry(provider).or_default().add(bucket)?;
+        models
+            .entry((provider, model_label(&bucket.model)))
+            .or_default()
+            .add(bucket)?;
+    }
+
+    let cost = &total.category_cost;
+    let cost_by_type = (!total.has_unpriced_bucket).then(|| {
+        json!({
+            "input": cost.input,
+            "cache_read": cost.cache_read,
+            "cache_write": cost.cache_write,
+            "output": cost.output,
+            "unsplit": (total.cost_usd - cost.input - cost.cache_read - cost.cache_write - cost.output).max(0.0),
+        })
+    });
+    let by_provider = providers
+        .into_iter()
+        .map(|(provider, aggregate)| {
+            Some(json!({ "provider": provider, "totals": aggregate.finish()? }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let by_model = models
+        .into_iter()
+        .map(|((provider, model), aggregate)| {
+            Some(json!({ "provider": provider, "model": model, "totals": aggregate.finish()? }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    serde_json::to_value(Payload {
+        schema_version: SCHEMA_VERSION,
+        available: true,
+        totals: total.finish()?,
+        cost_by_type,
+        by_provider,
+        by_model,
+    })
+    .ok()
+}
+
+pub(crate) type SummaryReader = Box<dyn Fn(&Path) -> io::Result<Vec<u8>> + Send + Sync>;
+
+pub(crate) fn unavailable_value() -> Value {
+    json!({ "schema_version": SCHEMA_VERSION, "available": false, "cache_hit_pct": null })
+}
+
+#[cfg(test)]
+pub(crate) fn read_summary(path: Option<&Path>) -> Value {
+    path.and_then(|path| storage::read(path, MAX_SUMMARY_BYTES).ok())
+        .and_then(|bytes| project(&bytes))
+        .unwrap_or_else(unavailable_value)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileGeneration {
+    Missing,
+    Invalid,
+    Present {
+        len: u64,
+        modified: Option<SystemTime>,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(unix)]
+        ctime: i64,
+        #[cfg(unix)]
+        ctime_nsec: i64,
+        #[cfg(windows)]
+        attributes: u32,
+        #[cfg(windows)]
+        last_write_time: u64,
+        #[cfg(windows)]
+        creation_time: u64,
+    },
+}
+
+fn probe_generation(path: &Path) -> FileGeneration {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return FileGeneration::Missing,
+        Err(_) => return FileGeneration::Invalid,
+    };
+    if storage::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return FileGeneration::Invalid;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileGeneration::Present {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        FileGeneration::Present {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            attributes: meta.file_attributes(),
+            last_write_time: meta.last_write_time(),
+            creation_time: meta.creation_time(),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        FileGeneration::Present {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+struct WorkerState {
+    refresh_requested: bool,
+    in_flight: bool,
+    shutdown: bool,
+}
+
+struct WorkerSync {
+    state: Mutex<WorkerState>,
+    cvar: Condvar,
+}
+
+/// Coalescing background cache for `/v1/token-economics`.
+///
+/// Only the sanitized, projected `Arc<Value>` is published to HTTP readers;
+/// raw summary bytes and deserialized structs never leave the background worker.
+pub(crate) struct TokenEconomicsCache {
+    published: Arc<RwLock<Arc<Value>>>,
+    sync: Option<Arc<WorkerSync>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TokenEconomicsCache {
+    pub(crate) fn spawn(path: Option<PathBuf>) -> Self {
+        Self::spawn_with_reader(path, Box::new(|p| storage::read(p, MAX_SUMMARY_BYTES)))
+    }
+
+    pub(crate) fn spawn_with_reader(path: Option<PathBuf>, reader: SummaryReader) -> Self {
+        let published = Arc::new(RwLock::new(Arc::new(unavailable_value())));
+        let Some(path) = path else {
+            return Self {
+                published,
+                sync: None,
+                worker: None,
+            };
+        };
+
+        let sync = Arc::new(WorkerSync {
+            state: Mutex::new(WorkerState {
+                refresh_requested: true,
+                in_flight: false,
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let worker_published = Arc::clone(&published);
+        let worker_sync = Arc::clone(&sync);
+        let handle = thread::Builder::new()
+            .name("fw-token-econ".into())
+            .spawn(move || run_worker(path, reader, worker_published, worker_sync))
+            .ok();
+
+        if handle.is_none() {
+            return Self {
+                published,
+                sync: None,
+                worker: None,
+            };
+        }
+
+        Self {
+            published,
+            sync: Some(sync),
+            worker: handle,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Value> {
+        Arc::clone(
+            &self
+                .published
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    pub(crate) fn trigger_refresh(&self) {
+        let Some(sync) = &self.sync else {
+            return;
+        };
+        let mut state = sync
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.shutdown && !state.refresh_requested {
+            state.refresh_requested = true;
+            sync.cvar.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_idle(&self) {
+        let Some(sync) = &self.sync else {
+            return;
+        };
+        let mut state = sync
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.shutdown && (state.refresh_requested || state.in_flight) {
+            state = sync
+                .cvar
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for TokenEconomicsCache {
+    fn drop(&mut self) {
+        if let Some(sync) = &self.sync {
+            let mut state = sync
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.shutdown = true;
+            sync.cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_worker(
+    path: PathBuf,
+    reader: SummaryReader,
+    published: Arc<RwLock<Arc<Value>>>,
+    sync: Arc<WorkerSync>,
+) {
+    let mut last_generation: Option<FileGeneration> = None;
+    loop {
+        {
+            let mut state = sync
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !state.shutdown && !state.refresh_requested {
+                state = sync
+                    .cvar
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if state.shutdown {
+                break;
+            }
+            state.refresh_requested = false;
+            state.in_flight = true;
+        }
+
+        let generation = probe_generation(&path);
+        if last_generation.as_ref() != Some(&generation) {
+            let next_value = match &generation {
+                FileGeneration::Present { .. } => reader(&path)
+                    .ok()
+                    .and_then(|bytes| project(&bytes))
+                    .unwrap_or_else(unavailable_value),
+                FileGeneration::Missing | FileGeneration::Invalid => unavailable_value(),
+            };
+            *published
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next_value);
+            last_generation = Some(generation);
+        }
+
+        let mut state = sync
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight = false;
+        sync.cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn summary_fixture() -> Value {
+        json!({
+            "contractVersion": 6,
+            "buckets": [{
+                "provider": "codex",
+                "model": "example/model-1.2",
+                "totals": {
+                    "uncachedInputTokens": 20, "cachedInputTokens": 60,
+                    "cacheCreationTokens": 20, "outputTokens": 40, "reasoningTokens": 10,
+                },
+                "costUsd": 8.0,
+                "cacheSavingsUsd": 3.0,
+                "categoryCostUsd": { "input": 1.0, "cacheRead": 1.0, "cacheWrite": 2.0, "output": 4.0 },
+                "costSource": "modelPriced",
+                "sourcePath": "discard-source-path"
+            }],
+            "sources": [{ "fingerprint": { "hostId": "discard-host-id" } }],
+        })
+    }
+
+    fn project_fixture(value: &Value) -> Option<Value> {
+        project(&serde_json::to_vec(value).unwrap())
+    }
+
+    #[test]
+    fn projects_token_and_cost_totals_without_source_metadata() {
+        let mut summary = summary_fixture();
+        let mut second = summary["buckets"][0].clone();
+        second["provider"] = json!("claude");
+        second["costUsd"] = json!(2.0);
+        second["cacheSavingsUsd"] = json!(0.5);
+        second["costSource"] = json!("providerReported");
+        second.as_object_mut().unwrap().remove("categoryCostUsd");
+        summary["buckets"].as_array_mut().unwrap().push(second);
+        let projected = project_fixture(&summary).unwrap();
+        for (key, expected) in [
+            ("processed_tokens", 280),
+            ("cached_input_tokens", 120),
+            ("uncached_input_tokens", 40),
+            ("cache_write_tokens", 40),
+            ("output_tokens", 80),
+            ("reasoning_tokens", 20),
+        ] {
+            assert_eq!(projected[key], expected);
+        }
+        assert_eq!(projected["cache_hit_pct"], 60.0);
+        assert_eq!(projected["cost_complete"], true);
+        assert_eq!(projected["unpriced_tokens"], 0);
+        assert_eq!(projected["total_cost_usd"], 10.0);
+        assert_eq!(projected["cache_savings_usd"], 3.5);
+        assert_eq!(
+            projected["cost_by_type"],
+            json!({
+                "input": 1.0, "cache_read": 1.0, "cache_write": 2.0, "output": 4.0, "unsplit": 2.0
+            })
+        );
+        assert_eq!(projected["by_provider"][0]["provider"], "claude");
+        assert_eq!(
+            projected["by_provider"][0]["totals"]["processed_tokens"],
+            140
+        );
+        assert_eq!(projected["by_model"].as_array().unwrap().len(), 2);
+        assert_eq!(projected["by_model"][1]["model"], "example/model-1.2");
+        assert_eq!(projected["by_model"][1]["totals"]["total_cost_usd"], 8.0);
+        assert!(!projected.to_string().contains("discard-"));
+    }
+
+    #[test]
+    fn mixed_pricing_hides_partial_costs_at_each_affected_level() {
+        let mut summary = summary_fixture();
+        let mut unpriced = summary["buckets"][0].clone();
+        unpriced["costSource"] = json!("unpriced");
+        let mut priced = summary["buckets"][0].clone();
+        priced["provider"] = json!("claude");
+        summary["buckets"]
+            .as_array_mut()
+            .unwrap()
+            .extend([unpriced, priced]);
+
+        let projected = project_fixture(&summary).unwrap();
+        for totals in [
+            &projected,
+            &projected["by_provider"][1]["totals"],
+            &projected["by_model"][1]["totals"],
+        ] {
+            assert_eq!(totals["cost_complete"], false);
+            assert_eq!(totals["unpriced_tokens"], 140);
+            assert_eq!(totals.get("total_cost_usd"), Some(&Value::Null));
+            assert_eq!(totals.get("cache_savings_usd"), Some(&Value::Null));
+        }
+        assert_eq!(projected.get("cost_by_type"), Some(&Value::Null));
+        let priced = &projected["by_provider"][0]["totals"];
+        assert_eq!(priced["cost_complete"], true);
+        assert_eq!(priced["unpriced_tokens"], 0);
+        assert_eq!(priced["total_cost_usd"], 8.0);
+    }
+
+    #[test]
+    fn future_provider_names_are_supported_and_sanitized() {
+        let mut summary = summary_fixture();
+        for (provider, label) in [
+            ("future-provider", "future-provider"),
+            ("C:/private", secrets::REDACTED),
+        ] {
+            summary["buckets"][0]["provider"] = json!(provider);
+            let projected = project_fixture(&summary).unwrap();
+            assert_eq!(projected["by_provider"][0]["provider"], label);
+            assert_eq!(projected["by_model"][0]["provider"], label);
+        }
+    }
+
+    #[test]
+    fn distinguishes_unknown_from_measured_zero() {
+        let mut summary = summary_fixture();
+        let bucket = &mut summary["buckets"][0];
+        bucket["totals"]["cachedInputTokens"] = json!(0);
+        bucket["costSource"] = json!("unpriced");
+        bucket["model"] = json!("/discard/model");
+        let projected = project_fixture(&summary).unwrap();
+        assert_eq!(projected["cache_hit_pct"], 0.0);
+        assert!(projected["total_cost_usd"].is_null());
+        assert!(projected["cache_savings_usd"].is_null());
+        assert!(projected["cost_by_type"].is_null());
+        assert_eq!(projected["by_model"][0]["model"], secrets::REDACTED);
+
+        let totals = &mut summary["buckets"][0]["totals"];
+        totals["uncachedInputTokens"] = json!(0);
+        totals["cacheCreationTokens"] = json!(0);
+        let projected = project_fixture(&summary).unwrap();
+        assert_eq!(projected["processed_tokens"], 40);
+        assert!(projected["cache_hit_pct"].is_null());
+    }
+
+    #[test]
+    fn rejects_malformed_or_unsupported_summaries() {
+        for bytes in [
+            br#"{"contractVersion":6,"contractVersion":6,"buckets":[]}"#.as_slice(),
+            br#"{"contractVersion":6,"buckets":[]} true"#,
+            br#"{"contractVersion":6,"buckets":[]}"#,
+            br#"{"contractVersion":6,"buckets":null}"#,
+        ] {
+            assert!(project(bytes).is_none());
+        }
+        let mut summary = summary_fixture();
+        summary["contractVersion"] = json!(7);
+        assert!(project_fixture(&summary).is_none());
+        summary["contractVersion"] = json!(6);
+        for invalid in [json!(-1), json!("60"), json!(1.5), json!(u64::MAX)] {
+            summary["buckets"][0]["totals"]["cachedInputTokens"] = invalid;
+            assert!(project_fixture(&summary).is_none());
+        }
+        summary["buckets"][0]["totals"] = json!([20, 60, 20, 40, 10]);
+        assert!(project_fixture(&summary).is_none());
+    }
+
+    #[test]
+    fn reads_only_present_valid_files_within_the_size_limit() {
+        let dir = storage::tests::temp_root("fw-token-economics");
+        let path = dir.join("summary.json");
+        let unavailable =
+            json!({ "schema_version": SCHEMA_VERSION, "available": false, "cache_hit_pct": null });
+        assert_eq!(read_summary(None), unavailable);
+        assert_eq!(read_summary(Some(&path)), unavailable);
+        assert_eq!(read_summary(Some(&dir)), unavailable);
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(read_summary(Some(&path)), unavailable);
+
+        let mut bytes = serde_json::to_vec(&summary_fixture()).unwrap();
+        bytes.resize(MAX_SUMMARY_BYTES, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_summary(Some(&path))["available"], true);
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_summary(Some(&path)), unavailable);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_overallocated_bucket_categories_without_consuming_other_unsplit_charges() {
+        let mut summary = summary_fixture();
+        summary["buckets"][0]["costUsd"] = json!(5.0);
+        summary["buckets"][0]["categoryCostUsd"] = json!({
+            "input": 2.0, "cacheRead": 1.0, "cacheWrite": 1.0, "output": 2.0
+        });
+        let mut second = summary["buckets"][0].clone();
+        second["provider"] = json!("claude");
+        second["costUsd"] = json!(3.0);
+        second.as_object_mut().unwrap().remove("categoryCostUsd");
+        summary["buckets"].as_array_mut().unwrap().push(second);
+
+        let projected = project_fixture(&summary).unwrap();
+        assert_eq!(projected["total_cost_usd"], 8.0);
+        assert_eq!(
+            projected["cost_by_type"],
+            json!({
+                "input": 0.0, "cache_read": 0.0, "cache_write": 0.0, "output": 0.0, "unsplit": 8.0
+            })
+        );
+        for (key, expected) in [
+            ("processed_tokens", 280),
+            ("cached_input_tokens", 120),
+            ("uncached_input_tokens", 40),
+            ("cache_write_tokens", 40),
+            ("output_tokens", 80),
+            ("reasoning_tokens", 20),
+        ] {
+            assert_eq!(projected[key], expected);
+        }
+    }
+
+    #[test]
+    fn credits_valid_partial_category_allocation_and_puts_residual_in_unsplit() {
+        let mut summary = summary_fixture();
+        summary["buckets"][0]["costUsd"] = json!(5.0);
+        summary["buckets"][0]["categoryCostUsd"] = json!({
+            "input": 1.5, "cacheRead": 0.5, "cacheWrite": 0.5, "output": 1.0
+        });
+
+        let projected = project_fixture(&summary).unwrap();
+        assert_eq!(projected["total_cost_usd"], 5.0);
+        assert_eq!(
+            projected["cost_by_type"],
+            json!({
+                "input": 1.5, "cache_read": 0.5, "cache_write": 0.5, "output": 1.0, "unsplit": 1.5
+            })
+        );
+    }
+
+    #[test]
+    fn unpriced_bucket_handling_stays_unchanged_when_categories_exceed_charge() {
+        let mut summary = summary_fixture();
+        let bucket = &mut summary["buckets"][0];
+        bucket["costSource"] = json!("unpriced");
+        bucket["costUsd"] = json!(5.0);
+        bucket["categoryCostUsd"] = json!({
+            "input": 6.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0
+        });
+
+        let projected = project_fixture(&summary).unwrap();
+        assert_eq!(projected["cost_complete"], false);
+        assert_eq!(projected["unpriced_tokens"], 140);
+        assert!(projected["total_cost_usd"].is_null());
+        assert!(projected["cache_savings_usd"].is_null());
+        assert!(projected["cost_by_type"].is_null());
+    }
+}

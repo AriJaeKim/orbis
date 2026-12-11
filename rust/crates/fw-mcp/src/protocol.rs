@@ -1,0 +1,524 @@
+//! Native stdio JSON-RPC 2.0 MCP server protocol implementation.
+
+use crate::compact::{
+    apply_compact_defaults, bound_tool_answer, is_compact_call, omit_empty_metadata,
+    strip_delivery_receipts_in_value, CompactOptions,
+};
+use crate::sources::{read_bytes, MAX_SOURCE_BYTES};
+use crate::strict_json::{
+    contains_nul, encode_compact_string, encode_frame, parse_strict_bytes, redact_secrets,
+    MAX_FILE_JSON_DEPTH, MAX_OUTPUT_FRAME_BYTES, MAX_REQUEST_JSON_DEPTH,
+};
+use crate::tools::{
+    call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context,
+};
+use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const DEFAULT_SERVER_NAME: &str = "fw";
+pub const SERVER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-read-only");
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1 << 20; // 1 MiB
+pub const MAX_CANCELLED_TRACKED: usize = 256;
+
+pub const ERR_PARSE: i64 = -32700;
+pub const ERR_INVALID_REQUEST: i64 = -32600;
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
+/// The usage view's `initialize` instructions (unchanged without `--collab-file`).
+pub const USAGE_INSTRUCTIONS: &str =
+    "Read-only Fleet Watch usage view. Unknown is never reported as 0.";
+pub const ERR_INVALID_PARAMS: i64 = -32602;
+pub const ERR_INTERNAL: i64 = -32603;
+
+/// Runtime configuration for the Fleet Watch MCP server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub skill_dir: PathBuf,
+    pub queue_file: Option<PathBuf>,
+    /// Agent-collab channel for the read-only collab tools; `None` (default) lists none of them.
+    pub collab_file: Option<PathBuf>,
+    /// Optional pinned Roster prefix (`--agent PREFIX`) authorizing `lesson_propose` / `lesson_verify`.
+    pub pinned_agent: Option<String>,
+    pub server_name: String,
+    pub max_line_bytes: usize,
+    pub max_output_bytes: usize,
+    /// Optional fixed clock (Unix seconds) for deterministic testing.
+    pub fixed_now: Option<f64>,
+    /// Token-efficiency switches for `tools/call` answers.
+    pub compact: CompactOptions,
+}
+
+impl ServerConfig {
+    pub fn new(skill_dir: PathBuf) -> Self {
+        Self {
+            skill_dir,
+            queue_file: None,
+            collab_file: None,
+            pinned_agent: None,
+            server_name: DEFAULT_SERVER_NAME.to_owned(),
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_output_bytes: MAX_OUTPUT_FRAME_BYTES,
+            fixed_now: None,
+            compact: CompactOptions::default(),
+        }
+    }
+}
+
+/// Recorded cancellation notice from `notifications/cancelled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledNotice {
+    pub request_id: String,
+    pub reason: Option<String>,
+}
+
+/// Stateful-per-session MCP server (holds only configuration and bounded cancellation log;
+/// all tool reads are stateless and read-only on each call).
+pub struct McpServer {
+    config: ServerConfig,
+    cancelled: VecDeque<CancelledNotice>,
+}
+
+impl McpServer {
+    pub fn new(config: ServerConfig) -> Self {
+        Self {
+            config,
+            cancelled: VecDeque::new(),
+        }
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    pub fn cancelled_notices(&self) -> &VecDeque<CancelledNotice> {
+        &self.cancelled
+    }
+
+    /// `initialize` instructions; the collab text is added only with a configured channel.
+    fn instructions(&self) -> String {
+        let mut text = USAGE_INSTRUCTIONS.to_owned();
+        if self.config.collab_file.is_some() {
+            text.push_str(&collab_tools::instructions(&self.config.skill_dir));
+        }
+        text
+    }
+
+    fn now_secs(&self) -> f64 {
+        if let Some(fixed) = self.config.fixed_now {
+            return fixed;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// Handle one parsed JSON-RPC message. Returns `Some(response)` for requests or protocol
+    /// errors, and `None` for valid notifications (including `notifications/cancelled`).
+    pub fn handle_value(&mut self, message: Value) -> Option<Value> {
+        let Some(obj) = message.as_object() else {
+            return Some(jsonrpc_error(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "invalid request: expected one JSON object (batches are not supported)",
+            ));
+        };
+
+        let has_id = obj.contains_key("id");
+        let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
+        if has_id && !is_valid_id(&id_val) {
+            return Some(jsonrpc_error(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "invalid request: id must be a string or an integer",
+            ));
+        }
+
+        let version_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+        let method = obj.get("method").and_then(Value::as_str);
+        if !version_ok || method.is_none() || method.is_some_and(|m| m.contains('\0')) {
+            return Some(jsonrpc_error(
+                if has_id { id_val } else { Value::Null },
+                ERR_INVALID_REQUEST,
+                "invalid request",
+            ));
+        }
+        let method = method.unwrap();
+
+        // Notifications have no `id` field and MUST NOT produce a JSON-RPC response.
+        if !has_id {
+            if method == "notifications/cancelled" {
+                self.record_cancellation(obj.get("params"));
+            }
+            return None;
+        }
+
+        let params_map = match obj.get("params") {
+            None => Map::new(),
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => {
+                return Some(jsonrpc_error(
+                    id_val,
+                    ERR_INVALID_PARAMS,
+                    "params must be an object",
+                ));
+            }
+        };
+
+        if contains_nul(&Value::Object(params_map.clone())) {
+            return Some(jsonrpc_error(
+                id_val,
+                ERR_INVALID_PARAMS,
+                "params hold NUL or text that is not valid UTF-8",
+            ));
+        }
+
+        match method {
+            "initialize" => {
+                let asked = params_map.get("protocolVersion").and_then(Value::as_str);
+                let version = asked
+                    .filter(|v| PROTOCOL_VERSIONS.contains(v))
+                    .unwrap_or(PROTOCOL_VERSIONS[0]);
+                Some(jsonrpc_result(
+                    id_val,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": {
+                            "tools": {
+                                "listChanged": false
+                            }
+                        },
+                        "serverInfo": {
+                            "name": self.config.server_name,
+                            "version": SERVER_VERSION
+                        },
+                        "instructions": self.instructions()
+                    }),
+                ))
+            }
+            "ping" => Some(jsonrpc_result(id_val, json!({}))),
+            "tools/list" => {
+                let tools = list_tools_with_context(
+                    &self.config.skill_dir,
+                    self.config.collab_file.as_deref(),
+                    self.config.pinned_agent.as_deref(),
+                );
+                Some(jsonrpc_result(id_val, json!({ "tools": tools })))
+            }
+            "tools/call" => {
+                let Some(tool_name) = params_map.get("name").and_then(Value::as_str) else {
+                    return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
+                };
+                let mut args_map = match params_map.get("arguments") {
+                    None => Map::new(),
+                    Some(Value::Object(m)) => m.clone(),
+                    Some(_) => {
+                        return Some(jsonrpc_error(
+                            id_val,
+                            ERR_INVALID_PARAMS,
+                            "arguments must be an object",
+                        ));
+                    }
+                };
+                let opts = &self.config.compact;
+                if opts.compact_default {
+                    apply_compact_defaults(tool_name, &mut args_map);
+                }
+                let compact_call = is_compact_call(tool_name, &args_map);
+                let now = self.now_secs();
+                match call_tool_with_context(
+                    tool_name,
+                    &args_map,
+                    &self.config.skill_dir,
+                    self.config.queue_file.as_deref(),
+                    self.config.collab_file.as_deref(),
+                    self.config.pinned_agent.as_deref(),
+                    now,
+                ) {
+                    Ok(output) => {
+                        let mut payload = output.payload;
+                        if opts.strip_delivery_receipts {
+                            strip_delivery_receipts_in_value(&mut payload);
+                        }
+                        let explicit_fields = match args_map.get("fields") {
+                            Some(Value::String(s)) => !s.trim().is_empty(),
+                            Some(Value::Array(a)) => !a.is_empty(),
+                            _ => false,
+                        };
+                        if opts.omit_empty_metadata && compact_call && !explicit_fields {
+                            omit_empty_metadata(tool_name, &mut payload);
+                        }
+                        let Ok(text) = encode_compact_string(&payload) else {
+                            return Some(jsonrpc_error(id_val, ERR_INTERNAL, "internal error"));
+                        };
+                        let (text, structured) =
+                            if collab_tools::is_collab_tool(tool_name)
+                                || lesson_tools::is_lesson_tool(tool_name)
+                            {
+                                // Collab read tools and Coach lesson tools enforce their own
+                                // pagination/char caps and contractually return an explicit error
+                                // rather than a truncated JSON envelope; the JSON-RPC frame cap
+                                // still applies.
+                                (text, payload)
+                            } else {
+                                bound_tool_answer(payload, text, opts.max_tool_text_bytes)
+                            };
+                        Some(jsonrpc_result(
+                            id_val,
+                            json!({
+                                "content": [{ "type": "text", "text": text }],
+                                "structuredContent": structured,
+                                "isError": output.is_error
+                            }),
+                        ))
+                    }
+                    Err(bad) => Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, &bad.0)),
+                }
+            }
+            _ => Some(jsonrpc_error(
+                id_val,
+                ERR_METHOD_NOT_FOUND,
+                "method not found",
+            )),
+        }
+    }
+
+    fn record_cancellation(&mut self, params: Option<&Value>) {
+        let Some(obj) = params.and_then(Value::as_object) else {
+            return;
+        };
+        let id_str = match obj.get("requestId") {
+            Some(Value::String(s)) if !s.contains('\0') && s.len() <= 128 => s.clone(),
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+            _ => return,
+        };
+        let reason = obj
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains('\0'))
+            .map(|s| s.chars().take(200).collect());
+        if self.cancelled.len() >= MAX_CANCELLED_TRACKED {
+            self.cancelled.pop_front();
+        }
+        self.cancelled.push_back(CancelledNotice {
+            request_id: id_str,
+            reason,
+        });
+    }
+
+    /// Serve newline-delimited JSON-RPC 2.0 frames from `reader` to `writer` until clean EOF.
+    ///
+    /// Guarantees:
+    /// - Strictly bounded input line reads (`max_line_bytes`).
+    /// - Strictly bounded output frames (`max_output_bytes`).
+    /// - Panic isolation and fail-closed `-32603` error envelopes (never leaks secrets).
+    /// - Clean shutdown on stdin EOF or stdout `BrokenPipe`.
+    pub fn serve<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> io::Result<()> {
+        let max_line = self.config.max_line_bytes.max(128);
+        let max_output = self.config.max_output_bytes.max(256);
+
+        loop {
+            match read_bounded_line(&mut reader, max_line)? {
+                LineRead::Eof => return Ok(()),
+                LineRead::Oversized => {
+                    let resp = jsonrpc_error(Value::Null, ERR_INVALID_REQUEST, "request too large");
+                    if !write_safe_frame(&mut writer, &resp, Value::Null, max_output)? {
+                        return Ok(());
+                    }
+                }
+                LineRead::Line(raw_line) => {
+                    if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    let (parsed, parse_err) = match parse_strict_bytes(&raw_line, MAX_REQUEST_JSON_DEPTH) {
+                        Ok(val) => (Some(val), None),
+                        Err(_) => (
+                            None,
+                            Some(jsonrpc_error(Value::Null, ERR_PARSE, "parse error")),
+                        ),
+                    };
+
+                    let response = if let Some(err_resp) = parse_err {
+                        Some(err_resp)
+                    } else {
+                        let msg = parsed.unwrap();
+                        let fallback_id = msg
+                            .as_object()
+                            .and_then(|o| o.get("id"))
+                            .filter(|v| is_valid_id(v))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        match catch_unwind(AssertUnwindSafe(|| self.handle_value(msg))) {
+                            Ok(resp) => resp,
+                            Err(_) => {
+                                eprintln!("fw-mcp: internal panic recovered");
+                                Some(jsonrpc_error(fallback_id, ERR_INTERNAL, "internal error"))
+                            }
+                        }
+                    };
+
+                    if let Some(resp) = response {
+                        let id_fallback = resp
+                            .as_object()
+                            .and_then(|o| o.get("id"))
+                            .filter(|v| is_valid_id(v))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        if !write_safe_frame(&mut writer, &resp, id_fallback, max_output)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_valid_id(value: &Value) -> bool {
+    match value {
+        Value::String(s) => !s.contains('\0'),
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
+}
+
+pub fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": redact_secrets(message)
+        }
+    })
+}
+
+pub fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn write_safe_frame<W: Write>(
+    writer: &mut W,
+    response: &Value,
+    fallback_id: Value,
+    max_output: usize,
+) -> io::Result<bool> {
+    let frame = match encode_frame(response, max_output) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprintln!("fw-mcp: response framing failed or exceeded limit");
+            let err_with_id = jsonrpc_error(fallback_id, ERR_INTERNAL, "internal error");
+            match encode_frame(&err_with_id, max_output) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let err_null = jsonrpc_error(Value::Null, ERR_INTERNAL, "internal error");
+                    encode_frame(&err_null, usize::MAX).expect("minimal error frame must encode")
+                }
+            }
+        }
+    };
+
+    match writer.write_all(&frame).and_then(|()| writer.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+enum LineRead {
+    Eof,
+    Line(Vec<u8>),
+    Oversized,
+}
+
+/// Read one `\n`-delimited line from `reader` without allocating more than `max_bytes`.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(if oversized {
+                LineRead::Oversized
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !oversized {
+                if buf.len().saturating_add(take) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..take]);
+                }
+            }
+            reader.consume(take);
+            return Ok(if oversized {
+                LineRead::Oversized
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+
+        let len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(len) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+/// Read startup-only JSON `--sources-config` safely (expects `{ "queue_file"?: "<abs path>" }`).
+/// Diagnostics never echo file contents.
+pub fn load_sources_config(path: &Path) -> Result<Option<PathBuf>, String> {
+    let path_str = path.to_string_lossy();
+    if path_str.contains('\0') || !path.is_absolute() {
+        return Err("absolute sources-config path required".to_owned());
+    }
+    let read = read_bytes(path, None, MAX_SOURCE_BYTES);
+    let Some(raw) = read.bytes else {
+        return Err(format!("sources-config {}", read.state.as_str()));
+    };
+    let val = parse_strict_bytes(&raw, MAX_FILE_JSON_DEPTH)
+        .map_err(|_| "sources-config invalid JSON object".to_owned())?;
+    let Some(obj) = val.as_object() else {
+        return Err("sources-config expected object with only queue_file".to_owned());
+    };
+    if obj.keys().any(|k| k != "queue_file") {
+        return Err("sources-config expected object with only queue_file".to_owned());
+    }
+    let Some(qf) = obj.get("queue_file") else {
+        return Ok(None);
+    };
+    let Some(s) = qf.as_str() else {
+        return Err("sources-config queue_file must be an absolute path".to_owned());
+    };
+    if s.contains('\0') {
+        return Err("sources-config queue_file must be an absolute path".to_owned());
+    }
+    let qpath = PathBuf::from(s);
+    if !qpath.is_absolute() {
+        return Err("sources-config queue_file must be an absolute path".to_owned());
+    }
+    Ok(Some(qpath))
+}

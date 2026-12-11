@@ -1,0 +1,193 @@
+/* Collapsible inline RAG Trace card — visible ONLY in Engineer & Complex modes. */
+
+:root[data-mode="default"] .fw-rag-trace-card,
+:root[data-mode="vibe"] .fw-rag-trace-card,
+:root:not([data-mode]) .fw-rag-trace-card,
+[data-mode="default"] .fw-rag-trace-card,
+[data-mode="vibe"] .fw-rag-trace-card,
+[data-mode="new"] .fw-rag-trace-card {
+  display: none !important;
+}
+
+:root:not([data-mode]) [data-mode="engineer"] .fw-rag-trace-card,
+:root:not([data-mode]) [data-mode="complex"] .fw-rag-trace-card {
+  display: block !important;
+}
+
+.fw-rag-trace-card {
+  margin: 6px 0 8px;
+  border: 1px solid var(--line, #243049);
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  color: var(--text, #e6ebf5);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.fw-rag-trace-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--muted, #8b97ad);
+}
+
+.fw-rag-trace-summary::-webkit-details-marker {
+  display: none;
+}
+
+.fw-rag-trace-summary::after {
+  content: "▸";
+  font-size: 11px;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.fw-rag-trace-card[open] > .fw-rag-trace-summary::after {
+  content: "▾";
+}
+
+.fw-rag-trace-summary:hover {
+  color: var(--text, #e6ebf5);
+}
+
+.fw-rag-trace-summary:focus-visible {
+  outline: 2px solid var(--accent, #38d39f);
+  outline-offset: -2px;
+}
+
+.fw-rag-trace-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-rag-trace-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted, #8b97ad);
+  flex-shrink: 0;
+}
+
+.fw-rag-trace-card[data-rag-status="ok"] .fw-rag-trace-dot {
+  background: var(--ok, #38d39f);
+}
+
+.fw-rag-trace-card[data-rag-status="timeout"] .fw-rag-trace-dot,
+.fw-rag-trace-card[data-rag-status="unavailable"] .fw-rag-trace-dot {
+  background: var(--warn, #f5b84b);
+}
+
+.fw-rag-trace-body {
+  border-top: 1px solid var(--line, #243049);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fw-rag-trace-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fw-rag-trace-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted, #8b97ad);
+}
+
+.fw-rag-trace-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel, #121826);
+  color: var(--text, #e6ebf5);
+}
+
+.fw-rag-trace-copy {
+  flex: none;
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel, #121826);
+  color: var(--text, #e6ebf5);
+  cursor: pointer;
+}
+
+.fw-rag-trace-copy:hover {
+  border-color: var(--accent, #38d39f);
+  color: var(--accent, #38d39f);
+}
+
+.fw-rag-trace-copy:focus-visible {
+  outline: 2px solid var(--accent, #38d39f);
+  outline-offset: 2px;
+}
+
+.fw-rag-trace-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fw-rag-trace-item {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line, #243049);
+  background: var(--bg, #0b0f17);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.fw-rag-trace-context {
+  margin: 0;
+  padding: 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line, #243049);
+  background: var(--bg, #0b0f17);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-x: auto;
+  max-height: 220px;
+}
+
+.fw-rag-trace-empty {
+  color: var(--muted, #8b97ad);
+  font-size: 11.5px;
+}
+
+@media (forced-colors: active) {
+  .fw-rag-trace-card,
+  .fw-rag-trace-chip,
+  .fw-rag-trace-copy,
+  .fw-rag-trace-item,
+  .fw-rag-trace-context {
+    border: 1px solid CanvasText;
+  }
+}

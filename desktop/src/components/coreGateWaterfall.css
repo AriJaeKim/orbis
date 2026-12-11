@@ -1,0 +1,188 @@
+/* Tufte-grade CORE gate duration waterfall (Phase 3b, Item 25) */
+.fw-waterfall {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fw-space-1, 4px);
+  min-width: 0;
+}
+
+.fw-waterfall-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--fw-space-2, 8px);
+  padding: 0 var(--fw-space-1, 4px);
+  font-size: 11px;
+  color: var(--fw-text-muted, #7c8698);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fw-waterfall-list {
+  display: flex;
+  flex-direction: column;
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: var(--fw-radius-md, 8px);
+  background: var(--fw-surface-1, #111419);
+  overflow: hidden;
+}
+
+.fw-waterfall-row {
+  display: grid;
+  grid-template-columns: auto minmax(120px, 1.2fr) minmax(100px, 2fr) auto auto;
+  align-items: center;
+  gap: var(--fw-space-3, 12px);
+  width: 100%;
+  padding: 6px var(--fw-space-3, 12px);
+  border: 0;
+  border-bottom: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  background: transparent;
+  color: var(--fw-text-primary, #e6ebf5);
+  font-family: var(--fw-font-sans, Inter, system-ui, sans-serif);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--fw-transition-fast, 100ms cubic-bezier(0.2, 0, 0, 1));
+}
+
+.fw-waterfall-row:last-child {
+  border-bottom: 0;
+}
+
+.fw-waterfall-row:hover {
+  background: var(--fw-surface-hover, #1e232c);
+}
+
+.fw-waterfall-row.is-selected {
+  background: var(--fw-surface-2, #171b22);
+}
+
+.fw-waterfall-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 72px;
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.fw-waterfall-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--fw-text-muted, #7c8698);
+}
+
+.fw-waterfall-status.is-pass {
+  color: var(--fw-ok, #38d39f);
+}
+
+.fw-waterfall-status.is-pass .fw-waterfall-dot {
+  background: var(--fw-ok, #38d39f);
+}
+
+.fw-waterfall-status.is-fail {
+  color: var(--fw-bad, #f2686b);
+}
+
+.fw-waterfall-status.is-fail .fw-waterfall-dot {
+  background: var(--fw-bad, #f2686b);
+}
+
+.fw-waterfall-status.is-running {
+  color: var(--fw-warn, #f5b84b);
+}
+
+.fw-waterfall-status.is-running .fw-waterfall-dot {
+  background: var(--fw-warn, #f5b84b);
+}
+
+.fw-waterfall-status.is-muted {
+  color: var(--fw-text-muted, #7c8698);
+}
+
+.fw-waterfall-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.fw-waterfall-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fw-text-primary, #e6ebf5);
+}
+
+.fw-waterfall-sha {
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--fw-text-muted, #7c8698);
+  flex-shrink: 0;
+}
+
+.fw-waterfall-track {
+  position: relative;
+  height: 8px;
+  background: var(--fw-canvas, #0b0d10);
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.fw-waterfall-bar {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  left: 0;
+  border-radius: 1px;
+  background: var(--fw-text-muted, #7c8698);
+  transition: width var(--fw-transition-fast, 100ms cubic-bezier(0.2, 0, 0, 1));
+}
+
+.fw-waterfall-bar.is-pass {
+  background: var(--fw-ok, #38d39f);
+}
+
+.fw-waterfall-bar.is-fail {
+  background: var(--fw-bad, #f2686b);
+}
+
+.fw-waterfall-bar.is-running {
+  background: var(--fw-warn, #f5b84b);
+}
+
+.fw-waterfall-counts,
+.fw-waterfall-duration {
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--fw-text-secondary, #a8b2c3);
+  white-space: nowrap;
+  text-align: right;
+}
+
+.fw-waterfall-failed-count {
+  color: var(--fw-bad, #f2686b);
+}
+
+.fw-waterfall-unknown {
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--fw-text-muted, #7c8698);
+  cursor: help;
+}
+
+.fw-waterfall-empty {
+  padding: var(--fw-space-2, 8px) var(--fw-space-3, 12px);
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: var(--fw-radius-md, 8px);
+  background: var(--fw-surface-1, #111419);
+  font-size: 12px;
+}

@@ -1,0 +1,28 @@
+//! Subscription quotas, API rate limits, and offline usage accounting.
+//!
+//! Provider probes accept explicit inputs. The normalized output carries no paths,
+//! account identifiers, credentials, or provider error bodies.
+
+mod byok;
+mod compact;
+mod io;
+mod ledger;
+mod meter;
+mod process;
+mod scan_cache;
+
+pub use byok::ApiHeaders;
+pub use io::MAX_QUOTA_RESPONSE_BYTES;
+pub use compact::{
+    COMPACT_SNAPSHOT_VERSION, UNKNOWN, compact_snapshot_json, compact_snapshot_value,
+};
+pub use ledger::{
+    Ledger, LedgerError, LedgerFormat, TokenCounts, UsageEntry, UsageSource, read_ledger,
+    read_ledger_file,
+};
+pub use meter::{Meter, MeterError, MeterLimits, MeterSource, Provider, Window, poll, poll_antigravity_usage, read_codex_rate_limits};
+pub use process::ChildGuard;
+pub use scan_cache::{
+    CacheLoad, GUARD_BYTES, IncrementalScan, MAX_CACHE_BYTES, MAX_CACHED_FILES,
+    SCAN_CACHE_FILE_NAME, SCAN_CACHE_VERSION, ScanCache,
+};

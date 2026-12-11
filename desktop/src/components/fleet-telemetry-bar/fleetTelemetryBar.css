@@ -1,0 +1,125 @@
+/* Active Agents & Fleet Telemetry Bar. Wraps on narrow viewports; column-safe at 360px. */
+
+.ftb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px 16px;
+  min-width: 0;
+  padding: 10px 14px;
+  color: var(--text, #e6ebf5);
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+}
+
+.ftb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ftb-label {
+  font-size: 11.5px;
+  color: var(--muted, #8b97ad);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ftb-value {
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ftb-group[data-state="unknown"] .ftb-value {
+  color: var(--muted, #8b97ad);
+}
+
+.ftb-sub {
+  font-size: 12.5px;
+  color: var(--muted, #8b97ad);
+  overflow-wrap: anywhere;
+}
+
+.ftb-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.ftb-host {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ftb-host-name {
+  overflow-wrap: anywhere;
+}
+
+.ftb-host-link,
+.ftb-host-count {
+  color: var(--muted, #8b97ad);
+}
+
+.ftb-host-count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.ftb-refill {
+  font-size: 12px;
+  color: var(--ok, #4cc38a);
+}
+
+.ftb-refill[data-refill="below-floor"] {
+  color: var(--warn, #f0b429);
+}
+
+.ftb-refill[data-refill="unknown"] {
+  color: var(--muted, #8b97ad);
+}
+
+.ftb-badge,
+.ftb-pill {
+  align-self: flex-start;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--line, #243049);
+  color: var(--text, #e6ebf5);
+}
+
+.ftb-badge[data-level="ok"] {
+  border-color: var(--ok, #4cc38a);
+}
+
+.ftb-badge[data-level="warn"] {
+  border-color: var(--warn, #f0b429);
+  color: var(--warn, #f0b429);
+}
+
+.ftb-badge[data-level="halt"] {
+  border-color: var(--bad, #ef5b5b);
+  color: var(--bad, #ef5b5b);
+}
+
+.ftb-badge[data-level="unknown"],
+.ftb-pill[data-burn="unknown"] {
+  color: var(--muted, #8b97ad);
+  border-style: dashed;
+}
+
+.ftb-pill[data-burn="on"] {
+  border-color: var(--warn, #f0b429);
+  color: var(--warn, #f0b429);
+}

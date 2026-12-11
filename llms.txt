@@ -1,0 +1,40 @@
+# Orbis
+
+> Open-source, local-first Rust/Tauri multi-agent orchestrator and AI usage/pace watcher. Monitors Claude, Codex, and Gemini quota meters locally, enforces fail-closed pacing gates, and coordinates multi-agent workflows without cloud lock-in.
+
+## Overview
+
+- Repository: https://github.com/AriJaeKim/fleet-watch
+- Stack: Rust (`rust/crates/fw-core`, `fw-daemon`), Tauri v2 + React (`desktop/`), native CLI (`fleet-watch`), hook shim (`fw-hook-shim`) and MCP server (`fw-mcp`)
+- Core guarantees: Local-first telemetry, unknown != 0% (fail-closed dispatch gate), signed offline-capable updates, zero silent config edits
+
+## Key Documentation
+
+- [README](README.md): Native setup, features and desktop overview
+- [Setup Guide](docs/SETUP.md): Build from source, start the daemon and check its status
+- [Architecture](docs/ARCHITECTURE.md): System components, watcher daemon, and data flow
+- [Desktop Tauri App](desktop/README.md): Tauri v2 + React native desktop app and local web preview
+- [Meters & Pacing](docs/METERS.md): Provider usage meters, reset windows, and even-pace math
+- [Dispatch Gate](docs/DISPATCH_GATE.md): Fail-closed team gate and headroom rules
+- [Feature Workflow](docs/FEATURE_WORKFLOW.md): Multi-agent orchestration, worktrees, and verification gates
+- [Read-Only Usage MCP](docs/mcp-read-only.md): `fw` MCP server tools and configuration
+- [Collaboration MCP](docs/collab-mcp.md): Append-only coordination channel and task leases
+- [Field Guide](docs/Fleet-Watch-Field-Guide.html): Interactive visual overview of Orbis
+
+## License
+
+- [LICENSE](LICENSE): Repository license terms (see also [Licensing FAQ](docs/LICENSING.md))
+
+## Funding & Sponsorship
+
+```yaml
+schema: fleet-watch-funding/v1
+project: Orbis
+repository: https://github.com/AriJaeKim/fleet-watch
+funding_config: .github/FUNDING.yml
+github_sponsors: AriJaeKim
+open_collective: null # placeholder
+ko_fi: null # placeholder
+```
+
+- [GitHub Sponsors](https://github.com/sponsors/AriJaeKim): Primary sponsorship channel configured in [.github/FUNDING.yml](.github/FUNDING.yml)

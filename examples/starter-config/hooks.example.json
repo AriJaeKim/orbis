@@ -1,0 +1,137 @@
+{
+  "_comment": "Redacted Fleet Watch hooks starter template. Copy hooks_pack_config to your private hooks config file and adapt provider_hooks to your CLI/IDE settings.",
+  "hooks_pack_config": {
+    "schema_version": 1,
+    "enabled": true,
+    "role": "coordinator",
+    "integrations": {
+      "t3": {
+        "enabled": false
+      }
+    },
+    "roots": {
+      "references": [
+        "<SKILL_DIR>",
+        "<WORKTREE_ROOT>"
+      ]
+    },
+    "modules": {
+      "guard_protected_branches": {
+        "enabled": true,
+        "on_error": "ask",
+        "branches": [
+          "main",
+          "master",
+          "production"
+        ],
+        "tools": [
+          "Bash",
+          "PowerShell"
+        ],
+        "action": "deny",
+        "message": "Direct pushes to protected branches are blocked; open a PR from an isolated worktree.",
+        "unqualified_push": "ask"
+      },
+      "guard_commands": {
+        "enabled": true,
+        "on_error": "ask",
+        "coach_decision": "ask",
+        "rules": [
+          {
+            "tools": [
+              "Bash",
+              "PowerShell"
+            ],
+            "pattern": "\\brm\\s+-rf\\s+[/~]",
+            "action": "deny",
+            "message": "Refusing recursive delete outside task scratch directories.",
+            "id": "block-destructive-root-rm"
+          }
+        ]
+      },
+      "guard_paths": {
+        "enabled": true,
+        "on_error": "ask",
+        "rules": [
+          {
+            "tools": [
+              "Read",
+              "Write",
+              "Edit"
+            ],
+            "prefixes": [
+              "<PRIVATE_SECRETS_DIR>"
+            ],
+            "ignore_case": true,
+            "action": "deny",
+            "message": "Private secrets directory is off-limits to automated edits.",
+            "id": "protect-live-secrets"
+          }
+        ]
+      },
+      "handoff_snapshot": {
+        "enabled": true,
+        "handoff_path": "<HOOK_STATE_DIR>/handoff.md",
+        "state_root": "<HOOK_STATE_DIR>",
+        "max_bytes": 4096,
+        "excerpt_chars": 1500,
+        "manual_handoff": "preserve",
+        "workspace_state": true
+      }
+    }
+  },
+  "provider_hooks_template": {
+    "_comment": "Register these entries with a Claude Code compatible hook runner after replacing the paths.",
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "^(?:Bash|PowerShell|Monitor)$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "fw-hook-shim --module guard_commands --config \"<HOOKS_CONFIG_PATH>\"",
+              "timeout": 5
+            },
+            {
+              "type": "command",
+              "command": "fw-hook-shim --module guard_protected_branches --config \"<HOOKS_CONFIG_PATH>\"",
+              "timeout": 5
+            }
+          ]
+        },
+        {
+          "matcher": "^(?:Bash|PowerShell)$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "fw-hook-shim --module dispatch_gate_hook --skill-dir \"<SKILL_DIR>\"",
+              "timeout": 5
+            }
+          ]
+        },
+        {
+          "matcher": "^(?:Read|Write|Edit)$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "fw-hook-shim --module guard_paths --config \"<HOOKS_CONFIG_PATH>\"",
+              "timeout": 5
+            }
+          ]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "matcher": "^(?:Write|Edit)$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "fw-hook-shim --module usage_hook --skill-dir \"<SKILL_DIR>\" --compact",
+              "timeout": 5
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,235 @@
+//! CLI binary for the Fleet Watch native Rust stdio JSON-RPC 2.0 MCP server (`fw-mcp`).
+
+use fw_mcp::compact::{
+    env_flag_on, CompactOptions, COMPACT_ENV, DEFAULT_MAX_TOOL_TEXT_BYTES, MIN_MAX_TOOL_TEXT_BYTES,
+};
+use fw_mcp::{
+    load_sources_config, serve_stdio, ServerConfig, DEFAULT_MAX_LINE_BYTES, DEFAULT_SERVER_NAME,
+    SERVER_VERSION,
+};
+use std::env;
+use std::io::{self, BufReader};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn print_help() {
+    eprintln!(
+        "fw-mcp {SERVER_VERSION} — Fleet Watch read-only stdio JSON-RPC 2.0 MCP server\n\
+         \n\
+         USAGE:\n\
+           fw-mcp [--skill-dir DIR] [--queue-file FILE | --sources-config PATH]\n\
+                  [--collab-file FILE] [--agent PREFIX] [--server-name fw|cuw] [--max-line-bytes N]\n\
+                  [--max-output-bytes N] [--compact-default] [--max-tool-text-bytes N]\n\
+                  [--keep-delivery-receipts] [--omit-empty-metadata | --keep-empty-metadata]\n\
+         \n\
+         OPTIONS:\n\
+           --skill-dir DIR        Fleet Watch data/skill directory (default: current directory)\n\
+           --queue-file FILE      Markdown work queue file for queue_status\n\
+           --collab-file FILE     Agent-collab channel: adds collab_read, collab_post, collab_status,\n\
+                                  roster_status, collab_headers and collab_fetch (off unless given)\n\
+           --agent PREFIX         Pin this server to one Roster prefix for Coach lesson_propose/lesson_verify\n\
+           --sources-config PATH  Absolute path to startup-only JSON source config\n\
+           --server-name NAME     Name advertised in initialize (fw or deprecated cuw; default: fw)\n\
+           --max-line-bytes N     Maximum bytes per JSON-RPC input line (default: {DEFAULT_MAX_LINE_BYTES})\n\
+           --max-output-bytes N   Maximum bytes per JSON-RPC output line (default: 4194304)\n\
+           --compact-default      Default tools to compact answers (also {COMPACT_ENV}=1)\n\
+           --max-tool-text-bytes N  Cap one tool answer; a cut answer ends in [truncated] (default: {DEFAULT_MAX_TOOL_TEXT_BYTES})\n\
+           --keep-delivery-receipts  Keep collab delivery receipt lines (default: stripped)\n\
+           --omit-empty-metadata  Omit null/empty optional keys in compact answers (opt-in)\n\
+           --keep-empty-metadata  Keep null/empty optional keys in compact answers (default)\n\
+           -V, --version          Print version and exit\n\
+           -h, --help             Print this help and exit"
+    );
+}
+
+fn parse_args() -> Result<Option<ServerConfig>, String> {
+    let mut args = env::args().skip(1);
+    let mut skill_dir: Option<PathBuf> = None;
+    let mut queue_file: Option<PathBuf> = None;
+    let mut sources_config: Option<PathBuf> = None;
+    let mut collab_file: Option<PathBuf> = None;
+    let mut pinned_agent: Option<String> = None;
+    let mut server_name = DEFAULT_SERVER_NAME.to_owned();
+    let mut max_line_bytes = DEFAULT_MAX_LINE_BYTES;
+    let mut max_output_bytes = fw_mcp::strict_json::MAX_OUTPUT_FRAME_BYTES;
+    let mut compact = CompactOptions {
+        compact_default: env_flag_on(env::var(COMPACT_ENV).ok().as_deref()),
+        ..CompactOptions::default()
+    };
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                eprintln!("fw-mcp {SERVER_VERSION}");
+                return Ok(None);
+            }
+            "--skill-dir" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--skill-dir requires a value".to_owned())?;
+                skill_dir = Some(PathBuf::from(val));
+            }
+            "--queue-file" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--queue-file requires a value".to_owned())?;
+                queue_file = Some(PathBuf::from(val));
+            }
+            "--collab-file" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--collab-file requires a value".to_owned())?;
+                collab_file = Some(PathBuf::from(val));
+            }
+            "--agent" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--agent requires a value".to_owned())?;
+                let validated = fw_mcp::tools::lesson_tools::validate_agent_prefix(&val)
+                    .map_err(|e| format!("--agent: {}", e.0))?;
+                pinned_agent = Some(validated);
+            }
+            "--sources-config" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--sources-config requires a value".to_owned())?;
+                sources_config = Some(PathBuf::from(val));
+            }
+            "--server-name" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--server-name requires a value".to_owned())?;
+                if val != "fw" && val != "cuw" {
+                    return Err("--server-name must be \"fw\" or \"cuw\"".to_owned());
+                }
+                server_name = val;
+            }
+            "--max-line-bytes" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--max-line-bytes requires a value".to_owned())?;
+                max_line_bytes = val
+                    .parse::<usize>()
+                    .map_err(|_| "--max-line-bytes must be a positive integer".to_owned())?;
+                if max_line_bytes < 128 {
+                    return Err("--max-line-bytes must be at least 128".to_owned());
+                }
+            }
+            "--max-output-bytes" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--max-output-bytes requires a value".to_owned())?;
+                max_output_bytes = val
+                    .parse::<usize>()
+                    .map_err(|_| "--max-output-bytes must be a positive integer".to_owned())?;
+                if max_output_bytes < 256 {
+                    return Err("--max-output-bytes must be at least 256".to_owned());
+                }
+            }
+            "--compact-default" => compact.compact_default = true,
+            "--keep-delivery-receipts" => compact.strip_delivery_receipts = false,
+            "--omit-empty-metadata" => compact.omit_empty_metadata = true,
+            "--keep-empty-metadata" => compact.omit_empty_metadata = false,
+            "--max-tool-text-bytes" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--max-tool-text-bytes requires a value".to_owned())?;
+                let cap = val
+                    .parse::<usize>()
+                    .map_err(|_| "--max-tool-text-bytes must be a positive integer".to_owned())?;
+                if cap < MIN_MAX_TOOL_TEXT_BYTES {
+                    return Err(format!(
+                        "--max-tool-text-bytes must be at least {MIN_MAX_TOOL_TEXT_BYTES}"
+                    ));
+                }
+                compact.max_tool_text_bytes = cap;
+            }
+            _ => {
+                return Err("unknown argument".to_owned());
+            }
+        }
+    }
+
+    if queue_file.is_some() && sources_config.is_some() {
+        return Err("--queue-file and --sources-config are mutually exclusive".to_owned());
+    }
+
+    let resolved_skill = match skill_dir {
+        Some(p) => {
+            if p.is_absolute() {
+                p
+            } else {
+                env::current_dir()
+                    .map_err(|_| "could not determine current working directory".to_owned())?
+                    .join(p)
+            }
+        }
+        None => env::current_dir()
+            .map_err(|_| "could not determine current working directory".to_owned())?,
+    };
+
+    let resolved_queue = if let Some(cfg_path) = sources_config {
+        load_sources_config(&cfg_path)?
+    } else if let Some(qf) = queue_file {
+        if qf.is_absolute() {
+            Some(qf)
+        } else {
+            Some(
+                env::current_dir()
+                    .map_err(|_| "could not determine current working directory".to_owned())?
+                    .join(qf),
+            )
+        }
+    } else {
+        None
+    };
+
+    let resolved_collab = match collab_file {
+        Some(p) if p.is_absolute() => Some(p),
+        Some(p) => Some(
+            env::current_dir()
+                .map_err(|_| "could not determine current working directory".to_owned())?
+                .join(p),
+        ),
+        None => None,
+    };
+
+    let mut cfg = ServerConfig::new(resolved_skill);
+    cfg.collab_file = resolved_collab;
+    cfg.pinned_agent = pinned_agent;
+    cfg.queue_file = resolved_queue;
+    cfg.server_name = server_name;
+    cfg.max_line_bytes = max_line_bytes;
+    cfg.max_output_bytes = max_output_bytes;
+    cfg.compact = compact;
+    Ok(Some(cfg))
+}
+
+fn main() -> ExitCode {
+    let config = match parse_args() {
+        Ok(Some(c)) => c,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("fw-mcp: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let reader = BufReader::new(stdin.lock());
+    let writer = stdout.lock();
+
+    match serve_stdio(config, reader, writer) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fw-mcp: io error: {}", e.kind());
+            ExitCode::FAILURE
+        }
+    }
+}

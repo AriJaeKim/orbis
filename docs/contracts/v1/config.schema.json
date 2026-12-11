@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fleet Watch watch, meter and dispatch configuration v1",
+  "type": "object",
+  "properties": {
+    "timezone": {"type": ["string", "null"]},
+    "reset_weekday": {"type": ["integer", "null"], "minimum": 0, "maximum": 6},
+    "reset_hour": {"type": ["integer", "null"], "minimum": 0, "maximum": 23},
+    "work_days": {"type": ["array", "null"], "items": {"type": "integer", "minimum": 0, "maximum": 6}},
+    "auto_reset": {"type": ["boolean", "null"]},
+    "window_budget_m": {"type": ["number", "null"]},
+    "window_min_reading_pct": {"type": ["number", "null"]},
+    "interval_s": {"type": ["number", "null"]},
+    "remind_min": {"type": ["number", "null"]},
+    "meters": {"type": ["array", "null"], "items": {"type": "string"}},
+    "meter_max_age_min": {"type": ["number", "null"]},
+    "meter_refresh_s": {"type": ["number", "null"]},
+    "meter_poll": {"type": ["boolean", "null"]},
+    "meter_poll_min": {"type": ["number", "null"]},
+    "meter_record": {"type": ["boolean", "null"]},
+    "burn": {"type": "boolean"},
+    "burn_mode": {"type": "object", "additionalProperties": {"type": "boolean"}},
+    "dispatch_gate": {"$ref": "#/$defs/dispatchGate"}
+  },
+  "$defs": {
+    "dispatchGate": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "step_down": {"type": "boolean"},
+        "pace_exemptions": {"type": "boolean"},
+        "daemon_file": {"type": "boolean"},
+        "posts": {"type": "boolean"},
+        "mcp_tool": {"type": "boolean"},
+        "enforce": {"type": "boolean"},
+        "throttle": {"type": "boolean"},
+        "failover": {"type": "boolean"},
+        "reopen_margin_pts": {"type": "number", "minimum": 0, "maximum": 50},
+        "hold_at_pct": {"type": "number", "minimum": 1, "maximum": 100},
+        "prior_max_age_s": {"type": "number", "minimum": 60, "maximum": 86400},
+        "post_min_gap_s": {"type": "number", "minimum": 0, "maximum": 86400},
+        "doc_max_age_s": {"type": "number", "minimum": 60, "maximum": 86400},
+        "stuck_after_s": {"type": "number", "minimum": 60, "maximum": 604800},
+        "clock_skew_s": {"type": "number", "minimum": 0, "maximum": 3600},
+        "max_doc_bytes": {"type": "number", "minimum": 1024, "maximum": 16777216},
+        "hook_log_max_bytes": {"type": "number", "minimum": 1024, "maximum": 16777216},
+        "team_status_max_age_s": {"type": "number", "minimum": 60, "maximum": 86400},
+        "retry_after_default_s": {"type": "number", "minimum": 1, "maximum": 3600},
+        "retry_after_max_s": {"type": "number", "minimum": 60, "maximum": 86400},
+        "rate_window_s": {"type": "number", "minimum": 1, "maximum": 3600},
+        "pace_exempt_agents": {"type": "array", "items": {"type": "string"}},
+        "orchestrators": {"type": "array", "items": {"type": "string"}},
+        "no_step_down_pools": {"type": "array", "items": {"type": "string"}},
+        "worker_tiers": {
+          "type": "object",
+          "additionalProperties": {"type": "array", "items": {"type": "string"}}
+        },
+        "worker_drivers": {"type": "object", "additionalProperties": {"type": "string"}},
+        "channel": {"type": ["string", "null"]},
+        "hook": {"$ref": "#/$defs/hook"},
+        "pools": {"type": "object", "additionalProperties": {"$ref": "#/$defs/configuredPool"}}
+      }
+    },
+    "hook": {
+      "type": ["object", "null"],
+      "properties": {
+        "tools": {"type": "object", "additionalProperties": {"type": "string"}},
+        "shell_tools": {"type": "array", "items": {"type": "string"}},
+        "scripts": {"type": "array", "items": {"type": "string"}},
+        "title_delims": {"type": "array", "items": {"type": "string"}},
+        "threads": {"type": "object", "additionalProperties": {"type": "string"}},
+        "targets": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "configuredPool": {
+      "type": ["object", "null"],
+      "required": ["agents", "meters"],
+      "properties": {
+        "agents": {"type": "array", "items": {"type": "string"}},
+        "dispatchers": {"type": "array", "items": {"type": "string"}},
+        "meters": {"type": "array", "items": {"type": "string"}},
+        "note": {"type": "string"},
+        "enabled": {"type": "boolean"},
+        "rate_limits": {
+          "type": "object",
+          "properties": {
+            "requests": {"type": "integer", "minimum": 1, "maximum": 512},
+            "tokens": {"type": "integer", "minimum": 1, "maximum": 1000000000}
+          }
+        },
+        "failover": {"type": ["string", "null"]}
+      }
+    }
+  }
+}

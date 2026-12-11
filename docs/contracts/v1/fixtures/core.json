@@ -1,0 +1,277 @@
+{
+  "meter_reset_boundary": {
+    "operation": "meter",
+    "files": {"daemon/claude_meter.json": {"fixture": "statuslineMeter"}},
+    "stdout": [
+      {
+        "ok": true,
+        "source": "statusline",
+        "as_of": "2026-11-20T06:24:00+00:00",
+        "age_min": 1,
+        "cc_version": "1.0",
+        "written_by": "statusline",
+        "five_hour": {
+          "pct": 13,
+          "resets_at": "2026-11-20T06:25:00+00:00",
+          "resets_at_epoch": 1795155900,
+          "reset_passed": true
+        },
+        "seven_day": {"pct": 0, "resets_at": "2026-11-23T06:25:00+00:00", "resets_at_epoch": 1795415100}
+      }
+    ]
+  },
+  "gate_under_pace": {
+    "operation": "team-gate",
+    "pool": "review",
+    "files": {"config.json": {"fixture": "config"}, "daemon/status.json": {"fixture": "status"}},
+    "stdout": [
+      {
+        "errors": [],
+        "pool": {
+          "state": "open",
+          "reason": "at_or_under_pace",
+          "meter": "openai/weekly",
+          "gap_pts": -17.1,
+          "usage_percent": 40,
+          "agents": ["Review Worker"],
+          "dispatchers": [],
+          "meters": ["openai/weekly"],
+          "enabled": true,
+          "latched": false,
+          "since": 1795155900,
+          "previous": null,
+          "failover": null
+        },
+        "meter": {
+          "state": "open",
+          "reason": "at_or_under_pace",
+          "gap_pts": -17.1,
+          "usage_percent": 40,
+          "elapsed_pct": 57.1,
+          "observed_at": 1795155840,
+          "reset_at": 1795415100
+        }
+      }
+    ]
+  },
+  "gate_over_pace": {
+    "operation": "team-gate",
+    "pool": "review",
+    "files": {"config.json": {"fixture": "config"}, "daemon/status.json": {"fixture": "overPace"}},
+    "stdout": [
+      {
+        "errors": [],
+        "pool": {
+          "state": "hold",
+          "reason": "over_pace",
+          "meter": "openai/weekly",
+          "gap_pts": 17.9,
+          "usage_percent": 75,
+          "agents": ["Review Worker"],
+          "dispatchers": [],
+          "meters": ["openai/weekly"],
+          "enabled": true,
+          "latched": true,
+          "since": 1795155900,
+          "previous": null,
+          "failover": null
+        },
+        "meter": {
+          "state": "hold",
+          "reason": "over_pace",
+          "gap_pts": 17.9,
+          "usage_percent": 75,
+          "elapsed_pct": 57.1,
+          "observed_at": 1795155840,
+          "reset_at": 1795415100
+        }
+      }
+    ]
+  },
+  "gate_burn_over_pace": {
+    "operation": "team-gate",
+    "pool": "review",
+    "files": {"config.json": {"fixture": "burn"}, "daemon/status.json": {"fixture": "overPace"}},
+    "stdout": [
+      {
+        "errors": [],
+        "pool": {
+          "state": "open",
+          "reason": "at_or_under_pace",
+          "meter": "openai/weekly",
+          "gap_pts": 17.9,
+          "usage_percent": 75,
+          "agents": ["Review Worker"],
+          "dispatchers": [],
+          "meters": ["openai/weekly"],
+          "enabled": true,
+          "latched": false,
+          "since": 1795155900,
+          "previous": null,
+          "failover": null,
+          "burn_providers": ["openai"]
+        },
+        "meter": {
+          "state": "open",
+          "reason": "at_or_under_pace",
+          "gap_pts": 17.9,
+          "usage_percent": 75,
+          "elapsed_pct": 57.1,
+          "observed_at": 1795155840,
+          "reset_at": 1795415100,
+          "burn_mode": true
+        }
+      }
+    ]
+  },
+  "gate_burn_at_hard_cap": {
+    "operation": "team-gate",
+    "pool": "review",
+    "files": {"config.json": {"fixture": "burn"}, "daemon/status.json": {"fixture": "cap"}},
+    "stdout": [
+      {
+        "errors": [],
+        "pool": {
+          "state": "hold",
+          "reason": "at_cap",
+          "meter": "openai/weekly",
+          "gap_pts": 41.9,
+          "usage_percent": 99,
+          "agents": ["Review Worker"],
+          "dispatchers": [],
+          "meters": ["openai/weekly"],
+          "enabled": true,
+          "latched": true,
+          "since": 1795155900,
+          "previous": null,
+          "failover": null,
+          "burn_providers": ["openai"]
+        },
+        "meter": {
+          "state": "hold",
+          "reason": "at_cap",
+          "gap_pts": 41.9,
+          "usage_percent": 99,
+          "elapsed_pct": 57.1,
+          "observed_at": 1795155840,
+          "reset_at": 1795415100,
+          "burn_mode": true
+        }
+      }
+    ]
+  },
+  "gate_burn_unknown": {
+    "operation": "team-gate",
+    "pool": "review",
+    "files": {"config.json": {"fixture": "burn"}},
+    "stdout": [
+      {
+        "errors": [],
+        "pool": {
+          "state": "hold",
+          "reason": "unknown",
+          "meter": "openai/weekly",
+          "gap_pts": null,
+          "usage_percent": null,
+          "agents": ["Review Worker"],
+          "dispatchers": [],
+          "meters": ["openai/weekly"],
+          "enabled": true,
+          "latched": false,
+          "since": 1795155900,
+          "previous": null,
+          "failover": null,
+          "burn_providers": ["openai"]
+        },
+        "meter": {
+          "state": "hold",
+          "reason": "unknown",
+          "gap_pts": null,
+          "usage_percent": null,
+          "elapsed_pct": null,
+          "observed_at": null,
+          "reset_at": null,
+          "burn_mode": true
+        }
+      }
+    ]
+  },
+  "gate_corrupt_status": {
+    "operation": "team-gate",
+    "pool": "review",
+    "files": {"config.json": {"fixture": "config"}, "daemon/status.json": {"raw": "{broken"}},
+    "stdout": [
+      {
+        "errors": [],
+        "pool": {
+          "state": "hold",
+          "reason": "unknown",
+          "meter": "openai/weekly",
+          "gap_pts": null,
+          "usage_percent": null,
+          "agents": ["Review Worker"],
+          "dispatchers": [],
+          "meters": ["openai/weekly"],
+          "enabled": true,
+          "latched": false,
+          "since": 1795155900,
+          "previous": null,
+          "failover": null
+        },
+        "meter": {
+          "state": "hold",
+          "reason": "unknown",
+          "gap_pts": null,
+          "usage_percent": null,
+          "elapsed_pct": null,
+          "observed_at": null,
+          "reset_at": null
+        }
+      }
+    ]
+  },
+  "gate_missing_config": {
+    "operation": "team-gate",
+    "stdout": [{"errors": [], "metered": [["hold", "unknown"]], "unmetered": [["open", "no_meter"]]}]
+  },
+  "gate_corrupt_config": {
+    "operation": "team-gate",
+    "files": {"config.json": {"raw": "{broken"}, "daemon/status.json": {"fixture": "status"}},
+    "stdout": [
+      {
+        "errors": ["config_unreadable:malformed"],
+        "metered": [["hold", "config_unreadable"]],
+        "unmetered": [["hold", "config_unreadable"]]
+      }
+    ]
+  },
+  "pace_missing": {
+    "operation": "pace-status",
+    "stdout": [
+      {
+        "available": false,
+        "lines": ["Claude: unknown (no data)", "Gemini: unknown (no data)", "Codex: unknown (no data)"]
+      }
+    ]
+  },
+  "pace_corrupt": {
+    "operation": "pace-status",
+    "files": {"daemon/balance_input.json": {"raw": "{broken"}},
+    "stdout": [
+      {
+        "available": false,
+        "lines": ["Claude: unknown (malformed)", "Gemini: unknown (malformed)", "Codex: unknown (malformed)"]
+      }
+    ]
+  },
+  "pace_burn_missing": {
+    "operation": "pace-status",
+    "files": {"config.json": {"fixture": "burn"}},
+    "stdout": [
+      {
+        "available": false,
+        "lines": ["Claude: unknown (no data)", "Gemini: unknown (no data)", "Codex: unknown (no data) | BURN"]
+      }
+    ]
+  }
+}

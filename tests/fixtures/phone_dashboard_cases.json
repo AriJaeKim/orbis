@@ -1,0 +1,21 @@
+{
+  "now": 1000000,
+  "claude": {
+    "observed_at": 999950,
+    "written_at": 999960,
+    "rate_limits": {
+      "five_hour": {"used_percentage": 38, "resets_at": 1003600},
+      "seven_day": {"used_percentage": 64, "resets_at": 1043200}
+    }
+  },
+  "status": {
+    "updated_at": 999980,
+    "interval_s": 120,
+    "meters": {
+      "claude": {"ok": true, "stale": false, "as_of": 999950, "checked_at": 999960},
+      "codex": {"ok": true, "stale": false, "as_of": 999950, "checked_at": 999960,
+        "primary": {"pct": 25, "window_min": 300, "resets_at_epoch": 1003600},
+        "secondary": {"pct": 72, "window_min": 10080, "resets_at_epoch": 1043200}}
+    }
+  }
+}

@@ -1,0 +1,649 @@
+/* Live Chat Composer & Streaming Thread Feed — mobile-first, forced-colors safe */
+
+.lc-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+  padding: 12px;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-panel *,
+.lc-panel *::before,
+.lc-panel *::after {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+/* Context Meter Bar */
+.lc-context-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  border-radius: 10px;
+}
+
+.lc-context-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12px;
+}
+
+.lc-context-label {
+  color: var(--muted, #8b97ad);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.lc-context-value {
+  font-variant-numeric: tabular-nums;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-context-track {
+  width: 100%;
+  height: 6px;
+  background: var(--bg, #0b0f17);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.lc-context-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent, #38d39f), var(--info, #5aa9ff));
+  border-radius: 999px;
+  transition: width 160ms ease;
+}
+
+.lc-context-track.lc-unknown {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--panel, #121826) 0 6px,
+    var(--line, #243049) 6px 12px
+  );
+}
+
+.lc-context-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Streaming Message Feed */
+.lc-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 180px;
+  max-height: 55vh;
+  overflow-y: auto;
+  overflow-x: clip;
+  padding: 4px 2px;
+}
+
+.lc-empty {
+  padding: 20px 14px;
+  border: 1px dashed var(--line, #243049);
+  border-radius: 10px;
+  color: var(--muted, #8b97ad);
+  text-align: center;
+  font-size: 13px;
+}
+
+.lc-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  overflow-wrap: anywhere;
+}
+
+.lc-msg-user {
+  background: rgba(90, 169, 255, 0.08);
+  border-color: rgba(90, 169, 255, 0.35);
+}
+
+.lc-msg-system {
+  background: rgba(56, 211, 159, 0.08);
+  border-color: rgba(56, 211, 159, 0.35);
+  font-size: 13px;
+}
+
+.lc-msg-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+}
+
+.lc-msg-role {
+  font-weight: 600;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-streaming-pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(56, 211, 159, 0.14);
+  color: var(--accent, #38d39f);
+  border: 1px solid transparent;
+}
+
+.lc-msg-body {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.5;
+}
+
+/* Tool-Call / Diff / Approval Cards */
+.lc-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lc-tool-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  background: var(--panel, #121826);
+  padding: 8px 10px;
+}
+
+.lc-tool-card.lc-tool-pending {
+  border-color: rgba(245, 184, 75, 0.55);
+}
+
+.lc-tool-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 2px;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+
+.lc-tool-title {
+  font-weight: 600;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.lc-tool-status {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  color: var(--muted, #8b97ad);
+}
+
+.lc-tool-status-pending_approval {
+  color: var(--warn, #f5b84b);
+  border-color: rgba(245, 184, 75, 0.45);
+}
+
+.lc-tool-status-approved,
+.lc-tool-status-completed {
+  color: var(--accent, #38d39f);
+  border-color: rgba(56, 211, 159, 0.45);
+}
+
+.lc-tool-status-rejected,
+.lc-tool-status-failed {
+  color: var(--bad, #f2686b);
+  border-color: rgba(242, 104, 107, 0.45);
+}
+
+.lc-tool-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.lc-tool-summary {
+  margin: 0;
+  color: var(--muted, #8b97ad);
+  overflow-wrap: anywhere;
+}
+
+.lc-tool-pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg, #0b0f17);
+  border: 1px solid var(--line, #243049);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.lc-tool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Composer */
+.lc-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  border-radius: 10px;
+}
+
+.lc-textarea {
+  width: 100%;
+  min-height: 44px;
+  max-height: 220px;
+  resize: none;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel, #121826);
+  color: var(--text, #e6ebf5);
+  font: inherit;
+  line-height: 1.45;
+  overflow-y: auto;
+}
+
+.lc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lc-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  font-size: 12px;
+}
+
+.lc-file-name {
+  overflow-wrap: anywhere;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-file-size {
+  color: var(--muted, #8b97ad);
+  white-space: nowrap;
+}
+
+.lc-chip-remove {
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  color: var(--muted, #8b97ad);
+  cursor: pointer;
+  padding: 0 4px;
+  line-height: 1.2;
+}
+
+.lc-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lc-select {
+  width: 100%;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 5px 8px;
+  color: var(--text, #e6ebf5);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+/* Composer bar: "+ | Tools" stay left; "Provider/Model | Mic | Send" sit flush right.
+   The action group carries its own margin-left: auto so it stays right-aligned even
+   when the bar wraps onto a second line on narrow (phone) viewports. Nothing here is
+   hidden by a width media query: the picker is always visible and tappable. */
+.lc-composer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lc-composer-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lc-composer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lc-picker {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.lc-select.lc-picker-select {
+  width: auto;
+  min-width: 0;
+  max-width: 9.5rem;
+  min-height: 34px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  text-overflow: ellipsis;
+}
+
+.lc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: 999px;
+  line-height: 1;
+}
+
+.lc-attach-btn {
+  font-size: 18px;
+}
+
+.lc-composer-actions .lc-btn-primary,
+.lc-composer-actions .lc-btn-danger {
+  flex: 0 0 auto;
+  min-height: 34px;
+  border-radius: 999px;
+}
+
+.lc-delegate-wrap {
+  position: relative;
+}
+
+.lc-popover {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  background: var(--popover-scrim-bg, var(--panel, #121826));
+  border: 1px solid var(--popover-scrim-border, var(--line, #243049));
+  border-radius: 8px;
+  -webkit-backdrop-filter: var(--popover-scrim-filter, blur(22px));
+  backdrop-filter: var(--popover-scrim-filter, blur(22px));
+  box-shadow: var(--popover-scrim-shadow, 0 12px 36px rgba(0, 0, 0, 0.6));
+}
+
+.lc-preset-btn {
+  background: var(--panel-2, #182032);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--muted, #8b97ad);
+}
+
+.lc-preset-btn[aria-selected="true"] {
+  border-color: var(--accent, #38d39f);
+  color: var(--text, #e6ebf5);
+  font-weight: 600;
+}
+
+.lc-btn {
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.lc-btn-primary {
+  background: var(--accent, #38d39f);
+  border-color: var(--accent, #38d39f);
+  color: #06231a;
+  font-weight: 600;
+}
+
+.lc-btn-danger {
+  background: rgba(242, 104, 107, 0.16);
+  border-color: rgba(242, 104, 107, 0.55);
+  color: var(--bad, #f2686b);
+  font-weight: 600;
+}
+
+.lc-btn-approve {
+  background: rgba(56, 211, 159, 0.16);
+  border-color: rgba(56, 211, 159, 0.55);
+  color: var(--accent, #38d39f);
+  font-weight: 600;
+}
+
+.lc-voice-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel, #121826);
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-voice-ready {
+  border-color: rgba(56, 211, 159, 0.45);
+  color: var(--accent, #38d39f);
+}
+
+.lc-voice-listening {
+  border-color: rgba(90, 169, 255, 0.55);
+  color: var(--info, #5aa9ff);
+}
+
+.lc-voice-unavailable {
+  color: var(--muted, #8b97ad);
+}
+
+.lc-status {
+  font-size: 12px;
+  color: var(--accent, #38d39f);
+}
+
+.lc-error {
+  font-size: 12px;
+  color: var(--bad, #f2686b);
+  padding: 6px 10px;
+  border: 1px solid rgba(242, 104, 107, 0.45);
+  border-radius: 8px;
+  background: rgba(242, 104, 107, 0.08);
+}
+
+.lc-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.lc-panel :focus-visible {
+  outline: 2px solid var(--info, #5aa9ff);
+  outline-offset: 2px;
+}
+
+@media (min-width: 640px) {
+  .lc-context-bar {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .lc-context-info {
+    flex: 1 1 220px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+}
+
+@media (forced-colors: active) {
+  .lc-preset-btn {
+    border: 1px solid transparent;
+  }
+
+  .lc-preset-btn[aria-selected="true"] {
+    border: 1px solid Highlight;
+  }
+
+  .lc-btn,
+  .lc-select,
+  .lc-textarea,
+  .lc-voice-badge,
+  .lc-tool-card,
+  .lc-msg {
+    border-color: ButtonBorder;
+  }
+
+  .lc-panel :focus-visible {
+    forced-color-adjust: auto;
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
+.lc-delivery { display: flex; gap: 8px; align-items: center; font-size: 12px; margin-top: 6px; opacity: 0.9; }
+.lc-delivery-rejected, .lc-delivery-unknown { color: var(--lc-warn, #d9a441); }
+.lc-restore-btn { font: inherit; cursor: pointer; }
+
+.lc-tools-wrap {
+  position: relative;
+}
+
+/* Opens upward, above sibling controls, so it never collides with the toolbar or Send. */
+.lc-tools-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  min-width: 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.lc-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lc-tool-label {
+  font-size: 12px;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-segmented {
+  display: inline-flex;
+  border: 1px solid var(--line, #243049);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.lc-seg-btn {
+  background: var(--panel-2, #182032);
+  border: 0;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--muted, #8b97ad);
+}
+
+.lc-seg-btn[aria-checked="true"] {
+  background: var(--accent, #38d39f);
+  color: #06120d;
+  font-weight: 600;
+}
+
+@media (forced-colors: active) {
+  .lc-seg-btn[aria-checked="true"] {
+    background: Highlight;
+    color: HighlightText;
+  }
+}

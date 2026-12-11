@@ -1,0 +1,83 @@
+# Symbol index
+
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SYMBOL_INDEX.md)
+
+A local index of function, class and constant skeletons, so an agent can find code by name or topic and read only the slice it needs instead of grepping or opening whole files. This is Layer A of the efficiency spec: Python `ast`, a lightweight regex extractor for TypeScript and JavaScript, and SQLite FTS5. It uses the standard library only; paraphrase search through local embeddings is optional and off by default (see "Optional local embeddings").
+
+Run from the Fleet Watch checkout.
+
+[Archived example](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SYMBOL_INDEX.md#L7)
+
+- `build` indexes the configured checkouts (`--repo PATH` indexes the given ones, `--force` re-reads everything). It is incremental: a file is read again only when its size or mtime changed and its sha256 differs, and deleted files leave the index. A run with nothing changed reads no files.
+- `find QUERY` prints a ranked outline grouped by relative path, one `line signature  # first doc sentence` row per symbol, and stops at the token budget with a `+N more` line. `--json` returns the same hits as data. `--include-private` and `--include-tests` widen the results, and `--repo NAME` narrows them.
+- `body FILE:LINE` prints the exact source lines of the innermost symbol that covers that line. It refuses when the file changed since it was indexed, so a slice never mixes versions. Run `build` and ask again.
+- `callers SYMBOL` follows re-export aliases and lists matching sites up to `callers_limit`. Test files are marked. Use `--exclude-tests` to hide them or `--repo NAME` to search one checkout.
+
+Exit codes: `0` done, `1` refused (switched off, not built, not found, stale file), `2` a bad argument or config.
+
+## What is stored
+
+The index includes private names, dunders and tests. `find` hides private and test symbols by default. Each symbol stores its signature, decorators, kind, line range and first doc sentence.
+
+A re-export (`from .core import x`, `export { x } from "./core"`, an entry in `__all__`) becomes an edge, never a second symbol. `export { x as y }` and `import x as y` also record an alias edge, so searching or asking for callers of `y` reaches the definition of `x`.
+
+Edges record calls, imports, re-exports, inheritance, references to known names, and dynamic loader sites (`import_module`, `require(variable)`, `import(variable)` and the like). A dynamic site with a literal target names it. Otherwise it records `<dynamic>`, which is how a caller scan can tell that a name might be loaded some way the index cannot see.
+
+Caller matching uses names. `Class.run` narrows the definitions, but calls to unrelated methods named `run` can still appear. Check `truncated` for omitted matches and `unknown` for unreadable files in the JSON result.
+
+## Ranking
+
+BM25 over the name (plus its camelCase and snake_case words and any alias), the signature, the doc summary and the path, multiplied by `1 + log1p(in_degree)`. `in_degree` counts the distinct callers, importers and referrers of the name in the same checkout, with the callers of its aliases added. A high-leverage abstraction ranks above a one-off helper with the same words. The column weights are `bm25_weights`.
+
+## Python API
+
+Other tools import the module and never shell out to it.
+
+[Archived example](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SYMBOL_INDEX.md#L40)
+
+`load_settings(skill_dir=None)` returns the validated `Settings` without opening the store, so a caller can branch on `settings.enabled` before it decides how to behave. `SymbolIndexError` carries the CLI exit code in `.code`. Results have `to_dict()` for JSON.
+
+## Configuration
+
+`workflow_rules.symbol_index` in [config.example.json](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SYMBOL_INDEX.md#L55) holds every default. The skill directory's `config.json` overrides it, like the other tools. Nothing here is hard-coded in the tool.
+
+- `enabled` is the on/off switch. Off, every command except `--set-enabled` exits `1` with a one-line reason and leaves the store untouched, and the API raises `SymbolIndexDisabled`. `--set-enabled on|off` writes the switch to the skill directory's `config.json`.
+- `store_path` (default `~/.fleet-watch/index/symbols.sqlite3`) and `repo_roots` (a list of `{name, path}`; empty means the Git checkout you run from).
+- `max_tokens` and `chars_per_token` set the outline budget. Token counts are an estimate, characters divided by `chars_per_token`.
+- `doc_summary_chars`, `signature_chars`, `find_candidates`, `prefix_min_chars`, `callers_limit`, `max_file_bytes` and `busy_timeout_ms` bound the work and the output.
+- `python_extensions`, `script_extensions`, `exclude_dirs`, `test_dir_names`, `test_file_globs`, `reexport_basenames` and `dynamic_loader_calls` decide what is indexed and how.
+
+A change to the extractor version or to a setting that alters what extraction stores (limits, extensions, test or re-export rules) rebuilds each repo the next time it is included in a `build`. A subset build preserves the other repos' last indexed results. A schema change still recreates the entire store.
+
+## Limits
+
+- The TypeScript and JavaScript extractor is regex based. It blanks comments, strings, templates and regex literals and tracks braces, but it has no types and can miss exotic syntax (decorators split over several lines, computed method names, JSX in `.js` files). A file it cannot parse as Python records the error and keeps going.
+- `find` is lexical unless the optional local embeddings are enabled (below).
+- The index is a cache. Delete the store and `build` recreates it.
+
+## Optional local embeddings
+
+Layer B adds paraphrase retrieval to `find` and to `coach_lessons.py match`. It is **off by default**
+(`workflow_rules.local_embeddings.enabled: false` in [config.example.json](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SYMBOL_INDEX.md#L74)) and every tunable lives in
+that one section: provider, model id and pinned revision, dimensions, model and cache directories, RRF `k`, lexical
+and vector candidate limits, `min_cosine`, timeout, text clip and scan caps.
+
+- **Provisioning.** Nothing is ever downloaded on import, lookup, startup or fallback. Install `fastembed`
+  yourself, place the model files under `model_dir`, and write `model_dir/model_manifest.json` with the
+  `model_id`, `revision` and `dimensions` that match the config, plus `files`: a map of each model file (relative to
+  `model_dir`) to its sha256. `files` must include every path that `required_files_by_model` lists for the model id (exact relative paths,
+  never suffixes; an unlisted model fails closed), and `model_dir` itself is handed to FastEmbed as
+  `specific_model_path`, so it cannot pick another cached snapshot. Every listed file is hashed before inference, so a label alone never proves the
+  revision; a missing, escaping or mismatching file fails closed. A floating revision such as `main` is rejected.
+- **Build outside lookup.** `symbol_index.py embed` and `coach_lessons.py embed` write the vector caches
+  (`symbols.vectors.sqlite3`, `lessons.vectors.sqlite3`, one per consumer). Entries are keyed by scope
+  (repo or lesson store), model id, revision, dimensions, the verified model artifact digest and the sha256 of a bounded skeleton or lesson summary.
+  Only those clipped texts are embedded; prompts and source bodies are never stored or sent.
+- **Fusion.** Filters (repo, private, test, live lesson state, category) run first. Candidates from the existing
+  FTS5 ranking and from cosine similarity are merged by reciprocal rank fusion with stable id tie-breaks. Exact
+  name matches stay first; the result shape, limits and injection caps are unchanged.
+- **One deadline.** `timeout_seconds` bounds the whole hybrid step (model load, query embedding, cache read and
+  scoring), not only the embedding call; `max_scan_vectors` (default 50000) caps the vectors scanned per scope.
+- **Fail closed.** A missing dependency or model, corrupt or stale manifest or cache, invalid vectors or a timeout
+  returns the existing FTS5 (or lexical fallback) result byte for byte. Re-run `embed` after changing the model.
+- Tests: `tests/test_local_embeddings.py` uses a stub provider and runs offline.

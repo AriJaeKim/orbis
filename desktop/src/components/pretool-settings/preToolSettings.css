@@ -1,0 +1,42 @@
+/* Pre-Tool Settings — Desktop tokens, mobile-safe, forced-colors safe. */
+.pt-root { display: flex; flex-direction: column; gap: 14px; min-width: 0; width: 100%; color: var(--text, #e6ebf5); padding-bottom: 72px; }
+.pt-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pt-title { font-size: 20px; font-weight: 650; margin: 0; flex: 1 1 auto; }
+.pt-subtitle { flex-basis: 100%; margin: 0; color: var(--muted, #8b97ad); font-size: 13px; order: 3; }
+.pt-rules { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.pt-rule, .pt-card { background: var(--panel, #121826); border: 1px solid var(--line, #243049); border-radius: var(--radius, 12px); padding: 10px 12px; min-width: 0; }
+.pt-rule-off .pt-rule-text { opacity: 0.55; }
+.pt-rule-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pt-rule-text { flex: 1 1 200px; display: flex; flex-direction: column; min-width: 0; }
+.pt-desc, .pt-hint, .pt-empty { color: var(--muted, #8b97ad); font-size: 12px; margin: 2px 0; overflow-wrap: anywhere; }
+.pt-tag { margin-left: 6px; font-size: 11px; color: var(--info, #5aa9ff); }
+.pt-pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid currentColor; }
+.pt-pill-block { color: var(--bad, #f2686b); }
+.pt-pill-warn { color: var(--warn, #f5b84b); }
+.pt-pill-advisory { color: var(--info, #5aa9ff); }
+.pt-pill-off { color: var(--muted, #8b97ad); }
+.pt-drawer { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line, #243049); display: flex; flex-direction: column; gap: 10px; }
+.pt-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.pt-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #8b97ad); flex: 1 1 140px; min-width: 0; }
+.pt-field input, .pt-field select, .pt-field textarea, .pt-inline input {
+  background: var(--panel-2, #182032); color: var(--text, #e6ebf5); border: 1px solid var(--line, #243049); border-radius: 8px; padding: 6px 8px; font: inherit; min-width: 0;
+}
+.pt-check { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.pt-section h4, .pt-card h3 { margin: 0 0 4px; font-size: 14px; }
+.pt-chips { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.pt-chip { display: inline-flex; align-items: center; gap: 4px; background: var(--panel-2, #182032); border: 1px solid var(--line, #243049); border-radius: 999px; padding: 2px 4px 2px 10px; max-width: 100%; }
+.pt-chip code { font-size: 12px; overflow-wrap: anywhere; }
+.pt-chip-x { background: none; border: 0; color: var(--muted, #8b97ad); cursor: pointer; font-size: 16px; line-height: 1; padding: 0 6px; }
+.pt-inline { display: flex; gap: 6px; }
+.pt-inline input { flex: 1 1 auto; }
+.pt-btn { background: var(--panel-2, #182032); color: var(--text, #e6ebf5); border: 1px solid var(--line, #243049); border-radius: 8px; padding: 6px 12px; cursor: pointer; font: inherit; }
+.pt-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.pt-primary { background: var(--accent, #38d39f); color: #06110d; border-color: var(--accent, #38d39f); font-weight: 600; }
+.pt-danger { color: var(--bad, #f2686b); border-color: var(--bad, #f2686b); align-self: flex-start; }
+.pt-error { margin: 0; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--bad, #f2686b); color: var(--bad, #f2686b); font-size: 13px; }
+.pt-result { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.pt-hit { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.pt-bar { position: sticky; bottom: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 12px; background: var(--panel, #121826); border: 1px solid var(--line, #243049); border-radius: var(--radius, 12px); }
+.pt-bar-msg { margin-right: auto; font-size: 13px; color: var(--muted, #8b97ad); }
+.pt-btn:focus-visible, .pt-chip-x:focus-visible, .pt-root input:focus-visible, .pt-root select:focus-visible, .pt-root textarea:focus-visible { outline: 2px solid var(--info, #5aa9ff); outline-offset: 2px; }
+@media (forced-colors: active) { .pt-pill, .pt-chip, .pt-rule, .pt-card, .pt-bar { border-color: CanvasText; } .pt-primary { forced-color-adjust: none; background: ButtonFace; color: ButtonText; } }

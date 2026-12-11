@@ -1,0 +1,512 @@
+//! Native PreToolUse command, path, and protected branch guards.
+
+use crate::core_compat::json::{
+    parse_strict, to_python_json_string_literal, JsonLimits, NonFinitePolicy,
+};
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+pub const COMMANDS: &str = "guard_commands";
+pub const PATHS: &str = "guard_paths";
+pub const BRANCHES: &str = "guard_protected_branches";
+const MAX_INPUT: usize = 1024 * 1024;
+const INVALID: &str = "The guard configuration is missing or invalid; confirm to proceed.";
+const ERROR: &str = "A configured guard could not evaluate this tool call; confirm to proceed.";
+pub const ALLOW: &str = "{}\n";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    Invalid,
+}
+use Failure::Invalid;
+mod commands;
+mod protected_branches;
+pub type Checked<T> = Result<T, Failure>;
+
+pub struct GuardCli {
+    pub config: PathBuf,
+    pub module: String,
+}
+
+pub fn parse(data: &[u8]) -> Checked<Value> {
+    let limits = JsonLimits {
+        max_bytes: usize::MAX,
+        max_depth: 128,
+        allow_bom: true,
+        reject_duplicate_keys: true,
+        non_finite: NonFinitePolicy::Reject,
+        max_int_digits: None,
+        reject_out_of_range_ints: true,
+    };
+    parse_strict(data, limits).map_err(|_| Invalid)
+}
+
+pub fn bounded(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn require(condition: bool) -> Checked<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Invalid)
+    }
+}
+
+fn object(value: &Value) -> Checked<&Map<String, Value>> {
+    value.as_object().ok_or(Invalid)
+}
+
+fn merge(defaults: &Value, options: &Value) -> Checked<Value> {
+    let mut result = defaults.clone();
+    for (key, value) in object(options)? {
+        require(defaults.get(key).is_some())?;
+        result[key] = value.clone();
+    }
+    Ok(result)
+}
+
+fn names(value: &Value, branches: bool) -> Checked<()> {
+    let values = value.as_array().ok_or(Invalid)?;
+    require(values.len() <= 32 && (branches || !values.is_empty()))?;
+    let mut seen = HashSet::new();
+    for value in values {
+        let name = value.as_str().ok_or(Invalid)?;
+        let mut chars = name.bytes();
+        let first = chars.next().ok_or(Invalid)?;
+        require(
+            name.len() <= 100
+                && seen.insert(name)
+                && (first.is_ascii_alphabetic() || branches && first.is_ascii_digit())
+                && chars.all(|c| {
+                    c.is_ascii_alphanumeric() || c == b'_' || branches && b"./-".contains(&c)
+                }),
+        )?;
+    }
+    Ok(())
+}
+
+fn printable(s: &str, max: usize) -> bool {
+    s.chars().count() <= max && !s.bytes().any(|b| b < 32 || b == 127)
+}
+
+fn action(opts: &Value) -> Checked<()> {
+    require(
+        matches!(opts["action"].as_str(), Some("deny" | "ask"))
+            && opts["message"].as_str().is_some_and(|s| printable(s, 300)),
+    )
+}
+
+fn guard(name: &str, opts: &mut Value) -> Checked<()> {
+    let enabled = opts["enabled"].as_bool().ok_or(Invalid)?;
+    require(matches!(opts["on_error"].as_str(), Some("ask" | "allow")))?;
+    if name == BRANCHES {
+        names(&opts["tools"], false)?;
+        names(&opts["branches"], true)?;
+        require(!enabled || opts["branches"].as_array().is_some_and(|a| !a.is_empty()))?;
+        require(matches!(
+            opts["unqualified_push"].as_str(),
+            Some("allow" | "deny" | "ask")
+        ))?;
+        return action(opts);
+    }
+    if name == COMMANDS {
+        require(matches!(
+            opts["coach_decision"].as_str(),
+            Some("ask" | "deny")
+        ))?;
+    }
+    let rules = opts["rules"].as_array_mut().ok_or(Invalid)?;
+    require(rules.len() <= 32 && (!enabled || name == COMMANDS || !rules.is_empty()))?;
+    let defaults = if name == COMMANDS {
+        serde_json::json!({"id":null, "pattern":null, "tools":["Bash","PowerShell"], "message":"", "action":"deny"})
+    } else {
+        serde_json::json!({"id":null, "prefixes":null, "tools":["Write","Edit","Read"],
+                           "message":"", "action":"deny", "ignore_case":false})
+    };
+    let mut ids = HashSet::new();
+    for rule in rules {
+        *rule = merge(&defaults, rule)?;
+        let id = rule["id"].as_str().ok_or(Invalid)?;
+        require(
+            id.len() <= 48
+                && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && ids.insert(id.to_owned()),
+        )?;
+        names(&rule["tools"], false)?;
+        action(rule)?;
+        if name == COMMANDS {
+            continue;
+        }
+        require(rule["ignore_case"].is_boolean())?;
+        let prefixes = rule["prefixes"].as_array().ok_or(Invalid)?;
+        require((1..=32).contains(&prefixes.len()))?;
+        for prefix in prefixes {
+            let p = prefix.as_str().ok_or(Invalid)?;
+            require(printable(p, 4096))?;
+            require(absolute(p, windows_prefix(p)).is_some())?;
+        }
+    }
+    Ok(())
+}
+
+pub struct Config {
+    pub enabled: bool,
+    pub opts: Value,
+    patterns: Vec<regex::Regex>,
+    pub input_limit: usize,
+}
+
+pub fn config(doc: &Value, module: &str) -> Checked<Config> {
+    config_with_switch(doc, module, None)
+}
+
+fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checked<Config> {
+    let doc = object(doc)?;
+    require(
+        doc.get("schema_version")
+            .is_none_or(|v| v.as_u64() == Some(1)),
+    )?;
+    let enabled = doc
+        .get("enabled")
+        .map_or(Ok(false), |v| v.as_bool().ok_or(Invalid))?;
+    let limits = doc.get("limits").map(object).transpose()?;
+    let limit = limits
+        .and_then(|o| o.get("input_bytes"))
+        .map_or(Ok(MAX_INPUT as u64), |v| v.as_u64().ok_or(Invalid))?;
+    require((1..=MAX_INPUT as u64).contains(&limit))?;
+    let mut opts = match module {
+        PATHS => serde_json::json!({"enabled":false,"rules":[],"on_error":"ask"}),
+        COMMANDS => {
+            serde_json::json!({"enabled":false,"rules":[],"on_error":"ask","coach_decision":"deny"})
+        }
+        BRANCHES => {
+            serde_json::json!({"enabled":false,"on_error":"ask","branches":[],"tools":["Bash","PowerShell"],
+                            "action":"deny","message":"","unqualified_push":"ask"})
+        }
+        _ => return Err(Invalid),
+    };
+    let modules = doc.get("modules").map(object).transpose()?;
+    if let Some(settings) = modules.and_then(|m| m.get(module)) {
+        opts = merge(&opts, settings)?;
+    }
+    if let Some(enabled) = switch {
+        opts["enabled"] = enabled.into();
+    }
+    guard(module, &mut opts)?;
+    let patterns = if module == COMMANDS {
+        commands::compile(&opts)?
+    } else {
+        Vec::new()
+    };
+    Ok(Config {
+        enabled: enabled && opts["enabled"] == true,
+        opts,
+        input_limit: limit as usize,
+        patterns,
+    })
+}
+
+fn drive_absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn windows_prefix(path: &str) -> bool {
+    !path.starts_with('/') || path.starts_with("//")
+}
+
+// Normalize as text, without consulting the host filesystem or crossing a volume root.
+fn normalized_tail(path: &str, windows: bool) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if windows {
+        parts = parts
+            .into_iter()
+            .map(|s| s.trim_end_matches(['.', ' ']))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    parts.join("/")
+}
+
+fn windows_root(path: &str) -> Option<(String, &str)> {
+    let mut p = path;
+    if let Some(tail) = p.strip_prefix("//?/").or_else(|| p.strip_prefix("//./")) {
+        p = tail;
+        if p.get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
+        {
+            return share_root(&p[4..]);
+        }
+    }
+    if let Some(share) = p.strip_prefix("//") {
+        return share_root(share);
+    }
+    if drive_absolute(p) {
+        return Some((p[..2].to_owned(), &p[3..]));
+    }
+    let b = p.as_bytes();
+    if b.first() == Some(&b'/')
+        && b.get(1).is_some_and(u8::is_ascii_alphabetic)
+        && matches!(b.get(2), None | Some(b'/'))
+    {
+        return Some((format!("{}:", b[1] as char), p.get(3..).unwrap_or("")));
+    }
+    None
+}
+
+fn share_root(path: &str) -> Option<(String, &str)> {
+    let (host, rest) = path.split_once('/')?;
+    let (share, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    if host.is_empty() || share.is_empty() || matches!(share, "." | "..") {
+        return None;
+    }
+    Some((format!("//{host}/{share}"), tail))
+}
+
+fn absolute(path: &str, windows: bool) -> Option<String> {
+    if !windows {
+        return path
+            .starts_with('/')
+            .then(|| format!("/{}", normalized_tail(path, false)));
+    }
+    let p = path.replace('\\', "/");
+    let (root, tail) = windows_root(&p)?;
+    Some(caseless::default_case_fold_str(&format!(
+        "{root}/{}",
+        normalized_tail(tail, true)
+    )))
+}
+
+pub fn candidate(path: &str, cwd: Option<&str>, windows: bool) -> Checked<Option<String>> {
+    if windows && path.as_bytes().get(1) == Some(&b':') && !drive_absolute(path) {
+        return Err(Invalid);
+    }
+    if let Some(p) = absolute(path, windows) {
+        return Ok(Some(p));
+    }
+    if windows && path.starts_with(r"\\") {
+        return Err(Invalid);
+    }
+    if absolute(path, !windows).is_some() {
+        return Ok(None);
+    }
+    let cwd = cwd
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .ok_or(Invalid)?;
+    let Some(base) = absolute(cwd, windows) else {
+        return if absolute(cwd, !windows).is_some() {
+            Ok(None)
+        } else {
+            Err(Invalid)
+        };
+    };
+    let joined = if windows && path.starts_with('\\') {
+        let (root, _) = windows_root(&base).ok_or(Invalid)?;
+        format!("{root}{path}")
+    } else {
+        format!("{}/{path}", base.trim_end_matches('/'))
+    };
+    absolute(&joined, windows).map(Some).ok_or(Invalid)
+}
+
+fn guarded(opts: &Value, tool: &str) -> bool {
+    opts["tools"].as_array().unwrap().iter().any(|v| v == tool)
+}
+
+enum Decision<'a> {
+    Allow,
+    Rule(&'a Value),
+}
+
+fn paths<'a>(
+    opts: &'a Value,
+    tool: &str,
+    input: &Value,
+    cwd: Option<&str>,
+) -> Checked<Decision<'a>> {
+    let mut matched = Decision::Allow;
+    for rule in opts["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| guarded(r, tool))
+    {
+        let path = input["file_path"]
+            .as_str()
+            .or_else(|| input["notebook_path"].as_str())
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .ok_or(Invalid)?;
+        for prefix in rule["prefixes"].as_array().unwrap() {
+            let prefix = prefix.as_str().unwrap();
+            let windows = windows_prefix(prefix);
+            let base = absolute(prefix, windows).ok_or(Invalid)?;
+            if let Some(mut p) = candidate(path, cwd, windows)? {
+                let mut base = base.trim_end_matches('/').to_owned();
+                if rule["ignore_case"] == true {
+                    base = caseless::default_case_fold_str(&base);
+                    p = caseless::default_case_fold_str(&p);
+                }
+                let p = p.trim_end_matches('/');
+                if let Some(rest) = p.strip_prefix(&base) {
+                    if rest.is_empty() || rest.starts_with('/') {
+                        if rule["action"] == "deny" {
+                            return Ok(Decision::Rule(rule));
+                        }
+                        if matches!(matched, Decision::Allow) {
+                            matched = Decision::Rule(rule);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(matched)
+}
+
+pub fn envelope(module: &str, action: &str, rule: &str, message: &str) -> String {
+    let message = match (message, action) {
+        ("", "deny") => "Blocked by a configured guard rule.",
+        ("", _) => "Confirmation required by a configured guard rule.",
+        _ => message,
+    };
+    let ascii = to_python_json_string_literal(&format!("{message} [hooks-pack {module}:{rule}]"));
+    format!("{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"{action}\", \"permissionDecisionReason\": {ascii}}}}}\n")
+}
+
+fn ask(module: &str) -> String {
+    envelope(module, "ask", "guard_error", ERROR)
+}
+
+pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
+    let name = event["hook_event_name"].as_str().ok_or(Invalid)?;
+    require(event.get("stop_hook_active").is_none_or(Value::is_boolean))?;
+    if name != "PreToolUse" {
+        require(matches!(
+            name,
+            "SessionStart"
+                | "PreInvocation"
+                | "UserPromptSubmit"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "PreCompact"
+                | "Stop"
+                | "StopFailure"
+        ))?;
+        return Ok(ALLOW.to_owned());
+    }
+    let short = |v: &Value, limit| v.as_str().is_some_and(|s| s.chars().count() <= limit);
+    require(event["transcript_path"].is_null() || short(&event["transcript_path"], 4096))?;
+    let tool = event["tool_name"].as_str().ok_or(Invalid)?;
+    let input = &event["tool_input"];
+    require(!tool.is_empty() && tool.chars().count() <= 100 && input.is_object())?;
+    for key in ["command", "file_path", "notebook_path"] {
+        let field = &input[key];
+        require(
+            field.is_null() || (field.is_string() && (key == "command" || short(field, 4096))),
+        )?;
+    }
+    if module == COMMANDS {
+        return commands::evaluate(cfg, tool, input);
+    }
+    if module == BRANCHES {
+        if guarded(&cfg.opts, tool)
+            || tool == "Monitor" && (guarded(&cfg.opts, "Bash") || guarded(&cfg.opts, "PowerShell"))
+        {
+            let cmd = input["command"].as_str().ok_or(Invalid)?;
+            return protected_branches::evaluate(cmd, &cfg.opts);
+        }
+        return Ok(ALLOW.to_owned());
+    }
+    let cwd = event["cwd"].as_str().filter(|s| s.chars().count() <= 4096);
+    match paths(&cfg.opts, tool, input, cwd) {
+        Ok(Decision::Allow) => Ok(ALLOW.to_owned()),
+        Ok(Decision::Rule(r)) => Ok(envelope(
+            module,
+            r["action"].as_str().unwrap(),
+            r["id"].as_str().unwrap(),
+            r["message"].as_str().unwrap(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+// The Safety tab overlays the two installed config files. Standalone --config files
+// retain their own settings, even if their parent contains unrelated daemon data.
+fn installed_switch(path: &Path, module: &str) -> Checked<Option<bool>> {
+    if !matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("hooks-config.json" | "hooks-guard-config.json")
+    ) {
+        return Ok(None);
+    }
+    let daemon = std::path::absolute(path)
+        .map_err(|_| Invalid)?
+        .parent()
+        .ok_or(Invalid)?
+        .join("daemon");
+    let bytes = match fw_core::storage::open_verified_dir(&daemon)
+        .and_then(|dir| dir.bounded_read("hooks_toggles.json", 65_536))
+    {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Invalid),
+    };
+    let state = parse(&bytes)?;
+    require(state["schema_version"].as_u64() == Some(1))?;
+    object(&state["hooks"])?
+        .get(module)
+        .map(|v| v.as_bool().ok_or(Invalid))
+        .transpose()
+}
+
+pub fn run(cli: &GuardCli) -> String {
+    run_with_reader(cli, io::stdin().lock())
+}
+
+pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
+    let bytes = File::open(&cli.config).and_then(|f| bounded(f, 65536));
+    let cfg = bytes
+        .ok()
+        .filter(|b| b.len() <= 65536)
+        .ok_or(Invalid)
+        .and_then(|b| parse(&b))
+        .and_then(|doc| {
+            let enabled = installed_switch(&cli.config, &cli.module)?;
+            config_with_switch(&doc, &cli.module, enabled)
+        });
+    let cfg = match cfg {
+        Ok(c) if !c.enabled => return ALLOW.to_owned(),
+        Ok(c) => c,
+        Err(Invalid) => return envelope(&cli.module, "ask", "invalid_config", INVALID),
+    };
+    let Ok(data) = bounded(reader, cfg.input_limit) else {
+        return ask(&cli.module);
+    };
+    if data.len() > cfg.input_limit {
+        return ask(&cli.module);
+    }
+    match parse(&data).and_then(|e| evaluate(&cli.module, &cfg, &e)) {
+        Ok(s) => s,
+        Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
+        Err(_) => ask(&cli.module),
+    }
+}

@@ -1,0 +1,22 @@
+//! `fw-hooks`: native Fleet Watch hook and statusline implementations.
+
+pub mod auto_refill;
+pub mod core_compat;
+pub mod dispatch_gate_hook;
+pub mod guards;
+pub mod handoff_snapshot;
+pub mod inject;
+pub mod lesson_prompt_inject;
+pub mod rag_inject;
+pub mod saved_view;
+pub mod team_gate;
+pub mod usage_hook;
+pub mod usage_statusline;
+
+/// Optional deterministic clock used by the cross-language contract harness.
+pub fn contract_now() -> Option<f64> {
+    let value = std::env::var("FLEET_WATCH_TEST_NOW").ok()?;
+    chrono::DateTime::parse_from_rfc3339(&value)
+        .ok()
+        .map(|date| date.timestamp() as f64 + f64::from(date.timestamp_subsec_nanos()) / 1e9)
+}

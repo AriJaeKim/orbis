@@ -1,0 +1,82 @@
+package com.fleetwatch.app;
+
+import java.net.URI;
+
+/** Small JVM-only test runner for ApkUpdateVerifier Tailscale IP and scheme rules. */
+public final class ApkUpdateVerifierTest {
+    private static int assertions;
+
+    public static void main(String[] args) {
+        cgnatIpv4Range();
+        serverUrlValidation();
+        sameOriginAndRedirectSchemeChecks();
+        System.out.println("PASS: 3 tests, " + assertions + " assertions");
+    }
+
+    private static void cgnatIpv4Range() {
+        equal(true, ApkUpdateVerifier.isTailscaleCgnatIpv4("100.64.0.0"));
+        equal(true, ApkUpdateVerifier.isTailscaleCgnatIpv4("100.64.0.1"));
+        equal(true, ApkUpdateVerifier.isTailscaleCgnatIpv4("100.127.255.254"));
+        equal(false, ApkUpdateVerifier.isTailscaleCgnatIpv4("100.63.255.255"));
+        equal(false, ApkUpdateVerifier.isTailscaleCgnatIpv4("100.128.0.0"));
+        equal(false, ApkUpdateVerifier.isTailscaleCgnatIpv4("192.168.1.10"));
+        equal(false, ApkUpdateVerifier.isTailscaleCgnatIpv4("0100.64.0.1"));
+        equal(false, ApkUpdateVerifier.isTailscaleCgnatIpv4("100.64.0"));
+        equal(false, ApkUpdateVerifier.isTailscaleCgnatIpv4("evil.com"));
+        equal(false, ApkUpdateVerifier.isTailscaleCgnatIpv4(null));
+    }
+
+    private static void serverUrlValidation() {
+        String httpScheme = "http" + "://";
+        String httpsScheme = "https" + "://";
+        String tsHost = "dev.tail1234." + "ts.net";
+        equal(true, ApkUpdateVerifier.isValidServerUrl(httpScheme + "100.64.0.1:8444"));
+        equal(true, ApkUpdateVerifier.isValidServerUrl(httpScheme + "100.127.255.254:8446"));
+        equal(true, ApkUpdateVerifier.isValidServerUrl(httpsScheme + "100.64.0.1:8444"));
+        equal(true, ApkUpdateVerifier.isValidServerUrl(httpsScheme + tsHost + ":8444"));
+
+        equal(false, ApkUpdateVerifier.isValidHttpsUrl(httpScheme + "100.64.0.1:8444"));
+        equal(true, ApkUpdateVerifier.isValidHttpsUrl(httpsScheme + "100.64.0.1:8444"));
+
+        equal(false, ApkUpdateVerifier.isValidServerUrl(httpScheme + "100.63.255.255:8444"));
+        equal(false, ApkUpdateVerifier.isValidServerUrl(httpScheme + "100.128.0.1:8444"));
+        equal(false, ApkUpdateVerifier.isValidServerUrl(httpScheme + "192.168.1.10:8444"));
+        equal(false, ApkUpdateVerifier.isValidServerUrl(httpScheme + "127.0.0.1:8444"));
+        equal(false, ApkUpdateVerifier.isValidServerUrl(httpScheme + tsHost + ":8444"));
+        equal(false, ApkUpdateVerifier.isValidServerUrl(httpScheme + "evil.com:8444"));
+    }
+
+    private static void sameOriginAndRedirectSchemeChecks() {
+        String httpScheme = "http" + "://";
+        String httpsScheme = "https" + "://";
+        String baseHttp = httpScheme + "100.64.0.1:8444";
+        String baseHttps = httpsScheme + "100.64.0.1:8444";
+        equal(true, ApkUpdateVerifier.isSameOrigin(baseHttp, baseHttp + "/api/threads"));
+        equal(false, ApkUpdateVerifier.isSameOrigin(baseHttps, baseHttp + "/api/threads"));
+        equal(false, ApkUpdateVerifier.isSameOrigin(baseHttp, httpScheme + "100.64.0.2:8444/api/threads"));
+
+        URI resolved = ApkUpdateVerifier.resolveAndValidateUrl(
+                baseHttp,
+                baseHttp + "/download/fleet-watch.json",
+                "/download/fleet-watch.apk");
+        equal(baseHttp + "/download/fleet-watch.apk", resolved.toString());
+
+        boolean rejectedDowngrade = false;
+        try {
+            ApkUpdateVerifier.resolveAndValidateUrl(
+                    baseHttps,
+                    baseHttps + "/download/fleet-watch.json",
+                    baseHttp + "/download/fleet-watch.apk");
+        } catch (SecurityException expected) {
+            rejectedDowngrade = true;
+        }
+        equal(true, rejectedDowngrade);
+    }
+
+    private static void equal(Object expected, Object actual) {
+        assertions++;
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError("expected <" + expected + "> but was <" + actual + ">");
+        }
+    }
+}

@@ -1,0 +1,109 @@
+package com.fleetwatch.app;
+
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Person;
+import android.content.Intent;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.drawable.Icon;
+import android.os.Build;
+import android.provider.Settings;
+
+/** Called on the UI thread and only on Android 11 or later. */
+final class PageBubbles {
+    static final String PREF_ENABLED = "page_bubbles";
+    static final String EXTRA_PAGE = "com.fleetwatch.app.PAGE";
+    private static final String CHANNEL_ID = "fleet_watch_pages";
+    private static final String SHORTCUT_PREFIX = "fleet_watch_page_";
+    private static final int HEIGHT_DP = 600;
+    private static final int NOTIFICATION_ID = 1;
+
+    private PageBubbles() {}
+
+    private static boolean allowed(Activity activity, BubblePage page) {
+        if (activity.getSystemService(ActivityManager.class).isLowRamDevice()) return false;
+        NotificationManager manager = activity.getSystemService(NotificationManager.class);
+        if (!manager.areNotificationsEnabled() || manager.areNotificationsPaused()) return false;
+        NotificationChannel parent = manager.getNotificationChannel(CHANNEL_ID);
+        if (parent == null) {
+            parent = new NotificationChannel(CHANNEL_ID, "Fleet Watch pages", NotificationManager.IMPORTANCE_DEFAULT);
+            manager.createNotificationChannel(parent);
+        }
+        if (parent.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
+        NotificationChannel channel = page == null ? parent
+                : manager.getNotificationChannel(CHANNEL_ID, SHORTCUT_PREFIX + page.id);
+        if (channel == null) channel = parent;
+        if (channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
+        // A channel customized for this conversation can opt out even when the app allows all pages.
+        if (channel.getConversationId() != null && !channel.canBubble()) return false;
+        boolean all;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (!manager.areBubblesEnabled()) return false;
+            int pref = manager.getBubblePreference();
+            if (pref == NotificationManager.BUBBLE_PREFERENCE_NONE) return false;
+            all = pref == NotificationManager.BUBBLE_PREFERENCE_ALL;
+        } else {
+            // Android 11 exposes the global switch through Settings.Global.
+            if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0) return false;
+            all = manager.areBubblesAllowed();
+        }
+        if (page != null || all) return all || channel.canBubble();
+        for (NotificationChannel selected : manager.getNotificationChannels()) {
+            if (CHANNEL_ID.equals(selected.getParentChannelId()) && selected.canBubble()
+                    && selected.getImportance() != NotificationManager.IMPORTANCE_NONE) return true;
+        }
+        return parent.canBubble();
+    }
+
+    static boolean handle(Activity activity, boolean probe, String key) {
+        BubblePage page = BubblePage.find(key);
+        if (!probe && page == null) return false;
+        try {
+            if (!allowed(activity, page)) return false;
+            if (probe) return true;
+            String id = SHORTCUT_PREFIX + page.id;
+            Intent target = new Intent(activity, PageBubbleActivity.class)
+                    .setAction(Intent.ACTION_VIEW).setIdentifier(id)
+                    .putExtra(EXTRA_PAGE, page.id);
+            Person assistant = new Person.Builder().setName("Fleet Watch").setBot(true).build();
+            ShortcutInfo shortcut = new ShortcutInfo.Builder(activity, id)
+                    .setShortLabel(page.title)
+                    .setIcon(Icon.createWithResource(activity, R.mipmap.ic_launcher))
+                    .setIntent(target)
+                    .setPerson(assistant)
+                    .setLongLived(true)
+                    .build();
+            ShortcutManager shortcuts = activity.getSystemService(ShortcutManager.class);
+            if (shortcuts.isRateLimitingActive()) return false;
+            shortcuts.pushDynamicShortcut(shortcut);
+
+            PendingIntent content = PendingIntent.getActivity(activity, NOTIFICATION_ID, target,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification.BubbleMetadata bubble = new Notification.BubbleMetadata.Builder(id)
+                    .setDesiredHeight(HEIGHT_DP)
+                    .setAutoExpandBubble(true)
+                    .build();
+            Notification.MessagingStyle style = new Notification.MessagingStyle(new Person.Builder()
+                    .setName("You").build())
+                    .addMessage(page.title, System.currentTimeMillis(), assistant);
+            Notification notification = new Notification.Builder(activity, CHANNEL_ID)
+                    .setStyle(style)
+                    .setSmallIcon(R.drawable.ic_page_notification)
+                    .setShortcutId(id)
+                    .setContentIntent(content)
+                    .setOnlyAlertOnce(true)
+                    .setBubbleMetadata(bubble)
+                    .build();
+            activity.getSystemService(NotificationManager.class).notify(id, NOTIFICATION_ID, notification);
+            return true;
+        } catch (RuntimeException unavailable) {
+            // The profile can be locked or notification/shortcut policy can change during a tap.
+            return false;
+        }
+    }
+}

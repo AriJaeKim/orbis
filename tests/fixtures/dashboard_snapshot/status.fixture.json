@@ -1,0 +1,35 @@
+{
+ "updated_at": "2026-12-04T16:59:00+00:00",
+ "snapshot_at": "2026-12-04T16:59:00+00:00",
+ "interval_s": 120,
+ "level": "HOLD",
+ "pace_line": "USAGE PACE Fri 16:59 | weekly ~42.5% (even-pace ceiling 40.0%) | fixture",
+ "weekly_pct": 42.5,
+ "weekly_elapsed_pct": 40,
+ "weekly_left_m": 150.25,
+ "session_pct": 61,
+ "session_window": "14:00-19:00",
+ "session_left_m": NaN,
+ "session_budget_m": 47.7,
+ "reset": "2026-12-11T13:00:00+00:00",
+ "error": null,
+ "meters": {
+  "claude": {
+   "ok": true,
+   "stale": false,
+   "as_of": "2026-12-04T16:58:00+00:00",
+   "checked_at": "2026-12-04T16:58:30+00:00",
+   "five_hour": {"pct": 61, "resets_at": "2026-12-04T19:00:00+00:00"},
+   "seven_day": {"pct": 42.5, "resets_at": "2026-12-11T13:00:00+00:00"}
+  },
+  "codex": {
+   "ok": true,
+   "stale": false,
+   "as_of": "2026-12-04T16:57:00+00:00",
+   "checked_at": "2026-12-04T16:58:00+00:00",
+   "primary": {"pct": 12, "resets_at": "2026-12-04T20:00:00+00:00", "window_min": 300},
+   "secondary": {"pct": "bad", "window_min": 10080}
+  },
+  "gemini": null
+ }
+}

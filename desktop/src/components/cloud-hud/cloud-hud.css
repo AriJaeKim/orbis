@@ -1,0 +1,658 @@
+/* Fleet Watch Desktop Slice 8: Team Cloud Collaboration & XREAL 1S Smart Glasses HUD
+ * Mobile-first stacked layout, pure #000000 micro-OLED transparent-lens preset,
+ * and Windows forced-colors accessibility support.
+ */
+
+.cloud-hud-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  color: var(--text, #e6ebf5);
+}
+
+.cloud-hud-header {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-hud-title-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cloud-hud-title-row h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.cloud-hud-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted, #8b97ad);
+}
+
+/* Segmented mode switch & preset radios */
+.cloud-hud-seg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  border-radius: 10px;
+  padding: 4px;
+}
+
+.cloud-hud-seg-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+  background: transparent;
+  border: 2px solid transparent;
+  border-radius: 7px;
+  padding: 8px 12px;
+  color: var(--muted, #8b97ad);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.cloud-hud-seg-btn:hover:not(:disabled) {
+  color: var(--text, #e6ebf5);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cloud-hud-seg-btn.active,
+.cloud-hud-seg-btn[aria-selected="true"],
+.cloud-hud-seg-btn[aria-checked="true"] {
+  background: var(--panel, #121826);
+  color: var(--text, #e6ebf5);
+  border-color: var(--accent, #38d39f);
+  font-weight: 600;
+}
+
+/* Cards & stacked sections */
+.cloud-hud-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.cloud-hud-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+  padding: 16px;
+}
+
+.cloud-hud-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cloud-hud-card-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+/* Roster & presence badges */
+.cloud-hud-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.cloud-hud-roster-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.cloud-hud-member-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cloud-hud-member-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cloud-hud-member-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.cloud-hud-member-handle {
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+  overflow-wrap: anywhere;
+}
+
+.cloud-hud-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--line, #243049);
+}
+
+.cloud-hud-presence.presence-online {
+  background: rgba(56, 211, 159, 0.14);
+  color: var(--ok, #38d39f);
+  border-color: rgba(56, 211, 159, 0.35);
+}
+
+.cloud-hud-presence.presence-away {
+  background: rgba(245, 184, 75, 0.14);
+  color: var(--warn, #f5b84b);
+  border-color: rgba(245, 184, 75, 0.35);
+}
+
+.cloud-hud-presence.presence-offline,
+.cloud-hud-presence.presence-unknown {
+  background: var(--panel, #121826);
+  color: var(--muted, #8b97ad);
+}
+
+.cloud-hud-role-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cloud-hud-role-control label {
+  font-size: 11px;
+  color: var(--muted, #8b97ad);
+}
+
+.cloud-hud-role-control select,
+.cloud-hud-field input,
+.cloud-hud-field select {
+  width: 100%;
+  min-width: 0;
+  background: var(--panel, #121826);
+  color: var(--text, #e6ebf5);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font: inherit;
+  font-size: 13px;
+}
+
+/* Role policy matrix */
+.cloud-hud-policy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cloud-hud-policy-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.cloud-hud-policy-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cloud-hud-policy-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cloud-hud-tag {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--line, #243049);
+  color: var(--muted, #8b97ad);
+  background: var(--panel, #121826);
+}
+
+.cloud-hud-tag.allowed {
+  color: var(--ok, #38d39f);
+  border-color: rgba(56, 211, 159, 0.4);
+}
+
+.cloud-hud-tag.restricted {
+  color: var(--warn, #f5b84b);
+  border-color: rgba(245, 184, 75, 0.4);
+}
+
+/* Pooled quotas */
+.cloud-hud-quota-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-hud-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.cloud-hud-quota-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-hud-quota-value {
+  font-weight: 650;
+}
+
+.cloud-hud-quota-value.unknown {
+  color: var(--muted, #8b97ad);
+}
+
+.cloud-hud-quota-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--panel, #121826);
+  overflow: hidden;
+}
+
+.cloud-hud-quota-bar > div {
+  height: 100%;
+  background: var(--accent, #38d39f);
+  border-radius: 999px;
+}
+
+.cloud-hud-quota-bar.unknown {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--panel, #121826) 0 6px,
+    var(--line, #243049) 6px 12px
+  );
+}
+
+/* Invite form */
+.cloud-hud-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-hud-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cloud-hud-field label {
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+}
+
+.cloud-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--panel-2, #182032);
+  color: var(--text, #e6ebf5);
+  border: 2px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 7px 14px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cloud-hud-btn:hover:not(:disabled) {
+  border-color: var(--muted, #8b97ad);
+}
+
+.cloud-hud-btn.primary {
+  background: var(--accent, #38d39f);
+  border-color: var(--accent, #38d39f);
+  color: #06231a;
+}
+
+.cloud-hud-status-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ok, #38d39f);
+}
+
+.cloud-hud-error-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--bad, #f2686b);
+}
+
+/* Tailscale guided checklist */
+.cloud-hud-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.cloud-hud-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.cloud-hud-step.completed {
+  border-color: rgba(56, 211, 159, 0.45);
+}
+
+.cloud-hud-step-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.cloud-hud-step-check input[type="checkbox"] {
+  margin-top: 3px;
+  flex: none;
+}
+
+.cloud-hud-cmd-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cloud-hud-cmd {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+/* XREAL 1S Smart Glasses HUD */
+.xreal-controls-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.xreal-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.xreal-toggle-btn {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  padding: 6px 14px;
+  background: var(--panel, #121826);
+  color: var(--muted, #8b97ad);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.xreal-toggle-btn[aria-pressed="true"] {
+  background: #000000;
+  color: #ffffff;
+  border-color: var(--accent, #38d39f);
+}
+
+.xreal-range-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  min-width: 0;
+}
+
+.xreal-range-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.xreal-range-input {
+  width: 100%;
+  min-width: 0;
+}
+
+/* XREAL micro-OLED preview viewport */
+.xreal-hud-viewport {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--line, #243049);
+  background: #0b0f17;
+  color: #f8fafc;
+  overflow: hidden;
+  padding: var(--xreal-safe-inset, 6%);
+}
+
+.xreal-hud-viewport.transparent-lens {
+  background: #000000;
+  color: #ffffff;
+  border-color: #2f3b52;
+}
+
+.xreal-hud-viewport.preset-16-10 {
+  aspect-ratio: 16 / 10;
+  max-width: 640px;
+}
+
+.xreal-hud-viewport.preset-32-9 {
+  aspect-ratio: 32 / 9;
+  max-width: 100%;
+}
+
+.xreal-hud-strip {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  height: 100%;
+  border: 1px dashed rgba(148, 163, 184, 0.35);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.xreal-hud-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.xreal-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.xreal-hud-pill.ok {
+  border-color: #38d39f;
+  color: #6ee7b7;
+}
+
+.xreal-hud-pill.unknown {
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #cbd5e1;
+}
+
+.xreal-hud-alert {
+  font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  color: #fcd34d;
+  border-left: 3px solid #f5b84b;
+  padding-left: 8px;
+  overflow-wrap: anywhere;
+}
+
+/* Wider desktop breakpoint upgrades (mobile-first base stays stacked) */
+@media (min-width: 720px) {
+  .cloud-hud-seg {
+    flex-direction: row;
+  }
+
+  .cloud-hud-roster-row {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .cloud-hud-role-control {
+    min-width: 150px;
+  }
+
+  .cloud-hud-cmd-row {
+    flex-direction: row;
+    align-items: center;
+  }
+}
+
+/* Focus accessibility */
+.cloud-hud-panel :focus-visible {
+  outline: 2px solid var(--info, #5aa9ff);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cloud-hud-panel * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Windows Forced Colors (High Contrast) support */
+@media (forced-colors: active) {
+  .cloud-hud-seg-btn,
+  .xreal-toggle-btn {
+    border: 2px solid transparent;
+  }
+
+  .cloud-hud-seg-btn.active,
+  .cloud-hud-seg-btn[aria-selected="true"],
+  .cloud-hud-seg-btn[aria-checked="true"],
+  .xreal-toggle-btn[aria-pressed="true"] {
+    forced-color-adjust: auto;
+    border: 2px solid Highlight;
+  }
+
+  .xreal-hud-viewport,
+  .xreal-hud-viewport.transparent-lens,
+  .cloud-hud-card,
+  .cloud-hud-step {
+    forced-color-adjust: auto;
+    border: 1px solid CanvasText;
+  }
+
+  .cloud-hud-panel :focus-visible {
+    forced-color-adjust: auto;
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+}

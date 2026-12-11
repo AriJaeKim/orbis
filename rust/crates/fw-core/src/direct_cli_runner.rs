@@ -1,0 +1,912 @@
+//! Single-turn provider requests for standalone scheduled jobs and chat.
+//!
+//! The executor owns the spec until the child exits. It must write and close
+//! piped stdin, enforce the wall-clock timeout, bound stdout/stderr, and check
+//! the exit code (or HTTP status) before parsing a reply.
+#![forbid(unsafe_code)]
+
+use crate::json::{Limits, parse_strict};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fmt::Write as _,
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Provider {
+    Claude,
+    Codex,
+    Agy,
+    Bonsai,
+}
+
+pub const CLI_TIMEOUT: Duration = Duration::from_secs(300);
+pub const BONSAI_CHAT_URL: &str = "http://127.0.0.1:8089/v1/chat/completions";
+pub const BONSAI_TIMEOUT: Duration = Duration::from_secs(75);
+pub const MAX_MODEL_BYTES: usize = 256;
+pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
+pub const MAX_SESSION_ID_BYTES: usize = 256;
+
+/// Environment variable controlling Claude Code deferred tool search.
+pub const CLAUDE_ENABLE_TOOL_SEARCH_ENV: &str = "ENABLE_TOOL_SEARCH";
+/// Default value for `ENABLE_TOOL_SEARCH` on Claude invocations so 1M-context
+/// sessions avoid `auto` cache-write spikes when late MCP servers connect.
+pub const CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT: &str = "true";
+/// Non-empty fallback prompt supplied when resuming/continuing a Claude session
+/// with a blank or missing prompt so prefill errors do not silently disable tool search.
+pub const DEFAULT_CLAUDE_RESUME_PROMPT: &str = "Continue from where you left off.";
+
+/// Resolve the `ENABLE_TOOL_SEARCH` environment value for a Claude CLI invocation.
+/// Preserves a caller's explicit non-blank override; otherwise defaults to
+/// [`CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT`] (`"true"`).
+pub fn resolve_claude_tool_search_env(explicit_override: Option<&OsStr>) -> OsString {
+    match explicit_override {
+        Some(value) if !value.to_string_lossy().trim().is_empty() => value.to_os_string(),
+        _ => OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT),
+    }
+}
+
+/// Returns `true` when `args` invoke Claude CLI session resume or continue
+/// (`--resume`, `-r`, `--resume=...`, `--continue`, `-c`), stopping at `--`.
+pub fn is_claude_resume_args<S: AsRef<str>>(args: &[S]) -> bool {
+    for raw in args {
+        let arg = raw.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--resume" | "-r" | "--continue" | "-c") || arg.starts_with("--resume=") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensure a Claude resume/continue invocation always carries a non-empty prompt.
+/// Blank or missing prompts fall back to [`DEFAULT_CLAUDE_RESUME_PROMPT`].
+pub fn ensure_claude_resume_prompt(prompt: Option<&str>) -> String {
+    match prompt {
+        Some(text) if !text.trim().is_empty() => text.to_owned(),
+        _ => DEFAULT_CLAUDE_RESUME_PROMPT.to_owned(),
+    }
+}
+
+/// Fresh, private working directory owned by one invocation.
+pub struct RunDirectory(PathBuf);
+
+impl RunDirectory {
+    fn create() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = env::temp_dir().canonicalize()?;
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut private = builder;
+            private.mode(0o700);
+            private
+        };
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!("fw-direct-{}-{id}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub enum DirectRequest {
+    Cli {
+        command: Box<Command>,
+        stdin_prompt: Option<String>,
+        directory: RunDirectory,
+        timeout: Duration,
+    },
+    /// POST the UTF-8 body as application/json without credentials or redirects.
+    Http {
+        url: &'static str,
+        body: String,
+        timeout: Duration,
+    },
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0'..='\u{1f}' => write!(out, "\\u{:04x}", u32::from(c)).unwrap(),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+const CLAUDE_AUTH_ENV: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+];
+
+const BASELINE_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "LANG",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
+    let normalized = model.to_ascii_lowercase().replace('_', "-");
+    if normalized.contains("gemini-4-carbon") {
+        return Err(invalid("forbidden provider model"));
+    }
+    if model.is_empty()
+        || model.len() > MAX_MODEL_BYTES
+        || !model.as_bytes()[0].is_ascii_alphanumeric()
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+    {
+        return Err(invalid("invalid provider model identifier"));
+    }
+    if effort.is_some_and(|level| !EFFORTS.contains(&level)) {
+        return Err(invalid("unsupported reasoning effort"));
+    }
+    Ok(())
+}
+
+fn prepare_cli_command(
+    program: &str,
+    auth_env: &[&str],
+    env_lookup: &impl Fn(&str) -> Option<OsString>,
+) -> io::Result<Command> {
+    #[cfg(windows)]
+    let program = format!("{program}.exe");
+    let mut command = Command::new(program);
+    command.env_clear();
+    for &key in BASELINE_ENV_KEYS.iter().chain(auth_env) {
+        if let Some(value) = env_lookup(key) {
+            command.env(key, value);
+        }
+    }
+    if let Some(path) = env_lookup("PATH") {
+        let path = env::join_paths(env::split_paths(&path).filter(|p| p.is_absolute()))
+            .map_err(|_| invalid("invalid executable search path"))?;
+        command.env("PATH", path);
+    }
+    Ok(command)
+}
+
+fn finalize_cli_request(
+    mut command: Command,
+    stdin_prompt: Option<String>,
+) -> io::Result<DirectRequest> {
+    let directory = RunDirectory::create()?;
+    command
+        .current_dir(directory.path())
+        .stdin(if stdin_prompt.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    Ok(DirectRequest::Cli {
+        command: Box::new(command),
+        stdin_prompt,
+        directory,
+        timeout: CLI_TIMEOUT,
+    })
+}
+
+/// Build a headless invocation. Explicit effort overrides an agy model suffix.
+/// CLI programs resolve via the daemon's trusted executable search path.
+/// On Windows the native provider .exe must be installed on that path.
+pub fn build_request(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    prompt: &str,
+) -> io::Result<DirectRequest> {
+    build_request_with_env(provider, model, effort, prompt, |key| env::var_os(key))
+}
+
+fn build_request_with_env(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    prompt: &str,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<DirectRequest> {
+    validate_model_and_effort(model, effort)?;
+    if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_PROMPT_BYTES {
+        return Err(invalid("invalid prompt"));
+    }
+
+    let (program, auth_env): (&str, &[&str]) = match provider {
+        Provider::Claude => ("claude", CLAUDE_AUTH_ENV),
+        Provider::Codex => ("codex", &["CODEX_HOME", "OPENAI_API_KEY"]),
+        Provider::Agy => (
+            "agy",
+            &[
+                "AGY_HOME",
+                "AGY_CONFIG_DIR",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+            ],
+        ),
+        Provider::Bonsai => {
+            let body = format!(
+                r#"{{"model":{},"messages":[{{"role":"user","content":{}}}],"stream":false}}"#,
+                json_string(model),
+                json_string(prompt)
+            );
+            return Ok(DirectRequest::Http {
+                url: BONSAI_CHAT_URL,
+                body,
+                timeout: BONSAI_TIMEOUT,
+            });
+        }
+    };
+    let mut command = prepare_cli_command(program, auth_env, &env_lookup)?;
+    let stdin_prompt = match provider {
+        Provider::Claude => {
+            command.env(
+                CLAUDE_ENABLE_TOOL_SEARCH_ENV,
+                resolve_claude_tool_search_env(
+                    env_lookup(CLAUDE_ENABLE_TOOL_SEARCH_ENV).as_deref(),
+                ),
+            );
+            command.args([
+                "-p",
+                "--output-format",
+                "json",
+                "--permission-mode",
+                "plan",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "--model",
+                model,
+            ]);
+            if let Some(level) = effort {
+                command.args(["--effort", level]);
+            }
+            Some(prompt.to_owned())
+        }
+        Provider::Codex => {
+            command.args([
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--sandbox",
+                "read-only",
+                "--model",
+                model,
+            ]);
+            if let Some(level) = effort {
+                command.args(["-c", &format!("model_reasoning_effort=\"{level}\"")]);
+            }
+            command.arg("-");
+            Some(prompt.to_owned())
+        }
+        Provider::Agy => {
+            let suffix = model
+                .rsplit_once('-')
+                .filter(|(_, level)| EFFORTS.contains(level));
+            command.args([
+                "--output-format",
+                "json",
+                "--mode",
+                "plan",
+                "--model",
+                suffix.map_or(model, |(base, _)| base),
+            ]);
+            if let Some(level) = effort.or(suffix.map(|(_, level)| level)) {
+                command.args(["--effort", if level == "max" { "xhigh" } else { level }]);
+            }
+            command.arg(format!("--print={prompt}"));
+            None
+        }
+        Provider::Bonsai => unreachable!(),
+    };
+    finalize_cli_request(command, stdin_prompt)
+}
+
+/// Build a headless Claude `--resume <session_id>` (or `--continue` when `session_id` is `None`)
+/// request, always supplying a non-empty stdin prompt (`DEFAULT_CLAUDE_RESUME_PROMPT` when blank)
+/// and defaulting `ENABLE_TOOL_SEARCH=true` unless explicitly overridden.
+pub fn build_claude_resume_request(
+    model: &str,
+    effort: Option<&str>,
+    session_id: Option<&str>,
+    prompt: Option<&str>,
+) -> io::Result<DirectRequest> {
+    build_claude_resume_request_with_env(model, effort, session_id, prompt, |key| env::var_os(key))
+}
+
+fn build_claude_resume_request_with_env(
+    model: &str,
+    effort: Option<&str>,
+    session_id: Option<&str>,
+    prompt: Option<&str>,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<DirectRequest> {
+    validate_model_and_effort(model, effort)?;
+    if let Some(id) = session_id
+        && (id.is_empty()
+            || id.len() > MAX_SESSION_ID_BYTES
+            || !id.as_bytes()[0].is_ascii_alphanumeric()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+    {
+        return Err(invalid("invalid session identifier"));
+    }
+    if let Some(text) = prompt
+        && (text.contains('\0') || text.len() > MAX_PROMPT_BYTES)
+    {
+        return Err(invalid("invalid prompt"));
+    }
+
+    let effective_prompt = ensure_claude_resume_prompt(prompt);
+    let mut command = prepare_cli_command("claude", CLAUDE_AUTH_ENV, &env_lookup)?;
+    command.env(
+        CLAUDE_ENABLE_TOOL_SEARCH_ENV,
+        resolve_claude_tool_search_env(env_lookup(CLAUDE_ENABLE_TOOL_SEARCH_ENV).as_deref()),
+    );
+    command.args([
+        "-p",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "plan",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--model",
+        model,
+    ]);
+    match session_id {
+        Some(id) => command.args(["--resume", id]),
+        None => command.arg("--continue"),
+    };
+    if let Some(level) = effort {
+        command.args(["--effort", level]);
+    }
+    finalize_cli_request(command, Some(effective_prompt))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub text: String,
+    pub usage: TokenUsage,
+}
+
+/// Decode a successful CLI stdout or Bonsai response body. Codex emits JSONL.
+/// Missing usage remains unknown. Error envelopes and incomplete turns fail closed.
+pub fn parse_reply(provider: Provider, bytes: &[u8]) -> io::Result<Reply> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid or incomplete provider reply",
+        )
+    };
+    let limits = Limits::default();
+    if bytes.len() > limits.max_bytes {
+        return Err(bad());
+    }
+    let parse = |bytes: &[u8]| parse_strict(bytes, limits).map_err(|_| bad());
+    let (text, envelope) = if provider == Provider::Codex {
+        let mut text = None;
+        let mut completed = None;
+        for line in bytes
+            .split(|&b| b == b'\n')
+            .filter(|s| !s.trim_ascii().is_empty())
+        {
+            if completed.is_some() {
+                return Err(bad());
+            }
+            let event = parse(line)?;
+            match event["type"].as_str().ok_or_else(bad)? {
+                "error" | "turn.failed" => return Err(bad()),
+                "item.completed" if event["item"]["type"] == "agent_message" => {
+                    text = Some(event["item"]["text"].as_str().ok_or_else(bad)?.to_owned());
+                }
+                "turn.completed" => completed = Some(event),
+                _ => {}
+            }
+        }
+        (text.ok_or_else(bad)?, completed.ok_or_else(bad)?)
+    } else {
+        let envelope = parse(bytes)?;
+        let value = match provider {
+            Provider::Claude
+                if envelope["type"] == "result"
+                    && envelope["subtype"] == "success"
+                    && envelope["is_error"] != true =>
+            {
+                &envelope["result"]
+            }
+            Provider::Agy if envelope["status"] == "SUCCESS" => &envelope["response"],
+            Provider::Bonsai if envelope["error"].is_null() => {
+                &envelope["choices"][0]["message"]["content"]
+            }
+            _ => return Err(bad()),
+        };
+        (value.as_str().ok_or_else(bad)?.to_owned(), envelope)
+    };
+    if text.trim().is_empty() {
+        return Err(bad());
+    }
+    let usage = &envelope["usage"];
+    if !usage.is_null() && !usage.is_object() {
+        return Err(bad());
+    }
+    let count = |key| {
+        usage
+            .pointer(key)
+            .map(|v| v.as_u64().ok_or_else(bad))
+            .transpose()
+    };
+    let (input, output, cache) = match provider {
+        Provider::Claude => (
+            "/input_tokens",
+            "/output_tokens",
+            "/cache_read_input_tokens",
+        ),
+        Provider::Codex => ("/input_tokens", "/output_tokens", "/cached_input_tokens"),
+        Provider::Agy => ("/input_tokens", "/output_tokens", "/cache_read_tokens"),
+        Provider::Bonsai => (
+            "/prompt_tokens",
+            "/completion_tokens",
+            "/prompt_tokens_details/cached_tokens",
+        ),
+    };
+    Ok(Reply {
+        text,
+        usage: TokenUsage {
+            input: count(input)?,
+            output: count(output)?,
+            cache_read: count(cache)?,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    const PROMPT: &str = "--model=\"other\" & echo $HOME\n--help | %PATH% 🪴";
+
+    #[test]
+    fn claude_and_codex_keep_the_prompt_on_stdin() {
+        for (provider, expected) in [
+            (
+                Provider::Claude,
+                vec![
+                    "-p",
+                    "--output-format",
+                    "json",
+                    "--permission-mode",
+                    "plan",
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--no-session-persistence",
+                    "--model",
+                    "test",
+                    "--effort",
+                    "high",
+                ],
+            ),
+            (
+                Provider::Codex,
+                vec![
+                    "exec",
+                    "--json",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "--sandbox",
+                    "read-only",
+                    "--model",
+                    "test",
+                    "-c",
+                    "model_reasoning_effort=\"high\"",
+                    "-",
+                ],
+            ),
+        ] {
+            let DirectRequest::Cli {
+                command,
+                directory,
+                stdin_prompt,
+                timeout,
+            } = build_request(provider, "test", Some("high"), PROMPT).unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+            let expected_program = if provider == Provider::Claude {
+                "claude"
+            } else {
+                "codex"
+            };
+            assert_eq!(
+                Path::new(command.get_program()).file_stem(),
+                Some(OsStr::new(expected_program))
+            );
+            assert_eq!(stdin_prompt.as_deref(), Some(PROMPT));
+            assert_eq!(command.get_current_dir(), Some(directory.path()));
+            assert_eq!(timeout, CLI_TIMEOUT);
+            let unrelated_key = if provider == Provider::Claude {
+                "OPENAI_API_KEY"
+            } else {
+                "ANTHROPIC_API_KEY"
+            };
+            assert!(command.get_envs().all(|(key, _)| key != unrelated_key));
+        }
+    }
+
+    #[test]
+    fn agy_binds_prompt_and_normalizes_effort() {
+        for (model, effort, expected) in [
+            ("gemini-4-neon-medium", Some("max"), "xhigh"),
+            ("gemini-4-neon-max", None, "xhigh"),
+            ("gemini-4-neon-low", None, "low"),
+            ("gemini-4-neon", Some("high"), "high"),
+        ] {
+            let DirectRequest::Cli {
+                command,
+                stdin_prompt,
+                ..
+            } = build_request(Provider::Agy, model, effort, PROMPT).unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    "--output-format",
+                    "json",
+                    "--mode",
+                    "plan",
+                    "--model",
+                    "gemini-4-neon",
+                    "--effort",
+                    expected,
+                    &format!("--print={PROMPT}")
+                ]
+            );
+            assert!(stdin_prompt.is_none());
+        }
+    }
+
+    #[test]
+    fn each_cli_owns_an_empty_working_directory() {
+        let first = RunDirectory::create().unwrap();
+        fs::write(first.path().join("from-first"), "test").unwrap();
+        let second = RunDirectory::create().unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(second.path().read_dir().unwrap().count(), 0);
+        let old = first.path().to_path_buf();
+        drop(first);
+        assert!(!old.exists());
+        assert!(second.path().exists());
+    }
+
+    #[test]
+    fn bonsai_posts_escaped_chat_to_loopback() {
+        let prompt = format!("{PROMPT}\\\t\u{7}\r");
+        let DirectRequest::Http { url, body, timeout } =
+            build_request(Provider::Bonsai, "bonsai-2.5-27b", None, &prompt).unwrap()
+        else {
+            panic!("expected HTTP")
+        };
+        assert_eq!(url, "http://127.0.0.1:8089/v1/chat/completions");
+        assert_eq!(timeout, Duration::from_secs(75));
+        let json = parse_strict(body.as_bytes(), Limits::default()).unwrap();
+        assert_eq!(json["model"], "bonsai-2.5-27b");
+        assert_eq!(json["messages"][0]["content"], prompt);
+        assert_eq!(json["messages"][0]["role"], "user");
+        assert_eq!(json["stream"], false);
+    }
+
+    #[test]
+    fn rejects_forbidden_models_and_invalid_inputs_before_building() {
+        for provider in [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Agy,
+            Provider::Bonsai,
+        ] {
+            for model in [
+                "--effort",
+                "gemini-4-carbon",
+                "models/GEMINI_4_CARBON-high",
+                "prefix-gemini-4-carbon-preview",
+                "",
+            ] {
+                assert!(build_request(provider, model, None, "hello").is_err());
+            }
+            for prompt in [" ", "embedded\0nul"] {
+                assert!(build_request(provider, "model", None, prompt).is_err());
+            }
+            assert!(build_request(provider, "model", Some("bad\"=true"), "hello").is_err());
+        }
+    }
+
+    #[test]
+    fn parses_terminal_json_and_provider_specific_usage_fields() {
+        for (provider, body) in [
+            (
+                Provider::Claude,
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"hello","usage":{"input_tokens":11,"output_tokens":2,"cache_read_input_tokens":0}}"#,
+            ),
+            (
+                Provider::Agy,
+                r#"{"status":"SUCCESS","response":"hello","usage":{"input_tokens":11,"output_tokens":2,"cache_read_tokens":0}}"#,
+            ),
+            (
+                Provider::Bonsai,
+                r#"{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":11,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":0}}}"#,
+            ),
+            (
+                Provider::Codex,
+                r#"{"type":"thread.started","thread_id":"test"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"agent_message","text":"working"}}
+{"type":"item.completed","item":{"type":"command_execution","text":"untrusted tool text"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}
+{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":2,"cached_input_tokens":0}}"#,
+            ),
+        ] {
+            let reply = parse_reply(provider, body.as_bytes()).unwrap();
+            assert_eq!(reply.text, "hello");
+            assert_eq!(
+                reply.usage,
+                TokenUsage {
+                    input: Some(11),
+                    output: Some(2),
+                    cache_read: Some(0)
+                }
+            );
+        }
+        let reply = parse_reply(
+            Provider::Agy,
+            br#"{"status":"SUCCESS","response":"no counters"}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.usage, TokenUsage::default());
+    }
+
+    #[test]
+    fn refuses_errors_malformed_usage_and_partial_streams() {
+        for (provider, body) in [
+            (
+                Provider::Agy,
+                r#"{"status":"ERROR","response":"error detail"}"#,
+            ),
+            (
+                Provider::Claude,
+                r#"{"type":"result","subtype":"success","is_error":true,"result":"detail"}"#,
+            ),
+            (
+                Provider::Bonsai,
+                r#"{"error":{"message":"server unavailable"}}"#,
+            ),
+            (
+                Provider::Codex,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"#,
+            ),
+            (
+                Provider::Codex,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}
+{"type":"turn.failed"}"#,
+            ),
+            (
+                Provider::Agy,
+                r#"{"status":"SUCCESS","response":"ok","usage":{"input_tokens":-1}}"#,
+            ),
+            (
+                Provider::Agy,
+                r#"{"response":"old","status":"SUCCESS","response":"new"}"#,
+            ),
+        ] {
+            assert_eq!(
+                parse_reply(provider, body.as_bytes()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    fn command_env(command: &Command, key: &str) -> Option<OsString> {
+        command
+            .get_envs()
+            .find_map(|(k, v)| (k == OsStr::new(key)).then(|| v.map(OsStr::to_os_string))?)
+    }
+
+    #[test]
+    fn claude_sets_enable_tool_search_true_by_default_and_honors_override() {
+        let DirectRequest::Cli { command, .. } =
+            build_request_with_env(Provider::Claude, "claude-opus-4-6", None, "hello", |_| None)
+                .unwrap()
+        else {
+            panic!("expected CLI")
+        };
+        assert_eq!(
+            command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
+            Some(OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT))
+        );
+
+        // Blank override falls back to true.
+        let DirectRequest::Cli { command, .. } =
+            build_request_with_env(Provider::Claude, "claude-opus-4-6", None, "hello", |key| {
+                (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV).then(|| OsString::from("   "))
+            })
+            .unwrap()
+        else {
+            panic!("expected CLI")
+        };
+        assert_eq!(
+            command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
+            Some(OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT))
+        );
+
+        // Explicit caller override is preserved verbatim.
+        for override_val in ["false", "auto:0", "auto:5"] {
+            let DirectRequest::Cli { command, .. } =
+                build_request_with_env(Provider::Claude, "claude-opus-4-6", None, "hello", |key| {
+                    (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV).then(|| OsString::from(override_val))
+                })
+                .unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            assert_eq!(
+                command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
+                Some(OsString::from(override_val))
+            );
+        }
+
+        // Non-Claude providers never receive ENABLE_TOOL_SEARCH.
+        for provider in [Provider::Codex, Provider::Agy] {
+            let DirectRequest::Cli { command, .. } =
+                build_request_with_env(provider, "test-model", None, "hello", |key| {
+                    (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV).then(|| OsString::from("true"))
+                })
+                .unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            assert_eq!(command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV), None);
+        }
+    }
+
+    #[test]
+    fn claude_resume_and_continue_supply_non_empty_prompt_and_tool_search() {
+        for blank_prompt in [None, Some(""), Some("   \t\n  ")] {
+            let DirectRequest::Cli {
+                command,
+                stdin_prompt,
+                ..
+            } = build_claude_resume_request_with_env(
+                "claude-opus-4-6",
+                Some("high"),
+                Some("sess_123"),
+                blank_prompt,
+                |_| None,
+            )
+            .unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            let args: Vec<_> = command.get_args().collect();
+            assert!(args.windows(2).any(|w| w == ["--resume", "sess_123"]));
+            assert!(!args.contains(&OsStr::new("--no-session-persistence")));
+            assert_eq!(stdin_prompt.as_deref(), Some(DEFAULT_CLAUDE_RESUME_PROMPT));
+            assert_eq!(
+                command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
+                Some(OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT))
+            );
+        }
+
+        let DirectRequest::Cli {
+            command,
+            stdin_prompt,
+            ..
+        } = build_claude_resume_request_with_env(
+            "claude-opus-4-6",
+            None,
+            None,
+            Some("Check the build status"),
+            |key| (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV).then(|| OsString::from("false")),
+        )
+        .unwrap()
+        else {
+            panic!("expected CLI")
+        };
+        assert!(command.get_args().any(|a| a == OsStr::new("--continue")));
+        assert_eq!(stdin_prompt.as_deref(), Some("Check the build status"));
+        assert_eq!(
+            command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
+            Some(OsString::from("false"))
+        );
+
+        for bad_session in ["", "--flag", "bad/id", "has space"] {
+            assert!(
+                build_claude_resume_request("claude-opus-4-6", None, Some(bad_session), None)
+                    .is_err()
+            );
+        }
+        assert!(
+            build_claude_resume_request("claude-opus-4-6", None, None, Some("bad\0nul")).is_err()
+        );
+    }
+
+    #[test]
+    fn claude_resume_args_detector_recognizes_flags_and_stops_at_double_dash() {
+        assert!(is_claude_resume_args(&["-p", "--resume", "abc"]));
+        assert!(is_claude_resume_args(&["-p", "-r", "abc"]));
+        assert!(is_claude_resume_args(&["-p", "--resume=abc"]));
+        assert!(is_claude_resume_args(&["-p", "--continue"]));
+        assert!(is_claude_resume_args(&["-p", "-c"]));
+        assert!(!is_claude_resume_args(&["-p", "--model", "opus"]));
+        assert!(!is_claude_resume_args(&["-p", "--", "--resume", "abc"]));
+    }
+}

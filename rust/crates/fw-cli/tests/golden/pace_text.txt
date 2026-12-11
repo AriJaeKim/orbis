@@ -1,0 +1,6 @@
+exit=0
+--stdout--
+Claude: wk 40% (max 41%) | even 56.6% | gap -16.6 | under, band 4.2 | reset 2026-12-07T17:00Z (3d00h) | age 5m
+Gemini: wk 80% (max 81%) | even 28.3% | gap +51.7 | over, band 7.1 | reset 2026-12-09T17:00Z (5d00h) | age 5m
+Codex: unknown (stale, age 60m) | BURN
+--stderr--

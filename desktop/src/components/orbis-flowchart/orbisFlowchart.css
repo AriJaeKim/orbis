@@ -1,0 +1,410 @@
+/* Orbis PM Flowchart: left-to-right node-and-wire canvas with travelling light on each wire. */
+.orbis-flow {
+  min-width: 0;
+  --flow-gap: clamp(2.25rem, 4.5vw, 4.25rem);
+  --flow-active: #38d39f;
+  --flow-route: #60a5fa;
+  --flow-pace: #f59e0b;
+  --flow-hold: #f43f5e;
+  --flow-off: #64748b;
+  --flow-unknown: #94a3b8;
+  --flow-canvas: #080c14;
+  --flow-card: #111827;
+  --flow-card-2: #0d1420;
+  --flow-hairline: rgb(148 163 184 / 16%);
+  --flow-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --flow-stream-period: 1.15s;
+}
+.orbis-flow [data-tone="active"], .orbis-flow [data-tone="forward"] { --tone: var(--flow-active); }
+.orbis-flow [data-tone="route"] { --tone: var(--flow-route); }
+.orbis-flow [data-tone="pace"] { --tone: var(--flow-pace); }
+.orbis-flow [data-tone="hold"], .orbis-flow [data-tone="reverse"] { --tone: var(--flow-hold); }
+.orbis-flow [data-tone="off"] { --tone: var(--flow-off); }
+.orbis-flow [data-tone="unknown"], .orbis-flow [data-tone="return"] { --tone: var(--flow-unknown); }
+
+/* Toolbar */
+.orbis-flow-toolbar, .orbis-flow-zoom, .orbis-flow-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+.orbis-flow-toolbar { margin-bottom: 0.85rem; }
+.orbis-flow-toolbar input, .orbis-flow-toolbar select {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--flow-hairline);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  padding: 0.45rem 0.7rem;
+}
+.orbis-flow-toolbar input:focus, .orbis-flow-toolbar select:focus { border-color: var(--flow-route); }
+.orbis-flow-zoom output {
+  min-width: 3.4rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.orbis-flow-stale { color: var(--flow-pace); }
+
+/* Canvas */
+.orbis-flow-viewport {
+  min-width: 0;
+  max-height: 72vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--flow-hairline);
+  border-radius: 16px;
+  background-color: var(--flow-canvas);
+  background-image:
+    radial-gradient(circle at 1px 1px, rgb(148 163 184 / 15%) 1px, transparent 0),
+    radial-gradient(ellipse 60% 50% at 12% 0%, rgb(96 165 250 / 9%), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 92% 100%, rgb(56 211 159 / 7%), transparent 70%);
+  background-size: 22px 22px, 100% 100%, 100% 100%;
+  background-attachment: local, scroll, scroll;
+}
+.orbis-flow-grid {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--flow-gap);
+  align-items: start;
+  min-width: 940px;
+  padding: 1.25rem 1.4rem 1.6rem;
+  touch-action: none;
+}
+.orbis-flow-lane {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 0.75rem;
+}
+.orbis-flow-lane h2 {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  margin: 0 0 0.35rem;
+  padding: 0.1rem 0.1rem 0.6rem;
+  border-bottom: 1px solid var(--flow-hairline);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1.25;
+  text-transform: uppercase;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.orbis-flow-step {
+  color: var(--flow-route);
+  font-family: ui-monospace, monospace;
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+}
+.orbis-flow-lane-title { color: var(--text); }
+.orbis-flow-count {
+  margin-inline-start: auto;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--flow-hairline);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+.orbis-flow-summary {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.orbis-flow-empty { padding: 0.2rem 0.15rem; font-style: italic; }
+
+/* Node cards */
+.orbis-flow-node, .orbis-flow-more, .orbis-flow-terminal { position: relative; z-index: 2; }
+.orbis-flow-node {
+  --tone: var(--flow-unknown);
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.7rem 0.75rem 0.75rem;
+  min-width: 0;
+  min-height: 2.75rem;
+  text-align: start;
+  overflow-wrap: anywhere;
+  border: 1px solid color-mix(in srgb, var(--tone) 26%, var(--flow-hairline));
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--flow-card), var(--flow-card-2));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 4%),
+    0 0 0 1px rgb(0 0 0 / 25%),
+    0 10px 28px -14px color-mix(in srgb, var(--tone) 60%, transparent);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition: transform 180ms var(--flow-ease), border-color 180ms ease, box-shadow 180ms ease;
+  animation: orbis-flow-pop 460ms var(--flow-ease) backwards;
+  animation-delay: calc(var(--lane, 0) * 90ms + var(--i, 0) * 45ms);
+}
+.orbis-flow-node:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--tone) 60%, var(--flow-hairline));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 6%),
+    0 0 0 1px rgb(0 0 0 / 25%),
+    0 14px 34px -12px color-mix(in srgb, var(--tone) 75%, transparent);
+}
+.orbis-flow-node[data-tone="off"] {
+  border-style: dashed;
+  background: var(--flow-card-2);
+  box-shadow: none;
+  opacity: 0.72;
+}
+.orbis-flow :focus-visible { outline: 2px solid var(--flow-route); outline-offset: 2px; }
+.orbis-flow-node-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+}
+.orbis-flow-node-head strong { min-width: 0; font-size: 0.86rem; font-weight: 700; line-height: 1.25; }
+.orbis-flow-icon {
+  display: inline-grid;
+  flex: 0 0 1.75rem;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--tone, var(--flow-unknown)) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone, var(--flow-unknown)) 30%, transparent);
+  color: var(--tone, var(--flow-unknown));
+}
+.orbis-flow-icon svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.orbis-flow-metric {
+  justify-self: start;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  background: rgb(148 163 184 / 8%);
+  color: color-mix(in srgb, var(--text) 82%, var(--muted));
+  font-family: ui-monospace, monospace;
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+.orbis-flow-badges { gap: 0.3rem; }
+.orbis-flow-badges .chip {
+  max-width: 100%;
+  padding: 0.08rem 0.45rem;
+  border: 1px solid var(--flow-hairline);
+  border-radius: 999px;
+  background: rgb(148 163 184 / 6%);
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+.orbis-flow-badges .orbis-flow-status {
+  border-color: color-mix(in srgb, var(--tone) 40%, transparent);
+  background: color-mix(in srgb, var(--tone) 13%, transparent);
+  color: var(--tone);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.orbis-flow-status::before {
+  content: "";
+  display: inline-block;
+  width: 0.4rem;
+  height: 0.4rem;
+  margin-inline-end: 0.3rem;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 6px currentColor;
+  vertical-align: 0.08rem;
+}
+.orbis-flow-node[data-tone="off"] .orbis-flow-status::before { box-shadow: none; }
+.orbis-flow-badges .orbis-flow-blocker {
+  border-color: color-mix(in srgb, var(--flow-hold) 40%, transparent);
+  color: var(--flow-hold);
+}
+
+/* Shipped terminal */
+.orbis-flow-terminal {
+  --tone: var(--flow-unknown);
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--flow-hairline));
+  border-radius: 14px;
+  background: radial-gradient(circle at 0% 50%, color-mix(in srgb, var(--tone) 16%, transparent), transparent 70%), var(--flow-card);
+  box-shadow: 0 10px 30px -14px color-mix(in srgb, var(--tone) 70%, transparent);
+  animation: orbis-flow-pop 460ms var(--flow-ease) backwards;
+  animation-delay: calc(var(--lane, 0) * 90ms);
+}
+.orbis-flow-terminal-count { color: var(--muted); font-size: 0.8rem; }
+.orbis-flow-terminal-count strong {
+  margin-inline-end: 0.2rem;
+  color: var(--text);
+  font-size: 1.35rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Wires */
+.orbis-flow-arrows {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  overflow: visible;
+  pointer-events: none;
+}
+.orbis-flow-wire {
+  --tone: var(--flow-unknown);
+  animation: orbis-flow-fade 600ms ease 380ms backwards;
+}
+.orbis-flow-edge { fill: none; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.orbis-flow-edge-base {
+  stroke: color-mix(in srgb, var(--tone) 45%, transparent);
+  stroke-width: 1.6;
+}
+.orbis-flow-wire[data-tone="off"] .orbis-flow-edge-base {
+  stroke: color-mix(in srgb, var(--flow-off) 70%, transparent);
+  stroke-dasharray: 4 5;
+}
+.orbis-flow-stream {
+  fill: none;
+  stroke: var(--tone);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-dasharray: 2 16;
+  vector-effect: non-scaling-stroke;
+  animation: orbis-flow-stream var(--flow-stream-period) linear infinite;
+}
+.orbis-flow-return {
+  fill: none;
+  stroke: color-mix(in srgb, var(--tone) 28%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 1 5;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+.orbis-flow-dot {
+  fill: var(--tone);
+  filter: drop-shadow(0 0 4px var(--tone)) drop-shadow(0 0 8px color-mix(in srgb, var(--tone) 50%, transparent));
+}
+.orbis-flow-arrowhead { fill: var(--tone); }
+.orbis-flow-edge-forward, .orbis-flow-edge-reverse {
+  stroke-width: 2.8;
+  stroke-dasharray: 7 5;
+  animation-name: orbis-flow-pulse;
+  animation-timing-function: linear;
+  animation-fill-mode: both;
+}
+.orbis-flow-edge-forward { stroke: var(--flow-active); filter: drop-shadow(0 0 5px var(--flow-active)); }
+.orbis-flow-edge-reverse { stroke: var(--flow-hold); filter: drop-shadow(0 0 5px var(--flow-hold)); }
+
+@keyframes orbis-flow-pop {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes orbis-flow-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes orbis-flow-stream {
+  to { stroke-dashoffset: -18; }
+}
+@keyframes orbis-flow-pulse {
+  from { stroke-dashoffset: 36; }
+  to { stroke-dashoffset: 0; opacity: 0.45; }
+}
+
+/* Inspector drawer */
+.orbis-flow-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(32rem, 100%);
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--flow-hairline);
+  border-radius: 16px 0 0 16px;
+  background: var(--panel);
+  color: var(--text);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.orbis-flow-drawer::backdrop { background: rgb(4 8 16 / 70%); backdrop-filter: blur(2px); }
+.orbis-flow-drawer-header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 1rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--flow-hairline);
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.orbis-flow-details { padding: 0.85rem 1rem max(1rem, env(safe-area-inset-bottom)); overflow-wrap: anywhere; }
+.orbis-flow-details a { color: var(--flow-route); }
+.orbis-flow-details pre, .orbis-flow-sha { font-family: ui-monospace, monospace; }
+.orbis-flow-details pre {
+  padding: 0.8rem;
+  border: 1px solid var(--flow-hairline);
+  border-radius: 10px;
+  background: var(--flow-canvas);
+  white-space: pre-wrap;
+}
+.orbis-flow-inspector-section { margin: 0.85rem 0; }
+.orbis-flow-gate-links {
+  display: grid;
+  gap: 0.45rem;
+  list-style: none;
+  margin: 0.45rem 0 0;
+  padding: 0;
+}
+.orbis-flow-gate-link {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid color-mix(in srgb, var(--tone, var(--flow-unknown)) 35%, var(--flow-hairline));
+  border-radius: 10px;
+  background: var(--flow-card-2);
+  color: var(--text);
+  text-align: start;
+  cursor: pointer;
+}
+.orbis-flow-gate-link:hover { border-color: color-mix(in srgb, var(--tone, var(--flow-unknown)) 65%, var(--flow-hairline)); }
+.orbis-flow-gate-link-title { font-weight: 600; }
+
+@media (max-width: 720px) {
+  .orbis-flow-grid { grid-template-columns: minmax(0, 1fr); min-width: 0; padding-inline-end: 2rem; }
+  .orbis-flow-drawer { inset: auto 0 0; width: 100%; height: auto; max-height: 78dvh; border-radius: 16px 16px 0 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .orbis-flow-node, .orbis-flow-terminal, .orbis-flow-wire,
+  .orbis-flow-stream, .orbis-flow-edge-forward, .orbis-flow-edge-reverse { animation: none; }
+  .orbis-flow-node { transition: none; }
+  .orbis-flow-node:hover { transform: none; }
+  .orbis-flow-dot { display: none; }
+}

@@ -1,0 +1,275 @@
+/* "Use AI to Create" rule / hook / fleet-policy builder.
+ * Self-contained: every selector is rb- prefixed, layout is a mobile-first stacked column,
+ * and forced-colors mode keeps borders, the active tab, and badges visible.
+ */
+
+.rb-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  width: 100%;
+}
+
+.rb-head h2,
+.rb-card h3 {
+  margin: 0;
+}
+
+.rb-head p {
+  margin: 4px 0 0;
+}
+
+.rb-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rb-tab {
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 7px 14px;
+  cursor: pointer;
+}
+
+.rb-tab:hover {
+  border-color: var(--muted, #8b97ad);
+}
+
+.rb-tab-active {
+  border-color: var(--accent, #38d39f);
+  box-shadow: inset 0 -2px 0 var(--accent, #38d39f);
+  font-weight: 600;
+}
+
+.rb-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.rb-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rb-label {
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+}
+
+.rb-textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  resize: vertical;
+  background: var(--bg, #0b0f17);
+  color: var(--text, #e6ebf5);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+}
+
+.rb-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.rb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.rb-actions .btn.primary {
+  margin-top: 0;
+}
+
+.rb-notice {
+  margin: 0;
+  color: var(--info, #5aa9ff);
+}
+
+.rb-templates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rb-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rb-badge-ok {
+  background: rgba(56, 211, 159, 0.15);
+  color: var(--ok, #38d39f);
+  border-color: var(--ok, #38d39f);
+}
+
+.rb-badge-bad {
+  background: rgba(242, 104, 107, 0.15);
+  color: var(--bad, #f2686b);
+  border-color: var(--bad, #f2686b);
+}
+
+.rb-badge-idle {
+  background: transparent;
+  color: var(--muted, #8b97ad);
+  border-color: var(--line, #243049);
+}
+
+.rb-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.rb-field {
+  min-width: 0;
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.rb-field dt {
+  font-size: 11px;
+  color: var(--muted, #8b97ad);
+}
+
+.rb-field dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.rb-json {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  background: var(--bg, #0b0f17);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 12px;
+}
+
+.rb-issues {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.rb-errors {
+  color: var(--bad, #f2686b);
+}
+
+.rb-warnings {
+  color: var(--warn, #f5b84b);
+}
+
+.rb-badge-changed {
+  background: rgba(245, 184, 75, 0.16);
+  color: var(--warn, #f5b84b);
+  border-color: var(--warn, #f5b84b);
+}
+
+.rb-guard-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line, #243049);
+}
+
+.rb-guard-heading {
+  margin: 0;
+  font-size: 13px;
+}
+
+.rb-guard-unavailable {
+  margin: 0;
+  color: var(--bad, #f2686b);
+}
+
+.rb-guard-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rb-guard-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg, #0b0f17);
+}
+
+.rb-guard-row-changed {
+  border-color: var(--warn, #f5b84b);
+}
+
+.rb-guard-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rb-guard-label {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.rb-guard-cmd {
+  overflow-wrap: anywhere;
+}
+
+.rb-guard-rule {
+  margin: 0;
+}
+
+/* Accessibility: Windows forced-colors high-contrast safety */
+@media (forced-colors: active) {
+  .rb-card,
+  .rb-field,
+  .rb-json,
+  .rb-textarea,
+  .rb-tab,
+  .rb-badge,
+  .rb-guard-row {
+    forced-color-adjust: auto;
+    border: 1px solid CanvasText;
+  }
+
+  .rb-tab-active {
+    border: 2px solid Highlight;
+    box-shadow: none;
+  }
+
+  .rb-tab:focus-visible,
+  .rb-textarea:focus-visible,
+  .rb-json:focus-visible,
+  .rb-template:focus-visible,
+  .rb-generate:focus-visible,
+  .rb-approve:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

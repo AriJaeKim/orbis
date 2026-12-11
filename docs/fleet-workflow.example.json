@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "title": "Fleet workflow",
+  "rules": [
+    {"id": "owner-approval", "label": "Owner approval", "description": "Only the owner decides L2 proposals."},
+    {"id": "review-at-head", "label": "Exact-head review", "description": "Record the verdict against the commit reviewed."},
+    {"id": "serial-gate", "label": "Serial verification", "description": "Use the shared verification slot for timing and the CORE and GUI gate."},
+    {"id": "lesson-scope", "label": "Lesson scope", "description": "L3 notes and checklist additions can supplement unprotected steps."}
+  ],
+  "nodes": [
+    {"id": "owner", "kind": "actor", "label": "Owner and Approver", "rule_refs": ["owner-approval"]},
+    {"id": "l2-approval", "kind": "gate", "label": "L2 approval stop", "owner": "owner", "protected": "L2", "rule_refs": ["owner-approval"], "description": "Hold the lesson pending the owner's decision."},
+    {"id": "orchestrator", "kind": "actor", "label": "Orchestrator", "description": "Coordinates assignments, reviews and delivery."},
+    {"id": "builder-reviewer", "kind": "actor", "label": "Builder and Reviewer", "rule_refs": ["review-at-head"], "description": "Builds assigned changes or independently reviews a separate change."},
+    {"id": "specialists", "kind": "team", "label": "Specialist Workers", "description": "Handle bounded research, test and review tasks."},
+    {"id": "worker-teams", "kind": "team", "label": "Worker Teams", "description": "Each team owns an isolated implementation slice."},
+    {"id": "dispatch", "kind": "step", "label": "Dispatch", "owner": "orchestrator", "description": "Assign a bounded slice with a base, scope and expected evidence."},
+    {"id": "worktree-build", "kind": "step", "label": "Worktree build", "owner": "worker-teams", "description": "Implement the slice in an isolated worktree and record its head."},
+    {"id": "exact-head-review", "kind": "decision", "label": "Exact-head review", "owner": "builder-reviewer", "rule_refs": ["review-at-head"], "description": "Record ACCEPT or REVISE after the independent review."},
+    {"id": "serial-timing", "kind": "step", "label": "Serial timing", "owner": "orchestrator", "rule_refs": ["serial-gate"]},
+    {"id": "core-gui", "kind": "gate", "label": "CORE + GUI gate", "owner": "builder-reviewer", "rule_refs": ["serial-gate"]},
+    {"id": "merge", "kind": "step", "label": "Merge", "owner": "orchestrator", "description": "Merge the reviewed and verified head."},
+    {"id": "install", "kind": "step", "label": "Headless install", "owner": "orchestrator", "description": "Record the installed version and smoke result."},
+    {"id": "bridge-audit", "kind": "step", "label": "Bridge and audit", "owner": "orchestrator", "description": "Reconcile delivery receipts and surface recurring findings."},
+    {"id": "signals", "kind": "step", "label": "Collect signals", "description": "Review revisions, recurring audit findings and accepted learning notes."},
+    {"id": "debounce-pace", "kind": "gate", "label": "Debounce and pace", "description": "Wait for the quiet window and available capacity."},
+    {"id": "propose", "kind": "step", "label": "Propose a lesson", "rule_refs": ["lesson-scope"]},
+    {"id": "blind-verify", "kind": "decision", "label": "Blind verify and classify", "rule_refs": ["lesson-scope"], "description": "Use independent evidence to decide between an L3 annotation and an L2 approval stop."},
+    {"id": "lessons-store", "kind": "store", "label": "Lessons store", "rule_refs": ["lesson-scope"], "description": "Record active and approved lessons and their lifecycle events."},
+    {"id": "retire", "kind": "step", "label": "Retire or roll back", "description": "Record the lesson state change."},
+    {"id": "render", "kind": "step", "label": "Atomic HTML render", "description": "Replace the local offline workflow page from committed state."}
+  ],
+  "edges": [
+    {"id": "owner-orchestrator", "from": "owner", "to": "orchestrator", "kind": "authority", "label": "Sets direction"},
+    {"id": "owner-approval-gate", "from": "owner", "to": "l2-approval", "kind": "flow", "label": "Makes the approval decision"},
+    {"id": "orchestrator-builder", "from": "orchestrator", "to": "builder-reviewer", "kind": "authority", "label": "Assigns builds and reviews"},
+    {"id": "orchestrator-specialists", "from": "orchestrator", "to": "specialists", "kind": "authority", "label": "Routes specialist tasks"},
+    {"id": "orchestrator-teams", "from": "orchestrator", "to": "worker-teams", "kind": "authority", "label": "Dispatches work slices"},
+    {"id": "orchestrator-dispatch", "from": "orchestrator", "to": "dispatch", "kind": "flow", "label": "Assignment"},
+    {"id": "dispatch-build", "from": "dispatch", "to": "worktree-build", "kind": "flow", "label": "Work order"},
+    {"id": "build-review", "from": "worktree-build", "to": "exact-head-review", "kind": "flow", "label": "Review handoff"},
+    {"id": "review-rework", "from": "exact-head-review", "to": "worktree-build", "kind": "rework", "label": "REVISE", "condition": "Revise, then review the new head"},
+    {"id": "review-timing", "from": "exact-head-review", "to": "serial-timing", "kind": "flow", "label": "ACCEPT", "condition": "Verdict at the current head"},
+    {"id": "timing-gate", "from": "serial-timing", "to": "core-gui", "kind": "flow", "label": "Verification slot"},
+    {"id": "gate-merge", "from": "core-gui", "to": "merge", "kind": "flow", "label": "Gate receipt", "condition": "Required checks passed at the reviewed head"},
+    {"id": "merge-install", "from": "merge", "to": "install", "kind": "flow", "label": "Merged commit"},
+    {"id": "install-audit", "from": "install", "to": "bridge-audit", "kind": "flow", "label": "Install and smoke receipt"},
+    {"id": "review-signal", "from": "exact-head-review", "to": "signals", "kind": "signal", "label": "REVISE or accepted learning note"},
+    {"id": "audit-signal", "from": "bridge-audit", "to": "signals", "kind": "signal", "label": "Recurring finding"},
+    {"id": "signal-pace", "from": "signals", "to": "debounce-pace", "kind": "flow", "label": "Pending signal"},
+    {"id": "pace-propose", "from": "debounce-pace", "to": "propose", "kind": "flow", "label": "Eligible pass"},
+    {"id": "propose-verify", "from": "propose", "to": "blind-verify", "kind": "flow", "label": "Lesson and evidence"},
+    {"id": "verify-store", "from": "blind-verify", "to": "lessons-store", "kind": "flow", "label": "L3", "condition": "Verified addition or tightening for an unprotected node"},
+    {"id": "verify-approval", "from": "blind-verify", "to": "l2-approval", "kind": "flow", "label": "L2", "condition": "Protected, uncertain or outside L3 scope"},
+    {"id": "approval-store", "from": "l2-approval", "to": "lessons-store", "kind": "flow", "label": "Owner approval", "condition": "Only after the owner approves"},
+    {"id": "store-build", "from": "lessons-store", "to": "worktree-build", "kind": "annotation", "label": "L3 checklist badge"},
+    {"id": "store-review", "from": "lessons-store", "to": "exact-head-review", "kind": "annotation", "label": "L3 review note"},
+    {"id": "store-retire", "from": "lessons-store", "to": "retire", "kind": "flow", "label": "Active lesson review"},
+    {"id": "retire-store", "from": "retire", "to": "lessons-store", "kind": "signal", "label": "Append retirement or rollback event"},
+    {"id": "store-render", "from": "lessons-store", "to": "render", "kind": "flow", "label": "Committed snapshot"}
+  ],
+  "views": [
+    {
+      "id": "team",
+      "label": "Team Structure",
+      "lanes": [
+        {"id": "ownership", "label": "Ownership", "nodes": ["owner", "l2-approval"]},
+        {"id": "coordination", "label": "Coordination", "nodes": ["orchestrator", "builder-reviewer"]},
+        {"id": "delivery-teams", "label": "Delivery teams", "nodes": ["specialists", "worker-teams"]}
+      ]
+    },
+    {
+      "id": "daily",
+      "label": "Day-to-Day Loop",
+      "lanes": [
+        {"id": "build", "label": "Build and review", "nodes": ["dispatch", "worktree-build", "exact-head-review"]},
+        {"id": "verification", "label": "Verification", "nodes": ["serial-timing", "core-gui"]},
+        {"id": "delivery", "label": "Delivery", "nodes": ["merge", "install", "bridge-audit"]},
+        {"id": "feedback", "label": "Coach feedback", "nodes": ["signals", "lessons-store"]}
+      ]
+    },
+    {
+      "id": "coach",
+      "label": "L2.5 Coach Loop",
+      "lanes": [
+        {"id": "intake", "label": "Intake and verification", "nodes": ["signals", "debounce-pace", "propose", "blind-verify"]},
+        {"id": "approval", "label": "Approval", "nodes": ["l2-approval"]},
+        {"id": "publication", "label": "Lessons and display", "nodes": ["lessons-store", "retire", "render"]}
+      ]
+    }
+  ]
+}

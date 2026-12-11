@@ -1,0 +1,506 @@
+//! Native `dispatch_gate_hook` (`PreToolUse`) matching `origin/main` `dispatch_gate_hook.py`.
+//!
+//! Framing parity: emits PreToolUse deny JSON envelope WITHOUT trailing newline on deny,
+//! empty stdout on allow, and always exits 0. Enforces 1 MiB stdin bound, depth 128 strict JSON,
+//! single-snapshot config consistency, step-down/pace-exemption admission, and verified-directory
+//! bounded log rotation.
+
+use crate::core_compat::json::{
+    parse_strict, to_python_json, JsonError, JsonLimits, NonFinitePolicy,
+};
+use crate::core_compat::pacing::casefold;
+use crate::core_compat::storage::{
+    abspath, open_verified_dir, read_bytes_bounded, resolve_path, ReadState, MCP_MAX_BYTES,
+};
+use crate::saved_view::ProjectedWindow;
+use crate::team_gate::{
+    self as tg, Destination, GateSettings, HookSettings, PoolConfig, CONFIG_FILE, DAEMON_DIR,
+    HOOK_STDIN_MAX_BYTES, HOOK_TEXT_MAX_CHARS, UNREADABLE,
+};
+use chrono::Local;
+use regex::RegexBuilder;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const LOG: &str = "dispatch_gate_hook.log";
+pub const LOG_KEEP: &str = "dispatch_gate_hook.log.1";
+pub const EVENT: &str = "PreToolUse";
+pub const STDIN_MAX: usize = HOOK_STDIN_MAX_BYTES;
+pub const TEXT_MAX: usize = HOOK_TEXT_MAX_CHARS;
+pub const MAX_JSON_DEPTH: usize = 128;
+const TITLE_ARGS: [&str; 2] = ["ExpectTitle", "SidebarItem"];
+const THREAD_ARGS: [&str; 1] = ["ThreadId"];
+
+fn take_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn py_str(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_owned(),
+        Some(Value::Number(n)) => n.as_str().to_owned(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn py_repr_str(s: &str) -> String {
+    let use_double = s.contains('\'') && !s.contains('"');
+    let quote = if use_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Append one timestamped line to `<skill>/daemon/dispatch_gate_hook.log` via a handle-verified directory.
+/// Never panics or propagates I/O errors.
+pub fn log(skill: &Path, settings: &GateSettings, msg: &str) {
+    let Ok(root) = resolve_path(skill) else {
+        return;
+    };
+    let daemon_dir = root.join(DAEMON_DIR);
+    let Ok(vdir) = open_verified_dir(&daemon_dir) else {
+        return;
+    };
+    let ts = Local::now().format("%Y-%m-%dT%H:%M:%S");
+    let truncated = take_chars(msg, TEXT_MAX);
+    let text = format!("{ts} {truncated}\n");
+    let _ = vdir.append_rotating(LOG, LOG_KEEP, settings.hook_log_max_bytes, &text);
+}
+
+fn shell_args(cmd: &str, names: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in names {
+        let pattern = format!(r#"-{name}\s*[:\s]\s*(?:"([^"]*)"|'([^']*)'|(\S+))"#);
+        if let Ok(re) = RegexBuilder::new(&pattern).case_insensitive(true).build() {
+            for cap in re.captures_iter(cmd) {
+                if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+                    out.push(m.as_str().to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `(Some(Destination), note)` for recognized dispatch calls, or `(None, "")` when unrelated.
+pub fn identify(
+    tool: &str,
+    args: Option<&Value>,
+    hook: &HookSettings,
+    pools: &BTreeMap<String, PoolConfig>,
+    policy: &GateSettings,
+    config: &Map<String, Value>,
+) -> (Option<Destination>, &'static str) {
+    let empty_map = Map::new();
+    let args_map = args.and_then(Value::as_object).unwrap_or(&empty_map);
+    let roster = tg::dispatch_roster(config, policy);
+
+    if let Some(kind) = hook.tool_kind(tool) {
+        if kind == "thread" {
+            let tids: Vec<String> = args_map
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(|s| vec![s.to_owned()])
+                .unwrap_or_default();
+            let dest = tg::resolve_destination(pools, &[], &tids, None, true, &roster, policy);
+            return (Some(dest), "thread has no known destination");
+        }
+        if kind == "delegate" || kind == "launch" {
+            let selection = if kind == "delegate" {
+                args_map.get("target")
+            } else {
+                args_map.get("modelSelection")
+            }
+            .and_then(Value::as_object);
+            let titles: Vec<String> = args_map
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| vec![s.to_owned()])
+                .unwrap_or_default();
+            let dest =
+                tg::resolve_destination(pools, &titles, &[], selection, false, &roster, policy);
+            return (Some(dest), "no known agent label or selection");
+        }
+    }
+
+    if hook.has_shell_tool(tool) {
+        let cmd = take_chars(&py_str(args_map.get("command")), TEXT_MAX);
+        let cmd_cf = casefold(&cmd);
+        if hook.scripts.iter().any(|s| cmd_cf.contains(&casefold(s))) {
+            let titles = shell_args(&cmd, &TITLE_ARGS);
+            let tids = shell_args(&cmd, &THREAD_ARGS);
+            let dest = tg::resolve_destination(pools, &titles, &tids, None, true, &roster, policy);
+            return (
+                Some(dest),
+                "send script call names no known title or thread",
+            );
+        }
+    }
+
+    (None, "")
+}
+
+pub fn deny(reason: &str) -> Value {
+    let mut inner = Map::new();
+    inner.insert("hookEventName".to_owned(), Value::String(EVENT.to_owned()));
+    inner.insert(
+        "permissionDecision".to_owned(),
+        Value::String("deny".to_owned()),
+    );
+    inner.insert(
+        "permissionDecisionReason".to_owned(),
+        Value::String(reason.to_owned()),
+    );
+    let mut outer = Map::new();
+    outer.insert("hookSpecificOutput".to_owned(), Value::Object(inner));
+    Value::Object(outer)
+}
+
+fn off_hint(skill: &Path) -> String {
+    let skill_abs = abspath(skill);
+    let cfg_path = skill_abs.join(CONFIG_FILE);
+    match fs::symlink_metadata(&cfg_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => format!(
+            "To switch enforcement off, create \"{}\" with {{\"dispatch_gate\":{{\"enforce\":false}}}}",
+            cfg_path.display()
+        ),
+        Err(_) => format!(
+            "Check access to \"{}\" before changing enforcement.",
+            cfg_path.display()
+        ),
+        Ok(_) => format!(
+            "To switch enforcement off, set dispatch_gate.enforce to false in \"{}\".",
+            cfg_path.display()
+        ),
+    }
+}
+
+fn unreadable_deny(skill: &Path, settings: &GateSettings, tool: &str) -> Value {
+    log(skill, settings, &format!("deny {tool} ({UNREADABLE})"));
+    let cfg_path = abspath(skill).join(CONFIG_FILE);
+    deny(&format!(
+        "Dispatch gate: {UNREADABLE}; cannot verify dispatch to this target. Repair \"{}\".",
+        cfg_path.display()
+    ))
+}
+
+fn classify_unresolved_config(
+    resolve_err_kind: io::ErrorKind,
+    cfg_meta_err_kind: Option<io::ErrorKind>,
+) -> Vec<String> {
+    if resolve_err_kind == io::ErrorKind::NotFound
+        && cfg_meta_err_kind == Some(io::ErrorKind::NotFound)
+    {
+        Vec::new()
+    } else {
+        vec![format!("{UNREADABLE}:unreadable")]
+    }
+}
+
+fn load_config(skill: &Path) -> (Map<String, Value>, Vec<String>) {
+    let root = match resolve_path(skill) {
+        Ok(root) => root,
+        Err(resolve_err) => {
+            if resolve_err.kind() != io::ErrorKind::NotFound {
+                return (
+                    Map::new(),
+                    classify_unresolved_config(resolve_err.kind(), None),
+                );
+            }
+            let cfg_path = abspath(skill).join(CONFIG_FILE);
+            let cfg_meta_err = fs::symlink_metadata(&cfg_path).err().map(|e| e.kind());
+            return (
+                Map::new(),
+                classify_unresolved_config(resolve_err.kind(), cfg_meta_err),
+            );
+        }
+    };
+    let (raw_opt, mut state) =
+        read_bytes_bounded(&root.join(CONFIG_FILE), Some(&root), MCP_MAX_BYTES);
+    if state == ReadState::Missing {
+        return (Map::new(), Vec::new());
+    }
+    if state == ReadState::Ok {
+        if let Some(raw) = raw_opt {
+            if let Ok(Value::Object(map)) =
+                parse_strict(&raw, JsonLimits::strict(MCP_MAX_BYTES, MAX_JSON_DEPTH))
+            {
+                return (map, Vec::new());
+            }
+        }
+        state = ReadState::Malformed;
+    }
+    (Map::new(), vec![format!("{UNREADABLE}:{}", state.as_str())])
+}
+
+/// Evaluate one PreToolUse event and return `Some(deny_envelope)` or `None` (allow).
+pub fn decide(
+    event: &Value,
+    skill: &Path,
+    now: Option<f64>,
+    rows_override: Option<&[ProjectedWindow]>,
+) -> Option<Value> {
+    let obj = event.as_object()?;
+    let tool = obj.get("tool_name").and_then(Value::as_str)?;
+
+    let (config, errors) = load_config(skill);
+    let (s, setting_errors) = tg::settings(&config);
+    let hook = &s.hook;
+    if hook.tool_kind(tool).is_none() && !hook.has_shell_tool(tool) {
+        return None;
+    }
+
+    let (pools, pool_errors) = tg::load_pools(&config);
+    let (dest_opt, why) = identify(tool, obj.get("tool_input"), hook, &pools, &s, &config);
+    let destination = dest_opt?;
+
+    let any_unreadable = errors
+        .iter()
+        .chain(setting_errors.iter())
+        .chain(pool_errors.iter())
+        .any(|e| e.starts_with(UNREADABLE));
+    if any_unreadable {
+        return Some(unreadable_deny(skill, &s, tool));
+    }
+    if !s.enforce || !s.enabled {
+        return None;
+    }
+    if !destination.identified && destination.pools.is_empty() && destination.issue.is_none() {
+        log(skill, &s, &format!("allow (unidentified) {tool}: {why}"));
+        return None;
+    }
+
+    let is_launch = matches!(hook.tool_kind(tool), Some("delegate" | "launch"));
+    let clock = match now {
+        Some(t) if t.is_finite() => t,
+        Some(_) => {
+            return Some(deny(&format!(
+                "Dispatch gate: could not evaluate {} (ValueError). {}",
+                destination.pools.join(", "),
+                off_hint(skill)
+            )));
+        }
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0),
+    };
+
+    let doc = tg::evaluate_with_snapshot(skill, clock, &config, &errors, rows_override);
+    if doc.errors.iter().any(|e| e.starts_with(UNREADABLE)) {
+        return Some(unreadable_deny(skill, &s, tool));
+    }
+    let verdict = tg::admit_dispatch(&doc, &destination, is_launch, &s);
+    if !verdict.allowed {
+        if verdict.reason == UNREADABLE {
+            return Some(unreadable_deny(skill, &s, tool));
+        }
+        if verdict.reason == "unknown_pool" {
+            let pool = verdict.pool.as_deref().unwrap_or("");
+            let repr = py_repr_str(pool);
+            log(skill, &s, &format!("deny {tool} -> unknown pool {repr}"));
+            return Some(deny(&format!(
+                "Dispatch gate: mapped pool {repr} is missing. Repair the mapping. {}",
+                off_hint(skill)
+            )));
+        }
+        let Some(p) = verdict.row else {
+            log(skill, &s, &format!("deny {tool} ({})", verdict.reason));
+            return Some(deny(&format!(
+                "Dispatch gate: cannot resolve the destination ({}). {}",
+                verdict.reason,
+                off_hint(skill)
+            )));
+        };
+        let pool = verdict.pool.as_deref().unwrap_or("");
+        log(skill, &s, &format!("deny {tool} -> {pool} ({})", p.reason));
+        return Some(deny(&format!(
+            "Dispatch gate: pool {pool} holds new work ({}). Wait until it reopens. {}",
+            tg::line(pool, &p),
+            off_hint(skill)
+        )));
+    }
+    for (pool, reason) in &verdict.admissions {
+        log(skill, &s, &format!("allow {tool} -> {pool} ({reason})"));
+    }
+    None
+}
+
+fn unverifiable_input(skill: &Path, what: &str, reason: &str) -> Option<Value> {
+    let (config, errors) = load_config(skill);
+    let (s, setting_errors) = tg::settings(&config);
+    let (_, pool_errors) = tg::load_pools(&config);
+    if errors
+        .iter()
+        .chain(setting_errors.iter())
+        .chain(pool_errors.iter())
+        .any(|e| e.starts_with(UNREADABLE))
+    {
+        return Some(unreadable_deny(skill, &s, what));
+    }
+    if !s.enforce || !s.enabled {
+        return None;
+    }
+    log(skill, &s, &format!("deny {what}"));
+    Some(deny(&format!(
+        "Dispatch gate: cannot verify {reason}. {}",
+        off_hint(skill)
+    )))
+}
+
+fn oversized_input(skill: &Path, stdin_max: usize) -> Option<Value> {
+    unverifiable_input(
+        skill,
+        "oversized input",
+        &format!("a hook event exceeding {stdin_max} bytes. Shorten the input"),
+    )
+}
+
+fn too_deep_input(skill: &Path) -> Option<Value> {
+    unverifiable_input(
+        skill,
+        "over-nested input",
+        "a hook event nested too deeply to inspect. Flatten the input",
+    )
+}
+
+fn stream_has_more(stream: &mut impl Read) -> bool {
+    let mut probe = [0u8; 1];
+    loop {
+        match stream.read(&mut probe) {
+            Ok(n) => return n > 0,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+pub fn event_decision_with_limit(
+    mut stream: impl Read,
+    skill: &Path,
+    stdin_max: usize,
+    now: Option<f64>,
+    rows_override: Option<&[ProjectedWindow]>,
+) -> Option<Value> {
+    let mut raw = Vec::new();
+    if (&mut stream)
+        .take(stdin_max as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.is_empty()
+    {
+        return None;
+    }
+    let limits = JsonLimits {
+        max_bytes: stdin_max,
+        max_depth: MAX_JSON_DEPTH,
+        allow_bom: true,
+        reject_duplicate_keys: true,
+        non_finite: NonFinitePolicy::Reject,
+        max_int_digits: Some(4300),
+        reject_out_of_range_ints: false,
+    };
+    let event = match parse_strict(&raw, limits) {
+        Ok(v) => v,
+        Err(JsonError::DepthExceeded) => return too_deep_input(skill),
+        Err(JsonError::TooLarge) => return oversized_input(skill, stdin_max),
+        Err(JsonError::Syntax) => {
+            if raw.len() == stdin_max && stream_has_more(&mut stream) {
+                return oversized_input(skill, stdin_max);
+            }
+            return None;
+        }
+        Err(JsonError::LoneSurrogate) => {
+            if raw.len() == stdin_max && stream_has_more(&mut stream) {
+                return oversized_input(skill, stdin_max);
+            }
+            return unverifiable_input(
+                skill,
+                "invalid JSON input",
+                "a hook event with invalid UTF-8 or ambiguous JSON",
+            );
+        }
+        Err(
+            JsonError::InvalidUtf8
+            | JsonError::DuplicateKey
+            | JsonError::NonFiniteNumber
+            | JsonError::IntegerTooLarge
+            | JsonError::NumberOutOfRange,
+        ) => {
+            return unverifiable_input(
+                skill,
+                "invalid JSON input",
+                "a hook event with invalid UTF-8 or ambiguous JSON",
+            );
+        }
+    };
+    decide(&event, skill, now, rows_override)
+}
+
+/// Run the hook over arbitrary readers/writers. Note: emits NO trailing newline on deny!
+pub fn run_io(skill: &Path, stdin: impl Read, mut stdout: impl Write) {
+    if let Some(out) =
+        event_decision_with_limit(stdin, skill, STDIN_MAX, crate::contract_now(), None)
+    {
+        let encoded = to_python_json(&out);
+        let _ = stdout.write_all(encoded.as_bytes());
+        let _ = stdout.flush();
+    }
+}
+
+pub fn run(skill: &Path) {
+    run_io(skill, io::stdin().lock(), io::stdout().lock());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_config_only_maps_not_found_to_missing() {
+        assert!(
+            classify_unresolved_config(io::ErrorKind::NotFound, Some(io::ErrorKind::NotFound),)
+                .is_empty()
+        );
+
+        for (resolve_kind, cfg_kind) in [
+            (
+                io::ErrorKind::PermissionDenied,
+                Some(io::ErrorKind::NotFound),
+            ),
+            (io::ErrorKind::PermissionDenied, None),
+            (
+                io::ErrorKind::NotFound,
+                Some(io::ErrorKind::PermissionDenied),
+            ),
+            (io::ErrorKind::NotFound, None),
+            (io::ErrorKind::Other, Some(io::ErrorKind::NotFound)),
+        ] {
+            assert_eq!(
+                classify_unresolved_config(resolve_kind, cfg_kind),
+                vec![format!("{UNREADABLE}:unreadable")],
+                "resolve={resolve_kind:?} cfg={cfg_kind:?}"
+            );
+        }
+    }
+}

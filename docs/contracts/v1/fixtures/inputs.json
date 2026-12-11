@@ -1,0 +1,170 @@
+{
+  "now": "2026-11-20T06:25:00+00:00",
+  "documents": {
+    "status": {
+      "updated_at": "2026-11-20T06:24:50+00:00",
+      "snapshot_at": "2026-11-20T06:24:30+00:00",
+      "pid": 100,
+      "pace_line": "PACE | sample reading",
+      "level": "OK",
+      "weekly_pct": 40,
+      "weekly_left_m": 60,
+      "weekly_elapsed_pct": 57.1,
+      "session_pct": null,
+      "session_window": null,
+      "session_window_src": null,
+      "session_left_m": 48,
+      "session_budget_m": 48,
+      "session_budget_src": "config window_budget_m",
+      "reset": "2026-11-23T06:25:00+00:00",
+      "reset_src": "config",
+      "reading": "sample reading",
+      "interval_s": 120,
+      "error": null,
+      "meters": {
+        "codex": {
+          "ok": true,
+          "source": "app-server",
+          "stale": false,
+          "checked_at": "2026-11-20T06:24:40+00:00",
+          "as_of": "2026-11-20T06:24:00+00:00",
+          "limit_id": "codex",
+          "advertised_min": [300, 10080],
+          "primary": {
+            "pct": 41,
+            "window_min": 300,
+            "resets_at": "2026-11-20T06:55:00+00:00",
+            "resets_at_epoch": 1795157700,
+            "reset_passed": true
+          },
+          "secondary": {
+            "pct": 40,
+            "window_min": 10080,
+            "resets_at": "2026-11-23T06:25:00+00:00",
+            "resets_at_epoch": 1795415100
+          }
+        }
+      }
+    },
+    "overPace": {
+      "updated_at": "2026-11-20T06:24:50+00:00",
+      "snapshot_at": "2026-11-20T06:24:30+00:00",
+      "pid": 100,
+      "pace_line": "PACE | sample reading",
+      "level": "OK",
+      "weekly_pct": 40,
+      "weekly_left_m": 60,
+      "weekly_elapsed_pct": 57.1,
+      "session_pct": null,
+      "session_window": null,
+      "session_window_src": null,
+      "session_left_m": 48,
+      "session_budget_m": 48,
+      "session_budget_src": "config window_budget_m",
+      "reset": "2026-11-23T06:25:00+00:00",
+      "reset_src": "config",
+      "reading": "sample reading",
+      "interval_s": 120,
+      "error": null,
+      "meters": {
+        "codex": {
+          "ok": true,
+          "source": "app-server",
+          "stale": false,
+          "checked_at": "2026-11-20T06:24:40+00:00",
+          "as_of": "2026-11-20T06:24:00+00:00",
+          "limit_id": "codex",
+          "advertised_min": [300, 10080],
+          "primary": {
+            "pct": 41,
+            "window_min": 300,
+            "resets_at": "2026-11-20T06:55:00+00:00",
+            "resets_at_epoch": 1795157700,
+            "reset_passed": true
+          },
+          "secondary": {
+            "pct": 75,
+            "window_min": 10080,
+            "resets_at": "2026-11-23T06:25:00+00:00",
+            "resets_at_epoch": 1795415100
+          }
+        }
+      }
+    },
+    "cap": {
+      "updated_at": "2026-11-20T06:24:50+00:00",
+      "snapshot_at": "2026-11-20T06:24:30+00:00",
+      "pid": 100,
+      "pace_line": "PACE | sample reading",
+      "level": "OK",
+      "weekly_pct": 40,
+      "weekly_left_m": 60,
+      "weekly_elapsed_pct": 57.1,
+      "session_pct": null,
+      "session_window": null,
+      "session_window_src": null,
+      "session_left_m": 48,
+      "session_budget_m": 48,
+      "session_budget_src": "config window_budget_m",
+      "reset": "2026-11-23T06:25:00+00:00",
+      "reset_src": "config",
+      "reading": "sample reading",
+      "interval_s": 120,
+      "error": null,
+      "meters": {
+        "codex": {
+          "ok": true,
+          "source": "app-server",
+          "stale": false,
+          "checked_at": "2026-11-20T06:24:40+00:00",
+          "as_of": "2026-11-20T06:24:00+00:00",
+          "limit_id": "codex",
+          "advertised_min": [300, 10080],
+          "primary": {
+            "pct": 41,
+            "window_min": 300,
+            "resets_at": "2026-11-20T06:55:00+00:00",
+            "resets_at_epoch": 1795157700,
+            "reset_passed": true
+          },
+          "secondary": {
+            "pct": 99,
+            "window_min": 10080,
+            "resets_at": "2026-11-23T06:25:00+00:00",
+            "resets_at_epoch": 1795415100
+          }
+        }
+      }
+    },
+    "config": {
+      "dispatch_gate": {
+        "step_down": false,
+        "pace_exemptions": false,
+        "pools": {"review": {"agents": ["Review Worker"], "meters": ["openai/weekly"]}},
+        "hook": {"tools": {"sample_dispatch": "delegate"}}
+      }
+    },
+    "burn": {
+      "dispatch_gate": {
+        "step_down": false,
+        "pace_exemptions": false,
+        "pools": {"review": {"agents": ["Review Worker"], "meters": ["openai/weekly"]}},
+        "hook": {"tools": {"sample_dispatch": "delegate"}},
+        "hold_at_pct": 100
+      },
+      "burn_mode": {"openai": true}
+    },
+    "statuslineMeter": {
+      "v": 1,
+      "source": "statusline",
+      "written_at": 1795155840,
+      "observed_at": 1795155840,
+      "session_id": "sample-session",
+      "rate_limits": {
+        "five_hour": {"used_percentage": 13, "resets_at": 1795155900},
+        "seven_day": {"used_percentage": 0, "resets_at": 1795415100}
+      },
+      "cc_version": "1.0"
+    }
+  }
+}

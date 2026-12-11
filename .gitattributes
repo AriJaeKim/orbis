@@ -1,0 +1,6 @@
+# Bytes are bytes: the release manifest hashes files, install.sh must stay LF on every platform, and a
+# Windows checkout with core.autocrlf=true would otherwise rewrite the whole tree on checkout.
+* -text
+
+# Archived gate receipts are verbatim (CRLF, hashed by their sidecars): never rewrite them.
+tests/fixtures/review_packet_eval/receipts/* -text whitespace=cr-at-eol

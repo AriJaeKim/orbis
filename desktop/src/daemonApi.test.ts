@@ -1,0 +1,386 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  appendDaemonThreadMessage,
+  cancelDaemonDelegate,
+  createDaemonDelegate,
+  createDaemonThread,
+  fetchBurnModeModels,
+  getDaemonDelegate,
+  getDaemonThread,
+  getDaemonThreadPage,
+  listDaemonDelegates,
+  listDaemonThreads,
+  livePacingNumber,
+  liveSourceText,
+  liveViewToSnapshot,
+  parseDaemonSseFrame,
+  parseSseWireChunk,
+  patchBurnModeModels,
+  pollDaemonEvents,
+  sendDaemonHarnessPrompt,
+  startDaemonEventStream,
+  triageDaemonError,
+  type DaemonLiveView,
+  type ParsedSseEvent,
+} from "./daemonApi";
+
+const { invokeMock, isTauriMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  isTauriMock: vi.fn(() => false),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+  isTauri: isTauriMock,
+}));
+
+const live: DaemonLiveView = {
+  source: "live",
+  fallback_reason: null,
+  status: { ok: true },
+  pacing: { weekly_pct: null, session_pct: 12.5, bad: "7" },
+  providers: {},
+  snapshot: null,
+};
+
+describe("daemonApi", () => {
+  it("labels live and fallback sources", () => {
+    expect(liveSourceText(live)).toBe("Live from the local daemon.");
+    expect(liveSourceText({ source: "snapshot", fallback_reason: "absent" })).toMatch(/not running/);
+    expect(liveSourceText({ source: "snapshot", fallback_reason: "unauthorized" })).toMatch(/refused/);
+    expect(liveSourceText({ source: "snapshot", fallback_reason: null })).toMatch(/snapshot/);
+  });
+
+  it("never turns an unknown pacing value into 0", () => {
+    expect(livePacingNumber(live, "weekly_pct")).toBeNull();
+    expect(livePacingNumber(live, "missing")).toBeNull();
+    expect(livePacingNumber(live, "bad")).toBeNull();
+    expect(livePacingNumber(live, "session_pct")).toBe(12.5);
+    expect(livePacingNumber({ ...live, pacing: null }, "session_pct")).toBeNull();
+  });
+
+  describe("reset epoch isolation", () => {
+    const NOW = Date.UTC(2026, 11, 6, 12, 0, 0);
+    const nowS = NOW / 1000;
+    const win = (pct: number, reset: number) => ({ pct, resets_at_epoch: reset });
+    const view = (meters: unknown): DaemonLiveView => ({ ...live, status: { ok: true, meters }, providers: {} });
+    const rows = (meters: unknown) => liveViewToSnapshot(view(meters), NOW).meters ?? [];
+
+    it("keeps valid windows, other providers and all rows when one epoch is oversized", () => {
+      const meters = {
+        claude: { ok: true, stale: false, five_hour: win(40, 1e300), seven_day: win(55, nowS + 3600) },
+        gemini: { ok: true, stale: false, five_hour: win(10, nowS + 600) },
+      };
+      let out: ReturnType<typeof rows> = [];
+      expect(() => { out = rows(meters); }).not.toThrow();
+      expect(out).toHaveLength(2);
+      const claude = out.find((r) => r.source === "claude")!;
+      expect(claude.five_hour).toBeNull();
+      expect(claude.resets_at).toBeNull();
+      expect(claude.week).toBe(55);
+      expect(claude.live).toBe(true);
+      const codexRow = out.find((r) => r.source === "gemini")!;
+      expect(codexRow.five_hour).toBe(10);
+      expect(codexRow.resets_at).toBe(new Date((nowS + 600) * 1000).toISOString());
+    });
+
+    it("treats expired and non-finite epochs as unknown, never 0", () => {
+      const out = rows({
+        claude: { ok: true, stale: false, five_hour: win(40, nowS - 5), seven_day: win(55, nowS + 3600) },
+        other: { ok: true, stale: false, five_hour: win(20, Infinity), seven_day: win(30, 253_402_300_800) },
+      });
+      expect(out.find((r) => r.source === "claude")!.five_hour).toBeNull();
+      expect(out.find((r) => r.source === "claude")!.week).toBe(55);
+      const other = out.find((r) => r.source === "other")!;
+      expect(other.five_hour).toBeNull();
+      expect(other.week).toBeNull();
+    });
+
+    it("accepts a valid epoch at the upper bound", () => {
+      const out = rows({ claude: { ok: true, stale: false, five_hour: win(5, 253_402_300_799) } });
+      expect(out[0].five_hour).toBe(5);
+      expect(out[0].resets_at).toBe("9999-12-31T23:59:59.000Z");
+    });
+  });
+
+  describe("v1 routes and SSE client", () => {
+    it("invokes thread, delegate, harness, and event commands with expected payloads", async () => {
+      invokeMock.mockReset();
+      invokeMock.mockResolvedValue([]);
+      await listDaemonThreads();
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_list_threads");
+
+      await listDaemonDelegates();
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_list_delegates");
+
+      invokeMock.mockResolvedValue({ id: "thr_1" });
+      await createDaemonThread({ title: "New", provider: "claude", model: "opus" });
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_create_thread", {
+        payload: { title: "New", provider: "claude", model: "opus" },
+      });
+
+      await getDaemonThread("thr_1");
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_get_thread", { id: "thr_1" });
+
+      await getDaemonThreadPage("thr_1", "aabb");
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_get_thread_page", { id: "thr_1", cursor: "aabb" });
+
+      await appendDaemonThreadMessage("thr_1", { role: "user", content: "hi" });
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_append_thread_message", {
+        id: "thr_1",
+        payload: { role: "user", content: "hi" },
+      });
+
+      await createDaemonDelegate({
+        parent_thread_id: "thr_1",
+        provider: "claude",
+        model: "opus",
+        prompt: "run",
+      });
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_create_delegate", {
+        payload: { parent_thread_id: "thr_1", provider: "claude", model: "opus", prompt: "run" },
+      });
+
+      await getDaemonDelegate("del_1");
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_get_delegate", { id: "del_1" });
+
+      await cancelDaemonDelegate("del_1", "user_cancelled");
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_cancel_delegate", {
+        id: "del_1",
+        reason: "user_cancelled",
+      });
+
+      await sendDaemonHarnessPrompt({ target: "bonsai", model: "qwen", prompt: "hello" });
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_harness_prompt", {
+        payload: { target: "bonsai", model: "qwen", prompt: "hello" },
+      });
+
+      await pollDaemonEvents({ lastEventId: "ep1-2", maxEvents: 10, timeoutMs: 300 });
+      expect(invokeMock).toHaveBeenLastCalledWith("daemon_poll_events", {
+        lastEventId: "ep1-2",
+        maxEvents: 10,
+        timeoutMs: 300,
+      });
+    });
+
+    it("parses SSE wire chunks and decodes typed DaemonLiveEvent payloads", () => {
+      const raw =
+        ": comment\r\n\r\n" +
+        'id: ep1-10\r\nevent: thread_message_delta\r\ndata: {"type":"thread_message_delta","thread_id":"thr_1","message_id":"msg_1","delta":"hello","done":false}\r\n\r\n' +
+        'event: stream_reset\ndata: {"reason":"epoch_mismatch"}\n\n' +
+        "id: ep1-11\ndata: {incomplete";
+
+      const { frames, rest } = parseSseWireChunk(raw);
+      expect(frames).toHaveLength(2);
+      expect(rest).toBe("id: ep1-11\ndata: {incomplete");
+
+      const first = parseDaemonSseFrame(frames[0]);
+      expect(first).toEqual({
+        id: "ep1-10",
+        eventName: "thread_message_delta",
+        event: {
+          type: "thread_message_delta",
+          thread_id: "thr_1",
+          message_id: "msg_1",
+          delta: "hello",
+          done: false,
+        },
+      });
+
+      const reset = parseDaemonSseFrame(frames[1]);
+      expect(reset).toEqual({
+        id: null,
+        eventName: "stream_reset",
+        event: { type: "stream_reset", reason: "epoch_mismatch" },
+      });
+
+      expect(parseDaemonSseFrame({ id: null, event: null, data: "not json" })).toBeNull();
+      expect(parseDaemonSseFrame({ id: null, event: null, data: '{"type":"unknown"}' })).toBeNull();
+    });
+
+    it("tracks Last-Event-ID across loopback stream polls and surfaces errors", async () => {
+      const received: ParsedSseEvent[] = [];
+      let calls = 0;
+      let resolveDone: (() => void) | null = null;
+      const done = new Promise<void>((r) => {
+        resolveDone = r;
+      });
+
+      const handle = startDaemonEventStream({
+        lastEventId: "ep1-1",
+        poll: async ({ lastEventId }) => {
+          calls += 1;
+          if (calls === 1) {
+            expect(lastEventId).toBe("ep1-1");
+            return {
+              frames: [
+                {
+                  id: "ep1-2",
+                  event: "delegate_state_changed",
+                  data: JSON.stringify({
+                    type: "delegate_state_changed",
+                    task_id: "del_1",
+                    state: "completed",
+                    summary: "done",
+                  }),
+                },
+              ],
+              last_event_id: "ep1-2",
+              eof: false,
+            };
+          }
+          expect(lastEventId).toBe("ep1-2");
+          handle.stop();
+          resolveDone?.();
+          return { frames: [], last_event_id: "ep1-2", eof: false };
+        },
+        onEvent: (ev) => received.push(ev),
+      });
+
+      await done;
+      expect(handle.lastEventId()).toBe("ep1-2");
+      expect(received).toHaveLength(1);
+      expect(received[0].event).toEqual({
+        type: "delegate_state_changed",
+        task_id: "del_1",
+        state: "completed",
+        summary: "done",
+      });
+    });
+
+    it("classifies legacy prompt failures by HTTP status and transport shape", () => {
+      const busy = triageDaemonError({ status: 429, message: "rate limited" }, "fallback");
+      expect(busy.classification).toBe("busy");
+      expect(busy.nextAction).toBe("wait");
+      expect(busy.guidance).toContain("Wait");
+
+      const missingCred = triageDaemonError({ response: { status: 401 }, body: "missing API key" }, "fallback");
+      expect(missingCred.classification).toBe("missing_credentials");
+      expect(missingCred.nextAction).toBe("configure");
+      expect(missingCred.guidance).toContain("token or API key");
+
+      const forbidden = triageDaemonError({ status_code: 403, message: "permission ceiling exceeded" }, "fallback");
+      expect(forbidden.classification).toBe("forbidden");
+      expect(forbidden.nextAction).toBe("configure");
+      expect(forbidden.guidance).toContain("permission ceiling");
+
+      const timeout = triageDaemonError({ name: "AbortError", message: "The operation was aborted" }, "fallback");
+      expect(timeout.classification).toBe("timeout");
+      expect(timeout.nextAction).toBe("verify_outcome");
+      expect(timeout.guidance).toContain("before retrying");
+      expect(triageDaemonError({ status: 504 }, "fallback").classification).toBe("timeout");
+      expect(triageDaemonError({ status: 502, message: "origin busy" }, "fallback").classification).toBe("unavailable");
+
+      const circular: Record<string, unknown> = { status: "n/a" };
+      circular.self = circular;
+      const unknown = triageDaemonError(circular, "Safe fallback.");
+      expect(unknown.classification).toBe("unknown");
+      expect(unknown.guidance).toBe("Safe fallback.");
+    });
+
+    it("triages allowlisted daemon errors to structured next_action and suppresses raw upstream text", () => {
+      const secretLeak = "RAW_UPSTREAM_SECRET_sk_live_999";
+
+      const busy = triageDaemonError(
+        { code: "http_error", daemon_code: "harness_busy", next_action: "wait", message: secretLeak },
+        "fallback",
+      );
+      expect(busy.nextAction).toBe("wait");
+      expect(busy.classification).toBe("busy");
+      expect(busy.daemonCode).toBe("harness_busy");
+      expect(busy.guidance).not.toContain(secretLeak);
+
+      const missingCred = triageDaemonError(
+        { code: "http_error", daemon_code: "missing_credential", next_action: "configure", message: secretLeak },
+        "fallback",
+      );
+      expect(missingCred.nextAction).toBe("configure");
+      expect(missingCred.classification).toBe("missing_credentials");
+      expect(missingCred.daemonCode).toBe("missing_credential");
+      expect(missingCred.guidance).not.toContain(secretLeak);
+
+      const forbidden = triageDaemonError(
+        { code: "http_error", daemon_code: "forbidden_model", next_action: "configure", message: secretLeak },
+        "fallback",
+      );
+      expect(forbidden.nextAction).toBe("configure");
+      expect(forbidden.classification).toBe("forbidden");
+      expect(forbidden.daemonCode).toBe("forbidden_model");
+
+      const timeout = triageDaemonError(
+        { code: "http_error", daemon_code: "upstream_timeout", next_action: "verify_outcome", message: secretLeak },
+        "fallback",
+      );
+      expect(timeout.nextAction).toBe("verify_outcome");
+      expect(timeout.classification).toBe("timeout");
+      expect(timeout.daemonCode).toBe("upstream_timeout");
+
+      const unavailable = triageDaemonError(
+        { code: "http_error", daemon_code: "upstream_unavailable", next_action: "verify_outcome",
+          status: 429, message: `Harness busy: ${secretLeak}`, stack: "at upstreamHandler" },
+        "fallback",
+      );
+      expect(unavailable).toMatchObject({
+        classification: "unavailable",
+        nextAction: "verify_outcome",
+        daemonCode: "upstream_unavailable",
+      });
+      expect(unavailable.guidance).toContain("before sending again");
+      expect(JSON.stringify(unavailable)).not.toMatch(/RAW_UPSTREAM_SECRET|upstreamHandler/);
+
+      const lostReply = triageDaemonError(
+        { code: "unreachable", next_action: "verify_outcome", message: secretLeak },
+        "fallback",
+      );
+      expect(lostReply.nextAction).toBe("verify_outcome");
+      expect(lostReply.daemonCode).toBeNull();
+      expect(lostReply.guidance).not.toContain(secretLeak);
+
+      const unknownObj = triageDaemonError(
+        { code: "http_error", daemon_code: `harness_busy_${secretLeak}`, next_action: "check_status", message: `Harness busy: ${secretLeak}` },
+        "fallback",
+      );
+      expect(unknownObj.nextAction).toBe("check_status");
+      expect(unknownObj.classification).toBe("unknown");
+      expect(unknownObj.daemonCode).toBeNull();
+      expect(JSON.stringify(unknownObj)).not.toContain(secretLeak);
+
+      const rawError = triageDaemonError(new Error(secretLeak), "Safe fallback.");
+      expect(rawError.nextAction).toBe("check_status");
+      expect(rawError.guidance).toBe("Safe fallback.");
+      expect(rawError.guidance).not.toContain(secretLeak);
+    });
+
+    it("invokes daemon_get_toggles and daemon_patch_toggles in Tauri mode", async () => {
+      isTauriMock.mockReturnValue(true);
+      try {
+        invokeMock.mockReset();
+        invokeMock.mockResolvedValueOnce({
+          schema_version: 1,
+          toggles: { burn_mode_models: { "gemini-4-neon": true, "claude-opus-5-5": false } },
+          provider_pacing: {},
+        });
+        const loaded = await fetchBurnModeModels();
+        expect(invokeMock).toHaveBeenLastCalledWith("daemon_get_toggles");
+        expect(loaded).toEqual({
+          ok: true,
+          burn_mode_models: { "gemini-4-neon": true, "claude-opus-5-5": false },
+        });
+
+        invokeMock.mockResolvedValueOnce({
+          schema_version: 1,
+          ok: true,
+          toggles: { burn_mode_models: { "gemini-4-neon": false } },
+          provider_pacing: {},
+        });
+        const patched = await patchBurnModeModels({ "gemini-4-neon": false, "claude-opus-5-5": null });
+        expect(invokeMock).toHaveBeenLastCalledWith("daemon_patch_toggles", {
+          payload: { burn_mode_models: { "gemini-4-neon": false, "claude-opus-5-5": null } },
+        });
+        expect(patched).toEqual({ "gemini-4-neon": false });
+      } finally {
+        isTauriMock.mockReturnValue(false);
+      }
+    });
+  });
+});

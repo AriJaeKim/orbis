@@ -1,0 +1,211 @@
+// Step 6: airgap-optional signed update check and rollback status. Read-only: the panel shows the commands to run
+// and never downloads, applies, rolls back or downgrades anything itself.
+
+import { useCallback, useEffect, useState } from "react";
+import { isLiveTauri } from "./api";
+import { ErrorBanner, OfflineBanner } from "./Banners";
+import { bytes, UNKNOWN } from "./format";
+import { SettingRow, SettingsPage } from "./SettingsPrimitives";
+import {
+  CHANNELS,
+  type CheckState,
+  DEFAULT_AIRGAP,
+  DEFAULT_CHANNEL,
+  loadUpdateStatus,
+  MAX_SOURCE_CHARS,
+  REASON_TEXT,
+  runUpdateCheck,
+  type StatusState,
+  type UpdateCheck,
+  type Verdict,
+  VERDICT_LABEL,
+} from "./updatesApi";
+
+const VERDICT_CLASS: Record<Verdict, string> = { stay: "ok", update: "ok", warn: "err", refused: "err" };
+
+function text(value: string | null | undefined): string {
+  return value ? value : UNKNOWN;
+}
+
+function StatusCards({ status }: { status: StatusState | null }) {
+  const data = status?.data ?? null;
+  return (
+    <>
+      <article className="card">
+        <div className="card-head"><h2>Installed</h2>{data?.demo && <span className="chip">Demo</span>}</div>
+        {!status && <p className="muted">Loading…</p>}
+        <OfflineBanner reason={status?.offline ?? null} />
+        <ErrorBanner error={status?.error ?? null} hasLiveData={data !== null} subject="update status" />
+        {data && (
+          <dl className="facts">
+            <dt>Version</dt><dd>{text(data.installed)}</dd>
+            <dt>Update key</dt><dd>{data.key_fingerprint ? <code>{data.key_fingerprint}…</code> : "Unreadable"}</dd>
+            <dt>Network checks</dt><dd>{data.network_checks ? "On" : "Off"}</dd>
+            <dt>Last check</dt><dd>{text(data.last_check)}{data.last_status ? ` (${data.last_status})` : ""}</dd>
+          </dl>
+        )}
+      </article>
+      <article className="card">
+        <div className="card-head"><h2>Rollback status</h2></div>
+        {data && (
+          <>
+            <dl className="facts">
+              <dt>Rollback</dt>
+              <dd className={data.rollback_available ? "ok" : undefined}>{data.rollback_available ? "Available" : "No backups"}</dd>
+              <dt>Would restore</dt><dd>{text(data.rollback_target)}</dd>
+              <dt>Backups</dt>
+              <dd>{data.backups.length === 0 ? "None" : data.backups.map((b) => <div key={b.name}><code>{b.name}</code></div>)}</dd>
+            </dl>
+            {data.rollback_available && (
+              <p className="muted small">Close Fleet Watch. {data.rollback_command}. This window never rolls back.</p>
+            )}
+          </>
+        )}
+      </article>
+    </>
+  );
+}
+
+export function CheckResult({ check }: { check: UpdateCheck }) {
+  const a = check.artifact;
+  return (
+    <div data-testid="update-result">
+      <div className="fw-result-row">
+        <span className={`badge ${VERDICT_CLASS[check.verdict]}`}>{VERDICT_LABEL[check.verdict]}</span>
+        {check.required && <span className="badge err">Required</span>}
+        {check.demo && <span className="chip">Demo</span>}
+        <span className="chip">{check.signature_verified ? "Signature verified" : "Not verified"}</span>
+      </div>
+      <p>{REASON_TEXT[check.reason]}</p>
+      {check.signature_verified && (
+        <dl className="facts">
+          <dt>Installed</dt><dd>{text(check.installed)}</dd>
+          <dt>Latest</dt><dd>{text(check.latest)}</dd>
+          <dt>Minimum supported</dt><dd>{text(check.min_supported)}</dd>
+          <dt>Channel</dt><dd>{text(check.channel)}</dd>
+          <dt>Published</dt><dd>{text(check.published)}</dd>
+          <dt>Artifact</dt>
+          <dd>{a ? `${a.kind === "patch" ? "Patch" : "Full package"}: ${a.file} (${bytes(a.size)})` : UNKNOWN}</dd>
+          <dt>Artifact SHA-256</dt><dd>{a ? <code>{a.sha256}</code> : UNKNOWN}</dd>
+          <dt>Rollback SHA</dt><dd>{check.rollback_sha ? <code>{check.rollback_sha}</code> : UNKNOWN}</dd>
+          <dt>Release notes</dt><dd>{text(check.notes_summary)}</dd>
+        </dl>
+      )}
+      {check.update_command && (
+        <p className="muted small">
+          Nothing was downloaded or installed. Check the installed version with <code>{check.update_command}</code>, then install the verified platform release.
+        </p>
+      )}
+    </div>
+  );
+}
+
+export interface UpdatesViewProps {
+  status: StatusState | null;
+  path: string;
+  channel: string;
+  airgap: boolean;
+  checking: boolean;
+  result: CheckState | null;
+  onPath?: (v: string) => void;
+  onChannel?: (v: string) => void;
+  onAirgap?: (v: boolean) => void;
+  onCheck?: () => void;
+}
+
+/// Pure view for tests and the stateful panel.
+export function UpdatesView(p: UpdatesViewProps) {
+  return (
+    <SettingsPage className="fw-updates">
+      <section>
+        <div className="head">
+          <div>
+            <h1>Updates</h1>
+            <p className="muted">Check a signed release manifest from a local file. Nothing is downloaded or installed here.</p>
+          </div>
+        </div>
+        <div className="grid two">
+          <StatusCards status={p.status} />
+        </div>
+        <article className="card fw-check-card">
+          <div className="card-head"><h2>Check a manifest</h2></div>
+          <SettingRow label="Release channel" description="Which signed release stream the manifest is checked against." htmlFor="update-channel">
+            <select id="update-channel" value={p.channel} onChange={(e) => p.onChannel?.(e.target.value)} aria-label="Release channel">
+              {CHANNELS.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </SettingRow>
+          <SettingRow label="Airgap mode" description="Local files only; no network access is attempted." htmlFor="update-airgap">
+            <input id="update-airgap" className="fw-toggle" type="checkbox" checked={p.airgap} onChange={(e) => p.onAirgap?.(e.target.checked)} aria-label="Airgap mode" />
+          </SettingRow>
+          <SettingRow label="Manifest file" description="Full path to a signed .json manifest." htmlFor="manifest-path" wide>
+            <input
+              id="manifest-path"
+              type="text"
+              value={p.path}
+              maxLength={MAX_SOURCE_CHARS}
+              placeholder="C:\releases\fleet-watch-manifest.json"
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(e) => p.onPath?.(e.target.value)}
+            />
+          </SettingRow>
+          <div className="fw-settings-actions">
+            <button type="button" className="btn primary" onClick={p.onCheck} disabled={p.checking}>{p.checking ? "Checking…" : "Check Update"}</button>
+          </div>
+          {p.result?.error && (
+            <div className="banner error fw-result-block" role="alert" aria-live="polite">
+              <strong>Check failed.</strong> {p.result.error}
+            </div>
+          )}
+          {p.result?.check && <div className="fw-result-block"><CheckResult check={p.result.check} /></div>}
+        </article>
+      </section>
+    </SettingsPage>
+  );
+}
+
+export function UpdatesPanel() {
+  const [status, setStatus] = useState<StatusState | null>(null);
+  const [path, setPath] = useState("");
+  const [channel, setChannel] = useState<string>(DEFAULT_CHANNEL);
+  const [airgap, setAirgap] = useState(DEFAULT_AIRGAP);
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<CheckState | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    void loadUpdateStatus(null, !isLiveTauri()).then((s) => live && setStatus(s));
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const onCheck = useCallback(async () => {
+    setChecking(true);
+    try {
+      setResult(await runUpdateCheck(path, channel, airgap, !isLiveTauri()));
+    } finally {
+      setChecking(false);
+    }
+  }, [path, channel, airgap]);
+
+  const clear = <T,>(set: (v: T) => void) => (v: T) => {
+    set(v);
+    setResult(null);
+  };
+
+  return (
+    <UpdatesView
+      status={status}
+      path={path}
+      channel={channel}
+      airgap={airgap}
+      checking={checking}
+      result={result}
+      onPath={clear(setPath)}
+      onChannel={clear(setChannel)}
+      onAirgap={clear(setAirgap)}
+      onCheck={() => void onCheck()}
+    />
+  );
+}

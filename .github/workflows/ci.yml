@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    # Keep the existing Smoke check name for the Ubuntu Python 3.12 lane.
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: Smoke
+            os: ubuntu-latest
+            python: '3.12'
+          - check: Smoke (Ubuntu, Python 3.9)
+            # The setup-python manifest has CPython 3.9 builds for Ubuntu 24.04.
+            os: ubuntu-24.04
+            python: '3.9'
+          - check: Smoke (Windows, Python 3.12)
+            os: windows-latest
+            python: '3.12'
+          - check: Smoke (macOS, Python 3.12)
+            os: macos-latest
+            python: '3.12'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c  # v6.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check documentation links
+        run: python -I -B -X utf8 tools/check_docs_links.py
+      # The release bundle checker uses tomllib from Python 3.11+.
+      - name: Check OSS metadata and privacy on Python 3.9
+        if: matrix.python == '3.9'
+        run: python -I -B -X utf8 -m unittest discover -s tests -p 'test_oss_*.py' -v
+      - name: Build native commands for product contract tests
+        if: matrix.python != '3.9'
+        run: cargo build --manifest-path rust/Cargo.toml --workspace --bins --locked
+      - name: Run product and release tests
+        if: matrix.python != '3.9'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: python -I -B -X utf8 -m unittest discover -s tests -p 'test_*.py' -v
+
+  rust-linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          components: clippy
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: rust -> target
+      - name: Run cargo clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
+      - name: Run cargo test
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+
+  desktop:
+    name: Desktop Rust and frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: desktop/src-tauri -> target
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install Tauri build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Run desktop frontend tests
+        working-directory: desktop
+        run: npm test
+      - name: Run desktop host tests
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+  rust-macos:
+    name: Rust (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          components: clippy
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: rust -> target
+      - name: Run cargo clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
+      - name: Run cargo test
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked

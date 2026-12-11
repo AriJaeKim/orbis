@@ -1,0 +1,496 @@
+import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import "./orchestratorPage.css";
+import { RichText } from "../../RichText";
+import { RagTraceCard } from "../rag-trace";
+import {
+  AUTOMATIC_ORCHESTRATOR_LABEL,
+  isOrchestratorLockedAutomatic,
+  type UiComplexityMode,
+} from "../../releaseUx";
+import { SideChatsStrip, type SideChatItem } from "./SideChatsStrip";
+import {
+  canSend,
+  capStream,
+  countUnread,
+  DELEGATE_MODES,
+  DELEGATE_STREAM_OPTIONS,
+  deriveExecutionStage,
+  escapeAction,
+  formatCompactThreadLabel,
+  formatEntryTimestamp,
+  formatStageSummary,
+  formatStreamsOption,
+  isNearBottom,
+  loadStageCollapsed,
+  saveStageCollapsed,
+  showNewChip,
+  type DelegateStreams,
+  type ExecutionStageCardData,
+  type ThreadPillItem,
+  formatClarifyLabel,
+  formatDelegateLabel,
+  formatStatusPill,
+  isReadOnly,
+  loadDraft,
+  ORCHESTRATOR_PAGE_CONFIG,
+  pageLayout,
+  saveDraft,
+  shouldSendOnKey,
+  type DelegateMode,
+  type OrchestratorState,
+  type SendPromptHandler,
+  type StreamEntry,
+} from "./orchestratorPageModel";
+
+export interface OrchestratorPageViewProps {
+  layout: "fullscreen" | "split";
+  state: OrchestratorState;
+  entries: readonly StreamEntry[];
+  draft: string;
+  clarify: boolean;
+  delegateMode: DelegateMode;
+  delegateStreams: DelegateStreams;
+  menuOpen?: boolean;
+  unread?: number;
+  atBottom?: boolean;
+  streamRef?: RefObject<HTMLOListElement>;
+  readOnly: boolean;
+  sending?: boolean;
+  error?: string;
+  threadPills?: readonly ThreadPillItem[];
+  onSelectThread?: (threadId: string) => void;
+  executionStage?: ExecutionStageCardData | null;
+  stageCollapsed?: boolean;
+  onToggleStageCollapsed?: () => void;
+  onBack?: () => void;
+  onDraftChange?: (text: string) => void;
+  onToggleClarify?: () => void;
+  onToggleMenu?: () => void;
+  onPickMode?: (m: DelegateMode) => void;
+  onPickStreams?: (s: DelegateStreams) => void;
+  onStreamScroll?: () => void;
+  onJumpToBottom?: () => void;
+  onSend?: () => void;
+  sideChats?: readonly SideChatItem[];
+  activeSideChatId?: string | null;
+  onSelectSideChat?: (id: string, item: SideChatItem) => void;
+  onInspectSubagents?: () => void;
+  /** Active UI mode: Default/Creative/Vibe locks Orchestrator to Automatic without manual picker. */
+  experienceMode?: UiComplexityMode;
+}
+
+export interface OrchestratorPageProps {
+  state: OrchestratorState;
+  entries: readonly StreamEntry[];
+  /** Host-injected write path. Absent => fail-closed read-only. */
+  onSendPrompt?: SendPromptHandler;
+  onBack?: () => void;
+  /** Optional side-chat / subagent thread pills rendered in a compact header strip. */
+  threadPills?: readonly ThreadPillItem[];
+  onSelectThread?: (threadId: string) => void;
+  /** Optional explicit inline execution/trace stage card; omit to derive from delegate entries, pass null to hide. */
+  executionStage?: ExecutionStageCardData | null;
+  /** Host sets this while a modal is open above the page so Escape never navigates away underneath it. */
+  disableEscape?: boolean;
+  viewportWidthPx?: number;
+  sideChats?: readonly SideChatItem[];
+  activeSideChatId?: string | null;
+  onSelectSideChat?: (id: string, item: SideChatItem) => void;
+  onInspectSubagents?: () => void;
+  /** Active UI mode: Default/Creative/Vibe locks Orchestrator to Automatic without manual picker. */
+  experienceMode?: UiComplexityMode;
+}
+
+function CopyEntryButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+  }, []);
+
+  const handleCopy = () => {
+    try {
+      void navigator.clipboard?.writeText(text);
+    } catch {
+      // Clipboard may be unavailable in non-secure / headless contexts.
+    }
+    setCopied(true);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), ORCHESTRATOR_PAGE_CONFIG.copyFeedbackDurationMs);
+  };
+
+  return (
+    <button
+      type="button"
+      className="orch-copy-btn"
+      onClick={handleCopy}
+      aria-label={copied ? "Copied" : "Copy reply"}
+    >
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
+export function OrchestratorPageView(p: OrchestratorPageViewProps) {
+  const entries = capStream(p.entries);
+  const stage = p.executionStage;
+  const stageCollapsed = Boolean(p.stageCollapsed);
+  const stageTitle = stage?.title || ORCHESTRATOR_PAGE_CONFIG.defaultStageTitle;
+  const lockedAuto = p.experienceMode !== undefined && isOrchestratorLockedAutomatic(p.experienceMode);
+  return (
+    <section
+      className={`orch-page orch-${p.layout}`}
+      role="dialog"
+      aria-modal={p.layout === "fullscreen" ? "true" : undefined}
+      aria-label="Orchestrator"
+      data-layout={p.layout}
+    >
+      <header className="orch-top" style={{ position: "sticky", top: 0 }}>
+        <button type="button" className="orch-back" onClick={p.onBack}>← Back</button>
+        <strong>Orchestrator</strong>
+        <span className={`orch-pill orch-${p.state.status}`} role="status">● {formatStatusPill(p.state)}</span>
+      </header>
+      {p.threadPills && p.threadPills.length > 0 && (
+        <div className="orch-thread-strip" role="tablist" aria-label="Chat threads">
+          {p.threadPills.map((pill) => {
+            const fullTitle = pill.title || pill.id;
+            const compactLabel = formatCompactThreadLabel(fullTitle, { isSubagent: pill.isSubagent });
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                role="tab"
+                className={`orch-thread-pill${pill.active ? " is-active" : ""}${pill.isSubagent ? " is-subagent" : ""}`}
+                aria-selected={Boolean(pill.active)}
+                data-thread-id={pill.id}
+                title={fullTitle}
+                onClick={() => p.onSelectThread?.(pill.id)}
+              >
+                {compactLabel}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {p.readOnly && (
+        <div className="orch-readonly" role="alert">
+          Read-only: no write endpoint is wired. Prompts cannot be sent from this page.
+        </div>
+      )}
+      <ol className="orch-stream" aria-live="polite" aria-label="Orchestrator events" ref={p.streamRef} onScroll={p.onStreamScroll}>
+        {entries.map((e) => {
+          const ts = e.kind === "orchestrator" ? formatEntryTimestamp(e.createdAt) : null;
+          const isPartial = e.kind === "orchestrator" && Boolean(e.partial);
+          const rawAgent = e.agent ?? "agent";
+          const compactAgent = e.kind === "delegate"
+            ? formatCompactThreadLabel(rawAgent, { isSubagent: true })
+            : rawAgent;
+          return (
+            <li
+              key={e.seq}
+              className={`orch-entry orch-${e.kind}${isPartial ? " orch-entry-partial" : ""}`}
+              data-kind={e.kind}
+              data-partial={isPartial ? "true" : undefined}
+            >
+              {e.kind === "delegate" && (
+                <span className="orch-agent" title={rawAgent}>
+                  {compactAgent}{e.status ? ` (${e.status})` : ""}:{" "}
+                </span>
+              )}
+              {e.kind === "orchestrator" && e.ragTrace && (
+                <RagTraceCard trace={e.ragTrace} />
+              )}
+              {e.kind === "user" ? (
+                e.text
+              ) : (
+                <RichText text={e.text} />
+              )}
+              {e.kind === "orchestrator" && (
+                <footer className="orch-msg-foot">
+                  {isPartial && (
+                    <span className="orch-partial-badge" role="status">
+                      Partial (token limit reached)
+                    </span>
+                  )}
+                  <CopyEntryButton text={e.text} />
+                  {ts && <time className="orch-msg-time" dateTime={e.createdAt}>{ts}</time>}
+                </footer>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      {p.error && (
+        <div className="orch-error" role="alert">
+          {p.error}
+        </div>
+      )}
+      {stage && stage.items.length > 0 && (
+        <section
+          className={`orch-stage-card${stageCollapsed ? " is-collapsed" : ""}`}
+          aria-label={stageTitle}
+          data-stage-card="true"
+          data-stage-collapsed={stageCollapsed ? "true" : "false"}
+        >
+          <div className="orch-stage-head">
+            <div className="orch-stage-title-group">
+              <span className="orch-stage-title">{stageTitle}</span>
+              {stage.phase && <span className="orch-stage-phase">{stage.phase}</span>}
+              <span className="orch-stage-count">{formatStageSummary(stage.items)}</span>
+            </div>
+            <button
+              type="button"
+              className="orch-stage-toggle"
+              aria-expanded={!stageCollapsed}
+              aria-controls={ORCHESTRATOR_PAGE_CONFIG.stageBodyId}
+              onClick={p.onToggleStageCollapsed}
+            >
+              {stageCollapsed ? "Expand" : "Collapse"}
+            </button>
+          </div>
+          {!stageCollapsed && (
+            <ul className="orch-stage-list" id={ORCHESTRATOR_PAGE_CONFIG.stageBodyId}>
+              {stage.items.map((item) => {
+                const rawLabel = item.label || item.id;
+                const compactLabel = formatCompactThreadLabel(rawLabel, { isSubagent: item.isSubagent ?? true });
+                return (
+                  <li key={item.id} className="orch-stage-item" data-stage-item-id={item.id}>
+                    <span className="orch-stage-chip" title={rawLabel}>{compactLabel}</span>
+                    {item.status && <span className="orch-stage-status">{item.status}</span>}
+                    {item.detail && <span className="orch-stage-detail">{item.detail}</span>}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+      {showNewChip(p.atBottom ?? true, p.unread ?? 0) && (
+        <button type="button" className="orch-new-chip" onClick={p.onJumpToBottom}>↓ New{(p.unread ?? 0) > 1 ? ` (${p.unread})` : ""}</button>
+      )}
+      {p.sideChats && p.sideChats.length > 0 && p.onSelectSideChat && (
+        <SideChatsStrip
+          items={p.sideChats}
+          activeId={p.activeSideChatId}
+          onSelect={p.onSelectSideChat}
+          onInspectSubagents={p.onInspectSubagents}
+        />
+      )}
+      <footer className="orch-composer">
+        <div className="orch-pills" style={{ display: "flex", flexWrap: "nowrap", overflowX: "auto" }}>
+          <button type="button" className="orch-pill-btn" aria-pressed={p.clarify} onClick={p.onToggleClarify} disabled={p.readOnly}>
+            {formatClarifyLabel(p.clarify)}
+          </button>
+          <span className="orch-delegate-wrap">
+            {lockedAuto ? (
+              <span
+                className="orch-pill-btn"
+                data-testid="orch-automatic-badge"
+                data-orchestrator-locked="true"
+              >
+                Orchestrator: {AUTOMATIC_ORCHESTRATOR_LABEL}
+              </span>
+            ) : (
+              <button type="button" className="orch-pill-btn" aria-haspopup="menu" aria-expanded={!!p.menuOpen} onClick={p.onToggleMenu} disabled={p.readOnly}>
+                {formatDelegateLabel({ mode: p.delegateMode, streams: p.delegateStreams })} ▾
+              </button>
+            )}
+          </span>
+        </div>
+        {!lockedAuto && p.menuOpen && !p.readOnly && (
+          <div className="orch-menu" role="menu" aria-label="Auto-Delegate" data-presentation={p.layout === "fullscreen" ? "sheet" : "popover"}>
+            <div className="orch-menu-group" role="group" aria-label="Streams">
+              {DELEGATE_STREAM_OPTIONS.map((s) => (
+                <button key={String(s)} type="button" role="menuitemradio" aria-checked={p.delegateStreams === s} className="orch-menu-item" onClick={() => p.onPickStreams?.(s)}>
+                  {formatStreamsOption(s)}
+                </button>
+              ))}
+            </div>
+            <div className="orch-menu-group" role="group" aria-label="Mode">
+              {DELEGATE_MODES.map((m) => (
+                <button key={m.value} type="button" role="menuitemradio" aria-checked={p.delegateMode === m.value} className="orch-menu-item" onClick={() => p.onPickMode?.(m.value)}>
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="orch-input-row">
+          <textarea
+            className="orch-textarea"
+            aria-label="Prompt"
+            value={p.draft}
+            readOnly={p.readOnly}
+            placeholder={p.readOnly ? "Read-only" : "Message the orchestrator"}
+            onChange={(ev) => p.onDraftChange?.(ev.target.value)}
+            onKeyDown={(ev: KeyboardEvent<HTMLTextAreaElement>) => {
+              if (shouldSendOnKey({ key: ev.key, shiftKey: ev.shiftKey, isComposing: ev.nativeEvent.isComposing })) {
+                ev.preventDefault();
+                p.onSend?.();
+              }
+            }}
+          />
+          <button type="button" className="orch-send" onClick={p.onSend} disabled={!canSend(p.draft, p.readOnly, !!p.sending)}>
+            Send
+          </button>
+        </div>
+      </footer>
+    </section>
+  );
+}
+
+export function OrchestratorPage(props: OrchestratorPageProps) {
+  const readOnly = isReadOnly(props.onSendPrompt);
+  const [draft, setDraft] = useState<string>(() => loadDraft()); // restore only; never auto-sends
+  const [clarify, setClarify] = useState(false);
+  const [mode, setMode] = useState<DelegateMode>("smart");
+  const [streams, setStreams] = useState<DelegateStreams>(ORCHESTRATOR_PAGE_CONFIG.defaultDelegateStreams);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string>();
+  const initialWidth = props.viewportWidthPx ?? (typeof window !== "undefined" ? window.innerWidth : ORCHESTRATOR_PAGE_CONFIG.mobileBreakpointPx + 1);
+  const [width, setWidth] = useState<number>(initialWidth);
+  const [stageCollapsed, setStageCollapsed] = useState<boolean>(() =>
+    loadStageCollapsed(pageLayout(initialWidth) === "fullscreen"),
+  );
+  const dead = useRef(false);
+
+  const toggleStageCollapsed = () => {
+    setStageCollapsed((prev) => {
+      const next = !prev;
+      saveStageCollapsed(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    dead.current = false;
+    const track = props.viewportWidthPx === undefined && typeof window !== "undefined";
+    const on = () => setWidth(window.innerWidth);
+    if (track) window.addEventListener("resize", on);
+    return () => { dead.current = true; if (track) window.removeEventListener("resize", on); };
+  }, [props.viewportWidthPx]);
+
+  const draftRef = useRef(draft);
+  const change = (t: string) => { draftRef.current = t; setDraft(t); saveDraft(t); };
+
+  const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
+  const send = async () => {
+    const handler = props.onSendPrompt;
+    if (!handler || !canSend(draft, readOnly, sending)) return;
+    const sentDraft = draft;
+    setSending(true);
+    setError(undefined);
+    try {
+      const effectiveDelegate = lockedAuto
+        ? { mode: "smart" as DelegateMode, streams: "auto" as DelegateStreams }
+        : { mode, streams };
+      const res = await handler({ text: sentDraft.trim(), clarify, delegate: effectiveDelegate });
+      if (dead.current) return;
+      if (res.accepted) { if (draftRef.current === sentDraft) change(""); }
+      else {
+        setError(res.error ?? "Prompt was not accepted; draft kept.");
+      }
+    } catch {
+      if (!dead.current) setError("Send failed; draft kept.");
+    } finally {
+      if (!dead.current) setSending(false);
+    }
+  };
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
+  const [unread, setUnread] = useState(0);
+  const streamRef = useRef<HTMLOListElement>(null);
+  const atBottomRef = useRef(true);
+  const seenSeq = useRef(-1);
+  const { entries, onBack, disableEscape } = props;
+
+  // Autoscroll stays on at bottom; scrolled up, incoming entries raise the "↓ New" chip.
+  useEffect(() => {
+    const maxSeq = entries.reduce((a, e) => Math.max(a, e.seq), -1);
+    if (atBottomRef.current) {
+      const el = streamRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+      seenSeq.current = maxSeq;
+      setUnread(0);
+    } else {
+      setUnread(countUnread(entries, seenSeq.current));
+    }
+  }, [entries]);
+
+  const onStreamScroll = () => {
+    const el = streamRef.current;
+    if (!el) return;
+    const near = isNearBottom(el);
+    atBottomRef.current = near;
+    setAtBottom(near);
+    if (near) {
+      seenSeq.current = entries.reduce((a, e) => Math.max(a, e.seq), seenSeq.current);
+      setUnread(0);
+    }
+  };
+
+  const jumpToBottom = () => {
+    const el = streamRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    atBottomRef.current = true;
+    setAtBottom(true);
+    seenSeq.current = entries.reduce((a, e) => Math.max(a, e.seq), seenSeq.current);
+    setUnread(0);
+  };
+
+  // Escape closes the delegate menu first; with it closed, Escape goes back.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const on = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing || disableEscape) return;
+      if (escapeAction(menuOpen && !readOnly) === "close-menu") { ev.stopPropagation(); setMenuOpen(false); }
+      else onBack?.();
+    };
+    document.addEventListener("keydown", on);
+    return () => document.removeEventListener("keydown", on);
+  }, [menuOpen, onBack, disableEscape, readOnly]);
+
+  const resolvedStage = props.executionStage === undefined
+    ? deriveExecutionStage(props.entries)
+    : props.executionStage;
+
+  return (
+    <OrchestratorPageView
+      layout={pageLayout(props.viewportWidthPx ?? width)}
+      state={props.state}
+      entries={props.entries}
+      draft={draft}
+      clarify={clarify}
+      delegateMode={mode}
+      delegateStreams={streams}
+      readOnly={readOnly}
+      sending={sending}
+      error={error}
+      threadPills={props.threadPills}
+      onSelectThread={props.onSelectThread}
+      executionStage={resolvedStage}
+      stageCollapsed={stageCollapsed}
+      onToggleStageCollapsed={toggleStageCollapsed}
+      onBack={props.onBack}
+      onDraftChange={change}
+      onToggleClarify={() => setClarify((c) => !c)}
+      menuOpen={menuOpen}
+      unread={unread}
+      atBottom={atBottom}
+      streamRef={streamRef}
+      onToggleMenu={() => setMenuOpen((o) => !o)}
+      onPickMode={(m) => { setMode(m); if (m === "off") setMenuOpen(false); }}
+      onPickStreams={(s) => { setStreams(s); setMenuOpen(false); }}
+      onStreamScroll={onStreamScroll}
+      onJumpToBottom={jumpToBottom}
+      onSend={send}
+      sideChats={props.sideChats}
+      activeSideChatId={props.activeSideChatId}
+      onSelectSideChat={props.onSelectSideChat}
+      onInspectSubagents={props.onInspectSubagents}
+      experienceMode={props.experienceMode}
+    />
+  );
+}

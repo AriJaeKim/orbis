@@ -1,0 +1,346 @@
+/* Dynamic RAG Mode (Auto + Mix-and-Match) Settings Card
+ * Uses theme custom properties cleanly with zero hardcoded color overrides.
+ */
+
+.drag-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.drag-header-extra {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drag-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-2, var(--bg-raised, #182032));
+  border: 1px solid var(--line, #243049);
+}
+
+.drag-mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.drag-mode-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #e6ebf5);
+}
+
+.drag-mode-sub {
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+}
+
+.drag-mode-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.drag-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg, #0b0f17);
+  border: 1px solid var(--line, #243049);
+}
+
+.drag-seg-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted, #8b97ad);
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.drag-seg-btn:hover {
+  color: var(--text, #e6ebf5);
+}
+
+.drag-seg-btn.is-active,
+.drag-seg-btn[aria-checked="true"] {
+  background: var(--panel, #121826);
+  color: var(--text, #e6ebf5);
+  border-color: var(--accent, #38d39f);
+  font-weight: 600;
+}
+
+.drag-off-switch-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+}
+
+.drag-auto-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--info-line, var(--line, #243049));
+  background: var(--info-soft, var(--panel-2, #182032));
+  color: var(--text, #e6ebf5);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.drag-off-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  color: var(--muted, #8b97ad);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.drag-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--accent, #38d39f);
+}
+
+.drag-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.drag-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drag-section-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted, #8b97ad);
+}
+
+.drag-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.drag-engine-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  cursor: pointer;
+  transition: border-color 100ms ease, background-color 100ms ease;
+}
+
+.drag-engine-item:hover {
+  border-color: var(--muted, #8b97ad);
+}
+
+.drag-engine-item.is-checked {
+  border-color: var(--accent-line, var(--accent, #38d39f));
+}
+
+.drag-engine-item.is-disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.drag-engine-checkbox {
+  margin-top: 2px;
+  accent-color: var(--accent, #38d39f);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.drag-engine-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.drag-engine-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #e6ebf5);
+}
+
+.drag-engine-desc {
+  font-size: 11.5px;
+  color: var(--muted, #8b97ad);
+  line-height: 1.35;
+}
+
+.drag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drag-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.drag-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drag-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+  flex-wrap: wrap;
+}
+
+.drag-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.drag-form {
+  display: grid;
+  grid-template-columns: minmax(130px, 1fr) auto minmax(160px, 1.4fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.drag-project-form {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.4fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.drag-input,
+.drag-select {
+  background: var(--bg, #0b0f17);
+  border: 1px solid var(--line, #243049);
+  border-radius: 6px;
+  padding: 6px 8px;
+  color: var(--text, #e6ebf5);
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.drag-input::placeholder {
+  color: var(--muted, #8b97ad);
+}
+
+.drag-project-engines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line, #243049);
+}
+
+.drag-mini-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel, #121826);
+  font-size: 11.5px;
+  color: var(--text, #e6ebf5);
+  cursor: pointer;
+}
+
+.drag-mini-check input {
+  accent-color: var(--accent, #38d39f);
+}
+
+.drag-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--line, #243049);
+  font-size: 11.5px;
+  color: var(--muted, #8b97ad);
+  font-variant-numeric: tabular-nums;
+}
+
+.drag-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--bad, #f2686b);
+}
+
+.drag-empty {
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--line, #243049);
+}
+
+@media (max-width: 720px) {
+  .drag-form,
+  .drag-project-form {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (forced-colors: active) {
+  .drag-seg-btn.is-active,
+  .drag-seg-btn[aria-checked="true"],
+  .drag-engine-item.is-checked {
+    border: 2px solid Highlight;
+  }
+}

@@ -1,0 +1,28 @@
+exit=1
+--stdout--
+{
+  "advice": "Waiting for the watcher...",
+  "demo": false,
+  "error": null,
+  "error_code": "skill_dir_missing",
+  "health": "unknown",
+  "level": null,
+  "meters": [],
+  "now": "2026-12-04T17:00:00+00:00",
+  "ok": false,
+  "pace_line": null,
+  "reset": null,
+  "schema": 1,
+  "schema_version": 1,
+  "session_budget_m": null,
+  "session_left_m": null,
+  "session_pct": null,
+  "session_window": null,
+  "snapshot_age_s": null,
+  "snapshot_text": "Watcher snapshot time unknown",
+  "watcher": "unknown",
+  "weekly_elapsed_pct": null,
+  "weekly_left_m": null,
+  "weekly_pct": null
+}
+--stderr--

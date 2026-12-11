@@ -1,0 +1,440 @@
+//! Deterministic slot refill planning for Fleet Watch dispatchers.
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlotRefillPolicy {
+    pub enabled: bool,
+    /// Normal target for each pool, counting local and remote work together.
+    pub target_slots_per_pool: usize,
+    /// Minimum target for pools whose provider is in burn mode.
+    pub burn_mode_floor: usize,
+    pub max_ram_pct: f64,
+    pub max_heavy_local: usize,
+    /// Total worker slots by eligible offload host.
+    pub remote_hosts: BTreeMap<String, usize>,
+}
+
+impl Default for SlotRefillPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_slots_per_pool: 1,
+            burn_mode_floor: 1,
+            max_ram_pct: 90.0,
+            max_heavy_local: 2,
+            remote_hosts: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderGateDecision {
+    Allow,
+    /// Defer new starts while the provider reduces concurrency.
+    StepDown,
+    Hold,
+}
+
+/// Occupancy and admission data from one scheduling observation.
+///
+/// The caller must omit unknown or stale pool counts, host counts and gate
+/// decisions, and supply None for unknown or stale RAM. Idle pools and hosts
+/// have an explicit zero count. Active conflict keys must cover every host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotSnapshot {
+    pub active_slots_per_pool: BTreeMap<String, usize>,
+    pub active_slots_per_host: BTreeMap<String, usize>,
+    pub current_ram_pct: Option<f64>,
+    pub active_heavy_local: usize,
+    pub provider_gates: BTreeMap<String, ProviderGateDecision>,
+    pub burn_mode_providers: BTreeSet<String>,
+    pub active_conflict_keys: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefillCandidate {
+    pub task_id: String,
+    /// Higher values are selected first.
+    pub priority: i32,
+    pub required_pool: String,
+    pub provider: String,
+    pub is_heavy_local: bool,
+    pub remote_eligible: bool,
+    /// A canonical file or worktree key shared with the active snapshot.
+    /// None means the task declares no exclusive resource.
+    pub conflict_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefillPlacement {
+    Local,
+    Remote { host: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefillAssignment {
+    pub task_id: String,
+    pub pool: String,
+    pub placement: RefillPlacement,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefillPlan {
+    pub assignments: Vec<RefillAssignment>,
+}
+
+/// Plan queued starts by descending priority, then ascending task ID.
+/// Tied duplicate entries are considered in input order. Remote hosts are
+/// considered by ascending ID when a heavy job cannot fit locally.
+///
+/// Candidates for the same pool must name its configured provider.
+/// The dispatcher must revalidate or reserve against the same snapshot before
+/// launching work. Planning changes only this batch's projected occupancy.
+pub fn plan_refills(
+    policy: &SlotRefillPolicy,
+    snapshot: &SlotSnapshot,
+    candidates: &[RefillCandidate],
+) -> RefillPlan {
+    let mut plan = RefillPlan::default();
+    if !policy.enabled
+        || !(0.0..=100.0).contains(&policy.max_ram_pct)
+        || !snapshot
+            .current_ram_pct
+            .is_some_and(|pct| (0.0..=policy.max_ram_pct).contains(&pct))
+    {
+        return plan;
+    }
+
+    let mut queued: Vec<_> = candidates.iter().collect();
+    queued.sort_by_key(|candidate| (std::cmp::Reverse(candidate.priority), &candidate.task_id));
+    let mut pools = snapshot.active_slots_per_pool.clone();
+    let mut hosts = snapshot.active_slots_per_host.clone();
+    let mut conflicts: BTreeSet<&str> = snapshot
+        .active_conflict_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut selected = BTreeSet::new();
+    let mut heavy_local = snapshot.active_heavy_local;
+
+    for candidate in queued {
+        if candidate.task_id.is_empty()
+            || selected.contains(candidate.task_id.as_str())
+            || snapshot.provider_gates.get(&candidate.provider)
+                != Some(&ProviderGateDecision::Allow)
+            || candidate
+                .conflict_key
+                .as_deref()
+                .is_some_and(|key| key.is_empty() || conflicts.contains(key))
+        {
+            continue;
+        }
+
+        let Some(pool_slots) = pools.get_mut(&candidate.required_pool) else {
+            continue;
+        };
+        let mut target = policy.target_slots_per_pool;
+        if snapshot.burn_mode_providers.contains(&candidate.provider) {
+            target = target.max(policy.burn_mode_floor);
+        }
+        if *pool_slots >= target {
+            continue;
+        }
+
+        let placement = if !candidate.is_heavy_local {
+            RefillPlacement::Local
+        } else if heavy_local < policy.max_heavy_local {
+            heavy_local += 1;
+            RefillPlacement::Local
+        } else if candidate.remote_eligible {
+            let Some((host, slots)) = hosts.iter_mut().find(|(host, slots)| {
+                policy
+                    .remote_hosts
+                    .get(host.as_str())
+                    .is_some_and(|capacity| **slots < *capacity)
+            }) else {
+                continue;
+            };
+            *slots += 1;
+            RefillPlacement::Remote { host: host.clone() }
+        } else {
+            continue;
+        };
+
+        *pool_slots += 1;
+        selected.insert(candidate.task_id.as_str());
+        if let Some(key) = candidate.conflict_key.as_deref() {
+            conflicts.insert(key);
+        }
+        plan.assignments.push(RefillAssignment {
+            task_id: candidate.task_id.clone(),
+            pool: candidate.required_pool.clone(),
+            placement,
+        });
+    }
+
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> SlotRefillPolicy {
+        SlotRefillPolicy {
+            enabled: true,
+            ..SlotRefillPolicy::default()
+        }
+    }
+
+    fn snapshot() -> SlotSnapshot {
+        SlotSnapshot {
+            active_slots_per_pool: BTreeMap::from([("writers".into(), 0), ("reviewers".into(), 0)]),
+            active_slots_per_host: BTreeMap::new(),
+            current_ram_pct: Some(50.0),
+            active_heavy_local: 0,
+            provider_gates: BTreeMap::from([("codex".into(), ProviderGateDecision::Allow)]),
+            burn_mode_providers: BTreeSet::new(),
+            active_conflict_keys: BTreeSet::new(),
+        }
+    }
+
+    fn candidate(task_id: &str, priority: i32) -> RefillCandidate {
+        RefillCandidate {
+            task_id: task_id.into(),
+            priority,
+            required_pool: "writers".into(),
+            provider: "codex".into(),
+            is_heavy_local: false,
+            remote_eligible: false,
+            conflict_key: None,
+        }
+    }
+
+    fn task_ids(plan: &RefillPlan) -> Vec<&str> {
+        plan.assignments
+            .iter()
+            .map(|assignment| assignment.task_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn policy_is_opt_in_with_safe_serde_defaults() {
+        let default: SlotRefillPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(default, SlotRefillPolicy::default());
+        assert!(!default.enabled);
+        assert_eq!(default.max_ram_pct, 90.0);
+        assert_eq!(default.max_heavy_local, 2);
+        assert!(
+            plan_refills(&default, &snapshot(), &[candidate("ready", 1)])
+                .assignments
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn burn_mode_refills_a_completed_slot_up_to_the_floor() {
+        let policy = SlotRefillPolicy {
+            burn_mode_floor: 3,
+            ..policy()
+        };
+        let mut snapshot = snapshot();
+        let queue = [candidate("next", 2), candidate("later", 1)];
+        snapshot.burn_mode_providers.insert("codex".into());
+        snapshot.active_slots_per_pool.insert("writers".into(), 3);
+        assert!(
+            plan_refills(&policy, &snapshot, &queue)
+                .assignments
+                .is_empty()
+        );
+
+        snapshot.active_slots_per_pool.insert("writers".into(), 2);
+        assert_eq!(
+            task_ids(&plan_refills(&policy, &snapshot, &queue)),
+            ["next"]
+        );
+
+        snapshot.burn_mode_providers.clear();
+        assert!(
+            plan_refills(&policy, &snapshot, &queue)
+                .assignments
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn burn_floor_cannot_lower_the_normal_target() {
+        let policy = SlotRefillPolicy {
+            target_slots_per_pool: 2,
+            burn_mode_floor: 1,
+            ..policy()
+        };
+        let mut snapshot = snapshot();
+        snapshot.burn_mode_providers.insert("codex".into());
+        let queue = [candidate("b", 1), candidate("a", 1), candidate("c", 1)];
+        assert_eq!(
+            task_ids(&plan_refills(&policy, &snapshot, &queue)),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn ram_gate_fails_closed_for_all_placements() {
+        let mut policy = policy();
+        policy.remote_hosts.insert("offload".into(), 1);
+        let mut snapshot = snapshot();
+        snapshot.active_heavy_local = policy.max_heavy_local;
+        snapshot.active_slots_per_host.insert("offload".into(), 0);
+        let mut heavy = candidate("heavy", 2);
+        heavy.is_heavy_local = true;
+        heavy.remote_eligible = true;
+        let queue = [heavy, candidate("light", 1)];
+        for ram in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-1.0),
+            Some(90.1),
+        ] {
+            snapshot.current_ram_pct = ram;
+            assert!(
+                plan_refills(&policy, &snapshot, &queue)
+                    .assignments
+                    .is_empty()
+            );
+        }
+        snapshot.current_ram_pct = Some(90.0);
+        assert_eq!(
+            task_ids(&plan_refills(&policy, &snapshot, &queue)),
+            ["heavy"]
+        );
+        policy.max_ram_pct = f64::NAN;
+        assert!(
+            plan_refills(&policy, &snapshot, &queue)
+                .assignments
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn heavy_work_fills_local_then_offloads_within_known_host_capacity() {
+        let policy = SlotRefillPolicy {
+            target_slots_per_pool: 5,
+            remote_hosts: BTreeMap::from([
+                ("a-unknown".into(), 3),
+                ("b-full".into(), 1),
+                ("c-offload".into(), 2),
+                ("d-offload".into(), 1),
+            ]),
+            ..policy()
+        };
+        let mut snapshot = snapshot();
+        snapshot.active_heavy_local = 1;
+        snapshot.active_slots_per_host = BTreeMap::from([
+            ("b-full".into(), 1),
+            ("c-offload".into(), 1),
+            ("d-offload".into(), 0),
+        ]);
+        let mut queue: Vec<_> = ["local", "ineligible", "remote1", "remote2", "overflow"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let mut job = candidate(id, 5 - index as i32);
+                job.is_heavy_local = true;
+                job.remote_eligible = id != "ineligible";
+                job
+            })
+            .collect();
+        queue.push(candidate("light", 0));
+        let plan = plan_refills(&policy, &snapshot, &queue);
+        assert_eq!(task_ids(&plan), ["local", "remote1", "remote2", "light"]);
+        assert_eq!(
+            plan.assignments
+                .into_iter()
+                .map(|entry| entry.placement)
+                .collect::<Vec<_>>(),
+            [
+                RefillPlacement::Local,
+                RefillPlacement::Remote {
+                    host: "c-offload".into()
+                },
+                RefillPlacement::Remote {
+                    host: "d-offload".into()
+                },
+                RefillPlacement::Local,
+            ]
+        );
+    }
+
+    #[test]
+    fn held_stepped_down_and_unknown_providers_cannot_claim_slots() {
+        let mut snapshot = snapshot();
+        snapshot
+            .provider_gates
+            .insert("held".into(), ProviderGateDecision::Hold);
+        snapshot
+            .provider_gates
+            .insert("paced".into(), ProviderGateDecision::StepDown);
+        let mut queue = vec![candidate("allowed", 0)];
+        for provider in ["held", "paced", "unknown"] {
+            let mut job = candidate(provider, 1);
+            job.provider = provider.into();
+            queue.push(job);
+        }
+        assert_eq!(
+            task_ids(&plan_refills(&policy(), &snapshot, &queue)),
+            ["allowed"]
+        );
+    }
+
+    #[test]
+    fn conflicts_apply_to_active_work_and_across_pools_in_the_plan() {
+        let mut snapshot = snapshot();
+        snapshot.active_conflict_keys.insert("in-use".into());
+        let mut active = candidate("active-conflict", 3);
+        active.conflict_key = Some("in-use".into());
+        let mut first = candidate("a-first", 2);
+        first.conflict_key = Some("shared-tree".into());
+        let mut collision = candidate("b-collision", 2);
+        collision.conflict_key = first.conflict_key.clone();
+        collision.required_pool = "reviewers".into();
+        let mut independent = candidate("independent", 1);
+        independent.required_pool = "reviewers".into();
+        let queue = [collision, independent, first, active];
+        let plan = plan_refills(&policy(), &snapshot, &queue);
+        assert_eq!(task_ids(&plan), ["a-first", "independent"]);
+        assert_eq!(
+            plan,
+            plan_refills(
+                &policy(),
+                &snapshot,
+                &queue.into_iter().rev().collect::<Vec<_>>()
+            )
+        );
+    }
+
+    #[test]
+    fn missing_pool_occupancy_is_not_an_idle_pool_and_ids_are_reserved_once() {
+        let policy = SlotRefillPolicy {
+            target_slots_per_pool: 3,
+            ..policy()
+        };
+        let mut unknown = candidate("unknown-pool", 3);
+        unknown.required_pool = "unobserved".into();
+        let queue = [
+            unknown,
+            candidate("duplicate", 2),
+            candidate("duplicate", 1),
+        ];
+        assert_eq!(
+            task_ids(&plan_refills(&policy, &snapshot(), &queue)),
+            ["duplicate"]
+        );
+    }
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Orbis</string>
+    <string name="default_url"></string>
+    <string name="settings_title">Orbis Server URL</string>
+    <string name="settings_hint">https://fleet-watch.example:8444</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_reload">Reload</string>
+</resources>

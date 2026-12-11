@@ -1,0 +1,38 @@
+
+.provider-connect__list {
+  display: grid;
+  gap: 0.75rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.provider-connect__provider {
+  border: 1px solid currentColor;
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+}
+
+.provider-connect__heading,
+.provider-connect__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem 1rem;
+}
+
+.provider-connect__heading {
+  justify-content: space-between;
+}
+
+.provider-connect__heading h3 {
+  margin: 0;
+}
+
+.provider-connect__actions button {
+  min-height: 2rem;
+}
+
+.provider-connect__status {
+  min-height: 1.5em;
+}

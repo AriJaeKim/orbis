@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "product": "Fleet Watch",
+  "golden_paths": [
+    {
+      "id": "daemon_status_poll",
+      "entry_point": "fw-daemon --run | --status",
+      "invariant": "Bounded local meter polling and atomic status persistence report live daemon state without leaking credentials or reporting unknown readings as zero.",
+      "owner_files": [
+        "rust/crates/fw-daemon/src/main.rs",
+        "rust/crates/fw-daemon/src/runtime.rs",
+        "rust/crates/fw-daemon/src/poll.rs",
+        "rust/crates/fw-daemon/src/http.rs",
+        "rust/crates/fw-daemon/src/api.rs"
+      ],
+      "verification_tests": [
+        "rust/crates/fw-daemon/tests/daemon.rs",
+        "rust/crates/fw-daemon/tests/compact_api.rs"
+      ]
+    },
+    {
+      "id": "cli_readiness_gate",
+      "entry_point": "fleet-watch status --check-ready [--max-snapshot-age SECONDS]",
+      "invariant": "Readiness exits 0 only when daemon/status.json holds a valid, timezone-aware snapshot_at within the allowed age and never falls back to updated_at or symlinked paths.",
+      "owner_files": [
+        "rust/crates/fw-cli/src/main.rs",
+        "rust/crates/fw-cli/src/lib.rs",
+        "rust/crates/fw-cli/src/ready.rs",
+        "rust/crates/fw-cli/src/path_safety.rs"
+      ],
+      "verification_tests": [
+        "rust/crates/fw-cli/tests/check_ready.rs",
+        "rust/crates/fw-cli/tests/check_ready_contract.rs"
+      ]
+    },
+    {
+      "id": "hooks_fail_closed_guard",
+      "entry_point": "fw-hook-shim --config PATH --module guard_paths|guard_protected_branches",
+      "invariant": "Guard hooks fail closed on missing or invalid configuration, oversized or malformed payloads, and protected path or branch violations.",
+      "owner_files": [
+        "rust/crates/fw-hooks/src/main.rs",
+        "rust/crates/fw-hooks/src/guards.rs",
+        "rust/crates/fw-hooks/src/dispatch_gate_hook.rs"
+      ],
+      "verification_tests": [
+        "rust/crates/fw-hooks/tests/hooks_parity.rs"
+      ]
+    },
+    {
+      "id": "mcp_read_only_status",
+      "entry_point": "fw-mcp [--skill-dir DIR] (stdio JSON-RPC 2.0 usage_status)",
+      "invariant": "The stdio MCP server exposes strictly read-only status views over validated local sources and never reports unknown usage metrics as zero.",
+      "owner_files": [
+        "rust/crates/fw-mcp/src/main.rs",
+        "rust/crates/fw-mcp/src/protocol.rs",
+        "rust/crates/fw-mcp/src/sources.rs",
+        "rust/crates/fw-mcp/src/tools/usage_status.rs"
+      ],
+      "verification_tests": [
+        "rust/crates/fw-mcp/tests/mcp_tests.rs"
+      ]
+    },
+    {
+      "id": "tauri_release_bundle",
+      "entry_point": "python -I -B -X utf8 tools/tauri_release_package.py --check|--stage-dir|--verify-dir",
+      "invariant": "Release packaging and verification fail closed on non-commercial metadata, unsafe CSP or updater settings, symlinks, path traversal, or SHA-256 manifest drift.",
+      "owner_files": [
+        "tools/tauri_release_package.py",
+        "tools/check_tauri_bundle_config.py",
+        "desktop/src-tauri/tauri.conf.json"
+      ],
+      "verification_tests": [
+        "tests/test_tauri_release_package.py",
+        "tests/test_tauri_commercial_invariants.py"
+      ],
+      "skip_allowlist": [
+        {
+          "test_file": "tests/test_tauri_release_package.py",
+          "marker": "skipTest",
+          "count": 2,
+          "reason": "Host OS may deny unprivileged os.symlink creation; mocked link detection is always enforced in test_link_detected_without_symlink_privilege."
+        }
+      ]
+    }
+  ]
+}

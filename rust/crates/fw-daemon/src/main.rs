@@ -1,0 +1,342 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+use fw_daemon::{live_status, runtime, service, updater};
+use serde_json::{Value, json};
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn error(s: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, s)
+}
+fn default_dir() -> io::Result<PathBuf> {
+    let config = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|p| PathBuf::from(p).join(".claude"))
+        });
+    Ok(config
+        .ok_or_else(|| error("specify --state-dir"))?
+        .join("skills/usage-ledger/daemon"))
+}
+
+fn health(binary: &Path, version: &str) -> io::Result<()> {
+    let mut cmd = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut stdout = child.stdout.take().expect("piped version output");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let r = (&mut stdout).take(257).read_to_end(&mut out).map(|_| out);
+        let _ = tx.send(r);
+    });
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= until {
+            child.kill()?;
+            child.wait()?;
+            return Err(error("updated binary did not respond to --version"));
+        }
+        thread::sleep(Duration::from_millis(25))
+    }
+    if !child.wait()?.success() {
+        return Err(error("updated executable failed its version check"));
+    }
+    let bytes = rx
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .map_err(|_| error("version output did not close"))??;
+    let out = std::str::from_utf8(&bytes).map_err(|_| error("invalid version output"))?;
+    if bytes.len() > 256 || out.trim() != format!("fleet-watch {version}") {
+        return Err(error("updated executable reported an unexpected version"));
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn attach_foreground_console() {
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Console::*};
+    // The scheduled runner has the GUI subsystem to avoid flashing a console.
+    // Interactive commands still write JSON to the parent terminal. Preserve
+    // redirected handles supplied by callers such as Tauri and PowerShell.
+    if env::args_os().any(|a| a == "--background-run") {
+        return;
+    }
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+/// Maps the JSON result to the process exit code: 0 on success,
+/// [`runtime::EXIT_ALREADY_RUNNING`] when `--run` found a live daemon, 1 otherwise.
+fn exit_code(value: &Value) -> u8 {
+    if value["ok"] != true {
+        1
+    } else if value["already_running"] == true {
+        runtime::EXIT_ALREADY_RUNNING
+    } else {
+        0
+    }
+}
+const DEFAULT_POLL_INTERVAL_SECS: u64 = 30;
+const DEFAULT_SERVICE_WAIT_SECS: u64 = 5;
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliArgs {
+    action: String,
+    dir: Option<PathBuf>,
+    install: Option<PathBuf>,
+    bundle: Option<PathBuf>,
+    detached: bool,
+    staging: bool,
+    port: Option<u16>,
+}
+
+fn parse_args<I>(args: I) -> io::Result<CliArgs>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut action = None;
+    let mut dir = None;
+    let mut install = None;
+    let mut bundle = None;
+    let mut detached = false;
+    let mut staging = false;
+    let mut port = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().ok_or_else(|| error("invalid option"))?;
+        let next = |args: &mut I::IntoIter| -> io::Result<OsString> {
+            args.next().ok_or_else(|| error("missing option value"))
+        };
+        match flag {
+            #[cfg(windows)]
+            "--background-run" if action.is_none() => action = Some("--run".to_owned()),
+            "--state-dir" | "--skill-dir" if dir.is_none() => {
+                let p = PathBuf::from(next(&mut args)?);
+                dir = Some(if flag == "--skill-dir" {
+                    p.join("daemon")
+                } else {
+                    p
+                })
+            }
+            "--install-dir" if install.is_none() => install = Some(PathBuf::from(next(&mut args)?)),
+            "--bundle" if bundle.is_none() => bundle = Some(PathBuf::from(next(&mut args)?)),
+            "--port" if port.is_none() => {
+                let raw = next(&mut args)?;
+                let parsed = raw
+                    .to_str()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .ok_or_else(|| error("invalid --port value"))?;
+                port = Some(parsed);
+            }
+            "--no-task" => detached = true,
+            "--staging" if !staging => staging = true,
+            "--json" => {}
+            "--run"
+            | "--start"
+            | "--stop"
+            | "--status"
+            | "--install-service"
+            | "--apply-update"
+            | "--recover-update"
+            | "--reset-update-rollbacks"
+                if action.is_none() =>
+            {
+                action = Some(flag.to_owned())
+            }
+            _ => return Err(error("unknown or duplicate option")),
+        }
+    }
+    let action = action.ok_or_else(|| error("specify a daemon action"))?;
+    let update_action = matches!(
+        action.as_str(),
+        "--apply-update" | "--recover-update" | "--reset-update-rollbacks"
+    );
+    if detached && action != "--start"
+        || bundle.is_some() && action != "--apply-update"
+        || install.is_some() && !update_action
+        || staging && update_action
+        || port.is_some() && action != "--run"
+    {
+        return Err(error("option does not apply to this action"));
+    }
+    Ok(CliArgs {
+        action,
+        dir,
+        install,
+        bundle,
+        detached,
+        staging,
+        port,
+    })
+}
+
+fn resolve_state_dir_with(
+    explicit_dir: Option<PathBuf>,
+    staging: bool,
+    default_fn: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    match explicit_dir {
+        Some(p) => Ok(p),
+        None => {
+            let base = default_fn()?;
+            if staging {
+                Ok(base.join(runtime::STAGING_STATE_SUBDIR))
+            } else {
+                Ok(base)
+            }
+        }
+    }
+}
+
+fn execute() -> io::Result<Value> {
+    let cli = parse_args(env::args_os().skip(1))?;
+    let update_action = matches!(
+        cli.action.as_str(),
+        "--apply-update" | "--recover-update" | "--reset-update-rollbacks"
+    );
+    if update_action {
+        let root = cli.install.ok_or_else(|| error("missing --install-dir"))?;
+        if cli.action == "--recover-update" {
+            return Ok(json!({"ok":true,"recovered":updater::recover(&root)?}));
+        }
+        if cli.action == "--reset-update-rollbacks" {
+            updater::reset_rollbacks(&root)?;
+            return Ok(json!({"ok":true,"state":updater::state(&root)?}));
+        }
+        let b = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
+        return Ok(json!({"ok":true,"applied":updater::apply(&root,&b,health)?}));
+    }
+    let dir = resolve_state_dir_with(cli.dir, cli.staging, default_dir)?;
+    let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
+    match cli.action.as_str() {
+        "--run" => {
+            runtime::install_signals()?;
+            if runtime::run_configured(
+                &dir,
+                Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
+                cli.staging,
+                cli.port,
+            )? == runtime::RunOutcome::AlreadyRunning
+            {
+                return Ok(json!({"ok":true,"action":"run","already_running":true}));
+            }
+        }
+        "--start" => {
+            return Ok(serde_json::to_value(service::start(
+                &dir,
+                &env::current_exe()?,
+                cli.detached,
+                cli.staging,
+                wait,
+            ))?);
+        }
+        "--status" => {
+            return Ok(match live_status(&dir) {
+                Ok(s) => json!({"ok":true,"action":"status","daemon":{"running":true},"status":s}),
+                Err(e) => {
+                    json!({"ok":false,"action":"status","daemon":{"running":false},"error":e.to_string()})
+                }
+            });
+        }
+        "--stop" => {
+            service::stop(&dir, wait)?;
+            return Ok(json!({"ok":true,"action":"stop","daemon":{"running":false}}));
+        }
+        "--install-service" => service::install(&dir, &env::current_exe()?)?,
+        _ => unreachable!(),
+    }
+    Ok(json!({"ok":true,"action":cli.action.trim_start_matches("--")}))
+}
+fn main() -> ExitCode {
+    #[cfg(windows)]
+    attach_foreground_console();
+    let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
+    println!("{value}");
+    ExitCode::from(exit_code(&value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_distinguishes_already_running_from_success_and_failure() {
+        assert_eq!(exit_code(&json!({"ok":true,"action":"run"})), 0);
+        assert_eq!(
+            exit_code(&json!({"ok":true,"action":"run","already_running":true})),
+            runtime::EXIT_ALREADY_RUNNING
+        );
+        assert_eq!(exit_code(&json!({"ok":false,"error":"x"})), 1);
+        assert_eq!(exit_code(&json!({"ok":false,"already_running":true})), 1);
+    }
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn staging_flag_resolves_isolated_state_dir_and_never_collides_with_production() {
+        let cli = parse_args(os_args(&["--run", "--staging"])).unwrap();
+        assert!(cli.staging);
+        assert_eq!(cli.port, None);
+        assert_eq!(cli.dir, None);
+
+        let prod_base = PathBuf::from("/example/skills/usage-ledger/daemon");
+        let prod_dir =
+            resolve_state_dir_with(None, false, || Ok(prod_base.clone())).unwrap();
+        let staging_dir =
+            resolve_state_dir_with(cli.dir, cli.staging, || Ok(prod_base.clone())).unwrap();
+
+        assert_eq!(prod_dir, prod_base);
+        assert_eq!(staging_dir, prod_base.join(runtime::STAGING_STATE_SUBDIR));
+        assert_ne!(staging_dir, prod_dir);
+    }
+
+    #[test]
+    fn staging_flag_respects_explicit_state_dir_and_port_overrides() {
+        const EXPLICIT_PORT: u16 = 40123;
+        let explicit_path = PathBuf::from("/custom/staging-state");
+        let cli = parse_args(os_args(&[
+            "--run",
+            "--staging",
+            "--state-dir",
+            "/custom/staging-state",
+            "--port",
+            "40123",
+        ]))
+        .unwrap();
+
+        assert!(cli.staging);
+        assert_eq!(cli.port, Some(EXPLICIT_PORT));
+        let resolved =
+            resolve_state_dir_with(cli.dir, cli.staging, || unreachable!("should not use default"))
+                .unwrap();
+        assert_eq!(resolved, explicit_path);
+    }
+
+    #[test]
+    fn staging_and_port_flags_reject_invalid_combinations() {
+        assert!(parse_args(os_args(&["--run", "--staging", "--staging"])).is_err());
+        assert!(parse_args(os_args(&["--apply-update", "--staging", "--install-dir", "x", "--bundle", "y"])).is_err());
+        assert!(parse_args(os_args(&["--status", "--port", "39280"])).is_err());
+        assert!(parse_args(os_args(&["--run", "--port", "not-a-port"])).is_err());
+    }
+}

@@ -1,0 +1,211 @@
+//! Canonical credential detection shared by the CLI provider registry and the
+//! daemon's loopback read API. One denylist, one raw-secret pattern set.
+use regex::Regex;
+use std::sync::LazyLock;
+
+/// Replacement for a string value that carries credential material.
+pub const REDACTED: &str = "<redacted>";
+
+static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"(?:^|[^A-Za-z0-9_])sk-(?:ant-|proj-|or-v1-|svcacct-|admin-)?[A-Za-z0-9_-]{12,}",
+        r"(?:^|[^A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}",
+        r"(?:^|[^A-Za-z0-9_])GOCSPX-[A-Za-z0-9_-]{16,}",
+        r"(?:^|[^A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?:$|[^A-Za-z0-9_])",
+        r"(?:^|[^A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+        r"(?:^|[^A-Za-z0-9_])xox[abprs]-[A-Za-z0-9-]{10,}",
+        r"(?:^|[^A-Za-z0-9_])(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{16,})",
+        r"(?:^|[^A-Za-z0-9_])(?:hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}|xai-[A-Za-z0-9]{16,}|r8_[A-Za-z0-9]{16,}|csk-[A-Za-z0-9]{16,})",
+        r"(?:^|[^A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}",
+        &["-----BEGIN ", "[A-Z0-9 ]*PRIVATE ", "KEY-----"].concat(),
+        r"(?i)^\s*(?:bearer|basic)\s+\S+",
+        r"(?:^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{1,127}=\S+",
+        r"(?i)(?:^|[^A-Za-z0-9])(?:(?:api[_-]?)?key|secret(?:[_-]?key)?|token|password|passwd|private[_-]?key|authorization)[ \t]*=[ \t]*\S+",
+    ]
+    .iter()
+    .map(|re| Regex::new(re).unwrap())
+    .collect()
+});
+
+// Prefix-only shapes, applied when a field must hold an env-var name, not a value.
+static ENV_FIELD_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"^(?:sk|rk)[-_][A-Za-z0-9_-]{3,}",
+        r"^AIza[0-9A-Za-z_-]{4,}",
+        r"^GOCSPX-[A-Za-z0-9_-]{4,}",
+        r"^(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{4,}",
+        r"^xox[abprs]-[A-Za-z0-9-]{4,}",
+        r"^(?:hf_|gsk_|r8_|whsec_)[A-Za-z0-9_-]{4,}",
+        r"^(?:pplx-|xai-|csk-)[A-Za-z0-9_-]{4,}",
+        r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+    ]
+    .iter()
+    .map(|re| Regex::new(re).unwrap())
+    .collect()
+});
+
+// `scheme://userinfo@` with any userinfo (a token as user name counts).
+static URL_USERINFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#@]+@").unwrap());
+
+/// Exact field names (after [`normalize_field`]) that hold credentials.
+const FORBIDDEN_FIELDS: [&str; 14] = [
+    "key",
+    "apikey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "privatekey",
+    "credential",
+    "credentials",
+    "authorization",
+    "headers",
+    "cookie",
+    "cookies",
+    "bearer",
+];
+/// Normalized suffixes that mark a credential field, e.g. `x-api-key`,
+/// `accessToken`, `clientSecret`, `proxy_authorization`, `set-cookie`.
+const FORBIDDEN_SUFFIXES: [&str; 10] = [
+    "apikey",
+    "token",
+    "secret",
+    "secretkey",
+    "password",
+    "passwd",
+    "privatekey",
+    "credentials",
+    "authorization",
+    "cookie",
+];
+
+/// ASCII-lowercase alphanumerics only, so `x-api-key`, `X_API_KEY` and `xApiKey`
+/// all normalize to `xapikey`.
+fn normalize_field(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// True when an object key names credential material in any casing or separator
+/// style. `api_key_env` and `api_key_present` are not credential fields.
+pub fn is_forbidden_secret_field(key: &str) -> bool {
+    let norm = normalize_field(key);
+    FORBIDDEN_FIELDS.contains(&norm.as_str())
+        || FORBIDDEN_SUFFIXES.iter().any(|s| norm.ends_with(s))
+}
+
+/// True when `value` contains a known token shape, a bearer/basic credential, a
+/// PEM private key, or a `NAME=value` / `key=value` assignment. `strict_env_field`
+/// also rejects any `=` and short token prefixes, for fields that must hold an
+/// environment variable name.
+pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
+    if RAW_SECRETS.iter().any(|r| r.is_match(value)) {
+        return true;
+    }
+    if strict_env_field {
+        let trimmed = value.trim();
+        return trimmed.contains('=') || ENV_FIELD_SECRETS.iter().any(|r| r.is_match(trimmed));
+    }
+    false
+}
+
+/// True when `value` contains a URL with userinfo (`scheme://user:pass@host`).
+pub fn has_url_credentials(value: &str) -> bool {
+    URL_USERINFO.is_match(value)
+}
+
+/// Replace URL userinfo with [`REDACTED`], keeping scheme and host.
+pub fn strip_url_credentials(value: &str) -> String {
+    URL_USERINFO
+        .replace_all(value, format!("${{1}}{REDACTED}@").as_str())
+        .into_owned()
+}
+
+/// Redact a string value for serving: raw secrets become [`REDACTED`], URL
+/// credentials lose their userinfo, and anything else is returned unchanged.
+pub fn redact_string(value: &str) -> String {
+    if looks_like_raw_secret(value, false) {
+        REDACTED.to_owned()
+    } else if has_url_credentials(value) {
+        strip_url_credentials(value)
+    } else {
+        value.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_fields_cover_separators_and_case() {
+        for key in [
+            "api_key",
+            "API-KEY",
+            "apiKey",
+            "x-api-key",
+            "X_Api_Key",
+            "accessToken",
+            "access_token",
+            "refresh-token",
+            "clientSecret",
+            "client_secret",
+            "headers",
+            "Headers",
+            "Authorization",
+            "proxy-authorization",
+            "set-cookie",
+            "github_token",
+            "private_key",
+            "privateKey",
+            "password",
+            "db_password",
+            "credentials",
+            "token",
+            "key",
+            "secret",
+            "bearer",
+        ] {
+            assert!(is_forbidden_secret_field(key), "{key}");
+        }
+        for key in [
+            "api_key_env",
+            "api_key_present",
+            "base_url",
+            "display_name",
+            "models",
+            "max_tokens",
+            "weekly_pct",
+            "keep",
+            "enabled",
+            "auth_mode",
+        ] {
+            assert!(!is_forbidden_secret_field(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn raw_secret_and_url_credentials_are_detected() {
+        let sk = ["sk", "-ant-", "abcdefghijklmnop"].concat();
+        assert!(looks_like_raw_secret(&sk, false));
+        assert!(looks_like_raw_secret("Bearer abc", false));
+        assert!(looks_like_raw_secret("OPENAI_API_KEY=abc", false));
+        assert!(!looks_like_raw_secret("weekly over even pace", false));
+        assert!(looks_like_raw_secret("sk-x1y", true));
+        assert!(!looks_like_raw_secret("OPENAI_API_KEY", true));
+
+        assert!(has_url_credentials("https://user:pass@host.example/x"));
+        assert!(has_url_credentials("see redis://tok@127.0.0.1:6379"));
+        assert!(!has_url_credentials("https://host.example/a@b"));
+        assert!(!has_url_credentials("ops@example.com"));
+        assert_eq!(
+            strip_url_credentials("https://user:pass@host.example/x"),
+            "https://<redacted>@host.example/x"
+        );
+        assert_eq!(redact_string(&sk), REDACTED);
+        assert_eq!(redact_string("plain"), "plain");
+    }
+}

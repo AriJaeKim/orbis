@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plain words, short sentences. Nothing here describes the PC's state (docs/REMOTE.md: the phone shows no PC
+     status). -->
+<resources>
+    <string name="app_name">FW</string>
+    <string name="usage_title">Usage at a glance</string>
+    <string name="usage_offline">No usage source is connected. Readings are unavailable.</string>
+    <string name="usage_claude_unknown">Claude\nUsage: unknown · Reset: unknown</string>
+    <string name="usage_codex_unknown">Codex\nUsage: unknown · Reset: unknown</string>
+    <string name="usage_shared_note">Agents may share an account allowance. Account relationships are unknown;
+        totals are not combined.</string>
+    <string name="usage_example_title">Example only — not your readings</string>
+
+    <string name="remote">Remote into desktop</string>
+    <string name="tailscale_first">Turn on Tailscale on this phone first.</string>
+    <string name="need_link">First, set your PC\'s link.</string>
+    <string name="fallback">Open Windows App and tap your PC.</string>
+    <string name="fallback_handed_off">If Windows App didn\'t open your PC, open Windows App and tap your PC
+        there.</string>
+    <string name="open_windows_app">Open Windows App</string>
+    <string name="get_windows_app">Get Windows App</string>
+    <string name="no_store">Install Windows App from Google Play.</string>
+    <string name="change_link">Change your PC\'s link</string>
+    <string name="ask_opened">Did Windows App open your PC?</string>
+    <string name="yes">Yes</string>
+    <string name="no">No</string>
+    <string name="answer_save_failed">Your answer could not be saved. Try again.</string>
+    <string name="check_failed_tap">This app\'s link check does not work on this phone, so your link was not sent.
+        Rebuild the app from the Fleet Watch source.</string>
+    <string name="self_test_failed">This app\'s link check failed its self-test on this phone (%1$d of %2$d
+        checks). The button still works. Rebuild the app from the Fleet Watch source.</string>
+    <string name="about">Fleet Watch phone app. Link rules %1$d.</string>
+    <string name="how_to">How to set up: read docs/REMOTE.md in the claude-usage-watch folder on your PC.</string>
+
+    <string name="set_link_title">Your PC\'s link</string>
+    <string name="set_link_help">Type your PC\'s full Tailscale name. It ends in .ts.net. Or type its Tailscale
+        address. It starts with 100. You can also paste a full rdp:// link.</string>
+    <string name="set_link_private">The link stays on this phone. Fleet Watch never sends or backs it up. A tap hands it
+        to Windows App only.</string>
+    <string name="set_link_hint">mypc.tail1234.ts.net</string>
+    <string name="save">Save</string>
+    <string name="remove">Remove the link</string>
+    <string name="saved">Link saved.</string>
+    <string name="removed">The link is removed.</string>
+    <string name="not_saved">Not saved: %1$s.</string>
+    <string name="save_failed">The link could not be saved. Try again.</string>
+    <string name="remove_failed">The link could not be removed. Try again.</string>
+    <string name="check_failed_save">Not saved: this app\'s link check does not work on this phone. Rebuild the
+        app from the Fleet Watch source.</string>
+    <string name="saved_link_refused">Your saved link does not pass the check: %1$s. Set it again.</string>
+    <string name="phone_sample_warning">Synthetic preview. These are fixed examples, not your readings.</string>
+    <string name="phone_style_basic">Sample style: Basic</string>
+    <string name="phone_style_forest">Sample style: Forest</string>
+    <string name="phone_current_sample">Current synthetic example. Account identity is unverified.</string>
+    <string name="phone_unknown_sample">Numbers unavailable: sample evidence is missing, expired or invalid.</string>
+    <string name="phone_reset_unknown">Reset unknown</string>
+    <string name="phone_reset_sample">Synthetic reset supplied; no account reset is verified.</string>
+    <string name="phone_expiry_sample">Sample clock is manual. Values expire at the next reset or 60 seconds,
+        whichever comes first. This example resets after 30 seconds.</string>
+    <string name="phone_expired_sample">Sample invalidated. Numbers stay hidden until you load a new sample.</string>
+    <string name="phone_sample_load">Load new current sample</string>
+    <string name="phone_sample_expire">Advance sample to expiry</string>
+    <string name="phone_sample_disconnect">Simulate sample disconnect</string>
+    <string name="phone_sample_rollback">Simulate clock rollback</string>
+    <string name="phone_sample_unknown">Load missing-data sample</string>
+</resources>

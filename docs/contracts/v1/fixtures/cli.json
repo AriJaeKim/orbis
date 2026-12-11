@@ -1,0 +1,93 @@
+{
+  "dashboard_partial_window": {
+    "operation": "status",
+    "files": {"daemon/status.json": {"fixture": "status"}},
+    "stdout": [
+      {
+        "schema": 1,
+        "demo": false,
+        "now": "2026-11-20T06:25:00+00:00",
+        "watcher": "running",
+        "snapshot_age_s": 30,
+        "snapshot_text": "Watcher snapshot updated 30 s ago",
+        "advice": "Watcher alert level: Plenty left.",
+        "meters": [
+          {
+            "name": "Codex",
+            "source": "codex",
+            "five_hour": null,
+            "week": 40,
+            "resets_at": null,
+            "as_of": "2026-11-20T06:24:00+00:00",
+            "live": true,
+            "note": ""
+          }
+        ],
+        "level": "OK",
+        "pace_line": "PACE | sample reading",
+        "session_window": null,
+        "reset": "2026-11-23T06:25:00+00:00",
+        "error": null,
+        "weekly_pct": 40,
+        "weekly_elapsed_pct": 57.1,
+        "weekly_left_m": 60,
+        "session_pct": null,
+        "session_left_m": 48,
+        "session_budget_m": 48
+      }
+    ]
+  },
+  "dashboard_missing": {
+    "operation": "status",
+    "stdout": [
+      {
+        "schema": 1,
+        "demo": false,
+        "now": "2026-11-20T06:25:00+00:00",
+        "watcher": "unknown",
+        "snapshot_age_s": null,
+        "snapshot_text": "Watcher snapshot time unknown",
+        "advice": "Waiting for the watcher...",
+        "meters": [],
+        "level": null,
+        "pace_line": null,
+        "session_window": null,
+        "reset": null,
+        "error": null,
+        "weekly_pct": null,
+        "weekly_elapsed_pct": null,
+        "weekly_left_m": null,
+        "session_pct": null,
+        "session_left_m": null,
+        "session_budget_m": null
+      }
+    ]
+  },
+  "dashboard_corrupt": {
+    "operation": "status",
+    "files": {"daemon/status.json": {"raw": "{broken"}},
+    "stdout": [
+      {
+        "schema": 1,
+        "demo": false,
+        "now": "2026-11-20T06:25:00+00:00",
+        "watcher": "unknown",
+        "snapshot_age_s": null,
+        "snapshot_text": "Watcher snapshot time unknown",
+        "advice": "Waiting for the watcher...",
+        "meters": [],
+        "level": null,
+        "pace_line": null,
+        "session_window": null,
+        "reset": null,
+        "error": null,
+        "weekly_pct": null,
+        "weekly_elapsed_pct": null,
+        "weekly_left_m": null,
+        "session_pct": null,
+        "session_left_m": null,
+        "session_budget_m": null
+      }
+    ]
+  }
+}

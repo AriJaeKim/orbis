@@ -1,0 +1,32 @@
+[package]
+name = "fw-daemon"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.89"
+
+[dependencies]
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
+curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+fw-core = { path = "../fw-core" }
+fw-meters = { path = "../fw-meters" }
+getrandom = "=0.3.4"
+hex.workspace = true
+jiff = { version = "=1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
+semver = "=1.0.28"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_IO", "Win32_Security"] }
+
+[dev-dependencies]
+fw-hooks = { path = "../fw-hooks" }

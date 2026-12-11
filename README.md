@@ -1,0 +1,123 @@
+<p align="center">
+  <img src="docs/assets/fleet-watch-logo.png" alt="Orbis logo" width="160">
+</p>
+
+<h1 align="center">Orbis</h1>
+
+<p align="center">
+  <b>Local-first, open-source control center for running AI coding agents.</b><br>
+  Run Claude, Codex, Gemini, Colab, and local LLMs from one place — with live quota pacing, a Rust daemon, a Tauri desktop app, and a private mobile web UI.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/v0.1.0-native%20Rust-orange?logo=rust" alt="v0.1.0 native Rust"><br>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/sponsors/AriJaeKim"><img src="https://img.shields.io/badge/Sponsor-AriJaeKim-ea4aaa?logo=githubsponsors" alt="Support / Donate on GitHub Sponsors"></a>
+</p>
+
+<p align="center">
+  <a href="#see-orbis-in-action">Demo &amp; screenshots</a> ·
+  <a href="#set-up-orbis---fleet-watch-with-any-ai-assistant-copy--paste-prompt">AI setup prompt</a> ·
+  <a href="#launch-the-local-gui">Local GUI</a> ·
+  <a href="#quick-setup-5-minutes">Quick setup</a> ·
+  <a href="#core-concepts">Core concepts</a> ·
+  <a href="#how-the-pieces-fit">Architecture</a> ·
+  <a href="#package-footprints-and-ram">Footprints &amp; RAM</a> ·
+  <a href="#collaborator-testing-guide">Testing guide</a> ·
+  <a href="#repository-map">Repository map</a> ·
+  <a href="#reference">Reference</a> ·
+  <a href="THANKS.md">Thanks</a> ·
+  <a href="https://github.com/sponsors/AriJaeKim">Support / Donate</a>
+</p>
+
+If you run more than one AI coding tool, you end up juggling tabs, burning through weekly limits by Tuesday, and losing track of what your agents are actually doing. Orbis puts all of it in one local tool you own:
+
+> **Why I built this:** I wanted something that used all the techniques everyone's talking about all in one application. This has been my little passion project for the past 2 months as I deep dived into more complex AI topics, and got frustrated at the tools out there having so much telemetry and costs. For this, I wanted you to host this on anything to orchestrate anywhere and be something that works for anyone. I also wanted to reframe how we're prompting, but that's more of an uphill battle.
+
+- **Native Rust runtime.** Run the daemon, CLI, hooks, and MCP tools locally. The Tauri desktop app reads live status or saved snapshots.
+- **Usage and pacing.** Track configured provider meters, reset windows, and available headroom. Missing readings stay unknown.
+- **Mobile over Tailscale.** The private web UI brings usage, threads, queues, and devices to your phone. The v0.1.0 mobile release scope includes Main Console, Subs, the First-Glance Agents sheet, long-press thread actions, and T3-style microphone and attachment controls.
+- **Task routing and schedules.** Choose a provider or configure task-aligned Auto-mode routing. The release scope includes quota-aware cloud fallback for scheduled tasks, plus optional Colab and local LLM offload.
+- **Android companion.** The Android release scope includes native Bubbles API support on compatible devices where bubbles are enabled.
+
+## See Orbis in Action
+
+*All screenshots and walkthrough captures below use Orbis's built-in synthetic demo telemetry.*
+
+![Orbis walkthrough demo switching across Overview, Timeline, Orbit topology, experience modes, and the Alabaster light theme](docs/media/orbis-demo.gif)
+
+| Dark theme — Overview & provider meters | Light theme — Alabaster |
+| --- | --- |
+| ![Orbis desktop overview in dark theme showing live telemetry and Claude and Codex provider meters](docs/media/orbis-desktop-dark.png) | ![Orbis desktop overview in Alabaster light theme showing live telemetry and provider meters](docs/media/orbis-desktop-light.png) |
+
+| Orbit topology visualizer | Mobile web UI (390×844) |
+| --- | --- |
+| ![Orbis Orbit topology visualizer inspecting the Weekly pacing node and connected provider meters](docs/media/orbis-orbit-visualizer.png) | ![Orbis mobile web UI showing live telemetry, Claude weekly meter, and bottom navigation](docs/media/orbis-mobile.png) |
+
+## Set Up Orbis With Any AI Assistant (Copy & Paste Prompt)
+
+> Build or install Orbis for my platform using docs/SETUP.md. Show me the chosen artifact and its checksum or the source build command. Ask before enabling persistent startup, MCP, hooks, or changing client settings. Show the daemon status and explain any missing readings.
+
+## Launch the Local GUI
+
+Install the Tauri desktop package for your platform, or build the app from its source directory. [Desktop instructions](desktop/README.md)
+
+## Quick setup (5 minutes)
+
+Download a platform archive and verify its checksum, or build the binaries from the repository root.
+
+```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml --workspace
+```
+
+Run `fw-daemon --run` in one terminal. In another, run `fw-daemon --status --json` and `fleet-watch doctor --json`. [Setup and service options](docs/SETUP.md)
+
+## Core concepts
+
+Orbis reads provider usage and reset times from configured sources. A missing reading stays unknown. Its local daemon serves the desktop and mobile clients. Hooks and MCP connect supported agent clients to the installation.
+
+## How the pieces fit
+
+| Component | Role |
+| --- | --- |
+| `fw-daemon` | Collects state and serves the local API |
+| `fleet-watch` | Inspects health, usage, licenses and diagnostics from the terminal |
+| `fw-hook-shim` | Handles configured agent hooks |
+| `fw-mcp` | Exposes Orbis tools over MCP |
+| Tauri desktop | Presents dashboards, license details, diagnostics and update status |
+
+## Package footprints and RAM
+
+Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release profiles (`headless`, `barebones`, `essential`, `full`). Core archive binaries (`fw-daemon` 8.27 MB, `fleet-watch` CLI 2.49 MB, `fw-mcp` 3.45 MB, `fw-hook-shim` 2.37 MB) are what `tools/release.py` packages in the release zip; UI/mobile/desktop packages and runtime data are installed or generated separately.
+
+| Profile | Core archive binaries (in zip) | Separately installed / optional add-ons | Core archive size | Total with add-ons | Live RAM | Recommended min RAM |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Headless Server** (`headless`) | `fw-daemon` (8.27 MB) + `fleet-watch` CLI (2.49 MB) + `fw-mcp` (3.45 MB) | None (headless service unit via systemd / Task Scheduler / launchd) | 14.2 MB uncompressed (8.27 + 2.49 + 3.45 = 14.21 MB; ~5.5 MB zip) | 14.2 MB | ~38-45 MB live RSS RAM | 128 MB |
+| **Barebones** (`barebones`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + pacing/burn gates + Auto router & fallback chain | 16.6 MB uncompressed (14.21 + 2.37 = 16.58 MB; ~6.4 MB zip) | 19.9 MB (16.58 + 3.34 = 19.92 MB) | ~40-60 MB daemon RSS RAM | 256 MB |
+| **Pared Down (Essential)** (`essential`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + Android APK (0.12 MB) + safety/guard hooks + local SQLite repo RAG index + Coach Loop + starter 24/7 loops & skills | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 20.0 MB (20.04 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS RAM | 256-512 MB |
+| **Full** (`full`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Essential add-ons + Desktop Tauri app (3.45 MB) + Orbis topology + 2D grid + Theme Studio + all 24/7 loops + sanitized presets (zero secrets or personal paths) | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 23.5 MB (23.49 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS + ~120-220 MB while Desktop WebView2 window is open | 512 MB (optional local LLMs like Bonsai/Qwen separate) |
+
+See [Setup and service options](docs/SETUP.md#package-footprints-and-ram) for profile selection notes.
+
+## Collaborator testing guide
+
+From a clean checkout, run `python -I -B -X utf8 tools/verify.py --suite core`. This runs the locked Rust workspace, the documentation link checker and product tests. [Contributing](CONTRIBUTING.md)
+
+## Repository map
+
+- [Rust workspace](rust/) and [desktop app](desktop/)
+- [Android companion](android/README.md), [Android Orbis app](android/fw-app/) and [iOS source](ios/)
+- [Examples](examples/) and [wire contracts](docs/contracts/v1/)
+- [Release workflow](.github/workflows/release.yml) and [CI checks](.github/workflows/ci.yml)
+
+## Reference
+
+[Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/fleet-watch/releases)
+
+## License & Thanks
+
+Orbis is open-source software licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for third-party notices and [Special Thanks](THANKS.md) for the people and projects behind Orbis.
+
+Special thanks to **hackcasual**, **My Wife**, and **Chris Dawson**
+
+If Orbis saves you quota or time, you can support development via [GitHub Sponsors](https://github.com/sponsors/AriJaeKim).

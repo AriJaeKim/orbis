@@ -1,0 +1,12 @@
+exit=1
+--stdout--
+{
+  "available": false,
+  "error": "skill_dir_missing",
+  "lines": [],
+  "now": "2026-12-04T17:00:00+00:00",
+  "ok": false,
+  "providers": [],
+  "schema_version": 1
+}
+--stderr--

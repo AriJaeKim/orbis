@@ -1,0 +1,159 @@
+/* Settings layout system.
+ *
+ * Shared rhythm for every Settings view (Safety, Fleet, Updates, Auto-Mode Task Routing):
+ *   16px cards, 12px rows and inputs, 999px pills and toggles, controls right-aligned in rows.
+ * Colors come only from the live theme tokens (--panel, --panel-2, --line, --text, --muted, --accent, ...), which
+ * Theme Studio rewrites for Dark and Light, so contrast follows the active theme.
+ * Layout collapses to a single column below the 720px desktop minimum.
+ */
+
+:root {
+  --fw-set-radius-card: 16px;
+  --fw-set-radius-row: 12px;
+  --fw-set-radius-pill: 999px;
+  --fw-set-gap-section: 24px;
+  --fw-set-gap-card: 16px;
+  --fw-set-gap-row: 16px;
+  --fw-set-pad-card: 18px 20px;
+  --fw-set-control-min: 36px;
+}
+
+/* Page + group structure */
+.fw-settings { display: flex; flex-direction: column; gap: var(--fw-set-gap-section); min-width: 0; }
+.fw-settings-group { display: flex; flex-direction: column; gap: var(--fw-set-gap-card); min-width: 0; }
+.fw-settings-group-head { display: flex; flex-direction: column; gap: 2px; padding: 0 4px; }
+.fw-settings-group-title { margin: 0; font-size: 12px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.fw-settings-group-desc { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+/* Cards */
+.fw-settings .card,
+.fw-settings .fw-collapsible,
+.fw-settings .license-card,
+.fw-settings .op-control-card { border-radius: var(--fw-set-radius-card); padding: var(--fw-set-pad-card); min-width: 0; }
+.fw-settings .fw-collapsible.is-minimized { padding-top: 12px; padding-bottom: 12px; }
+.fw-settings .card-head { margin-bottom: 12px; flex-wrap: wrap; }
+.fw-settings .card-head h2,
+.fw-settings .fw-card-title { font-size: 15px; font-weight: 650; color: var(--text); }
+.fw-settings .head { margin-bottom: 16px; }
+.fw-settings .head .muted { max-width: 70ch; }
+
+/* Setting rows: label + description on the left, control right-aligned */
+.fw-setting-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.fw-setting-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--fw-set-gap-row); row-gap: 8px; padding: 12px 0; border-top: 1px solid var(--line); min-width: 0; }
+.fw-setting-row:first-child { border-top: 0; padding-top: 0; }
+.fw-setting-row:last-child { padding-bottom: 0; }
+.fw-setting-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fw-setting-label { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.fw-setting-desc { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.fw-setting-control { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; max-width: 100%; }
+.fw-setting-row-wide { grid-template-columns: minmax(0, 1fr); }
+.fw-setting-row-wide .fw-setting-control { justify-content: stretch; }
+.fw-setting-row-wide .fw-setting-control > * { flex: 1 1 auto; min-width: 0; }
+
+/* Inputs, selects, textareas */
+.fw-settings input[type="text"],
+.fw-settings input:not([type]),
+.fw-settings select,
+.fw-settings textarea,
+.auto-task-routing input[type="text"],
+.auto-task-routing input:not([type]),
+.auto-task-routing select,
+.auto-task-routing textarea {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: var(--fw-set-radius-row);
+  padding: 8px 12px; min-height: var(--fw-set-control-min); font: inherit; min-width: 0; max-width: 100%;
+}
+.fw-settings input[type="text"],
+.fw-settings input:not([type]),
+.fw-settings textarea,
+.auto-task-routing input[type="text"],
+.auto-task-routing input:not([type]),
+.auto-task-routing textarea { width: 100%; }
+.fw-settings textarea,
+.auto-task-routing textarea { resize: vertical; line-height: 1.45; }
+.fw-settings input::placeholder,
+.auto-task-routing input::placeholder,
+.fw-settings textarea::placeholder { color: var(--muted); opacity: 1; }
+.fw-settings input:hover:not(:disabled),
+.fw-settings select:hover:not(:disabled),
+.fw-settings textarea:hover:not(:disabled),
+.auto-task-routing input:hover:not(:disabled),
+.auto-task-routing select:hover:not(:disabled),
+.auto-task-routing textarea:hover:not(:disabled) { border-color: var(--muted); }
+.fw-settings input:disabled, .fw-settings select:disabled, .fw-settings textarea:disabled,
+.auto-task-routing input:disabled, .auto-task-routing select:disabled, .auto-task-routing textarea:disabled { opacity: 0.6; }
+
+/* Field = stacked label over control */
+.fw-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.fw-field-label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+
+/* Buttons */
+.fw-settings .btn,
+.auto-task-routing .btn { border-radius: var(--fw-set-radius-row); min-height: var(--fw-set-control-min); color: var(--text); }
+.fw-settings .btn.primary,
+.auto-task-routing .btn.primary { margin-top: 0; color: var(--accent-ink); }
+.fw-btn-danger { color: var(--bad); border-color: var(--bad-line); }
+.fw-btn-danger:hover:not(:disabled) { border-color: var(--bad); }
+.fw-settings-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; margin-top: 16px; }
+.fw-settings-actions .fw-settings-actions-lead { margin-right: auto; }
+
+/* Result areas under a form (update check output, errors) */
+.fw-result-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.fw-result-block { margin-top: 12px; }
+.fw-check-card { margin-top: 16px; }
+
+/* Toggle: a 999px pill switch drawn over a native checkbox (keeps checkbox semantics and label wiring) */
+.fw-toggle { appearance: none; -webkit-appearance: none; position: relative; flex-shrink: 0; width: 40px; height: 24px; margin: 0; padding: 0; border-radius: var(--fw-set-radius-pill); background: var(--panel-2); border: 1px solid var(--line-strong, var(--line)); cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease; }
+.fw-toggle::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: var(--fw-set-radius-pill); background: var(--muted); transition: transform 120ms ease, background-color 120ms ease; }
+.fw-toggle:checked { background: var(--accent); border-color: var(--accent); }
+.fw-toggle:checked::after { background: var(--accent-ink); transform: translateX(16px); }
+.fw-toggle:disabled { opacity: 0.6; cursor: default; }
+.fw-toggle-label { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; }
+
+/* Status text */
+.fw-inline-msg { margin: 0; font-size: 13px; color: var(--muted); }
+.fw-inline-msg.is-ok { color: var(--ok); }
+.fw-inline-msg.is-error { color: var(--bad); }
+
+/* Fact lists inside settings cards: wrap long values, never clip */
+.fw-settings .facts { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 8px 20px; }
+.fw-settings .facts dd { overflow-wrap: anywhere; min-width: 0; }
+.fw-settings .facts code { overflow-wrap: anywhere; word-break: break-all; }
+
+/* Focus ring keeps the control's own radius */
+.fw-settings input:focus-visible,
+.fw-settings select:focus-visible,
+.fw-settings textarea:focus-visible,
+.fw-settings .btn:focus-visible,
+.auto-task-routing input:focus-visible,
+.auto-task-routing select:focus-visible,
+.auto-task-routing textarea:focus-visible,
+.auto-task-routing .btn:focus-visible { border-radius: var(--fw-set-radius-row); }
+.fw-toggle:focus-visible { border-radius: var(--fw-set-radius-pill); }
+
+/* Narrow windows: stack rows, controls take the full width */
+@media (max-width: 719px) {
+  .fw-settings { gap: 20px; }
+  .fw-settings .card,
+  .fw-settings .fw-collapsible,
+  .fw-settings .license-card,
+  .fw-settings .op-control-card { padding: 14px 14px; }
+  .fw-setting-row { grid-template-columns: minmax(0, 1fr); }
+  .fw-setting-control { justify-content: flex-start; flex-wrap: wrap; }
+  .fw-setting-control select,
+  .fw-setting-control input[type="text"] { flex: 1 1 100%; }
+  .fw-settings-actions { justify-content: stretch; }
+  .fw-settings-actions .btn { flex: 1 1 100%; }
+  .fw-settings .facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .fw-settings .facts dd { margin-bottom: 8px; }
+}
+
+@media (prefers-reduced-motion: reduce) { .fw-toggle, .fw-toggle::after { transition: none; } }
+
+@media (forced-colors: active) {
+  .fw-toggle { forced-color-adjust: none; background: Canvas; border-color: CanvasText; }
+  .fw-toggle::after { background: CanvasText; }
+  .fw-toggle:checked { background: Highlight; border-color: Highlight; }
+  .fw-toggle:checked::after { background: HighlightText; }
+  .fw-settings input, .fw-settings select, .fw-settings textarea,
+  .auto-task-routing input, .auto-task-routing select, .auto-task-routing textarea { border-color: CanvasText; }
+}

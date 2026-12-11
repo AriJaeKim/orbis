@@ -1,0 +1,311 @@
+//! Read-only PreToolUse advisory for the scheduler's latest refill observation.
+
+use crate::core_compat::json::{parse_strict, JsonLimits};
+use crate::core_compat::storage::{read_bytes_bounded, MCP_MAX_BYTES};
+use crate::dispatch_gate_hook::EVENT;
+use crate::team_gate::{CONFIG_FILE, DAEMON_DIR};
+use fw_core::secrets::looks_like_raw_secret;
+use fw_core::slot_refill::{
+    plan_refills, RefillCandidate, RefillPlacement, SlotRefillPolicy, SlotSnapshot,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const STATE_FILE: &str = "slot_refill.json";
+const MAX_AGE_SECS: u64 = 60;
+const MAX_ASSIGNMENTS: usize = 8;
+const MAX_ID_BYTES: usize = 64;
+
+#[derive(Deserialize)]
+struct Observation {
+    observed_at: u64,
+    snapshot: SlotSnapshot,
+    candidates: Vec<RefillCandidate>,
+}
+
+fn read_json(root: &Path, path: &Path) -> Option<Value> {
+    let (raw, _) = read_bytes_bounded(path, Some(root), MCP_MAX_BYTES);
+    parse_strict(&raw?, JsonLimits::strict(MCP_MAX_BYTES, 128)).ok()
+}
+
+/// This module is registered only for PreToolUse. It needs no tool input.
+pub fn advisory(skill_dir: &Path) -> Option<Value> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    advisory_at(skill_dir, now)
+}
+
+fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
+    let mut config = read_json(skill_dir, &skill_dir.join(CONFIG_FILE))?;
+    let settings = config.as_object_mut()?.remove("slot_refill")?;
+    if settings.get("enabled")?.as_bool() != Some(true) {
+        return None;
+    }
+    let policy = serde_json::from_value::<SlotRefillPolicy>(settings).ok()?;
+    let observation = read_json(skill_dir, &skill_dir.join(DAEMON_DIR).join(STATE_FILE))?;
+    let observation = serde_json::from_value::<Observation>(observation).ok()?;
+    if now.checked_sub(observation.observed_at)? > MAX_AGE_SECS {
+        return None;
+    }
+    render(&policy, observation)
+}
+
+// Only public labels belong in context. Reject paths, URLs, control characters
+// and arbitrary prose, and keep the complete identifier for each displayed task.
+fn public_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_ID_BYTES
+        && label.as_bytes()[0].is_ascii_alphanumeric()
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && !looks_like_raw_secret(label, false)
+}
+
+fn render(policy: &SlotRefillPolicy, observation: Observation) -> Option<Value> {
+    let plan = plan_refills(policy, &observation.snapshot, &observation.candidates);
+    let mut context = String::new();
+    for assignment in plan
+        .assignments
+        .iter()
+        .filter(|assignment| {
+            public_label(&assignment.task_id)
+                && public_label(&assignment.pool)
+                && match &assignment.placement {
+                    RefillPlacement::Local => true,
+                    RefillPlacement::Remote { host } => public_label(host),
+                }
+        })
+        .take(MAX_ASSIGNMENTS)
+    {
+        let _ = write!(
+            context,
+            "\n- {} → {} (",
+            assignment.task_id, assignment.pool
+        );
+        match &assignment.placement {
+            RefillPlacement::Local => context.push_str("local)"),
+            RefillPlacement::Remote { host } => {
+                let _ = write!(context, "remote: {host})");
+            }
+        }
+    }
+    if context.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": EVENT,
+            "additionalContext": format!("Fleet Watch refill suggestions. Recheck admission before dispatch.{context}")
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fw_core::slot_refill::ProviderGateDecision;
+
+    fn policy() -> SlotRefillPolicy {
+        SlotRefillPolicy {
+            enabled: true,
+            burn_mode_floor: 3,
+            ..SlotRefillPolicy::default()
+        }
+    }
+
+    fn observation() -> Observation {
+        Observation {
+            observed_at: 0,
+            snapshot: SlotSnapshot {
+                active_slots_per_pool: [("writers".into(), 2)].into(),
+                active_slots_per_host: Default::default(),
+                current_ram_pct: Some(50.0),
+                active_heavy_local: 0,
+                provider_gates: [("codex".into(), ProviderGateDecision::Allow)].into(),
+                burn_mode_providers: ["codex".into()].into(),
+                active_conflict_keys: Default::default(),
+            },
+            candidates: vec![RefillCandidate {
+                task_id: "build-42".into(),
+                priority: 1,
+                required_pool: "writers".into(),
+                provider: "codex".into(),
+                is_heavy_local: false,
+                remote_eligible: false,
+                conflict_key: Some("C:/private/worktree".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn disabled_policy_is_silent() {
+        assert!(render(&SlotRefillPolicy::default(), observation()).is_none());
+    }
+
+    #[test]
+    fn below_burn_floor_emits_only_pre_tool_context() {
+        assert_eq!(
+            render(&policy(), observation()),
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": "Fleet Watch refill suggestions. Recheck admission before dispatch.\n- build-42 → writers (local)"
+                }
+            }))
+        );
+        let mut state = observation();
+        state
+            .snapshot
+            .active_slots_per_pool
+            .insert("writers".into(), 3);
+        assert!(render(&policy(), state).is_none());
+    }
+
+    #[test]
+    fn unknown_or_high_ram_is_silent() {
+        for ram in [None, Some(90.1)] {
+            let mut state = observation();
+            state.snapshot.current_ram_pct = ram;
+            assert!(render(&policy(), state).is_none());
+        }
+    }
+
+    #[test]
+    fn held_and_stepping_down_providers_are_silent() {
+        for gate in [ProviderGateDecision::Hold, ProviderGateDecision::StepDown] {
+            let mut state = observation();
+            state.snapshot.provider_gates.insert("codex".into(), gate);
+            assert!(render(&policy(), state).is_none());
+        }
+    }
+
+    #[test]
+    fn heavy_candidate_can_be_recommended_for_a_remote_host() {
+        let mut policy = policy();
+        policy.remote_hosts.insert("worker-1".into(), 1);
+        let mut state = observation();
+        state.snapshot.active_heavy_local = policy.max_heavy_local;
+        state
+            .snapshot
+            .active_slots_per_host
+            .insert("worker-1".into(), 0);
+        state.candidates[0].is_heavy_local = true;
+        state.candidates[0].remote_eligible = true;
+        let output = render(&policy, state).unwrap();
+        assert!(output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .ends_with("build-42 → writers (remote: worker-1)"));
+    }
+
+    #[test]
+    fn advisory_caps_assignments_and_omits_unsafe_labels() {
+        let mut policy = policy();
+        policy.burn_mode_floor = 20;
+        let mut state = observation();
+        state.candidates[0].task_id = "../private".into();
+        state.candidates[0].priority = 100;
+        let template = state.candidates[0].clone();
+        state.candidates.push(RefillCandidate {
+            task_id: format!("ghp_{}", "a".repeat(24)),
+            priority: 99,
+            conflict_key: None,
+            ..template.clone()
+        });
+        state
+            .candidates
+            .extend((0..10).map(|index| RefillCandidate {
+                task_id: format!("work-{index}"),
+                priority: -index,
+                conflict_key: None,
+                ..template.clone()
+            }));
+        let output = render(&policy, state).unwrap();
+        let context = output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(context.lines().count(), 1 + MAX_ASSIGNMENTS);
+        assert!(!context.contains("private"));
+        assert!(context.ends_with("work-7 → writers (local)"));
+    }
+
+    #[test]
+    fn advisory_honors_carried_observed_at_and_rejects_stale_missing_or_future() {
+        let base = std::env::temp_dir().join(format!(
+            "fw-auto-refill-age-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let daemon = base.join(DAEMON_DIR);
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::write(
+            base.join(CONFIG_FILE),
+            r#"{"slot_refill":{"enabled":true,"burn_mode_floor":3}}"#,
+        )
+        .unwrap();
+        let state_path = daemon.join(STATE_FILE);
+        let now: u64 = 1_750_000_000;
+
+        let make_doc = |observed_at: Option<Value>| {
+            let mut doc = json!({
+                "snapshot": {
+                    "active_slots_per_pool": {"writers": 2},
+                    "active_slots_per_host": {},
+                    "current_ram_pct": 50.0,
+                    "active_heavy_local": 0,
+                    "provider_gates": {"codex": "allow"},
+                    "burn_mode_providers": ["codex"],
+                    "active_conflict_keys": []
+                },
+                "candidates": [{
+                    "task_id": "build-42",
+                    "priority": 1,
+                    "required_pool": "writers",
+                    "provider": "codex",
+                    "is_heavy_local": false,
+                    "remote_eligible": false,
+                    "conflict_key": null
+                }]
+            });
+            if let Some(ts) = observed_at {
+                doc["observed_at"] = ts;
+            }
+            doc
+        };
+
+        // Fresh sample: candidate outcome preserved.
+        let sample_ts = now - 15;
+        std::fs::write(&state_path, make_doc(Some(json!(sample_ts))).to_string()).unwrap();
+        let out = advisory_at(&base, now).expect("fresh sample advises");
+        assert!(out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("build-42 → writers (local)"));
+
+        // Rewriting the same sample later does not extend its observed_at lifetime past 60s.
+        std::fs::write(&state_path, make_doc(Some(json!(sample_ts))).to_string()).unwrap();
+        assert!(advisory_at(&base, sample_ts + MAX_AGE_SECS + 1).is_none());
+
+        // Rewritten 180-second-old sample (fresh file mtime, stale observed_at): zero suggestions.
+        std::fs::write(&state_path, make_doc(Some(json!(now - 180))).to_string()).unwrap();
+        assert!(advisory_at(&base, now).is_none());
+
+        // Missing observed_at: zero suggestions.
+        std::fs::write(&state_path, make_doc(None).to_string()).unwrap();
+        assert!(advisory_at(&base, now).is_none());
+
+        // Future-skewed observed_at: zero suggestions.
+        for future in [now + 1, now + 10] {
+            std::fs::write(&state_path, make_doc(Some(json!(future))).to_string()).unwrap();
+            assert!(advisory_at(&base, now).is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

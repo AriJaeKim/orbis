@@ -1,0 +1,220 @@
+import type { RagTraceData } from "../rag-trace";
+
+export type ProviderFamily = "auto" | "claude" | "codex" | "gemini" | "antigravity" | "openrouter";
+
+export type EffortLevel = "auto" | "low" | "medium" | "high" | "xhigh";
+
+export type AutoDelegatePreset = 2 | 4 | 8 | 16 | "auto" | "unlimited";
+
+export const PROVIDER_FAMILIES: readonly { value: ProviderFamily; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "claude", label: "Claude" },
+  { value: "codex", label: "Codex" },
+  { value: "gemini", label: "Gemini" },
+  { value: "antigravity", label: "Antigravity" },
+  { value: "openrouter", label: "OpenRouter" },
+] as const;
+
+export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value: string; label: string }[]>> = {
+  auto: [{ value: "auto", label: "Auto" }],
+  claude: [
+    { value: "auto", label: "Auto" },
+    { value: "claude-opus-4-6", label: "Opus 4.6" },
+    { value: "claude-sonnet-4-6", label: "Sonnet 4.6" },
+    { value: "claude-haiku-4-5", label: "Haiku 4.5" },
+  ],
+  codex: [
+    { value: "auto", label: "Auto" },
+    { value: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
+    { value: "gpt-5.2-codex", label: "GPT-5.2 Codex" },
+  ],
+  gemini: [
+    { value: "auto", label: "Auto" },
+    { value: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
+    { value: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+  ],
+  antigravity: [
+    { value: "auto", label: "Auto" },
+    { value: "gemini-4-neon", label: "Gemini 4 Neon" },
+  ],
+  openrouter: [
+    { value: "auto", label: "Auto" },
+    { value: "openrouter/auto", label: "OpenRouter Auto" },
+  ],
+};
+
+export const EFFORT_LEVELS: readonly { value: EffortLevel; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+] as const;
+
+export type ClarifyMode = "off" | "quick" | "deep";
+
+export const CLARIFY_MODES: readonly { value: ClarifyMode; label: string }[] = [
+  { value: "off", label: "Off" },
+  { value: "quick", label: "Quick" },
+  { value: "deep", label: "Deep" },
+] as const;
+
+export const AUTO_DELEGATE_PRESETS: readonly { value: AutoDelegatePreset; label: string }[] = [
+  { value: 2, label: "2" },
+  { value: 4, label: "4" },
+  { value: 8, label: "8" },
+  { value: 16, label: "16" },
+  { value: "auto", label: "Auto" },
+  { value: "unlimited", label: "Unlimited" },
+] as const;
+
+/** Matches fw-daemon/src/phone_pwa.rs DEFAULT_MAX_ATTACHMENT_BYTES (10 MiB). */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+export interface SafeAttachment {
+  id: string;
+  filename: string;
+  sizeBytes: number;
+  mimeType?: string;
+  sha256?: string;
+}
+
+export type VoiceNodeStatus = "ready" | "listening" | "unavailable";
+
+export interface VoiceNodeState {
+  status: VoiceNodeStatus;
+  engine: string;
+  endpointLabel?: string;
+}
+
+export type ToolCallKind = "tool" | "diff" | "approval";
+
+export type ToolCallStatus =
+  | "pending_approval"
+  | "approved"
+  | "rejected"
+  | "running"
+  | "completed"
+  | "failed";
+
+export interface ToolCallCard {
+  id: string;
+  toolName: string;
+  summary: string;
+  kind: ToolCallKind;
+  status: ToolCallStatus;
+  argsPreview?: string;
+  diffLines?: readonly string[];
+  collapsed?: boolean;
+  decidedAt?: string;
+}
+
+export type ChatRole = "user" | "assistant" | "system";
+
+/**
+ * Delivery state of a user submission.
+ * - pending: sent, host has not yet accepted it (provisional).
+ * - accepted: host accepted it; later failures keep the accepted status and partial output.
+ * - rejected: host explicitly refused it before acceptance (safe to restore to the composer).
+ * - unknown: no acknowledgement either way; it may or may not have been delivered. Never auto-retried.
+ */
+export type SubmissionDelivery = "pending" | "accepted" | "rejected" | "unknown";
+
+export interface ChatMessage {
+  id: string;
+  role: ChatRole;
+  text: string;
+  createdAt: string;
+  streaming?: boolean;
+  attachments?: readonly SafeAttachment[];
+  toolCalls?: readonly ToolCallCard[];
+  /** User messages only. */
+  delivery?: SubmissionDelivery;
+  /** Host or transport reason for a rejected / unknown delivery. */
+  deliveryReason?: string;
+  /** True once a rejected submission has been restored to the composer. */
+  restored?: boolean;
+  /** Assistant messages only: the run failed after acceptance; text is the retained partial output. */
+  interrupted?: boolean;
+  /** Optional real daemon RAG retrieval trace (shown only in Engineer & Complex modes). */
+  ragTrace?: RagTraceData;
+}
+
+export interface ContextUsage {
+  /** Null when unknown; never coerced to 0. */
+  usedTokens: number | null;
+  /** Null when unknown; never coerced to 0. */
+  windowTokens: number | null;
+  compacting: boolean;
+  clearing: boolean;
+  lastHandoffSummary: string | null;
+}
+
+export interface ComposerConfig {
+  family: ProviderFamily;
+  model: string;
+  effort: EffortLevel;
+  autoDelegate: AutoDelegatePreset;
+  clarify: ClarifyMode;
+  saveToBacklog: boolean;
+}
+
+export interface LiveChatState {
+  threadId: string;
+  messages: readonly ChatMessage[];
+  draft: string;
+  attachments: readonly SafeAttachment[];
+  attachmentError: string | null;
+  config: ComposerConfig;
+  autoDelegateOpen: boolean;
+  toolsOpen: boolean;
+  streamingRunId: string | null;
+  context: ContextUsage;
+  voice: VoiceNodeState;
+  statusNotice: string | null;
+  error: string | null;
+}
+
+export interface ClearHandoffResponse {
+  threadId: string;
+  handoffSummary: string | null;
+  usedTokens?: number | null;
+}
+
+export interface ChatRunScope {
+  threadId: string;
+  runId: string;
+  messageId: string;
+}
+
+export type ChatStreamEvent = ChatRunScope & (
+  | { type: "accepted" }
+  | { type: "rejected"; reason?: string }
+  | { type: "chunk"; chunk: string }
+  | { type: "tool_call"; card: ToolCallCard }
+  | { type: "complete" }
+  | { type: "error"; error: string }
+);
+
+export interface ChatSendRequest extends ChatRunScope {
+  prompt: string;
+  config: ComposerConfig;
+  attachments: readonly SafeAttachment[];
+  signal: AbortSignal;
+  onStreamEvent: (event: ChatStreamEvent) => void;
+}
+
+/** Acknowledge only after the host authorizes and records the decision for this tool call. */
+export type ToolDecisionHandler = (scope: {
+  threadId: string;
+  runId: string;
+  toolCallId: string;
+}) => Promise<{ acknowledged: true }>;
+
+/** Throw from `onSend` when the host refuses a submission before accepting it. */
+export class ChatSubmissionRejectedError extends Error {
+  constructor(message = "The host rejected this message before accepting it.") {
+    super(message);
+    this.name = "ChatSubmissionRejectedError";
+  }
+}

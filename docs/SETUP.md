@@ -1,0 +1,56 @@
+# Set up Orbis
+
+## Get started from source
+
+From the repository root, build the four native executables with a Rust toolchain that supports edition 2024.
+
+```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml --workspace
+```
+
+The executables are in `rust/target/release`. Add that directory to your PATH for the commands below, or run them by their full paths. On Windows their names end in `.exe`. Platform archives and desktop installers are also available when a release has been published. [Orbis releases](https://github.com/AriJaeKim/fleet-watch/releases)
+
+## Optional choices
+
+Start the daemon in a terminal to keep its lifetime under your control. In a second terminal, inspect its state.
+
+```sh
+fw-daemon --run
+fw-daemon --status --json
+fleet-watch doctor --json
+```
+
+To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
+
+## Service mode, Linux headless and containers
+
+Use `fw-daemon --install-service` only when persistent startup is wanted. For a supervised container or a local terminal, run `fw-daemon --run` in the foreground.
+
+## Read-only MCP without a watcher
+
+Configure the client's stdio server to run the trusted local `fw-mcp` executable. Review the tools and client permissions before enabling the connection.
+
+## Read-only health report
+
+Use `fleet-watch doctor --json` for configuration diagnostics and `fw-daemon --status --json` for daemon status.
+
+## Check, update and remove
+
+Use the matching platform release to update the binaries. To stop a running daemon, use `fw-daemon --stop`. To remove a desktop package, use the operating system's package manager or application settings.
+
+## Optional: Prebuilt Releases (when published)
+
+Download the archive for your platform, verify it against the published SHA256SUMS.txt, and extract it to a directory you control.
+
+## Package footprints and RAM
+
+Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release profiles (`headless`, `barebones`, `essential`, `full`). Core archive binaries (`fw-daemon` 8.27 MB, `fleet-watch` CLI 2.49 MB, `fw-mcp` 3.45 MB, `fw-hook-shim` 2.37 MB) are what `tools/release.py` packages in the release zip; UI/mobile/desktop packages and runtime data are installed or generated separately.
+
+| Profile | Core archive binaries (in zip) | Separately installed / optional add-ons | Core archive size | Total with add-ons | Live RAM | Recommended min RAM |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Headless Server** (`headless`) | `fw-daemon` (8.27 MB) + `fleet-watch` CLI (2.49 MB) + `fw-mcp` (3.45 MB) | None (headless service unit via systemd / Task Scheduler / launchd) | 14.2 MB uncompressed (8.27 + 2.49 + 3.45 = 14.21 MB; ~5.5 MB zip) | 14.2 MB | ~38-45 MB live RSS RAM | 128 MB |
+| **Barebones** (`barebones`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + pacing/burn gates + Auto router & fallback chain | 16.6 MB uncompressed (14.21 + 2.37 = 16.58 MB; ~6.4 MB zip) | 19.9 MB (16.58 + 3.34 = 19.92 MB) | ~40-60 MB daemon RSS RAM | 256 MB |
+| **Pared Down (Essential)** (`essential`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + Android APK (0.12 MB) + safety/guard hooks + local SQLite repo RAG index + Coach Loop + starter 24/7 loops & skills | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 20.0 MB (20.04 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS RAM | 256-512 MB |
+| **Full** (`full`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Essential add-ons + Desktop Tauri app (3.45 MB) + Orbis topology + 2D grid + Theme Studio + all 24/7 loops + sanitized presets (zero secrets or personal paths) | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 23.5 MB (23.49 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS + ~120-220 MB while Desktop WebView2 window is open | 512 MB (optional local LLMs like Bonsai/Qwen separate) |
+
+Choose `headless` for small VPS/container hosts running only the daemon, CLI, and MCP server; `barebones` to add hook integration, Main Console Web UI, pacing/burn gates, and Auto routing; `essential` for mobile remote control, safety/guard hooks, local SQLite repo RAG index, Coach Loop, and starter 24/7 loops; and `full` when you also want the Desktop Tauri app, Orbis topology, 2D customizable grid, Theme Studio, all 24/7 improvement loops, and sanitized presets.

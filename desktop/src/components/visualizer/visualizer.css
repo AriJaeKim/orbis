@@ -1,0 +1,90 @@
+/* Visualizer module styles (self-contained, `viz-` scoped; falls back when shell tokens are missing). */
+
+.viz-panel {
+  --viz-accent: var(--accent, #38d39f);
+  --viz-info: var(--info, #5aa9ff);
+  --viz-warn: var(--warn, #f5b84b);
+  --viz-line: var(--line, #243049);
+  --viz-panel: var(--panel, #121826);
+  --viz-panel-2: var(--panel-2, #182032);
+  --viz-text: var(--text, #e6ebf5);
+  --viz-muted: var(--muted, #8b97ad);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: var(--viz-text);
+}
+
+.viz-header h2 { font-size: 18px; margin: 0; letter-spacing: -0.01em; }
+
+.viz-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.viz-controls, .viz-zoom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+.viz-select, .viz-btn {
+  background: var(--viz-panel-2);
+  border: 1px solid var(--viz-line);
+  border-radius: 8px;
+  color: var(--viz-muted);
+  padding: 6px 12px;
+  cursor: pointer;
+  font: inherit;
+}
+.viz-select:hover, .viz-btn:hover:not(:disabled) { color: var(--viz-text); border-color: var(--viz-muted); }
+.viz-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.viz-select:focus-visible, .viz-btn:focus-visible, .viz-zoom-range:focus-visible { outline: 2px solid var(--viz-info); outline-offset: 2px; }
+
+.viz-zoom-range { width: 110px; accent-color: var(--viz-accent); }
+.viz-zoom-value { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; color: var(--viz-muted); }
+
+.viz-stage { background: var(--viz-panel); border: 1px solid var(--viz-line); border-radius: 12px; padding: 12px; min-height: 160px; }
+.viz-svg { display: block; width: 100%; height: auto; }
+.viz-svg--graph { touch-action: none; cursor: grab; user-select: none; }
+
+.viz-edge { stroke: var(--viz-muted); stroke-width: 1.2; transition: opacity 160ms ease; }
+.viz-edge--lit { stroke: var(--viz-accent); stroke-width: 2; filter: drop-shadow(0 0 3px var(--viz-accent)); }
+
+.viz-node { cursor: pointer; transition: opacity 160ms ease; outline: none; }
+.viz-node-dot { fill: var(--viz-panel-2); stroke: var(--viz-info); stroke-width: 2; }
+.viz-node--active .viz-node-dot, .viz-node:focus-visible .viz-node-dot { stroke: var(--viz-accent); stroke-width: 3; filter: drop-shadow(0 0 6px var(--viz-accent)); }
+.viz-node-label { fill: var(--viz-text); font-size: 11px; pointer-events: none; }
+
+.viz-deck { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 14px; }
+.viz-tile { min-width: 0; padding: 10px; border: 1px solid var(--viz-line); border-radius: 12px; }
+.viz-drag { color: var(--viz-muted); cursor: grab; padding: 4px; font-size: 20px; }
+.viz-svg--graph:active { cursor: grabbing; }
+.viz-edge { pointer-events: none; }
+.viz-ribbon { stroke-width: 1.5; }
+.viz-ring-track { fill: none; stroke: var(--viz-line); stroke-width: 8; }
+.viz-ring-value { fill: none; stroke: var(--viz-info); stroke-width: 8; stroke-linecap: round; }
+[data-ring="cache"] .viz-ring-value { stroke: var(--viz-accent); }
+[data-ring="queue"] .viz-ring-value { stroke: var(--viz-warn); }
+
+.viz-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; list-style: none; margin: 8px 0 0; padding: 0; color: var(--viz-muted); font-size: 12px; }
+.viz-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--viz-info); }
+.viz-swatch--cache { background: var(--viz-accent); }
+.viz-swatch--queue { background: var(--viz-warn); }
+
+.viz-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.viz-chart { margin: 0; background: var(--viz-panel-2); border: 1px solid var(--viz-line); border-radius: 10px; padding: 10px 12px; }
+.viz-chart-head { display: flex; justify-content: space-between; gap: 8px; color: var(--viz-muted); font-size: 12px; margin-bottom: 6px; }
+.viz-chart-head strong { color: var(--viz-text); font-variant-numeric: tabular-nums; }
+.viz-line { stroke: var(--viz-info); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.viz-area { fill: var(--viz-info); opacity: 0.16; stroke: none; }
+.viz-dot { fill: var(--viz-info); }
+.viz-line--concurrency, .viz-dot--concurrency { stroke: var(--viz-warn); }
+.viz-area--concurrency, .viz-dot--concurrency { fill: var(--viz-warn); }
+.viz-line--cacheHit { stroke: var(--viz-accent); }
+.viz-area--cacheHit, .viz-dot--cacheHit { fill: var(--viz-accent); }
+.viz-dot { stroke: none; }
+
+.viz-empty { margin: 8px 0 0; color: var(--viz-muted); }
+.viz-empty--chart { margin: 4px 0 0; font-size: 12px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .viz-edge, .viz-node, .viz-ring-value { transition: none; }
+}
+
+@media (forced-colors: active) {
+  .viz-node-dot, .viz-line, .viz-ring-value { stroke: CanvasText; }
+  .viz-dot, .viz-area { fill: CanvasText; }
+}

@@ -1,0 +1,376 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const tauriMocks = vi.hoisted(() => ({
+  isTauri: vi.fn<() => boolean>(() => false),
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: tauriMocks.isTauri,
+  invoke: tauriMocks.invoke,
+}));
+
+import { api, OFFLINE } from "./api";
+import {
+  BROWSER_AUTH_REFRESH_MAX_RETRIES,
+  browserCreateSchedule,
+  browserDeleteSchedule,
+  browserGetDashboardSnapshot,
+  browserGetHealth,
+  browserGetThread,
+  browserListSchedules,
+  browserListThreads,
+  browserPatchSchedule,
+  browserSendWebPrompt,
+  browserTranscribeAudio,
+  browserUploadAttachment,
+  isBrowserDaemonActive,
+  isBrowserHostedOrigin,
+  probeBrowserDaemon,
+  resetBrowserDaemonProbeCache,
+  ROUTE_COOKIE_REFRESH,
+  ROUTE_DASHBOARD_SNAPSHOT,
+  ROUTE_HEALTH,
+  ROUTE_PROVIDERS,
+  ROUTE_SCHEDULES,
+  ROUTE_THREADS,
+  ROUTE_WEB_PROMPT,
+} from "./browserDaemonTransport";
+import { scheduleClient } from "./components/scheduled-tasks/scheduleClient";
+import { connectionOutcome, fetchSourcedDashboard, getDaemonThread, listDaemonThreads } from "./daemonApi";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function setBrowserLocation(protocol: string | null) {
+  if (protocol === null) {
+    vi.unstubAllGlobals();
+    return;
+  }
+  vi.stubGlobal("window", { location: { protocol } });
+}
+
+describe("browserDaemonTransport", () => {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    resetBrowserDaemonProbeCache();
+    tauriMocks.isTauri.mockReset();
+    tauriMocks.isTauri.mockReturnValue(false);
+    tauriMocks.invoke.mockReset();
+    fetchMock.mockReset();
+    setBrowserLocation("http:");
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    resetBrowserDaemonProbeCache();
+    vi.unstubAllGlobals();
+  });
+
+  it("detects http:/https: origins and verifies live fw-daemon via GET /v1/health", async () => {
+    expect(isBrowserHostedOrigin()).toBe(true);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ schema_version: 1, ok: true, service: "fw-daemon", version: "0.4.0" }),
+    );
+
+    const reachable = await probeBrowserDaemon();
+    expect(reachable).toBe(true);
+    expect(isBrowserDaemonActive()).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(ROUTE_HEALTH);
+    expect(init?.credentials).toBe("same-origin");
+    expect(init?.method).toBe("GET");
+
+    // Subsequent call within TTL uses cache instead of re-probing.
+    expect(await probeBrowserDaemon()).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("uploads attachments and transcribes audio via same-origin POST routes", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ ok: true, upload_id: "20261210T000000Z_abc.png", saved_path: "x", name: "a.png", ext: "png", size: 3 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, text: "hello world" }));
+    const up = await browserUploadAttachment("data:image/png;base64,AAAA", "a.png");
+    expect(up.upload_id).toBe("20261210T000000Z_abc.png");
+    expect(await browserTranscribeAudio("data:audio/webm;base64,AAAA")).toBe("hello world");
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      ["/api/attachments", "POST"],
+      ["/api/transcribe", "POST"],
+    ]);
+  });
+
+  it("surfaces a clear error when no transcription backend is configured", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ok: false, error: "transcribe_backend_unconfigured" }, 503));
+    await expect(browserTranscribeAudio("data:audio/webm;base64,AAAA")).rejects.toBeTruthy();
+  });
+
+  it("uses same-origin credentials for snapshot, threads, prompt, and schedule endpoints", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          schema_version: 1,
+          captured_at: "2026-12-10T10:00:00Z",
+          status: { health: "running", weekly_pct: 42 },
+          pacing: { weekly_pct: 42 },
+          providers: { claude: { ok: true } },
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, threads: [{ id: "thr_1", title: "Main" }] }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { id: "thr_1", title: "Main", messages: [] } }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, reply: "pong" }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, schedules: [] }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, schedule: { id: "sched_1" } }, 201))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, schedule: { id: "sched_1", status: "paused" } }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, deleted: true }));
+
+    const snap = await browserGetDashboardSnapshot();
+    expect(snap.status).toEqual({ health: "running", weekly_pct: 42 });
+
+    const threads = await browserListThreads();
+    expect(threads).toHaveLength(1);
+    expect(threads[0].id).toBe("thr_1");
+
+    const thread = await browserGetThread("thr_1");
+    expect(thread.id).toBe("thr_1");
+
+    const promptRes = await browserSendWebPrompt({ prompt: "ping", thread_id: "thr_1" });
+    expect(promptRes).toEqual({ ok: true, reply: "pong" });
+
+    await browserListSchedules();
+    await browserCreateSchedule({ name: "Daily", prompt: "check", cadence: { kind: "interval", interval_secs: 3600 } });
+    await browserPatchSchedule("sched_1", { status: "paused" });
+    await browserDeleteSchedule("sched_1");
+
+    const calls = fetchMock.mock.calls.map(([url, init]) => ({
+      url,
+      method: init?.method,
+      credentials: init?.credentials,
+    }));
+    expect(calls).toEqual([
+      { url: ROUTE_DASHBOARD_SNAPSHOT, method: "GET", credentials: "same-origin" },
+      { url: ROUTE_THREADS, method: "GET", credentials: "same-origin" },
+      { url: `${ROUTE_THREADS}/thr_1`, method: "GET", credentials: "same-origin" },
+      { url: ROUTE_WEB_PROMPT, method: "POST", credentials: "same-origin" },
+      { url: ROUTE_SCHEDULES, method: "GET", credentials: "same-origin" },
+      { url: ROUTE_SCHEDULES, method: "POST", credentials: "same-origin" },
+      { url: `${ROUTE_SCHEDULES}/sched_1`, method: "PATCH", credentials: "same-origin" },
+      { url: `${ROUTE_SCHEDULES}/sched_1`, method: "DELETE", credentials: "same-origin" },
+    ]);
+  });
+
+  it("defaults web prompt provider to auto when omitted and honors explicit overrides", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ ok: true, reply: "auto reply" }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, reply: "explicit reply" }));
+
+    await browserSendWebPrompt({ prompt: "generate summary", thread_id: "thr_1" });
+    await browserSendWebPrompt({ prompt: "explicit request", provider: "codex" });
+
+    const calls = fetchMock.mock.calls.filter(([url]) => url === ROUTE_WEB_PROMPT);
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(String(calls[0]?.[1]?.body ?? "{}"))).toMatchObject({
+      prompt: "generate summary",
+      thread_id: "thr_1",
+      provider: "auto",
+    });
+    expect(JSON.parse(String(calls[1]?.[1]?.body ?? "{}"))).toMatchObject({
+      prompt: "explicit request",
+      provider: "codex",
+    });
+  });
+
+  it("retries once after a 401 by refreshing cookies via GET / with credentials same-origin", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401))
+      .mockResolvedValueOnce(new Response("<html>ok</html>", { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, threads: [{ id: "thr_ok" }] }, 200));
+
+    const threads = await browserListThreads();
+    expect(threads).toHaveLength(1);
+    expect(threads[0].id).toBe("thr_ok");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[0][0]).toBe(ROUTE_THREADS);
+    expect(fetchMock.mock.calls[1][0]).toBe(ROUTE_COOKIE_REFRESH);
+    expect(fetchMock.mock.calls[1][1]?.credentials).toBe("same-origin");
+    expect(fetchMock.mock.calls[2][0]).toBe(ROUTE_THREADS);
+    expect(fetchMock.mock.calls[2][1]?.credentials).toBe("same-origin");
+  });
+
+  it("bounds 401 retry strictly to 1 attempt and never loops on persistent 401", async () => {
+    expect(BROWSER_AUTH_REFRESH_MAX_RETRIES).toBe(1);
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401))
+      .mockResolvedValueOnce(new Response("<html>ok</html>", { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401));
+
+    await expect(browserListThreads()).rejects.toMatchObject({
+      code: "unauthorized",
+      next_action: "configure",
+    });
+
+    // 1 initial + 1 cookie refresh + 1 retry = 3 total calls, never looping.
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("fails closed to OFFLINE (preserving Demo mode) when /v1/health is unreachable or non-daemon", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    expect(await probeBrowserDaemon()).toBe(false);
+    expect(isBrowserDaemonActive()).toBe(false);
+    await expect(api.liveView()).rejects.toBe(OFFLINE);
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
+
+    resetBrowserDaemonProbeCache();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ schema_version: 1, ok: true, service: "other-service" }),
+    );
+    expect(await probeBrowserDaemon()).toBe(false);
+    await expect(api.liveView()).rejects.toBe(OFFLINE);
+  });
+
+  it("wires api.liveView, daemonApi, and scheduleClient to same-origin HTTP when hosted outside Tauri", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, ok: true, service: "fw-daemon" }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          schema_version: 1,
+          status: { health: "running" },
+          pacing: { session_pct: 15 },
+          providers: {},
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, threads: [{ id: "thr_web" }] }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { id: "thr_web", messages: [] } }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          schema_version: 1,
+          schedules: [
+            {
+              id: "sched-web",
+              name: "Morning",
+              prompt: "Check fleet",
+              status: "active",
+              cadence: { kind: "interval", interval_secs: 600 },
+              next_run_at_ms: 2000,
+              run_count: 0,
+            },
+          ],
+        }),
+      );
+
+    const view = await api.liveView();
+    expect(view.source).toBe("live");
+    expect(view.pacing).toEqual({ session_pct: 15 });
+
+    const threads = await listDaemonThreads();
+    expect(threads[0].id).toBe("thr_web");
+
+    const thread = await getDaemonThread("thr_web");
+    expect(thread.id).toBe("thr_web");
+
+    const schedules = await scheduleClient.list();
+    expect(schedules.snapshot.tasks).toHaveLength(1);
+    expect(schedules.snapshot.tasks[0].id).toBe("sched-web");
+
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on unreachable network error, invalid IDs, and schema mismatch", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("network down"));
+    await expect(browserGetHealth()).rejects.toMatchObject({ code: "unreachable" });
+
+    await expect(browserGetThread("../etc/passwd")).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(browserDeleteSchedule("preview")).rejects.toMatchObject({ code: "invalid_input" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ schema_version: 99, threads: [] }));
+    await expect(browserListThreads()).rejects.toMatchObject({ code: "schema_mismatch" });
+  });
+
+  it("routes api.providers and api.providersPacing over GET /v1/providers when browser daemon is active", async () => {
+    const liveProvidersPayload = {
+      schema_version: 1,
+      providers: {
+        anthropic: {
+          id: "anthropic",
+          schema_version: 1,
+          enabled: true,
+          display_name: "Anthropic Live",
+          auth_mode: "subscription",
+          protocol: "anthropic",
+          base_url: null,
+          api_key_env: null,
+          api_key_present: false,
+          unmetered: false,
+          models: ["claude-sonnet-4-6"],
+          burn_mode: true,
+          burn_model_policy: "highest",
+          caps: { weekly_pct: 90, five_hour_pct: 80, monthly_usd: null },
+        },
+      },
+    };
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, ok: true, service: "fw-daemon" }))
+      .mockResolvedValueOnce(jsonResponse(liveProvidersPayload))
+      .mockResolvedValueOnce(jsonResponse(liveProvidersPayload));
+
+    expect(await probeBrowserDaemon()).toBe(true);
+    expect(isBrowserDaemonActive()).toBe(true);
+
+    const cfg = await api.providers();
+    expect(cfg.config_found).toBe(true);
+    expect(cfg.meters).toEqual(["claude"]);
+    expect(cfg.providers).toEqual([
+      {
+        id: "anthropic",
+        name: "Anthropic Live",
+        meter_source: "claude",
+        metered: true,
+        auth_mode: "subscription",
+        key_env_names: [],
+        burn_policy: "highest",
+      },
+    ]);
+
+    const pacing = await api.providersPacing();
+    expect(pacing.registry.ok).toBe(true);
+    expect(pacing.registry.providers.anthropic.display_name).toBe("Anthropic Live");
+    expect(pacing.pacing).toEqual([
+      {
+        provider_id: "anthropic",
+        configured_mode: "burn",
+        mode: "burn",
+        session_override: false,
+        meter_source: "claude",
+        unmetered: false,
+      },
+    ]);
+
+    expect(fetchMock.mock.calls[1][0]).toBe(ROUTE_PROVIDERS);
+    expect(fetchMock.mock.calls[2][0]).toBe(ROUTE_PROVIDERS);
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("surfaces 401 unauthorized from fetchSourcedDashboard instead of falling through to OFFLINE", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, ok: true, service: "fw-daemon" }))
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401))
+      .mockResolvedValueOnce(new Response("<html>ok</html>", { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401));
+
+    const settled = await Promise.allSettled([fetchSourcedDashboard(api.liveView, api.dashboard)]);
+    expect(settled[0].status).toBe("rejected");
+    if (settled[0].status === "rejected") {
+      expect(settled[0].reason).toMatchObject({
+        code: "unauthorized",
+        next_action: "configure",
+      });
+    }
+    expect(connectionOutcome(settled[0], Date.now())).toEqual({ ok: false, kind: "blocked" });
+  });
+});

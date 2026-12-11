@@ -1,0 +1,82 @@
+package com.fleetwatch.app;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.webkit.CookieManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import java.io.ByteArrayInputStream;
+import java.util.Collections;
+
+public final class PageBubbleActivity extends Activity {
+    private WebView view;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        BubblePage page = BubblePage.find(getIntent().getStringExtra(PageBubbles.EXTRA_PAGE));
+        String server = MainActivity.savedUrl(this);
+        String entry = BubblePage.entryUrl(server);
+        if (page == null || entry == null || !transportAllowed(entry)) {
+            finish();
+            return;
+        }
+        setTitle(page.title);
+        view = new WebView(this);
+        WebSettings settings = view.getSettings();
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
+        view.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView web, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                return !BubblePage.isDocument(server, url) || !transportAllowed(url);
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView web, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                boolean allowed = request.isForMainFrame() ? BubblePage.isDocument(server, url)
+                        : ApkUpdateVerifier.isSameOrigin(server, url);
+                if (allowed && transportAllowed(url)) return null;
+                return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", Collections.emptyMap(),
+                        new ByteArrayInputStream(new byte[0]));
+            }
+
+            @Override
+            public void onPageStarted(WebView web, String url, android.graphics.Bitmap icon) {
+                if (!BubblePage.isDocument(server, url) || !transportAllowed(url)) {
+                    web.stopLoading();
+                    finish();
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView web, String url) {
+                if (!isFinishing() && BubblePage.isDocument(server, url)) BubbleWebView.attach(web, server, page);
+            }
+        });
+        setContentView(view);
+        view.loadUrl(entry);
+    }
+
+    private boolean transportAllowed(String url) {
+        return !MainActivity.isCleartextUrl(url) || MainActivity.hasActiveVpnTransport(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (view != null) {
+            setContentView(new android.view.View(this));
+            view.destroy();
+        }
+        super.onDestroy();
+    }
+}

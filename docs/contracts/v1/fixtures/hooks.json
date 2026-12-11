@@ -1,0 +1,115 @@
+{
+  "usage_hook_context_then_silence": {
+    "operation": "usage-hook",
+    "files": {"daemon/status.json": {"fixture": "status"}},
+    "stdin": {"json": {"session_id": "sample-session", "hook_event_name": "PostToolUse"}},
+    "stdout": [
+      {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "PACE | sample reading"}},
+      ""
+    ],
+    "artifact": {
+      "v": 1,
+      "sessions": {"sample-session": {"off": 0, "id": "", "err": null, "seen": 1795155900}}
+    }
+  },
+  "usage_hook_corrupt_then_silence": {
+    "operation": "usage-hook",
+    "files": {"daemon/status.json": {"raw": "{broken"}},
+    "stdin": {"json": {"session_id": "sample-session", "hook_event_name": "PostToolUse"}},
+    "stdout": [
+      {
+        "hookSpecificOutput": {
+          "hookEventName": "PostToolUse",
+          "additionalContext": "usage daemon is not running (no status.json yet); start it: fw-daemon --start; if it stays down, run: fleet-watch doctor --json"
+        }
+      },
+      ""
+    ],
+    "artifact": {
+      "v": 1,
+      "sessions": {
+        "sample-session": {"off": 0, "id": "", "err": null, "seen": 1795155900, "warned": 1795155900}
+      }
+    }
+  },
+  "statusline_saves_known_zero": {
+    "operation": "usage-statusline",
+    "stdin": {
+      "json": {
+        "model": {"display_name": "Sample Ω"},
+        "context_window": {"used_percentage": 12.5},
+        "session_id": "sample-session",
+        "version": "1.0",
+        "rate_limits": {"seven_day": {"used_percentage": 0, "resets_at": 1795415100}}
+      }
+    },
+    "stdout": ["[Sample Ω] ctx 12% | 7d 0%\n"],
+    "artifact": {
+      "v": 1,
+      "source": "statusline",
+      "written_at": 1795155900,
+      "observed_at": 1795155900,
+      "hook_receipt_at": 1795155900,
+      "observation_provenance": "HookReceiptTime",
+      "session_id": "sample-session",
+      "rate_limits": {"seven_day": {"used_percentage": 0, "resets_at": 1795415100}},
+      "cc_version": "1.0"
+    }
+  },
+  "statusline_bad_event_preserves_cache": {
+    "operation": "usage-statusline",
+    "files": {"daemon/claude_meter.json": {"fixture": "statuslineMeter"}},
+    "stdin": {"raw": "{broken"},
+    "stdout": [""],
+    "artifact": {
+      "v": 1,
+      "source": "statusline",
+      "written_at": 1795155840,
+      "observed_at": 1795155840,
+      "session_id": "sample-session",
+      "rate_limits": {
+        "five_hour": {"used_percentage": 13, "resets_at": 1795155900},
+        "seven_day": {"used_percentage": 0, "resets_at": 1795415100}
+      },
+      "cc_version": "1.0"
+    }
+  },
+  "dispatch_unreadable_config": {
+    "operation": "dispatch-gate-hook",
+    "files": {"config.json": {"raw": "{broken"}},
+    "stdin": {
+      "json": {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "mcp__t3_code__delegate_task",
+        "tool_input": {"title": "Review Worker"}
+      }
+    },
+    "stdout": [
+      {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "Dispatch gate: config_unreadable; cannot verify dispatch to this target. Repair \"<skill-dir>/config.json\"."
+        }
+      }
+    ]
+  },
+  "dispatch_unrelated_with_corrupt_config": {
+    "operation": "dispatch-gate-hook",
+    "files": {"config.json": {"raw": "{broken"}},
+    "stdin": {"json": {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}}},
+    "stdout": [""]
+  },
+  "dispatch_under_pace": {
+    "operation": "dispatch-gate-hook",
+    "files": {"config.json": {"fixture": "config"}, "daemon/status.json": {"fixture": "status"}},
+    "stdin": {
+      "json": {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "sample_dispatch",
+        "tool_input": {"title": "Review Worker"}
+      }
+    },
+    "stdout": [""]
+  }
+}

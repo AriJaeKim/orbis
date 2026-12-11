@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older (android:fullBackupContent). The manifest already turns backup off; this keeps the PC's
+     link (LinkStore.FILE) out even so. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="cuw_link.xml" />
+</full-backup-content>

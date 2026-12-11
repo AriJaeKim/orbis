@@ -1,0 +1,143 @@
+/* Tufte-grade RAG Corpus Breakdown Strip (Phase 3b, Item 26) */
+.fw-rag-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fw-space-2, 8px);
+  padding: var(--fw-space-3, 12px);
+  background: var(--fw-surface-1, #111419);
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: var(--fw-radius-md, 8px);
+  min-width: 0;
+}
+
+.fw-rag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fw-space-2, 8px);
+}
+
+.fw-rag-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fw-space-2, 8px);
+  min-width: 0;
+}
+
+.fw-rag-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fw-text-primary, #e6ebf5);
+}
+
+.fw-rag-repos {
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--fw-text-muted, #7c8698);
+}
+
+.fw-rag-reindex-btn {
+  padding: 4px 10px;
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: var(--fw-radius-sm, 4px);
+  background: var(--fw-surface-2, #171b22);
+  color: var(--fw-text-primary, #e6ebf5);
+  font-family: var(--fw-font-sans, Inter, system-ui, sans-serif);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--fw-transition-fast, 100ms cubic-bezier(0.2, 0, 0, 1));
+}
+
+.fw-rag-reindex-btn:hover:not(:disabled) {
+  background: var(--fw-surface-hover, #1e232c);
+  border-color: var(--fw-accent, #5aa9ff);
+}
+
+.fw-rag-reindex-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.fw-rag-bar {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  background: var(--fw-canvas, #0b0d10);
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.fw-rag-bar-seg {
+  height: 100%;
+  min-width: 2px;
+  transition: width var(--fw-transition-fast, 100ms cubic-bezier(0.2, 0, 0, 1));
+}
+
+.fw-rag-bar-seg + .fw-rag-bar-seg {
+  border-left: 1px solid var(--fw-canvas, #0b0d10);
+}
+
+.fw-rag-langs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px var(--fw-space-3, 12px);
+  font-size: 11px;
+  color: var(--fw-text-secondary, #a8b2c3);
+}
+
+.fw-rag-lang-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.fw-rag-lang-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 1px;
+  flex-shrink: 0;
+}
+
+.fw-rag-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: var(--fw-space-2, 8px);
+  padding-top: var(--fw-space-2, 8px);
+  border-top: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+}
+
+.fw-rag-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fw-rag-metric-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fw-text-muted, #7c8698);
+}
+
+.fw-rag-metric-value {
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--fw-text-primary, #e6ebf5);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-rag-unknown {
+  font-family: var(--fw-font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--fw-text-muted, #7c8698);
+  cursor: help;
+}

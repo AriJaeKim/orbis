@@ -1,0 +1,10 @@
+{
+  "sample_only": true,
+  "account_scope": "unverified",
+  "rows": [
+    {"source": "Claude", "window": "Session", "state": "Recent", "used": 38, "reset": "Sample reset: 4:30 PM"},
+    {"source": "Claude", "window": "Weekly", "state": "Recent", "used": 64, "reset": "Sample reset: Friday, 9 AM"},
+    {"source": "Codex", "window": "Weekly", "state": "Stale", "used": 72, "reset": "Reset unknown"},
+    {"source": "Gemini", "window": "Usage", "state": "Unknown", "used": null, "reset": "Reset unknown"}
+  ]
+}

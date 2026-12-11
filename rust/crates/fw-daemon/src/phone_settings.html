@@ -1,0 +1,43 @@
+<style>#fwPhoneSettings [hidden] { display: none !important; }</style>
+<section class="setting-group" aria-labelledby="fwPhoneSettingsTitle" id="fwPhoneSettings">
+  <h3 class="setting-group-label" id="fwPhoneSettingsTitle">Phone Settings</h3>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+    <button class="mini-btn" type="button" data-phone-action="reloadPage">Reload Page</button>
+    <button class="mini-btn" type="button" data-phone-action="openServerUrl" hidden>Server URL</button>
+    <button class="mini-btn" type="button" data-phone-action="updateApk" hidden>Update APK</button>
+    <button class="mini-btn" type="button" data-phone-action="openPhoneSettings" hidden>Open Android Settings</button>
+    <label data-phone-bubbles hidden><input type="checkbox"> Page Bubbles</label>
+  </div>
+</section>
+<script>
+(() => {
+  const section = document.getElementById("fwPhoneSettings");
+  const reload = section.querySelector('[data-phone-action="reloadPage"]');
+  const nativeButtons = section.querySelectorAll("button[data-phone-action][hidden]");
+  const bubblesLabel = section.querySelector("[data-phone-bubbles]");
+  const bubbles = bubblesLabel.querySelector("input");
+
+  function sync() {
+    const phone = window.FleetWatchPhone;
+    for (const button of nativeButtons) button.hidden = !phone;
+    bubblesLabel.hidden = !phone;
+    if (phone) bubbles.checked = phone.getPageBubblesEnabled();
+  }
+
+  reload.addEventListener("click", () => {
+    const phone = window.FleetWatchPhone;
+    if (phone) phone.reloadPage();
+    else window.location.reload();
+  });
+  for (const button of nativeButtons) {
+    button.addEventListener("click", () => window.FleetWatchPhone?.[button.dataset.phoneAction]());
+  }
+  bubbles.addEventListener("change", () => {
+    window.FleetWatchPhone?.setPageBubblesEnabled(bubbles.checked);
+    sync();
+  });
+  window.addEventListener("fleetwatchphoneready", sync);
+  window.addEventListener("focus", sync);
+  sync();
+})();
+</script>

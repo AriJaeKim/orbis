@@ -1,0 +1,166 @@
+/* Fleet Watch Desktop — Glass Default Interface Style Token System
+ *
+ * Glass is the default Interface Style across dark, light, and high-contrast modes.
+ * Token values mirror `glassThemeModel.ts` and are verified by `glassTheme.test.ts`
+ * against WCAG 2.1 AA (>= 4.5:1) and high-contrast AAA (>= 7:1) thresholds.
+ */
+
+:root,
+[data-interface-style="glass"],
+[data-interface-style="glass"][data-theme-mode="dark"],
+[data-theme-mode="dark"] {
+  color-scheme: dark;
+  --surface: #0b0f17;
+  --glass-bg: rgba(18, 25, 41, 0.76);
+  --glass-border: rgba(148, 175, 224, 0.22);
+  --glass-bg-opaque: #121929;
+  --glass-border-opaque: #2d3c59;
+  --text: #eef2fa;
+  --subtle: #9fb0cc;
+  --accent: #45e0ac;
+  --ok: #38d39f;
+  --warn: #f5b84b;
+  --bad: #ff7a7d;
+  --glass-blur: 16px;
+  --glass-saturate: 140%;
+  --glass-transition-fast: 120ms;
+  --glass-transition-base: 200ms;
+}
+
+[data-theme-mode="light"],
+[data-interface-style="glass"][data-theme-mode="light"] {
+  color-scheme: light;
+  --surface: #edf2f9;
+  --glass-bg: rgba(255, 255, 255, 0.78);
+  --glass-border: rgba(15, 23, 42, 0.16);
+  --glass-bg-opaque: #ffffff;
+  --glass-border-opaque: #cbd5e1;
+  --text: #0f172a;
+  --subtle: #475569;
+  --accent: #046c56;
+  --ok: #0f6e43;
+  --warn: #92400e;
+  --bad: #b91c1c;
+  --glass-blur: 14px;
+  --glass-saturate: 135%;
+  --glass-transition-fast: 120ms;
+  --glass-transition-base: 200ms;
+}
+
+[data-theme-mode="high-contrast"],
+[data-interface-style="glass"][data-theme-mode="high-contrast"] {
+  color-scheme: dark;
+  --surface: #000000;
+  --glass-bg: rgba(10, 14, 22, 0.94);
+  --glass-border: #ffffff;
+  --glass-bg-opaque: #080b12;
+  --glass-border-opaque: #ffffff;
+  --text: #ffffff;
+  --subtle: #d4deee;
+  --accent: #5fffe0;
+  --ok: #6bffb8;
+  --warn: #ffe066;
+  --bad: #ff9e9e;
+  --glass-blur: 0px;
+  --glass-saturate: 100%;
+  --glass-transition-fast: 120ms;
+  --glass-transition-base: 200ms;
+}
+
+/* Optional reusable Glass surface utility classes */
+.fw-glass-surface {
+  background: var(--glass-bg);
+  color: var(--text);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  transition:
+    background-color var(--glass-transition-base) ease,
+    border-color var(--glass-transition-fast) ease,
+    color var(--glass-transition-fast) ease;
+}
+
+.fw-glass-interactive {
+  transition:
+    background-color var(--glass-transition-fast) ease,
+    border-color var(--glass-transition-fast) ease,
+    transform var(--glass-transition-fast) ease;
+}
+
+/* Automatic high-contrast adoption when OS prefers increased contrast and no explicit dark/light mode is pinned */
+@media (prefers-contrast: more) {
+  :root:where(:not([data-theme-mode="dark"]):not([data-theme-mode="light"])) {
+    color-scheme: dark;
+    --surface: #000000;
+    --glass-bg: rgba(10, 14, 22, 0.94);
+    --glass-border: #ffffff;
+    --glass-bg-opaque: #080b12;
+    --glass-border-opaque: #ffffff;
+    --text: #ffffff;
+    --subtle: #d4deee;
+    --accent: #5fffe0;
+    --ok: #6bffb8;
+    --warn: #ffe066;
+    --bad: #ff9e9e;
+    --glass-blur: 0px;
+    --glass-saturate: 100%;
+  }
+}
+
+/* Reduced transparency fallback: solid opaque surfaces and zero backdrop blur */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  [data-interface-style="glass"],
+  [data-theme-mode="dark"],
+  [data-theme-mode="light"],
+  [data-theme-mode="high-contrast"],
+  [data-interface-style="glass"][data-theme-mode="dark"],
+  [data-interface-style="glass"][data-theme-mode="light"],
+  [data-interface-style="glass"][data-theme-mode="high-contrast"] {
+    --glass-bg: var(--glass-bg-opaque);
+    --glass-border: var(--glass-border-opaque);
+    --glass-blur: 0px;
+    --glass-saturate: 100%;
+  }
+
+  .fw-glass-surface {
+    background: var(--glass-bg-opaque);
+    border-color: var(--glass-border-opaque);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* Reduced motion fallback: zero transition durations and disabled animations */
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-interface-style="glass"],
+  [data-theme-mode="dark"],
+  [data-theme-mode="light"],
+  [data-theme-mode="high-contrast"],
+  [data-interface-style="glass"][data-theme-mode="dark"],
+  [data-interface-style="glass"][data-theme-mode="light"],
+  [data-interface-style="glass"][data-theme-mode="high-contrast"] {
+    --glass-transition-fast: 0ms;
+    --glass-transition-base: 0ms;
+  }
+
+  .fw-glass-surface,
+  .fw-glass-interactive {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Windows Forced Colors compatibility */
+@media (forced-colors: active) {
+  .fw-glass-surface,
+  .fw-glass-interactive {
+    forced-color-adjust: auto;
+    background: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}

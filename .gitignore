@@ -1,0 +1,61 @@
+# Build output (release zips are attached to GitHub Releases, the manifest lives in releases/)
+dist/
+# tools/build_windows.py: its build venv and PyInstaller work folders
+build/
+*.zip
+!releases/*.zip
+# The phone app's build output (android/build_apk.py)
+android/build/
+android/fw-app/build/
+android/fw-app/keystore.properties
+# iOS XcodeGen generated project and build output (ios/FleetWatchApp/)
+ios/FleetWatchApp/FleetWatchApp.xcodeproj/
+ios/FleetWatchApp/build/
+# The Tauri desktop shell's dependencies and build output (desktop/README.md); its lockfiles stay committed
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
+# Python
+__pycache__/
+*.pyc
+
+# Per-install state: never part of the package
+usage-ledger/daemon/
+backups/
+usage-ledger/readings.csv
+usage-ledger/readings.csv.*
+usage-ledger/config.json
+usage-ledger/config.json.t3-notify.bak
+usage-ledger/.state/
+agent-collab/.state/
+
+# Signing material: the private seed lives OUTSIDE this tree (tools/release.py keygen refuses paths inside it)
+*.seed
+*.key
+*.pem
+release_key*
+
+# Local-only folders and files: agent-collab channels, a stray Documents/ folder, notes, virtual envs, logs
+/.collab/
+/.fleet-watch/
+/Documents/
+.venv/
+venv/
+*.log
+usage-ledger/LOCAL.md
+
+# Android local SDK path and signing keystores
+android/local.properties
+*.[jJ][kK][sS]
+*.[kK][eE][yY][sS][tT][oO][rR][eE]
+*.[pP]12
+
+# Local environment and private key containers
+.env*
+!.env.example
+*.pfx
+*.p12
+*.keystore
+*.jks

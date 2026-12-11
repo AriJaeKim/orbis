@@ -1,0 +1,70 @@
+package com.fleetwatch.app;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public final class PhoneSettingsBridgeTest {
+    private static final String SERVER = "https://fleet.example:8443";
+    private static final String PAGE = SERVER + "/#/orchestrator";
+
+    public static void main(String[] args) {
+        testScriptContract();
+        List<String> actions = new ArrayList<>();
+        boolean[] enabled = {false};
+        PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.5",
+                () -> actions.add("settings"), () -> actions.add("server"),
+                () -> actions.add("reload"), () -> actions.add("update"),
+                () -> enabled[0], value -> enabled[0] = value);
+        expect("0.1.5", call(bridge, "getAppVersion", ""));
+        expect("", call(bridge, "openPhoneSettings", ""));
+        expect("", call(bridge, "openServerUrl", ""));
+        expect("", call(bridge, "reloadPage", ""));
+        expect("", call(bridge, "updateApk", ""));
+        expect(List.of("settings", "server", "reload", "update"), actions);
+        expect("false", call(bridge, "getPageBubblesEnabled", ""));
+        expect("", call(bridge, "setPageBubblesEnabled", "true"));
+        expect("true", call(bridge, "getPageBubblesEnabled", ""));
+        expect(null, call(bridge, "setPageBubblesEnabled", "1"));
+        expect("true", call(bridge, "getPageBubblesEnabled", ""));
+        expect("", call(bridge, "setPageBubblesEnabled", "false"));
+        expect("false", call(bridge, "getPageBubblesEnabled", ""));
+        expect(null, call(bridge, "unknown", ""));
+        actions.clear();
+        String update = PhoneSettingsBridge.PREFIX + "updateApk";
+        for (String blocked : new String[]{null, "about:blank", "https://other.example/",
+                "https://fleet.example/", SERVER + "/login", SERVER + "/?untrusted=1"}) {
+            expect(null, bridge.invoke(SERVER, blocked, PAGE, true, update, ""));
+            expect(null, bridge.invoke(SERVER, PAGE, blocked, true, update, ""));
+            expect(null, bridge.invoke(SERVER, blocked, PAGE, true,
+                    PhoneSettingsBridge.PREFIX + "getAppVersion", ""));
+            expect(null, bridge.invoke(SERVER, blocked, PAGE, true,
+                    PhoneSettingsBridge.PREFIX + "setPageBubblesEnabled", "true"));
+        }
+        expect(null, bridge.invoke(SERVER, PAGE, PAGE, false, update, ""));
+        expect(null, bridge.invoke("https://old.example", PAGE, PAGE, true, update, ""));
+        expect("false", call(bridge, "getPageBubblesEnabled", ""));
+        expect(List.of(), actions);
+    }
+
+    private static void testScriptContract() {
+        String script = PhoneSettingsBridge.script("\"" + PAGE + "\"");
+        expect(true, script.contains(PhoneSettingsBridge.PREFIX));
+        for (String method : List.of("getAppVersion", "openPhoneSettings", "openServerUrl",
+                "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled")) {
+            if (!script.contains(method + ":") || !script.contains("call('" + method + "'")) {
+                throw new AssertionError("Missing bridge script method: " + method);
+            }
+        }
+        expect(true, script.contains("dispatchEvent(new Event('fleetwatchphoneready'))"));
+    }
+
+    private static String call(PhoneSettingsBridge bridge, String method, String value) {
+        return bridge.invoke(SERVER, PAGE, PAGE, true, PhoneSettingsBridge.PREFIX + method, value);
+    }
+
+    private static void expect(Object expected, Object actual) {
+        if (!java.util.Objects.equals(expected, actual)) {
+            throw new AssertionError("Expected " + expected + ", got " + actual);
+        }
+    }
+}

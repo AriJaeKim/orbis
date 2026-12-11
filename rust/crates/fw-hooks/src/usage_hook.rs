@@ -1,0 +1,548 @@
+//! Native `usage_hook` (`UserPromptSubmit`, `PostToolUse`, `SessionStart`) matching `usage_hook.py`.
+//!
+//! Intentional parity exception (Blueprint Trap 5): if `hook_seen.lock` cannot be acquired within
+//! the 2-second deadline, the hook still computes any context read-only and skips writing
+//! `hook_seen.json` so the lock holder's cursor stays intact.
+
+use crate::core_compat::json::{
+    finite_number, parse_strict, strict_u64, to_python_json, to_python_json_compact, JsonLimits,
+    NonFinitePolicy,
+};
+use crate::core_compat::pacing::parse_iso_timestamp;
+use crate::core_compat::storage::{abspath, atomic_write_bytes, lock_sidecar};
+use crate::inject::{self, InjectConfig};
+use serde_json::{json, Map, Value};
+use sha1::{Digest, Sha1};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const STALE_S: f64 = 600.0;
+pub const WARN_EVERY_S: f64 = 3600.0;
+pub const KEEP_S: f64 = 7.0 * 86400.0;
+pub const SEEN_REFRESH_S: f64 = 3600.0;
+pub const MAX_LINES: usize = 5;
+pub const MAX_READ: usize = 256 * 1024;
+pub const EVENTS_WITH_CONTEXT: [&str; 3] = ["UserPromptSubmit", "PostToolUse", "SessionStart"];
+pub const MAX_JSON_DEPTH: usize = 64;
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+const LOCK_POLL: Duration = Duration::from_millis(20);
+const MAX_STDIN_BYTES: usize = 16 << 20;
+
+fn strict_limits() -> JsonLimits {
+    JsonLimits {
+        max_bytes: MAX_STDIN_BYTES,
+        max_depth: MAX_JSON_DEPTH,
+        allow_bom: true,
+        reject_duplicate_keys: true,
+        non_finite: NonFinitePolicy::Reject,
+        max_int_digits: None,
+        reject_out_of_range_ints: false,
+    }
+}
+
+fn generic_cmd(key: &str) -> &'static str {
+    match key {
+        "start" => "fw-daemon --start",
+        "check" => "fleet-watch doctor --json",
+        "update" => "install the verified platform release",
+        _ => "",
+    }
+}
+
+fn number(value: Option<&Value>, low: Option<f64>) -> Option<f64> {
+    let x = finite_number(value?)?;
+    if let Some(lo) = low {
+        if x < lo {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+fn load_json(path: &Path) -> Map<String, Value> {
+    let Ok(f) = File::open(path) else {
+        return Map::new();
+    };
+    let mut bytes = Vec::new();
+    if f.take((MAX_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Map::new();
+    }
+    match parse_strict(&bytes, strict_limits()) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+fn install_cmd(daemon_dir: &Path, key: &str) -> String {
+    let doc = load_json(&daemon_dir.join("install.json"));
+    if let Some(s) = doc.get(key).and_then(Value::as_str) {
+        if !s.trim().is_empty() {
+            return s.to_owned();
+        }
+    }
+    generic_cmd(key).to_owned()
+}
+
+fn save_json(path: &Path, obj: &Value) {
+    let encoded = to_python_json_compact(obj);
+    let _ = atomic_write_bytes(path, encoded.as_bytes(), false, 4, 20);
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Identity of an events file: first 16 lowercase hex chars of SHA-1 of its first complete line
+/// (including `\n` / `\r\n`), or `""` while it has none.
+pub fn file_id(path: &Path) -> String {
+    let Ok(mut f) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = [0u8; 4096];
+    let n = match f.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return String::new(),
+    };
+    let slice = &buf[..n];
+    let Some(i) = slice.iter().position(|&b| b == b'\n') else {
+        return String::new();
+    };
+    let mut hasher = Sha1::new();
+    hasher.update(&slice[..=i]);
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..16].to_owned()
+}
+
+/// Raw-byte offset just past the last complete line (`\n`).
+pub fn end_offset(path: &Path) -> u64 {
+    let n = file_size(path);
+    if n == 0 {
+        return 0;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let start = n.saturating_sub(8192);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return 0;
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return 0;
+    }
+    match buf.iter().rposition(|&b| b == b'\n') {
+        Some(i) => n.saturating_sub(buf.len() as u64) + i as u64 + 1,
+        None => n.saturating_sub(buf.len() as u64),
+    }
+}
+
+/// Match Python `bytes.splitlines()` on a slice ending with `\n`.
+fn split_bytes_lines(slice: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut i = 0;
+    let mut start = 0;
+    while i < slice.len() {
+        if slice[i] == b'\r' {
+            lines.push(slice[start..i].to_vec());
+            i += 1;
+            if i < slice.len() && slice[i] == b'\n' {
+                i += 1;
+            }
+            start = i;
+        } else if slice[i] == b'\n' {
+            lines.push(slice[start..i].to_vec());
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < slice.len() {
+        lines.push(slice[start..].to_vec());
+    }
+    lines
+}
+
+/// `(complete lines from off, offset after them, skipped_some)`.
+pub fn read_from(path: &Path, mut off: u64) -> (Vec<Vec<u8>>, u64, bool) {
+    let sz = file_size(path);
+    let skipped = sz > off && (sz - off) > MAX_READ as u64;
+    if skipped {
+        off = sz - MAX_READ as u64;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return (Vec::new(), off, false);
+    };
+    if f.seek(SeekFrom::Start(off)).is_err() {
+        return (Vec::new(), off, false);
+    }
+    let mut buf = Vec::new();
+    if f.take(MAX_READ as u64).read_to_end(&mut buf).is_err() {
+        return (Vec::new(), off, false);
+    }
+    let mut slice: &[u8] = &buf;
+    if skipped {
+        let cut = match slice.iter().position(|&b| b == b'\n') {
+            Some(pos) => pos + 1,
+            None => 0,
+        };
+        slice = &slice[cut..];
+        off += cut as u64;
+    }
+    let Some(end) = slice.iter().rposition(|&b| b == b'\n') else {
+        return (Vec::new(), off, skipped);
+    };
+    let lines = split_bytes_lines(&slice[..=end]);
+    (lines, off + end as u64 + 1, skipped)
+}
+
+pub fn threshold_lines(raw: &[Vec<u8>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line_bytes in raw {
+        let Ok(Value::Object(doc)) = parse_strict(line_bytes, strict_limits()) else {
+            continue;
+        };
+        let Some(line) = doc.get("line").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = doc.get("kind");
+        let is_pace_or_meter = matches!(kind.and_then(Value::as_str), Some("pace" | "meter"));
+        let kind_is_none = kind.is_none() || kind == Some(&Value::Null);
+        if is_pace_or_meter || (kind_is_none && line.starts_with("USAGE PACE ")) {
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    out
+}
+
+fn status_age(st: &Map<String, Value>, now: f64) -> (Option<f64>, Option<String>) {
+    let Some(raw) = st.get("updated_at").and_then(Value::as_str) else {
+        return (None, None);
+    };
+    let Some((ts, hhmm)) = parse_iso_timestamp(raw, true, false) else {
+        return (None, None);
+    };
+    (Some(now - ts), Some(hhmm))
+}
+
+fn py_str_or(value: Option<&Value>, default: &str) -> String {
+    match value {
+        None | Some(Value::Null) => default.to_owned(),
+        Some(Value::Bool(false)) => default.to_owned(),
+        Some(Value::Bool(true)) => "True".to_owned(),
+        Some(Value::String(s)) if s.is_empty() => default.to_owned(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => {
+            if n.as_f64() == Some(0.0) {
+                default.to_owned()
+            } else {
+                n.as_str().to_owned()
+            }
+        }
+        Some(Value::Array(a)) if a.is_empty() => default.to_owned(),
+        Some(Value::Object(o)) if o.is_empty() => default.to_owned(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn now_unix() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn compute(skill: &Path, sid: &str) -> String {
+    if let Some(now) = crate::contract_now() {
+        return compute_with_opts(skill, sid, now, LOCK_WAIT);
+    }
+    compute_with_clock(skill, sid, now_unix, LOCK_WAIT)
+}
+
+pub fn compute_with_opts(skill: &Path, sid: &str, now: f64, lock_wait: Duration) -> String {
+    compute_with_clock(skill, sid, || now, lock_wait)
+}
+
+pub fn compute_with_clock<F>(skill: &Path, sid: &str, clock: F, lock_wait: Duration) -> String
+where
+    F: FnMut() -> f64,
+{
+    compute_with_config(skill, sid, clock, lock_wait, &InjectConfig::default())
+}
+
+/// [`compute`] with the session's injection settings (see [`crate::inject`]).
+pub fn compute_cfg(skill: &Path, sid: &str, cfg: &InjectConfig) -> String {
+    if let Some(now) = crate::contract_now() {
+        return compute_with_config(skill, sid, || now, LOCK_WAIT, cfg);
+    }
+    compute_with_config(skill, sid, now_unix, LOCK_WAIT, cfg)
+}
+
+/// Core of every `compute*` entry point. With compaction off the returned text is the Python
+/// hook's text (the byte cap is applied later, in [`run_io_cfg`]); with it on, lines are
+/// compacted and, with dedup on, lines already injected into this session within the dedup
+/// window are dropped. The dedup state rides in this session's `hook_seen.json` entry, under
+/// the same sidecar lock, so it is written only when the cursor is.
+pub fn compute_with_config<F>(
+    skill: &Path,
+    sid: &str,
+    mut clock: F,
+    lock_wait: Duration,
+    cfg: &InjectConfig,
+) -> String
+where
+    F: FnMut() -> f64,
+{
+    let skill_abs = abspath(skill);
+    let d = skill_abs.join("daemon");
+    let _ = fs::create_dir_all(&d);
+
+    let ev = d.join("events.jsonl");
+    let ev1 = d.join("events.1.jsonl");
+    let seen_path = d.join("hook_seen.json");
+    let lock_path = d.join("hook_seen.lock");
+
+    // Blueprint Trap 5: acquire sidecar lock up to lock_wait (2s); if lock cannot be acquired,
+    // proceed read-only and skip writing hook_seen.json so the cursor stays intact.
+    let lock_guard = lock_sidecar(&lock_path, lock_wait, LOCK_POLL).ok();
+    let lock_acquired = lock_guard.is_some();
+    let now = clock();
+
+    let seen = load_json(&seen_path);
+    let mut sess = match seen.get("sessions") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    let existing_me = match sess.get(sid) {
+        Some(Value::Object(m)) => Some(m.clone()),
+        _ => None,
+    };
+    let st = load_json(&d.join("status.json"));
+    let mut out: Vec<String> = Vec::new();
+
+    let (age, at) = if !st.is_empty() {
+        status_age(&st, now)
+    } else {
+        (None, None)
+    };
+    let interval = number(st.get("interval_s"), Some(0.0));
+    let span = interval.and_then(|iv| {
+        let s = 3.0 * iv;
+        s.is_finite().then_some(s)
+    });
+    let limit = span.map(|s| STALE_S.max(s)).unwrap_or(STALE_S);
+    let stale = age.map(|a| a > limit).unwrap_or(true);
+
+    let cur = file_id(&ev);
+    let mut me: Map<String, Value>;
+    let off: u64;
+
+    if let Some(prev) = existing_me {
+        me = prev;
+        let saved_off = me.get("off").and_then(strict_u64);
+        let mut raw: Vec<Vec<u8>> = Vec::new();
+        let mut skipped = false;
+        if let Some(o) = saved_off {
+            let saved_id = me.get("id").and_then(Value::as_str);
+            if saved_id == Some(cur.as_str()) && o <= file_size(&ev) {
+                let (r, next_off, sk) = read_from(&ev, o);
+                raw = r;
+                off = next_off;
+                skipped = sk;
+            } else {
+                if let Some(pid) = saved_id.filter(|s| !s.is_empty()) {
+                    if file_id(&ev1) == pid && o <= file_size(&ev1) {
+                        let (r, _, sk) = read_from(&ev1, o);
+                        raw = r;
+                        skipped = sk;
+                    }
+                }
+                let (more, next_off, sk) = read_from(&ev, 0);
+                raw.extend(more);
+                off = next_off;
+                skipped = skipped || sk;
+            }
+        } else {
+            off = end_offset(&ev);
+        }
+        let lines = threshold_lines(&raw);
+        let extra = lines.len().saturating_sub(MAX_LINES);
+        if extra > 0 || (skipped && !lines.is_empty()) {
+            let label = if extra > 0 {
+                format!("{extra} more")
+            } else {
+                "older".to_owned()
+            };
+            out.push(format!(
+                "({label} usage events not shown; see {})",
+                ev.display()
+            ));
+        }
+        let start = lines.len().saturating_sub(MAX_LINES);
+        out.extend_from_slice(&lines[start..]);
+    } else {
+        me = Map::new();
+        if let Some(pl) = st.get("pace_line").and_then(Value::as_str) {
+            if !pl.is_empty() {
+                let prefix = if stale { "last known (stale): " } else { "" };
+                out.push(format!("{prefix}{pl}"));
+            }
+        }
+        if let Some(Value::Object(up)) = st.get("update") {
+            if up.get("available") == Some(&Value::Bool(true)) {
+                if let Some(msg) = up.get("message").and_then(Value::as_str) {
+                    if !msg.is_empty() {
+                        out.push(format!(
+                            "USAGE UPDATE | {msg} (tell the user; apply only after they say yes, with: {})",
+                            install_cmd(&d, "update")
+                        ));
+                    }
+                }
+            }
+        }
+        off = end_offset(&ev);
+    }
+
+    let err = if !stale {
+        st.get("error").and_then(Value::as_str).map(str::to_owned)
+    } else {
+        None
+    };
+    let prev_err = me.get("err").and_then(Value::as_str).map(str::to_owned);
+    if let Some(ref e) = err {
+        if !e.is_empty() && prev_err.as_deref() != Some(e.as_str()) {
+            out.push(format!("usage daemon error: {e}"));
+        }
+    }
+
+    let warned = number(me.get("warned"), Some(0.0));
+    if stale && warned.is_none_or(|w| w > now || now - w >= WARN_EVERY_S) {
+        let last = at
+            .map(|hhmm| format!("last update {hhmm}"))
+            .unwrap_or_else(|| "no status.json yet".to_owned());
+        out.push(format!(
+            "usage daemon is not running ({last}); start it: {}; if it stays down, run: {}",
+            install_cmd(&d, "start"),
+            install_cmd(&d, "check")
+        ));
+        me.insert("warned".to_owned(), json!(now));
+    }
+
+    let mut inject_state: Option<Value> = None;
+    let emitted: Vec<String> = if cfg.compact {
+        let lines = inject::compact_lines(&out);
+        if cfg.dedup {
+            let (emit, state) =
+                inject::dedup(&lines, me.get(inject::STATE_KEY), now, cfg.dedup_ttl_s);
+            inject_state = state;
+            emit
+        } else {
+            lines
+        }
+    } else {
+        out.clone()
+    };
+
+    // Rewrite hook_seen.json only when this session entry changed or last-seen is >= SEEN_REFRESH_S old
+    // (matches origin/main usage_hook.py), and only when the OS sidecar lock was acquired (Trap 5).
+    let prev_off_int = me.get("off").and_then(strict_u64);
+    let prev_id = me.get("id").and_then(Value::as_str);
+    let last_seen = number(me.get("seen"), Some(0.0));
+    let dirty = !out.is_empty()
+        || prev_off_int != Some(off)
+        || prev_id != Some(cur.as_str())
+        || prev_err != err
+        || last_seen.is_none_or(|ls| ls > now || now - ls >= SEEN_REFRESH_S);
+
+    if dirty && lock_acquired {
+        me.insert(
+            "err".to_owned(),
+            err.map(Value::String).unwrap_or(Value::Null),
+        );
+        me.insert("off".to_owned(), json!(off));
+        me.insert("id".to_owned(), Value::String(cur));
+        me.insert("seen".to_owned(), json!(now));
+        if let Some(state) = inject_state {
+            me.insert(inject::STATE_KEY.to_owned(), state);
+        }
+        sess.insert(sid.to_owned(), Value::Object(me));
+
+        sess.retain(|_, v| {
+            let Some(obj) = v.as_object() else {
+                return false;
+            };
+            let Some(s) = number(obj.get("seen"), Some(0.0)) else {
+                return false;
+            };
+            now - s <= KEEP_S
+        });
+
+        let mut root = Map::new();
+        root.insert("v".to_owned(), json!(1));
+        root.insert("sessions".to_owned(), Value::Object(sess));
+        save_json(&seen_path, &Value::Object(root));
+    }
+    drop(lock_guard);
+
+    emitted.join("\n")
+}
+
+/// Hook entry with settings from `<skill>/config.json` (compaction off unless configured).
+pub fn run_io(skill: &Path, stdin: impl Read, stdout: impl Write) {
+    let cfg = InjectConfig::load(&abspath(skill), false);
+    run_io_cfg(skill, stdin, stdout, &cfg);
+}
+
+/// Hook entry with explicit injection settings. The context text is capped at
+/// `cfg.max_bytes`; with compaction on the envelope uses compact JSON separators.
+pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &InjectConfig) {
+    let mut raw = Vec::new();
+    let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
+    let data = if raw.iter().any(|b| !b.is_ascii_whitespace()) {
+        match parse_strict(&raw, strict_limits()) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
+    } else {
+        Map::new()
+    };
+    let event = py_str_or(data.get("hook_event_name"), "UserPromptSubmit");
+    let sid = py_str_or(data.get("session_id"), "?");
+    let text = inject::cap_utf8(&compute_cfg(skill, &sid, cfg), cfg.max_bytes);
+    if !text.is_empty() && EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
+        let mut inner = Map::new();
+        inner.insert("hookEventName".to_owned(), Value::String(event));
+        inner.insert("additionalContext".to_owned(), Value::String(text));
+        let mut outer = Map::new();
+        outer.insert("hookSpecificOutput".to_owned(), Value::Object(inner));
+        let envelope = Value::Object(outer);
+        let line = if cfg.compact {
+            to_python_json_compact(&envelope)
+        } else {
+            to_python_json(&envelope)
+        };
+        let _ = stdout.write_all(line.as_bytes());
+        let _ = stdout.write_all(b"\n");
+        let _ = stdout.flush();
+    }
+}
+
+pub fn run(skill: &Path) {
+    run_with(skill, false);
+}
+
+/// Binary entry point. Advisory hook: fails open like `usage_hook.py` (`except BaseException:
+/// pass`): a panic anywhere injects nothing, prints nothing and the process exits 0.
+pub fn run_with(skill: &Path, force_compact: bool) {
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| {
+        let cfg = InjectConfig::load(&abspath(skill), force_compact);
+        run_io_cfg(skill, io::stdin().lock(), io::stdout().lock(), &cfg);
+    });
+}

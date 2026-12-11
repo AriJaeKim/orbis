@@ -1,0 +1,14 @@
+exit=0
+--stdout--
+Level: HOLD | watcher running
+Health: healthy
+Watcher snapshot updated 1 min ago
+Watcher alert level: Pause big tasks until the reset.
+Weekly: 42% used (even pace 40%), 150.2M left, reset 2026-12-11T13:00:00+00:00
+Session: 61% in window 14:00-19:00, ? left of 47.7M
+USAGE PACE Fri 16:59 | weekly ~42.5% (even-pace ceiling 40.0%)
+Meter         5h   Week  Resets                     Note
+Claude        61%  42%   2026-12-04T19:00:00+00:00
+Codex         12%  ?     2026-12-04T20:00:00+00:00
+Gemini (off)  ?    ?                                not connected yet
+--stderr--

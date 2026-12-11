@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbis v0.1.0 Field Guide</title>
+<meta name="description" content="Orbis v0.1.0 — local-first, open-source control center for running AI coding agents with live quota pacing, a native Rust daemon, a Tauri desktop app, and a private mobile web UI.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Orbis",
+  "alternateName": "Orbis",
+  "applicationCategory": "DeveloperApplication",
+  "softwareVersion": "0.1.0",
+  "license": "https://opensource.org/licenses/MIT",
+  "codeRepository": "https://github.com/AriJaeKim/fleet-watch",
+  "description": "Local-first, open-source control center for running AI coding agents with live quota pacing, a native Rust daemon, a Tauri desktop app, and a private mobile web UI."
+}
+</script>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+body { max-width: 68rem; padding: 2rem 1.25rem; margin: auto; }
+header { display: flex; flex-wrap: wrap; gap: 1.5rem; align-items: center; }
+header img { width: 96px; height: auto; }
+h1, h2 { line-height: 1.2; }
+h1 { font-size: clamp(2rem, 6vw, 3.75rem); margin: 0; }
+nav, main { margin-block: 2rem; }
+nav { display: flex; flex-wrap: wrap; gap: 1.25rem; }
+.features { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
+article { border: 1px solid GrayText; border-radius: .75rem; padding: 1rem 1.25rem; }
+code { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <img src="assets/fleet-watch-logo.png" alt="Orbis logo">
+  <div><h1>Orbis</h1><p>v0.1.0 &middot; Native Rust &middot; MIT</p></div>
+</header>
+<nav aria-label="Documentation">
+  <a href="SETUP.md">Install and troubleshoot</a>
+  <a href="ARCHITECTURE.md">Architecture</a>
+  <a href="https://github.com/AriJaeKim/fleet-watch/releases">Release downloads</a>
+</nav>
+<main>
+  <h2>Run and monitor agents from your own devices</h2>
+  <div class="features">
+    <article><h3>Daemon and desktop</h3><p><code>fw-daemon</code> collects state, <code>fleet-watch</code> checks health and usage, and <code>fw-hook-shim</code> connects supported clients. The Tauri desktop app displays live and saved state.</p></article>
+    <article><h3>Mobile over Tailscale</h3><p>The release scope includes Main Console, Subs, the First-Glance Agents sheet, long-press thread actions, and T3-style microphone and attachment controls on the private mobile web UI.</p></article>
+    <article><h3>Schedules and Auto mode</h3><p>The release scope includes editable task-aligned routing and quota-aware cloud fallback for scheduled tasks. Local LLM and Colab offload use configured backends.</p></article>
+    <article><h3>Android</h3><p>The release scope includes native Android Bubbles API support. Availability depends on the Android version and device notification settings.</p></article>
+  </div>
+  <h2>Special thanks</h2>
+  <p>Alan Barasch and everyone who tested Orbis and helped shape the release. <a href="https://github.com/AriJaeKim/fleet-watch/blob/main/THANKS.md">Full acknowledgments</a></p>
+</main>
+</body>
+</html>

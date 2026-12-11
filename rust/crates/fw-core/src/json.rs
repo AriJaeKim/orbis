@@ -1,0 +1,135 @@
+use serde_json::{Map, Value};
+use std::fmt;
+
+pub const MAX_DEPTH: usize = 128;
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub max_bytes: usize,
+    pub max_depth: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 4 << 20,
+            max_depth: MAX_DEPTH,
+        }
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum JsonError {
+    Size,
+    Depth,
+    Syntax,
+    DuplicateKey,
+    NonFinite,
+}
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid JSON ({self:?})")
+    }
+}
+impl std::error::Error for JsonError {}
+
+/// Parse scalar tokens with serde_json. Construct containers ourselves so duplicate
+/// keys (including escaped equivalents) and serde's private number tag stay unambiguous.
+pub fn parse_strict(bytes: &[u8], limits: Limits) -> Result<Value, JsonError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(JsonError::Size);
+    }
+    std::str::from_utf8(bytes).map_err(|_| JsonError::Syntax)?;
+    let mut parser = Parser {
+        bytes,
+        depth_limit: limits.max_depth.min(MAX_DEPTH),
+    };
+    let value = parser.value(0)?;
+    if parser.peek().is_some() {
+        return Err(JsonError::Syntax);
+    }
+    Ok(value)
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    depth_limit: usize,
+}
+impl Parser<'_> {
+    fn peek(&mut self) -> Option<u8> {
+        while matches!(self.bytes.first(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.bytes = &self.bytes[1..]
+        }
+        self.bytes.first().copied()
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.bytes = &self.bytes[1..];
+            true
+        } else {
+            false
+        }
+    }
+    fn scalar<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, JsonError> {
+        let mut stream = serde_json::Deserializer::from_slice(self.bytes).into_iter::<T>();
+        let v = stream
+            .next()
+            .ok_or(JsonError::Syntax)?
+            .map_err(|_| JsonError::Syntax)?;
+        self.bytes = &self.bytes[stream.byte_offset()..];
+        Ok(v)
+    }
+    fn value(&mut self, depth: usize) -> Result<Value, JsonError> {
+        let start = self.peek().ok_or(JsonError::Syntax)?;
+        if !matches!(start, b'[' | b'{') {
+            let v: Value = self.scalar()?;
+            if let Value::Number(n) = &v
+                && n.as_str().contains(['.', 'e', 'E'])
+                && n.as_f64().is_none_or(|f| !f.is_finite())
+            {
+                return Err(JsonError::NonFinite);
+            }
+            return Ok(v);
+        }
+        if depth >= self.depth_limit {
+            return Err(JsonError::Depth);
+        }
+        self.bytes = &self.bytes[1..];
+        if start == b'[' {
+            let mut values = Vec::new();
+            if !self.eat(b']') {
+                loop {
+                    values.push(self.value(depth + 1)?);
+                    if self.eat(b']') {
+                        break;
+                    }
+                    if !self.eat(b',') {
+                        return Err(JsonError::Syntax);
+                    }
+                }
+            }
+            Ok(Value::Array(values))
+        } else {
+            let mut obj = Map::new();
+            if !self.eat(b'}') {
+                loop {
+                    if self.peek() != Some(b'"') {
+                        return Err(JsonError::Syntax);
+                    }
+                    let key: String = self.scalar()?;
+                    if obj.contains_key(&key) {
+                        return Err(JsonError::DuplicateKey);
+                    }
+                    if !self.eat(b':') {
+                        return Err(JsonError::Syntax);
+                    }
+                    obj.insert(key, self.value(depth + 1)?);
+                    if self.eat(b'}') {
+                        break;
+                    }
+                    if !self.eat(b',') {
+                        return Err(JsonError::Syntax);
+                    }
+                }
+            }
+            Ok(Value::Object(obj))
+        }
+    }
+}

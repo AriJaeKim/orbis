@@ -1,0 +1,86 @@
+package com.fleetwatch.app;
+
+import java.net.URI;
+
+/** Pure connection guidance and WebView navigation state for JVM-side tests. */
+final class ConnectionStateDecider {
+    static final int ERROR_HOST_LOOKUP = -2;
+    static final int ERROR_CONNECT = -6;
+    static final int ERROR_IO = -7;
+    static final int ERROR_TIMEOUT = -8;
+    static final int ERROR_FAILED_SSL_HANDSHAKE = -11;
+
+    enum Action {
+        SET_SERVER_URL,
+        RETRY_CONNECTION,
+        CHECK_SERVER_CERTIFICATE
+    }
+
+    static final class Decision {
+        final Action action;
+        final boolean showTailscaleGuidance;
+
+        Decision(Action action, boolean showTailscaleGuidance) {
+            this.action = action;
+            this.showTailscaleGuidance = showTailscaleGuidance;
+        }
+    }
+
+    private long currentNavigationId;
+    private long failedNavigationId = -1;
+
+    static Decision decide(boolean hasServerUrl, int webErrorCode, boolean tlsFailure,
+                           String configuredServerUrl) {
+        boolean tailscale = isTailscaleProfile(configuredServerUrl);
+        if (!hasServerUrl) {
+            return new Decision(Action.SET_SERVER_URL, false);
+        }
+        if (tlsFailure || webErrorCode == ERROR_FAILED_SSL_HANDSHAKE) {
+            return new Decision(Action.CHECK_SERVER_CERTIFICATE, false);
+        }
+        switch (webErrorCode) {
+            case ERROR_HOST_LOOKUP:
+            case ERROR_TIMEOUT:
+            case ERROR_CONNECT:
+            case ERROR_IO:
+                return new Decision(Action.RETRY_CONNECTION, tailscale);
+            default:
+                return new Decision(Action.RETRY_CONNECTION, tailscale);
+        }
+    }
+
+    static boolean isTailscaleProfile(String configuredServerUrl) {
+        if (configuredServerUrl == null || configuredServerUrl.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            String host = URI.create(configuredServerUrl.trim()).getHost();
+            if (host == null) {
+                return false;
+            }
+            return host.toLowerCase(java.util.Locale.ROOT).endsWith(".ts.net")
+                    || ApkUpdateVerifier.isTailscaleCgnatIpv4(host);
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    long onNavigationStarted() {
+        return ++currentNavigationId;
+    }
+
+    void onMainFrameFailure(long navigationId) {
+        if (navigationId == currentNavigationId) {
+            failedNavigationId = navigationId;
+        }
+    }
+
+    /** Returns true only for a finish belonging to the current, non-failed navigation. */
+    boolean onPageFinished(long navigationId) {
+        if (navigationId != currentNavigationId || navigationId <= failedNavigationId) {
+            return false;
+        }
+        failedNavigationId = -1;
+        return true;
+    }
+}

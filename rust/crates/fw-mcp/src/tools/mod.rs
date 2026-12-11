@@ -1,0 +1,249 @@
+//! Fleet Watch MCP tools, compact JSON schemas, and projection helpers.
+
+pub mod collab_tools;
+pub mod lesson_tools;
+pub mod pace_status;
+pub mod queue_status;
+pub mod rag_search;
+pub mod team_gate;
+pub mod usage_history;
+pub mod usage_status;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::fmt;
+use std::path::Path;
+use std::sync::OnceLock;
+
+pub const MAX_FIELDS_LENGTH: usize = 1024;
+
+/// Tool argument validation error -> JSON-RPC `-32602 Invalid params`.
+/// Messages are fixed static strings and never echo untrusted caller input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadArguments(pub String);
+
+impl fmt::Display for BadArguments {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadArguments {}
+
+/// Outcome of invoking a tool: structured JSON payload + MCP `isError` flag.
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub payload: Value,
+    pub is_error: bool,
+}
+
+/// Shared read-only MCP tool annotations.
+pub fn read_only_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    })
+}
+
+/// Shared append-only MCP tool annotations (used by `collab_post`, `lesson_propose`, and `lesson_verify`).
+pub fn append_only_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+    })
+}
+
+/// Parse a comma-separated `fields` projection argument.
+pub fn parse_fields(value: &Value) -> Result<Vec<String>, BadArguments> {
+    static FIELD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = FIELD_RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
+    let Some(s) = value.as_str() else {
+        return Err(BadArguments(
+            "fields must be a comma-separated list of field names (up to 1024 characters)"
+                .to_owned(),
+        ));
+    };
+    if s.len() > MAX_FIELDS_LENGTH {
+        return Err(BadArguments(
+            "fields must be a comma-separated list of field names (up to 1024 characters)"
+                .to_owned(),
+        ));
+    }
+    let mut fields = Vec::new();
+    for part in s.split(',') {
+        let trimmed = part.trim();
+        if !re.is_match(trimmed) {
+            return Err(BadArguments(
+                "fields must be a comma-separated list of field names".to_owned(),
+            ));
+        }
+        fields.push(trimmed.to_owned());
+    }
+    Ok(fields)
+}
+
+/// Select only the requested top-level keys (always preserving `available` and `reason` if present).
+pub fn project_payload(payload: Value, fields: &[String]) -> Value {
+    let Value::Object(map) = payload else {
+        return payload;
+    };
+    let mut out = Map::new();
+    let mut wanted: Vec<&str> = vec!["available", "reason"];
+    for f in fields {
+        if !wanted.contains(&f.as_str()) {
+            wanted.push(f.as_str());
+        }
+    }
+    for key in wanted {
+        if let Some(v) = map.get(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Convert a list of JSON objects into a compact columnar `{columns, rows, extras?}` table.
+pub fn compact_rows(records: &[Value]) -> Value {
+    let objs: Vec<&Map<String, Value>> = records.iter().filter_map(Value::as_object).collect();
+    if objs.is_empty() {
+        return json!({
+            "columns": [],
+            "rows": []
+        });
+    }
+    let columns: Vec<String> = objs[0]
+        .keys()
+        .filter(|k| objs.iter().all(|row| row.contains_key(*k)))
+        .cloned()
+        .collect();
+    let shared: HashSet<&str> = columns.iter().map(String::as_str).collect();
+    let rows: Vec<Value> = objs
+        .iter()
+        .map(|row| {
+            Value::Array(
+                columns
+                    .iter()
+                    .map(|col| row.get(col).cloned().unwrap_or(Value::Null))
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut extras = Map::new();
+    for (idx, row) in objs.iter().enumerate() {
+        let mut extra = Map::new();
+        for (k, v) in *row {
+            if !shared.contains(k.as_str()) {
+                extra.insert(k.clone(), v.clone());
+            }
+        }
+        if !extra.is_empty() {
+            extras.insert(idx.to_string(), Value::Object(extra));
+        }
+    }
+    let mut table = Map::new();
+    table.insert(
+        "columns".to_owned(),
+        Value::Array(columns.into_iter().map(Value::String).collect()),
+    );
+    table.insert("rows".to_owned(), Value::Array(rows));
+    if !extras.is_empty() {
+        table.insert("extras".to_owned(), Value::Object(extras));
+    }
+    Value::Object(table)
+}
+
+/// Build the `tools/list` descriptor list (respecting `dispatch_gate.mcp_tool` toggle).
+pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
+    let mut tools = vec![
+        usage_status::descriptor(),
+        queue_status::descriptor(),
+        usage_history::descriptor(),
+        pace_status::descriptor(),
+        rag_search::descriptor(),
+    ];
+    if team_gate::mcp_tool_enabled(skill_dir) {
+        tools.push(team_gate::descriptor());
+    }
+    tools
+}
+
+/// Dispatch one `tools/call` by name.
+pub fn call_tool(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    queue_file: Option<&Path>,
+    now: f64,
+) -> Result<ToolOutput, BadArguments> {
+    match name {
+        "usage_status" => usage_status::handle_call(skill_dir, args, now),
+        "pace_status" => pace_status::handle_call(skill_dir, args, now),
+        "queue_status" => queue_status::handle_call(queue_file, args, now),
+        "usage_history" => usage_history::handle_call(skill_dir, args, now),
+        "rag_search" => rag_search::handle_call(skill_dir, args),
+        "team_gate" => team_gate::handle_call(skill_dir, args, now),
+        _ => Err(BadArguments("unknown tool".to_owned())),
+    }
+}
+
+/// `tools/list` with the collab tools appended when a channel is configured
+/// (`--collab-file`). Without one this is exactly [`list_tools`].
+pub fn list_tools_for(skill_dir: &Path, collab_file: Option<&Path>) -> Vec<Value> {
+    let mut tools = list_tools(skill_dir);
+    if collab_file.is_some() {
+        tools.extend(collab_tools::descriptors(skill_dir));
+    }
+    tools
+}
+
+/// [`call_tool`] plus the collab tools when a channel is configured; without one, collab tool
+/// names stay unknown.
+pub fn call_tool_for(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    queue_file: Option<&Path>,
+    collab_file: Option<&Path>,
+    now: f64,
+) -> Result<ToolOutput, BadArguments> {
+    match collab_file {
+        Some(channel) if collab_tools::is_collab_tool(name) => {
+            collab_tools::handle_call(name, args, skill_dir, channel, now)
+        }
+        _ => call_tool(name, args, skill_dir, queue_file, now),
+    }
+}
+
+/// [`list_tools_for`] plus enabled Coach Lesson tools (`lesson_status`, `lesson_list`,
+/// `lesson_get`, `lesson_search`, `lesson_match`, and when pinned `lesson_propose` /
+/// `lesson_verify`).
+pub fn list_tools_with_context(
+    skill_dir: &Path,
+    collab_file: Option<&Path>,
+    pinned_agent: Option<&str>,
+) -> Vec<Value> {
+    let mut tools = list_tools_for(skill_dir, collab_file);
+    tools.extend(lesson_tools::descriptors(skill_dir, pinned_agent));
+    tools
+}
+
+/// [`call_tool_for`] plus Coach Lesson tools when enabled in `config.json`.
+pub fn call_tool_with_context(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    queue_file: Option<&Path>,
+    collab_file: Option<&Path>,
+    pinned_agent: Option<&str>,
+    now: f64,
+) -> Result<ToolOutput, BadArguments> {
+    if lesson_tools::is_lesson_tool(name) {
+        return lesson_tools::handle_call(name, args, skill_dir, pinned_agent, now);
+    }
+    call_tool_for(name, args, skill_dir, queue_file, collab_file, now)
+}

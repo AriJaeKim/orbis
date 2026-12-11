@@ -1,0 +1,115 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import {
+  ProviderPacingAndInstallPanel,
+  buildProviderInstallScript,
+  createDefaultProviderPacing,
+  isProviderPacingDirty,
+  providerIds,
+  validateProviderPacing,
+} from "./index";
+import { ProviderInstallPreview } from "./ProviderPacingAndInstallPanel";
+
+describe("provider pacing", () => {
+  it("defaults every provider to independent, valid unlimited settings", () => {
+    const config = createDefaultProviderPacing();
+    for (const id of providerIds) {
+      expect(config[id].maxParallelStreams).toBeNull();
+      expect(validateProviderPacing(config[id])).toEqual([]);
+    }
+    config.claude.mode = "burn";
+    expect(config.codex.mode).toBe("auto");
+    expect(createDefaultProviderPacing().claude.mode).toBe("auto");
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects %s as a stream limit",
+    (maxParallelStreams) => {
+      expect(validateProviderPacing({ ...createDefaultProviderPacing().claude, maxParallelStreams }))
+        .toContain("Max parallel streams must be a positive whole number or unlimited.");
+    },
+  );
+
+  it("accepts equal caps and a positive integer stream limit", () => {
+    expect(validateProviderPacing({
+      mode: "catch_up", reserve5hPct: 50, hardCapPct: 50, maxParallelStreams: 1,
+    })).toEqual([]);
+  });
+
+  it.each([
+    [{ reserve5hPct: 90, hardCapPct: 89 }, "Hard cap must be at least the 5h reserve."],
+    [{ reserve5hPct: 100 }, "5h reserve must be between 50% and 99%."],
+    [{ reserve5hPct: NaN }, "5h reserve must be between 50% and 99%."],
+    [{ hardCapPct: 101 }, "Hard cap must be between 50% and 100%."],
+    [{ hardCapPct: 49 }, "Hard cap must be between 50% and 100%."],
+  ] as const)("rejects invalid percent settings %o", (patch, message) => {
+    expect(validateProviderPacing({ ...createDefaultProviderPacing().claude, ...patch })).toContain(message);
+  });
+
+  it("compares pacing values across independent snapshots", () => {
+    const saved = createDefaultProviderPacing();
+    const draft = createDefaultProviderPacing();
+    expect(isProviderPacingDirty(saved, draft)).toBe(false);
+    draft.ollama.maxParallelStreams = 1;
+    expect(isProviderPacingDirty(saved, draft)).toBe(true);
+    draft.ollama.maxParallelStreams = null;
+    expect(isProviderPacingDirty(saved, draft)).toBe(false);
+  });
+});
+
+describe("provider pacing panel SSR", () => {
+  it("renders unlimited for every provider with no apply or reset bar", () => {
+    const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel />);
+    expect(html.match(/∞ Unlimited/g)).toHaveLength(providerIds.length);
+    expect(html.match(/checked=""/g)).toHaveLength(providerIds.length);
+    expect(html.match(/disabled=""/g)).toHaveLength(providerIds.length);
+    expect(html.match(/Run as Script/g)).toHaveLength(providerIds.length);
+    expect(html).not.toContain("provider-pacing-actions");
+  });
+
+  it("renders Apply and Reset for a valid dirty draft", () => {
+    const draft = createDefaultProviderPacing();
+    draft.gemini.mode = "burn";
+    const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel draft={draft} />);
+    expect(html).toContain('class="provider-pacing-actions"');
+    expect(html).toContain('<button type="button">Apply</button>');
+    expect(html).toContain('<button type="button">Reset</button>');
+  });
+
+  it("disables Apply and renders errors for an invalid dirty draft", () => {
+    const draft = createDefaultProviderPacing();
+    draft.codex.hardCapPct = 79;
+    const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel draft={draft} />);
+    expect(html).toContain('<button type="button" disabled="">Apply</button>');
+    expect(html).toContain("Hard cap must be at least the 5h reserve.");
+  });
+});
+
+describe("provider setup scripts", () => {
+  it.each([
+    ["claude", "npm install -g @anthropic-ai/claude-code", "npm install -g @anthropic-ai/claude-code"],
+    ["codex", "npm install -g @openai/codex", "npm install -g @openai/codex"],
+    ["gemini", "npm install -g @google/gemini-cli", "npm install -g @google/gemini-cli"],
+    ["bonsai", "python bonsai_mcp_server.py", "python3 bonsai_mcp_server.py"],
+    ["ollama", "winget install --id Ollama.Ollama --exact", "brew install ollama"],
+  ] as const)("builds both scripts for %s", (id, windowsCommand, unixCommand) => {
+    const windows = buildProviderInstallScript(id, "windows");
+    expect(windows).toMatchObject({ filename: `${id}-setup.ps1`, command: windowsCommand });
+    expect(windows.lines).toContain(windows.command);
+    expect(windows.lines[windows.lines.length - 1]).toBe("exit $LASTEXITCODE");
+
+    const unix = buildProviderInstallScript(id, "unix");
+    expect(unix).toMatchObject({ filename: `${id}-setup.sh`, command: unixCommand });
+    expect(unix.lines[0]).toBe("#!/bin/sh");
+    expect(unix.lines).toContain(`exec ${unix.command}`);
+  });
+
+  it.each(["windows", "unix"] as const)("renders every %s script line in an ordered list", (platform) => {
+    const script = buildProviderInstallScript("codex", platform);
+    const html = renderToStaticMarkup(<ProviderInstallPreview providerId="codex" platform={platform} />);
+    expect(html).toContain(`aria-label="${script.filename}"`);
+    expect(html.match(/<li>/g)).toHaveLength(script.lines.length);
+    expect(html).toContain(script.command);
+    expect(html).toContain("Download Script");
+  });
+});

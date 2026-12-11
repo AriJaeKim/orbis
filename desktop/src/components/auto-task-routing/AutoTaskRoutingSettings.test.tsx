@@ -1,0 +1,76 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AutoTaskRoutingSettings } from "./AutoTaskRoutingSettings";
+import { type RoutingRule, type RoutingSettings } from "./autoTaskRoutingClient";
+
+afterEach(cleanup);
+
+function fixture() {
+  let settings: RoutingSettings = {
+    toggles: {
+      auto_routing_rules: [
+        { id: "light", label: "Light", tier: "light", model: "auto", effort: "low", match_keywords: ["docs"], enabled: true },
+        { id: "standard", label: "Standard", tier: "standard", model: "auto", effort: "medium", match_keywords: ["test"], enabled: true },
+        { id: "complex", label: "Complex", tier: "complex", model: "auto", effort: "high", match_keywords: ["auth"], enabled: true },
+      ],
+    },
+    auto_routing_models: {
+      light: ["auto", "gpt-6-luna"],
+      standard: ["auto", "claude-sonnet-5-5"],
+      complex: ["auto", "claude-opus-5-5"],
+    },
+  };
+  return {
+    load: vi.fn(async () => settings),
+    save: vi.fn(async (rules: RoutingRule[]) => {
+      settings = { ...settings, toggles: { auto_routing_rules: rules } };
+      return settings;
+    }),
+  };
+}
+
+describe("Auto-Mode Task Routing", () => {
+  it("saves editable tier settings, adds a custom rule, and removes it after reloading", async () => {
+    const client = fixture();
+    const { unmount } = render(<AutoTaskRoutingSettings client={client} />);
+    const standard = within(await screen.findByRole("group", { name: "Standard" }));
+    fireEvent.change(standard.getByLabelText("Model"), { target: { value: "claude-sonnet-5-5" } });
+    fireEvent.change(standard.getByLabelText("Effort"), { target: { value: "low" } });
+    fireEvent.change(standard.getByLabelText(/Keywords/), { target: { value: "review\n  integration tests  " } });
+    fireEvent.click(standard.getByLabelText("Enabled"));
+    fireEvent.click(screen.getByRole("button", { name: "+ Add Custom Rule" }));
+
+    const custom = within(screen.getByRole("group", { name: "Custom rule" }));
+    fireEvent.change(custom.getByLabelText("Label"), { target: { value: "Theme edits" } });
+    fireEvent.change(custom.getByLabelText("Tier"), { target: { value: "light" } });
+    fireEvent.change(custom.getByLabelText("Model"), { target: { value: "gpt-6-luna" } });
+    fireEvent.change(custom.getByLabelText(/Keywords/), { target: { value: "palette" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
+    await screen.findByText("Routing rules saved.");
+    expect(client.save.mock.calls[0][0]).toEqual(expect.arrayContaining([
+      { id: "standard", label: "Standard", tier: "standard", model: "claude-sonnet-5-5", effort: "low", match_keywords: ["review", "integration tests"], enabled: false },
+      { id: "custom-1", label: "Theme edits", tier: "light", model: "gpt-6-luna", effort: "low", match_keywords: ["palette"], enabled: true },
+    ]));
+
+    unmount();
+    render(<AutoTaskRoutingSettings client={client} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Theme edits rule" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
+    await screen.findByText("Routing rules saved.");
+    expect(client.save.mock.calls[1][0].map((rule) => rule.id)).toEqual(["light", "standard", "complex"]);
+  });
+
+  it("keeps the draft and offers another save after a daemon error", async () => {
+    const client = fixture();
+    client.save.mockRejectedValueOnce(new Error("Keywords must be unique."));
+    render(<AutoTaskRoutingSettings client={client} />);
+    const light = within(await screen.findByRole("group", { name: "Light" }));
+    const keywords = light.getByLabelText<HTMLTextAreaElement>(/Keywords/);
+    fireEvent.change(keywords, { target: { value: "docs\nDocs" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Keywords must be unique.");
+    expect(keywords.value).toBe("docs\nDocs");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save routing rules" }).disabled).toBe(false);
+  });
+});

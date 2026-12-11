@@ -1,0 +1,304 @@
+//! All leaf access is relative to a held directory. Lock guards release on drop.
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Component, Path},
+    time::Duration,
+};
+
+mod locks;
+pub use locks::{
+    LOCK_STALE, LOCK_WAIT, ReadingsLock, START_TIME_TOLERANCE_S, SidecarLock, lock_readings,
+    lock_sidecar, own_start_time_s, process_start_time_s, start_time_mismatch,
+};
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Directory,
+    Read,
+    Probe,
+    Append,
+    Stage,
+    Rotate,
+    Sidecar,
+    Legacy,
+    Cleanup,
+}
+fn unsafe_path() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "unverified storage object or component",
+    )
+}
+fn component(name: &str) -> io::Result<()> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['\\', '/', ':', '\0']) {
+        return Err(unsafe_path());
+    }
+    #[cfg(windows)]
+    {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap()
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        });
+        if reserved
+            || name.ends_with(['.', ' '])
+            || name.contains(['<', '>', '"', '|', '?', '*'])
+            || name.chars().any(|c| c < ' ')
+        {
+            return Err(unsafe_path());
+        }
+    }
+    Ok(())
+}
+fn unique_token() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub struct VerifiedDir {
+    handle: File,
+    #[cfg(windows)]
+    _ancestors: Vec<File>,
+}
+pub fn open_verified_dir(path: &Path) -> io::Result<VerifiedDir> {
+    // Gate installations may have a junctioned ancestor. Resolve that prefix once,
+    // then open every physical component (including the original leaf) no-follow.
+    check_path(path)?;
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let physical_parent = parent.canonicalize()?;
+        check_path(&physical_parent)?;
+        return VerifiedDir::walk(&physical_parent.join(name));
+    }
+    VerifiedDir::walk(path)
+}
+/// Validate the raw spelling before Windows can normalize drive-relative or device names.
+pub(crate) fn absolute_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(unsafe_path());
+    }
+    for part in path.components() {
+        match part {
+            Component::ParentDir => return Err(unsafe_path()),
+            Component::Normal(s) => component(s.to_str().ok_or_else(unsafe_path)?)?,
+            #[cfg(windows)]
+            Component::Prefix(p) if !local_disk_prefix(p.kind()) || !path.is_absolute() => {
+                return Err(unsafe_path());
+            }
+            _ => {}
+        }
+    }
+    #[cfg(windows)]
+    if path.has_root() && !path.is_absolute() {
+        return Err(unsafe_path());
+    }
+    std::path::absolute(path)
+}
+#[cfg(windows)]
+fn local_disk_prefix(prefix: std::path::Prefix<'_>) -> bool {
+    matches!(
+        prefix,
+        std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+    )
+}
+fn check_path(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(unsafe_path());
+    }
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if local_disk_prefix(p.kind()))
+    {
+        return Err(unsafe_path());
+    }
+    Ok(())
+}
+impl VerifiedDir {
+    /// Opens a directory without following symlinks or reparse points in any component.
+    pub fn strict(path: &Path) -> io::Result<Self> {
+        check_path(path)?;
+        Self::walk(path)
+    }
+    fn walk(path: &Path) -> io::Result<Self> {
+        let mut root = std::path::PathBuf::new();
+        let mut parts = path.components().peekable();
+        while parts
+            .peek()
+            .is_some_and(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
+            root.push(parts.next().unwrap().as_os_str())
+        }
+        #[cfg(windows)]
+        let mut ancestors = Vec::new();
+        let mut handle = platform::root(&root)?;
+        platform::id(&handle, true)?;
+        for part in parts {
+            let Component::Normal(s) = part else {
+                return Err(unsafe_path());
+            };
+            let name = s.to_str().ok_or_else(unsafe_path)?;
+            component(name)?;
+            let next = platform::open(&handle, name, Mode::Directory)?;
+            #[cfg(windows)]
+            ancestors.push(handle);
+            handle = next;
+            platform::id(&handle, true)?;
+        }
+        Ok(Self {
+            handle,
+            #[cfg(windows)]
+            _ancestors: ancestors,
+        })
+    }
+    fn open(&self, name: &str, mode: Mode) -> io::Result<File> {
+        component(name)?;
+        let file = platform::open(&self.handle, name, mode)?;
+        platform::id(&file, false)?;
+        Ok(file)
+    }
+    fn leaf(&self, name: &str) -> io::Result<Option<File>> {
+        match self.open(name, Mode::Probe) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn verify(&self, name: &str, file: &File) -> io::Result<()> {
+        if platform::id(&self.open(name, Mode::Probe)?, false)? != platform::id(file, false)? {
+            return Err(unsafe_path());
+        }
+        Ok(())
+    }
+    pub fn bounded_read(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let file = self.open(name, Mode::Read)?;
+        let before = file.metadata()?;
+        if before.len() > limit as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file exceeds byte limit",
+            ));
+        }
+        let mut data = Vec::new();
+        (&file)
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut data)?;
+        if data.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file exceeds byte limit",
+            ));
+        }
+        self.verify(name, &file)
+            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "file changed during read"))?;
+        let after = file.metadata()?;
+        if before.len() != after.len()
+            || before.modified()? != after.modified()?
+            || after.len() != data.len() as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "file changed during read",
+            ));
+        }
+        Ok(data)
+    }
+    /// Read at most the last `limit` bytes of a verified regular file.
+    /// Returns the tail bytes and the file length observed before the read.
+    pub fn bounded_tail(&self, name: &str, limit: usize) -> io::Result<(Vec<u8>, u64)> {
+        let mut file = self.open(name, Mode::Read)?;
+        let before = file.metadata()?;
+        let start = before.len().saturating_sub(limit as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut data = Vec::new();
+        (&file).take(limit as u64).read_to_end(&mut data)?;
+        self.verify(name, &file)
+            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "file changed during read"))?;
+        let after = file.metadata()?;
+        if before.len() != after.len()
+            || before.modified()? != after.modified()?
+            || start + data.len() as u64 != after.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "file changed during read",
+            ));
+        }
+        Ok((data, before.len()))
+    }
+    pub fn atomic_replace(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.leaf(name)?;
+        let stage = format!(".{name}.{}.tmp", unique_token()?);
+        let mut file = self.open(&stage, Mode::Stage)?;
+        let result = (|| {
+            file.write_all(data)?;
+            file.sync_all()?;
+            for attempt in 0..6 {
+                self.leaf(name)?;
+                self.verify(&stage, &file)?;
+                match platform::rename(&self.handle, &stage, &file, name) {
+                    Err(e)
+                        if attempt < 5
+                            && (e.kind() == io::ErrorKind::PermissionDenied || sharing(&e)) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(50 * (attempt + 1)))
+                    }
+                    other => return other,
+                }
+            }
+            unreachable!()
+        })();
+        if result.is_err() && self.verify(&stage, &file).is_ok() {
+            let _ = platform::remove(&self.handle, &stage, &file);
+        }
+        result
+    }
+    /// Rotate before appending when the previous file is strictly larger than limit.
+    /// As in the Python gate, the caller serializes competing writers.
+    pub fn rotating_append(
+        &self,
+        name: &str,
+        keep: &str,
+        limit: u64,
+        data: &[u8],
+    ) -> io::Result<()> {
+        component(keep)?;
+        if name == keep || cfg!(windows) && name.to_uppercase() == keep.to_uppercase() {
+            return Err(unsafe_path());
+        }
+        if let Some(prior) = self.leaf(name)?
+            && prior.metadata()?.len() > limit
+        {
+            let current = self.open(name, Mode::Rotate)?;
+            if platform::id(&prior, false)? != platform::id(&current, false)? {
+                return Err(unsafe_path());
+            }
+            self.leaf(keep)?;
+            self.verify(name, &current)?;
+            platform::rename(&self.handle, name, &current, keep)?;
+        }
+        let mut file = self.open(name, Mode::Append)?;
+        self.verify(name, &file)?;
+        file.write_all(data)
+    }
+}
+fn sharing(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}

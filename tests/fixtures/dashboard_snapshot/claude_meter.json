@@ -1,0 +1,8 @@
+{
+ "observed_at": "2026-12-04T16:58:00+00:00",
+ "written_at": "2026-12-04T16:58:01+00:00",
+ "rate_limits": {
+  "five_hour": {"used_percentage": 61, "resets_at": "2026-12-04T19:00:00+00:00"},
+  "seven_day": {"used_percentage": 42.5, "resets_at": "2026-12-11T13:00:00+00:00"}
+ }
+}

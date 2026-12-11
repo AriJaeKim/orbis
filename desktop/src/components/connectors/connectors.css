@@ -1,0 +1,359 @@
+/* External Connectors UI — Desktop tokens, mobile-safe, forced-colors safe. */
+.cn-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  width: 100%;
+  color: var(--text, #e6ebf5);
+  padding-bottom: 72px;
+}
+
+.cn-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cn-title {
+  font-size: 20px;
+  font-weight: 650;
+  margin: 0;
+  flex: 1 1 auto;
+}
+
+.cn-subtitle {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted, #8b97ad);
+  font-size: 13px;
+  order: 3;
+}
+
+.cn-invariants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cn-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+}
+
+.cn-badge-ok {
+  color: var(--accent, #38d39f);
+  border-color: var(--accent, #38d39f);
+}
+
+.cn-badge-info {
+  color: var(--info, #5aa9ff);
+  border-color: var(--info, #5aa9ff);
+}
+
+.cn-badge-muted {
+  color: var(--muted, #8b97ad);
+}
+
+.cn-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cn-tab {
+  background: var(--panel-2, #182032);
+  color: var(--muted, #8b97ad);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+
+.cn-tab-active {
+  color: var(--text, #e6ebf5);
+  border-color: var(--info, #5aa9ff);
+  font-weight: 600;
+}
+
+.cn-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cn-item,
+.cn-card {
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.cn-item-off .cn-item-text {
+  opacity: 0.7;
+}
+
+.cn-item-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cn-item-text {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cn-item-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cn-desc,
+.cn-hint,
+.cn-meta {
+  color: var(--muted, #8b97ad);
+  font-size: 12px;
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+.cn-meta code {
+  color: var(--text, #e6ebf5);
+}
+
+.cn-tag {
+  font-size: 11px;
+  color: var(--muted, #8b97ad);
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.cn-tag-custom {
+  color: var(--info, #5aa9ff);
+}
+
+.cn-pill {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid currentColor;
+}
+
+.cn-pill-notification_sink {
+  color: var(--info, #5aa9ff);
+}
+
+.cn-pill-work_tracker {
+  color: var(--accent, #38d39f);
+}
+
+.cn-pill-approval {
+  color: var(--warn, #f5b84b);
+}
+
+.cn-drawer {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line, #243049);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+
+.cn-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted, #8b97ad);
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.cn-field input,
+.cn-field select,
+.cn-field textarea {
+  background: var(--panel-2, #182032);
+  color: var(--text, #e6ebf5);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font: inherit;
+  min-width: 0;
+}
+
+.cn-guards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+}
+
+.cn-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.cn-check-locked {
+  color: var(--accent, #38d39f);
+}
+
+.cn-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.cn-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cn-card h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+
+.cn-btn {
+  background: var(--panel-2, #182032);
+  color: var(--text, #e6ebf5);
+  border: 1px solid var(--line, #243049);
+  border-radius: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  font: inherit;
+  align-self: flex-start;
+}
+
+.cn-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cn-primary {
+  background: var(--accent, #38d39f);
+  color: #06110d;
+  border-color: var(--accent, #38d39f);
+  font-weight: 600;
+}
+
+.cn-danger {
+  color: var(--bad, #f2686b);
+  border-color: var(--bad, #f2686b);
+}
+
+.cn-error {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--bad, #f2686b);
+  color: var(--bad, #f2686b);
+  font-size: 13px;
+}
+
+.cn-test-status {
+  margin: 0;
+  font-size: 12px;
+}
+
+.cn-ok {
+  color: var(--accent, #38d39f);
+}
+
+.cn-bad {
+  color: var(--bad, #f2686b);
+}
+
+.cn-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.cn-preview-code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.cn-bar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+}
+
+.cn-bar-msg {
+  margin-right: auto;
+  font-size: 13px;
+  color: var(--muted, #8b97ad);
+}
+
+.cn-btn:focus-visible,
+.cn-tab:focus-visible,
+.cn-root input:focus-visible,
+.cn-root select:focus-visible,
+.cn-root textarea:focus-visible {
+  outline: 2px solid var(--info, #5aa9ff);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .cn-pill,
+  .cn-badge,
+  .cn-item,
+  .cn-card,
+  .cn-bar {
+    border-color: CanvasText;
+  }
+  .cn-primary {
+    forced-color-adjust: none;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+}

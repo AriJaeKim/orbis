@@ -1,0 +1,10 @@
+exit=1
+--stdout--
+Level: ? | watcher unknown
+Health: unknown
+Watcher snapshot time unknown
+Waiting for the watcher...
+Weekly: ? used (even pace ?), ? left, reset ?
+Session: ? in window ?, ? left of ?
+Meter  5h  Week  Resets  Note
+--stderr--

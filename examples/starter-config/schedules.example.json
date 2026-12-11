@@ -1,0 +1,67 @@
+{
+  "_comment": "Redacted 24/7 Autopilot Loops template compatible with fw-daemon POST /v1/schedules. Templates default to status='paused' until you activate them.",
+  "daemon_config_snippet": {
+    "daemon_http": {
+      "enabled": true,
+      "port": 0
+    },
+    "daemon_schedules": {
+      "enabled": true,
+      "tick_interval_secs": 15
+    }
+  },
+  "schedules": [
+    {
+      "name": "Queue and Gate Tick",
+      "category": "autopilot",
+      "status": "paused",
+      "cadence": {
+        "kind": "interval",
+        "interval_secs": 900
+      },
+      "timezone": "UTC",
+      "provider": "<PROVIDER_ID>",
+      "model": "<ORCHESTRATOR_MODEL>",
+      "prompt": "Check gate_queue status, list open PRs in <ORG>/<REPO>, remove any CONFLICTING queue entries, enqueue unverified ready heads into the serial CORE slot, and record a concise status note if any action was taken."
+    },
+    {
+      "name": "Worktree Hygiene Sweep",
+      "category": "autopilot",
+      "status": "paused",
+      "cadence": {
+        "kind": "cron",
+        "expression": "15 */6 * * *"
+      },
+      "timezone": "UTC",
+      "provider": "<PROVIDER_ID>",
+      "model": "<WORKER_MODEL>",
+      "prompt": "Run a dry-run scan via tools/worktree_hygiene.py against <WORKTREE_ROOT>. Report merged or orphaned worktrees older than 24 hours without deleting outside task scratch directories."
+    },
+    {
+      "name": "Smart-Glasses Footprint Audit",
+      "category": "autopilot",
+      "status": "paused",
+      "cadence": {
+        "kind": "cron",
+        "expression": "30 3 * * *"
+      },
+      "timezone": "UTC",
+      "provider": "<PROVIDER_ID>",
+      "model": "<WORKER_MODEL>",
+      "prompt": "Run a read-only footprint, memory, and cold-start latency audit across constrained client targets (mobile/smart-glasses builds). Summarize regressions over budget with file:line evidence."
+    },
+    {
+      "name": "Morning Review Digest",
+      "category": "autopilot",
+      "status": "paused",
+      "cadence": {
+        "kind": "cron",
+        "expression": "0 15 * * *"
+      },
+      "timezone": "America/Los_Angeles",
+      "provider": "<PROVIDER_ID>",
+      "model": "<ORCHESTRATOR_MODEL>",
+      "prompt": "Compile a concise morning digest covering: (1) PRs merged overnight with SHAs, (2) open PRs awaiting owner decision or review, (3) gate verification pass/fail summary, and (4) current provider pace and headroom."
+    }
+  ]
+}

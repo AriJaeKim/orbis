@@ -1,0 +1,101 @@
+.provider-pacing {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.provider-pacing fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border, #697582);
+  border-radius: 0.5rem;
+}
+
+.provider-pacing legend {
+  padding-inline: 0.35rem;
+  font-weight: 600;
+}
+
+.provider-pacing-controls,
+.provider-pacing-pills,
+.provider-pacing-install,
+.provider-pacing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.provider-pacing-controls {
+  align-items: start;
+  gap: 1rem;
+}
+
+.provider-pacing-controls label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.provider-pacing-controls input[type="number"] {
+  width: 7rem;
+}
+
+.provider-pacing-controls .provider-pacing-unlimited {
+  display: flex;
+  align-items: center;
+  margin-top: 0.25rem;
+}
+
+.provider-pacing-pills button {
+  border-radius: 999px;
+  padding-inline: 0.65rem;
+}
+
+.provider-pacing-pills [aria-pressed="true"],
+.provider-pacing-pills [aria-selected="true"] {
+  color: HighlightText;
+  background: Highlight;
+}
+
+.provider-pacing-install {
+  align-items: center;
+  margin-top: 0.75rem;
+}
+
+.provider-pacing-install code {
+  overflow-wrap: anywhere;
+}
+
+.provider-pacing-errors {
+  margin-block: 0.5rem;
+}
+
+.provider-pacing-actions {
+  justify-content: flex-end;
+}
+
+.provider-pacing dialog {
+  max-width: min(42rem, 90vw);
+  color: CanvasText;
+  background: Canvas;
+  border: 1px solid var(--border, #697582);
+  border-radius: 0.5rem;
+}
+
+.provider-pacing dialog::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+.provider-pacing dialog form {
+  display: inline-block;
+  margin: 0.5rem;
+}
+
+.provider-pacing-script {
+  padding-inline-start: 2.5rem;
+  overflow: auto;
+}
+
+.provider-pacing-script li {
+  padding-inline-start: 0.5rem;
+  white-space: pre;
+}

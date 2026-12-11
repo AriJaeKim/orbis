@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Light theme; values-night/colors.xml has the dark one. -->
+<resources>
+    <color name="background">#FFF7F8FA</color>
+    <color name="dashboard_card">#FFFFFFFF</color>
+    <color name="text">#FF1F2328</color>
+    <color name="text_quiet">#FF59636E</color>
+    <color name="accent">#FF0B57D0</color>
+    <color name="on_accent">#FFFFFFFF</color>
+    <color name="problem">#FFB3261E</color>
+    <color name="ic_launcher_background">#FF0B57D0</color>
+    <!-- E2 compact tokens from gui/visual_styles.py; sample cards only. -->
+    <color name="phone_basic_surface">#ffffff</color>
+    <color name="phone_basic_text">#111827</color>
+    <color name="phone_basic_muted">#4b5563</color>
+    <color name="phone_basic_track">#e6e8ec</color>
+    <color name="phone_basic_fill">#3554d1</color>
+    <color name="phone_basic_border">#878e99</color>
+    <color name="phone_forest_surface">#FCFDF9</color>
+    <color name="phone_forest_text">#172A21</color>
+    <color name="phone_forest_muted">#42584A</color>
+    <color name="phone_forest_track">#DEE7DC</color>
+    <color name="phone_forest_fill">#1F664B</color>
+    <color name="phone_forest_border">#687D6C</color>
+</resources>

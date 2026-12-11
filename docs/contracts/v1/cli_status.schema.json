@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fleet Watch CLI status v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "demo",
+    "now",
+    "watcher",
+    "snapshot_age_s",
+    "snapshot_text",
+    "advice",
+    "meters",
+    "level",
+    "pace_line",
+    "session_window",
+    "reset",
+    "error",
+    "weekly_pct",
+    "weekly_elapsed_pct",
+    "weekly_left_m",
+    "session_pct",
+    "session_left_m",
+    "session_budget_m"
+  ],
+  "properties": {
+    "schema": {"const": 1},
+    "demo": {"type": "boolean"},
+    "now": {"type": "string", "format": "date-time"},
+    "watcher": {"enum": ["unknown", "running", "not running"]},
+    "snapshot_age_s": {"type": ["number", "null"], "minimum": 0},
+    "snapshot_text": {"type": "string"},
+    "advice": {"type": "string"},
+    "meters": {"type": "array", "items": {"$ref": "#/$defs/meter"}},
+    "level": {"type": ["string", "null"]},
+    "pace_line": {"type": ["string", "null"]},
+    "session_window": {"type": ["string", "null"]},
+    "reset": {"type": ["string", "null"]},
+    "error": {"type": ["string", "null"]},
+    "weekly_pct": {"type": ["number", "null"]},
+    "weekly_elapsed_pct": {"type": ["number", "null"]},
+    "weekly_left_m": {"type": ["number", "null"]},
+    "session_pct": {"type": ["number", "null"]},
+    "session_left_m": {"type": ["number", "null"]},
+    "session_budget_m": {"type": ["number", "null"]}
+  },
+  "$defs": {
+    "meter": {
+      "type": "object",
+      "required": ["name", "source", "five_hour", "week", "resets_at", "as_of", "live", "note"],
+      "properties": {
+        "name": {"type": "string"},
+        "source": {"type": "string"},
+        "five_hour": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "week": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "resets_at": {"type": ["string", "null"], "format": "date-time"},
+        "as_of": {
+          "description": "Source as_of value passed through unchanged, normally an ISO date-time or null."
+        },
+        "live": {"type": "boolean"},
+        "note": {"type": "string"}
+      }
+    }
+  }
+}

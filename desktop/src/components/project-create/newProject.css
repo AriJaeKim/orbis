@@ -1,0 +1,192 @@
+/* Prominent New Project CTA and spacious creation dialog. */
+
+.np-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.np-cta-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 9px 18px;
+  font-size: 14px;
+  font-weight: 650;
+  border-radius: 10px;
+  margin-top: 0;
+}
+
+.np-cta-btn.is-prominent {
+  min-height: 50px;
+  min-width: 210px;
+  padding: 13px 26px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  border-radius: 12px;
+}
+
+.np-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--popover-scrim-bg, var(--panel));
+  -webkit-backdrop-filter: var(--popover-scrim-filter, blur(18px));
+  backdrop-filter: var(--popover-scrim-filter, blur(18px));
+}
+
+.np-modal {
+  width: min(560px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 12px);
+  box-shadow: var(--popover-scrim-shadow, 0 12px 36px rgba(0, 0, 0, 0.55));
+}
+
+.np-modal.is-prominent {
+  width: min(620px, 100%);
+}
+
+.np-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.np-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 24px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.np-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.np-sub {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.np-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 24px;
+}
+
+.np-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.np-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.np-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  font-size: 15px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.np-textarea {
+  min-height: 88px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.np-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.np-orchestrator-locked {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.np-auto-pill {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 650;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-line);
+}
+
+.np-error {
+  margin: 0;
+  font-size: 13px;
+  color: var(--bad);
+}
+
+.np-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 16px 24px 20px;
+  border-top: 1px solid var(--line);
+}
+
+.np-submit-btn {
+  min-height: 46px;
+  padding: 10px 22px;
+  font-size: 15px;
+  font-weight: 700;
+  margin-top: 0;
+}
+
+.np-cancel-btn {
+  min-height: 46px;
+  padding: 10px 18px;
+}
+
+@media (forced-colors: active) {
+  .np-modal,
+  .np-input,
+  .np-orchestrator-locked,
+  .np-auto-pill {
+    border: 1px solid CanvasText;
+  }
+
+  .np-cta-btn.is-prominent,
+  .np-submit-btn {
+    border: 2px solid Highlight;
+    forced-color-adjust: auto;
+  }
+}

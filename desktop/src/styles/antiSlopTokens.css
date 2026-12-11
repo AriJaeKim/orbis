@@ -1,0 +1,95 @@
+/* Fleet Watch Anti-AI-Slop Phase 1a Design Tokens
+ * Monochrome surface ladder + 1 semantic accent, 1px tonal hairlines,
+ * strict 4px/8px spacing grid, instrument-panel typography, and WCAG 2.2 AA focus rings.
+ */
+
+:root {
+  /* Monochrome surface ladder */
+  --fw-canvas: #0b0d10;
+  --fw-surface-1: #111419;
+  --fw-surface-2: #171b22;
+  --fw-surface-hover: #1e232c;
+
+  /* Tonal hairline border */
+  --fw-border-color: rgba(255, 255, 255, 0.07);
+  --fw-border-hairline: 1px solid var(--fw-border-color);
+
+  /* Text hierarchy */
+  --fw-text-primary: #e6ebf5;
+  --fw-text-secondary: #a8b2c3;
+  --fw-text-muted: #7c8698;
+
+  /* Semantic-only signals + 1 primary action accent */
+  --fw-ok: #38d39f;
+  --fw-warn: #f5b84b;
+  --fw-bad: #f2686b;
+  --fw-accent: #5aa9ff;
+  --fw-focus-ring: var(--fw-accent);
+
+  /* Strict 4px / 8px spacing scale */
+  --fw-space-1: 4px;
+  --fw-space-2: 8px;
+  --fw-space-3: 12px;
+  --fw-space-4: 16px;
+  --fw-space-6: 24px;
+
+  /* Derived layout & density tokens */
+  --fw-radius-sm: var(--fw-space-1);
+  --fw-radius-md: var(--fw-space-2);
+  --fw-row-pad-y: var(--fw-space-2);
+  --fw-row-pad-x: var(--fw-space-3);
+
+  /* Instrument-panel typography */
+  --fw-font-sans: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  --fw-font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --fw-font-size-meta: 12px;
+
+  /* Snappy micro-transition (<120ms) */
+  --fw-transition-fast: 100ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Instrument-panel typography utilities */
+.fw-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.fw-mono-meta {
+  font-family: var(--fw-font-mono);
+  font-size: var(--fw-font-size-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--fw-text-muted);
+}
+
+/* Crisp 1px micro-border row/card utility (replaces heavy drop shadows) */
+.fw-hairline-row {
+  background: var(--fw-surface-1);
+  border: var(--fw-border-hairline);
+  border-radius: var(--fw-radius-md);
+  padding: var(--fw-row-pad-y) var(--fw-row-pad-x);
+  box-shadow: none;
+  transition: background var(--fw-transition-fast);
+}
+
+.fw-hairline-row:hover {
+  background: var(--fw-surface-hover);
+}
+
+/* WCAG 2.2 AA :focus-visible ring across interactive controls */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fleet Watch team gate and pace status v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "updated_at",
+    "observed_at",
+    "enabled",
+    "switch",
+    "toggles",
+    "settings",
+    "meters",
+    "pools",
+    "policy",
+    "errors"
+  ],
+  "properties": {
+    "schema": {"const": "fw.team_gate/1"},
+    "updated_at": {"type": "number"},
+    "observed_at": {"type": "string", "format": "date-time"},
+    "enabled": {"type": "boolean"},
+    "switch": {
+      "type": "object",
+      "required": ["enabled", "since"],
+      "properties": {"enabled": {"type": "boolean"}, "since": {"type": "number"}}
+    },
+    "toggles": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "step_down",
+        "pace_exemptions",
+        "daemon_file",
+        "posts",
+        "mcp_tool",
+        "enforce",
+        "throttle",
+        "failover"
+      ],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "step_down": {"type": "boolean"},
+        "pace_exemptions": {"type": "boolean"},
+        "daemon_file": {"type": "boolean"},
+        "posts": {"type": "boolean"},
+        "mcp_tool": {"type": "boolean"},
+        "enforce": {"type": "boolean"},
+        "throttle": {"type": "boolean"},
+        "failover": {"type": "boolean"}
+      }
+    },
+    "settings": {
+      "type": "object",
+      "required": [
+        "reopen_margin_pts",
+        "hold_at_pct",
+        "prior_max_age_s",
+        "post_min_gap_s",
+        "doc_max_age_s",
+        "stuck_after_s",
+        "clock_skew_s",
+        "max_doc_bytes",
+        "hook_log_max_bytes",
+        "team_status_max_age_s",
+        "retry_after_default_s",
+        "retry_after_max_s",
+        "rate_window_s"
+      ],
+      "properties": {
+        "reopen_margin_pts": {"type": "number", "minimum": 0, "maximum": 50},
+        "hold_at_pct": {"type": "number", "minimum": 1, "maximum": 100},
+        "prior_max_age_s": {"type": "integer", "minimum": 60, "maximum": 86400},
+        "post_min_gap_s": {"type": "integer", "minimum": 0, "maximum": 86400},
+        "doc_max_age_s": {"type": "integer", "minimum": 60, "maximum": 86400},
+        "stuck_after_s": {"type": "integer", "minimum": 60, "maximum": 604800},
+        "clock_skew_s": {"type": "integer", "minimum": 0, "maximum": 3600},
+        "max_doc_bytes": {"type": "integer", "minimum": 1024, "maximum": 16777216},
+        "hook_log_max_bytes": {"type": "integer", "minimum": 1024, "maximum": 16777216},
+        "team_status_max_age_s": {"type": "integer", "minimum": 60, "maximum": 86400},
+        "retry_after_default_s": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "retry_after_max_s": {"type": "integer", "minimum": 60, "maximum": 86400},
+        "rate_window_s": {"type": "integer", "minimum": 1, "maximum": 3600}
+      }
+    },
+    "meters": {"type": "object", "additionalProperties": {"$ref": "#/$defs/meter"}},
+    "pools": {"type": "object", "additionalProperties": {"$ref": "#/$defs/pool"}},
+    "policy": {
+      "type": "object",
+      "required": [
+        "pace_exempt_agents",
+        "orchestrators",
+        "no_step_down_pools",
+        "worker_tiers",
+        "worker_drivers",
+        "step_down",
+        "pace_exemptions",
+        "hook"
+      ],
+      "properties": {
+        "pace_exempt_agents": {"type": "array", "items": {"type": "string"}},
+        "orchestrators": {"type": "array", "items": {"type": "string"}},
+        "no_step_down_pools": {"type": "array", "items": {"type": "string"}},
+        "worker_tiers": {
+          "type": "object",
+          "additionalProperties": {"type": "array", "items": {"type": "string"}}
+        },
+        "worker_drivers": {"type": "object", "additionalProperties": {"type": "string"}},
+        "step_down": {"type": "boolean"},
+        "pace_exemptions": {"type": "boolean"},
+        "hook": {
+          "type": "object",
+          "required": ["title_delims", "targets"],
+          "properties": {
+            "title_delims": {"type": "array", "items": {"type": "string"}},
+            "targets": {"type": "object", "additionalProperties": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "errors": {"type": "array", "items": {"type": "string"}},
+    "deferred_latches": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["observed_at", "since"],
+        "properties": {"observed_at": {"type": "number"}, "since": {"type": ["number", "null"]}}
+      }
+    }
+  },
+  "$defs": {
+    "meter": {
+      "type": "object",
+      "required": ["state", "reason", "gap_pts", "usage_percent", "elapsed_pct", "observed_at"],
+      "properties": {
+        "state": {"enum": ["open", "hold"]},
+        "reason": {"enum": ["unknown", "at_cap", "over_pace", "at_or_under_pace"]},
+        "gap_pts": {"type": ["number", "null"]},
+        "usage_percent": {"type": ["number", "null"]},
+        "elapsed_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "observed_at": {"type": ["number", "null"]},
+        "reset_at": {"type": ["number", "null"]},
+        "burn_mode": {"const": true}
+      }
+    },
+    "pool": {
+      "type": "object",
+      "required": [
+        "state",
+        "reason",
+        "gap_pts",
+        "usage_percent",
+        "meter",
+        "agents",
+        "dispatchers",
+        "meters",
+        "enabled",
+        "latched",
+        "since",
+        "previous",
+        "failover"
+      ],
+      "properties": {
+        "state": {"enum": ["open", "hold"]},
+        "reason": {"type": "string"},
+        "gap_pts": {"type": ["number", "null"]},
+        "usage_percent": {"type": ["number", "null"]},
+        "meter": {"type": ["string", "null"]},
+        "agents": {"type": "array", "items": {"type": "string"}},
+        "dispatchers": {"type": "array", "items": {"type": "string"}},
+        "meters": {"type": "array", "items": {"type": "string"}},
+        "enabled": {"type": "boolean"},
+        "latched": {"type": "boolean"},
+        "since": {"type": "number"},
+        "previous": {"enum": ["open", "hold", null]},
+        "failover": {"type": ["string", "null"]},
+        "burn_providers": {"type": "array", "items": {"type": "string"}},
+        "pace_only": {"type": "boolean"},
+        "step_down": {"type": "string"},
+        "provider": {"type": "string"},
+        "retry_at": {"type": "number"}
+      }
+    },
+    "paceStatus": {
+      "type": "object",
+      "required": ["available", "lines"],
+      "properties": {
+        "available": {"type": "boolean"},
+        "lines": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}

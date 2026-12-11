@@ -1,0 +1,338 @@
+/* Orchestrator page — full-screen (<=720px) and split (>720px). Uses global tokens from styles.css. */
+
+.orch-page {
+  --orch-gutter: 16px;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  background: var(--bg, #0b0f17);
+  color: var(--text, #e6ebf5);
+}
+
+.orch-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  height: 100dvh;
+}
+
+.orch-split {
+  height: 100%;
+  min-height: 0;
+  border-left: 1px solid var(--line, #243049);
+}
+
+.orch-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: env(safe-area-inset-top) var(--orch-gutter) 0;
+  background: var(--panel, #121826);
+  border-bottom: 1px solid var(--line, #243049);
+  z-index: 2;
+}
+
+.orch-top strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.orch-back,
+.orch-pill-btn,
+.orch-send,
+.orch-new-chip,
+.orch-menu-item {
+  font: inherit;
+  color: var(--text, #e6ebf5);
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  border-radius: 999px;
+  padding: 8px 14px;
+  min-height: 40px;
+  cursor: pointer;
+}
+
+.orch-back:focus-visible,
+.orch-pill-btn:focus-visible,
+.orch-send:focus-visible,
+.orch-new-chip:focus-visible,
+.orch-menu-item:focus-visible,
+.orch-textarea:focus-visible { outline: 2px solid var(--accent, #38d39f); outline-offset: 2px; }
+
+.orch-page button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.orch-pill {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  color: var(--muted, #8b97ad);
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orch-pill.orch-running { color: var(--ok, #38d39f); }
+.orch-pill.orch-blocked { color: var(--bad, #f2686b); }
+
+.orch-thread-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px var(--orch-gutter);
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  background: var(--panel, #121826);
+  border-bottom: 1px solid var(--line, #243049);
+}
+.orch-thread-strip::-webkit-scrollbar { display: none; }
+
+.orch-thread-pill {
+  flex: none;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  color: var(--muted, #8b97ad);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.orch-thread-pill.is-active {
+  border-color: var(--accent, #38d39f);
+  color: var(--text, #e6ebf5);
+  font-weight: 600;
+}
+.orch-thread-pill.is-subagent {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.orch-thread-pill:focus-visible { outline: 2px solid var(--accent, #38d39f); outline-offset: 2px; }
+
+.orch-readonly {
+  padding: 8px var(--orch-gutter);
+  color: var(--warn, #f5b84b);
+  background: var(--panel-2, #182032);
+  border-bottom: 1px solid var(--line, #243049);
+  font-size: 13px;
+}
+
+.orch-stream {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px var(--orch-gutter);
+  list-style: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.orch-entry { overflow-wrap: anywhere; padding: 10px 12px; border-radius: var(--radius, 12px); background: var(--panel, #121826); border: 1px solid var(--line, #243049); }
+.orch-entry.orch-user { align-self: flex-end; white-space: pre-wrap; background: var(--panel-2, #182032); border-color: var(--accent, #38d39f); }
+.orch-entry:not(.orch-user) { font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; white-space: normal; }
+.orch-entry.orch-system { color: var(--muted, #8b97ad); background: transparent; border-style: dashed; }
+.orch-entry.orch-clarify { border-color: var(--warn, #f5b84b); }
+.orch-agent { color: var(--info, #5aa9ff); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; display: inline-block; margin-bottom: 4px; }
+.orch-msg-foot { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(36, 48, 73, 0.55); }
+.orch-partial-badge { margin-right: auto; font-size: 11.5px; line-height: 1.2; padding: 2px 8px; border-radius: 999px; color: var(--warn, #f5b84b); border: 1px solid rgba(245, 184, 75, 0.35); background: rgba(245, 184, 75, 0.08); }
+.orch-copy-btn { background: transparent; border: 1px solid var(--line, #243049); border-radius: 6px; color: var(--muted, #8b97ad); font-size: 11.5px; line-height: 1.2; padding: 3px 8px; cursor: pointer; }
+.orch-copy-btn:hover { color: var(--text, #e6ebf5); border-color: var(--muted, #8b97ad); }
+.orch-copy-btn:focus-visible { outline: 2px solid var(--accent, #38d39f); outline-offset: 2px; }
+.orch-msg-time { font-size: 11.5px; color: var(--muted, #8b97ad); font-variant-numeric: tabular-nums; }
+
+.orch-new-chip {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--orch-composer-h, 132px) + 12px);
+  z-index: 3;
+  background: var(--accent, #38d39f);
+  color: var(--bg, #0b0f17);
+  border-color: transparent;
+  font-weight: 600;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+}
+
+.orch-composer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px var(--orch-gutter) calc(8px + env(safe-area-inset-bottom));
+  background: var(--panel, #121826);
+  border-top: 1px solid var(--line, #243049);
+}
+
+.orch-pills { gap: 8px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.orch-pills::-webkit-scrollbar { display: none; }
+.orch-pills > * { flex: none; }
+.orch-pill-btn[aria-pressed="true"],
+.orch-menu-item[aria-checked="true"] { border-color: var(--accent, #38d39f); color: var(--accent, #38d39f); }
+
+
+.orch-error {
+  color: var(--bad, #f2686b);
+  font-size: 13px;
+  padding: 8px var(--orch-gutter);
+  background: rgba(242, 104, 107, 0.08);
+  border-top: 1px solid rgba(242, 104, 107, 0.3);
+}
+
+.orch-stage-card {
+  margin: 0 var(--orch-gutter) 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius, 12px);
+  border: 1px solid var(--line, #243049);
+  background: var(--panel, #121826);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.orch-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.orch-stage-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.orch-stage-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text, #e6ebf5);
+}
+.orch-stage-phase {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--ok, #38d39f);
+  border: 1px solid rgba(56, 211, 159, 0.35);
+  background: rgba(56, 211, 159, 0.08);
+}
+.orch-stage-count {
+  font-size: 11.5px;
+  color: var(--muted, #8b97ad);
+  font-variant-numeric: tabular-nums;
+}
+.orch-stage-toggle {
+  flex: none;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  color: var(--text, #e6ebf5);
+  cursor: pointer;
+}
+.orch-stage-toggle:focus-visible { outline: 2px solid var(--accent, #38d39f); outline-offset: 2px; }
+.orch-stage-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.orch-stage-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+.orch-stage-chip {
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  color: var(--info, #5aa9ff);
+}
+.orch-stage-status {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted, #8b97ad);
+}
+.orch-stage-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted, #8b97ad);
+}
+
+.orch-input-row { display: flex; align-items: flex-end; gap: 8px; }
+.orch-textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  max-height: 30vh;
+  resize: none;
+  font: inherit;
+  font-size: 16px; /* prevents iOS zoom on focus */
+  color: var(--text, #e6ebf5);
+  background: var(--bg, #0b0f17);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+  padding: 10px 12px;
+}
+.orch-send { background: var(--accent, #38d39f); color: var(--bg, #0b0f17); border-color: transparent; font-weight: 600; }
+
+/* Delegate menu: popover above the pill (split), bottom sheet (full-screen). */
+.orch-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--popover-scrim-bg, var(--panel, #121826));
+  border: 1px solid var(--popover-scrim-border, var(--line, #243049));
+  -webkit-backdrop-filter: var(--popover-scrim-filter, blur(22px));
+  backdrop-filter: var(--popover-scrim-filter, blur(22px));
+  z-index: 10;
+}
+.orch-menu-group { display: flex; flex-wrap: wrap; gap: 8px; }
+.orch-menu[data-presentation="popover"] {
+  position: absolute;
+  left: var(--orch-gutter);
+  bottom: calc(100% + 8px);
+  min-width: 220px;
+  border-radius: var(--radius, 12px);
+  box-shadow: var(--popover-scrim-shadow, 0 12px 36px rgba(0, 0, 0, 0.6));
+}
+.orch-menu[data-presentation="sheet"] {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 16px var(--orch-gutter) calc(16px + env(safe-area-inset-bottom));
+  border-radius: 16px 16px 0 0;
+  border-bottom: 0;
+  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
+}
+
+@media (forced-colors: active) {
+  .orch-back, .orch-pill-btn, .orch-send, .orch-new-chip, .orch-menu-item, .orch-textarea, .orch-thread-pill, .orch-stage-toggle { border-color: ButtonText; }
+}

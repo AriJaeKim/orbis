@@ -1,0 +1,104 @@
+"""Static and structural checks for .github/workflows/release.yml."""
+
+from pathlib import Path
+import re
+import unittest
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - stdlib-only CI runners
+    yaml = None
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
+PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+EXPECTED_JOBS = ("linux", "windows", "macos", "android-apk", "ios-ipa", "publish-release")
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_exists_utf8_no_bom_and_strict_yaml(self):
+        self.assertTrue(WORKFLOW_PATH.is_file(), f"Missing {WORKFLOW_PATH}")
+        raw = WORKFLOW_PATH.read_bytes()
+        self.assertGreater(len(raw.strip()), 0)
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "release.yml must not start with a UTF-8 BOM")
+        text = raw.decode("utf-8", errors="strict")
+        self.assertNotIn("\t", text, "release.yml must not contain tab indentation")
+
+        if yaml is not None:
+            doc = yaml.safe_load(text)
+            self.assertIsInstance(doc, dict)
+            # YAML 1.1 parsers load bare `on:` as boolean True.
+            triggers = doc.get("on") if "on" in doc else doc.get(True)
+            self.assertIsInstance(triggers, dict)
+            self.assertIn("v*", triggers["push"]["tags"])
+            self.assertIn("tag", triggers["workflow_dispatch"]["inputs"])
+
+            self.assertEqual(doc.get("permissions"), {"contents": "read"})
+
+            jobs = doc.get("jobs", {})
+            self.assertEqual(set(jobs.keys()), set(EXPECTED_JOBS))
+            self.assertEqual(jobs["linux"]["runs-on"], "ubuntu-latest")
+            self.assertEqual(jobs["windows"]["runs-on"], "windows-latest")
+            self.assertEqual(jobs["macos"]["runs-on"], "macos-latest")
+            self.assertEqual(jobs["android-apk"]["runs-on"], "ubuntu-latest")
+            self.assertEqual(jobs["ios-ipa"]["runs-on"], "macos-latest")
+            self.assertEqual(jobs["publish-release"]["runs-on"], "ubuntu-latest")
+            self.assertEqual(jobs["publish-release"].get("permissions"), {"contents": "write"})
+            self.assertEqual(
+                set(jobs["publish-release"]["needs"]),
+                {"linux", "windows", "macos", "android-apk", "ios-ipa"},
+            )
+
+            for job_name, job in jobs.items():
+                if job_name != "publish-release":
+                    self.assertNotIn("permissions", job, f"{job_name} should inherit read-only permissions")
+                for step in job.get("steps", []):
+                    uses = step.get("uses")
+                    if uses:
+                        self.assertRegex(
+                            uses,
+                            PINNED_ACTION_RE,
+                            f"Action in job {job_name} must be pinned to a 40-char commit SHA: {uses}",
+                        )
+                        if uses.startswith("actions/checkout@"):
+                            self.assertIs(
+                                step.get("with", {}).get("persist-credentials"),
+                                False,
+                                f"Checkout in {job_name} must set persist-credentials: false",
+                            )
+                    run_script = step.get("run", "")
+                    self.assertNotIn(
+                        "${{ inputs.",
+                        run_script,
+                        f"Job {job_name} must pass workflow_dispatch inputs via env, not inline shell interpolation",
+                    )
+
+    def test_all_uses_lines_are_sha_pinned_stdlib(self):
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        uses_refs = re.findall(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", text, re.MULTILINE)
+        self.assertGreaterEqual(len(uses_refs), 10)
+        for ref in uses_refs:
+            self.assertRegex(ref, PINNED_ACTION_RE, f"Unpinned action reference: {ref}")
+
+    def test_platform_build_commands_and_safety_invariants(self):
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("-p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp", text)
+        self.assertIn("fw-daemon", text)
+        self.assertIn("fleet-watch", text)
+        self.assertIn("fw-hook-shim", text)
+        self.assertIn("fw-mcp", text)
+        self.assertIn("--bundles deb,appimage", text)
+        self.assertIn("--bundles msi,nsis", text)
+        self.assertIn("--bundles dmg", text)
+        self.assertIn("android/fw-app/build_fw_apk.py --unsigned", text)
+        self.assertIn("ios/FleetWatchApp/project.yml", text)
+        self.assertIn("xcodegen generate", text)
+        self.assertIn("xcodebuild archive", text)
+        self.assertIn("CODE_SIGNING_ALLOWED=NO", text)
+        self.assertIn("SHA256SUMS.txt", text)
+        self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

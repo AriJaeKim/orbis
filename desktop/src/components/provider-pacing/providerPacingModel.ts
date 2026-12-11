@@ -1,0 +1,95 @@
+export const providerNames = {
+  claude: "Claude",
+  codex: "Codex",
+  gemini: "Gemini",
+  bonsai: "Bonsai",
+  ollama: "Ollama",
+} as const;
+
+export type ProviderId = keyof typeof providerNames;
+export const providerIds = Object.keys(providerNames) as ProviderId[];
+
+export const paceModes = {
+  auto: "Auto",
+  burn: "Burn",
+  hold: "Hold",
+  catch_up: "Catch up",
+} as const;
+
+export interface ProviderPacing {
+  mode: keyof typeof paceModes;
+  reserve5hPct: number;
+  hardCapPct: number;
+  maxParallelStreams: number | null;
+}
+
+export type ProviderPacingConfig = Record<ProviderId, ProviderPacing>;
+
+export function createDefaultProviderPacing(): ProviderPacingConfig {
+  const defaults: ProviderPacing = {
+    mode: "auto",
+    reserve5hPct: 80,
+    hardCapPct: 95,
+    maxParallelStreams: null,
+  };
+  return {
+    claude: { ...defaults },
+    codex: { ...defaults },
+    gemini: { ...defaults },
+    bonsai: { ...defaults },
+    ollama: { ...defaults },
+  };
+}
+
+export function validateProviderPacing(pacing: ProviderPacing): string[] {
+  const { mode, reserve5hPct, hardCapPct, maxParallelStreams } = pacing;
+  const errors: string[] = [];
+  if (!Object.hasOwnProperty.call(paceModes, mode)) errors.push("Select a pace mode.");
+  if (!(reserve5hPct >= 50 && reserve5hPct <= 99)) {
+    errors.push("5h reserve must be between 50% and 99%.");
+  }
+  if (!(hardCapPct >= 50 && hardCapPct <= 100)) {
+    errors.push("Hard cap must be between 50% and 100%.");
+  } else if (hardCapPct < reserve5hPct) {
+    errors.push("Hard cap must be at least the 5h reserve.");
+  }
+  if (maxParallelStreams !== null &&
+      (!Number.isSafeInteger(maxParallelStreams) || maxParallelStreams < 1)) {
+    errors.push("Max parallel streams must be a positive whole number or unlimited.");
+  }
+  return errors;
+}
+
+export function isProviderPacingDirty(saved: ProviderPacingConfig, draft: ProviderPacingConfig): boolean {
+  return providerIds.some((id) => {
+    const before = saved[id];
+    const after = draft[id];
+    return before.mode !== after.mode ||
+      !Object.is(before.reserve5hPct, after.reserve5hPct) ||
+      !Object.is(before.hardCapPct, after.hardCapPct) ||
+      !Object.is(before.maxParallelStreams, after.maxParallelStreams);
+  });
+}
+
+export type InstallPlatform = "windows" | "unix";
+
+const commands: Record<ProviderId, Record<InstallPlatform, string>> = {
+  claude: { windows: "npm install -g @anthropic-ai/claude-code", unix: "npm install -g @anthropic-ai/claude-code" },
+  codex: { windows: "npm install -g @openai/codex", unix: "npm install -g @openai/codex" },
+  gemini: { windows: "npm install -g @google/gemini-cli", unix: "npm install -g @google/gemini-cli" },
+  bonsai: { windows: "python bonsai_mcp_server.py", unix: "python3 bonsai_mcp_server.py" },
+  ollama: { windows: "winget install --id Ollama.Ollama --exact", unix: "brew install ollama" },
+};
+
+export function buildProviderInstallScript(providerId: ProviderId, platform: InstallPlatform) {
+  const command = commands[providerId][platform];
+  const windows = platform === "windows";
+  const extension = windows ? ".ps1" : ".sh";
+  const description = providerId === "bonsai"
+    ? "# Launch the existing Bonsai MCP server from its harness directory."
+    : `# Install the ${providerNames[providerId]} CLI.`;
+  const lines = windows
+    ? [description, "$ErrorActionPreference = 'Stop'", command, "exit $LASTEXITCODE"]
+    : ["#!/bin/sh", description, `exec ${command}`];
+  return { command, extension, filename: `${providerId}-setup${extension}`, lines };
+}

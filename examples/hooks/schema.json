@@ -1,0 +1,1318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Opt-in advisory and guard hooks config",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": false
+    },
+    "role": {
+      "type": "string",
+      "enum": [
+        "owner",
+        "coordinator",
+        "peer"
+      ],
+      "default": "peer"
+    },
+    "integrations": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "t3": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable T3 Code integration. When omitted, explicit legacy T3 bindings still opt in."
+            }
+          }
+        }
+      }
+    },
+    "codex_t3": {
+      "type": ["object", "null"],
+      "default": null,
+      "additionalProperties": false,
+      "required": ["projection_path", "rollout_root", "bindings"],
+      "properties": {
+        "projection_path": {"$ref": "#/$defs/codex_t3_path"},
+        "rollout_root": {"$ref": "#/$defs/codex_t3_path"},
+        "bindings": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["thread_id", "handoff_path"],
+            "properties": {
+              "thread_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,200}$",
+                            "description": "Root T3 thread ID, or \"auto\" for every root thread without its own binding."},
+              "handoff_path": {"$ref": "#/$defs/codex_t3_path",
+                               "description": "Absolute handoff file. With thread_id \"auto\" its file name must contain {thread_key}."}
+            }
+          }
+        }
+      }
+    },
+    "thread_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "roster_path": {
+          "type": "string",
+          "maxLength": 4096,
+          "default": "",
+          "description": "Absolute local path to thread-roster.json. Blank disables roster labels."
+        }
+      }
+    },
+    "roots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "references"
+      ],
+      "properties": {
+        "references": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "description": "Explicit absolute paths; runtime additionally validates platform path syntax and containment."
+        }
+      }
+    },
+    "modules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "compact_nudge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "threshold_tokens": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000000,
+              "default": 150000
+            },
+            "cooldown_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400,
+              "default": 600
+            },
+            "state_root": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Required explicit absolute path when this module is enabled."
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "state_root"
+            ],
+            "properties": {
+              "state_root": {
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "lesson_prompt_inject": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "skill_dir": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Required explicit absolute path of the Fleet Watch skill folder (its config.json holds coach.lesson_match) when this module is enabled."
+            },
+            "coach_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Empty uses tools/coach_lessons.py next to this pack; otherwise an explicit absolute path."
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "skill_dir"
+            ],
+            "properties": {
+              "skill_dir": {
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "post_followups": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "success_tools": {
+              "type": "array",
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,99}$"
+              },
+              "default": []
+            },
+            "memory_root": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Empty disables this path-dependent feature; otherwise explicit absolute private path."
+            }
+          }
+        },
+        "ps_reply_check": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "target_shell": {
+              "type": "string",
+              "enum": [
+                "none",
+                "powershell-5.1"
+              ],
+              "default": "none"
+            }
+          }
+        },
+        "clear_wake": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "reminder": {
+              "type": "string",
+              "const": "verify-checkpoint",
+              "default": "verify-checkpoint"
+            }
+          }
+        },
+        "usage_advisory": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "status_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Required explicit absolute path when this module is enabled."
+            },
+            "state_root": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Required explicit absolute path when this module is enabled."
+            },
+            "warning_percent": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 90
+            },
+            "stale_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400,
+              "default": 600
+            },
+            "cooldown_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400,
+              "default": 3600
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "status_path",
+              "state_root"
+            ],
+            "properties": {
+              "status_path": {
+                "minLength": 1
+              },
+              "state_root": {
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "compaction_log": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "state_root": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Required explicit absolute path when this module is enabled."
+            },
+            "models": {
+              "type": "array",
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+              },
+              "default": []
+            },
+            "keep_rows": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 200
+            },
+            "idle_diagnostic": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "state_root"
+            ],
+            "properties": {
+              "state_root": {
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "guard_commands": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Guard class (PreToolUse deny/ask). Best effort; not a security boundary.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "on_error": {
+              "type": "string",
+              "enum": [
+                "ask",
+                "allow"
+              ],
+              "default": "ask",
+              "description": "What an internal guard error does: ask for confirmation or allow. Never deny."
+            },
+            "coach_decision": {
+              "type": "string",
+              "enum": [
+                "deny",
+                "ask"
+              ],
+              "default": "deny",
+              "description": "What a Coach CLI approve or reject command gets: deny it, or ask the person at the prompt (the owner's hook-gated L2 path; the CLI then needs --confirm-id ID). Never allowed outright."
+            },
+            "rules": {
+              "type": "array",
+              "maxItems": 32,
+              "default": [],
+              "description": "Custom text rules. May be empty: the enabled module always applies its built-in coach-owner-decision rule. The retired raw-text Coach rules (rules exactly equal to the shipped coach-owner-approve and coach-owner-reject) are dropped on load; edited rules are kept.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "pattern"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$"
+                  },
+                  "pattern": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "Python regular expression searched in the first and last 16384 characters of the command; a longer command with no deny there asks. Nested unbounded repeats are refused."
+                  },
+                  "tools": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                    },
+                    "default": [
+                      "Bash",
+                      "PowerShell"
+                    ]
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "deny",
+                      "ask"
+                    ],
+                    "default": "deny"
+                  },
+                  "message": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "default": "",
+                    "description": "Shown with the decision; no control characters. Empty uses a fixed generic text."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "guard_protected_branches": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Guard class (PreToolUse deny/ask). Best effort; not a security boundary.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "on_error": {
+              "type": "string",
+              "enum": [
+                "ask",
+                "allow"
+              ],
+              "default": "ask",
+              "description": "What an internal guard error does: ask for confirmation or allow. Never deny."
+            },
+            "branches": {
+              "type": "array",
+              "maxItems": 32,
+              "uniqueItems": true,
+              "default": [],
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$"
+              }
+            },
+            "tools": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+              },
+              "default": [
+                "Bash",
+                "PowerShell"
+              ]
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "deny",
+                "ask"
+              ],
+              "default": "deny"
+            },
+            "message": {
+              "type": "string",
+              "maxLength": 300,
+              "default": "",
+              "description": "Shown with the decision; no control characters. Empty uses a fixed generic text."
+            },
+            "unqualified_push": {
+              "type": "string",
+              "enum": [
+                "allow",
+                "ask",
+                "deny"
+              ],
+              "default": "ask",
+              "description": "A push whose destination branch is not stated in the command text."
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "branches"
+            ],
+            "properties": {
+              "branches": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        "guard_paths": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Guard class (PreToolUse deny/ask). Best effort; not a security boundary.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "on_error": {
+              "type": "string",
+              "enum": [
+                "ask",
+                "allow"
+              ],
+              "default": "ask",
+              "description": "What an internal guard error does: ask for confirmation or allow. Never deny."
+            },
+            "rules": {
+              "type": "array",
+              "maxItems": 32,
+              "default": [],
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "prefixes"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$"
+                  },
+                  "prefixes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "description": "Absolute directory or file paths. Windows-style prefixes ignore case and separator style."
+                  },
+                  "tools": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                    },
+                    "default": [
+                      "Write",
+                      "Edit",
+                      "Read"
+                    ]
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "deny",
+                      "ask"
+                    ],
+                    "default": "deny"
+                  },
+                  "message": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "default": "",
+                    "description": "Shown with the decision; no control characters. Empty uses a fixed generic text."
+                  },
+                  "ignore_case": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Ignore case for POSIX-style prefixes (Windows-style always do)."
+                  }
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "rules"
+            ],
+            "properties": {
+              "rules": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        "auto_clear": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "state_root": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Explicit private absolute directory outside the hooks package. Receipts and counters are scoped to provider and session."
+            },
+            "bookmark_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute bookmark path. Restore reads its newest bytes under a configured reference root. {thread_key} is replaced by the session's T3 thread key and is required when t3_thread_id is \"auto\". Without t3_thread_id, {session_key} is replaced by a per provider + session key. A path takes at most one placeholder."
+            },
+            "handoff_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute handoff path. Restore reads its newest bytes under a configured reference root. {thread_key} is replaced by the session's T3 thread key and is required when t3_thread_id is \"auto\". Without t3_thread_id, {session_key} is replaced by a per provider + session key. A path takes at most one placeholder."
+            },
+            "trigger": {
+              "type": "string",
+              "enum": ["ladder", "token_only"],
+              "default": "ladder",
+              "description": "Use token_only for an idle Stop at or above the exact token_limit, with compaction disabled."
+            },
+            "soft_compactions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000,
+              "default": 3
+            },
+            "cap_compactions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000,
+              "default": 4
+            },
+            "force_compactions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000,
+              "default": 6
+            },
+            "token_limit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000,
+              "default": 0,
+              "description": "Full-clear context threshold. A positive value is required for token_only."
+            },
+            "thread_token_limits": {
+              "type": "object",
+              "maxProperties": 64,
+              "propertyNames": {"pattern": "^[A-Za-z0-9_.:-]{1,200}$", "not": {"const": "auto"}},
+              "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 10000000},
+              "default": {},
+              "description": "Per-thread token_limit overrides keyed by T3 thread id; a thread not listed uses token_limit."
+            },
+            "compact_token_limit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000,
+              "default": 0,
+              "description": "Context tokens required to queue one compaction per cycle. Zero disables it."
+            },
+            "compact_mode": {
+              "type": "string",
+              "enum": ["off", "t3_compact"],
+              "default": "off",
+              "description": "Use t3_compact with a positive compact_token_limit and an explicit target thread."
+            },
+            "compact_schedule": {
+              "type": ["object", "null"],
+              "default": null,
+              "additionalProperties": false,
+              "required": ["weekdays", "start_hour", "end_hour"],
+              "properties": {
+                "weekdays": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 7,
+                  "uniqueItems": true,
+                  "items": {"type": "integer", "minimum": 0, "maximum": 6},
+                  "description": "Local weekdays, with Monday as 0 and Sunday as 6."
+                },
+                "start_hour": {"type": "integer", "minimum": 0, "maximum": 23},
+                "end_hour": {"type": "integer", "minimum": 1, "maximum": 24}
+              },
+              "description": "Optional local-time window for hybrid compaction. Start is inclusive and must precede the exclusive end on the same day. Null enables hybrid at all hours when compaction is configured."
+            },
+            "post_compact_clear_cached_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000,
+              "default": 0,
+              "description": "Full-clear threshold for the first positive cache-read count after a checkpoint. Zero disables it."
+            },
+            "soft_token_pct": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 90
+            },
+            "force_token_pct": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100
+            },
+            "metric_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute JSON file under a reference root. Used if context_tokens is absent. Requires a current Unix timestamp in seconds and the matching session_id."
+            },
+            "metric_field": {
+              "type": "string",
+              "pattern": "^(?:[A-Za-z0-9_-]{1,40}(?:\\.[A-Za-z0-9_-]{1,40}){0,5})?$",
+              "default": "",
+              "description": "Dot-separated JSON field in metric_path containing the current context token count."
+            },
+            "reset_mode": {
+              "type": "string",
+              "enum": [
+                "prompt",
+                "t3_fresh_context",
+                "codex_t3_fresh_context"
+              ],
+              "default": "prompt",
+              "description": "Prompt mode asks the user to run /clear. T3 mode asks the agent to save a checkpoint and queue freshContext on the explicit target thread."
+            },
+            "t3_thread_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{0,200}$",
+              "default": "",
+              "description": "Target thread used with t3_compact or t3_fresh_context. \"auto\" (recommended under T3 Code) resolves each Claude, Codex or Antigravity session's own root thread from t3_state_path and stays off for subagents, ambiguous matches or a missing database; any other value pins one thread."
+            },
+            "t3_source_conversation_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{0,200}$",
+              "default": "",
+              "description": "Native Antigravity conversationId that belongs to the configured T3 target, or \"auto\" to accept only the session T3 lists as the pinned thread's active provider session (follows fresh-context rotation; a failed lookup keeps T3 actions off). A mismatched ID keeps T3 actions off. Needed with an enabled pinned t3_thread_id (doctor flags it when blank); optional with t3_thread_id \"auto\"."
+            },
+            "t3_state_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "T3 Code state database read (read-only) by t3_thread_id \"auto\" or t3_source_conversation_id \"auto\". Blank means ~/.t3/userdata/statev2.sqlite."
+            },
+            "clear_safety_gate": {
+              "type": "boolean",
+              "default": false,
+              "description": "Before a reset, check for live work a clear would interrupt or orphan: event background_tasks, active_delegates, pending_requests or subagents, a running gate_queue_path entry, and (with a T3 lookup) unfinished T3 subagents or runtime requests on the thread. Live work defers the reset to a later idle Stop with diagnostic clear_deferred_live_work. False keeps the prior behavior."
+            },
+            "gate_queue_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute gate queue JSON under a reference root, read-only and bounded by limits.clear_gate_bytes. A missing file means no gate is running; a live runner or an unreadable, oversized or malformed file defers the reset. Requires clear_safety_gate."
+            },
+            "clear_defer_max_s": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400,
+              "default": 0,
+              "description": "Seconds a reset may stay deferred by clear_safety_gate before the deferral escalates. Past it, each further deferred Stop records escalated: true and diagnostic clear_deferred_escalated instead of clear_deferred_live_work; the reset still never clears over live work. 0 (the default) never escalates. A nonzero value requires clear_safety_gate."
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "state_root"
+            ],
+            "properties": {
+              "state_root": {
+                "minLength": 1
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "reset_mode": {
+                    "const": "t3_fresh_context"
+                  }
+                },
+                "required": [
+                  "reset_mode"
+                ]
+              },
+              "then": {
+                "required": [
+                  "t3_thread_id"
+                ],
+                "properties": {
+                  "t3_thread_id": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {"compact_mode": {"const": "t3_compact"}},
+                "required": ["compact_mode"]
+              },
+              "then": {
+                "required": ["compact_token_limit", "t3_thread_id"],
+                "properties": {"compact_token_limit": {"minimum": 1}, "t3_thread_id": {"minLength": 1}}
+              },
+              "else": {
+                "properties": {"compact_token_limit": {"const": 0}}
+              }
+            },
+            {
+              "if": {
+                "properties": {"trigger": {"const": "token_only"}},
+                "required": ["trigger"]
+              },
+              "then": {
+                "required": ["token_limit", "soft_compactions", "cap_compactions", "force_compactions"],
+                "properties": {
+                  "token_limit": {"minimum": 1},
+                  "soft_compactions": {"const": 0},
+                  "cap_compactions": {"const": 0},
+                  "force_compactions": {"const": 0},
+                  "compact_mode": {"const": "off"},
+                  "compact_token_limit": {"const": 0},
+                  "post_compact_clear_cached_tokens": {"const": 0},
+                  "compact_schedule": {"type": "null"}
+                }
+              },
+              "else": {
+                "if": {
+                  "properties": {"post_compact_clear_cached_tokens": {"minimum": 1}},
+                  "required": ["post_compact_clear_cached_tokens"]
+                },
+                "then": {
+                  "required": ["reset_mode"],
+                  "properties": {"reset_mode": {"const": "t3_fresh_context"}}
+                },
+                "else": {
+                  "properties": {
+                    "soft_compactions": {"minimum": 1},
+                    "cap_compactions": {"minimum": 1},
+                    "force_compactions": {"minimum": 1}
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "auto_restore": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "state_root": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Explicit private absolute directory outside the hooks package. Receipts and counters are scoped to provider and session."
+            },
+            "bookmark_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute bookmark path. Restore reads its newest bytes under a configured reference root. {thread_key} is replaced by the session's T3 thread key and is required when t3_thread_id is \"auto\"."
+            },
+            "handoff_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute handoff path. Restore reads its newest bytes under a configured reference root. {thread_key} is replaced by the session's T3 thread key and is required when t3_thread_id is \"auto\"."
+            },
+            "notes_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute notes file under a configured reference root."
+            },
+            "status_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute status snippet under a configured reference root."
+            },
+            "only_thread_id": {
+              "type": "string",
+              "maxLength": 200,
+              "pattern": "^(|[A-Za-z0-9_.:-]{1,200})$",
+              "default": "",
+              "description": "Optional root T3 thread ID. Blank preserves existing behavior. When set, auto_restore runs only when the session resolves unambiguously to that active root thread in T3 Code's projection database; subagents, other threads, and unresolved sessions stay inert."
+            },
+            "restore_on_preinvocation": {
+              "type": "boolean",
+              "default": false,
+              "description": "Allow the first PreInvocation to inject restore context if the provider supplies this event."
+            },
+            "mask_repeated_observations": {
+              "type": "boolean",
+              "default": false,
+              "description": "Opt in to replace repeated identical ok tool_result/log observations in complete Notes and Status excerpts with a deterministic pointer to the first occurrence."
+            },
+            "mask_oversized_observations": {
+              "type": "boolean",
+              "default": false,
+              "description": "Opt in to replace ok tool_result/log observation blocks exceeding observation_max_bytes or observation_max_lines in complete Notes and Status excerpts with a deterministic marker containing exact UTF-8 byte/line counts and the raw source file path."
+            },
+            "mask_stale_observations": {
+              "type": "boolean",
+              "default": false,
+              "description": "Opt in to replace ok tool_result/log observation blocks older than the most recent observation_keep_recent blocks in complete Notes and Status excerpts with a deterministic marker containing exact UTF-8 byte/line counts and the raw source file path."
+            },
+            "observation_max_bytes": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 65536,
+              "default": 512,
+              "description": "UTF-8 byte threshold above which an ok observation block is masked when mask_oversized_observations is true."
+            },
+            "observation_max_lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 8,
+              "description": "Line-count threshold above which an ok observation block is masked when mask_oversized_observations is true."
+            },
+            "observation_keep_recent": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 2,
+              "description": "Number of most recent ok observation blocks kept unmasked per excerpt when mask_stale_observations is true."
+            },
+            "max_context_chars": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "default": 10000,
+              "description": "Maximum restore characters. The encoded hook output also obeys the global output_bytes limit."
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "state_root"
+            ],
+            "properties": {
+              "state_root": {
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "handoff_snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Zero-LLM Markdown handoff written atomically at an idle Stop. Claude Code adapter only; inert with codex_t3.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "handoff_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Absolute handoff file whose existing folder lies under a configured reference root. Takes one {thread_key} (bound by auto_clear.t3_thread_id) or {session_key} placeholder, like the auto_clear checkpoint paths."
+            },
+            "state_root": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Private absolute directory for per-session turn-start stamps. Required when manual_handoff is replace_stale."
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536,
+              "default": 4096,
+              "description": "Maximum UTF-8 bytes written; a longer snapshot is cut and marked truncated."
+            },
+            "excerpt_chars": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8000,
+              "default": 1500,
+              "description": "Maximum characters kept from the last assistant message. 0 leaves the excerpt out."
+            },
+            "manual_handoff": {
+              "type": "string",
+              "enum": [
+                "preserve",
+                "replace_stale"
+              ],
+              "default": "preserve",
+              "description": "A file at handoff_path that does not start with the snapshot marker is a manual handoff. preserve: never overwrite it. replace_stale: overwrite it only when its mtime is older than this session's recorded turn start."
+            },
+            "workspace_state": {
+              "type": "boolean",
+              "default": true,
+              "description": "Add the git branch and HEAD, read from .git files under a reference root (no process launch)."
+            },
+            "verification_receipts_dir": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute folder of verify.py / gate_queue receipt JSONs under a reference root, read-only. The newest valid receipt by mtime (ties: file name) adds a compact Last verification section: status, suite counts, head, the gate PR/head/merge from a bound <receipt>.gate.json, and the receipt time. Bounded by limits.verification_scan_files, verification_receipt_reads and verification_receipt_bytes. A missing or empty folder omits the section; no valid receipt, or a redirected or out-of-root folder, gives one unavailable line. Blank reads nothing."
+            },
+            "dispatch_ledger_path": {
+              "type": "string",
+              "maxLength": 4096,
+              "default": "",
+              "description": "Optional absolute usage-ledger/scripts/dispatch_ledger.py ledger JSON under a reference root, read-only (never created or changed). Its active rows (in_flight, awaiting_review, awaiting_core, blocked) add a compact In-flight dispatches section: id, state, owner, task and repo#PR, ordered like dispatch_ledger.py render. A missing file or no active rows omits the section; a redirected, out-of-root, oversized (limits.dispatch_ledger_bytes) or malformed ledger gives one unavailable line. Blank reads nothing."
+            },
+            "dispatch_ledger_max_items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 8,
+              "description": "Most active dispatch rows listed; the rest are counted in one more line."
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enabled"
+                ]
+              },
+              "then": {
+                "required": [
+                  "handoff_path"
+                ],
+                "properties": {
+                  "handoff_path": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "manual_handoff": {
+                    "const": "replace_stale"
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "manual_handoff"
+                ]
+              },
+              "then": {
+                "required": [
+                  "state_root"
+                ],
+                "properties": {
+                  "state_root": {
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576,
+          "default": 1048576
+        },
+        "output_bytes": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16384,
+          "default": 16384
+        },
+        "reference_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "default": 65536
+        },
+        "state_bytes": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 65536,
+          "default": 65536
+        },
+        "history_rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 200
+        },
+        "stale_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "default": 600
+        },
+        "timer_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "default": 600
+        },
+        "stop_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 1
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "default": 5
+        },
+        "codex_sqlite_busy_ms": {"type": "integer", "minimum": 0, "maximum": 500, "default": 500},
+        "codex_sqlite_deadline_ms": {"type": "integer", "minimum": 1, "maximum": 3000, "default": 1000},
+        "t3_state_busy_ms": {"type": "integer", "minimum": 0, "maximum": 500, "default": 500},
+        "t3_state_deadline_ms": {"type": "integer", "minimum": 1, "maximum": 3000, "default": 1000},
+        "clear_gate_bytes": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576, "description": "Largest auto_clear.gate_queue_path file read; a larger file defers the reset."},
+        "verification_scan_files": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 4096, "description": "Directory entries handoff_snapshot.verification_receipts_dir lists before choosing the newest receipt."},
+        "verification_receipt_reads": {"type": "integer", "minimum": 1, "maximum": 64, "default": 8, "description": "Newest receipt candidates read before the Last verification section reports unavailable."},
+        "verification_receipt_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576, "default": 262144, "description": "Largest receipt or gate sidecar read for the Last verification section; a larger file is skipped."},
+        "dispatch_ledger_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304, "default": 1048576, "description": "Largest handoff_snapshot.dispatch_ledger_path file read; a larger ledger gives one unavailable line."},
+        "codex_rollout_header_bytes": {"type": "integer", "minimum": 1, "maximum": 131072, "default": 131072},
+        "codex_rollout_tail_bytes": {"type": "integer", "minimum": 1, "maximum": 524288, "default": 524288},
+        "codex_handoff_max_lines": {"type": "integer", "minimum": 2, "maximum": 20, "default": 20},
+        "codex_handoff_max_bytes": {"type": "integer", "minimum": 1, "maximum": 8000, "default": 8000},
+        "codex_bindings_min": {"type": "integer", "minimum": 1, "maximum": 1, "default": 1},
+        "codex_bindings_max": {"type": "integer", "minimum": 1, "maximum": 64, "default": 64},
+        "codex_path_max_chars": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 4096},
+        "codex_pending_intent_stale_seconds": {"type": "integer", "minimum": 60, "maximum": 86400, "default": 900}
+      }
+    }
+  },
+  "$defs": {
+    "codex_t3_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?:/(?!/)|[A-Za-z]:[/\\\\])[^\\u0000-\\u001f\\u007f]*$",
+      "description": "Absolute local path. Runtime checks platform aliases, containment, configured bounds and unique binding identities."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["modules"],
+        "properties": {
+          "modules": {
+            "required": ["auto_clear"],
+            "properties": {
+              "auto_clear": {
+                "required": ["reset_mode"],
+                "properties": {"reset_mode": {"const": "codex_t3_fresh_context"}}
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["codex_t3"],
+        "properties": {
+          "codex_t3": {"type": "object"},
+          "modules": {
+            "properties": {
+              "auto_clear": {
+                "required": ["trigger"],
+                "properties": {
+                  "trigger": {"const": "token_only"},
+                  "bookmark_path": {"const": ""},
+                  "handoff_path": {"const": ""},
+                  "metric_path": {"const": ""},
+                  "metric_field": {"const": ""},
+                  "t3_thread_id": {"const": ""},
+                  "t3_source_conversation_id": {"const": ""}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["codex_t3"], "properties": {"codex_t3": {"type": "object"}}},
+      "then": {
+        "properties": {
+          "modules": {
+            "properties": {
+              "auto_restore": {
+                "properties": {
+                  "enabled": {"const": false},
+                  "bookmark_path": {"const": ""},
+                  "handoff_path": {"const": ""},
+                  "notes_path": {"const": ""},
+                  "status_path": {"const": ""},
+                  "only_thread_id": {"const": ""},
+                  "restore_on_preinvocation": {"const": false}
+                }
+              },
+              "auto_clear": {
+                "if": {"required": ["enabled"], "properties": {"enabled": {"const": true}}},
+                "then": {"required": ["reset_mode"], "properties": {"reset_mode": {"const": "codex_t3_fresh_context"}}}
+              }
+            }
+          }
+        },
+        "if": {
+          "required": ["modules"],
+          "properties": {
+            "modules": {
+              "required": ["auto_clear"],
+              "properties": {
+                "auto_clear": {"required": ["enabled"], "properties": {"enabled": {"const": true}}}
+              }
+            }
+          }
+        },
+        "then": {"properties": {"limits": {"properties": {"stop_retries": {"const": 1}}}}}
+      }
+    }
+  ]
+}

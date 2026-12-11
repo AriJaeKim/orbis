@@ -1,0 +1,291 @@
+import Foundation
+import SwiftUI
+import UIKit
+import WebKit
+
+enum FleetWatchTheme {
+    private static let rgbChannelMax: Double = 255.0
+    private static let canvasRed: Double = 0x13
+    private static let canvasGreen: Double = 0x13
+    private static let canvasBlue: Double = 0x14
+
+    static let canvasHex = "#131314"
+
+    static var canvasColor: Color {
+        Color(
+            red: canvasRed / rgbChannelMax,
+            green: canvasGreen / rgbChannelMax,
+            blue: canvasBlue / rgbChannelMax
+        )
+    }
+
+    static var canvasUIColor: UIColor {
+        UIColor(
+            red: CGFloat(canvasRed / rgbChannelMax),
+            green: CGFloat(canvasGreen / rgbChannelMax),
+            blue: CGFloat(canvasBlue / rgbChannelMax),
+            alpha: 1.0
+        )
+    }
+}
+
+enum ServerURLValidator {
+    static let maxLength = 256
+    private static let minPort = 1
+    private static let maxPort = 65_535
+    private static let defaultHttpsPort = 443
+    private static let defaultHttpPort = 80
+    private static let tailscaleHostSuffix = ".ts.net"
+    private static let loopbackHosts: Set<String> = ["localhost", "127.0.0.1", "::1"]
+    private static let minPrintableASCII: UInt32 = 0x21
+    private static let asciiDelete: UInt32 = 0x7F
+
+    static func normalizedURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxLength else {
+            return nil
+        }
+        guard trimmed.unicodeScalars.allSatisfy({ $0.value >= minPrintableASCII && $0.value != asciiDelete }) else {
+            return nil
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        guard components.user == nil, components.password == nil else {
+            return nil
+        }
+        guard components.query == nil, components.fragment == nil else {
+            return nil
+        }
+        if let port = components.port, !(minPort...maxPort).contains(port) {
+            return nil
+        }
+        let isAllowedScheme = scheme == "https" || (scheme == "http" && loopbackHosts.contains(host))
+        guard isAllowedScheme else {
+            return nil
+        }
+        return components.url
+    }
+
+    static func isSameOrigin(_ expected: URL, _ candidate: URL) -> Bool {
+        guard let expectedScheme = expected.scheme?.lowercased(),
+              let candidateScheme = candidate.scheme?.lowercased(),
+              let expectedHost = expected.host?.lowercased(),
+              let candidateHost = candidate.host?.lowercased() else {
+            return false
+        }
+        return expectedScheme == candidateScheme
+            && expectedHost == candidateHost
+            && effectivePort(for: expected) == effectivePort(for: candidate)
+    }
+
+    static func isTailscaleHost(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else {
+            return false
+        }
+        return host.hasSuffix(tailscaleHostSuffix)
+    }
+
+    private static func effectivePort(for url: URL) -> Int {
+        if let port = url.port {
+            return port
+        }
+        return url.scheme?.lowercased() == "https" ? defaultHttpsPort : defaultHttpPort
+    }
+}
+
+struct WebLoadFailure: Equatable {
+    let message: String
+    let isTLSError: Bool
+    let isTailscaleHost: Bool
+}
+
+@MainActor
+final class WebViewController: ObservableObject {
+    @Published var isLoading = false
+    @Published var loadFailure: WebLoadFailure?
+
+    fileprivate weak var webView: WKWebView?
+    fileprivate var trustedOriginURL: URL?
+    private var currentNavigationID: Int = 0
+    private var failedNavigationID: Int = -1
+
+    func load(url: URL) {
+        trustedOriginURL = url
+        loadFailure = nil
+        let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy)
+        webView?.load(request)
+    }
+
+    func reload(fallbackURL: URL?) {
+        loadFailure = nil
+        if let webView,
+           let currentURL = webView.url,
+           let trusted = trustedOriginURL,
+           ServerURLValidator.isSameOrigin(trusted, currentURL) {
+            webView.reload()
+        } else if let fallbackURL {
+            load(url: fallbackURL)
+        }
+    }
+
+    fileprivate func attach(_ webView: WKWebView, initialURL: URL?) {
+        self.webView = webView
+        if let initialURL {
+            load(url: initialURL)
+        }
+    }
+
+    fileprivate func markNavigationStarted() -> Int {
+        currentNavigationID += 1
+        isLoading = true
+        return currentNavigationID
+    }
+
+    fileprivate func markNavigationFinished(id: Int) {
+        isLoading = false
+        guard id == currentNavigationID, id > failedNavigationID else {
+            return
+        }
+        failedNavigationID = -1
+        loadFailure = nil
+    }
+
+    fileprivate func markNavigationFailed(id: Int, error: NSError) {
+        isLoading = false
+        if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
+            return
+        }
+        if id == currentNavigationID {
+            failedNavigationID = id
+        }
+        let tlsErrorCodes: Set<Int> = [
+            NSURLErrorSecureConnectionFailed,
+            NSURLErrorServerCertificateHasBadDate,
+            NSURLErrorServerCertificateUntrusted,
+            NSURLErrorServerCertificateHasUnknownRoot,
+            NSURLErrorServerCertificateNotYetValid,
+            NSURLErrorClientCertificateRejected,
+            NSURLErrorClientCertificateRequired
+        ]
+        let isTLS = error.domain == NSURLErrorDomain && tlsErrorCodes.contains(error.code)
+        loadFailure = WebLoadFailure(
+            message: error.localizedDescription,
+            isTLSError: isTLS,
+            isTailscaleHost: ServerURLValidator.isTailscaleHost(trustedOriginURL)
+        )
+    }
+}
+
+struct WebView: UIViewRepresentable {
+    @ObservedObject var controller: WebViewController
+    let initialURL: URL?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = true
+        webView.isOpaque = false
+        webView.backgroundColor = FleetWatchTheme.canvasUIColor
+        webView.scrollView.backgroundColor = FleetWatchTheme.canvasUIColor
+        webView.scrollView.contentInsetAdjustmentBehavior = .automatic
+
+        controller.attach(webView, initialURL: initialURL)
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        uiView.backgroundColor = FleetWatchTheme.canvasUIColor
+        uiView.scrollView.backgroundColor = FleetWatchTheme.canvasUIColor
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        private let controller: WebViewController
+        private var activeNavigationID: Int = 0
+
+        init(controller: WebViewController) {
+            self.controller = controller
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let targetURL = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            if navigationAction.targetFrame?.isMainFrame == false {
+                decisionHandler(.allow)
+                return
+            }
+            if let trusted = controller.trustedOriginURL,
+               ServerURLValidator.isSameOrigin(trusted, targetURL) {
+                decisionHandler(.allow)
+                return
+            }
+            if navigationAction.navigationType == .linkActivated,
+               let scheme = targetURL.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
+                UIApplication.shared.open(targetURL)
+            }
+            decisionHandler(.cancel)
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            activeNavigationID = controller.markNavigationStarted()
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            controller.markNavigationFinished(id: activeNavigationID)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            controller.markNavigationFailed(id: activeNavigationID, error: error as NSError)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            controller.markNavigationFailed(id: activeNavigationID, error: error as NSError)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                if let trusted = controller.trustedOriginURL,
+                   ServerURLValidator.isSameOrigin(trusted, url) {
+                    webView.load(navigationAction.request)
+                } else if let scheme = url.scheme?.lowercased(),
+                          scheme == "https" || scheme == "http" {
+                    UIApplication.shared.open(url)
+                }
+            }
+            return nil
+        }
+    }
+}

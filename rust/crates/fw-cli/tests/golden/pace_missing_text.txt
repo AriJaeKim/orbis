@@ -1,0 +1,4 @@
+exit=1
+--stdout--
+--stderr--
+Pace unavailable (skill_dir_missing)

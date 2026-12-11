@@ -1,0 +1,206 @@
+/* Monochrome surface ladder, 1px tonal borders, zero heavy drop shadows. */
+.fw-mono-meta {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted, #8b97ad);
+  letter-spacing: 0.02em;
+}
+
+.fw-cmdk-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.07));
+  border-radius: 6px;
+  padding: 5px 10px;
+  color: var(--muted, #8b97ad);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 90ms cubic-bezier(0.2, 0, 0, 1), border-color 90ms cubic-bezier(0.2, 0, 0, 1), color 90ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.fw-cmdk-trigger:hover {
+  background: var(--bg-hover, var(--fw-surface-hover, var(--panel-2, #1e283e)));
+  border-color: var(--line-strong, var(--line, rgba(255, 255, 255, 0.14)));
+  color: var(--text, #e6ebf5);
+}
+
+.fw-cmdk-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(6, 9, 15, 0.72);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 72px 16px 24px;
+}
+
+.fw-cmdk-dialog {
+  width: 100%;
+  max-width: 560px;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line-strong, var(--line, rgba(255, 255, 255, 0.09)));
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.fw-cmdk-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--panel-2, #182032);
+  border-bottom: 1px solid var(--line, rgba(255, 255, 255, 0.07));
+}
+
+.fw-cmdk-icon {
+  color: var(--muted, #8b97ad);
+  flex-shrink: 0;
+}
+
+.fw-cmdk-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  color: var(--text, #e6ebf5);
+  font: inherit;
+  font-size: 13.5px;
+  padding: 2px 0;
+}
+
+.fw-cmdk-input::placeholder {
+  color: var(--muted, #8b97ad);
+}
+
+.fw-cmdk-input:focus-visible {
+  outline: 2px solid var(--info, #5aa9ff);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.fw-cmdk-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fw-cmdk-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text, #e6ebf5);
+  text-align: left;
+  cursor: pointer;
+  font-size: 13px;
+  transition: background-color 80ms cubic-bezier(0.2, 0, 0, 1), border-color 80ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.fw-cmdk-item:hover:not([aria-disabled="true"]),
+.fw-cmdk-item.is-active {
+  background: var(--bg-hover, var(--fw-surface-hover, var(--panel-2, #1e283e)));
+  border-color: var(--line, rgba(255, 255, 255, 0.07));
+}
+
+.fw-cmdk-item.is-active {
+  border-color: var(--accent-line, var(--accent, rgba(56, 211, 159, 0.45)));
+}
+
+.fw-cmdk-item[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.fw-cmdk-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fw-cmdk-category {
+  color: var(--muted, #8b97ad);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  flex-shrink: 0;
+}
+
+.fw-cmdk-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-cmdk-kbd {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg, #0b0f17);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  flex-shrink: 0;
+}
+
+.fw-cmdk-empty {
+  padding: 16px 12px;
+  text-align: center;
+  color: var(--muted, #8b97ad);
+  font-size: 12.5px;
+}
+
+.fw-cmdk-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  background: var(--bg, #0b0f17);
+  border-top: 1px solid var(--line, rgba(255, 255, 255, 0.07));
+  flex-wrap: wrap;
+}
+
+.fw-cmdk-hints {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fw-cmdk-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fw-cmdk-trigger,
+  .fw-cmdk-item {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .fw-cmdk-dialog {
+    border: 2px solid CanvasText;
+    background: Canvas;
+  }
+  .fw-cmdk-item.is-active {
+    border: 2px solid Highlight;
+  }
+}

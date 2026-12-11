@@ -1,0 +1,41 @@
+.fw-colab-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fw-colab-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.fw-colab-tier-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fw-colab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fw-colab-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+
+.fw-colab-facts {
+  margin-top: 2px;
+}
+
+.fw-colab-error {
+  margin-bottom: 0;
+}

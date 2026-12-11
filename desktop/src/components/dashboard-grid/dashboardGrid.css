@@ -1,0 +1,142 @@
+.dashboard-grid {
+  --dashboard-gap: 0.75rem;
+  display: grid;
+  align-items: start;
+  gap: var(--dashboard-gap);
+  container-type: inline-size;
+}
+
+.dashboard-grid__controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.875em;
+}
+
+.dashboard-grid__tracks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--dashboard-gap);
+}
+
+.dashboard-grid__column {
+  display: grid;
+  align-items: start;
+  gap: var(--dashboard-gap);
+  min-width: 0;
+}
+
+.dashboard-grid__column:empty {
+  display: none;
+}
+
+.dashboard-grid__card {
+  min-width: 0;
+  border-radius: 0.5rem;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.dashboard-grid__reorder-handle {
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+.dashboard-grid__reorder-handle:active,
+.dashboard-grid__card[aria-grabbed="true"] .dashboard-grid__reorder-handle {
+  cursor: grabbing;
+}
+
+.dashboard-grid__card[aria-grabbed="true"] {
+  position: relative;
+  z-index: 1;
+  transform: translateY(-3px);
+  box-shadow: 0 4px 18px #54a8ff80;
+  cursor: grabbing;
+  user-select: none;
+}
+
+.dashboard-grid__card[data-drop-target="true"] {
+  outline: 2px dashed currentColor;
+  outline-offset: 2px;
+}
+
+.dashboard-grid__announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.dashboard-grid__elements {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.dashboard-grid__element,
+.dashboard-grid__detached-element {
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line, currentColor);
+  border-radius: 0.45rem;
+}
+
+.dashboard-grid__element-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.dashboard-grid__element-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.dashboard-grid__detached-zone {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: var(--dashboard-gap);
+  padding: 0.5rem;
+  border: 1px dashed var(--line, currentColor);
+  border-radius: 0.5rem;
+}
+
+.shipped-feed ul {
+  display: grid;
+  gap: 0.75rem;
+  list-style: none;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+
+.shipped-feed__goal,
+.shipped-feed__feature {
+  display: inline-block;
+  margin: 0.25rem 0.5rem 0 0;
+  font-size: 0.875em;
+}
+
+.shipped-feed__goal {
+  border: 1px solid currentColor;
+  border-radius: 1rem;
+  padding: 0.1rem 0.45rem;
+}
+
+@container (max-width: 42rem) {
+  .dashboard-grid__tracks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dashboard-grid__card {
+    transition: none;
+  }
+}

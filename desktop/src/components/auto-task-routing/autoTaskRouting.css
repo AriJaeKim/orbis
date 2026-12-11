@@ -1,0 +1,59 @@
+/* Auto-Mode Task Routing: rule cards follow the shared settings tokens (16px cards, 12px controls) from settingsLayout.css */
+.auto-task-routing-intro {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.auto-task-routing-rule {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 12px 16px;
+  align-items: start;
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--fw-set-radius-card, 16px);
+  background: var(--panel);
+}
+
+.auto-task-routing-rule legend {
+  padding: 0 8px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.auto-task-routing-rule label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.auto-task-routing-rule .auto-task-routing-enabled {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  align-self: center;
+  color: var(--text);
+}
+
+.auto-task-routing-rule .auto-task-routing-delete {
+  justify-self: end;
+  align-self: center;
+}
+
+.auto-task-routing-keywords {
+  grid-column: 1 / -1;
+}
+
+.auto-task-routing-actions {
+  margin-top: 0;
+}
+
+@media (max-width: 719px) {
+  .auto-task-routing-rule .auto-task-routing-delete { justify-self: stretch; }
+}
