@@ -33945,7 +33945,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         draft.value = "";
         updateGoalClarity();
         simulateReply();
-      } else if (typeof window.__fwIsConnectionOffline === "function" && window.__fwIsConnectionOffline() && typeof window.__fwQueueOfflinePrompt === "function") {
+      } else if (typeof navigator !== "undefined" && navigator.onLine === false && typeof window.__fwQueueOfflinePrompt === "function") {
         if (typeof window.__fwEnsureConversationThread === "function") {
           try { await window.__fwEnsureConversationThread(message); } catch (_) {}
         }
@@ -34828,7 +34828,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             if (low.includes("colab")) return "colab";
             if (low.includes("bonsai")) return "bonsai";
             if (low.includes("ollama")) return "ollama";
-            if (low.includes("antigravity") || low.includes("gemini")) return "gemini";
+            if (low.includes("antigravity") || low.includes("gemini") || low === "agy") return "gemini";
             if (low.includes("claude")) return "claude";
             if (low.includes("codex")) return "codex";
             return low || "auto";
@@ -40401,9 +40401,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (btn) btn.classList.add("is-loading");
     try {
       const url = "/api/live" + (force ? ("?refresh=1&t=" + Date.now()) : "");
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url, { cache: "no-store", credentials: "same-origin" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      window.__fwTailscaleOffline = false;
       if (isPollResponseStale(reqEpoch, !!force)) {
         liveLastOkMs = Date.now();
         liveFetchErr = null;
@@ -40411,6 +40412,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         liveLiveSyncedOnce = true;
         saveLiveSnapshotCache(data);
         updateLiveHeaderStatus();
+        try {
+          window.dispatchEvent(new CustomEvent("fw:live-connected", { detail: data }));
+        } catch (_) {}
         return;
       }
       const wasCached = liveUsingCachedSnapshot;
@@ -40420,7 +40424,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       liveLastOkMs = Date.now();
       liveFetchErr = null;
       saveLiveSnapshotCache(data);
-      hydrateFromLive(data, { force: !!force || wasCached });
+      try {
+        hydrateFromLive(data, { force: !!force || wasCached });
+      } catch (hydrateErr) {
+        if (typeof console !== "undefined" && console.error) {
+          console.error("hydrateFromLive error:", hydrateErr);
+        }
+        updateLiveHeaderStatus();
+      }
       window.__fwTailscaleOffline = false;
       try {
         window.dispatchEvent(new CustomEvent("fw:live-connected", { detail: data }));
@@ -65153,6 +65164,64 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         '</button>'
       );
     }).join("");
+
+    listEl.querySelectorAll("[data-chat-tid]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.getAttribute("data-chat-is-sched") === "1") {
+          const rawTid = btn.getAttribute("data-chat-tid") || "";
+          const sid = rawTid.replace(/^schedule:/, "");
+          const targetTid = btn.getAttribute("data-chat-target-tid") || "";
+          openScheduleAsThread(sid, targetTid);
+          return;
+        }
+        if (btn.getAttribute("data-chat-is-delegate") === "1") {
+          const delTid = btn.getAttribute("data-chat-delegate-tid") || "";
+          const delId = btn.getAttribute("data-chat-delegate-id") || "";
+          setDrawerOpen(false);
+          if (delTid && !delTid.startsWith("delegate:")) {
+            loadThread(delTid);
+            return;
+          }
+          if (delId) {
+            loadThread(delId);
+            return;
+          }
+          if (typeof window.__fwOpenSubagentInspector === "function") {
+            window.__fwOpenSubagentInspector(delId || null);
+          } else {
+            openInspector();
+          }
+          return;
+        }
+        if (btn.getAttribute("data-chat-is-active-prompt") === "1") {
+          const rawTid = btn.getAttribute("data-chat-tid") || "";
+          setDrawerOpen(false);
+          if (rawTid && rawTid !== "active-prompt") loadThread(rawTid);
+          return;
+        }
+        if (btn.getAttribute("data-chat-tid") === "subs-console") {
+          const wasOnMainConsole = activeThreadId === MAIN_CONSOLE_ID || !activeThreadId;
+          activeThreadId = "subs-console";
+          window.__fwActiveChatThreadId = "subs-console";
+          renderThreadList(allThreads, false);
+          setDrawerOpen(false);
+          if (titleEl) titleEl.textContent = "Subs";
+          if (orchTitleEl) orchTitleEl.textContent = "Subs";
+          if (srcTagEl) srcTagEl.textContent = "Subagents";
+          const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
+          if (targetStream) {
+            if (wasOnMainConsole) {
+              try { window.__fwSavedMainConsoleHtml = targetStream.innerHTML; } catch (_) {}
+            }
+            renderSubsConsoleStream(targetStream);
+          }
+          return;
+        }
+        loadThread(btn.getAttribute("data-chat-tid"));
+      });
+    });
+  }
+
   function openScheduleAsThread(schedId, targetTid) {
     if (targetTid && !targetTid.startsWith("schedule:")) {
       loadThread(targetTid);
@@ -65252,18 +65321,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     function findSubagentById(tid) {
       if (!tid) return null;
       const needle = String(tid);
-      return collectSubagentEntries().find((s) =>
-        String(s.thread_id || "") === needle ||
-        String(s.id || "") === needle ||
-        String(s.delegate_id || "") === needle ||
-        String(s.subagent_id || "") === needle
-      ) || null;
+      const bare = needle.replace(/^delegate:/, "");
+      return collectSubagentEntries().find((s) => {
+        const vals = [s.thread_id, s.id, s.delegate_id, s.subagent_id].map((v) => String(v || ""));
+        return vals.includes(needle) || (bare && vals.includes(bare));
+      }) || null;
     }
 
     function renderSubagentThreadFallback(sub, targetStream) {
       if (!sub || !targetStream) return false;
       const stInfo = classifySubStatus(sub);
-      const title = String(sub.title || sub.role || sub.name || sub.id || "Subagent");
+      const title = String(sub.title || sub.role || sub.name || sub.summary || sub.id || "Subagent");
       const meta = [sub.provider, sub.model, sub.reasoning_effort || sub.effort].filter(Boolean).join(" · ") || "Subagent";
       if (titleEl) titleEl.textContent = title;
       if (orchTitleEl) orchTitleEl.textContent = title;
@@ -65294,6 +65362,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(aBody, outText);
       else aBody.textContent = outText;
       aRow.append(aHead, aBody);
+      const parentTid = String(sub.parent_thread_id || "").trim();
+      if (parentTid) {
+        const openParentBtn = document.createElement("button");
+        openParentBtn.type = "button";
+        openParentBtn.className = "orch-starter-chip";
+        openParentBtn.style.marginTop = "10px";
+        openParentBtn.textContent = "Open parent thread →";
+        openParentBtn.addEventListener("click", () => loadThread(parentTid));
+        aRow.appendChild(openParentBtn);
+      }
       targetStream.appendChild(aRow);
       targetStream.scrollTop = targetStream.scrollHeight;
       if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
@@ -65411,63 +65489,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (targetStream) renderSubsConsoleStream(targetStream);
     };
 
-    listEl.querySelectorAll("[data-chat-tid]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (btn.getAttribute("data-chat-is-sched") === "1") {
-          const rawTid = btn.getAttribute("data-chat-tid") || "";
-          const sid = rawTid.replace(/^schedule:/, "");
-          const targetTid = btn.getAttribute("data-chat-target-tid") || "";
-          openScheduleAsThread(sid, targetTid);
-          return;
-        }
-        if (btn.getAttribute("data-chat-is-delegate") === "1") {
-          const delTid = btn.getAttribute("data-chat-delegate-tid") || "";
-          const delId = btn.getAttribute("data-chat-delegate-id") || "";
-          setDrawerOpen(false);
-          if (delTid && !delTid.startsWith("delegate:")) {
-            loadThread(delTid);
-            return;
-          }
-          if (delId) {
-            loadThread(delId);
-            return;
-          }
-          if (typeof window.__fwOpenSubagentInspector === "function") {
-            window.__fwOpenSubagentInspector(delId || null);
-          } else {
-            openInspector();
-          }
-          return;
-        }
-        if (btn.getAttribute("data-chat-is-active-prompt") === "1") {
-          const rawTid = btn.getAttribute("data-chat-tid") || "";
-          setDrawerOpen(false);
-          if (rawTid && rawTid !== "active-prompt") loadThread(rawTid);
-          return;
-        }
-        if (btn.getAttribute("data-chat-tid") === "subs-console") {
-          const wasOnMainConsole = activeThreadId === MAIN_CONSOLE_ID || !activeThreadId;
-          activeThreadId = "subs-console";
-          window.__fwActiveChatThreadId = "subs-console";
-          renderThreadList(allThreads, false);
-          setDrawerOpen(false);
-          if (titleEl) titleEl.textContent = "Subs";
-          if (orchTitleEl) orchTitleEl.textContent = "Subs";
-          if (srcTagEl) srcTagEl.textContent = "Subagents";
-          const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-          if (targetStream) {
-            if (wasOnMainConsole) {
-              try { window.__fwSavedMainConsoleHtml = targetStream.innerHTML; } catch (_) {}
-            }
-            renderSubsConsoleStream(targetStream);
-          }
-          return;
-        }
-        loadThread(btn.getAttribute("data-chat-tid"));
-      });
-    });
-  }
-
   const localThreadsCache = new Map();
   window.__fwRecordLocalThreadMessage = function recordLocalThreadMessage(tid, role, content, label, ragTrace) {
     if (!tid || tid === MAIN_CONSOLE_ID || tid === "subs-console") return;
@@ -65567,6 +65588,66 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       window.__fwSavedMainConsoleHtml = "";
       restoreMainConsoleView();
       return;
+    }
+    if (tid === "subs-console") {
+      if (titleEl) titleEl.textContent = "Subs";
+      if (orchTitleEl) orchTitleEl.textContent = "Subs";
+      if (srcTagEl) srcTagEl.textContent = "Subagents";
+      const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
+      if (targetStream) renderSubsConsoleStream(targetStream);
+      return;
+    }
+    if (String(tid).startsWith("schedule:")) {
+      openScheduleAsThread(String(tid).replace(/^schedule:/, ""), "");
+      return;
+    }
+    const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    if (String(tid).startsWith("adhoc_")) {
+      try {
+        const aResp = await fetch("/api/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store" });
+        if (aResp.ok) {
+          const aData = await aResp.json();
+          const aThr = (aData && (aData.thread || aData)) || null;
+          if (activeThreadId !== tid) return;
+          if (aThr && tsDirect) {
+            const aTitle = "Ad-Hoc: " + String(aThr.prompt_preview || aThr.id || tid);
+            if (titleEl) titleEl.textContent = aTitle;
+            if (orchTitleEl) orchTitleEl.textContent = aTitle;
+            if (srcTagEl) srcTagEl.textContent = [aThr.provider, aThr.model, aThr.status].filter(Boolean).join(" · ") || "Ad-Hoc";
+            tsDirect.innerHTML = "";
+            if (aThr.prompt_preview) {
+              const uRow = document.createElement("article");
+              uRow.className = "orch-entry";
+              uRow.dataset.kind = "user";
+              const uHead = document.createElement("strong");
+              uHead.textContent = "You";
+              const uBody = document.createElement("div");
+              uBody.className = "fw-md";
+              uBody.textContent = String(aThr.prompt_preview);
+              uRow.append(uHead, uBody);
+              tsDirect.appendChild(uRow);
+            }
+            const rRow = document.createElement("article");
+            rRow.className = "orch-entry";
+            rRow.dataset.kind = "assistant";
+            const rHead = document.createElement("strong");
+            rHead.textContent = "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant");
+            const rBody = document.createElement("div");
+            rBody.className = "fw-md";
+            const rText = String(aThr.reply || aThr.error || ("Status: " + (aThr.status || "running")));
+            if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(rBody, rText);
+            else rBody.textContent = rText;
+            rRow.append(rHead, rBody);
+            tsDirect.appendChild(rRow);
+            tsDirect.scrollTop = tsDirect.scrollHeight;
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+    if (String(tid).startsWith("t3del_") || String(tid).startsWith("delegate:")) {
+      const fastSub = findSubagentById(tid);
+      if (fastSub && renderSubagentThreadFallback(fastSub, tsDirect)) return;
     }
     try {
       const resp = await fetch("/v1/threads/" + encodeURIComponent(tid), { credentials: "same-origin" });
@@ -65701,6 +65782,34 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
       const subMatch = typeof findSubagentById === "function" ? findSubagentById(tid) : null;
       if (subMatch && renderSubagentThreadFallback(subMatch, ts)) return;
+      const schedMatch = (allSchedules || []).find((s) => s && (String(s.thread_id || "") === String(tid) || String(s.output_thread_id || "") === String(tid) || String(s.target_thread_id || "") === String(tid) || String(s.id || "") === String(tid)));
+      if (schedMatch) {
+        openScheduleAsThread(String(schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid), "");
+        return;
+      }
+      const knownThr = (allThreads || []).concat(archivedThreads || []).find((t) => t && String(t.thread_id || t.id || "") === String(tid));
+      if (knownThr && ts) {
+        const kTitle = String(knownThr.title || knownThr.name || tid);
+        if (titleEl) titleEl.textContent = kTitle;
+        if (orchTitleEl) orchTitleEl.textContent = kTitle;
+        if (srcTagEl) srcTagEl.textContent = formatThreadSource(knownThr);
+        ts.innerHTML = "";
+        if (knownThr.snippet || knownThr.preview) {
+          const row = document.createElement("article");
+          row.className = "orch-entry";
+          row.dataset.kind = "assistant";
+          const h = document.createElement("strong");
+          h.textContent = kTitle;
+          const b = document.createElement("div");
+          b.className = "fw-md";
+          b.textContent = String(knownThr.snippet || knownThr.preview);
+          row.append(h, b);
+          ts.appendChild(row);
+        } else {
+          ts.innerHTML = '<div class="fw-gemini-empty"><div class="fw-gemini-sub">' + esc(kTitle) + '</div><div class="live-empty-note">Ready for your next message.</div></div>';
+        }
+        return;
+      }
       if (ts) ts.innerHTML = '<div class="live-empty-note">Could not load thread: ' + esc(e && e.message ? e.message : e) + '</div>';
     }
   }
@@ -76333,6 +76442,19 @@ dialog[open] {
             ])
           ]);
           chip.title = t.reply || t.error || ("Status: " + t.status);
+          chip.style.cursor = "pointer";
+          chip.addEventListener("click", () => {
+            if (typeof window.__fwLoadChatThread === "function") {
+              window.__fwLoadChatThread(t.id);
+              return;
+            }
+            const detail = t.reply || t.error || ("Ad-Hoc thread " + t.id + " is " + t.status + ".");
+            if (typeof window.__fwOrchAddEntry === "function") {
+              window.__fwOrchAddEntry("assistant", "Ad-Hoc · " + (t.model || t.provider || t.status), detail);
+            } else {
+              toast(detail.slice(0, 140));
+            }
+          });
           if (t.status !== "running") {
             chip.appendChild(el("button", {
               type: "button",
@@ -83323,8 +83445,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
   function isConnectionOffline() {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
     if (window.__fwTailscaleOffline === true) return true;
-    const pill = document.getElementById("fwTailscaleReconnectPill");
-    if (pill && !pill.hidden) return true;
     return false;
   }
   window.__fwIsConnectionOffline = isConnectionOffline;
@@ -83594,9 +83714,20 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     pillObs.observe(reconnectPill, { attributes: true, attributeFilter: ["hidden"] });
   }
 
-  /* Periodic lightweight /api/adhoc sync while active turn is open */
+  /* Periodic lightweight /api/adhoc sync while active turn is open + offline queue auto-probe */
+  const OFFLINE_QUEUE_PROBE_MS = 3000;
   window.setInterval(() => {
     if (document.hidden) return;
+    if (offlineQueue.length > 0 && !flushingOffline && typeof window.fetch === "function") {
+      window.fetch("/v1/health", { cache: "no-store", credentials: "same-origin" })
+        .then((r) => {
+          if (r && r.ok) {
+            window.__fwTailscaleOffline = false;
+            flushOfflineQueue();
+          }
+        })
+        .catch(() => {});
+    }
     if (activeStageCtl && typeof window.fetch === "function") {
       window.fetch("/api/adhoc", { cache: "no-store" })
         .then((r) => (r && r.ok ? r.json() : null))
@@ -83605,7 +83736,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         })
         .catch(() => {});
     }
-  }, 4500);
+  }, OFFLINE_QUEUE_PROBE_MS);
 
   /* Seed initial host snapshots if already present */
   if (window.__fwOrchSubagents) {
@@ -88288,6 +88419,66 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       }
     })
     .catch(() => {});
+})();
+</script>
+<script id="fwAutoReloadWatcher">
+(() => {
+  const UI_VERSION_POLL_INTERVAL_MS = 15000;
+  let initialEtag = "";
+  let reloadPending = false;
+
+  async function fetchCurrentEtag() {
+    const headers = initialEtag ? { "If-None-Match": initialEtag } : {};
+    const resp = await fetch("/", {
+      method: "GET",
+      cache: "no-store",
+      credentials: "same-origin",
+      headers
+    });
+    if (!resp) return "";
+    if (resp.status === 304) return initialEtag;
+    if (!resp.ok) return "";
+    return String(resp.headers.get("etag") || "").trim();
+  }
+
+  function isSafeToAutoReload() {
+    if (document.hidden) return false;
+    if (typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()) return false;
+    const draftEl = document.getElementById("orchDraft");
+    if (draftEl && String(draftEl.value || "").trim().length > 0) return false;
+    if (Array.isArray(window.__fwPendingOfflinePrompts) && window.__fwPendingOfflinePrompts.length > 0) return false;
+    return true;
+  }
+
+  function triggerHardReload() {
+    if (reloadPending) return;
+    reloadPending = true;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("_fw_v")) {
+      url.searchParams.delete("_fw_v");
+      window.location.replace(url.toString());
+      return;
+    }
+    window.location.reload();
+  }
+
+  async function pollUiVersion() {
+    if (reloadPending || document.hidden) return;
+    try {
+      const etag = await fetchCurrentEtag();
+      if (!etag) return;
+      if (!initialEtag) {
+        initialEtag = etag;
+        return;
+      }
+      if (etag !== initialEtag && isSafeToAutoReload()) {
+        triggerHardReload();
+      }
+    } catch (_) {}
+  }
+
+  pollUiVersion();
+  window.setInterval(pollUiVersion, UI_VERSION_POLL_INTERVAL_MS);
 })();
 </script>
 </body>
