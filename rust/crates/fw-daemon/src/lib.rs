@@ -79,6 +79,7 @@ pub mod wake_inbox;
 pub mod wake_router;
 pub mod web_host_routes;
 pub mod webhook_triggers;
+pub mod windows_spawn;
 mod worker;
 pub mod workspace_lease;
 pub mod workspace_routes;
