@@ -7,10 +7,15 @@
 //! JSON schemas. Pure in-memory state; the caller announces `tools/list_changed`.
 //!
 //! Portions derived from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
-//! (`apps/server/src/mcp/McpToolExposure.ts`).
+//! (apps/server/src/mcp/McpToolExposure.ts).
+//! Ranking inspired by earendil-works/pi (packages/codemode/src/ranking.ts) and
+//! NousResearch/hermes-agent (tools/deferral.py), both MIT. See NOTICE.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap, VecDeque},
+};
 
 use serde_json::{json, Value};
 
@@ -38,9 +43,13 @@ pub const MAX_SESSIONS: usize = 256;
 pub const TRUNCATED_DESCRIPTION_CHARS: usize = 200;
 const TRUNCATION_NOTE: &str = " (Truncated: exceeds response budget.)";
 
-const SCORE_EXACT_NAME: u32 = 100;
-const SCORE_NAME_CONTAINS: u32 = 3;
-const SCORE_DESCRIPTION_CONTAINS: u32 = 1;
+/// Dimensionless Okapi BM25 saturation and document-length normalization.
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+const BM25_IDF_SMOOTHING: f64 = 0.5;
+const TOOL_NAME_WEIGHT: f64 = 3.0;
+const TOOL_DESCRIPTION_WEIGHT: f64 = 1.0;
+const MIN_STEM_BYTES: usize = 3;
 
 /// How the client discovers tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,23 +97,228 @@ pub struct SearchOutcome {
     pub list_changed: bool,
 }
 
-fn score(tool: &SearchableTool, terms: &[String]) -> u32 {
-    let name = tool.name.to_lowercase();
-    let description = tool.description.to_lowercase();
-    terms
-        .iter()
-        .map(|term| {
-            if *term == name {
-                SCORE_EXACT_NAME
-            } else if name.contains(term.as_str()) {
-                SCORE_NAME_CONTAINS
-            } else if description.contains(term.as_str()) {
-                SCORE_DESCRIPTION_CONTAINS
-            } else {
-                0
-            }
+fn stem_english(word: &str) -> Cow<'_, str> {
+    if !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Cow::Borrowed(word);
+    }
+    let strip = |suffix| {
+        word.strip_suffix(suffix)
+            .filter(|stem| stem.len() >= MIN_STEM_BYTES)
+    };
+    if let Some(base) = strip("ification").or_else(|| strip("ifications")) {
+        return Cow::Owned(format!("{base}ify"));
+    }
+    if let Some(base) = word
+        .strip_suffix("ies")
+        .or_else(|| word.strip_suffix("ied"))
+        .filter(|base| base.len() + 'y'.len_utf8() >= MIN_STEM_BYTES)
+    {
+        return Cow::Owned(format!("{base}y"));
+    }
+    let singular = strip("es")
+        .filter(|base| {
+            ["ch", "sh", "ss", "x", "z"]
+                .iter()
+                .any(|s| base.ends_with(s))
         })
-        .sum()
+        .or_else(|| {
+            (!["ss", "us", "is"]
+                .iter()
+                .any(|ending| word.ends_with(ending)))
+            .then(|| strip("s"))
+            .flatten()
+        })
+        .unwrap_or(word);
+    let mut root = singular;
+    for suffix in ["ing", "ed", "ment", "ion"] {
+        let Some(base) = singular.strip_suffix(suffix) else {
+            continue;
+        };
+        if base.len() >= MIN_STEM_BYTES
+            && base.bytes().any(|b| b"aeiouy".contains(&b))
+            && (suffix != "ion" || base.ends_with(['t', 's']))
+        {
+            root = base;
+            if matches!(suffix, "ing" | "ed")
+                && ["bb", "dd", "gg", "mm", "nn", "pp", "rr", "tt"]
+                    .iter()
+                    .any(|ending| root.ends_with(ending))
+            {
+                root = &root[..root.len() - 1];
+            }
+            break;
+        }
+    }
+    // Fold silent e consistently for pairs like schedule and scheduling.
+    if let Some(base) = root.strip_suffix('e').filter(|base| {
+        base.len() >= MIN_STEM_BYTES
+            && base
+                .as_bytes()
+                .last()
+                .is_some_and(|b| !b"aeiouy".contains(b))
+    }) {
+        root = base;
+    }
+    Cow::Borrowed(root)
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|term| !term.is_empty())
+}
+
+fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|term| !term.trim_matches('_').is_empty())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NameMatch {
+    None,
+    Substring,
+    Prefix,
+    ExactTerm,
+    ExactQuery,
+}
+
+struct SearchDocument<'a> {
+    tool: &'a SearchableTool,
+    name: String,
+    name_terms: BTreeSet<String>,
+    description_counts: HashMap<String, usize>,
+    description_length: usize,
+}
+
+impl<'a> SearchDocument<'a> {
+    fn new(tool: &'a SearchableTool) -> Self {
+        let name = tool.name.to_ascii_lowercase();
+        let name_terms = words(&name)
+            .chain(std::iter::once(name.as_str()))
+            .map(|term| stem_english(term).into_owned())
+            .collect();
+        let mut description_counts = HashMap::new();
+        let mut description_length = 0;
+        let description = tool.description.to_ascii_lowercase();
+        for term in words(&description) {
+            *description_counts
+                .entry(stem_english(term).into_owned())
+                .or_default() += 1;
+            description_length += 1;
+        }
+        // Keep underscored identifiers searchable as units, without counting the
+        // same text twice towards document length.
+        for term in identifiers(&description).filter(|term| term.contains('_')) {
+            *description_counts.entry(term.to_owned()).or_default() += 1;
+        }
+        Self {
+            tool,
+            name,
+            name_terms,
+            description_counts,
+            description_length,
+        }
+    }
+
+    fn name_match(&self, query: &str, identifiers: &[&str]) -> NameMatch {
+        if self.name == query.trim() {
+            NameMatch::ExactQuery
+        } else if identifiers.contains(&self.name.as_str()) {
+            NameMatch::ExactTerm
+        } else if identifiers.iter().any(|&term| self.name.starts_with(term)) {
+            NameMatch::Prefix
+        } else if identifiers.iter().any(|&term| self.name.contains(term)) {
+            NameMatch::Substring
+        } else {
+            NameMatch::None
+        }
+    }
+
+    fn score(&self, idf: &[(Cow<'_, str>, f64)], average_length: f64) -> f64 {
+        // An all-empty text field contributes no term frequency.
+        let norm = if average_length > 0.0 {
+            BM25_K1 * (1.0 - BM25_B + BM25_B * self.description_length as f64 / average_length)
+        } else {
+            BM25_K1
+        };
+        idf.iter()
+            .map(|(term, idf)| {
+                let term = term.as_ref();
+                let text_score = self.description_counts.get(term).map_or(0.0, |&count| {
+                    let tf = count as f64;
+                    TOOL_DESCRIPTION_WEIGHT * tf * (BM25_K1 + 1.0) / (tf + norm)
+                });
+                let name_score = if self.name_terms.contains(term) {
+                    TOOL_NAME_WEIGHT
+                } else {
+                    0.0
+                };
+                idf * (text_score + name_score)
+            })
+            .sum()
+    }
+}
+
+fn rank_tools<'a>(
+    tools: &'a [SearchableTool],
+    query: &str,
+    proxy: bool,
+) -> Vec<&'a SearchableTool> {
+    let query = query.to_ascii_lowercase();
+    let mut identifiers: Vec<_> = identifiers(&query).collect();
+    if identifiers.is_empty() {
+        return Vec::new();
+    }
+    if proxy && identifiers.iter().any(|term| REMINDER_TERMS.contains(term)) {
+        identifiers.push(SCHEDULE_TOOL);
+    }
+    let terms: BTreeSet<_> = identifiers.iter().copied().map(stem_english).collect();
+    let documents: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool.enabled && tool.name != TOOL_SEARCH && tool.name != TOOL_CALL)
+        .map(SearchDocument::new)
+        .collect();
+    if documents.is_empty() {
+        return Vec::new();
+    }
+    let count = documents.len() as f64;
+    let average_length = documents
+        .iter()
+        .map(|doc| doc.description_length)
+        .sum::<usize>() as f64
+        / count;
+    let idf: Vec<_> = terms
+        .into_iter()
+        .map(|term| {
+            let frequency = documents
+                .iter()
+                .filter(|doc| {
+                    doc.name_terms.contains(term.as_ref())
+                        || doc.description_counts.contains_key(term.as_ref())
+                })
+                .count() as f64;
+            let idf = ((count - frequency + BM25_IDF_SMOOTHING) / (frequency + BM25_IDF_SMOOTHING))
+                .ln_1p();
+            (term, idf)
+        })
+        .collect();
+    let mut matches: Vec<_> = documents
+        .iter()
+        .filter_map(|doc| {
+            let name_match = doc.name_match(&query, &identifiers);
+            let score = doc.score(&idf, average_length);
+            (name_match != NameMatch::None || score > 0.0).then_some((doc.tool, name_match, score))
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.name.cmp(&b.0.name))
+    });
+    matches
+        .into_iter()
+        .take(MAX_RESULTS)
+        .map(|(tool, _, _)| tool)
+        .collect()
 }
 
 /// Serialized size of `{"tools": [...]}`; unserializable values count as unbounded.
@@ -150,31 +364,16 @@ impl ToolExposure {
         tools: &[SearchableTool],
     ) -> SearchOutcome {
         let proxy = mode == ToolExposureMode::DeferredProxy;
-        let mut terms: Vec<String> = query
-            .to_lowercase()
-            .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .collect();
-        if proxy && terms.iter().any(|t| REMINDER_TERMS.contains(&t.as_str())) {
-            terms.push(SCHEDULE_TOOL.to_string());
-        }
-        let mut matches: Vec<(&SearchableTool, u32)> = tools
-            .iter()
-            .filter(|t| t.name != TOOL_SEARCH && t.name != TOOL_CALL && t.enabled)
-            .map(|t| (t, score(t, &terms)))
-            .filter(|(_, s)| *s > 0)
-            .collect();
-        matches.sort_by_key(|m| std::cmp::Reverse(m.1));
-        matches.truncate(MAX_RESULTS);
+        let tools = budgeted(rank_tools(tools, query, proxy).into_iter(), proxy);
         if proxy {
             return SearchOutcome {
-                tools: budgeted(matches.iter().map(|(t, _)| *t), true),
+                tools,
                 list_changed: false,
             };
         }
-        let tools = budgeted(matches.iter().map(|(t, _)| *t), false);
-        let list_changed = tools.iter().any(|tool| !self.is_listed(session, &tool.name, mode));
+        let list_changed = tools
+            .iter()
+            .any(|tool| !self.is_listed(session, &tool.name, mode));
         if !tools.is_empty() {
             self.load(session, tools.iter().map(|tool| tool.name.clone()));
         }
@@ -298,8 +497,10 @@ mod tests {
         let mut exposure = ToolExposure::new();
         let out = exposure.search("a", "zzz", ToolExposureMode::Deferred, &catalog());
         assert!(out.tools.is_empty() && !out.list_changed);
-        let out = exposure.search("a", "  !! ", ToolExposureMode::Deferred, &catalog());
-        assert!(out.tools.is_empty() && !out.list_changed);
+        for query in ["", "  !! ", "___"] {
+            let out = exposure.search("a", query, ToolExposureMode::Deferred, &catalog());
+            assert!(out.tools.is_empty() && !out.list_changed);
+        }
     }
 
     #[test]
@@ -312,6 +513,66 @@ mod tests {
         let mut exposure = ToolExposure::new();
         let out = exposure.search("s", "task_list", ToolExposureMode::Deferred, &tools);
         assert_eq!(names(&out), ["task_list", "my_task_list_helper", "alpha"]);
+    }
+
+    #[test]
+    fn english_forms_match_words_and_identifier_parts() {
+        let catalog = [
+            tool("catalog_search", "Look up an entry", 0),
+            tool("cron", "Schedule a reminder", 0),
+            tool("notify_client", "Send an alert", 0),
+            tool("alerts", "Send a notification", 0),
+            tool("observe", "Policy deployment and connection status", 0),
+            tool("api", "Run it as is", 0),
+        ];
+        let mut exposure = ToolExposure::new();
+        for (query, expected) in [
+            ("searching", vec!["catalog_search"]),
+            ("searched", vec!["catalog_search"]),
+            ("schedules", vec!["cron"]),
+            ("notifications", vec!["notify_client", "alerts"]),
+            ("notify", vec!["notify_client", "alerts"]),
+            ("deploy connect", vec!["observe"]),
+            ("api", vec!["api"]),
+        ] {
+            let out = exposure.search("s", query, ToolExposureMode::Deferred, &catalog);
+            assert_eq!(names(&out), expected, "{query}");
+        }
+        for word in ["is", "as", "go", "sing", "status"] {
+            assert_eq!(stem_english(word), word);
+        }
+    }
+
+    #[test]
+    fn bm25_values_rare_terms_and_normalizes_description_length() {
+        let catalog = [
+            tool("alpha", "common common common", 0),
+            tool("beta", "zircon permits work", 0),
+            tool("gamma", "common supports work", 0),
+            tool("delta", "common helps work", 0),
+            tool(
+                "epsilon",
+                "zircon permits work with a much longer description",
+                0,
+            ),
+            tool("eta", "common enables work", 0),
+            tool("theta", "common makes work", 0),
+        ];
+        let mut exposure = ToolExposure::new();
+        let out = exposure.search("s", "common zircon", ToolExposureMode::Deferred, &catalog);
+        assert_eq!(&names(&out)[..2], ["beta", "epsilon"]);
+    }
+
+    #[test]
+    fn exact_then_prefix_win_and_equal_scores_break_by_name() {
+        let catalog = [
+            tool("search_z", "Find records", 0),
+            tool("aux", "search search search", 0),
+            tool("search_a", "Find records", 0),
+            tool("search", "Find records", 0),
+        ];
+        let out = ToolExposure::new().search("s", " search ", ToolExposureMode::Deferred, &catalog);
+        assert_eq!(names(&out), ["search", "search_a", "search_z", "aux"]);
     }
 
     #[test]

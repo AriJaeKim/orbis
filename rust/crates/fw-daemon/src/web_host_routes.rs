@@ -5605,6 +5605,7 @@ impl PromptExecutorScheduleDispatcher {
     fn execute_auto_on_tool_capable_cli(
         &self,
         req: &ResolvedPromptRequest,
+        is_orchestrator: bool,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
         let (status, mut providers) = self
@@ -5626,13 +5627,39 @@ impl PromptExecutorScheduleDispatcher {
         // Each pass picks the best quota-eligible tool-capable CLI; one whose binary is not
         // installed is excluded and the next eligible CLI is tried.
         for _ in 0..SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
-            let Ok((provider, model)) = select_auto_provider_for_policy(
-                &status,
-                &providers,
-                RiskLevel::Medium,
-                None,
-                (self.now_fn)(),
-            ) else {
+            let now = (self.now_fn)();
+            let selection =
+                select_auto_provider_for_policy(&status, &providers, RiskLevel::Medium, None, now)
+                    .ok()
+                    .or_else(|| {
+                        if !is_orchestrator {
+                            return None;
+                        }
+                        // Reuse the normal evaluator's reasons so critical RAM,
+                        // disabled providers, and invalid telemetry still apply.
+                        let request = DispatchEvalRequest {
+                            task_kind: TaskKind::Implementation,
+                            risk_level: RiskLevel::Medium,
+                            scope_size: Some(ScopeSize::Medium),
+                            author_provider: None,
+                            touched_paths: None,
+                        };
+                        evaluate_at(&request, &status, &providers, None, now)
+                            .considered_providers
+                            .into_iter()
+                            .find(|candidate| {
+                                matches!(
+                                    candidate.reason.as_str(),
+                                    "provider_pacing_hold" | "hard_cap" | "session_review_reserve"
+                                )
+                            })
+                            .and_then(|candidate| {
+                                let model =
+                                    candidate.model.filter(|model| !is_forbidden_model(model))?;
+                                Some((candidate.provider.as_str().to_owned(), Some(model)))
+                            })
+                    });
+            let Some((provider, model)) = selection else {
                 break;
             };
             if !SCHEDULE_TOOL_CAPABLE_PROVIDERS
@@ -5703,6 +5730,50 @@ fn disable_provider_in_map(providers: &mut Value, provider: &str) {
 }
 
 impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
+    fn quota_windows(&self, now_ms: i64) -> crate::schedules::ScheduleQuotaWindows {
+        let mut windows = crate::schedules::ScheduleQuotaWindows::default();
+        let Some(now) = DateTime::from_timestamp_millis(now_ms) else {
+            return windows;
+        };
+        let Some((status, providers)) =
+            self.cloud_snapshot.as_ref().and_then(|snapshot| snapshot())
+        else {
+            return windows;
+        };
+        windows.default_provider = self
+            .toggles
+            .as_ref()
+            .and_then(|store| store.load().ok())
+            .and_then(|toggles| toggles.default_schedule_provider)
+            .map(|provider| provider.trim().to_ascii_lowercase())
+            .filter(|provider| !provider.is_empty());
+        let mut auto_resets = Vec::new();
+        for provider in SCHEDULE_TOOL_CAPABLE_PROVIDERS {
+            let reset_ms =
+                crate::dispatch_eval::schedule_quota_reset_ms(&status, provider.as_str(), now);
+            if let Some(reset_ms) = reset_ms {
+                windows.reset_by_provider_ms.extend(
+                    provider_aliases(provider)
+                        .iter()
+                        .map(|alias| ((*alias).to_owned(), reset_ms)),
+                );
+            }
+            if !crate::dispatch_eval::provider_is_disabled(&providers, provider) {
+                auto_resets.push(reset_ms);
+            }
+        }
+        // Auto may route to another provider. Wait only when every enabled
+        // candidate has a known reset, and retry at the earliest of those.
+        if let Some(resets) = auto_resets.into_iter().collect::<Option<Vec<_>>>()
+            && let Some(first_reset) = resets.into_iter().min()
+        {
+            windows
+                .reset_by_provider_ms
+                .insert("auto".to_owned(), first_reset);
+        }
+        windows
+    }
+
     fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
         let explicit_provider = run
             .provider
@@ -5751,7 +5822,12 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             prompt_id: None,
         };
         let is_auto = req.provider == "auto";
-        if !is_auto && let Some((status, providers)) = self.cloud_snapshot.as_ref().and_then(|f| f()) {
+        let is_orchestrator =
+            crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
+        if !is_auto
+            && !is_orchestrator
+            && let Some((status, providers)) = self.cloud_snapshot.as_ref().and_then(|f| f())
+        {
             if endpoint_is_held(&status, &providers, None, &req.provider) {
                 return Err(format!("provider '{}' is on pacing hold", req.provider));
             }
@@ -5764,7 +5840,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             }
         }
         let result = if is_auto {
-            self.execute_auto_on_tool_capable_cli(&req)
+            self.execute_auto_on_tool_capable_cli(&req, is_orchestrator)
         } else {
             self.executor.execute(&req)
         };
@@ -15390,6 +15466,68 @@ mod tests {
         let providers = json!({ "claude": { "enabled": true }, "codex": { "enabled": true } });
         let status = quota_status_with_meters(10.0, 10.0, 20.0, 15.0, 25.0, 30.0, json!({}));
         Arc::new(move || Some((status.clone(), providers.clone())))
+    }
+
+    #[test]
+    fn schedules_derive_only_known_quota_resets_from_the_live_dispatch_snapshot() {
+        use crate::schedules::ScheduleDispatcher;
+        let now = fixed_now();
+        let reset_s = now.timestamp() + 300;
+        let reset_ms = DateTime::from_timestamp(reset_s, 0)
+            .unwrap()
+            .timestamp_millis();
+        let mut status = quota_status_with_meters(10.0, 10.0, 20.0, 15.0, 25.0, 30.0, json!({}));
+        status["meters"]["claude"]["five_hour"] = json!({"pct": 100.0, "resets_at_epoch": reset_s});
+        status["meters"]["codex"]["five_hour"] = Value::Null;
+        status["meters"]["codex"]["weekly"] = Value::Null;
+        status["meters"]["codex"]["primary"] = json!({"pct": 80.0, "resets_at_epoch": reset_s});
+        status["meters"]["codex"]["limit_reached"] = json!("rate_limit_reached");
+        let providers = json!({"antigravity":{"enabled":false}});
+        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(LocalThenCloudExecutor {
+            local: || Ok("unused".into()),
+            recorded: Mutex::new(Vec::new()),
+        }))
+        .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        let quota = dispatcher.quota_windows(now.timestamp_millis());
+        assert_eq!(quota.reset_by_provider_ms.get("anthropic"), Some(&reset_ms));
+        assert_eq!(quota.reset_by_provider_ms.get("openai"), Some(&reset_ms));
+        assert_eq!(quota.reset_by_provider_ms.get("auto"), Some(&reset_ms));
+        assert!(!quota.reset_by_provider_ms.contains_key("antigravity"));
+        let expired = dispatcher.quota_windows(reset_ms);
+        assert!(expired.reset_by_provider_ms.is_empty());
+    }
+
+    #[test]
+    fn schedules_orchestrators_bypass_explicit_and_auto_pacing_holds() {
+        use crate::schedules::ScheduleDispatcher;
+        let exec = Arc::new(LocalThenCloudExecutor {
+            local: || Ok("unused".into()),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let status = quota_status_with_meters(
+            100.0,
+            20.0,
+            30.0,
+            40.0,
+            50.0,
+            60.0,
+            json!({"claude":"hold"}),
+        );
+        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({
+                "claude":{"enabled":true}, "codex":{"enabled":false}, "antigravity":{"enabled":false},
+            })))))
+            .with_now_fn(fixed_now);
+        let mut run = schedule_run_for_fallback_test();
+        run.target_thread_id = None;
+        for provider in ["claude", "auto"] {
+            run.provider = Some(provider.into());
+            run.name = "worker".into();
+            assert!(dispatcher.dispatch(&run).is_err());
+            run.name = "Main Orchestrator".into();
+            assert!(dispatcher.dispatch(&run).is_ok());
+        }
+        assert_eq!(*exec.recorded.lock().unwrap(), ["claude", "claude"]);
     }
 
     #[test]
