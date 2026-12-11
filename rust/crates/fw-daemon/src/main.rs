@@ -1,5 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-use fw_daemon::{live_status, runtime, service, shell_env, updater};
+use fw_daemon::{launcher_watch, live_status, runtime, service, shell_env, updater};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -230,6 +230,7 @@ fn execute() -> io::Result<Value> {
         "--run" => {
             shell_env::hydrate_login_shell_env();
             runtime::install_signals()?;
+            let _launcher_watch = launcher_watch::start_from_env();
             if runtime::run_configured(
                 &dir,
                 Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
