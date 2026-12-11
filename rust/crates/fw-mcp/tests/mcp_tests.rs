@@ -396,7 +396,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     assert_eq!(responses[1]["id"], "p1");
     assert_eq!(responses[1]["result"], json!({}));
 
-    // 3. tools/list lists the 6 base read-only tools, request_secret, 4 delegate tools, and 13 orchestration tools;
+    // 3. tools/list lists the 6 base read-only tools, request_secret, mcp_server_update, 4 delegate tools, and 13 orchestration tools;
     // every tool has additionalProperties=false
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -424,10 +424,11 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
         let name = t["name"].as_str().unwrap();
         if name == "request_secret" {
             assert_eq!(t["annotations"]["readOnlyHint"], false);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
         } else {
             assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
         }
-        assert_eq!(t["annotations"]["destructiveHint"], false);
     }
 
     // notifications/cancelled recorded both notices

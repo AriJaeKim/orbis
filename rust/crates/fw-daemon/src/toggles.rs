@@ -383,6 +383,25 @@ impl FleetSharingConfig {
     }
 }
 
+/// Individual Maximize Token Mode levers as named by the web controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MaximizeUsageModules {
+    pub kickoff: bool,
+    pub glide_path: bool,
+    pub end_burn: bool,
+    pub cache_batch: bool,
+    pub spillover: bool,
+}
+
+/// Saved Maximize Token Mode master switch and its armed levers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaximizeUsageSettings {
+    pub enabled: bool,
+    pub modules: MaximizeUsageModules,
+}
+
 /// Persisted live toggle state at `<state_dir>/toggles.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -403,6 +422,8 @@ pub struct ToggleState {
     pub provider_pacing: BTreeMap<String, ProviderPacingSettings>,
     #[serde(default)]
     pub burn_mode_models: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximize_usage: Option<MaximizeUsageSettings>,
     #[serde(default = "default_rules")]
     pub auto_routing_rules: Vec<AutoRoutingRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,6 +447,7 @@ impl Default for ToggleState {
             providers: BTreeMap::new(),
             provider_pacing: BTreeMap::new(),
             burn_mode_models: BTreeMap::new(),
+            maximize_usage: None,
             auto_routing_rules: default_rules(),
             default_schedule_provider: None,
             default_schedule_model: None,
@@ -682,7 +704,13 @@ pub struct TogglePatch {
     pub burn_mode: Option<BTreeMap<String, bool>>,
     #[serde(default)]
     pub burn_mode_models: Option<BTreeMap<String, Option<bool>>>,
-    #[serde(default, deserialize_with = "deserialize_routing_rules_patch", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximize_usage: Option<MaximizeUsageSettings>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_routing_rules_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub auto_routing_rules: Option<Vec<AutoRoutingRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_schedule_provider: Option<String>,
@@ -879,6 +907,9 @@ impl ToggleStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = self.load_unlocked()?;
+        if let Some(settings) = &patch.maximize_usage {
+            next.maximize_usage = Some(settings.clone());
+        }
         if let Some(v) = patch.auto_clear {
             next.auto_clear = v;
         }
@@ -1144,6 +1175,41 @@ mod tests {
         storage::tests::{RedirectFixture, temp_root},
     };
     use serde_json::Value;
+
+    #[test]
+    fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
+        let root = temp_root("fw-maximize-usage");
+        let store = ToggleStore::new(&root);
+        assert!(store.load().unwrap().maximize_usage.is_none());
+        let settings = json!({
+            "enabled": false,
+            "modules": {
+                "kickoff": true, "glidePath": true, "endBurn": false,
+                "cacheBatch": true, "spillover": false
+            }
+        });
+        let body = json!({"maximize_usage": settings}).to_string();
+        let (status, providers) = snap_values();
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let bearer = bearer();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), body.len());
+        let request = req_bytes("POST", TOGGLES_PATH, &headers, body.as_bytes());
+        let response = route_with_toggles(&request, &snap, Some(&store), Some(&bearer), at_now());
+        assert_eq!(response.status, 200);
+        let reopened = ToggleStore::new(&root);
+        let request = req_bytes("GET", TOGGLES_PATH, &auth_hdr(), b"");
+        let response =
+            route_with_toggles(&request, &snap, Some(&reopened), Some(&bearer), at_now());
+        assert_eq!(
+            parsed_body(&response)["toggles"]["maximize_usage"],
+            settings
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     use std::{
         fs,
         io::{Read, Write},

@@ -4,6 +4,7 @@ pub mod collab_tools;
 mod daemon_client;
 pub mod delegate_tools;
 pub mod lesson_tools;
+pub mod mcp_manager_tools;
 mod orchestrator_tools;
 pub mod pace_status;
 pub mod queue_status;
@@ -164,7 +165,7 @@ pub fn compact_rows(records: &[Value]) -> Value {
     Value::Object(table)
 }
 
-/// Build the `tools/list` descriptor list (respecting `dispatch_gate.mcp_tool` toggle).
+/// Build the `tools/list` descriptor list (respecting `dispatch_gate.mcp_tool` and `mcp_manager.mcp_tool` toggles).
 pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
     let mut tools = vec![
         usage_status::descriptor(),
@@ -174,6 +175,9 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
         rag_search::descriptor(),
         secret_tools::descriptor(),
     ];
+    if mcp_manager_tools::mcp_tool_enabled(skill_dir) {
+        tools.push(mcp_manager_tools::descriptor());
+    }
     if team_gate::mcp_tool_enabled(skill_dir) {
         tools.push(team_gate::descriptor());
     }
@@ -200,6 +204,9 @@ pub fn call_tool(
         "usage_history" => usage_history::handle_call(skill_dir, args, now),
         "rag_search" => rag_search::handle_call(skill_dir, args),
         "request_secret" => secret_tools::handle_call(skill_dir, args),
+        "mcp_server_update" if mcp_manager_tools::mcp_tool_enabled(skill_dir) => {
+            mcp_manager_tools::handle_call(skill_dir, args)
+        }
         "team_gate" => team_gate::handle_call(skill_dir, args, now),
         tool if delegate_tools::is_delegate_tool(tool) => {
             delegate_tools::handle_call(tool, args, skill_dir)
