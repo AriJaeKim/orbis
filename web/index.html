@@ -65708,13 +65708,44 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function setDrawerOpen(open) {
     if (!sidebar) return;
-    sidebar.classList.toggle("is-open", !!open);
-    if (backdrop) backdrop.hidden = !open;
+    const isOpen = !!open;
+    sidebar.classList.remove("is-dragging");
+    sidebar.style.removeProperty("transform");
+    sidebar.style.removeProperty("transition");
+    if (backdrop) {
+      backdrop.classList.remove("is-dragging", "is-closing");
+      backdrop.style.removeProperty("opacity");
+      backdrop.style.removeProperty("transition");
+    }
+    const overlayOpen = !!(document.getElementById("orchPageOverlay") && document.getElementById("orchPageOverlay").open);
+    if (window.innerWidth >= 1024 && !overlayOpen) {
+      sidebar.classList.remove("is-open");
+      if (backdrop) backdrop.hidden = true;
+      if (typeof window.__fwSetDesktopSidebarCollapsed === "function") {
+        window.__fwSetDesktopSidebarCollapsed(!isOpen);
+      }
+      return;
+    }
+    if (isOpen && typeof window.__fwOpenLeftDrawer === "function") {
+      window.__fwOpenLeftDrawer();
+      return;
+    }
+    if (!isOpen && typeof window.__fwCloseLeftDrawer === "function") {
+      window.__fwCloseLeftDrawer();
+      return;
+    }
+    sidebar.classList.toggle("is-open", isOpen);
+    if (backdrop) backdrop.hidden = !isOpen;
   }
 
   if (toggleBtn) toggleBtn.addEventListener("click", () => setDrawerOpen(true));
   if (closeBtn) closeBtn.addEventListener("click", () => setDrawerOpen(false));
   if (backdrop) backdrop.addEventListener("click", () => setDrawerOpen(false));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && sidebar && sidebar.classList.contains("is-open")) {
+      setDrawerOpen(false);
+    }
+  });
 
   function openInspector() {
     const dlg = document.getElementById("fwThreadInspectorDialog");
@@ -69009,12 +69040,22 @@ details.new-advanced-menu > summary:hover {
 
   function openDrawer(open) {
     if (!sidebar) return;
+    sidebar.classList.remove("is-dragging");
+    sidebar.style.removeProperty("transform");
+    sidebar.style.removeProperty("transition");
+    if (backdrop) {
+      backdrop.classList.remove("is-dragging", "is-closing");
+      backdrop.style.removeProperty("opacity");
+      backdrop.style.removeProperty("transition");
+    }
     const overlayOpen = !!(document.getElementById("orchPageOverlay") && document.getElementById("orchPageOverlay").open);
     if (window.innerWidth >= 1024 && !overlayOpen) {
+      restoreFromOverlay(backdrop, _bdOrig);
+      restoreFromOverlay(sidebar, _sbOrig);
       if (backdrop) backdrop.hidden = true;
       sidebar.classList.remove("is-open");
-      if (open && typeof window.__fwSetDesktopSidebarCollapsed === "function") {
-        window.__fwSetDesktopSidebarCollapsed(false);
+      if (typeof window.__fwSetDesktopSidebarCollapsed === "function") {
+        window.__fwSetDesktopSidebarCollapsed(!open);
       }
       return;
     }
@@ -69033,6 +69074,20 @@ details.new-advanced-menu > summary:hover {
         restoreFromOverlay(sidebar, _sbOrig);
       }
     }
+  }
+  if (window.matchMedia) {
+    const deskMq = window.matchMedia("(min-width: 1024px)");
+    const syncDesktopReparent = () => {
+      const overlayOpen = !!(document.getElementById("orchPageOverlay") && document.getElementById("orchPageOverlay").open);
+      if (deskMq.matches && !overlayOpen) {
+        restoreFromOverlay(backdrop, _bdOrig);
+        restoreFromOverlay(sidebar, _sbOrig);
+        if (backdrop) backdrop.hidden = true;
+        if (sidebar) sidebar.classList.remove("is-open");
+      }
+    };
+    if (typeof deskMq.addEventListener === "function") deskMq.addEventListener("change", syncDesktopReparent);
+    else if (typeof deskMq.addListener === "function") deskMq.addListener(syncDesktopReparent);
   }
   window.__fwOpenLeftDrawer = () => openDrawer(true);
   window.__fwCloseLeftDrawer = () => openDrawer(false);
@@ -70127,7 +70182,8 @@ html, body {
     grid-column: 1 / -1 !important;
     width: 100% !important;
   }
-  #tab-overview .fw-chats-shell.is-sidebar-collapsed .fw-chats-sidebar {
+  #tab-overview .fw-chats-shell.is-sidebar-collapsed .fw-chats-sidebar,
+  html body.fw-left-sb-collapsed #fwChatsSidebar {
     display: none !important;
     opacity: 0;
     pointer-events: none;
