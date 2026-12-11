@@ -65402,6 +65402,39 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const rank = (item) => (isMainConsoleThread(item) ? 3 : isSubs(item) ? 2 : Number(pinned(item)));
       return rank(b) - rank(a);
     });
+    const EPHEMERAL_THREAD_WINDOW_MS = 2 * 60 * 60 * 1000;
+    const SIDEBAR_EPHEMERAL_VISIBLE_CAP = 10;
+    let hiddenEphemeralCount = 0;
+    if (!isSearch && !viewingArchive && activeFilter === "all" && !window.__fwShowOlderEphemeralThreads) {
+      const nowMs = Date.now();
+      let ephemeralShown = 0;
+      const kept = [];
+      filtered.forEach((item) => {
+        const tid = String(item.thread_id || item.id || "");
+        const rec = persistedById.get(tid) || item;
+        const isSticky = isMainConsoleThread(item)
+          || tid === "subs-console"
+          || (tid && tid === activeThreadId)
+          || Boolean(rec.pinned)
+          || Boolean(rec.starred)
+          || isRunningStatus(normStatus(item))
+          || (tid && runningIds.has(tid));
+        if (isSticky) {
+          kept.push(item);
+          return;
+        }
+        const rawTs = rec.updated_at || rec.created_at || item.updated_at || item.created_at || "";
+        const parsedMs = rawTs ? Date.parse(String(rawTs)) : NaN;
+        const withinWindow = Number.isNaN(parsedMs) || (nowMs - parsedMs) <= EPHEMERAL_THREAD_WINDOW_MS;
+        if (withinWindow && ephemeralShown < SIDEBAR_EPHEMERAL_VISIBLE_CAP) {
+          ephemeralShown += 1;
+          kept.push(item);
+        } else {
+          hiddenEphemeralCount += 1;
+        }
+      });
+      filtered = kept;
+    }
     if (!filtered.length) {
       let emptyMsg = "No threads yet.";
       if (isSearch) emptyMsg = "No matching threads.";
@@ -65412,6 +65445,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       listEl.innerHTML = '<div class="live-empty-note" style="padding:12px;">' + emptyMsg + '</div>';
       return;
     }
+    const olderToggleHtml = (!isSearch && !viewingArchive && activeFilter === "all" && (hiddenEphemeralCount > 0 || window.__fwShowOlderEphemeralThreads))
+      ? ('<button type="button" id="fwToggleOlderThreadsBtn" class="mini-btn" style="width:100%;margin-top:6px;justify-content:center;font-size:11.5px;opacity:0.82;">'
+        + (window.__fwShowOlderEphemeralThreads ? 'Hide older ephemeral threads' : ('Show ' + hiddenEphemeralCount + ' older ephemeral'))
+        + '</button>')
+      : '';
     listEl.innerHTML = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
@@ -65440,7 +65478,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
         '</button>'
       );
-    }).join("");
+    }).join("") + olderToggleHtml;
+
+    const toggleOlderBtn = listEl.querySelector("#fwToggleOlderThreadsBtn");
+    if (toggleOlderBtn) {
+      toggleOlderBtn.addEventListener("click", () => {
+        window.__fwShowOlderEphemeralThreads = !window.__fwShowOlderEphemeralThreads;
+        renderThreadList(allThreads, false);
+      });
+    }
 
     listEl.querySelectorAll("[data-chat-tid]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -65890,6 +65936,96 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
   }
 
+  function collectOrchestratorOutputItems() {
+    const MAIN_ORCH_OUTPUT_CAP = 8;
+    const out = [];
+    const seen = new Set();
+
+    (allSchedules || []).forEach((s) => {
+      if (!s) return;
+      const sid = String(s.id || s.schedule_id || s.name || "").trim();
+      const summary = String(s.last_summary || s.last_output || s.last_reply || s.last_error || "").trim();
+      const ts = String(s.last_run_at || s.updated_at || "");
+      if (!sid || (!summary && !ts)) return;
+      const key = "sched:" + sid;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const st = String(s.last_status || "ok").toLowerCase();
+      out.push({
+        id: "schedule:" + sid,
+        kind: "schedule",
+        title: String(s.name || s.title || sid),
+        status: st,
+        meta: [s.provider, s.model, st].filter(Boolean).join(" · "),
+        text: summary || ("Last run: " + st),
+        ts
+      });
+    });
+
+    const adhocList = Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : [];
+    adhocList.forEach((a) => {
+      if (!a || !a.id) return;
+      const st = String(a.status || "").toLowerCase();
+      if (st === "running") return;
+      const key = "adhoc:" + a.id;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const txt = String(a.reply || a.error || a.prompt_preview || "").trim();
+      out.push({
+        id: String(a.id),
+        kind: "adhoc",
+        title: "Ad-Hoc: " + String(a.prompt_preview || a.id).slice(0, 60),
+        status: st || "completed",
+        meta: [a.provider, a.model, st || "completed"].filter(Boolean).join(" · "),
+        text: txt.slice(0, 220),
+        ts: String(a.completed_at || a.updated_at || a.created_at || "")
+      });
+    });
+
+    (allDelegates || []).forEach((d) => {
+      if (!d) return;
+      const st = String(d.status || "").toLowerCase();
+      if (st === "running" || st === "working" || st === "queued" || st === "starting") return;
+      const did = String(d.id || d.task_id || d.thread_id || "");
+      if (!did || seen.has("del:" + did)) return;
+      seen.add("del:" + did);
+      const txt = String(d.summary || d.result || d.error || "").trim();
+      if (!txt) return;
+      out.push({
+        id: did,
+        kind: "delegate",
+        title: String(d.role || d.title || did),
+        status: st || "done",
+        meta: [d.model, st || "done"].filter(Boolean).join(" · "),
+        text: txt.slice(0, 220),
+        ts: String(d.completed_at || d.updated_at || "")
+      });
+    });
+
+    const collab = (window.liveData && Array.isArray(window.liveData.collab)) ? window.liveData.collab : [];
+    collab.slice(-5).reverse().forEach((c, idx) => {
+      if (!c) return;
+      const heading = String(c.heading || c.title || c.author || "Orchestrator").trim();
+      const body = String(c.summary || c.body || c.text || "").trim();
+      if (!body) return;
+      const key = "collab:" + (c.id || idx) + ":" + heading.slice(0, 32);
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        id: "",
+        kind: "collab",
+        title: heading,
+        status: "ok",
+        meta: String(c.author || "Orchestrator"),
+        text: body.slice(0, 220),
+        ts: String(c.timestamp || c.ts || "")
+      });
+    });
+
+    out.sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
+    return out.slice(0, MAIN_ORCH_OUTPUT_CAP);
+  }
+
   function renderMainConsoleLiveFeed() {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
@@ -65899,51 +66035,99 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (existing) existing.remove();
       return;
     }
-    const items = collectRunningItems();
-    if (!items.length) {
+    const runningItems = collectRunningItems();
+    const orchItems = collectOrchestratorOutputItems();
+    if (!runningItems.length && !orchItems.length) {
       if (existing) existing.remove();
       return;
     }
     const box = existing || document.createElement("section");
     box.id = "fwMainConsoleLiveFeed";
-    box.setAttribute("aria-label", "Running threads and agents");
-    box.style.cssText = "margin:8px 0 4px;padding:8px 10px;border-radius:10px;border:1px solid var(--line,rgba(148,163,184,0.18));background:var(--bg-inset,rgba(15,23,42,0.42));display:flex;flex-direction:column;gap:5px;";
+    box.setAttribute("aria-label", "Main Orchestrator live activity and output");
+    box.style.cssText = "margin:8px 0 4px;padding:10px 12px;border-radius:10px;border:1px solid var(--line,rgba(148,163,184,0.18));background:var(--bg-inset,rgba(15,23,42,0.42));display:flex;flex-direction:column;gap:8px;";
     box.replaceChildren();
-    const head = document.createElement("div");
-    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;";
-    head.textContent = "Running now (" + items.length + ")";
-    box.appendChild(head);
-    items.forEach((it) => {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.style.cssText = "display:flex;align-items:baseline;gap:8px;width:100%;text-align:left;padding:4px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.35;cursor:pointer;";
-      const dot = document.createElement("span");
-      dot.className = "fw-gem-dot is-working";
-      dot.setAttribute("aria-hidden", "true");
-      dot.style.flexShrink = "0";
-      const titleSpan = document.createElement("span");
-      titleSpan.style.fontWeight = "600";
-      titleSpan.textContent = String(it.title || it.id || "Task");
-      const metaSpan = document.createElement("span");
-      metaSpan.className = "mono";
-      metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);flex-shrink:0;";
-      metaSpan.textContent = [it.model, it.source].filter(Boolean).join(" · ");
-      const snipSpan = document.createElement("span");
-      snipSpan.style.cssText = "color:var(--muted,#9aa4b2);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;";
-      snipSpan.textContent = it.snippet ? ("— " + String(it.snippet)) : "";
-      row.append(dot, titleSpan, metaSpan, snipSpan);
-      row.addEventListener("click", () => {
-        if (it._isDelegate && typeof window.__fwOpenSubagentInspector === "function") {
-          window.__fwOpenSubagentInspector(it.id || null);
-        } else if (it.thread_id || it.id) {
-          const targetId = String(it.thread_id || it.id);
-          if (targetId && targetId !== "active-prompt") loadThread(targetId);
-        }
+
+    if (runningItems.length) {
+      const runHead = document.createElement("div");
+      runHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;";
+      runHead.textContent = "Running now (" + runningItems.length + ")";
+      box.appendChild(runHead);
+      runningItems.forEach((it) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.style.cssText = "display:flex;align-items:baseline;gap:8px;width:100%;text-align:left;padding:4px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.35;cursor:pointer;";
+        const dot = document.createElement("span");
+        dot.className = "fw-gem-dot is-working";
+        dot.setAttribute("aria-hidden", "true");
+        dot.style.flexShrink = "0";
+        const titleSpan = document.createElement("span");
+        titleSpan.style.fontWeight = "600";
+        titleSpan.textContent = String(it.title || it.id || "Task");
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "mono";
+        metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);flex-shrink:0;";
+        metaSpan.textContent = [it.model, it.source].filter(Boolean).join(" · ");
+        const snipSpan = document.createElement("span");
+        snipSpan.style.cssText = "color:var(--muted,#9aa4b2);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;";
+        snipSpan.textContent = it.snippet ? ("— " + String(it.snippet)) : "";
+        row.append(dot, titleSpan, metaSpan, snipSpan);
+        row.addEventListener("click", () => {
+          if (it._isDelegate && typeof window.__fwOpenSubagentInspector === "function") {
+            window.__fwOpenSubagentInspector(it.id || null);
+          } else if (it.thread_id || it.id) {
+            const targetId = String(it.thread_id || it.id);
+            if (targetId && targetId !== "active-prompt") loadThread(targetId);
+          }
+        });
+        box.appendChild(row);
       });
-      box.appendChild(row);
-    });
+    }
+
+    if (orchItems.length) {
+      const orchHead = document.createElement("div");
+      orchHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;" + (runningItems.length ? "padding-top:6px;border-top:1px solid var(--line,rgba(148,163,184,0.12));" : "");
+      orchHead.textContent = "Orchestrator Outputs (" + orchItems.length + ")";
+      box.appendChild(orchHead);
+      orchItems.forEach((it) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.style.cssText = "display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.4;cursor:" + (it.id ? "pointer" : "default") + ";";
+        const topLine = document.createElement("div");
+        topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+        const dot = document.createElement("span");
+        const isErr = it.status === "failed" || it.status === "error";
+        dot.className = "fw-gem-dot " + (isErr ? "is-warn" : "is-idle");
+        dot.setAttribute("aria-hidden", "true");
+        const titleSpan = document.createElement("span");
+        titleSpan.style.fontWeight = "600";
+        titleSpan.textContent = it.title;
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "mono";
+        metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);";
+        metaSpan.textContent = it.meta;
+        topLine.append(dot, titleSpan, metaSpan);
+        const bodyLine = document.createElement("div");
+        bodyLine.style.cssText = "color:var(--muted,#cbd5e1);font-size:12px;white-space:pre-wrap;word-break:break-word;";
+        bodyLine.textContent = it.text;
+        row.append(topLine, bodyLine);
+        if (it.id) {
+          row.addEventListener("click", () => {
+            if (it.kind === "delegate" && typeof window.__fwOpenSubagentInspector === "function") {
+              window.__fwOpenSubagentInspector(it.id);
+            } else {
+              loadThread(it.id);
+            }
+          });
+        }
+        box.appendChild(row);
+      });
+    }
+
     if (!existing) ts.appendChild(box);
   }
+  window.addEventListener("fw:orch-prompt-finished", () => {
+    try { renderMainConsoleLiveFeed(); } catch (_) {}
+  });
 
   function restoreMainConsoleView() {
     if (titleEl) titleEl.textContent = MAIN_CONSOLE_TITLE;
