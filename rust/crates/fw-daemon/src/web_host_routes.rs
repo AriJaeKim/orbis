@@ -1508,6 +1508,7 @@ fn format_tool_call_event(name: &str, input: Option<&Value>, elapsed_ms: u64) ->
             && let Some(cmd) = map
                 .get("command")
                 .or_else(|| map.get("cmd"))
+                .or_else(|| map.get("CommandLine"))
                 .and_then(Value::as_str)
         {
             return PromptTraceEvent::new(
@@ -1521,6 +1522,10 @@ fn format_tool_call_event(name: &str, input: Option<&Value>, elapsed_ms: u64) ->
         if let Some(path) = map
             .get("file_path")
             .or_else(|| map.get("path"))
+            .or_else(|| map.get("Path"))
+            .or_else(|| map.get("TargetFile"))
+            .or_else(|| map.get("DirectoryPath"))
+            .or_else(|| map.get("SearchPath"))
             .and_then(Value::as_str)
         {
             let verb = match lower.as_str() {
@@ -1541,6 +1546,8 @@ fn format_tool_call_event(name: &str, input: Option<&Value>, elapsed_ms: u64) ->
         if let Some(query) = map
             .get("pattern")
             .or_else(|| map.get("query"))
+            .or_else(|| map.get("Query"))
+            .or_else(|| map.get("Pattern"))
             .and_then(Value::as_str)
         {
             let detail = input.map(compact_json_or_str).unwrap_or_default();
@@ -2157,7 +2164,11 @@ fn parse_stream_json_object(obj: &Map<String, Value>, depth: u8) -> Vec<PromptTr
     if let Some(ev_name) = obj.get("event").and_then(Value::as_str) {
         match ev_name {
             "init" => {
-                let model = obj
+                let init_obj = obj
+                    .get("init")
+                    .and_then(Value::as_object)
+                    .unwrap_or(obj);
+                let model = init_obj
                     .get("model")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
@@ -2175,15 +2186,23 @@ fn parse_stream_json_object(obj: &Map<String, Value>, depth: u8) -> Vec<PromptTr
                 )];
             }
             "step_update" => {
-                let step_type = obj
+                let step_obj = obj
+                    .get("step_update")
+                    .and_then(Value::as_object)
+                    .unwrap_or(obj);
+                let step_type = step_obj
                     .get("step_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let step_state = step_obj
+                    .get("state")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 match step_type {
                     "agent_response" => {
-                        if let Some(delta) = obj
+                        if let Some(delta) = step_obj
                             .get("text_delta")
-                            .or_else(|| obj.get("delta"))
+                            .or_else(|| step_obj.get("delta"))
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
@@ -2195,15 +2214,24 @@ fn parse_stream_json_object(obj: &Map<String, Value>, depth: u8) -> Vec<PromptTr
                                 elapsed_ms,
                             )];
                         }
+                        if step_state.eq_ignore_ascii_case("DONE") {
+                            return vec![PromptTraceEvent::new(
+                                "thinking",
+                                "Thinking",
+                                "Planning next step",
+                                "running",
+                                elapsed_ms,
+                            )];
+                        }
                         return Vec::new();
                     }
                     "thinking" | "thought" | "planner_thought" => {
-                        let text = obj
+                        let text = step_obj
                             .get("text_delta")
-                            .or_else(|| obj.get("thinking_delta"))
-                            .or_else(|| obj.get("thought_delta"))
-                            .or_else(|| obj.get("thinking"))
-                            .or_else(|| obj.get("text"))
+                            .or_else(|| step_obj.get("thinking_delta"))
+                            .or_else(|| step_obj.get("thought_delta"))
+                            .or_else(|| step_obj.get("thinking"))
+                            .or_else(|| step_obj.get("text"))
                             .and_then(Value::as_str)
                             .unwrap_or_default();
                         if !text.is_empty() {
@@ -2217,34 +2245,61 @@ fn parse_stream_json_object(obj: &Map<String, Value>, depth: u8) -> Vec<PromptTr
                         }
                         return Vec::new();
                     }
-                    "tool_call" | "tool_use" | "run_command" => {
-                        let name = obj
+                    "tool" | "tool_call" | "tool_use" | "run_command" => {
+                        let tool_info = step_obj.get("tool_info").and_then(Value::as_object);
+                        let name = step_obj
                             .get("tool_name")
-                            .or_else(|| obj.get("name"))
-                            .or_else(|| obj.get("tool"))
+                            .or_else(|| tool_info.and_then(|t| t.get("name")))
+                            .or_else(|| step_obj.get("name"))
+                            .or_else(|| step_obj.get("tool"))
                             .and_then(Value::as_str)
                             .unwrap_or(step_type);
-                        let input = obj
-                            .get("input")
-                            .or_else(|| obj.get("arguments"))
-                            .or_else(|| obj.get("args"));
+                        if step_type == "tool"
+                            && matches!(
+                                step_state.to_ascii_uppercase().as_str(),
+                                "DONE" | "FAILED" | "ERROR"
+                            )
+                        {
+                            let is_err = matches!(
+                                step_state.to_ascii_uppercase().as_str(),
+                                "FAILED" | "ERROR"
+                            );
+                            let dur_detail = step_obj
+                                .get("duration_seconds")
+                                .and_then(Value::as_f64)
+                                .filter(|s| s.is_finite() && *s >= 0.0)
+                                .map(|s| format!("{s:.2}s"))
+                                .unwrap_or_default();
+                            return vec![PromptTraceEvent::new(
+                                "tool_result",
+                                if is_err { "Tool error" } else { name },
+                                &dur_detail,
+                                if is_err { "error" } else { "ok" },
+                                elapsed_ms,
+                            )];
+                        }
+                        let input = tool_info
+                            .and_then(|t| t.get("parameters"))
+                            .or_else(|| step_obj.get("input"))
+                            .or_else(|| step_obj.get("arguments"))
+                            .or_else(|| step_obj.get("args"));
                         return vec![format_tool_call_event(name, input, elapsed_ms)];
                     }
                     "tool_result" => {
-                        let err_val = obj.get("error").filter(|v| !v.is_null());
+                        let err_val = step_obj.get("error").filter(|v| !v.is_null());
                         let is_err = err_val.is_some()
-                            || obj
-                                .get("state")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR"));
-                        let name = obj
+                            || matches!(
+                                step_state.to_ascii_uppercase().as_str(),
+                                "FAILED" | "ERROR"
+                            );
+                        let name = step_obj
                             .get("tool_name")
-                            .or_else(|| obj.get("name"))
+                            .or_else(|| step_obj.get("name"))
                             .and_then(Value::as_str)
                             .unwrap_or("Tool result");
                         let detail = err_val
-                            .or_else(|| obj.get("output"))
-                            .or_else(|| obj.get("result"))
+                            .or_else(|| step_obj.get("output"))
+                            .or_else(|| step_obj.get("result"))
                             .map(compact_json_or_str)
                             .unwrap_or_default();
                         return vec![PromptTraceEvent::new(
@@ -3032,6 +3087,8 @@ pub(crate) fn build_agy_command_args_for_mode(
             "json".to_owned()
         },
         "--disable-slash-commands".to_owned(),
+        "--mode".to_owned(),
+        "auto".to_owned(),
         "--print-timeout".to_owned(),
         format!("{print_timeout_s}s"),
         "--model".to_owned(),
@@ -3183,6 +3240,7 @@ impl StdCliPromptRunner {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn with_path_override(mut self, path: impl Into<OsString>) -> Self {
         self.path_override = Some(path.into());
         self
@@ -3342,8 +3400,12 @@ fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptError> {
                     continue;
                 }
                 Some("step_update") => {
-                    if obj.get("step_type").and_then(Value::as_str) == Some("agent_response")
-                        && obj.get("text_delta").and_then(Value::as_str).is_some()
+                    let step_obj = obj
+                        .get("step_update")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&obj);
+                    if step_obj.get("step_type").and_then(Value::as_str) == Some("agent_response")
+                        && step_obj.get("text_delta").and_then(Value::as_str).is_some()
                     {
                         has_token_deltas = true;
                     }
@@ -13718,6 +13780,31 @@ mod tests {
         assert_eq!(done_ev[0].kind, "done");
         assert_eq!(done_ev[0].detail, "All set");
         assert_eq!(done_ev[0].elapsed_ms, 1500);
+
+        // Nested `agy --output-format stream-json` envelopes (`init.model`, `step_update.step_type == "tool"`, `text_delta`).
+        let nested_init = parse_cli_stream_line(
+            r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon","cwd":"C:\\work"}}"#,
+        );
+        assert_eq!(nested_init.len(), 1);
+        assert_eq!(nested_init[0].title, "Session · gemini-4-neon");
+        let nested_tool_active = parse_cli_stream_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"C:/work/README.md"}}}}"#,
+        );
+        assert_eq!(nested_tool_active.len(), 1);
+        assert_eq!(nested_tool_active[0].kind, "tool_call");
+        assert!(nested_tool_active[0].title.contains("README.md"));
+        let nested_tool_done = parse_cli_stream_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.45}}"#,
+        );
+        assert_eq!(nested_tool_done.len(), 1);
+        assert_eq!(nested_tool_done[0].kind, "tool_result");
+        assert_eq!(nested_tool_done[0].detail, "0.45s");
+        let nested_delta = parse_cli_stream_line(
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello"}}"#,
+        );
+        assert_eq!(nested_delta.len(), 1);
+        assert_eq!(nested_delta[0].kind, "delta");
+        assert_eq!(nested_delta[0].detail, "Hello");
 
         // Error result fails cleanly.
         let err_ndjson = "{\"event\":\"result\",\"result\":{\"status\":\"FAILED\",\"error\":\"quota exceeded\"}}\n";

@@ -145,17 +145,16 @@ fn is_numbered_dos_device(stem: &str, prefix: &str) -> bool {
 
 fn is_reparse_or_symlink(path: &Path) -> Result<bool, std::io::Error> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Ok(true);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(true);
-        }
+        Ok(meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0))
     }
-    Ok(false)
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
 }
 
 fn has_parent_dir(path: &Path) -> bool {

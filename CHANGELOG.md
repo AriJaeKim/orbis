@@ -4,38 +4,22 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
-Changes on `main` since the first public source release.
-
-### Added
-
-- Rust core (Layer 3): `fw-core` (turn meter, compactor, scheduler, utilization evaluator), `fw-daemon` (local daemon with authenticated REST API) and `fw-cli`.
-- Live streaming: a bounded Server-Sent Events bus and `/v1/events/stream` endpoint with redacted, non-blocking live events.
-- Desktop app: New, Vibe Coder, and Pro modes, a modular grid canvas, a live chat composer with a thread execution panel, Timeline, Work Queue and Agent Brain panels.
-- Maximize Usage Mode: a five-lever optimization engine that helps you use more of your subscription before each reset.
-- Air-gapped updates: explicitly disable network checks and downloads for package updates, and update native executables offline using a supplied signed bundle.
-- Fast-Lane CORE verification: a fail-closed fast path for desktop-only and Rust-only changes in the release gate.
-
-### Removed
-
-- The Google WMI/CSRF quota poller, removed for commercial terms-of-service compliance.
+Changes on `main` since `v0.1.0`.
 
 ## 0.1.0
 
-The first public source release.
+Initial public open-source release of **Orbis**.
 
 ### Added
 
-- Local usage meter and pacing for Claude Code and Codex, calibrated against your own meter readings.
-- Background daemon, desktop window (Tk) and terminal views.
-- Read-only MCP usage tools and the optional agent-collab channel.
-- Signed update manifest verification (`docs/UPDATES.md`), with update checks off by default.
-- Source installers for Windows, macOS and Linux (`install.py`, `install.cmd`, `install.sh`).
+- **Native Rust runtime (`fw-core`, `fw-daemon`, `fleet-watch`, `fw-mcp`, `fw-hook-shim`):** Low-memory loopback daemon, versioned JSON/CLI/MCP contracts, turn meter, compactor, scheduler, utilization evaluator, and honest `unknown` telemetry (never fake zeros).
+- **Orbis Webview-First UI (`web/index.html`):** Glass and Alabaster themes, 3D Orbit topology visualizer, Live Background & Custom Live Wallpaper, detachable cross-container element rearranging, Default / Creative / Engineer / Complex modes, and desktop + mobile responsive parity over Tailscale.
+- **Tauri v2 Desktop & Android Companions:** Cross-platform native desktop app (`desktop/`) and Android companion (`android/`) with Bubbles API support on compatible devices.
+- **Fast Local RAG & Coach Loop:** Native in-process SQLite FTS5/indexed symbol lookup, relevance gating, inline collapsible RAG Trace cards in Engineer & Complex modes, and optional Coach Loop lessons.
+- **Live Streaming & Pacing:** Bounded Server-Sent Events bus (`/v1/events/stream`), per-provider pace tracking, Maximize Usage Mode, 24/7 Autopilot Loops, and fail-closed dispatch gates.
+- **Signed & Air-Gapped Updates:** Ed25519 + SHA-256 verified update manifests with offline bundle support and a 1-button removable auto-updater.
 
 ### Known limitations
 
-- Source-only: no release archives or Windows binaries are published, so update checks stay off by default.
-- Usage figures are estimates calibrated from your own readings. They can be stale or unknown until you
-  calibrate, and unknown is never reported as 0.
-- The desktop window needs Tk and a graphical session. Linux persistence needs a usable user systemd.
-- The Android companion is built from a source checkout. The iOS tree is an offline sample, not a supported live companion.
-- Some team and owner defaults in the example config still reflect the maintainer's setup.
+- Availability of provider meters depends on configured local sources; missing or stale readings remain `unknown` and are never reported as `0`.
+- The iOS directory (`ios/`) is an unsigned source archive / preview build rather than a signed App Store distribution.

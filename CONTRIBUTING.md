@@ -2,7 +2,7 @@
 
 Orbis is open-source software licensed under the [MIT License](LICENSE).
 
-## Invited Testers & Collaborators
+## Getting Started
 
 1. Clone the repository and follow the [native setup guide](docs/SETUP.md). AI assistants installing for a user should follow [AGENTS.md](AGENTS.md).
 2. For a bug report, include the platform, Orbis version, reproduction steps and expected result. Share redacted output. Use the private reporting route in [SECURITY.md](SECURITY.md) for security findings.

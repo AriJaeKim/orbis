@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="#see-orbis-in-action">Demo &amp; screenshots</a> ·
-  <a href="#set-up-orbis---fleet-watch-with-any-ai-assistant-copy--paste-prompt">AI setup prompt</a> ·
+  <a href="#set-up-orbis-with-any-ai-assistant-copy--paste-prompt">AI setup prompt</a> ·
   <a href="#launch-the-local-gui">Local GUI</a> ·
   <a href="#quick-setup-5-minutes">Quick setup</a> ·
   <a href="#core-concepts">Core concepts</a> ·
@@ -56,7 +56,9 @@ If you run more than one AI coding tool, you end up juggling tabs, burning throu
 
 ## Set Up Orbis With Any AI Assistant (Copy & Paste Prompt)
 
-> Build or install Orbis for my platform using docs/SETUP.md. Show me the chosen artifact and its checksum or the source build command. Ask before enabling persistent startup, MCP, hooks, or changing client settings. Show the daemon status and explain any missing readings.
+```text
+Build or install Orbis for my platform using docs/SETUP.md. Show me the chosen artifact and its checksum or the source build command. Ask before enabling persistent startup, MCP, hooks, or changing client settings. Show the daemon status and explain any missing readings.
+```
 
 ## Launch the Local GUI
 
@@ -112,7 +114,7 @@ From a clean checkout, run `python -I -B -X utf8 tools/verify.py --suite core`. 
 
 ## Reference
 
-[Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/fleet-watch/releases)
+[Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/orbis/releases)
 
 ## License & Thanks
 
