@@ -4,7 +4,32 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
-Changes on `main` since `v0.1.1`.
+Changes on `main` since `v0.1.2`.
+
+## 0.1.2
+
+T3-parity feature release for **Orbis**, plus hotfixes and CI reliability.
+
+### Added
+
+- **Webview documentation media (#9):** Regenerated the README screenshots (desktop dark/light, Orbit visualizer, mobile) and the walkthrough GIF directly from the live Orbis Webview (`web/index.html?demo=1`) with synthetic demo data only.
+- **Native Orbis delegation & mobile composer (#10):** `fw-mcp` `delegate_task` / `task_status` / `task_list` / `task_cancel` tools over loopback `/v1/delegates`, the Agy runner in `fw-daemon`, validated `delegate_mode` and `max_agents` on `POST /api/prompt`, and a mobile composer height fix.
+- **13 orchestration MCP tools (#11):** `orchestrator_capabilities`, `thread_list` / `thread_read` / `thread_launch` / `thread_send` / `thread_interrupt` / `thread_organize`, `schedule_task` / `schedule_list` / `schedule_delete`, and `worktree_list` / `worktree_create` / `worktree_remove`, with per-thread prompt serialization and process-tree interruption in the daemon.
+- **`request_secret` & inline HTML visuals (#12):** File-only MCP secret broker with a masked UI modal (unconsumed secret files are swept on cleanup and shutdown), sandboxed HTML/chart visual cards under a strict CSP shell, safe local/data media embeds, and clickable thread chips.
+- **`mcp_server_update` & live Maximize Token Mode (#15):** Unified MCP server manager (default-off behind `mcp_manager.mcp_tool: true`) and live Maximize Token Mode persistence through `/v1/toggles`.
+- **`device_*` & `preview_*` MCP tools (#16):** Authenticated Android/iOS device tools and a shared headless browser preview toolset.
+- **Auto parent-thread wakeups, delegate worktree isolation & PR/CI watch (#19):** Parent threads wake automatically through `/v1/wake/inbox` when delegated tasks finish, delegates accept opt-in `isolation: "worktree"`, and a default-off PR/CI watch (`/v1/prs` plus MCP tools) runs with bounded CLI timeouts.
+- **"Update or install" provider CLI commands (#22):** Provider CLI controls are now **Update or install CLI** and **View Update / Install Script**, and every generated command is idempotent on Windows PowerShell 5.1 and macOS/Linux (`claude update` or the official installer, `npm install -g ...@latest`, official installers for Orbis and Ollama, `ollama pull` for Bonsai).
+
+### Fixed
+
+- **HTTP keep-alive connection-exhaustion guard (#16):** Non-SSE daemon responses send `Connection: close`, the active-connection cap is raised to `MAX_ACTIVE_CONNECTIONS = 128`, and a 15s write deadline keeps health checks responsive on mobile/cellular clients.
+- **macOS CI & build reliability (#18):** Drains unread request bodies on head-level HTTP rejections to stop macOS `ECONNRESET`, replaces tight timing literals in daemon/hook tests with named constants, canonicalizes macOS temp paths, and de-collides `fw-mcp` sandbox directory names. MCP loopback requests now send headers and body in one write to prevent Windows loopback write-split races (#19).
+- **Provider Test Connection for CLI OAuth (#21):** **Test Connection** now uses the same CLI OAuth rule as `/v1/providers/auth` (subscription auth, enabled, CLI on PATH), so signed-in CLIs no longer report "Auth required".
+- **Auto-mode `invalid_request` & duplicate error bubble (#21):** The daemon ignores a `resolved_model` that is not a valid model id, the composer no longer sends display labels as `resolved_model`, and prompt submission is single-flight so a second Send tap cannot create a duplicate bubble.
+- **Settings -> Engine `HTTP offline` (#21):** The `/v1/rag/engine` and `/v1/loops/catalog` panels retry transport failures with a short backoff, merge overlapping loads, and reload when the Settings sheet opens or the browser comes back online.
+- **iOS native gear overlap (#21):** The page tells the iOS shell (via a same-origin `fwChrome` script message) when Settings opens or closes, and the shell hides its native gear so it no longer covers the Settings Close button.
+- **Crate versions & manifests:** All six Rust workspace crates (`fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`) and the desktop app are versioned `0.1.2`, both `Cargo.lock` files match, and stray UTF-8 BOMs were removed from the crate `Cargo.toml` files.
 
 ## 0.1.1
 
