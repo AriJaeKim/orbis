@@ -4653,6 +4653,18 @@ mod tests {
 
     #[test]
     fn absolute_phase_deadlines_enforced_for_connect_write_and_read() {
+        // Generous deadline budget relative to per-op delay so CI scheduler jitter
+        // (even >200ms on loaded macOS runners) still records >= 2 shrinking timeout
+        // updates before failing closed on the absolute deadline.
+        const PHASE_DEADLINE_BUDGET: Duration = Duration::from_millis(300);
+        const PHASE_STEP_DELAY: Duration = Duration::from_millis(10);
+        const WRITE_STEP_CHUNK_BYTES: usize = 1;
+        const WRITE_STEP_PAYLOAD_LEN: usize = 64;
+        const READ_STEP_CHUNK_BYTES: usize = 4;
+        const READ_STEP_BODY_LEN: usize = 256;
+        const POST_SYSCALL_DEADLINE: Duration = Duration::from_millis(25);
+        const POST_SYSCALL_DELAY: Duration = Duration::from_millis(60);
+
         // 1. Connect phase with zero timeout fails closed immediately.
         let zero_connect_transport = LoopbackHttpTransport::new(LoopbackHttpConfig {
             connect_timeout: Duration::ZERO,
@@ -4680,12 +4692,13 @@ mod tests {
 
         // 2. Write phase enforces one absolute deadline and shrinks timeout per syscall.
         let mut slow_writer = MemoryStream::new(Vec::new());
-        slow_writer.per_op_delay = Duration::from_millis(20);
-        slow_writer.max_chunk = 1;
+        slow_writer.per_op_delay = PHASE_STEP_DELAY;
+        slow_writer.max_chunk = WRITE_STEP_CHUNK_BYTES;
+        let write_payload = [b'w'; WRITE_STEP_PAYLOAD_LEN];
         let write_err = write_all_with_deadline(
             &mut slow_writer,
-            b"0123456789abcdef",
-            Instant::now() + Duration::from_millis(65),
+            &write_payload,
+            Instant::now() + PHASE_DEADLINE_BUDGET,
             None,
         )
         .expect_err("slow write exceeding absolute deadline must fail");
@@ -4705,14 +4718,18 @@ mod tests {
         );
 
         // 3. Read phase enforces one absolute deadline and shrinks timeout per syscall.
-        let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n01234567890123456789".to_vec();
+        let mut payload = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {READ_STEP_BODY_LEN}\r\n\r\n"
+        )
+        .into_bytes();
+        payload.extend(std::iter::repeat_n(b'r', READ_STEP_BODY_LEN));
         let mut slow_reader = MemoryStream::new(payload);
-        slow_reader.per_op_delay = Duration::from_millis(20);
-        slow_reader.max_chunk = 4;
+        slow_reader.per_op_delay = PHASE_STEP_DELAY;
+        slow_reader.max_chunk = READ_STEP_CHUNK_BYTES;
         let read_err = read_http_response(
             &mut slow_reader,
             MAX_RESPONSE_BYTES,
-            Instant::now() + Duration::from_millis(65),
+            Instant::now() + PHASE_DEADLINE_BUDGET,
             None,
         )
         .expect_err("slow read exceeding absolute deadline must fail");
@@ -4734,11 +4751,11 @@ mod tests {
         // 4a. connect_timeout completes after connect_deadline.
         let connect_post_err = connect_candidates_with_deadline(
             &[SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))],
-            Instant::now() + Duration::from_millis(15),
+            Instant::now() + POST_SYSCALL_DEADLINE,
             "127.0.0.1:8080",
             None,
             |_addr, _remaining| {
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(POST_SYSCALL_DELAY);
                 Ok(())
             },
         )
@@ -4750,11 +4767,11 @@ mod tests {
 
         // 4b. flush completes after write_deadline.
         let mut slow_flush = MemoryStream::new(Vec::new());
-        slow_flush.flush_delay = Duration::from_millis(40);
+        slow_flush.flush_delay = POST_SYSCALL_DELAY;
         let flush_post_err = write_all_with_deadline(
             &mut slow_flush,
             b"ok",
-            Instant::now() + Duration::from_millis(15),
+            Instant::now() + POST_SYSCALL_DEADLINE,
             None,
         )
         .expect_err("flush finishing after deadline must fail");
@@ -4766,11 +4783,11 @@ mod tests {
         // 4c. single-shot read completes after read_deadline.
         let single_shot_payload = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
         let mut slow_single_read = MemoryStream::new(single_shot_payload);
-        slow_single_read.per_op_delay = Duration::from_millis(40);
+        slow_single_read.per_op_delay = POST_SYSCALL_DELAY;
         let read_post_err = read_http_response(
             &mut slow_single_read,
             MAX_RESPONSE_BYTES,
-            Instant::now() + Duration::from_millis(15),
+            Instant::now() + POST_SYSCALL_DEADLINE,
             None,
         )
         .expect_err("single-shot read finishing after deadline must fail");

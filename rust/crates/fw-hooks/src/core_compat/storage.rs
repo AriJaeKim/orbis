@@ -1565,9 +1565,12 @@ mod tests {
         assert!(probe_before >= 0);
         unsafe { libc::close(probe_before) };
 
-        let bad = Path::new(OsStr::from_bytes(b"/tmp/bad\0dir"));
+        // Canonicalize temp_dir so symlinked ancestors (e.g. macOS `/tmp` -> `/private/tmp`)
+        // do not fail early with NotADirectory before reaching the NUL component.
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let bad = base.join(OsStr::from_bytes(b"bad\0dir"));
         for _ in 0..128 {
-            let err = open_verified_dir_platform(bad).unwrap_err();
+            let err = open_verified_dir_platform(&bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
 

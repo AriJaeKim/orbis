@@ -2154,6 +2154,65 @@ mod tests {
         let _ = fs::remove_dir_all(&skill);
     }
 
+    const HTTP_EXCHANGE_READ_CHUNK_BYTES: usize = 1024;
+    const HTTP_HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
+
+    /// Returns `true` once `raw` contains complete HTTP/1.1 response headers and (for
+    /// non-`HEAD` responses declaring `Content-Length`) at least that many body bytes.
+    fn has_complete_http_response(raw: &[u8], is_head: bool) -> bool {
+        let Some(sep) = raw
+            .windows(HTTP_HEADER_TERMINATOR.len())
+            .position(|window| window == HTTP_HEADER_TERMINATOR)
+        else {
+            return false;
+        };
+        if is_head {
+            return true;
+        }
+        let head = String::from_utf8_lossy(&raw[..sep]);
+        let content_length = head.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        });
+        let body = &raw[sep + HTTP_HEADER_TERMINATOR.len()..];
+        match content_length {
+            Some(expected) => body.len() >= expected,
+            None => true,
+        }
+    }
+
+    /// Reads one HTTP/1.1 response to EOF, tolerating a peer reset only after a complete
+    /// HTTP response has already been received.
+    fn read_http_response_bytes(stream: &mut std::net::TcpStream, is_head: bool) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; HTTP_EXCHANGE_READ_CHUNK_BYTES];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) && has_complete_http_response(&raw, is_head) =>
+                {
+                    break;
+                }
+                Err(e) => panic!(
+                    "HTTP response read failed after {} bytes: {e}",
+                    raw.len()
+                ),
+            }
+        }
+        raw
+    }
+
     /// One HTTP/1.1 exchange against the live listener; returns (status, JSON body).
     fn http_exchange(
         port: u16,
@@ -2162,7 +2221,7 @@ mod tests {
         token: Option<&str>,
         body: &str,
     ) -> (u16, Value) {
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
         let mut stream = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
@@ -2176,8 +2235,7 @@ mod tests {
             body.len()
         );
         stream.write_all(request.as_bytes()).unwrap();
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).unwrap();
+        let raw = read_http_response_bytes(&mut stream, method.eq_ignore_ascii_case("HEAD"));
         let text = String::from_utf8_lossy(&raw);
         let status = text
             .split_whitespace()
@@ -2189,6 +2247,27 @@ mod tests {
             .and_then(|(_, b)| serde_json::from_str(b).ok())
             .unwrap_or(Value::Null);
         (status, json)
+    }
+
+    #[test]
+    fn complete_http_response_detection_distinguishes_truncated_from_complete() {
+        assert!(!has_complete_http_response(b"HTTP/1.1 401 Unauth", false));
+        assert!(!has_complete_http_response(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 10\r\n\r\n{\"a\":",
+            false
+        ));
+        assert!(has_complete_http_response(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\n\r\n{\"a\":123}",
+            false
+        ));
+        assert!(has_complete_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n",
+            true
+        ));
+        assert!(has_complete_http_response(
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\n\r\n",
+            false
+        ));
     }
 
     /// How long a live-daemon test waits for the daemon before it gives up.
@@ -2418,6 +2497,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("verifier did not enter blocking section");
 
+        // Verify `/v1/status` stays responsive (well under a second) while `/v1/verify`
+        // is blocked on its condvar gate, allowing for shared CI runner scheduler jitter.
+        const STATUS_P95_BUDGET: Duration = Duration::from_millis(500);
         let mut status_latencies = Vec::new();
         for _ in 0..20 {
             let began = Instant::now();
@@ -2428,7 +2510,7 @@ mod tests {
         status_latencies.sort();
         let p95 =
             status_latencies[(status_latencies.len() * 95 / 100).min(status_latencies.len() - 1)];
-        assert!(p95 < Duration::from_millis(150), "status p95 was {p95:?}");
+        assert!(p95 < STATUS_P95_BUDGET, "status p95 was {p95:?}");
 
         let (busy_status, busy_body) =
             http_exchange(port, "POST", "/v1/verify", Some(&token), &verify_body);
@@ -2469,8 +2551,9 @@ mod tests {
             .map(|pair| pair[1].duration_since(pair[0]))
             .max()
             .unwrap();
+        const HEARTBEAT_MAX_GAP_BUDGET: Duration = Duration::from_millis(500);
         assert!(
-            max_gap < Duration::from_millis(150),
+            max_gap < HEARTBEAT_MAX_GAP_BUDGET,
             "heartbeat max gap {max_gap:?}"
         );
         stop.store(true, Ordering::Relaxed);
@@ -2841,7 +2924,7 @@ mod tests {
         token: Option<&str>,
         body: Option<&[u8]>,
     ) -> (u16, String, String) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpStream;
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream
@@ -2858,12 +2941,12 @@ mod tests {
             ));
         }
         req.push_str("Connection: close\r\n\r\n");
-        stream.write_all(req.as_bytes()).unwrap();
+        let mut payload = req.into_bytes();
         if let Some(bytes) = body {
-            stream.write_all(bytes).unwrap();
+            payload.extend_from_slice(bytes);
         }
-        let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).unwrap();
+        stream.write_all(&payload).unwrap();
+        let resp = read_http_response_bytes(&mut stream, method.eq_ignore_ascii_case("HEAD"));
         let text = String::from_utf8(resp).unwrap();
         let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
         let status = head

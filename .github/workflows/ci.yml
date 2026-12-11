@@ -141,4 +141,5 @@ jobs:
       - name: Run cargo test
         env:
           TMPDIR: ${{ runner.temp }}
+          RUST_TEST_THREADS: '2'
         run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
