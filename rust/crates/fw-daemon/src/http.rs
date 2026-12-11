@@ -8,9 +8,9 @@
 //! With a [`BearerToken`] configured, `/v1/status`, `/v1/pacing`, `/v1/providers`,
 //! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/t3/quota`, `/v1/colab/pacing`,
 //! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/settings`,
-//! `/v1/token-economics`, `/v1/dispatch/evaluate`, `/v1/coach/lessons`, `/v1/license*`, and
+//! `/v1/token-economics`, `/v1/telemetry/resources`, `/v1/dispatch/evaluate`, `/v1/coach/lessons`, `/v1/license*`, and
 //! `/v1/events/stream` require `Authorization: Bearer <token>`.
-//! Token economics, license import, and Colab control mutations always require a configured token.
+//! Token economics, resource telemetry, license import, and Colab control mutations always require a configured token.
 //! `/v1/health` stays unauthenticated and reveals only liveness, daemon version, and runtime environment (`"production"` or `"staging"`). The runtime starts this server only
 //! when `daemon_http.enabled` is `true` in config.json, always with the private
 //! `local-api.json` token (see [`crate::runtime::HttpConfig`]).
@@ -844,6 +844,7 @@ enum Resource<'a> {
     ColabSettings,
     RegressionSummary,
     TokenEconomics,
+    ResourceTelemetry,
     TailscaleStatus,
     StandaloneCutover,
     CoachLessons,
@@ -1076,6 +1077,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         UPDATER_REMOVE_PATH => Some(Resource::UpdaterRemove),
         UPDATER_RESTORE_PATH => Some(Resource::UpdaterRestore),
         "/v1/token-economics" => Some(Resource::TokenEconomics),
+        "/v1/telemetry/resources" => Some(Resource::ResourceTelemetry),
         crate::tailscale::TAILSCALE_STATUS_PATH | crate::tailscale::API_TAILSCALE_STATUS_PATH => {
             Some(Resource::TailscaleStatus)
         }
@@ -1314,6 +1316,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RegressionSummary
         | Resource::ColabStatus
         | Resource::TokenEconomics
+        | Resource::ResourceTelemetry
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -1450,6 +1453,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::RegressionSummary
         | Resource::ColabStatus
         | Resource::TokenEconomics
+        | Resource::ResourceTelemetry
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -2117,6 +2121,7 @@ fn representation(
         | Resource::ColabStop
         | Resource::ColabSettings
         | Resource::TokenEconomics
+        | Resource::ResourceTelemetry
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -2571,6 +2576,7 @@ fn preflight_head<'a>(
         && (matches!(
             res,
             Resource::TokenEconomics
+                | Resource::ResourceTelemetry
                 | Resource::TailscaleStatus
                 | Resource::StandaloneCutover
                 | Resource::CoachLessons
@@ -5211,6 +5217,7 @@ fn route_full(
                     services.environment,
                     now,
                     None,
+                    None,
                 )
             }
         }
@@ -5270,6 +5277,7 @@ fn respond_preflighted(
     environment: RuntimeEnvironment,
     now: DateTime<Utc>,
     host_memory: Option<MemorySnapshot>,
+    resource_telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
 ) -> Response {
     match res {
         Resource::McpConfigs | Resource::McpServers => {
@@ -5745,6 +5753,12 @@ fn respond_preflighted(
             now,
         );
     }
+    if res == Resource::ResourceTelemetry {
+        let value = resource_telemetry
+            .map(crate::resource_telemetry::ResourceTelemetry::snapshot)
+            .unwrap_or_else(|| Arc::new(crate::resource_telemetry::empty_history()));
+        return json_response(200, &value);
+    }
     if res == Resource::TokenEconomics {
         let value = if let Some(cache) = token_economics {
             cache.trigger_refresh();
@@ -5934,6 +5948,7 @@ pub struct LoopbackServer {
     sse_config: crate::sse::StreamConfig,
     t3_quota: T3QuotaConfig,
     token_economics: Arc<crate::token_economics::TokenEconomicsCache>,
+    resource_telemetry: Option<crate::resource_telemetry::ResourceTelemetry>,
     colab_budget_paths: Option<Vec<PathBuf>>,
     coach_lessons_path: Option<PathBuf>,
     license: Option<LicenseConfig>,
@@ -6036,7 +6051,8 @@ impl LoopbackServer {
             events,
             sse_config,
             t3_quota: T3QuotaConfig::default(),
-            token_economics: Arc::new(crate::token_economics::TokenEconomicsCache::spawn(None)),
+            token_economics: Arc::new(crate::token_economics::TokenEconomicsCache::spawn(None, None)),
+            resource_telemetry: None,
             colab_budget_paths: None,
             coach_lessons_path: None,
             license: None,
@@ -6098,8 +6114,21 @@ impl LoopbackServer {
         self
     }
     /// Set the local T3 UsageSummary JSON file served by authenticated token economics requests.
-    pub(crate) fn with_token_economics_summary(mut self, path: Option<PathBuf>) -> Self {
-        self.token_economics = Arc::new(crate::token_economics::TokenEconomicsCache::spawn(path));
+    pub(crate) fn with_token_economics_summary(
+        mut self,
+        path: Option<PathBuf>,
+        rates: Option<PathBuf>,
+    ) -> Self {
+        self.token_economics = Arc::new(crate::token_economics::TokenEconomicsCache::spawn(
+            path, rates,
+        ));
+        self
+    }
+
+    pub(crate) fn with_resource_telemetry(mut self) -> Self {
+        if self.token.is_some() {
+            self.resource_telemetry = Some(crate::resource_telemetry::ResourceTelemetry::spawn());
+        }
         self
     }
     /// Trigger an asynchronous background refresh of the token economics cache.
@@ -6455,6 +6484,7 @@ impl LoopbackServer {
                         None,
                         self.environment,
                         Utc::now(),
+                        None,
                         None,
                     )
                 };
@@ -6946,6 +6976,7 @@ impl LoopbackServer {
                     self.environment,
                     Utc::now(),
                     host_memory,
+                    self.resource_telemetry.as_ref(),
                 )
             };
             if is_head {
@@ -10295,6 +10326,130 @@ mod tests {
     }
 
     #[test]
+    fn resource_telemetry_serves_native_daemon_samples_over_loopback() {
+        const PATH: &str = "/v1/telemetry/resources";
+        let header = auth(&format!("Bearer {TOKEN}"));
+        assert_unauthorized(&send(&get(PATH, &header)), "no configured bearer");
+        assert_unauthorized(&send_auth(&get(PATH, "")), "no authorization header");
+
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_resource_telemetry();
+        let status = status();
+        let providers = providers();
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket.write_all(&get(PATH, &header)).unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            let mut wire = String::new();
+            socket.read_to_string(&mut wire).unwrap();
+            let (headers, payload) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 OK"));
+            assert!(headers.contains("Cache-Control: no-store"));
+            let payload: Value = serde_json::from_str(payload).unwrap();
+            if let Some(sample) = payload["samples"].as_array().unwrap().first() {
+                assert_eq!(sample["pid"], std::process::id());
+                assert!(sample["sampled_at_ms"].as_u64().unwrap() > 0);
+                assert!(sample["start_time_ms"].as_u64().unwrap() > 0);
+                assert!(sample["resident_bytes"].as_u64().unwrap() > 0);
+                assert!(sample["cpu_percent"].as_f64().unwrap() >= 0.0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sampler never published a daemon reading"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn token_economics_prices_missing_charges_from_local_rates_over_loopback() {
+        let dir = crate::storage::tests::temp_root("fw-token-economics-rates");
+        let path = dir.join("summary.json");
+        let rate_path = dir.join("rates.json");
+        let mut summary = crate::token_economics::tests::summary_fixture();
+        let mut unpriced = summary["buckets"][0].clone();
+        unpriced["costSource"] = json!("unpriced");
+        unpriced["costUsd"] = json!(0.0);
+        summary["buckets"]
+            .as_array_mut()
+            .unwrap()
+            .push(unpriced.clone());
+        unpriced["model"] = json!("unknown-model");
+        unpriced["costUsd"] = Value::Null;
+        unpriced["cacheSavingsUsd"] = Value::Null;
+        unpriced["categoryCostUsd"] = Value::Null;
+        unpriced.as_object_mut().unwrap().remove("costSource");
+        summary["buckets"].as_array_mut().unwrap().push(unpriced);
+        std::fs::write(&path, summary.to_string()).unwrap();
+        std::fs::write(
+            &rate_path,
+            json!({
+                "example/model-1.2": {
+                    "input_cost_per_token": 0.0625,
+                    "output_cost_per_token": 0.125,
+                    "cache_read_input_token_cost": 0.03125,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_token_economics_summary(Some(path.clone()), Some(rate_path.clone()));
+        let status = status();
+        let providers = providers();
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let request = || {
+            server.token_economics_cache().wait_for_idle();
+            let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .write_all(&get(
+                    "/v1/token-economics",
+                    &auth(&format!("Bearer {TOKEN}")),
+                ))
+                .unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            let mut wire = String::new();
+            socket.read_to_string(&mut wire).unwrap();
+            let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"));
+            serde_json::from_str::<Value>(body).unwrap()
+        };
+        let payload = request();
+        assert_eq!(payload["processed_tokens"], 420);
+        assert_eq!(payload["unpriced_tokens"], 140);
+        assert_eq!(payload["cost_complete"], false);
+        assert!(payload["total_cost_usd"].is_null());
+        assert_eq!(payload["by_model"][0]["totals"]["total_cost_usd"], 17.375);
+        assert!(payload["by_model"][1]["totals"]["total_cost_usd"].is_null());
+
+        // A rate update must invalidate the cached projection even if usage is unchanged.
+        std::fs::remove_file(rate_path).unwrap();
+        server.refresh_token_economics();
+        let payload = request();
+        assert_eq!(payload["unpriced_tokens"], 280);
+        assert!(payload["by_model"][0]["totals"]["total_cost_usd"].is_null());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn token_economics_requires_bearer_and_serves_get_and_head_over_loopback() {
         const PATH: &str = "/v1/token-economics";
         let header = auth(&format!("Bearer {TOKEN}"));
@@ -10316,7 +10471,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&summary).unwrap()).unwrap();
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
-            .with_token_economics_summary(Some(path.clone()));
+            .with_token_economics_summary(Some(path.clone()), None);
         server.token_economics_cache().wait_for_idle();
         let status = status();
         let providers = providers();
@@ -10375,6 +10530,7 @@ mod tests {
         let counter = Arc::clone(&read_count);
         let cache = Arc::new(crate::token_economics::TokenEconomicsCache::spawn_with_reader(
             Some(path.clone()),
+            None,
             Box::new(move |p| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 crate::storage::read(p, 2 * 1024 * 1024)
@@ -10433,6 +10589,7 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         let cache = Arc::new(crate::token_economics::TokenEconomicsCache::spawn_with_reader(
             Some(path.clone()),
+            None,
             Box::new(move |p| {
                 let _ = started_tx.send(());
                 let _ = release_rx.lock().unwrap().recv();
@@ -10523,7 +10680,7 @@ mod tests {
 
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
-            .with_token_economics_summary(Some(path.clone()));
+            .with_token_economics_summary(Some(path.clone()), None);
         server.token_economics_cache().wait_for_idle();
 
         let mut status = status();
