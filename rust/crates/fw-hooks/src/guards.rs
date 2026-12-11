@@ -20,10 +20,12 @@ pub const ALLOW: &str = "{}\n";
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     Invalid,
+    ParserBudgetExceeded,
 }
 use Failure::Invalid;
 mod commands;
 mod protected_branches;
+mod shell;
 pub type Checked<T> = Result<T, Failure>;
 
 pub struct GuardCli {
@@ -425,7 +427,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         )?;
     }
     if module == COMMANDS {
-        return commands::evaluate(cfg, tool, input);
+        return commands::evaluate(cfg, tool, input, event["cwd"].as_str());
     }
     if module == BRANCHES {
         if guarded(&cfg.opts, tool)
@@ -496,7 +498,7 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     let cfg = match cfg {
         Ok(c) if !c.enabled => return ALLOW.to_owned(),
         Ok(c) => c,
-        Err(Invalid) => return envelope(&cli.module, "ask", "invalid_config", INVALID),
+        Err(_) => return envelope(&cli.module, "ask", "invalid_config", INVALID),
     };
     let Ok(data) = bounded(reader, cfg.input_limit) else {
         return ask(&cli.module);
@@ -506,6 +508,12 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     }
     match parse(&data).and_then(|e| evaluate(&cli.module, &cfg, &e)) {
         Ok(s) => s,
+        Err(Failure::ParserBudgetExceeded) => envelope(
+            &cli.module,
+            "ask",
+            "ParserBudgetExceeded",
+            "Shell inspection exceeded its work limit.",
+        ),
         Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
         Err(_) => ask(&cli.module),
     }

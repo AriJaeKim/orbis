@@ -1839,7 +1839,7 @@ fn guards_evaluate_git_and_normalize_protected_paths_natively() {
         ("guard_commands", "PowerShell", json!({"command":"py -m tools.coach_lessons approve L1"}), Some("deny")),
         ("guard_commands", "Bash", json!({"command":"echo 'python tools/coach_lessons.py approve L1'"}), None),
         ("guard_commands", "Bash", json!({"command":"python tools/coach_lessons.py export-overlay --out reject"}), None),
-        ("guard_commands", "PowerShell", json!({"command":"pwsh -EncodedCommand RwBlAHQALQBEAGEAdABlAA=="}), None),
+        ("guard_commands", "PowerShell", json!({"command":"pwsh -EncodedCommand RwBlAHQALQBEAGEAdABlAA=="}), Some("ask")),
         ("guard_commands", "PowerShell", json!({"command":"pwsh -EncodedCommand invalid!"}), Some("deny")),
         ("guard_paths", "Write", json!({"file_path":false}), None),
         ("guard_protected_branches", "Bash", json!({"command":"git status"}), None),

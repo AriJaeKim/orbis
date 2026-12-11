@@ -107,7 +107,7 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
     if literal && (command.contains("$(") || command.contains('`')) {
         return true;
     }
-    let Ok(commands) = super::protected_branches::split(command) else {
+    let Ok(commands) = super::shell::split(command) else {
         return literal || powershell;
     };
     commands.iter().any(|words| {
@@ -190,7 +190,12 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
     })
 }
 
-pub(super) fn evaluate(cfg: &Config, tool: &str, input: &Value) -> Checked<String> {
+pub(super) fn evaluate(
+    cfg: &Config,
+    tool: &str,
+    input: &Value,
+    cwd: Option<&str>,
+) -> Checked<String> {
     let shell = matches!(tool, "Bash" | "PowerShell" | "Monitor");
     let rules = cfg.opts["rules"].as_array().ok_or(Invalid)?;
     let applicable = |rule: &Value| {
@@ -201,6 +206,17 @@ pub(super) fn evaluate(cfg: &Config, tool: &str, input: &Value) -> Checked<Strin
         return Ok(ALLOW.into());
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
+    let finding = if shell {
+        super::shell::inspect(cmd, cwd)
+    } else {
+        None
+    };
+    if let Some(
+        reason @ (super::shell::Finding::ParserBudgetExceeded | super::shell::Finding::SelfRepo),
+    ) = finding
+    {
+        return Ok(reason.response());
+    }
     let malformed = cmd.contains('\0');
     let variants = if malformed {
         vec![cmd.replace('\0', ""), cmd.replace('\0', " ")]
@@ -225,6 +241,9 @@ pub(super) fn evaluate(cfg: &Config, tool: &str, input: &Value) -> Checked<Strin
     let mut budget = SCAN_BUDGET;
     for action in ["deny", "ask"] {
         if action == "ask" {
+            if let Some(reason) = finding {
+                return Ok(reason.response());
+            }
             if rules.iter().any(applicable) && truncated {
                 return Ok(ask(COMMANDS));
             }
