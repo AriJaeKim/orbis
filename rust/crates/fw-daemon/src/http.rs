@@ -11484,6 +11484,13 @@ mod tests {
             assert!(server.serve_one(&snap).unwrap());
             let mut raw = String::new();
             socket.read_to_string(&mut raw).unwrap();
+            // write_response signals EOF before the worker drops its only slot.
+            // Wait for release so the next auth check cannot race with teardown.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while server.active_local_llm.load(Ordering::Acquire) != 0 {
+                assert!(Instant::now() < deadline, "local LLM worker did not release its slot");
+                std::thread::yield_now();
+            }
             raw
         };
         const STATUS: &str = "/api/local-llm/status";
