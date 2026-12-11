@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="#see-orbis-in-action">Demo &amp; screenshots</a> ·
-  <a href="#set-up-orbis---fleet-watch-with-any-ai-assistant-copy--paste-prompt">AI setup prompt</a> ·
+  <a href="#set-up-orbis-with-any-ai-assistant-copy--paste-prompt">AI setup prompt</a> ·
   <a href="#launch-the-local-gui">Local GUI</a> ·
   <a href="#quick-setup-5-minutes">Quick setup</a> ·
   <a href="#core-concepts">Core concepts</a> ·
@@ -112,7 +112,7 @@ From a clean checkout, run `python -I -B -X utf8 tools/verify.py --suite core`. 
 
 ## Reference
 
-[Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/fleet-watch/releases)
+[Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/orbis/releases)
 
 ## License & Thanks
 

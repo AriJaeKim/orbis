@@ -4,7 +4,7 @@
 
 ## Overview
 
-- Repository: https://github.com/AriJaeKim/fleet-watch
+- Repository: https://github.com/AriJaeKim/orbis
 - Stack: Rust (`rust/crates/fw-core`, `fw-daemon`), Tauri v2 + React (`desktop/`), native CLI (`fleet-watch`), hook shim (`fw-hook-shim`) and MCP server (`fw-mcp`)
 - Core guarantees: Local-first telemetry, unknown != 0% (fail-closed dispatch gate), signed offline-capable updates, zero silent config edits
 
@@ -30,7 +30,7 @@
 ```yaml
 schema: fleet-watch-funding/v1
 project: Orbis
-repository: https://github.com/AriJaeKim/fleet-watch
+repository: https://github.com/AriJaeKim/orbis
 funding_config: .github/FUNDING.yml
 github_sponsors: AriJaeKim
 open_collective: null # placeholder

@@ -2,24 +2,22 @@
 
 ## Supported versions
 
-Orbis is available as source; release archives and Windows binaries are not currently published. Security fixes target the latest commit on `main`.
+Security fixes target the latest release (`v0.1.0`) and the latest commit on `main`.
 
 | Version | Supported |
 | --- | --- |
-| `main` | Yes |
+| `0.1.x` / `main` | Yes |
 | Older | No |
 
 ## Reporting a vulnerability
 
-During the private beta, report suspected vulnerabilities by direct message or email to the repository
-maintainer listed in the repository owner's GitHub profile or in your invitation thread. Keep suspected
-vulnerabilities out of issues, pull requests and discussions.
+Please report suspected vulnerabilities confidentially using
+[GitHub Private Vulnerability Reporting](https://github.com/AriJaeKim/orbis/security/advisories/new).
+Keep suspected vulnerabilities out of public issues, pull requests, and discussions.
 
-If a public issue or advisory tracker is opened, we will enable GitHub Private Vulnerability Reporting
-for confidential submissions.
-
-Include the Orbis version or commit, your OS and Python version, the install mode (source checkout,
-`install.py`, Windows build) and the smallest steps that reproduce the problem.
+Include the Orbis version or commit, your OS and architecture, the install mode (release archive,
+Tauri desktop installer, source checkout, or Android APK), and the smallest steps that reproduce
+the problem.
 
 Orbis reads local agent transcripts and settings. Before you attach anything to any report, public or
 private, remove:

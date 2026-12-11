@@ -8,7 +8,7 @@ From the repository root, build the four native executables with a Rust toolchai
 cargo build --release --locked --manifest-path rust/Cargo.toml --workspace
 ```
 
-The executables are in `rust/target/release`. Add that directory to your PATH for the commands below, or run them by their full paths. On Windows their names end in `.exe`. Platform archives and desktop installers are also available when a release has been published. [Orbis releases](https://github.com/AriJaeKim/fleet-watch/releases)
+The executables are in `rust/target/release`. Add that directory to your PATH for the commands below, or run them by their full paths. On Windows their names end in `.exe`. Platform archives and desktop installers are also available when a release has been published. [Orbis releases](https://github.com/AriJaeKim/orbis/releases)
 
 ## Optional choices
 
