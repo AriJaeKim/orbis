@@ -107,7 +107,7 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
     if literal && (command.contains("$(") || command.contains('`')) {
         return true;
     }
-    let Ok(commands) = super::protected_branches::split(command) else {
+    let Ok(commands) = super::shell::split(command) else {
         return literal || powershell;
     };
     commands.iter().any(|words| {
@@ -124,7 +124,9 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
             "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
         ) {
             if let Some(i) = args.iter().position(|a| {
-                let flag = a.trim_start_matches(['-', '/']).to_ascii_lowercase();
+                let flag = a
+                    .trim_start_matches(super::shell::PARAM_PREFIX)
+                    .to_ascii_lowercase();
                 flag.len() < a.len()
                     && !flag.is_empty()
                     && (flag == "ec" || "encodedcommand".starts_with(&flag))
@@ -190,7 +192,12 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
     })
 }
 
-pub(super) fn evaluate(cfg: &Config, tool: &str, input: &Value) -> Checked<String> {
+pub(super) fn evaluate(
+    cfg: &Config,
+    tool: &str,
+    input: &Value,
+    cwd: Option<&str>,
+) -> Checked<String> {
     let shell = matches!(tool, "Bash" | "PowerShell" | "Monitor");
     let rules = cfg.opts["rules"].as_array().ok_or(Invalid)?;
     let applicable = |rule: &Value| {
@@ -201,14 +208,32 @@ pub(super) fn evaluate(cfg: &Config, tool: &str, input: &Value) -> Checked<Strin
         return Ok(ALLOW.into());
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
-    let malformed = cmd.contains('\0');
-    let variants = if malformed {
-        vec![cmd.replace('\0', ""), cmd.replace('\0', " ")]
+    let finding = if shell {
+        super::shell::inspect(cmd, cwd, tool == "PowerShell")
     } else {
-        Vec::new()
+        None
     };
-    let texts = std::iter::once(cmd).chain(variants.iter().map(String::as_str));
-    let coach = shell && texts.clone().any(|text| coach_owner_request(text, 0));
+    if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
+        return Ok(reason.response());
+    }
+    // Bound both normalization and Coach parsing after lexer exhaustion.
+    let inputs = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
+        windows(cmd).into_iter().map(|(text, _)| text).collect()
+    } else {
+        vec![cmd]
+    };
+    let malformed = inputs.iter().any(|s| s.contains('\0'));
+    let variants: Vec<_> = inputs
+        .iter()
+        .filter(|s| s.contains('\0'))
+        .flat_map(|s| [s.replace('\0', ""), s.replace('\0', " ")])
+        .collect();
+    let texts = inputs
+        .iter()
+        .copied()
+        .chain(variants.iter().map(String::as_str));
+    let coach = shell
+        && (coach_owner_request(cmd, 0) || texts.clone().any(|text| coach_owner_request(text, 0)));
     let owner = || {
         envelope(
             COMMANDS,
@@ -225,6 +250,9 @@ pub(super) fn evaluate(cfg: &Config, tool: &str, input: &Value) -> Checked<Strin
     let mut budget = SCAN_BUDGET;
     for action in ["deny", "ask"] {
         if action == "ask" {
+            if let Some(reason) = finding {
+                return Ok(reason.response());
+            }
             if rules.iter().any(applicable) && truncated {
                 return Ok(ask(COMMANDS));
             }

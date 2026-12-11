@@ -2,45 +2,13 @@
 use super::{envelope, Checked, Failure::Invalid, ALLOW, BRANCHES};
 use serde_json::Value;
 
-pub(super) fn split(text: &str) -> Checked<Vec<Vec<String>>> {
-    let (mut cmds, mut words, mut word) = (Vec::new(), Vec::new(), String::new());
-    let (mut quote, mut started) = (None, false);
-    for c in text.chars().chain(['\n']) {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else {
-                word.push(c);
-            }
-        } else if matches!(c, '"' | '\'') {
-            started = true;
-            quote = Some(c);
-        } else if c.is_ascii_whitespace() || ";|&(){}".contains(c) || c == '\x60' {
-            if started {
-                words.push(std::mem::take(&mut word));
-                started = false;
-            }
-            if !matches!(c, ' ' | '\t') && !words.is_empty() {
-                cmds.push(std::mem::take(&mut words));
-            }
-        } else {
-            started = true;
-            word.push(c);
-        }
-    }
-    if quote.is_some() {
-        return Err(Invalid);
-    }
-    Ok(cmds)
-}
-
 struct Guard<'a> {
     opts: &'a Value,
     current: String,
     unqualified: bool,
 }
 
-fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a [String]> {
+pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a [String]> {
     let (flags, values): (&[&str], &[&str]) = match exe {
         "env" => (&["-i", "--ignore-environment"], &["-u", "--unset"]),
         "sudo" => (&["-n", "-E", "-H"], &["-u", "-g"]),
@@ -187,7 +155,7 @@ impl Guard<'_> {
         if depth > 3 {
             return Err(Invalid);
         }
-        for words in split(text)? {
+        for words in super::shell::split(text)? {
             let mut args = words.as_slice();
             while let Some((program, tail)) = args.split_first() {
                 args = tail;
