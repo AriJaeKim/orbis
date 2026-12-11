@@ -35073,7 +35073,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           env,
           clarify: clarifyOn,
           ...((() => {
-            // Tools popover -> Project (Create | Existing | Auto RAG) & Ad-Hoc routing.
+            // Tools popover -> Project (Create | Existing | Auto RAG | No Project) & Ad-Hoc routing.
             try {
               const extra = {};
               const r = window.__fwPromptRouting;
@@ -65985,7 +65985,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     (allDelegates || []).forEach((d) => {
       if (!d) return;
       const st = String(d.status || "").toLowerCase();
-      if (st === "running" || st === "working" || st === "queued" || st === "starting") return;
+      if (isRunningStatus(st)) return;
       const did = String(d.id || d.task_id || d.thread_id || "");
       if (!did || seen.has("del:" + did)) return;
       seen.add("del:" + did);
@@ -66022,10 +66022,22 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     });
 
-    out.sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
+    const parseTsMs = (raw) => {
+      if (typeof raw === "number" && Number.isFinite(raw)) return raw > 1e12 ? raw : raw * 1000;
+      const s = String(raw || "").trim();
+      if (!s) return 0;
+      if (/^\d+(\.\d+)?$/.test(s)) {
+        const n = Number(s);
+        return n > 1e12 ? n : n * 1000;
+      }
+      const ms = Date.parse(s);
+      return Number.isNaN(ms) ? 0 : ms;
+    };
+    out.sort((a, b) => parseTsMs(b.ts) - parseTsMs(a.ts));
     return out.slice(0, MAIN_ORCH_OUTPUT_CAP);
   }
 
+  let lastMainFeedSig = "";
   function renderMainConsoleLiveFeed() {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
@@ -66033,18 +66045,29 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const existing = ts.querySelector("#fwMainConsoleLiveFeed");
     if (!isMain) {
       if (existing) existing.remove();
+      lastMainFeedSig = "";
       return;
     }
     const runningItems = collectRunningItems();
     const orchItems = collectOrchestratorOutputItems();
     if (!runningItems.length && !orchItems.length) {
       if (existing) existing.remove();
+      lastMainFeedSig = "";
       return;
     }
+    const sig = JSON.stringify([
+      runningItems.map((it) => [it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
+      orchItems.map((it) => [it.id || "", it.title || "", it.status || "", it.meta || "", it.text || ""])
+    ]);
+    if (existing && sig === lastMainFeedSig) {
+      if (ts.firstChild !== existing) ts.prepend(existing);
+      return;
+    }
+    lastMainFeedSig = sig;
     const box = existing || document.createElement("section");
     box.id = "fwMainConsoleLiveFeed";
     box.setAttribute("aria-label", "Main Orchestrator live activity and output");
-    box.style.cssText = "margin:8px 0 4px;padding:10px 12px;border-radius:10px;border:1px solid var(--line,rgba(148,163,184,0.18));background:var(--bg-inset,rgba(15,23,42,0.42));display:flex;flex-direction:column;gap:8px;";
+    box.style.cssText = "margin:4px 0 8px;padding:10px 12px;border-radius:10px;border:1px solid var(--line,rgba(148,163,184,0.18));background:var(--bg-inset,rgba(15,23,42,0.42));display:flex;flex-direction:column;gap:8px;";
     box.replaceChildren();
 
     if (runningItems.length) {
@@ -66123,7 +66146,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     }
 
-    if (!existing) ts.appendChild(box);
+    if (ts.firstChild !== box) ts.prepend(box);
   }
   window.addEventListener("fw:orch-prompt-finished", () => {
     try { renderMainConsoleLiveFeed(); } catch (_) {}
