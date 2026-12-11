@@ -1135,8 +1135,10 @@ fn quote_record(content: &str) -> String {
     serde_json::to_string(content).expect("serializing a string to JSON is infallible")
 }
 
-/// Keep complete quoted records within a byte allowance for each section, so large verified
-/// records cannot crowd out unknowns. Entries omitted here stay in the context projection.
+/// Build a bounded deterministic fallback summary across the four epistemic sections.
+/// Replaceable records longer than `MAX_FALLBACK_RECORD_PREVIEW_BYTES` are shortened to a
+/// UTF-8-safe preview with an explicit truncation marker; non-replaceable records remain
+/// verbatim in the transcript and are referenced only by count.
 pub fn build_deterministic_fallback_summary(turns: &[CompactionTurn]) -> String {
     render_fallback_summary(turns, |_| {})
 }
@@ -1196,14 +1198,21 @@ fn render_fallback_summary(
                 continue;
             }
             let available = section_end.saturating_sub(summary.len() + OMITTED.len());
+            let was_truncated = entry.content.len() > MAX_FALLBACK_RECORD_PREVIEW_BYTES;
             let preview = truncate_utf8_preview(&entry.content, MAX_FALLBACK_RECORD_PREVIEW_BYTES);
             let quoted = quote_record(&preview);
-            if BULLET.len() + quoted.len() + '\n'.len_utf8() > available {
+            let suffix = if was_truncated {
+                " (truncated; full record removed)"
+            } else {
+                ""
+            };
+            if BULLET.len() + quoted.len() + suffix.len() + '\n'.len_utf8() > available {
                 omitted = true;
                 continue;
             }
             summary.push_str(BULLET);
             summary.push_str(&quoted);
+            summary.push_str(suffix);
             summary.push('\n');
             on_covered(position);
         }
@@ -1583,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_moves_only_complete_replaceable_records_into_summary() {
+    fn fallback_moves_replaceable_records_into_bounded_previews() {
         let turns = with_recent(vec![
             entry(CompactionEntryKind::VerifiedFact, "tests passed"),
             entry(CompactionEntryKind::Conversation, "unverified claim"),
@@ -1600,6 +1609,7 @@ mod tests {
         };
         assert!(summary.contains("\"tests passed\""));
         assert!(summary.contains("\"unverified claim\""));
+        assert!(summary.contains("(truncated; full record removed)"));
         assert!(summary.contains("1 non-replaceable record(s) retained verbatim"));
         assert_eq!(result.turns[0], vec![turns[0][2].clone()]);
         assert_eq!(&result.turns[1..], &turns[1..]);
