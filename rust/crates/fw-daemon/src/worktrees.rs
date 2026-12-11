@@ -145,6 +145,14 @@ pub struct WorktreeInfo {
     pub head_sha: String,
 }
 
+/// Public inventory row. Host filesystem paths are deliberately omitted.
+#[derive(Debug, Serialize)]
+pub struct WorktreeListEntry {
+    pub id: String,
+    pub branch: Option<String>,
+    pub head_sha: String,
+}
+
 /// Read-only status and bounded, secret-redacted diff snapshot for a worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1134,12 +1142,12 @@ fn max_stat_bytes() -> usize {
 }
 
 /// Parses `git worktree list --porcelain -z`: every field ends in NUL and every record ends
-/// with an extra NUL (an empty field). Returns the raw paths and HEADs of records whose
+/// with an extra NUL (an empty field). Returns the raw paths and refs of records whose
 /// terminator was seen. When the output was cut at the byte cap, a partial trailing record
 /// (and a path field cut mid-way) is dropped, never guessed at.
-fn parse_worktree_list_z(bytes: &[u8], truncated: bool) -> Vec<(PathBuf, String)> {
+fn parse_worktree_list_z(bytes: &[u8], truncated: bool) -> Vec<(PathBuf, String, Option<String>)> {
     let mut records = Vec::new();
-    let mut pending: Option<(PathBuf, String)> = None;
+    let mut pending: Option<(PathBuf, String, Option<String>)> = None;
     let mut fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
     // The segment after the last NUL is unterminated: empty for complete output, a cut
     // field otherwise. Only NUL-terminated fields are trusted.
@@ -1151,11 +1159,16 @@ fn parse_worktree_list_z(bytes: &[u8], truncated: bool) -> Vec<(PathBuf, String)
             pending = Some((
                 PathBuf::from(String::from_utf8_lossy(raw).into_owned()),
                 String::new(),
+                None,
             ));
-        } else if let (Some(raw), Some((_, head))) = (field.strip_prefix(b"HEAD "), &mut pending)
+        } else if let (Some(raw), Some((_, head, _))) = (field.strip_prefix(b"HEAD "), &mut pending)
             && let Ok(raw) = std::str::from_utf8(raw)
         {
             head.push_str(raw);
+        } else if let (Some(raw), Some((_, _, branch))) =
+            (field.strip_prefix(b"branch refs/heads/"), &mut pending)
+        {
+            *branch = std::str::from_utf8(raw).ok().map(str::to_owned);
         }
     }
     if !truncated {
@@ -1164,13 +1177,10 @@ fn parse_worktree_list_z(bytes: &[u8], truncated: bool) -> Vec<(PathBuf, String)
     records
 }
 
-/// The resolved HEAD of a registered linked (non-primary) worktree. A listing cut at
-/// the cap without the target returns `LimitExceeded`; an empty HEAD still confirms membership.
-fn registered_worktree_head(
+fn read_worktree_registry(
     canonical_repo: &Path,
-    canonical_target: &Path,
     timeout: Duration,
-) -> Result<Option<String>, WorktreeError> {
+) -> Result<GitOutput, WorktreeError> {
     let cap = max_list_bytes();
     #[cfg(test)]
     WORKTREE_LIST_LAUNCHES.with(|count| count.set(count.get() + 1));
@@ -1183,13 +1193,25 @@ fn registered_worktree_head(
             message: sanitized_stderr_bounded(&out.stderr, out.stderr_truncated),
         });
     }
+    Ok(out)
+}
+
+/// The resolved HEAD of a registered linked (non-primary) worktree. A listing cut at
+/// the cap without the target returns `LimitExceeded`; an empty HEAD still confirms membership.
+fn registered_worktree_head(
+    canonical_repo: &Path,
+    canonical_target: &Path,
+    timeout: Duration,
+) -> Result<Option<String>, WorktreeError> {
+    let out = read_worktree_registry(canonical_repo, timeout)?;
     let found = parse_worktree_list_z(&out.stdout, out.stdout_truncated)
         .into_iter()
-        .find_map(|(raw, head)| {
+        .find_map(|(raw, head, _)| {
             let wt = fs::canonicalize(raw).ok()?;
             (wt == canonical_target && wt != canonical_repo).then_some(head)
         });
     if found.is_none() && out.stdout_truncated {
+        let cap = max_list_bytes();
         return Err(WorktreeError::LimitExceeded(format!(
             "git worktree list exceeded {cap} bytes before membership was confirmed"
         )));
@@ -2341,6 +2363,39 @@ impl WorktreeService {
 
     pub fn git_timeout(&self) -> Duration {
         self.git_timeout
+    }
+
+    /// List only registered direct children of the managed root from allowlisted repositories.
+    pub fn list(&self) -> Result<Vec<WorktreeListEntry>, WorktreeError> {
+        let root = validate_worktree_root(&self.worktree_root)?;
+        let started = Instant::now();
+        let mut entries = std::collections::BTreeMap::new();
+        for repo in &self.allowed_repos {
+            let remaining = self.git_timeout.checked_sub(started.elapsed())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| git_timed_out(self.git_timeout))?;
+            let registry = read_worktree_registry(repo, remaining)?;
+            if registry.stdout_truncated {
+                return Err(WorktreeError::LimitExceeded("worktree registry exceeds its byte limit".into()));
+            }
+            for (path, head_sha, branch) in parse_worktree_list_z(&registry.stdout, false) {
+                let Some(id) = path.file_name().and_then(OsStr::to_str) else {
+                    continue;
+                };
+                if repo == &path || validate_worktree_id(id).is_err() {
+                    continue;
+                }
+                let Ok(target) = self.resolve_target(id) else {
+                    continue;
+                };
+                if target.parent() == Some(root.as_path())
+                    && fs::canonicalize(&path).is_ok_and(|registered| registered == target)
+                {
+                    entries.insert(id.to_owned(), WorktreeListEntry { id: id.to_owned(), branch, head_sha });
+                }
+            }
+        }
+        Ok(entries.into_values().collect())
     }
 
     /// Create a new worktree under `self.worktree_root` for an allowlisted repository.
@@ -3920,10 +3975,10 @@ pub(crate) mod tests {
     fn worktree_list_z_parser_keeps_only_terminated_records() {
         let full: &[u8] =
             b"worktree /r\0HEAD a\0branch refs/heads/main\0\0worktree /w x\0HEAD b\0detached\0\0";
-        let first_record = (PathBuf::from("/r"), "a".to_owned());
+        let first_record = (PathBuf::from("/r"), "a".to_owned(), Some("main".to_owned()));
         let both = vec![
             first_record.clone(),
-            (PathBuf::from("/w x"), "b".to_owned()),
+            (PathBuf::from("/w x"), "b".to_owned(), None),
         ];
         assert_eq!(parse_worktree_list_z(full, false), both);
         // Cut inside the second record: only the first, terminated record counts.

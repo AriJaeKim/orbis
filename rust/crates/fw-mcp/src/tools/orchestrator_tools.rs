@@ -1,0 +1,66 @@
+use super::daemon_client::{descriptor, output, select, tool_error, validate, DaemonClient};
+use super::{BadArguments, ToolOutput};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+pub(super) fn tool() -> Value {
+    descriptor(
+        "orchestrator_capabilities",
+        "Discover the local daemon's providers, models, authentication status, and orchestration inputs.",
+        json!({}), &[], true, false,
+    )
+}
+
+pub(super) fn handle_call(
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+) -> Result<ToolOutput, BadArguments> {
+    validate(&tool(), args)?;
+    Ok(output((|| {
+        let client = DaemonClient::connect(skill_dir)?;
+        let registry = client.request("GET", "/v1/providers", None)?;
+        let auth = client.request("GET", "/v1/providers/auth", None)?;
+        let health = client.request("GET", "/v1/health", None)?;
+        let providers = registry["providers"]["providers"]
+            .as_object()
+            .or_else(|| registry["providers"].as_object())
+            .ok_or_else(|| tool_error("invalid_daemon_response"))?;
+        let auth_providers = auth["providers"]
+            .as_object()
+            .ok_or_else(|| tool_error("invalid_daemon_response"))?;
+        let providers: Map<String, Value> = providers
+            .iter()
+            .filter(|(_, provider)| provider.is_object())
+            .map(|(id, provider)| {
+                let mut entry =
+                    select(provider, &["models", "enabled", "protocol", "capabilities"]);
+                entry["auth"] = auth_providers.get(id).map_or(Value::Null, |auth| {
+                    select(
+                        auth,
+                        &[
+                            "enabled",
+                            "installed",
+                            "authenticated",
+                            "auth_ready",
+                            "auth_mode",
+                            "auth_method",
+                            "status",
+                        ],
+                    )
+                });
+                (id.clone(), entry)
+            })
+            .collect();
+        Ok(json!({
+            "providers": providers,
+            "auth_registry_ok": auth["ok"],
+            "daemon": select(&health, &["ok", "version", "environment", "status", "schema_version"]),
+            "supported_options": {
+                "thread_launch": super::thread_tools::tool("thread_launch")["inputSchema"],
+                "thread_send": super::thread_tools::tool("thread_send")["inputSchema"],
+                "schedule_task": super::schedule_tools::tool("schedule_task")["inputSchema"],
+                "worktree_create": super::worktree_tools::tool("worktree_create")["inputSchema"]
+            }
+        }))
+    })()))
+}

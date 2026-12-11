@@ -1,0 +1,185 @@
+//! Authenticated JSON requests to the daemon published on loopback.
+
+use super::rag_search::{load_local_api, request_json, DaemonError, LocalApiEndpoint};
+use super::{append_only_annotations, read_only_annotations, BadArguments, ToolOutput};
+use crate::strict_json::redact_secrets;
+use serde_json::{json, Map, Value};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub(super) struct DaemonClient(LocalApiEndpoint);
+
+impl DaemonClient {
+    pub(super) fn connect(skill_dir: &Path) -> Result<Self, ToolOutput> {
+        load_local_api(skill_dir).map(Self).map_err(tool_error)
+    }
+
+    pub(super) fn request(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ToolOutput> {
+        let deadline = if route == "/api/prompt" {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(30)
+        };
+        let body = body.map(Value::to_string).unwrap_or_default();
+        request_json(
+            &self.0,
+            method,
+            route,
+            &body,
+            Instant::now() + deadline,
+            8 * 1024 * 1024,
+        )
+        .map_err(|error| {
+            let mut output = tool_error(match error {
+                DaemonError::Unavailable => "daemon_endpoint_unavailable",
+                other => other.reason(),
+            });
+            if let Some(status) = match error {
+                DaemonError::HttpError(status) => Some(status),
+                DaemonError::Unavailable => Some(503),
+                _ => None,
+            } {
+                output.payload["http_status"] = json!(status);
+            }
+            output
+        })
+    }
+}
+
+pub(super) fn tool_error(reason: &str) -> ToolOutput {
+    ToolOutput {
+        payload: json!({"ok": false, "reason": reason}),
+        is_error: true,
+    }
+}
+
+pub(super) fn output(result: Result<Value, ToolOutput>) -> ToolOutput {
+    result.map_or_else(
+        |error| error,
+        |mut payload| {
+            redact_text(&mut payload);
+            ToolOutput {
+                payload,
+                is_error: false,
+            }
+        },
+    )
+}
+
+fn redact_text(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact_secrets(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_text),
+        Value::Object(fields) => fields.values_mut().for_each(redact_text),
+        _ => {}
+    }
+}
+
+pub(super) fn descriptor(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    read_only: bool,
+    destructive: bool,
+) -> Value {
+    let mut annotations = if read_only {
+        read_only_annotations()
+    } else {
+        append_only_annotations()
+    };
+    annotations["destructiveHint"] = json!(destructive);
+    json!({
+        "name": name, "description": description, "annotations": annotations,
+        "inputSchema": {
+            "type": "object", "properties": properties, "required": required,
+            "additionalProperties": false
+        }
+    })
+}
+
+pub(super) fn string(max: usize) -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": max})
+}
+
+pub(super) fn id() -> Value {
+    json!({"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"})
+}
+
+pub(super) fn boolean() -> Value {
+    json!({"type": "boolean"})
+}
+
+pub(super) fn integer(min: u64, max: u64) -> Value {
+    json!({"type": "integer", "minimum": min, "maximum": max})
+}
+
+/// Validate the flat schemas used by the daemon tools before crossing the HTTP boundary.
+pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<(), BadArguments> {
+    let schema = &descriptor["inputSchema"];
+    let properties = schema["properties"].as_object().expect("object properties");
+    for required in schema["required"].as_array().expect("required arguments") {
+        let name = required.as_str().expect("argument name");
+        if !args.contains_key(name) {
+            return Err(BadArguments(format!("{name} is required")));
+        }
+    }
+    for (name, value) in args {
+        let prop = properties
+            .get(name)
+            .ok_or_else(|| BadArguments("unknown argument".into()))?;
+        let valid = match prop["type"].as_str() {
+            Some("string") => value.as_str().is_some_and(|text| {
+                !text.trim().is_empty()
+                    && !text.contains('\0')
+                    && (text.len() as u64) <= prop["maxLength"].as_u64().unwrap_or(64)
+                    && (prop["pattern"].is_null() || valid_id(text))
+            }),
+            Some("boolean") => value.is_boolean(),
+            Some("integer") => value.as_u64().is_some_and(|n| {
+                n >= prop["minimum"].as_u64().unwrap_or(0)
+                    && n <= prop["maximum"].as_u64().unwrap_or(u64::MAX)
+            }),
+            _ => unreachable!("unsupported daemon tool schema"),
+        };
+        if !valid
+            || prop["enum"]
+                .as_array()
+                .is_some_and(|choices| !choices.contains(value))
+        {
+            return Err(BadArguments(format!(
+                "{name} does not match its input schema"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn valid_id(text: &str) -> bool {
+    text.len() <= 64
+        && text
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(super) fn select(value: &Value, fields: &[&str]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|key| {
+                value
+                    .get(*key)
+                    .map(|item| ((*key).to_owned(), item.clone()))
+            })
+            .collect(),
+    )
+}

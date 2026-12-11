@@ -767,6 +767,7 @@ enum Resource<'a> {
     ThreadMessages(&'a str),
     ThreadClear(&'a str),
     ThreadArchive(&'a str),
+    ThreadInterrupt(&'a str),
     ContextPolicy,
     Delegates,
     Delegate(&'a str),
@@ -1001,6 +1002,10 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadArchive(id));
                 }
+                if let Some(id) = rest.strip_suffix("/interrupt") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadInterrupt(id));
+                }
                 if let Some(id) = rest.strip_suffix("/messages") {
                     if !id.is_empty() && !id.contains('/') {
                         return Some(Resource::ThreadMessages(id));
@@ -1167,7 +1172,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
-        | Resource::RagEngine => "GET, HEAD, POST",
+        | Resource::RagEngine
+        | Resource::Worktrees => "GET, HEAD, POST",
         Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
         Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
@@ -1188,9 +1194,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::LicenseImport
         | Resource::ThreadClear(_)
         | Resource::ThreadArchive(_)
+        | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)
         | Resource::Verify
-        | Resource::Worktrees
         | Resource::Reviews
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
@@ -1284,7 +1290,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
-        | Resource::RagEngine => {
+        | Resource::RagEngine
+        | Resource::Worktrees => {
             matches!(method, "GET" | "HEAD" | "POST")
         }
         Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
@@ -1309,9 +1316,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::LicenseImport
         | Resource::ThreadClear(_)
         | Resource::ThreadArchive(_)
+        | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)
         | Resource::Verify
-        | Resource::Worktrees
         | Resource::Reviews
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
@@ -1925,6 +1932,7 @@ fn representation(
         | Resource::ThreadMessages(_)
         | Resource::ThreadClear(_)
         | Resource::ThreadArchive(_)
+        | Resource::ThreadInterrupt(_)
         | Resource::ContextPolicy
         | Resource::Delegates
         | Resource::Delegate(_)
@@ -2371,6 +2379,7 @@ fn preflight_head<'a>(
                 | Resource::ProviderEval
                 | Resource::ProviderOutcome
                 | Resource::LegacyThreadDetail
+                | Resource::ThreadInterrupt(_)
                 | Resource::ExportConfigsMd
                 | Resource::ExportInfo
                 | Resource::ImportService
@@ -2849,6 +2858,18 @@ fn respond_worktree(
         return error(503, "worktrees_unavailable");
     };
     match (res, head.method) {
+        (Resource::Worktrees, "GET" | "HEAD") => {
+            if head.query.is_some_and(|q| !q.is_empty()) {
+                return error(400, "unknown_query_parameter");
+            }
+            match svc.list() {
+                Ok(worktrees) => json_response(
+                    200,
+                    &json!({"schema_version": SCHEMA_VERSION, "worktrees": worktrees}),
+                ),
+                Err(err) => map_worktree_error(err),
+            }
+        }
         (Resource::Worktrees, "POST") => {
             if head.query.is_some_and(|q| !q.is_empty()) {
                 return error(400, "unknown_query_parameter");
@@ -4780,17 +4801,35 @@ fn respond_preflighted(
         return respond_healthz(head.query, environment);
     }
     if res == Resource::WebPrompt {
+        let web_with_threads = web_host.zip(sessions).map(|(config, sessions)| {
+            config.clone().with_prompt_threads(sessions.thread_store())
+        });
         return respond_api_prompt_with_all_stores(
             head.query,
             head.body,
             snap,
-            web_host,
+            web_with_threads.as_ref().or(web_host),
             auto_policy,
             provider_eval,
             ad_hoc,
             feature_requests,
             now,
         );
+    }
+    if let Resource::ThreadInterrupt(id) = res {
+        if validate_id(id).is_err() {
+            return error(400, "invalid_id");
+        }
+        if head.query.is_some_and(|q| !q.is_empty()) {
+            return error(400, "unknown_query_parameter");
+        }
+        if let Err(response) = require_empty_run_body(head.body) {
+            return response;
+        }
+        return match web_host {
+            Some(config) => config.interrupt_thread_prompt(id),
+            None => error(503, "prompt_executor_unavailable"),
+        };
     }
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
@@ -5860,7 +5899,10 @@ impl LoopbackServer {
                 };
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
-                let web_host_owned = self.web_host.clone();
+                let mut web_host_owned = self.web_host.clone();
+                if let Some(sessions) = sessions {
+                    web_host_owned = web_host_owned.with_prompt_threads(sessions.thread_store());
+                }
                 let auto_policy_owned = self.auto_policy.clone();
                 let provider_eval_owned = self.provider_eval.clone();
                 let ad_hoc_owned = self.ad_hoc.clone();
@@ -9020,8 +9062,7 @@ mod tests {
 
         // Wrong methods -> 405 with exact Allow header.
         let wrong_cases = [
-            ("GET", "/v1/worktrees", "POST"),
-            ("DELETE", "/v1/worktrees", "POST"),
+            ("DELETE", "/v1/worktrees", "GET, HEAD, POST"),
             ("POST", "/v1/worktrees/wt_1/diff", "GET, HEAD"),
             ("DELETE", "/v1/worktrees/wt_1/diff", "GET, HEAD"),
             ("GET", "/v1/worktrees/wt_1", "DELETE"),
@@ -9133,6 +9174,15 @@ mod tests {
         assert_eq!(created["worktree"]["branch"], "feat/http-test");
         let wt_path = std::path::PathBuf::from(created["worktree"]["path"].as_str().unwrap());
         assert!(wt_path.is_dir());
+
+        std::fs::create_dir(fix.worktree_root.join("unregistered")).unwrap();
+        let listed = send_worktree(Some(&svc), &get("/v1/worktrees", &hdr));
+        assert_eq!(listed.status, 200);
+        assert_eq!(body(&listed)["worktrees"], json!([{
+            "id": "wt_http1",
+            "branch": "feat/http-test",
+            "head_sha": created["worktree"]["head_sha"],
+        }]));
 
         // 2. Edit a tracked file with a large diff and read bounded diff via GET.
         let mut big = String::from("hello world\n");

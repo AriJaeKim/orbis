@@ -1,14 +1,19 @@
 //! Fleet Watch MCP tools, compact JSON schemas, and projection helpers.
 
 pub mod collab_tools;
+mod daemon_client;
 pub mod delegate_tools;
 pub mod lesson_tools;
+mod orchestrator_tools;
 pub mod pace_status;
 pub mod queue_status;
 pub mod rag_search;
+mod schedule_tools;
 pub mod team_gate;
+mod thread_tools;
 pub mod usage_history;
 pub mod usage_status;
+mod worktree_tools;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -171,6 +176,10 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
         tools.push(team_gate::descriptor());
     }
     tools.extend(delegate_tools::descriptors());
+    tools.push(orchestrator_tools::tool());
+    tools.extend(thread_tools::NAMES.iter().map(|name| thread_tools::tool(name)));
+    tools.extend(schedule_tools::NAMES.iter().map(|name| schedule_tools::tool(name)));
+    tools.extend(worktree_tools::NAMES.iter().map(|name| worktree_tools::tool(name)));
     tools
 }
 
@@ -192,6 +201,10 @@ pub fn call_tool(
         tool if delegate_tools::is_delegate_tool(tool) => {
             delegate_tools::handle_call(tool, args, skill_dir)
         }
+        "orchestrator_capabilities" => orchestrator_tools::handle_call(args, skill_dir),
+        name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(name, args, skill_dir),
+        name if schedule_tools::NAMES.contains(&name) => schedule_tools::handle_call(name, args, skill_dir),
+        name if worktree_tools::NAMES.contains(&name) => worktree_tools::handle_call(name, args, skill_dir),
         _ => Err(BadArguments("unknown tool".to_owned())),
     }
 }
