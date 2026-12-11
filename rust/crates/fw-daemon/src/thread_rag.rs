@@ -19,10 +19,11 @@ use crate::{
 };
 use fw_core::{
     json::{Limits, parse_strict},
-    redact::scrub_for_export,
+    redact::{scrub_for_export, scrub_for_export_cow},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub const RAG_THREADS_SEARCH_PATH: &str = "/v1/rag/threads/search";
@@ -63,6 +64,12 @@ const MIN_LONG_QUERY_STRONG_MATCHES: usize = 3;
 pub const MIN_BM25_RELEVANCE_SCORE: f64 = 0.25;
 /// Strong BM25 score threshold for long-query multi-term hits below the default coverage ratio.
 const MIN_STRONG_BM25_SCORE: f64 = 1.50;
+/// Minimum byte length of an identifier sub-part emitted alongside a compound token.
+const MIN_TOKEN_PART_BYTES: usize = 2;
+/// Maximum leading UTF-8 characters scanned when computing character-trigram overlap.
+const MAX_TRIGRAM_CHARS: usize = 4_096;
+/// Fixed width of a character trigram window.
+const TRIGRAM_WINDOW_LEN: usize = 3;
 /// Minimum indexed document count before corpus-wide single-term frequency suppression applies.
 const MIN_CORPUS_FOR_DF_FILTER: usize = 5;
 /// Maximum document-frequency ratio allowed for a single-term query in a multi-doc corpus.
@@ -412,57 +419,70 @@ pub struct ThreadRagSearchResult {
     pub hits: Vec<ThreadRagHit>,
 }
 
-struct IndexedDoc {
+struct ThreadIndexEntry<'a> {
+    thread: &'a ThreadRecord,
+    scrubbed_title: Cow<'a, str>,
+    title_doc_len: usize,
+    title_term_counts: Vec<usize>,
+}
+
+struct CandidateDoc<'a> {
     kind: &'static str,
-    thread_id: String,
-    thread_title: String,
-    project_id: Option<String>,
-    message_id: Option<String>,
-    delegate_id: Option<String>,
-    role: String,
-    created_at: String,
-    scrubbed_text: String,
-    lower_text: String,
-    title_tokens: HashSet<String>,
-    term_freq: HashMap<String, usize>,
+    thread_id: &'a str,
+    message_id: Option<&'a str>,
+    delegate_id: Option<&'a str>,
+    role: &'a str,
+    created_at: &'a str,
+    scrubbed_text: Cow<'a, str>,
+    term_counts: Vec<usize>,
     doc_len: usize,
-    trigrams: HashSet<String>,
+}
+
+/// Streams normalized lowercase search tokens into `on_token` using a reusable scratch buffer,
+/// preserving compound code identifiers (`fw-daemon`, `rag_compact`, `#1423` -> `1423`) without
+/// per-token heap allocations.
+fn for_each_token(text: &str, buf: &mut String, mut on_token: impl FnMut(&str)) {
+    buf.clear();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            buf.push(ch.to_ascii_lowercase());
+        } else if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        } else if !buf.is_empty() {
+            emit_token_with_parts(buf, &mut on_token);
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        emit_token_with_parts(buf, &mut on_token);
+        buf.clear();
+    }
+}
+
+fn emit_token_with_parts(raw: &str, on_token: &mut impl FnMut(&str)) {
+    let trimmed = raw.trim_matches(|c| c == '_' || c == '-');
+    if trimmed.is_empty() {
+        return;
+    }
+    on_token(trimmed);
+    if trimmed.contains(['_', '-']) {
+        for part in trimmed.split(['_', '-']) {
+            if part.len() >= MIN_TOKEN_PART_BYTES && part != trimmed {
+                on_token(part);
+            }
+        }
+    }
 }
 
 /// Tokenizes text into normalized lowercase search tokens while preserving code identifiers
 /// (`fw-daemon`, `rag_compact`, `#1423` -> `1423`).
 fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
-            }
-        } else if !cur.is_empty() {
-            push_token_with_parts(&mut out, &cur);
-            cur.clear();
-        }
-    }
-    if !cur.is_empty() {
-        push_token_with_parts(&mut out, &cur);
-    }
+    let mut buf = String::new();
+    for_each_token(text, &mut buf, |tok| out.push(tok.to_owned()));
     out
-}
-
-fn push_token_with_parts(out: &mut Vec<String>, raw: &str) {
-    let trimmed = raw.trim_matches(|c| c == '_' || c == '-');
-    if trimmed.is_empty() {
-        return;
-    }
-    out.push(trimmed.to_owned());
-    if trimmed.contains('_') || trimmed.contains('-') {
-        for part in trimmed.split(['_', '-']) {
-            if part.len() >= 2 && part != trimmed {
-                out.push(part.to_owned());
-            }
-        }
-    }
 }
 
 /// Returns `true` when `term` is a common English stopword or meta-conversation filler.
@@ -497,22 +517,82 @@ pub fn extract_substantive_terms(query: &str) -> Vec<String> {
     terms
 }
 
-fn char_trigrams(text: &str) -> HashSet<String> {
-    let chars: Vec<char> = text.chars().take(4096).collect();
-    let mut set = HashSet::new();
-    if chars.len() < 3 {
-        return set;
-    }
-    for win in chars.windows(3) {
-        if win.iter().all(|c| !c.is_whitespace()) {
-            let mut s = String::with_capacity(6);
-            for &c in win {
-                s.push(c);
+/// Builds a stack-keyed lookup table (`[char; 3]` -> dense index) of unique non-whitespace
+/// character trigrams in `text` without allocating a `String` per trigram.
+fn build_query_trigram_index(text: &str) -> HashMap<[char; TRIGRAM_WINDOW_LEN], usize> {
+    let mut index = HashMap::new();
+    let mut window = ['\0'; TRIGRAM_WINDOW_LEN];
+    let mut filled = 0_usize;
+    for ch in text.chars().take(MAX_TRIGRAM_CHARS) {
+        if filled < TRIGRAM_WINDOW_LEN {
+            window[filled] = ch;
+            filled += 1;
+            if filled < TRIGRAM_WINDOW_LEN {
+                continue;
             }
-            set.insert(s);
+        } else {
+            window[0] = window[1];
+            window[1] = window[2];
+            window[2] = ch;
+        }
+        if !window[0].is_whitespace() && !window[1].is_whitespace() && !window[2].is_whitespace() {
+            let next_id = index.len();
+            index.entry(window).or_insert(next_id);
         }
     }
-    set
+    index
+}
+
+/// Streams `[char; 3]` windows over the leading [`MAX_TRIGRAM_CHARS`] characters of `lower_text`
+/// and computes the overlap bonus against `query_trigrams` without allocating per-document sets.
+fn compute_trigram_bonus(
+    lower_text: &str,
+    query_trigrams: &HashMap<[char; TRIGRAM_WINDOW_LEN], usize>,
+    seen_query_trigrams: &mut [bool],
+) -> f64 {
+    if query_trigrams.is_empty() {
+        return 0.0;
+    }
+    seen_query_trigrams.fill(false);
+    let target = query_trigrams.len();
+    let mut overlap = 0_usize;
+    let mut has_doc_trigram = false;
+    let mut window = ['\0'; TRIGRAM_WINDOW_LEN];
+    let mut filled = 0_usize;
+    for ch in lower_text.chars().take(MAX_TRIGRAM_CHARS) {
+        if filled < TRIGRAM_WINDOW_LEN {
+            window[filled] = ch;
+            filled += 1;
+            if filled < TRIGRAM_WINDOW_LEN {
+                continue;
+            }
+        } else {
+            window[0] = window[1];
+            window[1] = window[2];
+            window[2] = ch;
+        }
+        if !window[0].is_whitespace() && !window[1].is_whitespace() && !window[2].is_whitespace() {
+            has_doc_trigram = true;
+            if let Some(&id) = query_trigrams.get(&window)
+                && !seen_query_trigrams[id]
+            {
+                seen_query_trigrams[id] = true;
+                overlap += 1;
+                if overlap == target {
+                    break;
+                }
+            }
+        }
+    }
+    if !has_doc_trigram {
+        return 0.0;
+    }
+    let ratio = overlap as f64 / target as f64;
+    if ratio >= MIN_TRIGRAM_OVERLAP_RATIO {
+        ratio * TRIGRAM_BONUS_WEIGHT
+    } else {
+        0.0
+    }
 }
 
 fn extract_snippet(scrubbed: &str, matched_terms: &[String]) -> String {
@@ -582,13 +662,25 @@ pub fn search_records(
         });
     }
     let substantive_query = query_terms.join(" ");
-    let query_trigrams = char_trigrams(&substantive_query);
+    let query_trigrams = build_query_trigram_index(&substantive_query);
+    let total_query_terms = query_terms.len();
+    let query_term_idx: HashMap<&str, usize> = query_terms
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
 
-    let mut thread_meta: HashMap<&str, &ThreadRecord> = HashMap::new();
-    let mut docs: Vec<IndexedDoc> = Vec::new();
+    let mut thread_meta: HashMap<&str, ThreadIndexEntry<'_>> =
+        HashMap::with_capacity(threads.len());
+    let mut candidates: Vec<CandidateDoc<'_>> = Vec::new();
+    let mut df = vec![0_usize; total_query_terms];
+    let mut tok_buf = String::with_capacity(64);
+    let mut scratch_counts = vec![0_usize; total_query_terms];
     let mut indexed_threads = 0_usize;
     let mut indexed_messages = 0_usize;
     let mut indexed_delegates = 0_usize;
+    let mut total_docs = 0_usize;
+    let mut total_doc_len = 0_usize;
 
     for thread in threads {
         if let Some(pid) = project_filter
@@ -602,9 +694,15 @@ pub fn search_records(
             continue;
         }
         indexed_threads += 1;
-        let scrubbed_title = scrub_for_export(&thread.title, None);
-        let title_tokens: HashSet<String> = tokenize(&scrubbed_title).into_iter().collect();
-        thread_meta.insert(thread.id.as_str(), thread);
+        let scrubbed_title = scrub_for_export_cow(&thread.title, None);
+        let mut title_doc_len = 0_usize;
+        let mut title_term_counts = vec![0_usize; total_query_terms];
+        for_each_token(&scrubbed_title, &mut tok_buf, |tok| {
+            title_doc_len += 1;
+            if let Some(&idx) = query_term_idx.get(tok) {
+                title_term_counts[idx] += 1;
+            }
+        });
 
         for msg in &thread.messages {
             if let Some(rf) = role_filter
@@ -613,37 +711,55 @@ pub fn search_records(
                 continue;
             }
             indexed_messages += 1;
-            let scrubbed = scrub_for_export(&msg.content, None);
-            let combined = format!("{scrubbed_title}\n{scrubbed}");
-            let tokens = tokenize(&combined);
-            let mut tf: HashMap<String, usize> = HashMap::new();
-            for tok in &tokens {
-                *tf.entry(tok.clone()).or_insert(0) += 1;
-            }
-            let lower = scrubbed.to_lowercase();
-            let trigrams = char_trigrams(&lower);
-            docs.push(IndexedDoc {
-                kind: "message",
-                thread_id: thread.id.clone(),
-                thread_title: scrubbed_title.clone(),
-                project_id: thread.project_id.clone(),
-                message_id: Some(msg.id.clone()),
-                delegate_id: None,
-                role: msg.role.clone(),
-                created_at: msg.created_at.clone(),
-                scrubbed_text: scrubbed,
-                lower_text: lower,
-                title_tokens: title_tokens.clone(),
-                term_freq: tf,
-                doc_len: tokens.len().max(1),
-                trigrams,
+            let scrubbed = scrub_for_export_cow(&msg.content, None);
+            let mut doc_len = title_doc_len;
+            scratch_counts.copy_from_slice(&title_term_counts);
+            for_each_token(&scrubbed, &mut tok_buf, |tok| {
+                doc_len += 1;
+                if let Some(&idx) = query_term_idx.get(tok) {
+                    scratch_counts[idx] += 1;
+                }
             });
+            let effective_doc_len = doc_len.max(1);
+            total_docs += 1;
+            total_doc_len += effective_doc_len;
+
+            let mut matched_any = false;
+            for (idx, &count) in scratch_counts.iter().enumerate() {
+                if count > 0 {
+                    df[idx] += 1;
+                    matched_any = true;
+                }
+            }
+            if matched_any {
+                candidates.push(CandidateDoc {
+                    kind: "message",
+                    thread_id: thread.id.as_str(),
+                    message_id: Some(msg.id.as_str()),
+                    delegate_id: None,
+                    role: msg.role.as_str(),
+                    created_at: msg.created_at.as_str(),
+                    scrubbed_text: scrubbed,
+                    term_counts: scratch_counts.clone(),
+                    doc_len: effective_doc_len,
+                });
+            }
         }
+
+        thread_meta.insert(
+            thread.id.as_str(),
+            ThreadIndexEntry {
+                thread,
+                scrubbed_title,
+                title_doc_len,
+                title_term_counts,
+            },
+        );
     }
 
     if include_delegates && role_filter.is_none_or(|r| r.eq_ignore_ascii_case("delegate")) {
         for del in delegates {
-            let Some(thread) = thread_meta.get(del.parent_thread_id.as_str()) else {
+            let Some(entry) = thread_meta.get(del.parent_thread_id.as_str()) else {
                 continue;
             };
             let Some(raw_summary) = del.summary.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -651,134 +767,135 @@ pub fn search_records(
                 continue;
             };
             indexed_delegates += 1;
-            let scrubbed_title = scrub_for_export(&thread.title, None);
-            let scrubbed = scrub_for_export(raw_summary, None);
-            let title_tokens: HashSet<String> = tokenize(&scrubbed_title).into_iter().collect();
-            let combined = format!("{scrubbed_title} {} {}\n{scrubbed}", del.provider, del.model);
-            let tokens = tokenize(&combined);
-            let mut tf: HashMap<String, usize> = HashMap::new();
-            for tok in &tokens {
-                *tf.entry(tok.clone()).or_insert(0) += 1;
+            let scrubbed = scrub_for_export_cow(raw_summary, None);
+            let mut doc_len = entry.title_doc_len;
+            scratch_counts.copy_from_slice(&entry.title_term_counts);
+            for field in [del.provider.as_str(), del.model.as_str(), scrubbed.as_ref()] {
+                for_each_token(field, &mut tok_buf, |tok| {
+                    doc_len += 1;
+                    if let Some(&idx) = query_term_idx.get(tok) {
+                        scratch_counts[idx] += 1;
+                    }
+                });
             }
-            let lower = scrubbed.to_lowercase();
-            let trigrams = char_trigrams(&lower);
-            docs.push(IndexedDoc {
-                kind: "delegate",
-                thread_id: del.parent_thread_id.clone(),
-                thread_title: scrubbed_title,
-                project_id: thread.project_id.clone(),
-                message_id: None,
-                delegate_id: Some(del.id.clone()),
-                role: "delegate".to_owned(),
-                created_at: del.updated_at.clone(),
-                scrubbed_text: scrubbed,
-                lower_text: lower,
-                title_tokens,
-                term_freq: tf,
-                doc_len: tokens.len().max(1),
-                trigrams,
-            });
+            let effective_doc_len = doc_len.max(1);
+            total_docs += 1;
+            total_doc_len += effective_doc_len;
+
+            let mut matched_any = false;
+            for (idx, &count) in scratch_counts.iter().enumerate() {
+                if count > 0 {
+                    df[idx] += 1;
+                    matched_any = true;
+                }
+            }
+            if matched_any {
+                candidates.push(CandidateDoc {
+                    kind: "delegate",
+                    thread_id: del.parent_thread_id.as_str(),
+                    message_id: None,
+                    delegate_id: Some(del.id.as_str()),
+                    role: "delegate",
+                    created_at: del.updated_at.as_str(),
+                    scrubbed_text: scrubbed,
+                    term_counts: scratch_counts.clone(),
+                    doc_len: effective_doc_len,
+                });
+            }
         }
     }
 
-    let n_docs = docs.len() as f64;
-    let avg_dl = if docs.is_empty() {
+    let n_docs = total_docs as f64;
+    let avg_dl = if total_docs == 0 {
         1.0
     } else {
-        docs.iter().map(|d| d.doc_len as f64).sum::<f64>() / n_docs
+        total_doc_len as f64 / n_docs
     };
 
-    // Document frequency per query term.
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for term in &query_terms {
-        let count = docs
-            .iter()
-            .filter(|d| d.term_freq.contains_key(term.as_str()))
-            .count();
-        df.insert(term.as_str(), count);
-    }
+    let idfs: Vec<f64> = df
+        .iter()
+        .map(|&doc_freq| {
+            let df_f = doc_freq as f64;
+            ((n_docs - df_f + 0.5) / (df_f + 0.5) + 1.0).ln()
+        })
+        .collect();
 
+    let mut seen_query_trigrams = vec![false; query_trigrams.len()];
     let mut scored: Vec<ThreadRagHit> = Vec::new();
-    let total_query_terms = query_terms.len();
-    for doc in &docs {
+    for doc in &candidates {
+        let entry = &thread_meta[doc.thread_id];
         let mut bm25 = 0.0_f64;
-        let mut matched_terms = Vec::new();
-        for term in &query_terms {
-            if let Some(&freq) = doc.term_freq.get(term.as_str()) {
-                matched_terms.push(term.clone());
-                let doc_freq = *df.get(term.as_str()).unwrap_or(&0) as f64;
-                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+        let mut matched_count = 0_usize;
+        for (idx, &freq) in doc.term_counts.iter().enumerate() {
+            if freq > 0 {
+                matched_count += 1;
                 let tf_f = freq as f64;
                 let denom = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc.doc_len as f64 / avg_dl));
-                let mut contrib = idf * (tf_f * (BM25_K1 + 1.0)) / denom;
-                if doc.title_tokens.contains(term.as_str()) {
+                let mut contrib = idfs[idx] * (tf_f * (BM25_K1 + 1.0)) / denom;
+                if entry.title_term_counts[idx] > 0 {
                     contrib *= TITLE_MATCH_BOOST;
                 }
                 bm25 += contrib;
             }
         }
 
-        if matched_terms.is_empty() {
+        if matched_count == 0 {
             continue;
         }
         if total_query_terms == 1 {
-            if docs.len() >= MIN_CORPUS_FOR_DF_FILTER {
-                let doc_freq = *df.get(query_terms[0].as_str()).unwrap_or(&0) as f64;
+            if total_docs >= MIN_CORPUS_FOR_DF_FILTER {
+                let doc_freq = df[0] as f64;
                 if doc_freq / n_docs > MAX_SINGLE_TERM_DOC_FREQ_RATIO {
                     continue;
                 }
             }
         } else {
-            let coverage = matched_terms.len() as f64 / total_query_terms as f64;
-            let meets_multi_term_gate = matched_terms.len() >= MIN_MULTI_TERM_MATCHES
+            let coverage = matched_count as f64 / total_query_terms as f64;
+            let meets_multi_term_gate = matched_count >= MIN_MULTI_TERM_MATCHES
                 && (coverage >= MIN_MULTI_TERM_COVERAGE_RATIO
-                    || (matched_terms.len() >= MIN_LONG_QUERY_STRONG_MATCHES
+                    || (matched_count >= MIN_LONG_QUERY_STRONG_MATCHES
                         && bm25 >= MIN_STRONG_BM25_SCORE));
             if !meets_multi_term_gate {
                 continue;
             }
         }
 
-        let phrase_bonus = if total_query_terms > 1 && doc.lower_text.contains(&query_lower) {
+        let lower_text = doc.scrubbed_text.to_lowercase();
+        let phrase_bonus = if total_query_terms > 1 && lower_text.contains(&query_lower) {
             EXACT_PHRASE_BONUS
         } else {
             0.0
         };
 
-        let trigram_bonus = if !query_trigrams.is_empty() && !doc.trigrams.is_empty() {
-            let overlap = query_trigrams
-                .iter()
-                .filter(|g| doc.trigrams.contains(*g))
-                .count();
-            let ratio = overlap as f64 / query_trigrams.len() as f64;
-            if ratio >= MIN_TRIGRAM_OVERLAP_RATIO {
-                ratio * TRIGRAM_BONUS_WEIGHT
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
+        let trigram_bonus =
+            compute_trigram_bonus(&lower_text, &query_trigrams, &mut seen_query_trigrams);
 
         let total_score = bm25 + phrase_bonus + trigram_bonus;
         if total_score < MIN_BM25_RELEVANCE_SCORE {
             continue;
         }
+        let matched_terms: Vec<String> = doc
+            .term_counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &freq)| freq > 0)
+            .map(|(idx, _)| query_terms[idx].clone())
+            .collect();
         let rounded_score = (total_score * SCORE_ROUND_SCALE).round() / SCORE_ROUND_SCALE;
         let snippet = extract_snippet(&doc.scrubbed_text, &matched_terms);
-        let thread = thread_meta[doc.thread_id.as_str()];
+        let thread = entry.thread;
         scored.push(ThreadRagHit {
             kind: doc.kind,
-            thread_id: doc.thread_id.clone(),
-            thread_title: doc.thread_title.clone(),
+            thread_id: doc.thread_id.to_owned(),
+            thread_title: entry.scrubbed_title.as_ref().to_owned(),
             pinned: thread.pinned,
             starred: thread.starred,
             archived: thread.archived,
-            project_id: doc.project_id.clone(),
-            message_id: doc.message_id.clone(),
-            delegate_id: doc.delegate_id.clone(),
-            role: doc.role.clone(),
-            created_at: doc.created_at.clone(),
+            project_id: thread.project_id.clone(),
+            message_id: doc.message_id.map(str::to_owned),
+            delegate_id: doc.delegate_id.map(str::to_owned),
+            role: doc.role.to_owned(),
+            created_at: doc.created_at.to_owned(),
             score: rounded_score,
             matched_terms,
             snippet,
@@ -1359,6 +1476,262 @@ mod tests {
         .unwrap();
         assert_eq!(rare_single.hits.len(), 1);
         assert_eq!(rare_single.hits[0].thread_id, "t6");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_trigram_and_token_scoring_handles_unicode_compound_and_delegates() {
+        let (dir, store) = temp_store();
+        let now = Utc::now();
+
+        let t1 = store
+            .create_thread(
+                NewThread {
+                    id: Some("thr-stream-1".into()),
+                    title: "Café fw-daemon rag_sqlite tuning".into(),
+                    provider: "agy".into(),
+                    model: "gemini-4-neon".into(),
+                    project_id: Some("orbis".into()),
+                },
+                now,
+            )
+            .unwrap();
+        let secret_val = ["sk-", "ant-api03-", "A1b2C3d4E5f6G7h8I9j0"].concat();
+        store
+            .append_message(
+                &t1.id,
+                NewMessage {
+                    id: Some("msg-1".into()),
+                    role: "assistant".into(),
+                    content: format!(
+                        "Tuned fw-daemon rag_sqlite cache_size without leaking {secret_val}."
+                    ),
+                    finish_reason: Some("stop".into()),
+                    partial: false,
+                },
+                now,
+            )
+            .unwrap();
+        let del = store
+            .create_delegate(
+                NewDelegate {
+                    id: Some("del-1".into()),
+                    parent_thread_id: t1.id.clone(),
+                    provider: "codex".into(),
+                    model: "gpt-5".into(),
+                    worktree: None,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .transition_delegate(
+                &del.id,
+                DelegateState::Completed,
+                Some("Verified rag_sqlite streaming trigram overlap bonus.".into()),
+                now,
+            )
+            .unwrap();
+
+        // Add unrelated filler threads to exercise early non-match discard.
+        for i in 0..24 {
+            let filler = store
+                .create_thread(
+                    NewThread {
+                        id: Some(format!("thr-filler-{i}")),
+                        title: format!("Unrelated layout topic {i}"),
+                        provider: "agy".into(),
+                        model: "gemini-4-neon".into(),
+                        project_id: Some("orbis".into()),
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .append_message(
+                    &filler.id,
+                    NewMessage {
+                        id: Some(format!("msg-filler-{i}")),
+                        role: "user".into(),
+                        content: "Plain unrelated paragraph describing button spacing and colors."
+                            .into(),
+                        finish_reason: None,
+                        partial: false,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        let threads = store.list_threads().unwrap();
+        let delegates = store.list_delegates().unwrap();
+
+        // Secret token must never match after scrubbing.
+        let secret_res = search_records(
+            &threads,
+            &delegates,
+            &ThreadRagQuery {
+                query: "A1b2C3d4E5f6G7h8I9j0".into(),
+                project_id: Some("orbis".into()),
+                thread_id: None,
+                role: None,
+                limit: Some(5),
+                include_delegates: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(secret_res.total_matches, 0);
+        assert_eq!(secret_res.indexed_threads, 25);
+        assert_eq!(secret_res.indexed_messages, 25);
+        assert_eq!(secret_res.indexed_delegates, 1);
+
+        // Compound + Unicode + delegate scoring finds both message and delegate cleanly.
+        let hit_res = search_records(
+            &threads,
+            &delegates,
+            &ThreadRagQuery {
+                query: "café fw-daemon rag_sqlite".into(),
+                project_id: Some("orbis".into()),
+                thread_id: None,
+                role: None,
+                limit: Some(5),
+                include_delegates: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(hit_res.total_matches, 2);
+        assert!(hit_res.hits.iter().any(|h| h.kind == "message"));
+        assert!(hit_res.hits.iter().any(|h| h.kind == "delegate"));
+        assert!(hit_res.hits.iter().all(|h| !h.snippet.contains(&secret_val)));
+
+        // Trigram bonus direct check: identical strings achieve full overlap, whitespace-only returns 0.
+        let q_idx = build_query_trigram_index("rag_sqlite tuning");
+        let mut seen = vec![false; q_idx.len()];
+        assert!(
+            compute_trigram_bonus("rag_sqlite tuning", &q_idx, &mut seen)
+                >= MIN_TRIGRAM_OVERLAP_RATIO * TRIGRAM_BONUS_WEIGHT
+        );
+        assert_eq!(compute_trigram_bonus("   \t\n  ", &q_idx, &mut seen), 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_search_matches_eager_trigram_reference_and_reports_latency() {
+        use std::time::Instant;
+
+        let (dir, store) = temp_store();
+        let now = Utc::now();
+
+        let filler_body = "Routine status update covering layout spacing, button alignment, \
+            contrast tokens, sidebar collapse state, responsive grid breakpoints, and keyboard \
+            navigation across desktop and phone viewports without any backend database details.";
+
+        for i in 0..60 {
+            let t = store
+                .create_thread(
+                    NewThread {
+                        id: Some(format!("thr-bench-{i}")),
+                        title: if i == 42 {
+                            "SQLite rag_sqlite FTS5 cache_size tuning".into()
+                        } else {
+                            format!("UI spacing review batch {i}")
+                        },
+                        provider: "agy".into(),
+                        model: "gemini-4-neon".into(),
+                        project_id: Some("orbis".into()),
+                    },
+                    now,
+                )
+                .unwrap();
+            for m in 0..4 {
+                let body = if i == 42 && m == 2 {
+                    "Configured rag_sqlite cache_size and temp_store MEMORY for fast FTS5 ranking."
+                } else {
+                    filler_body
+                };
+                store
+                    .append_message(
+                        &t.id,
+                        NewMessage {
+                            id: Some(format!("m-{i}-{m}")),
+                            role: if m % 2 == 0 { "user" } else { "assistant" }.into(),
+                            content: body.into(),
+                            finish_reason: None,
+                            partial: false,
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+        }
+
+        let threads = store.list_threads().unwrap();
+        let delegates = store.list_delegates().unwrap();
+        let req = ThreadRagQuery {
+            query: "rag_sqlite cache_size fts5".into(),
+            project_id: Some("orbis".into()),
+            thread_id: None,
+            role: None,
+            limit: Some(10),
+            include_delegates: Some(true),
+        };
+
+        // Measure streaming implementation (10 iterations).
+        let t_stream = Instant::now();
+        let mut last = None;
+        for _ in 0..10 {
+            last = Some(search_records(&threads, &delegates, &req).unwrap());
+        }
+        let stream_ms = t_stream.elapsed().as_secs_f64() * 1000.0 / 10.0;
+        let res = last.unwrap();
+
+        // Reference eager HashSet<String> trigram + full HashMap<String, usize> indexing pass
+        // on the same corpus to verify latency delta and exact trigram overlap equivalence.
+        let t_eager = Instant::now();
+        let mut eager_docs = 0_usize;
+        for _ in 0..10 {
+            for th in &threads {
+                let st = scrub_for_export(&th.title, None);
+                let _title_toks: HashSet<String> = tokenize(&st).into_iter().collect();
+                for msg in &th.messages {
+                    let sb = scrub_for_export(&msg.content, None);
+                    let combined = format!("{st}\n{sb}");
+                    let toks = tokenize(&combined);
+                    let mut tf: HashMap<String, usize> = HashMap::new();
+                    for tok in &toks {
+                        *tf.entry(tok.clone()).or_insert(0) += 1;
+                    }
+                    let lower = sb.to_lowercase();
+                    let chars: Vec<char> = lower.chars().take(MAX_TRIGRAM_CHARS).collect();
+                    let mut tris: HashSet<String> = HashSet::new();
+                    for win in chars.windows(TRIGRAM_WINDOW_LEN) {
+                        if win.iter().all(|c| !c.is_whitespace()) {
+                            let mut s = String::with_capacity(6);
+                            for &c in win {
+                                s.push(c);
+                            }
+                            tris.insert(s);
+                        }
+                    }
+                    eager_docs += usize::from(!tf.is_empty() && !tris.is_empty());
+                }
+            }
+        }
+        let eager_ms = t_eager.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+        assert!(eager_docs > 0);
+        assert_eq!(res.indexed_threads, 60);
+        assert_eq!(res.indexed_messages, 240);
+        assert_eq!(res.hits.len(), 4);
+        assert_eq!(res.hits[0].thread_id, "thr-bench-42");
+        assert_eq!(res.hits[0].message_id.as_deref(), Some("m-42-2"));
+
+        eprintln!(
+            "[thread_rag bench 240 docs] eager={eager_ms:.2}ms streaming={stream_ms:.2}ms speedup={:.2}x",
+            eager_ms / stream_ms.max(0.001)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

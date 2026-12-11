@@ -275,7 +275,7 @@ fn apply_regex<'a>(out: &mut Cow<'a, str>, re: &Regex, replacement: &str) {
     }
 }
 
-pub fn scrub_for_export(text: &str, home: Option<&str>) -> String {
+pub fn scrub_for_export_cow<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, str> {
     let sig = scan_signals(text.as_bytes());
     let mut out = Cow::Borrowed(text);
     for (gate, rule, replacement) in RULES.iter() {
@@ -307,7 +307,11 @@ pub fn scrub_for_export(text: &str, home: Option<&str>) -> String {
     if may_match_unix_home(&out, sig) {
         apply_regex(&mut out, &UNIX_HOME, "$1$2~");
     }
-    out.into_owned()
+    out
+}
+
+pub fn scrub_for_export(text: &str, home: Option<&str>) -> String {
+    scrub_for_export_cow(text, home).into_owned()
 }
 
 #[cfg(test)]
@@ -444,5 +448,16 @@ mod tests {
                 "mismatch (no home) for {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn scrub_for_export_cow_borrows_clean_and_allocates_dirty() {
+        let clean = "rust daemon streaming bm25 search across 4096 tokens";
+        assert!(matches!(scrub_for_export_cow(clean, None), Cow::Borrowed(s) if s == clean));
+
+        let dirty = ["Bearer ", "Opaq9ue7Val5ue3X"].concat();
+        let scrubbed = scrub_for_export_cow(&dirty, None);
+        assert!(matches!(scrubbed, Cow::Owned(_)));
+        assert_eq!(scrubbed.as_ref(), scrub_for_export(&dirty, None));
     }
 }
