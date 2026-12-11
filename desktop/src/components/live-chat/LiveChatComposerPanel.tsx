@@ -1,3 +1,4 @@
+import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
 import { useId, useRef, type ChangeEvent, type KeyboardEvent } from "react";
 import "./live-chat.css";
 import { RagTraceCard } from "../rag-trace";
@@ -142,6 +143,8 @@ export function LiveChatComposerView({
     e.target.value = "";
   }
 
+  const output = useReplyDisclosure(state.threadId, state.messages.filter(m => m.role === "assistant"));
+
   return (
     <section className="lc-panel" aria-label="Live thread chat and prompt composer">
       <div className="lc-context-bar" role="region" aria-label="Thread context meter">
@@ -164,6 +167,7 @@ export function LiveChatComposerView({
           </div>
         </div>
         <div className="lc-context-actions">
+          {output.toolbar}
           <button
             type="button"
             className="lc-btn"
@@ -193,6 +197,7 @@ export function LiveChatComposerView({
             <MessageItem
               key={msg.id}
               message={msg}
+              disclosure={output.props(msg.id)}
               onToggleCard={(cardId) => dispatch({ type: "TOGGLE_TOOL_CARD", messageId: msg.id, cardId })}
               onApprove={msg.streaming && onApproveTool ? (cardId) => onApproveTool(msg.id, cardId) : undefined}
               onReject={msg.streaming && onRejectTool ? (cardId) => onRejectTool(msg.id, cardId) : undefined}
@@ -494,6 +499,7 @@ export function LiveChatComposerView({
 
 interface MessageItemProps {
   message: ChatMessage;
+  disclosure: ReplyToggle;
   onToggleCard: (cardId: string) => void;
   onApprove?: (cardId: string) => void;
   onReject?: (cardId: string) => void;
@@ -501,7 +507,7 @@ interface MessageItemProps {
   pendingToolIds?: ReadonlySet<string>;
 }
 
-function MessageItem({ message, onToggleCard, onApprove, onReject, pendingToolIds, onRestore }: MessageItemProps) {
+function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, pendingToolIds, onRestore }: MessageItemProps) {
   const roleLabel =
     message.role === "user" ? "You" : message.role === "assistant" ? "Agent" : "System";
 
@@ -512,9 +518,12 @@ function MessageItem({ message, onToggleCard, onApprove, onReject, pendingToolId
         {message.streaming && <span className="lc-streaming-pill">Streaming</span>}
       </div>
 
-      {message.ragTrace && <RagTraceCard trace={message.ragTrace} />}
-
-      {message.text && <p className="lc-msg-body">{message.text}</p>}
+      {message.role === "assistant" ? (
+        <ReplyDisclosure {...disclosure} text={message.text}>
+          {message.ragTrace && <RagTraceCard trace={message.ragTrace} />}
+          {message.text && <p className="lc-msg-body">{message.text}</p>}
+        </ReplyDisclosure>
+      ) : message.text && <p className="lc-msg-body">{message.text}</p>}
 
       {message.attachments && message.attachments.length > 0 && (
         <div className="lc-chips" aria-label="Message attachments">

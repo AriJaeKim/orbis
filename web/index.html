@@ -19637,6 +19637,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <span class="orch-subtitle" id="orchStatus" role="status">Workspace · Local Host</span>
         </div>
       </div>
+      <button type="button" class="reply-toggle" id="orchToggleAll" aria-controls="orchStream" hidden>Collapse all</button>
       <div class="orch-top-actions">
         <button type="button" class="mini-btn orch-devices-btn" id="orchDevicesBtn" aria-label="Open Devices monitor" title="Monitor Devices">
           <svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -33853,6 +33854,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       row.className = "orch-entry";
       row.dataset.kind = kind;
       row.dataset.rawMessage = String(message || "");
+      if (kind === "assistant") row.dataset.replyId = meta?.message_id ?? "";
       const heading = document.createElement("strong");
       heading.textContent = label;
       let activityEl = null;
@@ -34329,6 +34331,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const stillOnOrigin = !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
           if (stillOnOrigin) {
             addEntry("assistant", label, result.reply, {
+              message_id: result.message_id,
               provider: provName,
               model: modName,
               latency_ms: result.latency_ms,
@@ -54910,6 +54913,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const bodyDiv = document.createElement("div");
         bodyDiv.className = "fw-md";
         const txt = String(m.content || m.text || "");
+        entry.dataset.replyThread = th.thread_id || th.id || "";
+        entry.dataset.replyId = m.id ?? m.message_id ?? "";
+        entry.dataset.rawMessage = txt;
+        entry.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
         if (typeof window.renderFwMarkdown === "function") {
           try {
             bodyDiv.innerHTML = window.renderFwMarkdown(txt);
@@ -67078,6 +67085,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         } else {
           body.textContent = summaryText;
         }
+        row.dataset.streaming = String(rSt === "pending" || rSt === "running");
+        row.dataset.replyId = run.id ?? run.run_number ?? "";
+        row.dataset.rawMessage = summaryText;
         row.append(heading, body);
         targetStream.appendChild(row);
       });
@@ -67155,6 +67165,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       aBody.className = "fw-md";
       if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(aBody, outText);
       else aBody.textContent = outText;
+      aRow.dataset.streaming = String(stInfo.bucket === "in_progress");
+      aRow.dataset.rawMessage = outText;
       aRow.append(aHead, aBody);
       const parentTid = String(sub.parent_thread_id || "").trim();
       if (parentTid) {
@@ -67488,6 +67500,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       seen.add(key);
       out.push({
         id: "",
+        outputId: key,
         kind: "collab",
         title: heading,
         status: "ok",
@@ -67587,9 +67600,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       orchHead.textContent = "Orchestrator Outputs (" + orchItems.length + ")";
       box.appendChild(orchHead);
       orchItems.forEach((it) => {
-        const row = document.createElement("button");
-        row.type = "button";
-        row.style.cssText = "display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.4;cursor:" + (it.id ? "pointer" : "default") + ";";
+        const item = document.createElement("article");
+        item.className = "orch-feed-output";
+        item.dataset.replyThread = "main-feed";
+        item.dataset.replyId = JSON.stringify([it.kind, it.id || it.outputId, it.ts]);
+        item.dataset.streaming = String(isRunningStatus(it.status));
+        const row = document.createElement(it.id ? "button" : "div");
+        if (it.id) row.type = "button";
+        row.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.4;cursor:" + (it.id ? "pointer" : "default") + ";";
         const topLine = document.createElement("div");
         topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
         const dot = document.createElement("span");
@@ -67606,6 +67624,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         topLine.append(dot, titleSpan, metaSpan);
         const bodyLine = document.createElement("div");
         bodyLine.style.cssText = "color:var(--muted,#cbd5e1);font-size:12px;white-space:pre-wrap;word-break:break-word;";
+        bodyLine.className = "orch-feed-body";
         bodyLine.textContent = it.text;
         row.append(topLine, bodyLine);
         if (it.id) {
@@ -67617,7 +67636,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
             }
           });
         }
-        box.appendChild(row);
+        item.appendChild(row);
+        box.appendChild(item);
       });
     }
 
@@ -67713,6 +67733,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
             const rText = String(aThr.reply || aThr.error || ("Status: " + (aThr.status || "running")));
             if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(rBody, rText);
             else rBody.textContent = rText;
+            rRow.dataset.streaming = String(!aThr.reply && !aThr.error);
+            rRow.dataset.rawMessage = rText;
             rRow.append(rHead, rBody);
             tsDirect.appendChild(rRow);
             tsDirect.scrollTop = tsDirect.scrollHeight;
@@ -67763,6 +67785,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           } else {
             body.textContent = content;
           }
+          row.dataset.replyThread = tid;
+          row.dataset.replyId = m.id ?? m.message_id ?? "";
+          row.dataset.rawMessage = content;
+          row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
           const msgRag = kind === "assistant"
             ? (m.rag_trace || (m.metadata && (m.metadata.rag_trace || m.metadata.rag)) || m.rag || null)
             : null;
@@ -67854,6 +67880,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
             body.className = "fw-md";
             if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, m.content);
             else body.textContent = m.content;
+            row.dataset.replyThread = tid;
+            row.dataset.replyId = m.id ?? m.message_id ?? "";
+            row.dataset.rawMessage = m.content;
+            row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
             const localRag = kind === "assistant" && m.rag_trace && typeof window.fwCreateRagTraceCard === "function"
               ? window.fwCreateRagTraceCard(m.rag_trace)
               : null;
@@ -91823,5 +91853,148 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   -webkit-backdrop-filter: var(--u-surface-blur) !important;
 }
 </style>
+<style>
+.reply-toggle {
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--line, currentColor);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.3rem 0.65rem;
+  cursor: pointer;
+  white-space: nowrap;
+  width: fit-content;
+}
+.reply-toggle:hover:enabled { border-color: currentColor; }
+.reply-toggle:disabled { cursor: default; opacity: 0.65; }
+.reply-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.reply-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+.reply-preview > span { overflow: hidden; text-overflow: ellipsis; }
+.reply-preview > small { flex: none; opacity: 0.8; }
+@media (max-width: 640px) {
+  .reply-toggle { min-height: 2.25rem; }
+  #orchPage .orch-top { flex-wrap: wrap !important; }
+}
+
+#orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }
+#orchStream .orch-feed-output { display: flex; flex-wrap: wrap; align-items: start; min-width: 0; }
+#orchStream .orch-feed-output > .reply-preview { flex-basis: 100%; }
+#orchStream .reply-preview[hidden], #orchStream .fw-md[hidden],
+#orchToggleAll[hidden] { display: none !important; }
+</style>
+<script id="orchReplyDisclosure">
+(() => {
+  const ORCH_COLLAPSE_PREVIEW_CHARS = 120;
+  const stream = document.getElementById("orchStream");
+  const toolbar = document.getElementById("orchToggleAll");
+  const collapsed = new Set();
+  const controls = new WeakMap();
+  let nextBodyId = 0;
+  let replies = [];
+
+  function syncToolbar() {
+    const ready = replies.filter(reply => !reply.button.disabled);
+    toolbar.hidden = !replies.length;
+    toolbar.disabled = !ready.length;
+    toolbar.textContent = ready.length && ready.every(reply => reply.body.hidden)
+      ? "Expand all" : "Collapse all";
+  }
+
+  function createControl(row, body, index) {
+    const thread = row.dataset.replyThread || window.__fwActiveChatThreadId || "";
+    const key = JSON.stringify([thread, row.dataset.replyId || index]);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "reply-toggle";
+    body.id = body.id || "orch-reply-" + (++nextBodyId);
+    button.setAttribute("aria-controls", body.id);
+    const preview = document.createElement("div");
+    preview.className = "reply-preview";
+    const snippet = document.createElement("span");
+    const count = document.createElement("small");
+    preview.append(snippet, count);
+    if (row.classList.contains("orch-feed-output")) {
+      // Keep disclosure independent of the existing open-thread action.
+      row.prepend(button);
+      row.append(preview);
+    } else {
+      row.firstElementChild.after(button, preview);
+    }
+
+    function render() {
+      button.disabled = row.dataset.streaming === "true";
+      const hide = !button.disabled && collapsed.has(key);
+      body.hidden = hide;
+      preview.hidden = !hide;
+      button.setAttribute("aria-expanded", String(!hide));
+      button.setAttribute("aria-label", hide ? "Expand reply" : "Collapse reply");
+      button.textContent = hide ? "\u25b8 Expand" : "\u25be Collapse";
+      if (hide) {
+        const text = row.dataset.rawMessage ?? body.textContent;
+        const lines = text.split(/\r\n?|\n/);
+        const first = Array.from(lines.find(line => line.trim())?.trim() || "Reply");
+        snippet.textContent = first.slice(0, ORCH_COLLAPSE_PREVIEW_CHARS).join("") +
+          (first.length > ORCH_COLLAPSE_PREVIEW_CHARS ? "\u2026" : "");
+        count.textContent = lines.length + (lines.length === 1 ? " line" : " lines") +
+          " \u00b7 " + Array.from(text).length + " chars";
+      }
+    }
+    function setCollapsed(hide) {
+      if (button.disabled) return;
+      if (hide) collapsed.add(key);
+      else collapsed.delete(key);
+      render();
+    }
+    button.addEventListener("click", () => {
+      setCollapsed(!body.hidden);
+      syncToolbar();
+    });
+    render();
+    return { button, body, render, setCollapsed };
+  }
+
+  // The main console appends replies, while history and cached threads replace rows.
+  function syncRows() {
+    replies = [];
+    const rows = stream.querySelectorAll(
+      ':scope > .orch-entry[data-kind="assistant"]:not(.fw-subs-card), ' +
+      ':scope > .orch-entry.is-assistant, :scope > #fwMainConsoleLiveFeed > .orch-feed-output'
+    );
+    for (const row of rows) {
+      let control = controls.get(row);
+      if (!control) {
+        const body = row.querySelector(":scope > .fw-md, :scope > * > .orch-feed-body");
+        if (!body) continue;
+        control = createControl(row, body, replies.length);
+        controls.set(row, control);
+      }
+      replies.push(control);
+    }
+    syncToolbar();
+  }
+  toolbar.addEventListener("click", () => {
+    const hide = replies.some(reply => !reply.button.disabled && !reply.body.hidden);
+    replies.forEach(reply => reply.setCollapsed(hide));
+    syncToolbar();
+  });
+  new MutationObserver(records => {
+    const changes = records.filter(record => record.type === "attributes");
+    for (const record of changes) controls.get(record.target)?.render();
+    const rowsChanged = records.some(record =>
+      record.target === stream || record.target.id === "fwMainConsoleLiveFeed"
+    );
+    if (rowsChanged) syncRows();
+    else if (changes.length) syncToolbar();
+  }).observe(stream, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-streaming"] });
+  syncRows();
+})();
+</script>
 </body>
 </html>
