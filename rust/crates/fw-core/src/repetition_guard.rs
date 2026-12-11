@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 pub const TEXT_WINDOW_BYTES: usize = 8 * 1024;
 pub const MIN_BLOCK_CONTENT_BYTES: usize = 12;
 pub const REPEATED_BLOCK_COUNT: usize = 4;
+pub const SHORT_UNIT_RUN_BYTES: usize = 512;
 pub const IDENTICAL_TOOL_CALL_LIMIT: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +171,7 @@ fn has_block_content(block: &str) -> bool {
     let bytes = block.as_bytes();
     let len = bytes.len();
     for period in 1..len {
-        if len % period == 0
+        if len.is_multiple_of(period)
             && block.is_char_boundary(period)
             && bytes[..len - period] == bytes[period..]
         {
@@ -231,6 +232,29 @@ fn repeated_lines(text: &str) -> Option<TextLoop<'_>> {
 
 fn repeated_phrase(text: &str) -> Option<TextLoop<'_>> {
     let end = text.len();
+    let max_short_size = (MIN_BLOCK_CONTENT_BYTES - 1).min(end / REPEATED_BLOCK_COUNT);
+    for size in 1..=max_short_size {
+        let start = end - size;
+        let Some(block) = text.get(start..) else {
+            continue;
+        };
+        if !block.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let mut rest = &text[..start];
+        let mut copies = 1;
+        while rest.ends_with(block) {
+            rest = &rest[..rest.len() - size];
+            copies += 1;
+        }
+        if copies * size >= SHORT_UNIT_RUN_BYTES {
+            return Some(TextLoop {
+                kind: Repetition::TailPhrase,
+                tail_start: rest.len(),
+                block,
+            });
+        }
+    }
     for size in MIN_BLOCK_CONTENT_BYTES..=end / REPEATED_BLOCK_COUNT {
         let start = end - size;
         let Some(block) = text.get(start..) else {
@@ -279,6 +303,30 @@ mod tests {
             assert_eq!(RepetitionGuard::default().push_text(input), None);
             assert_eq!(strip_trailing_repetition(input), input);
         }
+    }
+
+    #[test]
+    fn catches_short_unit_floods_without_flagging_hashes_or_base64() {
+        let the_flood = format!("prefix: {}", "the ".repeat(300));
+        assert_eq!(
+            RepetitionGuard::default().push_text(&the_flood),
+            Some(Repetition::TailPhrase)
+        );
+        assert_eq!(strip_trailing_repetition(&the_flood), "prefix: ");
+
+        let ha_flood = format!("laugh: {}", "ha ".repeat(200));
+        assert_eq!(
+            RepetitionGuard::default().push_text(&ha_flood),
+            Some(Repetition::TailPhrase)
+        );
+        assert_eq!(strip_trailing_repetition(&ha_flood), "laugh: ");
+
+        let zero_flood = format!("val={}", "0".repeat(2000));
+        assert_eq!(
+            RepetitionGuard::default().push_text(&zero_flood),
+            Some(Repetition::TailPhrase)
+        );
+        assert_eq!(strip_trailing_repetition(&zero_flood), "val=");
     }
 
     #[test]

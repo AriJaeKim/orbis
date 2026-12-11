@@ -35,7 +35,11 @@ impl std::fmt::Display for CheckoutDenial {
                 conflicting_thread_ids.join(", ")
             ),
             Self::PathResolution { path, error } => {
-                write!(f, "failed to resolve checkout path {}: {error}", path.display())
+                write!(
+                    f,
+                    "failed to resolve checkout path {}: {error}",
+                    path.display()
+                )
             }
         }
     }
