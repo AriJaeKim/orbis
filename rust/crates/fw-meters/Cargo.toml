@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Provider usage meters and offline token accounting for Fleet Watch"
 
 [dependencies]
+sysinfo.workspace = true # Exact =0.39.3 pin in the workspace manifest.
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
