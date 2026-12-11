@@ -1562,7 +1562,8 @@ fn with_lifecycle_workspace<R>(
         .ok_or_else(|| WorktreeError::Conflict("checkout in use by delegate".into()))?;
     let _leases = GLOBAL_COORDINATOR.acquire_pair(repo, target);
     if let Some(db) = bridge_db {
-        crate::t3_integration::check_idle(db, &[repo, target], &["worktree"])
+        // Git updates shared metadata under the leases above, but only changes files in target.
+        crate::t3_integration::check_idle(db, target, "", &["worktree"])
             .map_err(|reason| WorktreeError::Conflict(reason.into()))?;
     }
     mutate()

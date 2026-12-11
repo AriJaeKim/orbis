@@ -41,7 +41,8 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 const UNKNOWN: &str = "active checkout state unavailable";
 pub(crate) fn check_idle(
     db: &Path,
-    targets: &[&Path],
+    target: &Path,
+    requesting_thread_id: &str,
     operation: &[&str],
 ) -> Result<(), &'static str> {
     let conn =
@@ -98,11 +99,8 @@ pub(crate) fn check_idle(
             checkout_root: path,
         })
         .collect();
-    for target in targets {
-        check_shared_checkout_operation(target, "", operation, &checkouts)
-            .map_err(|_| "checkout busy or unresolved")?;
-    }
-    Ok(())
+    check_shared_checkout_operation(target, requesting_thread_id, operation, &checkouts)
+        .map_err(|_| "checkout busy or unresolved")
 }
 
 fn config_summary(root: &Path, store: &ProjectTrustStore) -> Option<Value> {
@@ -247,7 +245,7 @@ pub(crate) fn status(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::worktrees::{WorktreeError, tests::TempGitFixture};
 
@@ -282,6 +280,35 @@ mod tests {
         assert_eq!(summary()["status"], "invalid");
     }
 
+    pub(crate) fn active_parent(db: &Path) -> Connection {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch("CREATE TABLE orchestration_v2_projection_runs(thread_id,completed_at);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,payload_json);
+        CREATE TABLE projection_projects(project_id,workspace_root,tracked_folders_json);
+        INSERT INTO orchestration_v2_projection_runs VALUES('thr-parent',NULL);
+        INSERT INTO orchestration_v2_projection_threads VALUES('thr-parent',1,'{\"worktreePath\":null}');").unwrap();
+        conn
+    }
+
+    #[test]
+    fn active_parent_in_repo_allows_isolated_worktree_lifecycle() {
+        let fix = TempGitFixture::new("example-parent");
+        let db = fix.outside.join("example.sqlite");
+        let conn = active_parent(&db);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES(1,?1,NULL)",
+            [fix.repo.to_str().unwrap()],
+        )
+        .unwrap();
+        let mut service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+        service.bridge_db = Some(db);
+        service.create("example", "example", None, None).unwrap();
+        let target = fix.worktree_root.join("example");
+        assert!(target.join("README.md").is_file());
+        assert!(service.remove("example", false).unwrap().removed);
+        assert!(!target.exists());
+    }
+
     #[test]
     fn active_bridge_checkout_blocks_create_and_force_remove() {
         let fix = TempGitFixture::new("example-bridge");
@@ -291,22 +318,19 @@ mod tests {
         let create = || service.create("example", "example", None, None);
         assert!(matches!(create(), Err(WorktreeError::Conflict(_))));
         assert!(!db.exists());
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE orchestration_v2_projection_runs(thread_id,completed_at);
-        CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,payload_json);
-        CREATE TABLE projection_projects(project_id,workspace_root,tracked_folders_json);
-        INSERT INTO orchestration_v2_projection_runs VALUES('example',NULL);
-        INSERT INTO orchestration_v2_projection_threads VALUES('example',1,'{\"worktreePath\":null}');").unwrap();
+        let conn = active_parent(&db);
         assert!(matches!(create(), Err(WorktreeError::Conflict(_))));
+        let target = fix.worktree_root.join("example");
         conn.execute(
             "INSERT INTO projection_projects VALUES(1,?1,?2)",
             rusqlite::params![
-                fix.outside.to_str().unwrap(),
-                json!([{"path":fix.repo}]).to_string()
+                fix.repo.to_str().unwrap(),
+                json!([{"path":target}]).to_string()
             ],
         )
         .unwrap();
         assert!(matches!(create(), Err(WorktreeError::Conflict(_))));
+        assert!(!target.exists());
         let set_path = |path: &Path| {
             conn.execute(
                 "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
@@ -314,9 +338,8 @@ mod tests {
             )
             .unwrap()
         };
-        set_path(&fix.outside);
+        set_path(&fix.repo);
         create().unwrap();
-        let target = fix.worktree_root.join("example");
         set_path(&target.join("nested"));
         assert!(matches!(
             service.remove("example", true),
