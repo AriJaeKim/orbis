@@ -33969,7 +33969,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (r && typeof r.adhocMode === "string") return r.adhocMode === "adhoc";
         const pm = localStorage.getItem("fw_orch_project_mode_v1") || "auto_rag";
         const am = localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
-        return (pm === "existing" || pm === "auto_rag") && am === "adhoc";
+        return (pm === "existing" || pm === "auto_rag" || pm === "none") && am === "adhoc";
       } catch (_) {
         return false;
       }
@@ -35091,12 +35091,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 extra.rag_auto_inject = true;
               } else if (pm === "auto_rag") {
                 extra.rag_auto_inject = true;
-              } else if (pm === "create") {
+              } else if (pm === "create" || pm === "none") {
                 extra.rag_auto_inject = false;
               }
               if (window.__fwSaveBacklogOn) {
                 extra.save_to_backlog = true;
-              } else if ((pm === "existing" || pm === "auto_rag") && am === "adhoc") {
+              } else if ((pm === "existing" || pm === "auto_rag" || pm === "none") && am === "adhoc") {
                 extra.ad_hoc = true;
               }
               return extra;
@@ -61556,7 +61556,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         try { localStorage.setItem(epKey, existingProj); } catch (_) {}
       });
 
-      const projGroup = mkGroup("Project", [["create", "Create"], ["existing", "Existing"], ["auto_rag", "Auto (RAG)"]], () => projMode, (v) => {
+      const projGroup = mkGroup("Project", [["create", "Create"], ["existing", "Existing"], ["auto_rag", "Auto (RAG)"], ["none", "No Project"]], () => projMode, (v) => {
         projMode = v;
         try { localStorage.setItem(pmKey, v); } catch (_) {}
         setProjectCreate(v === "create");
@@ -61602,7 +61602,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         projGroup._sync();
         adhocGroup._sync();
         delAgentsGroup.hidden = delMode === "off";
-        const showAdhoc = projMode === "existing" || projMode === "auto_rag";
+        const showAdhoc = projMode === "existing" || projMode === "auto_rag" || projMode === "none";
         adhocGroup.hidden = !showAdhoc;
         existingSel.hidden = projMode !== "existing";
         window.__fwPromptRouting = { projectMode: projMode, existingProject: existingProj, adhocMode: showAdhoc ? adhocMode : "off", delegateMode: delMode, maxAgents: delAgents };
@@ -65883,11 +65883,66 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
     const clone = ts.cloneNode(true);
-    clone.querySelectorAll("#fwOrchWorkingBubble").forEach((n) => n.remove());
+    clone.querySelectorAll("#fwOrchWorkingBubble, #fwMainConsoleLiveFeed").forEach((n) => n.remove());
     const hasContent = !!clone.querySelector('.orch-entry, .fw-chat-msg, .fw-chat-subagent-card');
     if (hasContent) {
       try { window.__fwSavedMainConsoleHtml = clone.innerHTML; } catch (_) {}
     }
+  }
+
+  function renderMainConsoleLiveFeed() {
+    const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    if (!ts) return;
+    const isMain = !activeThreadId || activeThreadId === MAIN_CONSOLE_ID;
+    const existing = ts.querySelector("#fwMainConsoleLiveFeed");
+    if (!isMain) {
+      if (existing) existing.remove();
+      return;
+    }
+    const items = collectRunningItems();
+    if (!items.length) {
+      if (existing) existing.remove();
+      return;
+    }
+    const box = existing || document.createElement("section");
+    box.id = "fwMainConsoleLiveFeed";
+    box.setAttribute("aria-label", "Running threads and agents");
+    box.style.cssText = "margin:8px 0 4px;padding:8px 10px;border-radius:10px;border:1px solid var(--line,rgba(148,163,184,0.18));background:var(--bg-inset,rgba(15,23,42,0.42));display:flex;flex-direction:column;gap:5px;";
+    box.replaceChildren();
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;";
+    head.textContent = "Running now (" + items.length + ")";
+    box.appendChild(head);
+    items.forEach((it) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.style.cssText = "display:flex;align-items:baseline;gap:8px;width:100%;text-align:left;padding:4px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.35;cursor:pointer;";
+      const dot = document.createElement("span");
+      dot.className = "fw-gem-dot is-working";
+      dot.setAttribute("aria-hidden", "true");
+      dot.style.flexShrink = "0";
+      const titleSpan = document.createElement("span");
+      titleSpan.style.fontWeight = "600";
+      titleSpan.textContent = String(it.title || it.id || "Task");
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "mono";
+      metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);flex-shrink:0;";
+      metaSpan.textContent = [it.model, it.source].filter(Boolean).join(" · ");
+      const snipSpan = document.createElement("span");
+      snipSpan.style.cssText = "color:var(--muted,#9aa4b2);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;";
+      snipSpan.textContent = it.snippet ? ("— " + String(it.snippet)) : "";
+      row.append(dot, titleSpan, metaSpan, snipSpan);
+      row.addEventListener("click", () => {
+        if (it._isDelegate && typeof window.__fwOpenSubagentInspector === "function") {
+          window.__fwOpenSubagentInspector(it.id || null);
+        } else if (it.thread_id || it.id) {
+          const targetId = String(it.thread_id || it.id);
+          if (targetId && targetId !== "active-prompt") loadThread(targetId);
+        }
+      });
+      box.appendChild(row);
+    });
+    if (!existing) ts.appendChild(box);
   }
 
   function restoreMainConsoleView() {
@@ -65898,11 +65953,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!ts) return;
     if (window.__fwSavedMainConsoleHtml) {
       ts.innerHTML = window.__fwSavedMainConsoleHtml;
+      renderMainConsoleLiveFeed();
       ts.scrollTop = ts.scrollHeight;
       return;
     }
     ts.innerHTML = "";
     renderGeminiEmptyState();
+    renderMainConsoleLiveFeed();
   }
 
   async function loadThread(tid) {
@@ -66393,6 +66450,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     } else {
       floatPill.classList.add("is-hidden");
     }
+    renderMainConsoleLiveFeed();
   }
 
   if (filterWrap) {
