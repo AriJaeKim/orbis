@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 /// Default hard byte cap for compacted output (16 KiB).
 pub const DEFAULT_MAX_BYTES: usize = 16 * 1024;
@@ -18,6 +20,31 @@ pub const DEFAULT_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_MIN_COLLAPSE_RUN: usize = 2;
 /// Minimum dot count on a single progress-dot line to collapse it even as a 1-line run.
 const SINGLE_LINE_DOT_THRESHOLD: usize = 5;
+/// Minimum dot count required to classify a dot-only line as progress dots.
+const MIN_PROGRESS_DOTS: usize = 3;
+/// Upper bound on initial output buffer pre-allocation when `max_bytes` is `None`.
+const MAX_INITIAL_OUTPUT_PREALLOC_BYTES: usize = 64 * 1024;
+/// Upper bound on pending slice vec pre-allocation.
+const MAX_PENDING_PREALLOC_LINES: usize = 64;
+
+const ANSI_ESC: u8 = 0x1B;
+const ANSI_BEL: u8 = 0x07;
+const ANSI_INTERMEDIATE_START: u8 = 0x20;
+const ANSI_INTERMEDIATE_END: u8 = 0x2F;
+const CSI_PARAM_START: u8 = 0x30;
+const CSI_PARAM_END: u8 = 0x3F;
+const CSI_FINAL_START: u8 = 0x40;
+const CSI_FINAL_END: u8 = 0x7E;
+const ESC_TWO_BYTE_START: u8 = 0x30;
+const ESC_TWO_BYTE_END: u8 = 0x7E;
+/// Leading UTF-8 byte of box/symbol characters (`●`, `⎯`, `✓`, `✔`, `√`).
+const UTF8_SYMBOL_LEAD_BYTE: u8 = 0xE2;
+
+const TRUNCATION_MARKER_PREFIX: &str = "\n... [truncated ";
+const TRUNCATION_MARKER_SUFFIX: &str = " bytes] ...\n";
+/// Favor tail (60%) over head (40%) so summary footers and exit codes survive truncation.
+const TRUNCATION_HEAD_NUMERATOR: usize = 2;
+const TRUNCATION_HEAD_DENOMINATOR: usize = 5;
 
 /// Configuration for [`compact_output_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,44 +106,67 @@ enum CollapseKind {
 }
 
 impl CollapseKind {
-    fn format_summary(self, line_count: usize, dot_count: usize) -> String {
+    fn write_summary(self, out: &mut String, line_count: usize, dot_count: usize) {
         let noun = if line_count == 1 { "line" } else { "lines" };
-        match self {
-            Self::PassingTest => format!("[collapsed {line_count} passing test {noun}]"),
-            Self::BuildProgress => format!("[collapsed {line_count} build progress {noun}]"),
+        let _ = match self {
+            Self::PassingTest => write!(out, "[collapsed {line_count} passing test {noun}]"),
+            Self::BuildProgress => write!(out, "[collapsed {line_count} build progress {noun}]"),
             Self::ProgressDots => {
-                format!("[collapsed {line_count} progress dot {noun} ({dot_count} dots)]")
+                write!(
+                    out,
+                    "[collapsed {line_count} progress dot {noun} ({dot_count} dots)]"
+                )
             }
-        }
+        };
     }
 }
 
 struct CompactorOutputState {
-    out_lines: Vec<String>,
+    out: String,
+    emitted_lines: usize,
     collapsed_lines: usize,
     collapsed_groups: usize,
     preserved_lines: usize,
 }
 
 impl CompactorOutputState {
-    fn new() -> Self {
+    fn with_capacity(cap: usize) -> Self {
         Self {
-            out_lines: Vec::new(),
+            out: String::with_capacity(cap),
+            emitted_lines: 0,
             collapsed_lines: 0,
             collapsed_groups: 0,
             preserved_lines: 0,
         }
     }
 
-    fn push_preserved(&mut self, line: String) {
-        self.out_lines.push(line);
+    #[inline]
+    fn push_separator(&mut self) {
+        if self.emitted_lines > 0 {
+            self.out.push('\n');
+        }
+        self.emitted_lines += 1;
+    }
+
+    #[inline]
+    fn push_preserved(&mut self, line: &str) {
+        self.push_separator();
+        self.out.push_str(line);
         self.preserved_lines += 1;
+    }
+
+    #[inline]
+    fn push_collapsed_summary(&mut self, kind: CollapseKind, count: usize, dots: usize) {
+        self.push_separator();
+        kind.write_summary(&mut self.out, count, dots);
+        self.collapsed_lines += count;
+        self.collapsed_groups += 1;
     }
 }
 
-struct PendingRun {
+struct PendingRun<'a> {
     kind: Option<CollapseKind>,
-    lines: Vec<String>,
+    lines: Vec<&'a str>,
     line_count: usize,
     dot_count: usize,
     collapsing: bool,
@@ -124,11 +174,12 @@ struct PendingRun {
     peak_retained_lines: usize,
 }
 
-impl PendingRun {
+impl<'a> PendingRun<'a> {
     fn new(min_run: usize) -> Self {
+        let prealloc = min_run.saturating_sub(1).min(MAX_PENDING_PREALLOC_LINES);
         Self {
             kind: None,
-            lines: Vec::new(),
+            lines: Vec::with_capacity(prealloc),
             line_count: 0,
             dot_count: 0,
             collapsing: false,
@@ -137,6 +188,7 @@ impl PendingRun {
         }
     }
 
+    #[inline]
     fn will_collapse(&self, kind: CollapseKind, line_count: usize, dot_count: usize) -> bool {
         match kind {
             CollapseKind::ProgressDots => {
@@ -146,11 +198,12 @@ impl PendingRun {
         }
     }
 
+    #[inline]
     fn push_line(
         &mut self,
         kind: CollapseKind,
         dots: usize,
-        line: std::borrow::Cow<'_, str>,
+        line: &'a str,
         state: &mut CompactorOutputState,
     ) {
         if self.kind != Some(kind) {
@@ -169,7 +222,7 @@ impl PendingRun {
             self.collapsing = true;
             self.lines.clear();
         } else {
-            self.lines.push(line.into_owned());
+            self.lines.push(line);
             self.peak_retained_lines = self.peak_retained_lines.max(self.lines.len());
         }
     }
@@ -190,14 +243,13 @@ impl PendingRun {
         }
         debug_assert_eq!(collapsing, self.will_collapse(kind, count, dots));
         if collapsing {
-            state.out_lines.push(kind.format_summary(count, dots));
-            state.collapsed_lines += count;
-            state.collapsed_groups += 1;
+            state.push_collapsed_summary(kind, count, dots);
             self.lines.clear();
         } else {
             debug_assert_eq!(self.lines.len(), count);
-            state.preserved_lines += count;
-            state.out_lines.append(&mut self.lines);
+            for line in self.lines.drain(..) {
+                state.push_preserved(line);
+            }
         }
     }
 }
@@ -233,28 +285,37 @@ fn compact_output_internal(input: &str, config: CompactorConfig) -> (CompactedOu
         );
     }
 
-    let (cleaned, ansi_bytes_stripped) = if config.strip_ansi {
-        let stripped = strip_ansi(input);
+    let (cleaned, ansi_bytes_stripped): (Cow<'_, str>, usize) = if config.strip_ansi {
+        let stripped = strip_ansi_cow(input);
         let removed = input.len().saturating_sub(stripped.len());
         (stripped, removed)
     } else {
-        (input.to_string(), 0)
+        (Cow::Borrowed(input), 0)
     };
 
-    let trailing_newline = cleaned.ends_with('\n');
+    let cleaned_ref: &str = cleaned.as_ref();
+    let trailing_newline = cleaned_ref.ends_with('\n');
     let min_run = config.min_collapse_run.max(1);
+    let initial_cap = cleaned_ref
+        .len()
+        .min(
+            config
+                .max_bytes
+                .unwrap_or(MAX_INITIAL_OUTPUT_PREALLOC_BYTES)
+                .min(MAX_INITIAL_OUTPUT_PREALLOC_BYTES),
+        );
 
-    let mut state = CompactorOutputState::new();
+    let mut state = CompactorOutputState::with_capacity(initial_cap);
     let mut pending = PendingRun::new(min_run);
     let mut in_failure_block = false;
 
-    for raw_line in cleaned.lines() {
+    for raw_line in cleaned_ref.lines() {
         let line = normalize_cr(raw_line);
         let trimmed = line.trim();
 
         if in_failure_block {
             let ends_block = is_summary_footer(trimmed);
-            state.push_preserved(line.into_owned());
+            state.push_preserved(line);
             if ends_block {
                 in_failure_block = false;
             }
@@ -264,7 +325,7 @@ fn compact_output_internal(input: &str, config: CompactorConfig) -> (CompactedOu
         if is_failure_block_start(trimmed) {
             pending.flush(&mut state);
             in_failure_block = true;
-            state.push_preserved(line.into_owned());
+            state.push_preserved(line);
             continue;
         }
 
@@ -272,13 +333,13 @@ fn compact_output_internal(input: &str, config: CompactorConfig) -> (CompactedOu
             pending.push_line(kind, dots, line, &mut state);
         } else {
             pending.flush(&mut state);
-            state.push_preserved(line.into_owned());
+            state.push_preserved(line);
         }
     }
 
     pending.flush(&mut state);
 
-    let mut pre_cap = state.out_lines.join("\n");
+    let mut pre_cap = state.out;
     if trailing_newline && !pre_cap.is_empty() {
         pre_cap.push('\n');
     }
@@ -308,21 +369,24 @@ fn compact_output_internal(input: &str, config: CompactorConfig) -> (CompactedOu
 }
 
 /// Strip ANSI escape sequences (CSI, OSC, DCS/SOS/PM/APC, and 2-byte/nF ESC sequences)
-/// in linear time with zero regex backtracking.
-pub fn strip_ansi(input: &str) -> String {
+/// in linear time with zero regex backtracking, returning [`Cow::Borrowed`] with zero
+/// allocations when `input` contains no ESC (`0x1B`) byte.
+pub fn strip_ansi_cow(input: &str) -> Cow<'_, str> {
+    let Some(first_esc) = input.find('\x1b') else {
+        return Cow::Borrowed(input);
+    };
+
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut out = Vec::with_capacity(len);
-    let mut i = 0;
+    let mut out = String::with_capacity(len);
+    out.push_str(&input[..first_esc]);
+    let mut i = first_esc;
 
     while i < len {
-        if bytes[i] != 0x1B {
-            out.push(bytes[i]);
-            i += 1;
-            continue;
-        }
-
-        // ESC sequence
+        debug_assert!(input.is_char_boundary(i));
+        // Skip the ESC byte and any recognized sequence payload. Every byte consumed by
+        // these branches is ASCII (or reaches EOF), so `i` always lands on a valid UTF-8
+        // char boundary when control returns to the outer loop.
         i += 1;
         if i >= len {
             break;
@@ -332,13 +396,15 @@ pub fn strip_ansi(input: &str) -> String {
             // CSI: ESC [ (params 0x30..=0x3F)* (intermediates 0x20..=0x2F)* (final 0x40..=0x7E)
             b'[' => {
                 i += 1;
-                while i < len && (0x30..=0x3F).contains(&bytes[i]) {
+                while i < len && (CSI_PARAM_START..=CSI_PARAM_END).contains(&bytes[i]) {
                     i += 1;
                 }
-                while i < len && (0x20..=0x2F).contains(&bytes[i]) {
+                while i < len
+                    && (ANSI_INTERMEDIATE_START..=ANSI_INTERMEDIATE_END).contains(&bytes[i])
+                {
                     i += 1;
                 }
-                if i < len && (0x40..=0x7E).contains(&bytes[i]) {
+                if i < len && (CSI_FINAL_START..=CSI_FINAL_END).contains(&bytes[i]) {
                     i += 1;
                 }
             }
@@ -346,11 +412,11 @@ pub fn strip_ansi(input: &str) -> String {
             b']' => {
                 i += 1;
                 while i < len {
-                    if bytes[i] == 0x07 {
+                    if bytes[i] == ANSI_BEL {
                         i += 1;
                         break;
                     }
-                    if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                    if bytes[i] == ANSI_ESC && i + 1 < len && bytes[i + 1] == b'\\' {
                         i += 2;
                         break;
                     }
@@ -361,7 +427,7 @@ pub fn strip_ansi(input: &str) -> String {
             b'P' | b'X' | b'^' | b'_' => {
                 i += 1;
                 while i < len {
-                    if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                    if bytes[i] == ANSI_ESC && i + 1 < len && bytes[i + 1] == b'\\' {
                         i += 2;
                         break;
                     }
@@ -369,167 +435,188 @@ pub fn strip_ansi(input: &str) -> String {
                 }
             }
             // nF escape sequences: ESC (0x20..=0x2F)+ (0x30..=0x7E)
-            0x20..=0x2F => {
-                while i < len && (0x20..=0x2F).contains(&bytes[i]) {
+            ANSI_INTERMEDIATE_START..=ANSI_INTERMEDIATE_END => {
+                while i < len
+                    && (ANSI_INTERMEDIATE_START..=ANSI_INTERMEDIATE_END).contains(&bytes[i])
+                {
                     i += 1;
                 }
-                if i < len && (0x30..=0x7E).contains(&bytes[i]) {
+                if i < len && (ESC_TWO_BYTE_START..=ESC_TWO_BYTE_END).contains(&bytes[i]) {
                     i += 1;
                 }
             }
             // 2-byte ESC sequence: ESC (0x30..=0x7E)
-            0x30..=0x7E => {
+            ESC_TWO_BYTE_START..=ESC_TWO_BYTE_END => {
                 i += 1;
             }
             // Unknown/lone ESC followed by control/non-ASCII byte: drop only ESC.
             _ => {}
         }
+
+        if i >= len {
+            break;
+        }
+        debug_assert!(input.is_char_boundary(i));
+        let rest = &input[i..];
+        match rest.find('\x1b') {
+            Some(rel_esc) => {
+                out.push_str(&rest[..rel_esc]);
+                i += rel_esc;
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
     }
 
-    match String::from_utf8(out) {
-        Ok(s) => s,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    }
+    Cow::Owned(out)
+}
+
+/// Strip ANSI escape sequences (CSI, OSC, DCS/SOS/PM/APC, and 2-byte/nF ESC sequences)
+/// in linear time with zero regex backtracking.
+pub fn strip_ansi(input: &str) -> String {
+    strip_ansi_cow(input).into_owned()
 }
 
 /// Normalize inline carriage-return progress overwrites (`foo\rbar` -> `bar`).
 /// Trailing `\r` from CRLF is already stripped by `str::lines()`.
-fn normalize_cr(line: &str) -> std::borrow::Cow<'_, str> {
-    if !line.contains('\r') {
-        return std::borrow::Cow::Borrowed(line);
+#[inline]
+fn normalize_cr(line: &str) -> &str {
+    let Some(last_cr) = line.rfind('\r') else {
+        return line;
+    };
+    let tail = &line[last_cr + 1..];
+    if !tail.is_empty() {
+        return tail;
     }
-    let last_non_empty = line
-        .rsplit('\r')
+    line.rsplit('\r')
         .find(|segment| !segment.is_empty())
-        .unwrap_or("");
-    std::borrow::Cow::Owned(last_non_empty.to_string())
+        .unwrap_or("")
 }
 
+#[inline]
 fn is_failure_block_start(trimmed: &str) -> bool {
-    if trimmed == "failures:" {
-        return true;
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    match first {
+        b'f' if trimmed == "failures:" => return true,
+        b'-' if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") => {
+            return true;
+        }
+        b'T' if trimmed.starts_with("Traceback (most recent call last):") => return true,
+        b'F' if trimmed.starts_with("FAIL:") || trimmed.starts_with("FAIL ") => return true,
+        b'E' if trimmed.starts_with("ERROR:") => return true,
+        UTF8_SYMBOL_LEAD_BYTE if trimmed.starts_with("● ") => return true,
+        _ => {}
     }
-    if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
-        return true;
-    }
-    if trimmed.starts_with("Traceback (most recent call last):") {
-        return true;
-    }
-    if trimmed.starts_with("FAIL:") || trimmed.starts_with("ERROR:") {
-        return true;
-    }
-    if trimmed.starts_with("FAIL ") {
-        return true;
-    }
-    if trimmed.starts_with("● ") {
-        return true;
-    }
-    if trimmed.contains("Failed Tests")
-        && (trimmed.contains('⎯') || trimmed.starts_with("===") || trimmed.starts_with("---"))
-    {
-        return true;
-    }
-    false
+    ((first == b'=' && trimmed.starts_with("==="))
+        || (first == b'-' && trimmed.starts_with("---"))
+        || trimmed.contains('⎯'))
+        && trimmed.contains("Failed Tests")
 }
 
+#[inline]
 fn is_summary_footer(trimmed: &str) -> bool {
-    if trimmed.starts_with("test result:") {
-        return true;
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    match first {
+        b't' => trimmed.starts_with("test result:"),
+        b'R' => {
+            trimmed.starts_with("Ran ") && trimmed.contains(" test") && trimmed.contains(" in ")
+        }
+        b'T' => {
+            trimmed.starts_with("Test Files ")
+                || trimmed.starts_with("Test Suites:")
+                || (trimmed.starts_with("Tests ")
+                    && (trimmed.contains("passed")
+                        || trimmed.contains("failed")
+                        || trimmed.contains("skipped")))
+        }
+        b'F' => trimmed.starts_with("Finished ") || trimmed.starts_with("FAILED ("),
+        b'O' => trimmed == "OK" || trimmed.starts_with("OK ("),
+        b'r' => {
+            trimmed.starts_with("running ")
+                && (trimmed.ends_with(" test") || trimmed.ends_with(" tests"))
+        }
+        _ => false,
     }
-    if trimmed.starts_with("Ran ") && trimmed.contains(" test") && trimmed.contains(" in ") {
-        return true;
-    }
-    if trimmed.starts_with("Test Files ") || trimmed.starts_with("Test Suites:") {
-        return true;
-    }
-    if trimmed.starts_with("Tests ")
-        && (trimmed.contains("passed") || trimmed.contains("failed") || trimmed.contains("skipped"))
-    {
-        return true;
-    }
-    if trimmed.starts_with("Finished ") {
-        return true;
-    }
-    if trimmed == "OK" || trimmed.starts_with("OK (") || trimmed.starts_with("FAILED (") {
-        return true;
-    }
-    if trimmed.starts_with("running ")
-        && (trimmed.ends_with(" test") || trimmed.ends_with(" tests"))
-    {
-        return true;
-    }
-    false
 }
 
+#[inline]
 fn classify_collapsible(trimmed: &str) -> Option<(CollapseKind, usize)> {
-    if trimmed.is_empty() || is_summary_footer(trimmed) {
+    let &first = trimmed.as_bytes().first()?;
+    if is_summary_footer(trimmed) {
         return None;
     }
 
     // Pure dot-progress lines (e.g. Python unittest `........`, pytest dots).
     // Any line containing `F`, `E`, `x`, etc. is NOT strictly dots and is preserved verbatim.
-    if trimmed.bytes().all(|b| b == b'.' || b == b' ') {
+    if first == b'.' && trimmed.bytes().all(|b| b == b'.' || b == b' ') {
         let dots = trimmed.bytes().filter(|&b| b == b'.').count();
-        if dots >= 3 {
+        if dots >= MIN_PROGRESS_DOTS {
             return Some((CollapseKind::ProgressDots, dots));
         }
     }
 
     // Cargo / Rust build progress lines.
-    const BUILD_PREFIXES: [&str; 10] = [
-        "Compiling ",
-        "Checking ",
-        "Downloading ",
-        "Downloaded ",
-        "Fetching ",
-        "Updating ",
-        "Fresh ",
-        "Locking ",
-        "Documenting ",
-        "Building [",
-    ];
-    if BUILD_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-    {
+    let is_build_progress = match first {
+        b'C' => trimmed.starts_with("Compiling ") || trimmed.starts_with("Checking "),
+        b'D' => {
+            trimmed.starts_with("Downloading ")
+                || trimmed.starts_with("Downloaded ")
+                || trimmed.starts_with("Documenting ")
+        }
+        b'F' => trimmed.starts_with("Fetching ") || trimmed.starts_with("Fresh "),
+        b'U' => trimmed.starts_with("Updating "),
+        b'L' => trimmed.starts_with("Locking "),
+        b'B' => trimmed.starts_with("Building ["),
+        _ => false,
+    };
+    if is_build_progress {
         return Some((CollapseKind::BuildProgress, 0));
     }
 
     // Passing test lines: Rust `cargo test`, Python `unittest -v`, Vitest/Jest, pytest.
-    if is_passing_test_line(trimmed) {
+    if is_passing_test_line(trimmed, first) {
         return Some((CollapseKind::PassingTest, 0));
     }
 
     None
 }
 
-fn is_passing_test_line(trimmed: &str) -> bool {
-    // Rust `cargo test`: `test module::case ... ok`
-    if trimmed.starts_with("test ") && trimmed.ends_with(" ... ok") {
-        return true;
-    }
-
-    // Python `unittest -v`: `test_foo (pkg.mod.TestCase) ... ok`
-    if trimmed.ends_with(" ... ok")
-        && !trimmed.starts_with("FAIL")
-        && !trimmed.starts_with("ERROR")
-        && !trimmed.starts_with("Traceback")
-    {
-        return true;
+#[inline]
+fn is_passing_test_line(trimmed: &str, first: u8) -> bool {
+    // Rust `cargo test` (`test module::case ... ok`) and Python `unittest -v` (`... ... ok`).
+    if trimmed.ends_with(" ... ok") {
+        if first == b't' && trimmed.starts_with("test ") {
+            return true;
+        }
+        if !(first == b'F' && trimmed.starts_with("FAIL"))
+            && !(first == b'E' && trimmed.starts_with("ERROR"))
+            && !(first == b'T' && trimmed.starts_with("Traceback"))
+        {
+            return true;
+        }
     }
 
     // Vitest / Jest passing file or test lines: `✓ ...`, `✔ ...`, `√ ...`, `PASS ...`
-    if (trimmed.starts_with("✓ ")
-        || trimmed.starts_with("✔ ")
-        || trimmed.starts_with("√ ")
-        || trimmed.starts_with("PASS "))
+    if ((first == UTF8_SYMBOL_LEAD_BYTE
+        && (trimmed.starts_with("✓ ")
+            || trimmed.starts_with("✔ ")
+            || trimmed.starts_with("√ ")))
+        || (first == b'P' && trimmed.starts_with("PASS ")))
         && !contains_failure_marker(trimmed)
     {
         return true;
     }
 
-    // pytest verbose passing lines: `tests/test_a.py::test_one PASSED [ 10%]`
-    if (trimmed.ends_with(" PASSED") || trimmed.contains(" PASSED ["))
+    // pytest verbose passing lines: `tests/test_a.py::test_one PASSED [ 10%]`.
+    // Gate on `'P'` so lines without uppercase `'P'` skip scanning every space for `" PASSED ["`.
+    if (trimmed.ends_with(" PASSED")
+        || (trimmed.find('P').is_some() && trimmed.contains(" PASSED [")))
         && !trimmed.contains("FAILED")
         && !trimmed.contains("ERROR")
     {
@@ -546,8 +633,19 @@ fn contains_failure_marker(line: &str) -> bool {
         || line.contains("AssertionError")
 }
 
-fn truncation_marker(omitted_bytes: usize) -> String {
-    format!("\n... [truncated {omitted_bytes} bytes] ...\n")
+#[inline]
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+#[inline]
+fn truncation_marker_len(omitted_bytes: usize) -> usize {
+    TRUNCATION_MARKER_PREFIX.len() + decimal_digits(omitted_bytes) + TRUNCATION_MARKER_SUFFIX.len()
 }
 
 fn floor_char_boundary(s: &str, mut index: usize) -> usize {
@@ -585,15 +683,16 @@ fn enforce_max_bytes(text: String, max_bytes: Option<usize>) -> (String, usize, 
         return (String::new(), total, true);
     }
 
-    let worst_marker = truncation_marker(total);
-    if worst_marker.len() >= cap {
+    let worst_marker_len = truncation_marker_len(total);
+    if worst_marker_len >= cap {
         let cut = floor_char_boundary(&text, cap);
-        return (text[..cut].to_string(), total - cut, true);
+        let mut truncated = text;
+        truncated.truncate(cut);
+        return (truncated, total - cut, true);
     }
 
-    let budget = cap - worst_marker.len();
-    // Favor tail (60%) over head (40%) so summary footers and exit codes survive truncation.
-    let head_budget = (budget * 2) / 5;
+    let budget = cap - worst_marker_len;
+    let head_budget = (budget * TRUNCATION_HEAD_NUMERATOR) / TRUNCATION_HEAD_DENOMINATOR;
     let tail_budget = budget - head_budget;
 
     let raw_head_end = floor_char_boundary(&text, head_budget);
@@ -611,11 +710,14 @@ fn enforce_max_bytes(text: String, max_bytes: Option<usize>) -> (String, usize, 
 
     // `head_end < tail_start` holds because `head_budget + tail_budget < total`.
     let omitted = tail_start.saturating_sub(head_end);
-    let marker = truncation_marker(omitted);
+    let marker_len = truncation_marker_len(omitted);
 
-    let mut out = String::with_capacity(head_end + marker.len() + (total - tail_start));
+    let mut out = String::with_capacity(head_end + marker_len + (total - tail_start));
     out.push_str(&text[..head_end]);
-    out.push_str(&marker);
+    let _ = write!(
+        out,
+        "{TRUNCATION_MARKER_PREFIX}{omitted}{TRUNCATION_MARKER_SUFFIX}"
+    );
     out.push_str(&text[tail_start..]);
     debug_assert!(out.len() <= cap);
 
@@ -1155,5 +1257,63 @@ mod tests {
             assert_eq!(capped.preserved_lines, 7);
             assert!(capped.truncated_bytes > 0);
         }
+    }
+
+    #[test]
+    fn strip_ansi_cow_borrows_clean_and_handles_utf8_boundaries() {
+        let clean = "plain ascii and utf8 café — ✓ 💥\n";
+        let borrowed = strip_ansi_cow(clean);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), clean);
+
+        let with_ansi = "\x1b[32mok\x1b[0m";
+        let owned = strip_ansi_cow(with_ansi);
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), "ok");
+
+        // Lone ESC before multibyte UTF-8, CSI interrupted by multibyte UTF-8,
+        // OSC/DCS containing multibyte UTF-8, nF sequence, and 2-byte ESC sequence.
+        assert_eq!(strip_ansi("a\x1bé"), "aé");
+        assert_eq!(strip_ansi("a\x1b[31é"), "aé");
+        assert_eq!(strip_ansi("a\x1b]0;café\x07b"), "ab");
+        assert_eq!(strip_ansi("a\x1b]0;café\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1bPcafé\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1b(Bb"), "ab");
+        assert_eq!(strip_ansi("a\x1bMb"), "ab");
+    }
+
+    #[test]
+    fn fast_paths_preserve_empty_lines_trailing_cr_pytest_and_banners() {
+        // Leading / multiple empty lines preserve exact join("\n") + trailing_newline behavior.
+        let single_nl = compact_output("\n");
+        assert_eq!(single_nl.text, "");
+        assert_eq!(single_nl.preserved_lines, 1);
+
+        let double_nl = compact_output("\n\n");
+        assert_eq!(double_nl.text, "\n\n");
+        assert_eq!(double_nl.preserved_lines, 2);
+
+        let leading_nl = compact_output("\nfoo\n");
+        assert_eq!(leading_nl.text, "\nfoo\n");
+        assert_eq!(leading_nl.preserved_lines, 2);
+
+        // Trailing carriage returns collapse to the last non-empty segment without allocating.
+        let trailing_cr = compact_output("first\rsecond\r\r\nonly\r\r\n");
+        assert_eq!(trailing_cr.text, "second\nonly\n");
+
+        // Pytest verbose passing lines collapse while failures stay preserved.
+        let pytest = concat!(
+            "tests/test_a.py::test_one PASSED [ 33%]\n",
+            "tests/test_a.py::test_two PASSED [ 66%]\n",
+            "tests/test_a.py::test_three FAILED [100%]\n",
+            "=== Failed Tests ===\n",
+            "Compiling should stay inside failure block\n",
+            "FAILED (failures=1)\n",
+        );
+        let out = compact_output(pytest);
+        assert!(out.text.contains("[collapsed 2 passing test lines]"));
+        assert!(out.text.contains("tests/test_a.py::test_three FAILED [100%]"));
+        assert!(out.text.contains("=== Failed Tests ==="));
+        assert!(out.text.contains("Compiling should stay inside failure block"));
     }
 }
