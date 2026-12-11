@@ -816,10 +816,13 @@ fn generate_schedule_id(existing: &BTreeMap<String, ScheduleRecord>) -> Result<S
 pub struct ScheduleStore {
     path: Option<PathBuf>,
     items: Mutex<BTreeMap<String, ScheduleRecord>>,
+    due_hint: crate::due_hint::DueHint,
     #[cfg(test)]
     fail_persist: AtomicBool,
     #[cfg(test)]
     persist_count: AtomicUsize,
+    #[cfg(test)]
+    scan_count: AtomicUsize,
 }
 
 impl ScheduleStore {
@@ -827,10 +830,13 @@ impl ScheduleStore {
         Self {
             path: None,
             items: Mutex::new(BTreeMap::new()),
+            due_hint: crate::due_hint::DueHint::new(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]
             persist_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            scan_count: AtomicUsize::new(0),
         }
     }
 
@@ -874,10 +880,13 @@ impl ScheduleStore {
         Ok(Self {
             path: Some(path),
             items: Mutex::new(map),
+            due_hint: crate::due_hint::DueHint::new(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]
             persist_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            scan_count: AtomicUsize::new(0),
         })
     }
 
@@ -921,6 +930,7 @@ impl ScheduleStore {
         if changed {
             self.persist_locked(&staged)?;
             *map = staged;
+            self.due_hint.invalidate();
         }
         Ok(result)
     }
@@ -1307,6 +1317,26 @@ impl ScheduleStore {
     /// Per-record schedule errors are isolated and paused with `last_outcome`
     /// recorded so other due schedules in the batch still fire.
     pub fn tick_due(&self, now_ms: i64) -> Result<Vec<DueScheduleRun>, ScheduleError> {
+        if self.due_hint.is_idle(now_ms) {
+            return Ok(Vec::new());
+        }
+        let read_version = self.due_hint.version();
+        let earliest_due_ms = {
+            let map = self
+                .items
+                .lock()
+                .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+            #[cfg(test)]
+            self.scan_count.fetch_add(1, Ordering::SeqCst);
+            map.values()
+                .filter(|record| record.status == ScheduleStatus::Active)
+                .filter_map(|record| record.next_run_at_ms)
+                .min()
+        };
+        if earliest_due_ms.is_none_or(|due_ms| due_ms > now_ms) {
+            self.due_hint.record(read_version, earliest_due_ms, now_ms);
+            return Ok(Vec::new());
+        }
         self.mutate_and_persist(|staged| {
             let mut due = Vec::new();
             let mut changed = false;
@@ -4704,5 +4734,55 @@ mod tests {
         assert_eq!(low_rec.reasoning_effort.as_deref(), Some("low"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tick_due_skips_idle_scans_via_due_hint_and_invalidates_on_write() {
+        let store = ScheduleStore::in_memory();
+        // Empty store: first tick scans once and caches idle hint.
+        assert!(store.tick_due(1_000).unwrap().is_empty());
+        assert_eq!(store.scan_count.load(Ordering::SeqCst), 1);
+        assert!(store.tick_due(2_000).unwrap().is_empty());
+        assert!(store.tick_due(3_000).unwrap().is_empty());
+        assert_eq!(
+            store.scan_count.load(Ordering::SeqCst),
+            1,
+            "idle ticks within DueHint window must skip locking/scanning"
+        );
+
+        // Creating a schedule invalidates the hint immediately.
+        let created = store
+            .create(
+                CreateScheduleRequest {
+                    name: "hint-check".into(),
+                    prompt: "ping".into(),
+                    cadence: ScheduleCadence::Interval { interval_secs: 60 },
+                    timezone: None,
+                    status: Some(ScheduleStatus::Active),
+                    category: None,
+                    target_thread_id: None,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    max_iterations: None,
+                },
+                10_000,
+            )
+            .unwrap();
+        let due_ms = created.next_run_at_ms.unwrap();
+        assert_eq!(due_ms, 70_000);
+
+        // First tick after write scans and records due_ms = 70_000.
+        assert!(store.tick_due(20_000).unwrap().is_empty());
+        assert_eq!(store.scan_count.load(Ordering::SeqCst), 2);
+        // Subsequent idle ticks before 70_000 skip scanning.
+        assert!(store.tick_due(69_999).unwrap().is_empty());
+        assert_eq!(store.scan_count.load(Ordering::SeqCst), 2);
+
+        // At due_ms = 70_000, the hint expires and the schedule fires.
+        let fired = store.tick_due(70_000).unwrap();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].schedule_id, created.id);
+        assert_eq!(store.scan_count.load(Ordering::SeqCst), 3);
     }
 }

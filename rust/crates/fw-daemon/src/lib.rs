@@ -19,6 +19,7 @@ pub mod design_docs;
 pub mod device_routes;
 pub mod dispatch_eval;
 pub mod dispatch_ledger;
+pub mod due_hint;
 pub mod dynamic_rag;
 pub mod export_import_routes;
 pub mod feature_requests;
