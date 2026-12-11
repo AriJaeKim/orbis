@@ -192,8 +192,9 @@ and restart the daemon with loopback HTTP and a bearer token enabled.
     "enabled": true,
     "channels": { "team": "/path/to/collab.md" },
     "repositories": { "owner/repository": ["review"] },
+    "human_authors": ["operator"],
     "subscribers": {
-      "review": { "aliases": ["reviewer"], "broadcast": false }
+      "review": { "aliases": ["reviewer"], "broadcast": false, "provider": "codex" }
     }
   }
 }
@@ -217,3 +218,18 @@ source's cursor intact while other sources continue.
 
 The routes require bearer authentication. The router starts off, makes no
 polls until requested, and leaves downstream wake delivery to the caller.
+
+Subscriber IDs and unambiguous aliases identify automated collab authors.
+Four direction changes between a pair within 120 seconds are allowed. The
+next reversal suppresses both directions until the oldest exchange ages out.
+A recent, addressed post from a configured `human_authors` entry resets the
+pair. Check `bot_loop_holds` for active suppressions.
+
+Set the optional subscriber `provider` to enable scoped delivery feedback.
+After a downstream failure, send `POST /v1/wake/delivery` with a JSON object
+such as `{"outcome":"failed","target":"review","provider":"codex","http_status":401}`.
+The route also accepts a normalized provider error as `code`. Auth and billing
+failures hide automated events for the affected recipient for 15 minutes.
+Consult `delivery_holds` before advancing that recipient's cursor so
+still-retained events can be retried. After recovery, send the same scope with
+`"outcome":"cleared"` to release it early. Holds are in memory.

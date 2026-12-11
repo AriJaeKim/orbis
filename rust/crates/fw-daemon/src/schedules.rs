@@ -2,10 +2,13 @@
 //!
 //! Replaces T3 Code's `schedule_task` with a bounded, atomically persisted
 //! schedule store supporting both fixed intervals (`interval_secs`) and standard
-//! 5-field UTC cron expressions (`minute hour day-of-month month day-of-week`).
+//! 5-field UTC cron expressions (minute hour day-of-month month day-of-week).
+//!
+//! Quota recovery inspired by NousResearch/hermes-agent (cron/quota_hold.py), MIT. See NOTICE.
 #![forbid(unsafe_code)]
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, VecDeque},
     io,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -32,6 +35,18 @@ pub const MAX_SCHEDULES: usize = 256;
 pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 pub const MAX_NAME_LEN: usize = 96;
 pub const MIN_INTERVAL_SECS: u64 = 60;
+const MIN_QUOTA_RECOVERY_DELAY_SECS: i64 = 30;
+const MAX_QUOTA_RECOVERY_DELAY_SECS: i64 = 15 * 60;
+const QUOTA_RECOVERY_CADENCE_DIVISOR: i64 = 2;
+const MILLIS_PER_SECOND: i64 = 1000;
+const ORCHESTRATOR_LABELS: &[&str] = &[
+    "main orchestrator",
+    "main_orchestrator",
+    "neon",
+    "tc",
+    "n",
+    "c",
+];
 pub const MAX_INTERVAL_SECS: u64 = 365 * 24 * 3600;
 pub const DEFAULT_PREVIEW_COUNT: usize = 3;
 pub const MAX_PREVIEW_COUNT: usize = 24;
@@ -724,6 +739,67 @@ fn compute_next_run_ms(cadence: &ScheduleCadence, after_ms: i64) -> Result<i64, 
     }
 }
 
+/// An orchestrator may continue coordinating work even when providers are held.
+pub(crate) fn is_orchestrator(name: &str, target_thread_id: Option<&str>) -> bool {
+    [Some(name), target_thread_id]
+        .into_iter()
+        .flatten()
+        .any(|label| {
+            let label = label.trim().to_ascii_lowercase();
+            ORCHESTRATOR_LABELS.iter().any(|&role| {
+                label.strip_prefix(role).is_some_and(|suffix| {
+                    if role.len() == 1 {
+                        suffix.is_empty() || suffix.starts_with([':', '/'])
+                    } else {
+                        suffix.is_empty()
+                            || suffix.starts_with([' ', '-', '_', ':', '/', '\u{2014}'])
+                    }
+                })
+            })
+        })
+}
+
+/// A fresh quota snapshot for a tick. Only exhausted or rate-limited providers
+/// with a known reset belong in the map. Missing entries leave cadence intact.
+#[derive(Default)]
+pub struct ScheduleQuotaWindows {
+    pub(crate) default_provider: Option<String>,
+    pub(crate) reset_by_provider_ms: BTreeMap<String, i64>,
+}
+
+impl ScheduleQuotaWindows {
+    fn reset_at_ms(&self, provider: Option<&str>) -> Option<i64> {
+        let provider = provider
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|provider| !provider.is_empty() && provider != LOOP_PROVIDER_AUTO)
+            .or_else(|| self.default_provider.clone());
+        self.reset_by_provider_ms
+            .get(provider.as_deref().unwrap_or(LOOP_PROVIDER_AUTO))
+            .copied()
+    }
+}
+
+/// Return a recovery fire only when the known reset window affects this due
+/// occurrence and the recovery time is still in the future.
+fn quota_recovery_fire_ms(
+    cadence: &ScheduleCadence,
+    scheduled_for_ms: i64,
+    now_ms: i64,
+    reset_at_ms: Option<i64>,
+    is_orchestrator: bool,
+) -> Option<i64> {
+    let reset_at_ms = reset_at_ms.filter(|&reset| reset >= scheduled_for_ms && !is_orchestrator)?;
+    let next_ms = compute_next_run_ms(cadence, scheduled_for_ms).ok()?;
+    let half_cadence_ms = next_ms.checked_sub(scheduled_for_ms)? / QUOTA_RECOVERY_CADENCE_DIVISOR;
+    let delay_ms = half_cadence_ms.clamp(
+        MIN_QUOTA_RECOVERY_DELAY_SECS * MILLIS_PER_SECOND,
+        MAX_QUOTA_RECOVERY_DELAY_SECS * MILLIS_PER_SECOND,
+    );
+    let recovery_ms = reset_at_ms.saturating_add(delay_ms);
+    (recovery_ms > now_ms).then_some(recovery_ms)
+}
+
 fn validate_prompt(raw: &str) -> Result<String, ScheduleError> {
     let prompt = raw.trim();
     if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
@@ -1327,6 +1403,15 @@ impl ScheduleStore {
     /// Per-record schedule errors are isolated and paused with `last_outcome`
     /// recorded so other due schedules in the batch still fire.
     pub fn tick_due(&self, now_ms: i64) -> Result<Vec<DueScheduleRun>, ScheduleError> {
+        let quota = ScheduleQuotaWindows::default();
+        self.tick_due_with_quota(now_ms, || &quota)
+    }
+
+    fn tick_due_with_quota<'a>(
+        &self,
+        now_ms: i64,
+        quota_windows: impl FnOnce() -> &'a ScheduleQuotaWindows,
+    ) -> Result<Vec<DueScheduleRun>, ScheduleError> {
         if self.due_hint.is_idle(now_ms) {
             return Ok(Vec::new());
         }
@@ -1347,6 +1432,7 @@ impl ScheduleStore {
             self.due_hint.record(read_version, earliest_due_ms, now_ms);
             return Ok(Vec::new());
         }
+        let quota_windows = quota_windows();
         self.mutate_and_persist(|staged| {
             let mut due = Vec::new();
             let mut changed = false;
@@ -1359,6 +1445,18 @@ impl ScheduleStore {
                     continue;
                 };
                 if scheduled_for_ms > now_ms {
+                    continue;
+                }
+
+                if let Some(recovery_ms) = quota_recovery_fire_ms(
+                    &record.cadence,
+                    scheduled_for_ms,
+                    now_ms,
+                    quota_windows.reset_at_ms(record.provider.as_deref()),
+                    is_orchestrator(&record.name, record.target_thread_id.as_deref()),
+                ) {
+                    record.next_run_at_ms = Some(recovery_ms);
+                    changed = true;
                     continue;
                 }
 
@@ -1554,11 +1652,19 @@ pub struct SavedSchedulePreview {
 /// before they are stored as the schedule's `last_outcome`.
 pub trait ScheduleDispatcher: Send + Sync {
     fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String>;
+
+    fn quota_windows(&self, _now_ms: i64) -> ScheduleQuotaWindows {
+        ScheduleQuotaWindows::default()
+    }
 }
 
 impl<T: ScheduleDispatcher + ?Sized> ScheduleDispatcher for Arc<T> {
     fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
         (**self).dispatch(run)
+    }
+
+    fn quota_windows(&self, now_ms: i64) -> ScheduleQuotaWindows {
+        (**self).quota_windows(now_ms)
     }
 }
 
@@ -1791,10 +1897,11 @@ impl ScheduleService {
         report
     }
 
-    fn collect_due_catalog_loops(
+    fn collect_due_catalog_loops<'a>(
         &self,
         modular_choices: &crate::modular_choices::ModularChoicesStore,
         now_ms: i64,
+        quota_windows: impl Fn() -> &'a ScheduleQuotaWindows,
     ) -> Result<Vec<DueScheduleRun>, String> {
         let catalog = modular_choices.resolved_catalog(None).map_err(|err| {
             let msg = format!("failed to load loops-config.json: {err}");
@@ -1870,6 +1977,16 @@ impl ScheduleService {
                         continue;
                     }
                     let scheduled_for_ms = state.next_run_at_ms;
+                    if let Some(recovery_ms) = quota_recovery_fire_ms(
+                        &state.cadence,
+                        scheduled_for_ms,
+                        now_ms,
+                        quota_windows().reset_at_ms(Some(&entry.provider)),
+                        is_orchestrator(&entry.name, Some(&entry.id)),
+                    ) {
+                        state.next_run_at_ms = recovery_ms;
+                        continue;
+                    }
                     let next_run_at_ms = match compute_next_run_ms(&state.cadence, now_ms) {
                         Ok(next_ms) => next_ms,
                         Err(err) => {
@@ -1924,12 +2041,14 @@ impl ScheduleService {
     pub fn tick(&self, now_ms: i64) -> ScheduleTickReport {
         let mut report = ScheduleTickReport::default();
         let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
-        match self.store.tick_due(now_ms) {
+        let windows = OnceCell::new();
+        let quota_windows = || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms));
+        match self.store.tick_due_with_quota(now_ms, quota_windows) {
             Ok(due) => runs.extend(due),
             Err(err) => report.store_error = Some(format_error_outcome(&err)),
         }
         if let Some(ref modular_choices) = self.modular_choices {
-            match self.collect_due_catalog_loops(modular_choices, now_ms) {
+            match self.collect_due_catalog_loops(modular_choices, now_ms, quota_windows) {
                 Ok(loop_runs) => runs.extend(loop_runs),
                 Err(err) => {
                     report.loops_error.get_or_insert(err);
@@ -2416,6 +2535,150 @@ mod tests {
             status: None,
             timezone: None,
         }
+    }
+
+    #[test]
+    fn quota_recovery_is_half_cadence_clamped_and_runs_immediately_when_overdue() {
+        let scheduled_for_ms = 1_800_000_000_000;
+        let reset_ms = scheduled_for_ms + 120_000;
+        for (cadence, delay_secs) in [
+            (ScheduleCadence::Interval { interval_secs: 600 }, 300),
+            (
+                ScheduleCadence::Interval {
+                    interval_secs: MIN_INTERVAL_SECS,
+                },
+                MIN_QUOTA_RECOVERY_DELAY_SECS,
+            ),
+            (
+                ScheduleCadence::Interval {
+                    interval_secs: 3600,
+                },
+                MAX_QUOTA_RECOVERY_DELAY_SECS,
+            ),
+            (
+                ScheduleCadence::Cron {
+                    expression: "*/10 * * * *".into(),
+                },
+                300,
+            ),
+        ] {
+            let recovery_ms = reset_ms + delay_secs * MILLIS_PER_SECOND;
+            for now in [scheduled_for_ms, reset_ms, recovery_ms - 1] {
+                assert_eq!(
+                    quota_recovery_fire_ms(&cadence, scheduled_for_ms, now, Some(reset_ms), false),
+                    Some(recovery_ms)
+                );
+            }
+            for now in [recovery_ms, recovery_ms + MILLIS_PER_SECOND] {
+                assert_eq!(
+                    quota_recovery_fire_ms(&cadence, scheduled_for_ms, now, Some(reset_ms), false),
+                    None
+                );
+            }
+            assert_eq!(
+                quota_recovery_fire_ms(&cadence, scheduled_for_ms, scheduled_for_ms, None, false),
+                None
+            );
+            assert_eq!(
+                quota_recovery_fire_ms(
+                    &cadence,
+                    scheduled_for_ms,
+                    scheduled_for_ms,
+                    Some(reset_ms),
+                    true
+                ),
+                None
+            );
+            assert_eq!(
+                quota_recovery_fire_ms(
+                    &cadence,
+                    scheduled_for_ms,
+                    scheduled_for_ms,
+                    Some(scheduled_for_ms - 1),
+                    false
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn quota_hold_preserves_run_budget_and_survives_reopening_store() {
+        let dir = crate::storage::tests::temp_root("fw-quota-hold");
+        let path = dir.join(SCHEDULES_FILE_NAME);
+        let store = ScheduleStore::open(&path).unwrap();
+        let now_ms = 1_800_000_000_000;
+        let mut request = sample_req(ScheduleCadence::Interval { interval_secs: 600 });
+        request.target_thread_id = None;
+        request.max_iterations = Some(1);
+        let record = store.create(request, now_ms).unwrap();
+        let due_ms = record.next_run_at_ms.unwrap();
+        let reset_ms = due_ms + 60_000;
+        let recovery_ms = reset_ms + 300_000;
+        let quota = ScheduleQuotaWindows {
+            reset_by_provider_ms: BTreeMap::from([("gemini".into(), reset_ms)]),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .tick_due_with_quota(due_ms, || &quota)
+                .unwrap()
+                .is_empty()
+        );
+        drop(store);
+        let store = ScheduleStore::open(&path).unwrap();
+        let held = store.get(&record.id).unwrap().unwrap();
+        assert_eq!(held.status, ScheduleStatus::Active);
+        assert_eq!(held.next_run_at_ms, Some(recovery_ms));
+        assert_eq!(held.run_count, 0);
+        assert!(held.run_history.is_empty());
+        assert!(store.tick_due(recovery_ms - 1).unwrap().is_empty());
+        assert_eq!(
+            store.tick_due(recovery_ms).unwrap()[0].scheduled_for_ms,
+            recovery_ms
+        );
+        assert!(store.tick_due(recovery_ms).unwrap().is_empty());
+        assert_eq!(
+            store.get(&record.id).unwrap().unwrap().status,
+            ScheduleStatus::Completed
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quota_hold_bypasses_orchestrators_and_unmetered_providers() {
+        let store = ScheduleStore::in_memory();
+        let now_ms = 1_800_000_000_000;
+        let cadence = ScheduleCadence::Interval { interval_secs: 600 };
+        for role in [
+            "N",
+            "Neon / sweep",
+            "Main Orchestrator",
+            "TC",
+            "C",
+            "worker",
+        ] {
+            let mut request = sample_req(cadence.clone());
+            request.target_thread_id = None;
+            request.name = role.into();
+            store.create(request, now_ms).unwrap();
+        }
+        assert!(is_orchestrator("regular tick", Some("neon-main")));
+        assert!(!is_orchestrator("Catalog refresh", Some("worker-1")));
+        let due_ms = compute_next_run_ms(&cadence, now_ms).unwrap();
+        let quota = ScheduleQuotaWindows {
+            default_provider: Some("gemini".into()),
+            reset_by_provider_ms: BTreeMap::from([("gemini".into(), due_ms + 60_000)]),
+        };
+        assert_eq!(
+            quota.reset_at_ms(Some("auto")),
+            quota.reset_at_ms(Some("gemini"))
+        );
+        assert_eq!(quota.reset_at_ms(Some("codex")), None);
+        let runs = store.tick_due_with_quota(due_ms, || &quota).unwrap();
+        assert_eq!(runs.len(), 5);
+        assert!(runs.iter().all(|run| run.name != "worker"));
     }
 
     #[test]

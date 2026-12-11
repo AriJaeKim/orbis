@@ -1,6 +1,10 @@
 //! Opt-in GitHub and collab polling. Consumers read a sequenced, metadata-only event feed.
+//!
+//! Loop prevention inspired by NousResearch/hermes-agent (gateway/bot_loop_guard.py),
+//! MIT. See NOTICE.
 #![forbid(unsafe_code)]
 
+use chrono::{DateTime, Utc};
 use fw_core::storage::VerifiedDir;
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
@@ -27,6 +31,16 @@ const MAX_CHANNEL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_GH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 8;
 const MAX_SUBSCRIBERS: usize = 32;
+const BOT_LOOP_WINDOW_SECS: i64 = 120;
+const MAX_BOT_EXCHANGES_IN_WINDOW: usize = 4;
+const AUTH_BILLING_HOLD_COOLDOWN_SECS: u64 = 15 * 60;
+const MILLIS_PER_SEC: i64 = 1000;
+const HTTP_UNAUTHORIZED: u16 = 401;
+const HTTP_PAYMENT_REQUIRED: u16 = 402;
+const HTTP_FORBIDDEN: u16 = 403;
+const HTTP_SERVER_ERROR_START: u16 = 500;
+const HTTP_SERVER_ERROR_END: u16 = 599;
+pub(crate) const MAX_WAKE_DELIVERY_BODY_BYTES: usize = 512;
 const MAX_ID_BYTES: usize = 32;
 const MAX_REPO_PART_BYTES: usize = 100;
 const MAX_OPEN_PRS: usize = 1000;
@@ -67,6 +81,7 @@ pub struct WakeConfig {
     repositories: BTreeMap<String, Vec<String>>,
     channels: BTreeMap<String, PathBuf>,
     subscribers: BTreeMap<String, Subscriber>,
+    human_authors: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -74,6 +89,7 @@ pub struct WakeConfig {
 struct Subscriber {
     aliases: Vec<String>,
     broadcast: bool,
+    provider: Option<String>,
 }
 
 impl WakeConfig {
@@ -86,6 +102,11 @@ impl WakeConfig {
             io::Error::new(io::ErrorKind::InvalidData, "invalid wake router config")
         })?;
         config.validate()?;
+        config.human_authors = config
+            .human_authors
+            .into_iter()
+            .map(|author| author.to_ascii_lowercase())
+            .collect();
         for path in config.channels.values_mut() {
             *path = std::path::absolute(skill.join(&*path))?;
         }
@@ -94,10 +115,20 @@ impl WakeConfig {
 
     fn validate(&self) -> io::Result<()> {
         let ids_valid = self.subscribers.len() <= MAX_SUBSCRIBERS
+            && self.human_authors.len() <= MAX_SUBSCRIBERS
+            && self.human_authors.iter().all(|author| valid_id(author))
             && self.subscribers.iter().all(|(id, sub)| {
                 valid_id(id)
+                    && sub.provider.as_deref().is_none_or(valid_id)
                     && sub.aliases.len() <= MAX_SUBSCRIBERS
                     && sub.aliases.iter().all(|alias| valid_id(alias))
+                    && !self.human_authors.iter().any(|author| {
+                        author.eq_ignore_ascii_case(id)
+                            || sub
+                                .aliases
+                                .iter()
+                                .any(|alias| author.eq_ignore_ascii_case(alias))
+                    })
             });
         let channels_valid = self.channels.len() <= MAX_SOURCES
             && self.channels.iter().all(|(id, path)| {
@@ -306,10 +337,154 @@ enum Wake {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WakeHoldReason {
+    BotLoop,
+    Authentication,
+    Billing,
+}
+
+#[derive(Clone, Default)]
+struct BotPair {
+    last: Option<(bool, i64)>,
+    exchanges_ms: VecDeque<i64>,
+    hold_until_ms: Option<i64>,
+}
+
+/// One pair per configured bot pair, independent of the channel that carried
+/// the handoff. Each pair keeps up to MAX_BOT_EXCHANGES_IN_WINDOW reversals.
+#[derive(Clone, Default)]
+struct BotLoopGuard {
+    pairs: BTreeMap<(String, String), BotPair>,
+}
+
+impl BotLoopGuard {
+    fn reset_for(&mut self, target: &str) {
+        self.pairs
+            .retain(|(first, second), _| first != target && second != target);
+    }
+
+    fn prune(&mut self, now_ms: i64) {
+        let cutoff_ms = now_ms.saturating_sub(BOT_LOOP_WINDOW_SECS * MILLIS_PER_SEC);
+        self.pairs
+            .retain(|_, pair| pair.last.is_some_and(|(_, at_ms)| at_ms > cutoff_ms));
+    }
+
+    fn pair_key(sender: &str, target: &str) -> (String, String) {
+        if sender < target {
+            (sender.into(), target.into())
+        } else {
+            (target.into(), sender.into())
+        }
+    }
+
+    fn is_held(&self, sender: &str, target: &str, now_ms: i64) -> bool {
+        self.pairs
+            .get(&Self::pair_key(sender, target))
+            .and_then(|pair| pair.hold_until_ms)
+            .is_some_and(|until_ms| now_ms < until_ms)
+    }
+
+    fn admit(&mut self, sender: &str, target: &str, now_ms: i64) -> bool {
+        let key = Self::pair_key(sender, target);
+        let forward = sender < target;
+        let pair = self.pairs.entry(key).or_default();
+        if pair.hold_until_ms.is_some_and(|until_ms| now_ms < until_ms) {
+            return false;
+        }
+        pair.hold_until_ms = None;
+        let window_ms = BOT_LOOP_WINDOW_SECS * MILLIS_PER_SEC;
+        let cutoff_ms = now_ms.saturating_sub(window_ms);
+        while pair
+            .exchanges_ms
+            .front()
+            .is_some_and(|&at_ms| at_ms <= cutoff_ms)
+        {
+            pair.exchanges_ms.pop_front();
+        }
+        if pair
+            .last
+            .is_some_and(|(last_forward, at_ms)| last_forward != forward && at_ms > cutoff_ms)
+        {
+            if pair.exchanges_ms.len() == MAX_BOT_EXCHANGES_IN_WINDOW {
+                pair.hold_until_ms = pair
+                    .exchanges_ms
+                    .front()
+                    .map(|at_ms| at_ms.saturating_add(window_ms));
+                return false;
+            }
+            pair.exchanges_ms.push_back(now_ms);
+        }
+        pair.last = Some((forward, now_ms));
+        true
+    }
+
+    fn active_holds(&self, now_ms: i64) -> Vec<BotLoopHold<'_>> {
+        self.pairs
+            .iter()
+            .filter_map(|((first, second), pair)| {
+                let until_ms = pair.hold_until_ms.filter(|&until_ms| until_ms > now_ms)?;
+                Some(BotLoopHold {
+                    first,
+                    second,
+                    reason: WakeHoldReason::BotLoop,
+                    until_ms,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Serialize)]
+struct BotLoopHold<'a> {
+    first: &'a str,
+    second: &'a str,
+    reason: WakeHoldReason,
+    until_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum WakeDeliveryFeedback {
+    Failed {
+        target: String,
+        provider: String,
+        http_status: Option<u16>,
+        code: Option<String>,
+    },
+    Cleared {
+        target: String,
+        provider: String,
+    },
+}
+
+fn auth_billing_failure(status: Option<u16>, code: Option<&str>) -> Option<WakeHoldReason> {
+    match (status, code) {
+        (Some(HTTP_SERVER_ERROR_START..=HTTP_SERVER_ERROR_END), _) => None,
+        (Some(HTTP_PAYMENT_REQUIRED), _)
+        | (_, Some("insufficient_quota" | "credit_balance_too_low")) => {
+            Some(WakeHoldReason::Billing)
+        }
+        (Some(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN), _) | (_, Some("invalid_api_key")) => {
+            Some(WakeHoldReason::Authentication)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeliveryHold {
+    reason: WakeHoldReason,
+    until: Instant,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Event {
     sequence: u64,
     recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    human_originated: bool,
     #[serde(flatten)]
     wake: Wake,
 }
@@ -328,6 +503,8 @@ struct State {
     events: VecDeque<Event>,
     channels: BTreeMap<String, Cursor>,
     repos: BTreeMap<String, BTreeMap<u64, PrState>>,
+    #[serde(skip)]
+    bot_loops: BotLoopGuard,
 }
 
 impl Default for State {
@@ -338,12 +515,13 @@ impl Default for State {
             events: VecDeque::new(),
             channels: BTreeMap::new(),
             repos: BTreeMap::new(),
+            bot_loops: BotLoopGuard::default(),
         }
     }
 }
 
 impl State {
-    fn push(&mut self, recipients: Vec<String>, wake: Wake) {
+    fn push(&mut self, recipients: Vec<String>, wake: Wake, human_originated: bool) {
         if recipients.is_empty() {
             return;
         }
@@ -354,6 +532,7 @@ impl State {
         self.events.push_back(Event {
             sequence: self.sequence,
             recipients,
+            human_originated,
             wake,
         });
     }
@@ -411,6 +590,7 @@ impl State {
                         number,
                         state: state.clone(),
                     },
+                    false,
                 );
             }
         }
@@ -424,6 +604,7 @@ struct Entry<'a> {
     kind: &'static str,
     heading: &'a str,
     body: &'a str,
+    published_ms: Option<i64>,
 }
 
 fn entries(text: &str) -> Vec<Entry<'_>> {
@@ -443,7 +624,7 @@ fn entries(text: &str) -> Vec<Entry<'_>> {
             && let Some((author, rest)) =
                 line.strip_prefix("### [").and_then(|l| l.split_once("] "))
             && valid_id(author)
-            && let Some((_, rest)) = rest.split_once(" · ").or_else(|| rest.split_once(" | "))
+            && let Some((stamp, rest)) = rest.split_once(" · ").or_else(|| rest.split_once(" | "))
             && let Some(kind) = rest.split_whitespace().next()
             && let Some(kind) = ENTRY_KINDS.iter().copied().find(|known| *known == kind)
         {
@@ -457,6 +638,10 @@ fn entries(text: &str) -> Vec<Entry<'_>> {
                     kind,
                     heading: line,
                     body: "",
+                    published_ms: DateTime::parse_from_rfc3339(stamp.trim())
+                        .or_else(|_| DateTime::parse_from_str(stamp.trim(), "%Y-%m-%d %H:%M %z"))
+                        .ok()
+                        .map(|stamp| stamp.timestamp_millis()),
                 },
             ));
         }
@@ -518,12 +703,9 @@ fn fingerprint(entry: &Entry<'_>) -> String {
 }
 
 impl State {
-    fn update_channel(
-        &mut self,
-        channel: &str,
-        text: &str,
-        subscribers: &BTreeMap<String, Subscriber>,
-    ) {
+    fn update_channel(&mut self, channel: &str, text: &str, config: &WakeConfig, now_ms: i64) {
+        let subscribers = &config.subscribers;
+        self.bot_loops.prune(now_ms);
         let entries = entries(text);
         let ids: Vec<_> = entries.iter().map(fingerprint).collect();
         let previous = self.channels.remove(channel);
@@ -536,6 +718,7 @@ impl State {
                 .map_or(0, |pos| pos + 1),
             None => ids.len().saturating_sub(FIRST_RUN_LOOKBACK),
         };
+        let is_first_poll = previous.is_none();
         let mut recent = previous.map_or_else(VecDeque::new, |cursor| cursor.recent);
         let mut seen: BTreeSet<String> = recent.iter().cloned().collect();
         for (entry, id) in entries.iter().zip(&ids).skip(start) {
@@ -548,6 +731,25 @@ impl State {
             {
                 seen.remove(&evicted);
             }
+            let human = config
+                .human_authors
+                .contains(&entry.author.to_ascii_lowercase());
+            let mut senders = subscribers.iter().filter(|(target, sub)| {
+                entry.author.eq_ignore_ascii_case(target)
+                    || sub
+                        .aliases
+                        .iter()
+                        .any(|alias| entry.author.eq_ignore_ascii_case(alias))
+            });
+            let bot = senders.next().filter(|_| senders.next().is_none());
+            let recent = if is_first_poll {
+                entry.published_ms.is_some_and(|at_ms| {
+                    at_ms <= now_ms
+                        && at_ms > now_ms.saturating_sub(BOT_LOOP_WINDOW_SECS * MILLIS_PER_SEC)
+                })
+            } else {
+                true
+            };
             let recipients = subscribers
                 .iter()
                 .filter(|(target, subscriber)| {
@@ -564,7 +766,25 @@ impl State {
                                         || body_mentions(entry.body, alias)
                                 }))
                 })
-                .map(|(target, _)| target.clone())
+                .map(|(target, _)| target)
+                .filter(|target| {
+                    if human {
+                        if recent {
+                            self.bot_loops.reset_for(target);
+                        }
+                        return true;
+                    }
+                    // A historical replay or an unknown author has no evidence
+                    // of a live bot-to-bot exchange.
+                    bot.is_none_or(|(sender, _)| {
+                        if recent {
+                            self.bot_loops.admit(sender, target, now_ms)
+                        } else {
+                            !self.bot_loops.is_held(sender, target, now_ms)
+                        }
+                    })
+                })
+                .cloned()
                 .collect();
             self.push(
                 recipients,
@@ -573,6 +793,7 @@ impl State {
                     entry: id.clone(),
                     entry_type: entry.kind.into(),
                 },
+                human,
             );
         }
         self.channels.insert(
@@ -603,6 +824,7 @@ pub(crate) struct WakeRouter {
     dir: VerifiedDir,
     state: Mutex<State>,
     issues: Mutex<Vec<String>>,
+    delivery_holds: Mutex<BTreeMap<String, DeliveryHold>>,
     running: AtomicBool,
 }
 
@@ -641,6 +863,7 @@ impl WakeRouter {
             dir,
             state: Mutex::new(state),
             issues: Mutex::new(Vec::new()),
+            delivery_holds: Mutex::new(BTreeMap::new()),
             running: AtomicBool::new(false),
         })))
     }
@@ -678,9 +901,10 @@ impl WakeRouter {
             .retain(|id, _| self.config.channels.contains_key(id));
         next.repos
             .retain(|id, _| self.config.repositories.contains_key(id));
+        let now_ms = Utc::now().timestamp_millis();
         for (channel, path) in &self.config.channels {
             match channel_reader(path) {
-                Ok(data) => next.update_channel(channel, &data, &self.config.subscribers),
+                Ok(data) => next.update_channel(channel, &data, &self.config, now_ms),
                 Err(_) => issues.push(format!("channel_unavailable:{channel}")),
             }
         }
@@ -711,7 +935,59 @@ impl WakeRouter {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = issues;
     }
 
+    /// Report only a status/code from the delivery boundary. Raw errors and
+    /// credentials are never stored in the router or emitted in its status.
+    pub(crate) fn delivery_feedback(
+        &self,
+        feedback: WakeDeliveryFeedback,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        let (target, provider, reason, clear) = match feedback {
+            WakeDeliveryFeedback::Failed {
+                target,
+                provider,
+                http_status,
+                code,
+            } => (
+                target,
+                provider,
+                auth_billing_failure(http_status, code.as_deref()),
+                false,
+            ),
+            WakeDeliveryFeedback::Cleared { target, provider } => (target, provider, None, true),
+        };
+        if !self
+            .config
+            .subscribers
+            .get(&target)
+            .and_then(|subscriber| subscriber.provider.as_deref())
+            .is_some_and(|configured| configured.eq_ignore_ascii_case(&provider))
+        {
+            return Err("unknown_wake_delivery_scope");
+        }
+        let mut holds = self
+            .delivery_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds.retain(|_, hold| hold.until > now);
+        if clear {
+            holds.remove(&target);
+        } else if let Some(reason) = reason {
+            // Duplicate reports from deliveries already in flight do not
+            // extend an active cooldown.
+            holds.entry(target).or_insert(DeliveryHold {
+                reason,
+                until: now + Duration::from_secs(AUTH_BILLING_HOLD_COOLDOWN_SECS),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn status(&self) -> Value {
+        self.status_at(Instant::now(), Utc::now().timestamp_millis())
+    }
+
+    fn status_at(&self, now: Instant, now_ms: i64) -> Value {
         let running = self.running.load(Ordering::Acquire);
         let state = self
             .state
@@ -721,13 +997,44 @@ impl WakeRouter {
             .issues
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut holds = self
+            .delivery_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds.retain(|_, hold| hold.until > now);
+        let delivery_holds: Vec<_> = holds
+            .iter()
+            .map(|(target, hold)| {
+                serde_json::json!({
+                    "target": target,
+                    "provider": self.config.subscribers[target].provider,
+                    "reason": hold.reason,
+                    "remaining_ms": hold.until.saturating_duration_since(now).as_millis(),
+                })
+            })
+            .collect();
+        let events: Vec<_> = state
+            .events
+            .iter()
+            .cloned()
+            .filter_map(|mut event| {
+                if !event.human_originated {
+                    event
+                        .recipients
+                        .retain(|target| !holds.contains_key(target));
+                }
+                (!event.recipients.is_empty()).then_some(event)
+            })
+            .collect();
         serde_json::json!({
             "schema_version": STATE_VERSION,
             "running": running,
             "latest_sequence": state.sequence,
             "discarded_through": state.events.front().map_or(state.sequence, |event| event.sequence - 1),
-            "events": state.events,
+            "events": events,
             "issues": *issues,
+            "bot_loop_holds": state.bot_loops.active_holds(now_ms),
+            "delivery_holds": delivery_holds,
         })
     }
 }
@@ -749,6 +1056,185 @@ mod tests {
             body: Some(body.into()),
             mergeable,
         }
+    }
+
+    #[test]
+    fn wake_router_bot_loop_window_allows_normal_and_one_way_handoffs() {
+        let mut guard = BotLoopGuard::default();
+        let start_ms = 1_800_000_000_000;
+        for i in 0..MAX_BOT_EXCHANGES_IN_WINDOW * 2 {
+            let now_ms = start_ms + i as i64 * MILLIS_PER_SEC;
+            assert!(guard.admit("alpha", "beta", now_ms));
+            assert!(guard.admit("beta", "gamma", now_ms));
+            assert!(guard.admit("gamma", "alpha", now_ms));
+        }
+        assert!(guard.active_holds(start_ms).is_empty());
+    }
+
+    #[test]
+    fn wake_router_bot_loop_holds_both_directions_until_window_expires() {
+        let mut guard = BotLoopGuard::default();
+        let start_ms = 1_800_000_000_000;
+        for i in 0..=MAX_BOT_EXCHANGES_IN_WINDOW {
+            let (sender, target) = if i % 2 == 0 {
+                ("alpha", "beta")
+            } else {
+                ("beta", "alpha")
+            };
+            assert!(guard.admit(sender, target, start_ms + i as i64 * MILLIS_PER_SEC));
+        }
+        let now_ms = start_ms + (MAX_BOT_EXCHANGES_IN_WINDOW as i64 + 1) * MILLIS_PER_SEC;
+        assert!(!guard.admit("beta", "alpha", now_ms));
+        assert!(!guard.admit("alpha", "beta", now_ms));
+        assert!(guard.admit("alpha", "gamma", now_ms));
+        let holds = guard.active_holds(now_ms);
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].reason, WakeHoldReason::BotLoop);
+        assert!(guard.admit("beta", "alpha", holds[0].until_ms));
+    }
+
+    fn guarded_router(dir: &Path) -> Arc<WakeRouter> {
+        let config = WakeConfig::from_config(
+            &json!({"daemon_wake_router": {
+                "enabled": true, "channels": {"team": "channel.md"}, "human_authors": ["operator"],
+                "subscribers": {"alpha": {"aliases":["a-bot"], "provider":"codex"}, "beta": {}}
+            }}),
+            dir,
+        )
+        .unwrap();
+        WakeRouter::open(config, dir).unwrap().unwrap()
+    }
+
+    #[test]
+    fn wake_router_collab_guard_recognizes_aliases_and_human_reset() {
+        let dir = crate::storage::tests::temp_root("fw-wake-bot-loop");
+        let router = guarded_router(&dir);
+        let stamp = "2027-01-15 08:00 +0000";
+        let now_ms = DateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M %z")
+            .unwrap()
+            .timestamp_millis();
+        let mut log = String::new();
+        for i in 0..MAX_BOT_EXCHANGES_IN_WINDOW + 3 {
+            let (sender, target) = if i % 2 == 0 {
+                ("a-bot", "beta")
+            } else {
+                ("beta", "alpha")
+            };
+            log.push_str(&format!(
+                "### [{sender}] {stamp} | NOTE message {i}\n\n@{target}\n"
+            ));
+        }
+        let mut state = router.state.lock().unwrap();
+        state.update_channel("team", &log, &router.config, now_ms);
+        assert_eq!(state.events.len(), MAX_BOT_EXCHANGES_IN_WINDOW + 1);
+        assert_eq!(state.bot_loops.active_holds(now_ms).len(), 1);
+        log.push_str(&format!(
+            "### [operator] {stamp} | NOTE human reply\n\n@alpha\n"
+        ));
+        log.push_str(&format!("### [a-bot] {stamp} | NOTE resumed\n\n@beta\n"));
+        state.update_channel("team", &log, &router.config, now_ms);
+        assert!(state.bot_loops.active_holds(now_ms).is_empty());
+        assert_eq!(state.events.len(), MAX_BOT_EXCHANGES_IN_WINDOW + 3);
+        assert!(state.events[state.events.len() - 2].human_originated);
+        assert_eq!(state.events.back().unwrap().recipients, ["beta"]);
+        drop(state);
+        drop(router);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wake_router_holds_automated_retries_by_target_and_provider() {
+        let dir = crate::storage::tests::temp_root("fw-wake-delivery-hold");
+        let router = guarded_router(&dir);
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(AUTH_BILLING_HOLD_COOLDOWN_SECS);
+        let report =
+            |provider: &str, http_status, code: Option<&str>| WakeDeliveryFeedback::Failed {
+                target: "alpha".into(),
+                provider: provider.into(),
+                http_status,
+                code: code.map(str::to_owned),
+            };
+        let mut state = router.state.lock().unwrap();
+        let log = "### [beta] 2027-01-15 08:00 +0000 | NOTE automated\n\n@alpha\n\n### [operator] 2027-01-15 08:00 +0000 | NOTE human\n\n@alpha\n";
+        state.update_channel("team", log, &router.config, 1_800_000_000_000);
+        drop(state);
+        assert!(
+            router
+                .delivery_feedback(report("other", Some(HTTP_UNAUTHORIZED), None), now)
+                .is_err()
+        );
+        for (status, code) in [
+            (Some(503), None),
+            (None, Some("timeout")),
+            (Some(429), None),
+        ] {
+            router
+                .delivery_feedback(report("codex", status, code), now)
+                .unwrap();
+            assert_eq!(
+                router.status_at(now, 0)["events"].as_array().unwrap().len(),
+                2
+            );
+        }
+        router
+            .delivery_feedback(report("codex", Some(HTTP_UNAUTHORIZED), None), now)
+            .unwrap();
+        let held = router.status_at(now, 0);
+        assert_eq!(held["delivery_holds"][0]["reason"], "authentication");
+        assert_eq!(held["delivery_holds"][0]["target"], "alpha");
+        assert_eq!(held["events"].as_array().unwrap().len(), 1);
+        assert_eq!(held["events"][0]["human_originated"], true);
+        router
+            .delivery_feedback(
+                report("codex", None, Some("insufficient_quota")),
+                now + cooldown / 2,
+            )
+            .unwrap();
+        assert_eq!(
+            router.status_at(now + cooldown, 0)["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        router
+            .delivery_feedback(
+                report("codex", None, Some("credit_balance_too_low")),
+                now + cooldown,
+            )
+            .unwrap();
+        assert_eq!(
+            router.status_at(now + cooldown, 0)["delivery_holds"][0]["reason"],
+            "billing"
+        );
+        router
+            .delivery_feedback(
+                WakeDeliveryFeedback::Cleared {
+                    target: "alpha".into(),
+                    provider: "codex".into(),
+                },
+                now + cooldown,
+            )
+            .unwrap();
+        assert_eq!(
+            router.status_at(now + cooldown, 0)["delivery_holds"],
+            json!([])
+        );
+        assert_eq!(
+            auth_billing_failure(Some(HTTP_FORBIDDEN), None),
+            Some(WakeHoldReason::Authentication)
+        );
+        assert_eq!(
+            auth_billing_failure(Some(HTTP_PAYMENT_REQUIRED), None),
+            Some(WakeHoldReason::Billing)
+        );
+        assert_eq!(
+            auth_billing_failure(None, Some("invalid_api_key")),
+            Some(WakeHoldReason::Authentication)
+        );
+        drop(router);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

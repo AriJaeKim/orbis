@@ -608,7 +608,7 @@ fn provider_entry(providers: &Value, provider: ProviderKind) -> Option<&Value> {
     keys.iter().find_map(|k| map.get(*k))
 }
 
-fn provider_is_disabled(providers: &Value, provider: ProviderKind) -> bool {
+pub(crate) fn provider_is_disabled(providers: &Value, provider: ProviderKind) -> bool {
     provider_entry(providers, provider)
         .and_then(|entry| entry.get("enabled"))
         .is_some_and(|v| v == &Value::Bool(false))
@@ -648,7 +648,30 @@ fn is_confirmed_weekly_only_codex(meter: &Value) -> bool {
 }
 
 /// The latest reset among fresh, exhausted windows for a subscription provider.
-pub(crate) fn exhausted_reset_ms(status: &Value, provider: &str, now: DateTime<Utc>) -> Option<i64> {
+pub(crate) fn exhausted_reset_ms(
+    status: &Value,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    quota_window_reset_ms(status, provider, now, false)
+}
+
+/// Schedules can also defer on a provider-reported rate limit when it has an
+/// unambiguous fresh reset. A spent-credit or workspace limit has no such reset.
+pub(crate) fn schedule_quota_reset_ms(
+    status: &Value,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    quota_window_reset_ms(status, provider, now, true)
+}
+
+fn quota_window_reset_ms(
+    status: &Value,
+    provider: &str,
+    now: DateTime<Utc>,
+    allow_reported_rate_limit: bool,
+) -> Option<i64> {
     let meters = &status["meters"];
     let meter = match provider {
         "claude" | "codex" => meters.get(provider)?,
@@ -657,23 +680,57 @@ pub(crate) fn exhausted_reset_ms(status: &Value, provider: &str, now: DateTime<U
             .or_else(|| status.get("gemini_meter"))?,
         _ => return None,
     };
-    if meter["ok"] != true || meter["stale"] == true || meter["reset_invalid"] == true
-        || is_demo_object(meter) || is_timestamp_stale(&meter["as_of"], now)
+    if is_demo_object(status)
+        || meter["ok"] != true
+        || meter["stale"] == true
+        || meter["reset_invalid"] == true
+        || is_demo_object(meter)
+        || is_timestamp_stale(&meter["as_of"], now)
     {
         return None;
     }
-    let now_s = now.timestamp_millis() as f64 / 1000.0;
-    ["five_hour", "seven_day", "weekly", "primary", "secondary"].iter()
+    const MILLIS_PER_SECOND: f64 = 1000.0;
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    let windows = ["five_hour", "seven_day", "weekly", "primary", "secondary"]
+        .iter()
         .filter_map(|key| {
             let window = &meter[*key];
-            if !matches!(read_window(window, None, now_s), WindowReading::Valid(100.0)) {
+            let WindowReading::Valid(pct) = read_window(window, None, now_s) else {
                 return None;
-            }
-            let reset = window.get("resets_at_epoch").and_then(Value::as_f64)
-                .or_else(|| parse_timestamp_s(&window["resets_at"]));
-            fw_core::providers::known_reset_at(reset).map(|reset| (reset * 1000.0).ceil() as i64)
-        })
-        .max()
+            };
+            let epoch = window.get("resets_at_epoch").and_then(Value::as_f64);
+            let timestamp = parse_timestamp_s(&window["resets_at"]);
+            let reset = match (epoch, timestamp) {
+                (Some(epoch), Some(timestamp))
+                    if (epoch - timestamp).abs() > RESET_ROUNDING_TOLERANCE_S =>
+                {
+                    return None;
+                }
+                (Some(epoch), Some(timestamp)) => Some(epoch.max(timestamp)),
+                _ => epoch.or(timestamp),
+            };
+            let reset = fw_core::providers::known_reset_at(reset)?;
+            Some((pct, (reset * MILLIS_PER_SECOND).ceil() as i64))
+        });
+    // Exhausted windows take precedence over the provider-level rate-limit
+    // flag, which does not identify the window or the cause of the limit.
+    let mut exhausted = None;
+    let mut reported = None;
+    let mut conflicting = false;
+    for (pct, reset) in windows {
+        if pct >= QUOTA_EXHAUSTED_PCT {
+            exhausted = Some(exhausted.map_or(reset, |previous: i64| previous.max(reset)));
+        }
+        conflicting |= reported.is_some_and(|previous| previous != reset);
+        reported = Some(reset);
+    }
+    exhausted.or_else(|| {
+        (allow_reported_rate_limit
+            && !conflicting
+            && meter["limit_reached"] == "rate_limit_reached")
+            .then_some(reported)
+            .flatten()
+    })
 }
 
 fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {

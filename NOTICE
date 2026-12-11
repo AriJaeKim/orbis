@@ -28,11 +28,14 @@ palettes are excluded and remain the property of T3 Tools Inc.
 
 Portions derived from earendil-works/pi (https://github.com/earendil-works/pi):
 Orbis adapts prompt cache warming policy from Pi by Mario Zechner and
-Earendil Works under the MIT License below.
+Earendil Works under the MIT License below. Pi's codemode tool ranking
+(packages/codemode/src/ranking.ts) also inspired Orbis's deferred tool search.
 
 Portions derived from NousResearch/hermes-agent
 (https://github.com/NousResearch/hermes-agent):
-Orbis adapts repetition detection from Hermes Agent under the MIT License
+Orbis adapts repetition detection and draws on deferred tool search
+(tools/deferral.py), cron quota holds (cron/quota_hold.py), and bot loop
+guarding (gateway/bot_loop_guard.py) from Hermes Agent under the MIT License
 below. The upstream LICENSE credits Copyright (c) 2025 Nous Research.
 Upstream credentials, the Google Cloud OAuth Client ID, Nous Portal
 endpoints, and upstream branding are excluded from the adaptation.

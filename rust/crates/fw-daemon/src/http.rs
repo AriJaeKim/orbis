@@ -831,6 +831,7 @@ enum Resource<'a> {
     Health,
     WakeStatus,
     WakePoll,
+    WakeDelivery,
     Status,
     Pacing,
     Providers,
@@ -1116,6 +1117,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         "/v1/wake/status" => Some(Resource::WakeStatus),
         "/v1/wake/poll" => Some(Resource::WakePoll),
+        "/v1/wake/delivery" => Some(Resource::WakeDelivery),
         "/v1/wake/inbox" => Some(Resource::WakeInbox),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
@@ -1436,7 +1438,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Worktree(_) => "DELETE",
         Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
         Resource::WakeStatus => "GET, HEAD",
-        Resource::WakePoll => "POST",
+        Resource::WakePoll | Resource::WakeDelivery => "POST",
         Resource::Schedules => "GET, HEAD, POST",
         Resource::Schedule(_) => "PATCH, DELETE",
         Resource::ScheduleRun(_) => "POST",
@@ -1579,7 +1581,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Worktree(_) => method == "DELETE",
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
-        Resource::WakePoll => method == "POST",
+        Resource::WakePoll | Resource::WakeDelivery => method == "POST",
         Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::ScheduleRun(_) => method == "POST",
@@ -1609,6 +1611,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
         Resource::Thread(_) => MAX_THREAD_PATCH_BODY_BYTES,
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
+        Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
         Resource::Schedules | Resource::Schedule(_) => MAX_SCHEDULE_WRITE_BODY_BYTES,
         Resource::ScheduleRun(_) => MAX_SCHEDULE_RUN_BODY_BYTES,
@@ -2187,6 +2190,7 @@ fn representation(
         | Resource::FleetPeers
         | Resource::WakeStatus
         | Resource::WakePoll
+        | Resource::WakeDelivery
         | Resource::WakeInbox
         | Resource::PrWatches
         | Resource::PrWatchCreate
@@ -2574,6 +2578,7 @@ fn preflight_head<'a>(
         res,
         Resource::WakeStatus
             | Resource::WakePoll
+            | Resource::WakeDelivery
             | Resource::McpConfigs
             | Resource::McpServers
             | Resource::McpServer(_)
@@ -3521,6 +3526,16 @@ fn respond_wake(
     };
     if res == Resource::WakeStatus {
         return json_response(200, &router.status());
+    }
+    if res == Resource::WakeDelivery {
+        let feedback = match serde_json::from_slice(head.body) {
+            Ok(feedback) => feedback,
+            Err(_) => return error(400, "invalid_wake_delivery_feedback"),
+        };
+        return match router.delivery_feedback(feedback, std::time::Instant::now()) {
+            Ok(()) => json_response(200, &json!({"accepted": true})),
+            Err(code) => error(400, code),
+        };
     }
     match router.start() {
         Ok(true) => json_response(202, &json!({"accepted": true})),
@@ -5315,7 +5330,10 @@ fn route_full(
                 && head.body.len() as u64 != n
             {
                 error(400, "malformed_request")
-            } else if matches!(res, Resource::WakeStatus | Resource::WakePoll) {
+            } else if matches!(
+                res,
+                Resource::WakeStatus | Resource::WakePoll | Resource::WakeDelivery
+            ) {
                 respond_wake(res, &head, services.wake_router)
             } else if is_schedule_resource(res) {
                 respond_schedules(res, &head, services.schedules, now)
@@ -7171,7 +7189,10 @@ impl LoopbackServer {
                 error(409, "verification_in_progress")
             } else if matches!(res, Resource::ProviderPacingMode | Resource::ProviderAuth) {
                 rw_options_response(res, &head, self.rw_options.as_ref())
-            } else if matches!(res, Resource::WakeStatus | Resource::WakePoll) {
+            } else if matches!(
+                res,
+                Resource::WakeStatus | Resource::WakePoll | Resource::WakeDelivery
+            ) {
                 respond_wake(res, &head, self.wake_router.as_ref())
             } else if is_schedule_resource(res) {
                 respond_schedules(res, &head, Some(&self.schedules), Utc::now())
@@ -13888,6 +13909,41 @@ mod tests {
         assert_eq!(send(&get(poll_path, &hdr), Some(&token)).status, 405);
         assert_eq!(send(&get("/v1/wake/status?repo=owner/repo", &hdr), Some(&token)).status, 400);
         assert_eq!(send(&get(status_path, &hdr), Some(&token)).status, 503);
+    }
+
+    #[test]
+    fn wake_router_delivery_requires_bearer_and_reports_scoped_hold() {
+        let dir = crate::storage::tests::temp_root("fw-http-wake-delivery");
+        let config = crate::wake_router::WakeConfig::from_config(
+            &json!({"daemon_wake_router": {
+                "enabled": true, "channels": {"team": "channel.md"},
+                "subscribers": {"worker": {"provider": "codex"}}
+            }}),
+            &dir,
+        )
+        .unwrap();
+        let router = crate::wake_router::WakeRouter::open(config, &dir).unwrap();
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_wake_router(router);
+        let path = "/v1/wake/delivery";
+        let failed =
+            br#"{"outcome":"failed","target":"worker","provider":"codex","http_status":401}"#;
+        let (status, _) = schedule_socket_exchange(&server, &post(path, "", failed));
+        assert_eq!(status, 401);
+        let hdr = schedule_auth();
+        let (status, _) = schedule_socket_exchange(&server, &post(path, &hdr, failed));
+        assert_eq!(status, 200);
+        let (status, report) = schedule_socket_exchange(&server, &get("/v1/wake/status", &hdr));
+        assert_eq!(status, 200);
+        assert_eq!(report["delivery_holds"][0]["reason"], "authentication");
+        let cleared = br#"{"outcome":"cleared","target":"worker","provider":"codex"}"#;
+        let (status, _) = schedule_socket_exchange(&server, &post(path, &hdr, cleared));
+        assert_eq!(status, 200);
+        let (_, report) = schedule_socket_exchange(&server, &get("/v1/wake/status", &hdr));
+        assert_eq!(report["delivery_holds"], json!([]));
+        drop(server);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
