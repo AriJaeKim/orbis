@@ -347,6 +347,20 @@ fn compact_session_start_replays_context_without_rewinding_events() {
 }
 
 #[test]
+fn zero_dedup_ttl_does_not_reemit_pace_on_prompt_submit() {
+    let dir = skill_with_status("zero-ttl-no-reemit");
+    let skill = dir.path();
+    let mut cfg = InjectConfig::compact_defaults();
+    cfg.dedup_ttl_s = 0.0;
+    let first = context_of(&hook_stdout(skill, "s", &cfg));
+    assert!(!first.is_empty());
+    assert!(
+        hook_stdout(skill, "s", &cfg).is_empty(),
+        "dedup_ttl_s=0 must not force pace re-emission on ordinary UserPromptSubmit"
+    );
+}
+
+#[test]
 fn end_to_end_dedup_suppresses_repeated_event_and_emits_new_one() {
     let dir = skill_with_status("dedup");
     let skill = dir.path();

@@ -2416,7 +2416,8 @@ impl NativeHarnessRunner {
             return None;
         }
         let messages = payload["messages"].as_array()?;
-        let system: Vec<_> = messages[..count].iter().map(fingerprint).collect();
+        let system_messages = messages.get(..count)?;
+        let system: Vec<_> = system_messages.iter().map(fingerprint).collect();
         let tools: Vec<_> = request.tools.iter().map(fingerprint).collect();
         let mut hash = Sha256::new();
         hash.update(b"v1");
@@ -2430,7 +2431,7 @@ impl NativeHarnessRunner {
         let previous = self.prefixes.lock().ok()?.get(&window).cloned();
         if let Some(old) = previous.filter(|s| s.digest == receipt) {
             frame["base"] = json!(receipt);
-            frame["system"] = positional_patch(&old.system, &system, &messages[..count]);
+            frame["system"] = positional_patch(&old.system, &system, system_messages);
             frame["tools"] = positional_patch(&old.tools, &tools, &request.tools);
             payload["messages"].as_array_mut()?.drain(..count);
             payload.as_object_mut()?.remove("tools");

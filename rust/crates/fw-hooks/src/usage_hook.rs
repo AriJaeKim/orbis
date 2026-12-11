@@ -278,10 +278,14 @@ where
 
 /// [`compute`] with the session's injection settings (see [`crate::inject`]).
 pub fn compute_cfg(skill: &Path, sid: &str, cfg: &InjectConfig) -> String {
+    compute_cfg_refresh(skill, sid, cfg, false)
+}
+
+fn compute_cfg_refresh(skill: &Path, sid: &str, cfg: &InjectConfig, force_refresh: bool) -> String {
     if let Some(now) = crate::contract_now() {
-        return compute_with_config(skill, sid, || now, LOCK_WAIT, cfg);
+        return compute_with_config_inner(skill, sid, || now, LOCK_WAIT, cfg, force_refresh);
     }
-    compute_with_config(skill, sid, now_unix, LOCK_WAIT, cfg)
+    compute_with_config_inner(skill, sid, now_unix, LOCK_WAIT, cfg, force_refresh)
 }
 
 /// Core of every `compute*` entry point. With compaction off the returned text is the Python
@@ -292,9 +296,23 @@ pub fn compute_cfg(skill: &Path, sid: &str, cfg: &InjectConfig) -> String {
 pub fn compute_with_config<F>(
     skill: &Path,
     sid: &str,
+    clock: F,
+    lock_wait: Duration,
+    cfg: &InjectConfig,
+) -> String
+where
+    F: FnMut() -> f64,
+{
+    compute_with_config_inner(skill, sid, clock, lock_wait, cfg, false)
+}
+
+fn compute_with_config_inner<F>(
+    skill: &Path,
+    sid: &str,
     mut clock: F,
     lock_wait: Duration,
     cfg: &InjectConfig,
+    force_refresh: bool,
 ) -> String
 where
     F: FnMut() -> f64,
@@ -391,7 +409,7 @@ where
         me = Map::new();
         off = end_offset(&ev);
     }
-    if first_look || (cfg.compact && cfg.dedup && cfg.dedup_ttl_s == 0.0) {
+    if first_look || (force_refresh && cfg.compact && cfg.dedup) {
         if let Some(pl) = st.get("pace_line").and_then(Value::as_str) {
             if !pl.is_empty() {
                 let prefix = if stale { "last known (stale): " } else { "" };
@@ -437,9 +455,9 @@ where
         me.insert("warned".to_owned(), json!(now));
     }
 
-    let refreshed = cfg.compact
+    let refreshed = force_refresh
+        && cfg.compact
         && cfg.dedup
-        && cfg.dedup_ttl_s == 0.0
         && me.remove(inject::STATE_KEY).is_some();
     let mut inject_state: Option<Value> = None;
     let emitted: Vec<String> = if cfg.compact {
@@ -524,11 +542,11 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
     let sid = py_str_or(data.get("session_id"), "?");
     // SessionStart also fires after compaction, with the same session id.
     // An anonymous event cannot establish continuity with a previous caller.
-    let mut effective = cfg.clone();
-    if event == "SessionStart" || sid == "?" || sid.trim().is_empty() {
-        effective.dedup_ttl_s = 0.0;
-    }
-    let text = inject::cap_utf8(&compute_cfg(skill, &sid, &effective), cfg.max_bytes);
+    let force_refresh = event == "SessionStart" || sid == "?" || sid.trim().is_empty();
+    let text = inject::cap_utf8(
+        &compute_cfg_refresh(skill, &sid, cfg, force_refresh),
+        cfg.max_bytes,
+    );
     if !text.is_empty() && EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
         let mut inner = Map::new();
         inner.insert("hookEventName".to_owned(), Value::String(event));
