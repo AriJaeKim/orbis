@@ -4951,7 +4951,7 @@ pub struct WebHostConfig {
     pub prompt_history_path: Option<PathBuf>,
     pub prompt_trace_store: Arc<PromptTraceStore>,
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
-    active_thread_prompts: Arc<Mutex<BTreeMap<String, Arc<AtomicU8>>>>,
+    active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
@@ -4975,6 +4975,11 @@ fn thread_prompt_interrupted() -> bool {
     })
 }
 
+struct ThreadPromptState {
+    signal: Arc<AtomicU8>,
+    recorded: bool,
+}
+
 struct ActiveThreadPrompt<'a> {
     config: &'a WebHostConfig,
     id: &'a str,
@@ -4984,16 +4989,40 @@ struct ActiveThreadPrompt<'a> {
 
 impl ActiveThreadPrompt<'_> {
     fn finish(&self) -> bool {
+        let _active = self.config.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.signal.compare_exchange(
             PROMPT_RUNNING, PROMPT_FINISHING, Ordering::AcqRel, Ordering::Acquire,
         ).is_ok()
+    }
+
+    fn record_run(&self, message_id: String, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        let mut active = self.config.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.signal.load(Ordering::Acquire) == PROMPT_INTERRUPTED {
+            return Ok(false);
+        }
+        let state = active.get_mut(self.id).expect("active prompt owns its map entry");
+        let store = self.config.prompt_threads.as_ref().expect("recording requires a thread store");
+        store.lock().map_err(|_| io::Error::other("thread store lock poisoned"))?
+            .begin_recorded_run(self.id, message_id, now)?;
+        state.recorded = true;
+        Ok(true)
     }
 }
 
 impl Drop for ActiveThreadPrompt<'_> {
     fn drop(&mut self) {
-        self.config.active_thread_prompts.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).remove(self.id);
+        let mut active = self.config.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = active.remove(self.id)
+            && state.recorded
+            && let Err(error) = self.config.finish_recorded_prompt(
+                self.id, crate::restart_continuation::RunStatus::Failed,
+            )
+        {
+            eprintln!("warning: failed to settle recorded prompt: {error}");
+        }
         PROMPT_INTERRUPT.replace(self.previous.take());
     }
 }
@@ -5036,7 +5065,7 @@ impl WebHostConfig {
             return None;
         };
         let signal = Arc::new(AtomicU8::new(PROMPT_RUNNING));
-        entry.insert(Arc::clone(&signal));
+        entry.insert(ThreadPromptState { signal: Arc::clone(&signal), recorded: false });
         let previous = PROMPT_INTERRUPT.replace(Some(Arc::clone(&signal)));
         Some(ActiveThreadPrompt { config: self, id, signal, previous })
     }
@@ -5047,13 +5076,33 @@ impl WebHostConfig {
             .contains_key(id)
     }
 
+    fn finish_recorded_prompt(
+        &self,
+        id: &str,
+        status: crate::restart_continuation::RunStatus,
+    ) -> Result<(), StoreError> {
+        if let Some(store) = &self.prompt_threads {
+            store.lock().map_err(|_| io::Error::other("thread store lock poisoned"))?
+                .finish_recorded_run(id, status, Utc::now())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn interrupt_thread_prompt(&self, id: &str) -> Response {
         let active = self.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(signal) = active.get(id) else {
+        let Some(state) = active.get(id) else {
             return error(409, "no_active_thread_prompt");
         };
-        if signal.compare_exchange(
+        if state.signal.load(Ordering::Acquire) == PROMPT_FINISHING {
+            return error(409, "no_active_thread_prompt");
+        }
+        if state.recorded && self.finish_recorded_prompt(
+            id, crate::restart_continuation::RunStatus::Cancelled,
+        ).is_err() {
+            return error(500, "thread_interrupt_save_failed");
+        }
+        if state.signal.compare_exchange(
             PROMPT_RUNNING, PROMPT_INTERRUPTED, Ordering::AcqRel, Ordering::Acquire,
         ) == Err(PROMPT_FINISHING) {
             return error(409, "no_active_thread_prompt");
@@ -8039,18 +8088,18 @@ fn append_thread_prompt_message(
     role: &str,
     content: &str,
     now: DateTime<Utc>,
-) -> Result<bool, StoreError> {
+) -> Result<(String, bool), StoreError> {
     let bounded = truncate_utf8_bytes(content, MAX_MESSAGE_CONTENT_BYTES);
     let partial = bounded.len() != content.len();
     let threads = store.lock().map_err(|_| io::Error::other("thread store lock poisoned"))?;
-    threads.append_message(id, NewMessage {
+    let (message, _) = threads.append_message(id, NewMessage {
         id: None,
         role: role.to_owned(),
         content: bounded.to_owned(),
         finish_reason: None,
         partial,
     }, now)?;
-    Ok(partial)
+    Ok((message.id, partial))
 }
 
 /// Handle `POST /api/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
@@ -8677,10 +8726,16 @@ pub fn respond_api_prompt_with_all_stores(
         prompt_id: prompt_id.clone(),
     };
 
-    if let Some((store, id)) = recording
-        && append_thread_prompt_message(store, id, "user", &raw_prompt, now).is_err()
-    {
-        return error(500, "thread_user_message_save_failed");
+    if let Some((store, id)) = recording {
+        let Ok((message_id, _)) = append_thread_prompt_message(store, id, "user", &raw_prompt, now) else {
+            return error(500, "thread_user_message_save_failed");
+        };
+        let active = active.as_ref().expect("recording requires an active thread prompt");
+        match active.record_run(message_id, now) {
+            Ok(true) => {}
+            Ok(false) => return error(409, "prompt_interrupted"),
+            Err(_) => return error(500, "thread_run_save_failed"),
+        }
     }
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     let started = Instant::now();
@@ -8754,7 +8809,16 @@ pub fn respond_api_prompt_with_all_stores(
             }
             let thread_reply_truncated = match recording {
                 Some((store, id)) => match append_thread_prompt_message(store, id, "assistant", &out.reply, Utc::now()) {
-                    Ok(partial) => partial,
+                    Ok((_, partial)) => {
+                        if let Some(config) = config
+                            && let Err(error) = config.finish_recorded_prompt(
+                                id, crate::restart_continuation::RunStatus::Completed,
+                            )
+                        {
+                            eprintln!("warning: failed to settle completed prompt: {error}");
+                        }
+                        partial
+                    }
                     Err(_) => return error(500, "thread_reply_save_failed"),
                 },
                 None => false,
