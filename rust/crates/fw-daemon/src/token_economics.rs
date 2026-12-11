@@ -1,9 +1,11 @@
-//! Project a local T3 UsageSummary into aggregate token and estimated cost figures.
+//! Project local token summaries using external charges or offline model rates.
+#![forbid(unsafe_code)]
 
 use crate::{http::SCHEMA_VERSION, storage};
 use fw_core::{
     json::{Limits, parse_strict},
     secrets,
+    usage_pricing::{RateTable, Usage, price_usage},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +19,7 @@ use std::{
 };
 
 const MAX_SUMMARY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RATE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SUMMARY_DEPTH: usize = 32;
 const MAX_LABEL_BYTES: usize = 128;
 const SUPPORTED_CONTRACT_VERSIONS: std::ops::RangeInclusive<u32> = 4..=6;
@@ -77,10 +80,49 @@ struct Bucket {
     provider: Provider,
     model: String,
     totals: Tokens,
-    cost_usd: f64,
-    cache_savings_usd: f64,
+    cost_usd: Option<f64>,
+    cache_savings_usd: Option<f64>,
     category_cost_usd: Option<CategoryCost>,
-    cost_source: CostSource,
+    cost_source: Option<CostSource>,
+    #[serde(default)]
+    model_calls: u64,
+}
+
+impl Bucket {
+    fn fill_missing_cost(&mut self, rates: &RateTable) {
+        if self.cost_usd.is_some() && !matches!(self.cost_source, Some(CostSource::Unpriced)) {
+            return;
+        }
+        let usage = Usage {
+            model: &self.model,
+            uncached_input: self.totals.uncached_input_tokens,
+            cached_input: self.totals.cached_input_tokens,
+            cache_write: self.totals.cache_write_tokens,
+            output: self.totals.output_tokens,
+            reasoning: self.totals.reasoning_tokens,
+            model_calls: self.model_calls,
+            ..Usage::default()
+        };
+        let Some(priced) = price_usage(rates, &usage, None) else {
+            return;
+        };
+        let category = priced.categories.map(|cost| CategoryCost {
+            input: cost.input,
+            cache_read: cost.cache_read,
+            cache_write: cost.cache_write,
+            output: cost.output,
+        });
+        if add_usd(0.0, priced.cost_usd).is_some()
+            && category
+                .as_ref()
+                .is_none_or(|cost| cost.subtotal().is_some())
+        {
+            self.cost_usd = Some(priced.cost_usd);
+            self.cache_savings_usd = add_usd(0.0, priced.cache_savings_usd);
+            self.category_cost_usd = category;
+            self.cost_source = Some(CostSource::ModelPriced);
+        }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -161,6 +203,7 @@ fn add_usd(total: f64, amount: f64) -> Option<f64> {
 struct Aggregate {
     tokens: Tokens,
     has_unpriced_bucket: bool,
+    has_unknown_savings: bool,
     unpriced_tokens: u64,
     cost_usd: f64,
     cache_savings_usd: f64,
@@ -193,18 +236,25 @@ struct Payload {
 impl Aggregate {
     fn add(&mut self, bucket: &Bucket) -> Option<()> {
         self.tokens.add(&bucket.totals)?;
-        if matches!(bucket.cost_source, CostSource::Unpriced) {
+        let cost_usd = bucket
+            .cost_usd
+            .filter(|_| !matches!(bucket.cost_source, Some(CostSource::Unpriced)));
+        let Some(cost_usd) = cost_usd else {
             self.has_unpriced_bucket = true;
             self.unpriced_tokens = self
                 .unpriced_tokens
                 .checked_add(bucket.totals.processed()?)?;
             return Some(());
+        };
+        self.cost_usd = add_usd(self.cost_usd, cost_usd)?;
+        if let Some(savings) = bucket.cache_savings_usd {
+            self.cache_savings_usd = add_usd(self.cache_savings_usd, savings)?;
+        } else {
+            self.has_unknown_savings = true;
         }
-        self.cost_usd = add_usd(self.cost_usd, bucket.cost_usd)?;
-        self.cache_savings_usd = add_usd(self.cache_savings_usd, bucket.cache_savings_usd)?;
         if let Some(category) = &bucket.category_cost_usd {
             let subtotal = category.subtotal()?;
-            if subtotal <= bucket.cost_usd + CATEGORY_COST_TOLERANCE_USD {
+            if subtotal <= cost_usd + CATEGORY_COST_TOLERANCE_USD {
                 self.category_cost.add(category)?;
             }
         }
@@ -222,7 +272,8 @@ impl Aggregate {
             cost_complete,
             unpriced_tokens: self.unpriced_tokens,
             total_cost_usd: cost_complete.then_some(self.cost_usd),
-            cache_savings_usd: cost_complete.then_some(self.cache_savings_usd),
+            cache_savings_usd: (cost_complete && !self.has_unknown_savings)
+                .then_some(self.cache_savings_usd),
         })
     }
 }
@@ -251,7 +302,7 @@ fn model_label(model: &str) -> &str {
     }
 }
 
-fn project(bytes: &[u8]) -> Option<Value> {
+fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
     let value = parse_strict(
         bytes,
         Limits {
@@ -265,12 +316,12 @@ fn project(bytes: &[u8]) -> Option<Value> {
         if !bucket.get("totals").is_some_and(Value::is_object)
             || bucket
                 .get("categoryCostUsd")
-                .is_some_and(|v| !v.is_object())
+                .is_some_and(|v| !v.is_null() && !v.is_object())
         {
             return None;
         }
     }
-    let summary: UsageSummary = serde_json::from_value(value).ok()?;
+    let mut summary: UsageSummary = serde_json::from_value(value).ok()?;
     if !SUPPORTED_CONTRACT_VERSIONS.contains(&summary.contract_version)
         || summary.buckets.is_empty()
     {
@@ -280,7 +331,10 @@ fn project(bytes: &[u8]) -> Option<Value> {
     let mut total = Aggregate::default();
     let mut providers = BTreeMap::<_, Aggregate>::new();
     let mut models = BTreeMap::<_, Aggregate>::new();
-    for bucket in &summary.buckets {
+    for bucket in &mut summary.buckets {
+        if let Some(rates) = rates {
+            bucket.fill_missing_cost(rates);
+        }
         total.add(bucket)?;
         let provider = bucket.provider.label();
         providers.entry(provider).or_default().add(bucket)?;
@@ -332,7 +386,7 @@ pub(crate) fn unavailable_value() -> Value {
 #[cfg(test)]
 pub(crate) fn read_summary(path: Option<&Path>) -> Value {
     path.and_then(|path| storage::read(path, MAX_SUMMARY_BYTES).ok())
-        .and_then(|bytes| project(&bytes))
+        .and_then(|bytes| project(&bytes, None))
         .unwrap_or_else(unavailable_value)
 }
 
@@ -423,11 +477,19 @@ pub(crate) struct TokenEconomicsCache {
 }
 
 impl TokenEconomicsCache {
-    pub(crate) fn spawn(path: Option<PathBuf>) -> Self {
-        Self::spawn_with_reader(path, Box::new(|p| storage::read(p, MAX_SUMMARY_BYTES)))
+    pub(crate) fn spawn(path: Option<PathBuf>, rate_path: Option<PathBuf>) -> Self {
+        Self::spawn_with_reader(
+            path,
+            rate_path,
+            Box::new(|p| storage::read(p, MAX_SUMMARY_BYTES)),
+        )
     }
 
-    pub(crate) fn spawn_with_reader(path: Option<PathBuf>, reader: SummaryReader) -> Self {
+    pub(crate) fn spawn_with_reader(
+        path: Option<PathBuf>,
+        rate_path: Option<PathBuf>,
+        reader: SummaryReader,
+    ) -> Self {
         let published = Arc::new(RwLock::new(Arc::new(unavailable_value())));
         let Some(path) = path else {
             return Self {
@@ -449,7 +511,7 @@ impl TokenEconomicsCache {
         let worker_sync = Arc::clone(&sync);
         let handle = thread::Builder::new()
             .name("fw-token-econ".into())
-            .spawn(move || run_worker(path, reader, worker_published, worker_sync))
+            .spawn(move || run_worker(path, rate_path, reader, worker_published, worker_sync))
             .ok();
 
         if handle.is_none() {
@@ -526,11 +588,14 @@ impl Drop for TokenEconomicsCache {
 
 fn run_worker(
     path: PathBuf,
+    rate_path: Option<PathBuf>,
     reader: SummaryReader,
     published: Arc<RwLock<Arc<Value>>>,
     sync: Arc<WorkerSync>,
 ) {
-    let mut last_generation: Option<FileGeneration> = None;
+    let mut last_generation = None;
+    let mut last_rate_generation = None;
+    let mut rates = None;
     loop {
         {
             let mut state = sync
@@ -550,12 +615,33 @@ fn run_worker(
             state.in_flight = true;
         }
 
+        let rate_generation = rate_path.as_deref().map(probe_generation);
+        let rates_changed = rate_generation != last_rate_generation;
+        if rates_changed {
+            rates = rate_path
+                .as_deref()
+                .filter(|_| matches!(rate_generation, Some(FileGeneration::Present { .. })))
+                .and_then(|path| storage::read(path, MAX_RATE_BYTES).ok())
+                .and_then(|bytes| {
+                    parse_strict(
+                        &bytes,
+                        Limits {
+                            max_bytes: MAX_RATE_BYTES,
+                            max_depth: MAX_SUMMARY_DEPTH,
+                        },
+                    )
+                    .ok()
+                })
+                .map(|document| RateTable::parse(&document));
+            last_rate_generation = rate_generation;
+        }
+
         let generation = probe_generation(&path);
-        if last_generation.as_ref() != Some(&generation) {
+        if rates_changed || last_generation.as_ref() != Some(&generation) {
             let next_value = match &generation {
                 FileGeneration::Present { .. } => reader(&path)
                     .ok()
-                    .and_then(|bytes| project(&bytes))
+                    .and_then(|bytes| project(&bytes, rates.as_ref()))
                     .unwrap_or_else(unavailable_value),
                 FileGeneration::Missing | FileGeneration::Invalid => unavailable_value(),
             };
@@ -599,7 +685,7 @@ pub(crate) mod tests {
     }
 
     fn project_fixture(value: &Value) -> Option<Value> {
-        project(&serde_json::to_vec(value).unwrap())
+        project(&serde_json::to_vec(value).unwrap(), None)
     }
 
     #[test]
@@ -719,7 +805,7 @@ pub(crate) mod tests {
             br#"{"contractVersion":6,"buckets":[]}"#,
             br#"{"contractVersion":6,"buckets":null}"#,
         ] {
-            assert!(project(bytes).is_none());
+            assert!(project(bytes, None).is_none());
         }
         let mut summary = summary_fixture();
         summary["contractVersion"] = json!(7);

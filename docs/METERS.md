@@ -613,3 +613,19 @@ file open. An agent that can only read files can open it without posting anythin
   Give each account its own skill folder (`--skill-dir`) in that case.
 
 An agent in `collab.agents` may optionally set `"weekly_reserve_pct": 2` to request an advisory STOP when its weekly usage reaches 98%. This is scoped to that agent, does not enforce a provider limit, and defaults to the existing 99% STOP threshold when omitted. Values must be numbers from 0 to 100. A missing usage window yields an unknown level unless a known window already warrants HOLD or STOP; being ahead of weekly pace alone suggests lighter work, not a pause.
+
+## Native daemon diagnostics
+
+With the loopback HTTP API enabled, authenticated requests to
+`GET /v1/telemetry/resources` return up to one hour of daemon process CPU and
+resident-memory samples, oldest first. Sampling runs every five seconds on a
+background worker. The response can have an empty `samples` array at startup.
+
+`GET /v1/token-economics` uses existing charges from the configured token
+summary. To estimate costs for buckets with token counts but no charge, set
+`token_economics.rates_path` in the skill's `config.json` to a local LiteLLM
+rate document. This uses the existing `token_economics.enabled` and
+`token_economics.summary_path` settings. Relative paths resolve from the
+skill directory. The daemon reads rates from disk. Missing rates leave
+affected costs unknown, and the endpoint reports unavailable if it has no
+usable token summary.

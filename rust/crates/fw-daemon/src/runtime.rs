@@ -174,9 +174,10 @@ const MAX_CONFIGURED_CONCURRENT_RUNS: usize = 64;
 const MAX_CONFIGURED_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIGURED_RETAINED_RUNS: usize = 1024;
 
-fn token_economics_summary(
+fn token_economics_path(
     config: &Value,
     skill_dir: &Path,
+    key: &str,
     env_override: Option<PathBuf>,
 ) -> Option<PathBuf> {
     let section = &config[TOKEN_ECONOMICS_CONFIG_KEY];
@@ -186,7 +187,7 @@ fn token_economics_summary(
     let path = env_override
         .filter(|path| !path.as_os_str().is_empty())
         .or_else(|| {
-            section["summary_path"]
+            section[key]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
@@ -899,6 +900,8 @@ pub struct Options {
     pub slot_refill: bool,
     /// Local summary for `GET /v1/token-economics`. `None` leaves it unavailable.
     pub token_economics_summary: Option<PathBuf>,
+    /// Optional local LiteLLM rates for summary buckets without a charge.
+    pub token_economics_rates: Option<PathBuf>,
     /// Override license storage defaults for the loopback HTTP API.
     pub license: Option<LicenseConfig>,
     /// Opt-in native harness behind `POST /v1/harness/prompt` (disabled by default).
@@ -989,11 +992,17 @@ impl Options {
                 == Some(true)
         };
         let token_economics_summary = if http.enabled {
-            token_economics_summary(
+            token_economics_path(
                 &config,
                 skill,
+                "summary_path",
                 std::env::var_os(TOKEN_ECONOMICS_SUMMARY_ENV).map(PathBuf::from),
             )
+        } else {
+            None
+        };
+        let token_economics_rates = if http.enabled {
+            token_economics_path(&config, skill, "rates_path", None)
         } else {
             None
         };
@@ -1026,6 +1035,7 @@ impl Options {
             pr_watch_enabled: endpoint_enabled("pr_watch"),
             slot_refill,
             token_economics_summary,
+            token_economics_rates,
             license: if http.enabled {
                 Some(LicenseConfig::load(skill))
             } else {
@@ -1408,7 +1418,11 @@ where
         let server = server
             .with_environment(options.environment)
             .with_t3_quota_config(options.t3_quota.clone())
-            .with_token_economics_summary(options.token_economics_summary.clone())
+            .with_token_economics_summary(
+                options.token_economics_summary.clone(),
+                options.token_economics_rates.clone(),
+            )
+            .with_resource_telemetry()
             .with_license_config(license)
             .with_rw_options(dir.to_path_buf(), skill_dir)
             .with_live_services(live_services)
@@ -2007,30 +2021,37 @@ mod tests {
         let daemon = skill.join("daemon");
         let mut config = json!({
             "daemon_http": {"enabled": true},
-            "token_economics": {"enabled": false, "summary_path": "data/summary.json"},
+            "token_economics": {"enabled": false, "summary_path": "data/summary.json", "rates_path": "data/rates.json"},
         });
         let config_path = skill.join(CONFIG_FILE);
         fs::write(&config_path, config.to_string()).unwrap();
         let off = Options::for_daemon_dir(&daemon).unwrap();
         assert!(off.http.enabled);
         assert_eq!(off.token_economics_summary, None);
+        assert_eq!(off.token_economics_rates, None);
         let env_path = Some(PathBuf::from("override.json"));
         assert_eq!(
-            token_economics_summary(&config, &skill, env_path.clone()),
+            token_economics_path(&config, &skill, "summary_path", env_path.clone()),
             None
         );
         assert_eq!(
-            token_economics_summary(&Value::Null, &skill, env_path.clone()),
+            token_economics_path(&Value::Null, &skill, "summary_path", env_path.clone()),
             None
         );
 
         config["token_economics"]["enabled"] = json!(true);
+        fs::write(&config_path, config.to_string()).unwrap();
+        let on = Options::for_daemon_dir(&daemon).unwrap();
         assert_eq!(
-            token_economics_summary(&config, &skill, None),
+            on.token_economics_rates,
+            Some(skill.join("data/rates.json"))
+        );
+        assert_eq!(
+            token_economics_path(&config, &skill, "summary_path", None),
             Some(skill.join("data/summary.json"))
         );
         assert_eq!(
-            token_economics_summary(&config, &skill, env_path),
+            token_economics_path(&config, &skill, "summary_path", env_path),
             Some(skill.join("override.json"))
         );
         fs::remove_file(config_path).unwrap();

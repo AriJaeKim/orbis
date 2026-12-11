@@ -78,6 +78,7 @@ pub mod text_generation_prompts;
 pub mod thread_rag;
 pub mod threads;
 mod token_economics;
+mod resource_telemetry;
 pub mod toggles;
 mod tokens;
 pub mod updater;
