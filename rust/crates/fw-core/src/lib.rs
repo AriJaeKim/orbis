@@ -2,6 +2,7 @@
 pub mod compact_log;
 pub mod connectors;
 pub mod diagnostics;
+pub mod diff_helpers;
 pub mod direct_cli_runner;
 pub mod feedback_scrub;
 pub mod harness_adapter;
