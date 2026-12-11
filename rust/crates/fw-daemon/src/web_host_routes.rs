@@ -232,10 +232,26 @@ pub const MAX_CLI_PROMPT_TIMEOUT_SECS: u64 = 1800;
 /// Environment variable overriding the default cloud CLI prompt timeout (in seconds, clamped to
 /// `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`).
 pub const CLI_PROMPT_TIMEOUT_ENV: &str = "FW_CLI_PROMPT_TIMEOUT_SECS";
-/// Bounded wall-clock timeout for interactive cloud CLI prompt execution (`claude`, `codex`, `gemini`, `agy`).
+/// Bounded inactivity (idle) timeout for interactive cloud CLI prompt execution (`claude`, `codex`, `gemini`, `agy`).
+/// Resets whenever stdout or stderr emits output/traces; active runs may continue up to [`cli_activity_hard_ceiling`].
 pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
-/// Extended bounded wall-clock timeout for scheduled autopilot cloud CLI prompt runs.
+/// Extended bounded inactivity timeout for scheduled autopilot cloud CLI prompt runs.
 pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Multiplier mapping an idle timeout to its activity-extended hard safety ceiling.
+pub const CLI_ACTIVITY_CEILING_MULTIPLIER: u32 = 80;
+/// Maximum hard wall-clock safety ceiling (in seconds) for actively streaming long-running agents (4 hours).
+pub const CLI_ACTIVITY_MAX_CEILING_SECS: u64 = 14_400;
+
+/// Compute the hard wall-clock safety ceiling for an actively streaming CLI process.
+/// An idle/stalled process still times out after `idle_timeout`, while a process that keeps
+/// emitting output or tool traces may run up to `min(idle_timeout * CLI_ACTIVITY_CEILING_MULTIPLIER, CLI_ACTIVITY_MAX_CEILING_SECS)`.
+pub fn cli_activity_hard_ceiling(idle_timeout: Duration) -> Duration {
+    let max_cap = Duration::from_secs(CLI_ACTIVITY_MAX_CEILING_SECS);
+    idle_timeout
+        .saturating_mul(CLI_ACTIVITY_CEILING_MULTIPLIER)
+        .min(max_cap)
+        .max(idle_timeout)
+}
 /// Minimum timeout accepted by [`StdCliPromptRunner::with_timeout`] (keeps test timeouts non-zero).
 const MIN_CLI_RUNNER_TIMEOUT: Duration = Duration::from_millis(50);
 const CLI_EMPTY_OUTPUT: &str = "cli_empty_output";
@@ -3075,7 +3091,8 @@ pub(crate) fn build_agy_command_args_for_mode(
         }
     }
 
-    let print_timeout_s = timeout
+    let agy_ceiling = cli_activity_hard_ceiling(timeout);
+    let print_timeout_s = agy_ceiling
         .as_secs()
         .saturating_sub(AGY_PRINT_TIMEOUT_MARGIN_SECS)
         .max(AGY_MIN_PRINT_TIMEOUT_SECS);
@@ -3146,6 +3163,22 @@ pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> 
         })
         .ok_or_else(|| PromptError::Backend(AGY_EMPTY_REPLY.into()))?;
     Ok(secrets::redact_string(raw_reply))
+}
+
+/// Detect when a provider CLI exited non-zero due to its own internal timeout
+/// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
+/// instead of a misleading `cli_failed` ("updating or signed out") error.
+fn is_cli_timeout_message(lower: &str) -> bool {
+    const CLI_TIMEOUT_MARKERS: &[&str] = &[
+        "timed out",
+        "print-timeout",
+        "print timeout",
+        "deadline exceeded",
+        "context deadline exceeded",
+        "etimedout",
+        "operation timed out",
+    ];
+    CLI_TIMEOUT_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Resolve the effective CLI prompt timeout from an optional [`CLI_PROMPT_TIMEOUT_ENV`] value,
@@ -3247,10 +3280,32 @@ impl StdCliPromptRunner {
     }
 }
 
-fn read_bounded_pipe<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = (&mut reader).take((limit + 1) as u64).read_to_end(&mut buf);
-    buf
+fn read_bounded_pipe_with_activity<R: Read>(
+    mut reader: R,
+    limit: usize,
+    started: Instant,
+    last_activity_ms: &std::sync::atomic::AtomicU64,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
+    let hard_cap = limit.saturating_add(1);
+    loop {
+        let remaining = hard_cap.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 fn elapsed_millis_u64(started: Instant) -> u64 {
@@ -3282,14 +3337,18 @@ fn emit_stream_line_to_trace(
 
 type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
 
-/// Reads stdout up to `limit + 1` bytes, handing each complete line to `on_line` when set.
+/// Reads stdout up to `limit + 1` bytes, handing each complete line to `on_line` when set
+/// and updating `last_activity_ms` on every non-empty read chunk so the idle watchdog resets
+/// whenever the provider CLI is actively producing output.
 fn read_and_stream_stdout<R: Read>(
     mut reader: R,
     limit: usize,
     mut on_line: Option<&mut LineSink<'_>>,
+    started: Instant,
+    last_activity_ms: &std::sync::atomic::AtomicU64,
 ) -> Vec<u8> {
     if on_line.is_none() {
-        return read_bounded_pipe(reader, limit);
+        return read_bounded_pipe_with_activity(reader, limit, started, last_activity_ms);
     }
 
     let mut out = Vec::new();
@@ -3307,6 +3366,7 @@ fn read_and_stream_stdout<R: Read>(
         match reader.read(&mut chunk[..to_read]) {
             Ok(0) => break,
             Ok(n) => {
+                last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
                 let slice = &chunk[..n];
                 out.extend_from_slice(slice);
                 for &b in slice {
@@ -3710,37 +3770,46 @@ impl CliPromptRunner for StdCliPromptRunner {
         let max_out = self.max_output_bytes;
         let saw_terminal = AtomicBool::new(false);
         let streaming = trace_prompt_id.is_some() && effective_trace.is_some();
+        let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         // Detached reader threads report over channels so a descendant that keeps the pipes
         // open can never stall the caller past the deadline (no unbounded `join`).
         let (out_tx, out_rx) = mpsc::channel::<StdoutMsg>();
+        let out_activity = Arc::clone(&last_activity_ms);
         thread::spawn(move || {
             let mut send_line = |line: &[u8]| {
                 let _ = out_tx.send(StdoutMsg::Line(line.to_vec()));
             };
             let on_line: Option<&mut LineSink<'_>> =
                 if streaming { Some(&mut send_line) } else { None };
-            let bytes = read_and_stream_stdout(stdout, max_out, on_line);
+            let bytes = read_and_stream_stdout(stdout, max_out, on_line, started, &out_activity);
             let _ = out_tx.send(StdoutMsg::Done(bytes));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+        let err_activity = Arc::clone(&last_activity_ms);
         thread::spawn(move || {
-            let _ = err_tx.send(read_bounded_pipe(stderr, MAX_CLI_STDERR_BYTES));
+            let _ = err_tx.send(read_bounded_pipe_with_activity(
+                stderr,
+                MAX_CLI_STDERR_BYTES,
+                started,
+                &err_activity,
+            ));
         });
         let emit_line = |line: &[u8]| {
             if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
                 emit_stream_line_to_trace(line, pid, store, started, &saw_terminal);
             }
         };
-        let deadline = started + self.timeout;
-        let timeout_err = || {
+        let idle_timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
+        let hard_deadline = started + cli_activity_hard_ceiling(self.timeout);
+        let timeout_err = |code: &'static str| {
             push_trace(PromptTraceEvent::new(
                 "error",
                 "Timed out",
-                "cli_timeout",
+                code,
                 "error",
                 elapsed_millis_u64(started),
             ));
-            PromptError::Timeout("cli_timeout".into())
+            PromptError::Timeout(code.into())
         };
         let out_bytes = (|| -> Result<Vec<u8>, PromptError> {
             let mut stdout_done: Option<Vec<u8>> = None;
@@ -3754,10 +3823,17 @@ impl CliPromptRunner for StdCliPromptRunner {
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
                     Ok(None) => {
-                        if Instant::now() >= deadline {
+                        let now_ms = elapsed_millis_u64(started);
+                        let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
+                        if idle_ms >= idle_timeout_ms {
                             let _ = child.kill();
                             let _ = child.wait();
-                            return Err(timeout_err());
+                            return Err(timeout_err("cli_idle_timeout"));
+                        }
+                        if Instant::now() >= hard_deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(timeout_err("cli_timeout"));
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
@@ -3776,26 +3852,49 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
+            let remaining_wait = || -> Option<(&'static str, Duration)> {
+                let now_ms = elapsed_millis_u64(started);
+                let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
+                if idle_ms >= idle_timeout_ms {
+                    return None;
+                }
+                let hard_rem = hard_deadline.saturating_duration_since(Instant::now());
+                if hard_rem.is_zero() {
+                    return None;
+                }
+                let idle_rem = Duration::from_millis(idle_timeout_ms.saturating_sub(idle_ms));
+                if idle_rem <= hard_rem {
+                    Some(("cli_idle_timeout", idle_rem))
+                } else {
+                    Some(("cli_timeout", hard_rem))
+                }
+            };
+
             let out_bytes = match stdout_done {
                 Some(b) => b,
                 None => loop {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    match out_rx.recv_timeout(remaining) {
+                    let Some((timeout_code, wait_dur)) = remaining_wait() else {
+                        return Err(timeout_err("cli_idle_timeout"));
+                    };
+                    match out_rx.recv_timeout(wait_dur) {
                         Ok(StdoutMsg::Line(l)) => emit_line(&l),
                         Ok(StdoutMsg::Done(b)) => break b,
-                        Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err()),
+                        Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             return Err(PromptError::Backend("cli_stdout_read_failed".into()));
                         }
                     }
                 },
             };
-            let err_bytes = match err_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(b) => b,
-                Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            let err_bytes = {
+                let Some((timeout_code, wait_dur)) = remaining_wait() else {
+                    return Err(timeout_err("cli_idle_timeout"));
+                };
+                match err_rx.recv_timeout(wait_dur) {
+                    Ok(b) => b,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                }
             };
 
             if out_bytes.len() > self.max_output_bytes {
@@ -3829,8 +3928,12 @@ impl CliPromptRunner for StdCliPromptRunner {
                     "error",
                     elapsed_millis_u64(started),
                 ));
+                let stderr_lower = raw_err.to_ascii_lowercase();
                 if is_cli_quota_exhausted_message(&combined_lower) {
                     return Err(PromptError::QuotaExhausted(msg));
+                }
+                if is_cli_timeout_message(&stderr_lower) {
+                    return Err(PromptError::Timeout("cli_timeout".into()));
                 }
                 return Err(PromptError::Backend(msg));
             }
@@ -12676,7 +12779,7 @@ mod tests {
         assert!(args.contains(&"--output-format".to_owned()));
         assert!(args.contains(&"json".to_owned()));
         assert!(args.contains(&"--disable-slash-commands".to_owned()));
-        assert!(args.contains(&"52s".to_owned()));
+        assert!(args.contains(&"4792s".to_owned()));
         assert!(args.contains(&"gemini-4-hydrogen".to_owned()));
         assert!(args.contains(&"--effort".to_owned()));
         assert!(args.contains(&"low".to_owned()));
@@ -12871,14 +12974,25 @@ mod tests {
 
     #[test]
     fn cli_prompt_timeout_constants_env_clamping_and_schedule_wiring_work() {
-        // 1. Named timeout constants and ordering.
+        // 1. Named idle timeout constants, activity ceiling, and ordering.
         assert_eq!(CLI_PROMPT_TIMEOUT, Duration::from_secs(180));
         assert_eq!(SCHEDULED_CLI_PROMPT_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(
+            cli_activity_hard_ceiling(CLI_PROMPT_TIMEOUT),
+            Duration::from_secs(CLI_ACTIVITY_MAX_CEILING_SECS)
+        );
+        assert_eq!(
+            cli_activity_hard_ceiling(Duration::from_millis(100)),
+            Duration::from_millis(100 * u64::from(CLI_ACTIVITY_CEILING_MULTIPLIER))
+        );
         assert!(MIN_CLI_PROMPT_TIMEOUT_SECS < CLI_PROMPT_TIMEOUT.as_secs());
         assert!(CLI_PROMPT_TIMEOUT.as_secs() < SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs());
         assert!(SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs() < MAX_CLI_PROMPT_TIMEOUT_SECS);
+        const {
+            assert!(MAX_CLI_PROMPT_TIMEOUT_SECS < CLI_ACTIVITY_MAX_CEILING_SECS);
+        }
 
-        // 2. agy --print-timeout reflects the increased interactive and scheduled budgets.
+        // 2. agy --print-timeout uses the activity ceiling so fw-daemon's idle watchdog governs liveness.
         let req = ResolvedPromptRequest {
             prompt: "Run autopilot check".into(),
             provider: "antigravity".into(),
@@ -12890,10 +13004,13 @@ mod tests {
             prompt_id: None,
         };
         let (interactive_args, _) = build_agy_command_args(&req, CLI_PROMPT_TIMEOUT).unwrap();
-        assert!(interactive_args.contains(&"172s".to_owned()));
+        assert!(interactive_args.contains(&"14392s".to_owned()));
         let (scheduled_args, _) =
             build_agy_command_args(&req, SCHEDULED_CLI_PROMPT_TIMEOUT).unwrap();
-        assert!(scheduled_args.contains(&"592s".to_owned()));
+        assert!(scheduled_args.contains(&"14392s".to_owned()));
+        assert!(is_cli_timeout_message("error: command timed out after 172s"));
+        assert!(is_cli_timeout_message("context deadline exceeded"));
+        assert!(!is_cli_timeout_message("authentication failed: signed out"));
 
         // 3. Env override resolution falls back on unset/invalid values and clamps to [MIN, MAX].
         assert_eq!(

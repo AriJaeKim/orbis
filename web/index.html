@@ -498,6 +498,57 @@
     border-color: var(--accent, #38d39f);
     color: var(--accent, #38d39f);
   }
+  .fw-eng-copy-btn {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--line, rgba(148, 163, 184, 0.24));
+    background: var(--bg-card, #121826);
+    color: var(--muted, #9aa4b2);
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    line-height: 1.3;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .fw-eng-copy-btn:hover {
+    color: var(--accent, #38d39f);
+    border-color: var(--accent, #38d39f);
+  }
+  :root[data-mode="engineer"] .fw-eng-copy-btn,
+  :root[data-mode="complex"] .fw-eng-copy-btn,
+  :root[data-mode="pro"] .fw-eng-copy-btn {
+    display: inline-flex;
+  }
+  :root[data-mode="engineer"] .fw-trace-row-detail,
+  :root[data-mode="complex"] .fw-trace-row-detail,
+  :root[data-mode="pro"] .fw-trace-row-detail,
+  :root[data-mode="engineer"] .fw-work-thinking-body,
+  :root[data-mode="complex"] .fw-work-thinking-body,
+  :root[data-mode="pro"] .fw-work-thinking-body,
+  :root[data-mode="engineer"] .fw-work-tasks-list,
+  :root[data-mode="complex"] .fw-work-tasks-list,
+  :root[data-mode="pro"] .fw-work-tasks-list,
+  :root[data-mode="engineer"] .fw-rag-trace-body,
+  :root[data-mode="complex"] .fw-rag-trace-body,
+  :root[data-mode="pro"] .fw-rag-trace-body,
+  :root[data-mode="engineer"] .pc-thinking-body,
+  :root[data-mode="complex"] .pc-thinking-body,
+  :root[data-mode="pro"] .pc-thinking-body,
+  :root[data-mode="engineer"] .pc-log-line,
+  :root[data-mode="complex"] .pc-log-line,
+  :root[data-mode="pro"] .pc-log-line {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .fw-reply-sublabel-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
   .fw-rag-trace-items {
     margin: 0;
     padding: 0;
@@ -32590,6 +32641,96 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return det;
     }
 
+    const TRACE_COPY_FEEDBACK_MS = 1600;
+    function fwCopyTextToClipboard(text, btn, idleLabel) {
+      const payload = String(text || "");
+      const markCopied = () => {
+        if (btn) {
+          btn.textContent = "Copied";
+          window.setTimeout(() => { btn.textContent = idleLabel || "Copy"; }, TRACE_COPY_FEEDBACK_MS);
+        }
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(payload).then(markCopied).catch(() => {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = payload;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            ta.remove();
+            markCopied();
+          } catch (_) {}
+        });
+        return;
+      }
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = payload;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+        markCopied();
+      } catch (_) {}
+    }
+    window.fwCopyTextToClipboard = fwCopyTextToClipboard;
+
+    const boundEngCopyBtns = typeof WeakSet === "function" ? new WeakSet() : null;
+    function createEngCopyButton(label, ariaLabel, getTextFn) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "fw-eng-copy-btn";
+      btn.textContent = label;
+      btn.setAttribute("aria-label", ariaLabel);
+      if (boundEngCopyBtns) boundEngCopyBtns.add(btn);
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const text = typeof getTextFn === "function" ? getTextFn() : "";
+        fwCopyTextToClipboard(text, btn, label);
+      });
+      return btn;
+    }
+
+    if (!window.__fwEngCopyDelegated) {
+      window.__fwEngCopyDelegated = true;
+      document.addEventListener("click", (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest(".fw-eng-copy-btn, .fw-rag-trace-copy") : null;
+        if (!btn) return;
+        if (boundEngCopyBtns && boundEngCopyBtns.has(btn)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const row = btn.closest(".fw-trace-row");
+        if (row) {
+          fwCopyTextToClipboard(formatTraceRowForCopy(row), btn, btn.textContent || "Copy");
+          return;
+        }
+        const scope = btn.closest(".fw-reply-subblock, .fw-reply-activity, .fw-rag-trace-card, .fw-work-card, .fw-working-bubble, .fw-gem-activity-card, #promptConsoleThinking");
+        if (scope) {
+          const clone = scope.cloneNode(true);
+          clone.querySelectorAll(".fw-eng-copy-btn, .fw-rag-trace-copy").forEach((n) => n.remove());
+          fwCopyTextToClipboard((clone.innerText || clone.textContent || "").trim(), btn, btn.textContent || "Copy");
+        }
+      });
+    }
+
+    function formatTraceRowForCopy(det) {
+      if (!det) return "";
+      const kind = det.dataset.kind || "step";
+      const status = det.dataset.status || "ok";
+      const title = (det.querySelector(".fw-trace-title") || {}).textContent || "";
+      const detail = (det.querySelector(".fw-trace-row-detail") || {}).textContent || "";
+      const header = "[" + kind + " | " + status + "] " + title.trim();
+      return detail && detail !== "No additional detail." ? (header + "\n" + detail) : header;
+    }
+
     function buildTraceRowElement(ev) {
       const det = document.createElement("details");
       det.className = "fw-trace-row";
@@ -32610,11 +32751,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const badge = document.createElement("span");
       badge.className = "fw-trace-badge mono";
       badge.hidden = true;
+      const copyBtn = createEngCopyButton("Copy", "Copy trace step", () => formatTraceRowForCopy(det));
       const chev = document.createElement("span");
       chev.className = "fw-trace-chev";
       chev.setAttribute("aria-hidden", "true");
       chev.textContent = "⌄";
-      right.append(badge, chev);
+      right.append(badge, copyBtn, chev);
 
       sum.append(left, right);
 
@@ -32684,7 +32826,26 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const timePill = document.createElement("span");
       timePill.className = "fw-work-chip mono";
       timePill.textContent = finalElapsed;
-      sumRight.append(stepPill, timePill);
+      const formatTraceEventsText = () => traceEvents.map((ev) => {
+        const k = String(ev.kind || "step").toLowerCase();
+        const st = String(ev.status || "ok").toLowerCase();
+        const t = String(ev.title || ev.kind || "Step").trim();
+        const d = ev.detail == null ? "" : String(ev.detail).trim();
+        return d ? ("[" + k + " | " + st + "] " + t + "\n" + d) : ("[" + k + " | " + st + "] " + t);
+      }).join("\n\n");
+      const formatTasksText = () => tasks.map((tk) => (
+        "[" + (tk.status || "done") + "] " + tk.label + (tk.detail ? (" — " + tk.detail) : "")
+      )).join("\n");
+      const formatAllActivityText = () => {
+        const parts = [];
+        if (provModel || finalElapsed) parts.push("Run: " + [provModel, finalElapsed].filter(Boolean).join(" · "));
+        if (traceEvents.length) parts.push("## Execution Trace\n" + formatTraceEventsText());
+        if (thinkingLines.length) parts.push("## Thinking & Telemetry\n" + thinkingLines.join("\n"));
+        if (tasks.length) parts.push("## Tasks & Tools\n" + formatTasksText());
+        return parts.join("\n\n");
+      };
+      const copyAllBtn = createEngCopyButton("Copy All", "Copy full execution trace, thinking, and tool calls", formatAllActivityText);
+      sumRight.append(stepPill, timePill, copyAllBtn);
 
       summary.append(sumLeft, sumRight);
       details.appendChild(summary);
@@ -32695,36 +32856,45 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (traceEvents.length) {
         const trBlock = document.createElement("div");
         trBlock.className = "fw-reply-subblock";
+        const trRow = document.createElement("div");
+        trRow.className = "fw-reply-sublabel-row";
         const trLbl = document.createElement("div");
         trLbl.className = "fw-reply-sublabel";
         trLbl.textContent = "Execution Trace";
+        trRow.append(trLbl, createEngCopyButton("Copy", "Copy execution trace", formatTraceEventsText));
         const trFeed = document.createElement("div");
         trFeed.className = "fw-trace-feed";
         traceEvents.forEach((ev) => {
           trFeed.appendChild(buildTraceRowElement(ev));
         });
-        trBlock.append(trLbl, trFeed);
+        trBlock.append(trRow, trFeed);
         body.appendChild(trBlock);
       }
 
       if (thinkingLines.length) {
         const thBlock = document.createElement("div");
         thBlock.className = "fw-reply-subblock";
+        const thRow = document.createElement("div");
+        thRow.className = "fw-reply-sublabel-row";
         const thLbl = document.createElement("div");
         thLbl.className = "fw-reply-sublabel";
         thLbl.textContent = "Thinking & Telemetry";
+        thRow.append(thLbl, createEngCopyButton("Copy", "Copy thinking and telemetry", () => thinkingLines.join("\n")));
         const thPre = document.createElement("div");
         thPre.className = "fw-work-thinking-body";
         thPre.textContent = thinkingLines.join("\n");
-        thBlock.append(thLbl, thPre);
+        thBlock.append(thRow, thPre);
         body.appendChild(thBlock);
       }
 
       const tkBlock = document.createElement("div");
       tkBlock.className = "fw-reply-subblock";
+      const tkRow = document.createElement("div");
+      tkRow.className = "fw-reply-sublabel-row";
       const tkLbl = document.createElement("div");
       tkLbl.className = "fw-reply-sublabel";
       tkLbl.textContent = "Tasks & Tools";
+      tkRow.append(tkLbl, createEngCopyButton("Copy", "Copy tasks and tools", formatTasksText));
       const tkList = document.createElement("div");
       tkList.className = "fw-work-tasks-list";
       tasks.forEach((tk) => {
@@ -32746,7 +32916,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
         tkList.appendChild(row);
       });
-      tkBlock.append(tkLbl, tkList);
+      tkBlock.append(tkRow, tkList);
       body.appendChild(tkBlock);
 
       details.appendChild(body);
@@ -32848,7 +33018,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       cModel.setAttribute("data-fw-work-model", "1");
       cModel.textContent = info.modelChip;
 
-      top.append(gemDot, titleText, cModel);
+      const liveCopyBtn = createEngCopyButton("Copy Trace", "Copy live execution trace and tool calls", () => {
+        const s = latestWorkSnapshot || {};
+        const parts = [];
+        if (Array.isArray(s.traceEvents) && s.traceEvents.length) {
+          parts.push("## Live Trace\n" + s.traceEvents.map((ev) => {
+            const k = String(ev.kind || "step").toLowerCase();
+            const st = String(ev.status || "ok").toLowerCase();
+            const t = String(ev.title || ev.kind || "Step").trim();
+            const d = ev.detail == null ? "" : String(ev.detail).trim();
+            return d ? ("[" + k + " | " + st + "] " + t + "\n" + d) : ("[" + k + " | " + st + "] " + t);
+          }).join("\n\n"));
+        }
+        if (Array.isArray(s.thinkingLines) && s.thinkingLines.length) {
+          parts.push("## Thinking\n" + s.thinkingLines.join("\n"));
+        }
+        if (Array.isArray(s.tasks) && s.tasks.length) {
+          parts.push("## Tasks & Tools\n" + s.tasks.map((tk) => (
+            "[" + (tk.status || "running") + "] " + tk.label + (tk.detail ? (" — " + tk.detail) : "")
+          )).join("\n"));
+        }
+        return parts.join("\n\n");
+      });
+      top.append(gemDot, titleText, cModel, liveCopyBtn);
 
       const meta = document.createElement("div");
       meta.className = "fw-work-meta";
@@ -33770,6 +33962,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       handleStopRequest();
     });
     stopInlineBtn?.addEventListener("click", handleStopRequest);
+    function isAdhocRoutingActive() {
+      try {
+        if (window.__fwSaveBacklogOn) return false;
+        const r = window.__fwPromptRouting;
+        if (r && typeof r.adhocMode === "string") return r.adhocMode === "adhoc";
+        const pm = localStorage.getItem("fw_orch_project_mode_v1") || "auto_rag";
+        const am = localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
+        return (pm === "existing" || pm === "auto_rag") && am === "adhoc";
+      } catch (_) {
+        return false;
+      }
+    }
+
     async function dispatchLiveOrchPrompt(message, opts) {
       let promptText = String(message || "").trim();
       if (!(opts && opts.skipNlRoute) && typeof window.__fwHandleNlModelRoute === "function") {
@@ -33785,13 +33990,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           promptText = routed.trailingPrompt;
         }
       }
-      if (!(opts && opts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
+      const adhocSend = isAdhocRoutingActive();
+      if (!adhocSend && !(opts && opts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
         try { await window.__fwEnsureConversationThread(promptText); } catch (_) {}
       }
       const promptId = (opts && opts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
-      const userEntry = (opts && opts.existingEntry) || addEntry("user", "You", promptText);
-      if (typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
-        window.__fwRecordLocalThreadMessage(window.__fwActiveChatThreadId, "user", promptText);
+      const originThreadId = String(window.__fwActiveChatThreadId || "");
+      const userEntry = adhocSend ? null : ((opts && opts.existingEntry) || addEntry("user", "You", promptText));
+      if (!adhocSend && typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId) {
+        window.__fwRecordLocalThreadMessage(originThreadId, "user", promptText);
       }
       window.__fwLastPromptText = promptText;
       activeLivePromptId = promptId;
@@ -33799,13 +34006,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       inline.value = promptText;
       draft.value = "";
       updateGoalClarity();
-      setOrchSendRunning(true, promptId);
-      setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
+      if (!adhocSend) {
+        setOrchSendRunning(true, promptId);
+        setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
+      }
       return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true })).then((result) => {
         if (result && result.aborted) {
           latestWorkSnapshot = null;
           addEntry("system", "Fleet Watch", "Prompt stopped.");
           setStatus("Stopped", "", "local", "live");
+          return result;
+        } else if (result && result.ok && (result.ad_hoc || result.detached)) {
+          latestWorkSnapshot = null;
+          const ahThread = result.thread || {
+            id: result.thread_id || ("adhoc_" + Date.now()),
+            prompt_preview: promptText,
+            status: result.status || "running",
+            provider: result.provider || "",
+            model: result.model || ""
+          };
+          if (typeof window.__fwRegisterAdhocThread === "function") {
+            window.__fwRegisterAdhocThread(ahThread, true);
+          }
+          setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
           return result;
         } else if (result && result.ok && result.reply) {
           chatPromptId = result.id || promptId || "";
@@ -33813,16 +34036,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const modName = result.model || result.executed_model || "";
           const label = [provName, modName].filter(Boolean).join(" · ") || "Fleet Watch";
           const turnRagTrace = result.rag_trace || result.rag || null;
-          addEntry("assistant", label, result.reply, {
-            provider: provName,
-            model: modName,
-            latency_ms: result.latency_ms,
-            thinking: result.thinking || result.reasoning || "",
-            rag_trace: turnRagTrace,
-            rag_context_preview: result.rag_context_preview || ""
-          });
-          if (typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
-            window.__fwRecordLocalThreadMessage(window.__fwActiveChatThreadId, "assistant", result.reply, label, turnRagTrace);
+          const stillOnOrigin = !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
+          if (stillOnOrigin) {
+            addEntry("assistant", label, result.reply, {
+              provider: provName,
+              model: modName,
+              latency_ms: result.latency_ms,
+              thinking: result.thinking || result.reasoning || "",
+              rag_trace: turnRagTrace,
+              rag_context_preview: result.rag_context_preview || ""
+            });
+          } else {
+            latestWorkSnapshot = null;
+          }
+          if (typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId) {
+            window.__fwRecordLocalThreadMessage(originThreadId, "assistant", result.reply, label, turnRagTrace);
           }
           const sec = result.latency_ms ? (result.latency_ms / 1000).toFixed(1) + "s" : "ok";
           setStatus("Ready (" + sec + ")", "ok", modName || "bonsai", "live");
@@ -34845,14 +35073,33 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           env,
           clarify: clarifyOn,
           ...((() => {
-            // Tools popover -> Ad-Hoc: send ad_hoc so the daemon runs it as a detached Ad-Hoc thread.
+            // Tools popover -> Project (Create | Existing | Auto RAG) & Ad-Hoc routing.
             try {
-              if (window.__fwSaveBacklogOn) return { save_to_backlog: true };
+              const extra = {};
               const r = window.__fwPromptRouting;
-              if (r && typeof r.adhocMode === "string") return r.adhocMode === "adhoc" ? { ad_hoc: true } : {};
-              const pm = localStorage.getItem("fw_orch_project_mode_v1") || "auto_rag";
-              const am = localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
-              return (pm === "existing" || pm === "auto_rag") && am === "adhoc" ? { ad_hoc: true } : {};
+              const pm = (r && typeof r.projectMode === "string")
+                ? r.projectMode
+                : (localStorage.getItem("fw_orch_project_mode_v1") || "auto_rag");
+              const existingProj = (r && typeof r.existingProject === "string")
+                ? r.existingProject
+                : (localStorage.getItem("fw_orch_existing_project_v1") || "");
+              const am = (r && typeof r.adhocMode === "string")
+                ? r.adhocMode
+                : (localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto");
+              if (pm === "existing" && existingProj.trim()) {
+                extra.project = existingProj.trim();
+                extra.rag_auto_inject = true;
+              } else if (pm === "auto_rag") {
+                extra.rag_auto_inject = true;
+              } else if (pm === "create") {
+                extra.rag_auto_inject = false;
+              }
+              if (window.__fwSaveBacklogOn) {
+                extra.save_to_backlog = true;
+              } else if ((pm === "existing" || pm === "auto_rag") && am === "adhoc") {
+                extra.ad_hoc = true;
+              }
+              return extra;
             } catch (_) { return {}; }
           })()),
           attachments: attachmentsPayload,
@@ -34889,6 +35136,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         showToast("Prompt failed: " + errMsg);
         if (typeof pcAppendLog === "function") pcAppendLog("ERROR", "events", "Live prompt failed: " + errMsg);
         return { ok: false, error: errMsg };
+      }
+
+      if (data && data.ok && (data.ad_hoc || data.detached)) {
+        const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
+        $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
+        $("composerOutputBody").textContent = ahId
+          ? ("Started separate Ad-Hoc thread (" + ahId + ").")
+          : "Started separate Ad-Hoc thread.";
+        showToast("Ad-Hoc thread created");
+        return Object.assign({}, data, { ad_hoc: true, prompt_id: data.prompt_id || activePromptId });
       }
 
       const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
@@ -42541,9 +42798,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   // Official install commands. Each script line is built only from these constants (never user input).
   var INSTALL = {
+    orbis: { name: "Orbis CLI & Daemon", ps: "irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1 | iex", sh: "curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh", needs: null, verify: "fleet-watch --version" },
     claude: { name: "Claude Code", ps: "irm https://claude.ai/install.ps1 | iex", sh: "curl -fsSL https://claude.ai/install.sh | bash", needs: null, verify: "claude --version" },
-    codex: { name: "Codex", ps: "npm install -g @openai/codex", sh: "npm install -g @openai/codex", needs: "npm", verify: "codex --version" },
-    gemini: { name: "Gemini CLI", ps: "npm install -g @google/gemini-cli", sh: "npm install -g @google/gemini-cli", needs: "npm", verify: "gemini --version" },
+    codex: { name: "Codex", ps: "npm install -g @openai/codex@latest", sh: "npm install -g @openai/codex@latest", needs: "npm", verify: "codex --version" },
+    gemini: { name: "Gemini CLI", ps: "npm install -g @google/gemini-cli@latest", sh: "npm install -g @google/gemini-cli@latest", needs: "npm", verify: "gemini --version" },
     bonsai: { name: "Bonsai (local model)", ps: "ollama pull bonsai", sh: "ollama pull bonsai", needs: "ollama", verify: "ollama list", note: "Requires Ollama first; confirm the model tag with your Bonsai source before running." },
     ollama: { name: "Ollama", ps: "irm https://ollama.com/install.ps1 | iex", sh: "curl -fsSL https://ollama.com/install.sh | sh", needs: null, verify: "ollama --version" }
   };
@@ -42599,6 +42857,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     var statusEl = h("div", { class: "fw4-status", "aria-live": "polite" });
     var segEl = h("div", { class: "fw4-seg", role: "group", "aria-label": "Script type" });
     var dlBtn = h("button", { type: "button", class: "fw4-btn fw4-primary" });
+    var aiInstallBtn = h("button", { type: "button", class: "fw4-btn", text: "Ask AI to Install / Update" });
     var copyBtn = h("button", { type: "button", class: "fw4-btn", text: "Copy Script" });
     var closeBtn = h("button", { type: "button", class: "fw4-btn", text: "Close" });
 
@@ -42635,6 +42894,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       statusEl.className = "fw4-status fw4-ok";
       statusEl.textContent = "Downloaded " + filename() + ". Nothing was run — review it, then run it yourself.";
     });
+    aiInstallBtn.addEventListener("click", function () {
+      var cmd = plat === "ps" ? def.ps : def.sh;
+      var osLabel = plat === "ps" ? "Windows PowerShell" : "macOS/Linux";
+      var aiPrompt = "Install or update " + def.name + " for " + osLabel + " using the official command (" + cmd + "), verify with `" + def.verify + "`, and report the installed version. Ask before changing shell profiles or persistent services.";
+      Promise.resolve(copyText(aiPrompt)).catch(function () {});
+      var draftEl = root.document.getElementById("orchDraft");
+      if (draftEl) {
+        draftEl.value = aiPrompt;
+        draftEl.dispatchEvent(new root.Event("input", { bubbles: true }));
+        close();
+        if (typeof root.switchTab === "function") root.switchTab("chats");
+        draftEl.focus();
+        return;
+      }
+      statusEl.className = "fw4-status fw4-ok";
+      statusEl.textContent = "Copied AI install prompt — paste it into any connected AI assistant.";
+    });
     copyBtn.addEventListener("click", function () {
       Promise.resolve(copyText(buildScript(providerId, plat).join("\n") + "\n")).then(function (ok) {
         statusEl.className = "fw4-status " + (ok ? "fw4-ok" : "fw4-bad");
@@ -42644,12 +42920,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     closeBtn.addEventListener("click", close);
     overlay.addEventListener("mousedown", function (e) { if (e.target === overlay) close(); });
 
-    modal.appendChild(h("strong", { text: "Install script — " + def.name }));
-    modal.appendChild(h("div", { class: "fw4-label", text: "Every line below is exactly what the file contains. Nothing is executed by Fleet Watch." }));
+    modal.appendChild(h("strong", { text: "Install / Update script — " + def.name }));
+    modal.appendChild(h("div", { class: "fw4-label", text: "Every line below is exactly what the file contains. Nothing is executed by Orbis until you run it or send it to an AI." }));
     modal.appendChild(segEl);
     modal.appendChild(listEl);
     modal.appendChild(statusEl);
-    modal.appendChild(h("div", { class: "fw4-row" }, [dlBtn, copyBtn, closeBtn]));
+    modal.appendChild(h("div", { class: "fw4-row" }, [dlBtn, aiInstallBtn, copyBtn, closeBtn]));
     overlay.appendChild(modal);
     render();
     root.document.body.appendChild(overlay);
@@ -64723,6 +64999,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function resetToNewChat() {
     activeThreadId = null;
     window.__fwActiveChatThreadId = null;
+    window.__fwSavedMainConsoleHtml = "";
     if (titleEl) titleEl.textContent = "New Chat";
     if (orchTitleEl) orchTitleEl.textContent = MAIN_CONSOLE_TITLE;
     if (srcTagEl) srcTagEl.textContent = "Native";
@@ -65211,7 +65488,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
           if (targetStream) {
             if (wasOnMainConsole) {
-              try { window.__fwSavedMainConsoleHtml = targetStream.innerHTML; } catch (_) {}
+              saveMainConsoleSnapshot();
             }
             renderSubsConsoleStream(targetStream);
           }
@@ -65226,6 +65503,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (targetTid && !targetTid.startsWith("schedule:")) {
       loadThread(targetTid);
       return;
+    }
+    const prevTid = activeThreadId;
+    if (prevTid === MAIN_CONSOLE_ID || !prevTid) {
+      saveMainConsoleSnapshot();
     }
     const sched = (allSchedules || []).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId)
       || collectScheduledItems().map((x) => x._scheduleObj).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId);
@@ -65565,18 +65846,75 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   window.__fwEnsureConversationThread = ensureConversationThread;
 
+  function registerAdhocThread(ahThread, openNow) {
+    if (!ahThread) return null;
+    const ahId = String(ahThread.id || ahThread.thread_id || "").trim();
+    if (!ahId) return null;
+    const rawPreview = String(ahThread.prompt_preview || ahThread.title || ahId).trim();
+    const shortTitle = rawPreview.length > 48 ? (rawPreview.slice(0, 47).trimEnd() + "\u2026") : rawPreview;
+    const threadEntry = {
+      id: ahId,
+      thread_id: ahId,
+      title: "Ad-Hoc: " + shortTitle,
+      status: String(ahThread.status || "running"),
+      source: "Ad-Hoc",
+      provider: ahThread.provider || "",
+      model: ahThread.model || "",
+      snippet: rawPreview.slice(0, 120),
+      updated_at: ahThread.updated_at || new Date().toISOString(),
+      persisted: true,
+      ad_hoc: true
+    };
+    allThreads = withMainConsole([threadEntry].concat((allThreads || []).filter((t) => String(t && (t.thread_id || t.id) || "") !== ahId)));
+    window.__fwAllThreads = allThreads;
+    renderThreadList(allThreads, false);
+    renderSideChatsBar();
+    if (typeof window.__fwRefreshSidebarWorkers === "function") {
+      try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
+    }
+    if (openNow) {
+      loadThread(ahId);
+    }
+    return threadEntry;
+  }
+  window.__fwRegisterAdhocThread = registerAdhocThread;
+
+  function saveMainConsoleSnapshot() {
+    const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    if (!ts) return;
+    const clone = ts.cloneNode(true);
+    clone.querySelectorAll("#fwOrchWorkingBubble").forEach((n) => n.remove());
+    const hasContent = !!clone.querySelector('.orch-entry, .fw-chat-msg, .fw-chat-subagent-card');
+    if (hasContent) {
+      try { window.__fwSavedMainConsoleHtml = clone.innerHTML; } catch (_) {}
+    }
+  }
+
   function restoreMainConsoleView() {
     if (titleEl) titleEl.textContent = MAIN_CONSOLE_TITLE;
     if (orchTitleEl) orchTitleEl.textContent = MAIN_CONSOLE_TITLE;
     if (srcTagEl) srcTagEl.textContent = "Native";
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
+    if (window.__fwSavedMainConsoleHtml) {
+      ts.innerHTML = window.__fwSavedMainConsoleHtml;
+      ts.scrollTop = ts.scrollHeight;
+      return;
+    }
     ts.innerHTML = "";
     renderGeminiEmptyState();
   }
 
   async function loadThread(tid) {
     if (!tid) return;
+    const prevTid = activeThreadId;
+    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) {
+      setDrawerOpen(false);
+      return;
+    }
+    if (tid !== MAIN_CONSOLE_ID && (prevTid === MAIN_CONSOLE_ID || !prevTid)) {
+      saveMainConsoleSnapshot();
+    }
     activeThreadId = tid;
     window.__fwActiveChatThreadId = tid;
     renderThreadList(allThreads);
@@ -65585,7 +65923,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     setDrawerOpen(false);
     if (tid === MAIN_CONSOLE_ID) {
-      window.__fwSavedMainConsoleHtml = "";
       restoreMainConsoleView();
       return;
     }
@@ -65655,7 +65992,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const data = await resp.json();
       if (activeThreadId !== tid) return;
       const thread = data.thread || data;
-      const msgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
+      const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
+      const cachedMsgs = localThreadsCache.get(String(tid)) || [];
+      const msgs = serverMsgs.length > 0 ? serverMsgs : cachedMsgs;
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
       const loadedIsMain = isMainConsoleThread({ id: tid, role: thread.role });
       if (titleEl) titleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || tid);

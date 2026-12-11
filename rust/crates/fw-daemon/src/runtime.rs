@@ -1213,11 +1213,13 @@ fn detect_local_rag_index(
     skill_dir: &Path,
 ) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(fdir) = fw_dir {
-        candidates.push(fdir.join("index").join("symbols.sqlite3"));
+    for db_name in ["symbols.sqlite3", "docs.sqlite3"] {
+        if let Some(fdir) = fw_dir {
+            candidates.push(fdir.join("index").join(db_name));
+        }
+        candidates.push(daemon_dir.join("index").join(db_name));
+        candidates.push(skill_dir.join("index").join(db_name));
     }
-    candidates.push(daemon_dir.join("index").join("symbols.sqlite3"));
-    candidates.push(skill_dir.join("index").join("symbols.sqlite3"));
     for path in candidates {
         if verify_parent_no_reparse(&path).is_ok()
             && matches!(regular_exists_no_follow(&path), Ok(true))
