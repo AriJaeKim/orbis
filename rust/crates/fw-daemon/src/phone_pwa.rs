@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
+    html_render_safety::image_mime_from_bytes,
     http::{BearerToken, MAX_HEADERS, MAX_REQUEST_BYTES, Response, SCHEMA_VERSION},
     storage::{
         atomic, ensure_dir_no_reparse, is_reparse_or_symlink, nonce, regular,
@@ -837,7 +838,8 @@ fn handle_attachment_download(
     match store.read(raw_id) {
         Ok(payload) => {
             let mut headers = base_headers();
-            headers.push(("Content-Type", "application/octet-stream".into()));
+            let mime = image_mime_from_bytes(&payload.bytes).unwrap_or("application/octet-stream");
+            headers.push(("Content-Type", mime.into()));
             headers.push((
                 "Content-Disposition",
                 format!("attachment; filename=\"{}\"", payload.id),
@@ -1532,6 +1534,29 @@ mod tests {
             409
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_download_uses_image_bytes_instead_of_the_name() {
+        let dir = temp_root("fw-pwa-image-download");
+        let store = AttachmentStore::new(&dir, 1024).unwrap();
+        for (id, bytes, mime) in [
+            ("image_png", b"ordinary text".as_slice(), "application/octet-stream"),
+            ("report", b"GIF89a", "image/gif"),
+        ] {
+            store.store(Some(id), bytes).unwrap();
+            let response = route_request(
+                &get_req(&format!("{ATTACHMENTS_PREFIX}{id}"), "127.0.0.1", &auth_header()),
+                PhonePwaConfig::default(),
+                &store,
+                &bearer(),
+            );
+            assert_eq!(response.status, 200);
+            assert_eq!(response.header("content-type"), Some(mime));
+            assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+            assert!(response.header("content-disposition").unwrap().starts_with("attachment;"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

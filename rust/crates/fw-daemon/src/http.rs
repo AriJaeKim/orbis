@@ -85,8 +85,8 @@ use crate::{
         respond_loops_toggle, respond_rag_engine,
     },
     preview_routes::{
-        MAX_CONCURRENT_PREVIEW_OPS, MAX_PREVIEW_BODY_BYTES, PREVIEW_OPEN_PATH,
-        PREVIEW_SCREENSHOT_PATH, PREVIEW_STATUS_PATH, PreviewSessionStore,
+        MAX_CONCURRENT_PREVIEW_OPS, MAX_PREVIEW_BODY_BYTES, PREVIEW_HTML_VALIDATE_PATH,
+        PREVIEW_OPEN_PATH, PREVIEW_SCREENSHOT_PATH, PREVIEW_STATUS_PATH, PreviewSessionStore,
     },
     provider_eval::{
         LEGACY_PROVIDER_CAPABILITIES_PATH, LEGACY_PROVIDER_EVAL_PATH, LEGACY_PROVIDER_OUTCOME_PATH,
@@ -964,6 +964,7 @@ enum Resource<'a> {
     PreviewStatus,
     PreviewOpen,
     PreviewScreenshot,
+    PreviewHtmlValidate,
     /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).
     WakeInbox,
     /// `GET /v1/prs`.
@@ -1101,6 +1102,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         PREVIEW_STATUS_PATH => Some(Resource::PreviewStatus),
         PREVIEW_OPEN_PATH => Some(Resource::PreviewOpen),
         PREVIEW_SCREENSHOT_PATH => Some(Resource::PreviewScreenshot),
+        PREVIEW_HTML_VALIDATE_PATH => Some(Resource::PreviewHtmlValidate),
         SCHEDULE_PREVIEW_PATH | LEGACY_FW_SCHEDULE_PREVIEW_PATH | API_SCHEDULE_PREVIEW_PATH => {
             Some(Resource::SchedulePreview)
         }
@@ -1413,7 +1415,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::DeviceScreenshot(_)
         | Resource::DeviceAction(_)
         | Resource::PreviewOpen
-        | Resource::PreviewScreenshot => "POST",
+        | Resource::PreviewScreenshot
+        | Resource::PreviewHtmlValidate => "POST",
         Resource::ColabSettings => "PATCH",
         Resource::FeatureRequest(_) => "PATCH, DELETE",
         Resource::Review(_) => "GET",
@@ -1552,7 +1555,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::DeviceScreenshot(_)
         | Resource::DeviceAction(_)
         | Resource::PreviewOpen
-        | Resource::PreviewScreenshot => method == "POST",
+        | Resource::PreviewScreenshot
+        | Resource::PreviewHtmlValidate => method == "POST",
         Resource::ColabSettings => method == "PATCH",
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
@@ -1655,6 +1659,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
         Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
+        Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
         Resource::PrWatchCreate | Resource::PrCiRerun(_) => MAX_PR_WATCH_BODY_BYTES,
         _ => MAX_BODY_BYTES,
     }
@@ -2232,7 +2237,8 @@ fn representation(
         | Resource::DeviceAction(_)
         | Resource::PreviewStatus
         | Resource::PreviewOpen
-        | Resource::PreviewScreenshot => {
+        | Resource::PreviewScreenshot
+        | Resource::PreviewHtmlValidate => {
             unreachable!("route handled by dedicated responder")
         }
     }
@@ -2641,6 +2647,7 @@ fn preflight_head<'a>(
                 | Resource::PreviewStatus
                 | Resource::PreviewOpen
                 | Resource::PreviewScreenshot
+                | Resource::PreviewHtmlValidate
                 | Resource::WakeInbox
                 | Resource::PrWatches
                 | Resource::PrWatchCreate
@@ -5408,6 +5415,9 @@ fn respond_preflighted(
     }
     if let Resource::DeviceAction(id) = res {
         return crate::device_routes::respond_action(id, head.query, head.body);
+    }
+    if res == Resource::PreviewHtmlValidate {
+        return crate::preview_routes::respond_html_validate(head.query, head.body);
     }
     if matches!(
         res,

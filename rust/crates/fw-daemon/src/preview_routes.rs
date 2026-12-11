@@ -1,5 +1,6 @@
 //! Shared headless browser preview session and screenshot routes.
 //!
+//! - `POST /v1/preview/html/validate` checks a raw HTML document before sandboxed rendering.
 //! - `GET /v1/preview/status`: reports the active preview URL, viewport, browser
 //!   availability, and last captured screenshot metadata.
 //! - `POST /v1/preview/open`: strictly validates an `http://` or `https://` URL and
@@ -12,6 +13,7 @@
 
 use crate::{
     device_routes::{is_valid_png, path_to_file_url, resolve_screenshot_dir},
+    html_render_safety::{HtmlRenderRefusal, validate_html_document},
     http::{Response, SCHEMA_VERSION, error, json_response},
     storage::{ensure_dir_no_reparse, nonce},
     web_host_routes::{
@@ -35,7 +37,9 @@ pub const PREVIEW_STATUS_PATH: &str = "/v1/preview/status";
 pub const PREVIEW_OPEN_PATH: &str = "/v1/preview/open";
 /// Endpoint to capture a headless PNG screenshot of the active or requested URL.
 pub const PREVIEW_SCREENSHOT_PATH: &str = "/v1/preview/screenshot";
-/// Upper bound on JSON request bodies sent to `/v1/preview/*`.
+/// Endpoint that checks a document before the web UI renders it in a sandbox.
+pub const PREVIEW_HTML_VALIDATE_PATH: &str = "/v1/preview/html/validate";
+/// Upper bound on JSON request bodies for URL previews.
 pub const MAX_PREVIEW_BODY_BYTES: usize = 8 * 1024;
 /// Maximum accepted preview URL length in bytes.
 pub const MAX_PREVIEW_URL_LEN: usize = 2048;
@@ -203,6 +207,30 @@ struct PreviewScreenshotBody {
     width: Option<u32>,
     #[serde(default)]
     height: Option<u32>,
+}
+
+pub(crate) fn respond_html_validate(query: Option<&str>, body: &[u8]) -> Response {
+    if query.is_some_and(|q| !q.is_empty()) {
+        return error(400, "unknown_query_parameter");
+    }
+    let (status, code, message) = match validate_html_document(body) {
+        Ok(_) => return json_response(200, &json!({"ok": true, "schema_version": SCHEMA_VERSION})),
+        Err(HtmlRenderRefusal::NotHtmlDocument) => (
+            400,
+            "invalid_html_document",
+            "Use a UTF-8 HTML document starting with <!doctype html> or <html>.",
+        ),
+        Err(HtmlRenderRefusal::TooLarge { .. }) => return error(413, "payload_too_large"),
+        Err(HtmlRenderRefusal::ViewportHeight { .. }) => (
+            400,
+            "viewport_height_not_allowed",
+            "Let content set the height or use a fixed pixel height.",
+        ),
+    };
+    json_response(
+        status,
+        &json!({"ok": false, "schema_version": SCHEMA_VERSION, "error": code, "message": message}),
+    )
 }
 
 /// Strictly validate a preview URL: must be `http://` or `https://` with a valid host,
@@ -711,6 +739,53 @@ mod tests {
         ) -> Result<Vec<u8>, PreviewCaptureError> {
             self.png_result.clone()
         }
+    }
+
+    #[test]
+    fn html_preview_route_requires_auth_and_validates_raw_documents() {
+        use crate::http::{BearerToken, Snapshot, route_at};
+
+        let token = "html-preview-test-token-1234567890";
+        let bearer = BearerToken::new(token).unwrap();
+        let empty = json!({});
+        let snapshot = Snapshot { status: &empty, providers: &empty };
+        let request = |body: &[u8], declared_len, auth| {
+            let authorization = if auth {
+                format!("Authorization: Bearer {token}\r\n")
+            } else {
+                String::new()
+            };
+            let mut raw = format!(
+                "POST {PREVIEW_HTML_VALIDATE_PATH} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {declared_len}\r\n\r\n"
+            ).into_bytes();
+            raw.extend_from_slice(body);
+            route_at(&raw, &snapshot, Some(&bearer), Utc::now())
+        };
+        let html = b"<!doctype html><html><p>preview</p></html>";
+        assert_eq!(request(html, html.len(), false).status, 401);
+        assert_eq!(request(html, html.len(), true).status, 200);
+
+        for input in [
+            b"API_KEY=placeholder".as_slice(),
+            b"-----BEGIN PRIVATE KEY-----",
+            br#"{"format":"json"}"#,
+            b"\x89PNG\r\n\x1a\n",
+            b"<html>\xff</html>",
+        ] {
+            let response = request(input, input.len(), true);
+            assert_eq!(response.status, 400);
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"], "invalid_html_document");
+        }
+
+        let trap = b"<html><style>main{min-height:100dvh}</style></html>";
+        let response = request(trap, trap.len(), true);
+        assert_eq!(response.status, 400);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"], "viewport_height_not_allowed");
+
+        let oversized = crate::html_render_safety::MAX_PAGE_BYTES as usize + 1;
+        assert_eq!(request(b"", oversized, true).status, 413);
     }
 
     #[test]

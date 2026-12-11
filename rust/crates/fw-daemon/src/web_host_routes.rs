@@ -17,6 +17,10 @@
 
 use std::sync::mpsc;
 use crate::{
+    html_render_safety::{
+        MIME_GIF, MIME_JPEG, MIME_PDF, MIME_PNG, MIME_SQLITE, MIME_SVG, MIME_WEBP, MIME_ZIP,
+        file_header_mime_type, image_mime_from_bytes,
+    },
     auto_policy::{
         AutoPolicy, AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN,
     },
@@ -196,8 +200,6 @@ pub const WEB_UI_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutabl
 const WEB_UI_CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_JS: &str = "application/javascript; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_CSS: &str = "text/css; charset=utf-8";
-const WEB_UI_CONTENT_TYPE_SVG: &str = "image/svg+xml";
-const WEB_UI_CONTENT_TYPE_PNG: &str = "image/png";
 const WEB_UI_CONTENT_TYPE_WOFF2: &str = "font/woff2";
 const WEB_UI_CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_ICO: &str = "image/x-icon";
@@ -6540,8 +6542,8 @@ fn web_ui_asset_mime_type(path: &Path) -> Option<(&'static str, bool)> {
     match ext.to_ascii_lowercase().as_str() {
         "js" => Some((WEB_UI_CONTENT_TYPE_JS, true)),
         "css" => Some((WEB_UI_CONTENT_TYPE_CSS, true)),
-        "svg" => Some((WEB_UI_CONTENT_TYPE_SVG, true)),
-        "png" => Some((WEB_UI_CONTENT_TYPE_PNG, false)),
+        "svg" => Some((MIME_SVG, true)),
+        "png" => Some((MIME_PNG, false)),
         "woff2" => Some((WEB_UI_CONTENT_TYPE_WOFF2, false)),
         "json" => Some((WEB_UI_CONTENT_TYPE_JSON, true)),
         "ico" => Some((WEB_UI_CONTENT_TYPE_ICO, false)),
@@ -6671,6 +6673,11 @@ pub(crate) fn respond_web_ui_asset_conditional(
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
+    if matches!(content_type, MIME_PNG | MIME_SVG)
+        && file_header_mime_type(&raw) != Some(content_type)
+    {
+        return error(400, "web_ui_asset_mime_mismatch");
+    }
     let tag = etag(&raw);
     let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
     let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
@@ -7139,12 +7146,12 @@ pub(crate) fn decode_data_url_with_allowlist(
 /// Content sniffing: confirm decoded bytes plausibly match the declared type (by extension).
 pub(crate) fn bytes_match_ext(ext: &str, b: &[u8]) -> bool {
     match ext {
-        "png" => b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
-        "jpg" => b.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "gif" => b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a"),
-        "webp" => b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP",
+        "png" => image_mime_from_bytes(b) == Some(MIME_PNG),
+        "jpg" => image_mime_from_bytes(b) == Some(MIME_JPEG),
+        "gif" => image_mime_from_bytes(b) == Some(MIME_GIF),
+        "webp" => image_mime_from_bytes(b) == Some(MIME_WEBP),
         "wav" => b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
-        "pdf" => b.starts_with(b"%PDF-"),
+        "pdf" => file_header_mime_type(b) == Some(MIME_PDF),
         "mov" => b.len() >= 12 && &b[4..8] == b"ftyp" && &b[8..12] == b"qt  ",
         "m4a" => b.len() >= 12 && &b[4..8] == b"ftyp" && matches!(&b[8..12], b"M4A " | b"M4B "),
         "mp4" => {
@@ -7155,8 +7162,12 @@ pub(crate) fn bytes_match_ext(ext: &str, b: &[u8]) -> bool {
         "webm" => b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
         "ogg" => b.starts_with(b"OggS"),
         "mp3" => b.starts_with(b"ID3") || (b.len() >= 2 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0),
-        "zip" => b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06"),
-        "txt" | "md" | "csv" | "json" => std::str::from_utf8(b).is_ok(),
+        "zip" => file_header_mime_type(b) == Some(MIME_ZIP),
+        "txt" | "md" | "csv" | "json" => {
+            std::str::from_utf8(b).is_ok()
+                && image_mime_from_bytes(b).is_none()
+                && !matches!(file_header_mime_type(b), Some(MIME_PDF | MIME_SQLITE | MIME_ZIP))
+        }
         _ => false,
     }
 }
@@ -11580,6 +11591,13 @@ mod tests {
         let raw = send_loopback_request(&server, &snap, &http_post("/api/attachments", &bad, &auth_hdr));
         assert!(raw.starts_with("HTTP/1.1 400"), "resp={raw}");
 
+        let spoof = serde_json::to_vec(&json!({
+            "data_url": format!("data:image/png;base64,{}", encode_base64(b"GIF89a")),
+            "name": "spoof.png",
+        })).unwrap();
+        let raw = send_loopback_request(&server, &snap, &http_post("/v1/attachments", &spoof, &auth_hdr));
+        assert!(raw.starts_with("HTTP/1.1 400"), "resp={raw}");
+
         // 3. Prompt references upload_id; empty data_url on a text file no longer 400s.
         let prompt = serde_json::to_vec(&json!({
             "prompt": "look",
@@ -15882,8 +15900,8 @@ mod tests {
         let cases: &[(&str, &[u8], &str)] = &[
             ("index-Ab12Cd34.js", large_js.as_bytes(), WEB_UI_CONTENT_TYPE_JS),
             ("index-Ef56Gh78.css", b"body{color:#fff}", WEB_UI_CONTENT_TYPE_CSS),
-            ("logo-1234.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>", WEB_UI_CONTENT_TYPE_SVG),
-            ("hero-9876.png", png_bytes, WEB_UI_CONTENT_TYPE_PNG),
+            ("logo-1234.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>", MIME_SVG),
+            ("hero-9876.png", png_bytes, MIME_PNG),
             ("fonts/inter-400.woff2", woff2_bytes, WEB_UI_CONTENT_TYPE_WOFF2),
             ("manifest-aaaa.json", br#"{"name":"Fleet Watch"}"#, WEB_UI_CONTENT_TYPE_JSON),
             ("favicon.ico", ico_bytes, WEB_UI_CONTENT_TYPE_ICO),
@@ -15903,6 +15921,15 @@ mod tests {
             providers: &providers,
         };
         let cfg = WebHostConfig::new().with_ui_dir(&dir);
+
+        for name in ["spoof.png", "spoof.svg"] {
+            fs::write(assets.join(name), b"<!doctype html><html></html>").unwrap();
+            let path = format!("{WEB_UI_ASSETS_PREFIX}{name}");
+            let resp = route_with_web_host(&http_get(&path, ""), &snap, &cfg, None, fixed_now());
+            assert_eq!(resp.status, 400);
+            let body: Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(body["error"]["code"], "web_ui_asset_mime_mismatch");
+        }
 
         for (rel, expected_bytes, expected_mime) in cases {
             let path = format!("{WEB_UI_ASSETS_PREFIX}{rel}");
