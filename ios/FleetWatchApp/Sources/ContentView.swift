@@ -84,7 +84,10 @@ struct ContentView: View {
                 offlineOverlay(failure: failure)
             }
 
-            settingsTriggerButton
+            // The web Settings sheet has its own Close button in this corner.
+            if !webController.webSettingsOpen {
+                settingsTriggerButton
+            }
         }
         .sheet(isPresented: $showingSettings) {
             SettingsSheet(

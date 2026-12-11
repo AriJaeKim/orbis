@@ -90,6 +90,22 @@ class IosFleetWatchAppContractTests(unittest.TestCase):
         self.assertIn("Check Updates", content_swift)
         self.assertIn(".sheet(isPresented:", content_swift)
 
+    def test_native_gear_steps_aside_while_web_settings_sheet_is_open(self) -> None:
+        # The native gear sits above the WKWebView, so web z-index cannot stop it covering
+        # the web Settings sheet's Close button; the page must tell the shell instead.
+        content_swift = (IOS_APP / "Sources" / "ContentView.swift").read_text(encoding="utf-8")
+        webview_swift = (IOS_APP / "Sources" / "WebView.swift").read_text(encoding="utf-8")
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+
+        self.assertIn('static let chromeMessageName = "fwChrome"', webview_swift)
+        self.assertIn("WeakScriptMessageHandler(target: context.coordinator)", webview_swift)
+        self.assertIn("removeScriptMessageHandler", webview_swift)
+        self.assertIn("ServerURLValidator.isSameOrigin(trusted, origin)", webview_swift)
+        self.assertIn("if !webController.webSettingsOpen {\n                settingsTriggerButton", content_swift)
+
+        self.assertIn("window.webkit.messageHandlers.fwChrome", index_html)
+        self.assertIn("postMessage({ settingsOpen: open })", index_html)
+
     def test_ios_readme_documents_three_step_build_and_sideload(self) -> None:
         readme = (IOS_DIR / "README.md").read_text(encoding="utf-8")
         self.assertIn("xcodegen generate", readme)
