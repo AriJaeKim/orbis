@@ -237,14 +237,16 @@ pub const CLI_PROMPT_TIMEOUT_ENV: &str = "FW_CLI_PROMPT_TIMEOUT_SECS";
 pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Extended bounded inactivity timeout for scheduled autopilot cloud CLI prompt runs.
 pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
-/// Multiplier mapping an idle timeout to its activity-extended hard safety ceiling (capped at [`MAX_CLI_PROMPT_TIMEOUT_SECS`]).
-pub const CLI_ACTIVITY_CEILING_MULTIPLIER: u32 = 10;
+/// Multiplier mapping an idle timeout to its activity-extended hard safety ceiling.
+pub const CLI_ACTIVITY_CEILING_MULTIPLIER: u32 = 80;
+/// Maximum hard wall-clock safety ceiling (in seconds) for actively streaming long-running agents (4 hours).
+pub const CLI_ACTIVITY_MAX_CEILING_SECS: u64 = 14_400;
 
 /// Compute the hard wall-clock safety ceiling for an actively streaming CLI process.
 /// An idle/stalled process still times out after `idle_timeout`, while a process that keeps
-/// emitting output or tool traces may run up to `min(idle_timeout * CLI_ACTIVITY_CEILING_MULTIPLIER, MAX_CLI_PROMPT_TIMEOUT_SECS)`.
+/// emitting output or tool traces may run up to `min(idle_timeout * CLI_ACTIVITY_CEILING_MULTIPLIER, CLI_ACTIVITY_MAX_CEILING_SECS)`.
 pub fn cli_activity_hard_ceiling(idle_timeout: Duration) -> Duration {
-    let max_cap = Duration::from_secs(MAX_CLI_PROMPT_TIMEOUT_SECS);
+    let max_cap = Duration::from_secs(CLI_ACTIVITY_MAX_CEILING_SECS);
     idle_timeout
         .saturating_mul(CLI_ACTIVITY_CEILING_MULTIPLIER)
         .min(max_cap)
@@ -12953,7 +12955,7 @@ mod tests {
         assert_eq!(SCHEDULED_CLI_PROMPT_TIMEOUT, Duration::from_secs(600));
         assert_eq!(
             cli_activity_hard_ceiling(CLI_PROMPT_TIMEOUT),
-            Duration::from_secs(MAX_CLI_PROMPT_TIMEOUT_SECS)
+            Duration::from_secs(CLI_ACTIVITY_MAX_CEILING_SECS)
         );
         assert_eq!(
             cli_activity_hard_ceiling(Duration::from_millis(100)),
@@ -12962,6 +12964,7 @@ mod tests {
         assert!(MIN_CLI_PROMPT_TIMEOUT_SECS < CLI_PROMPT_TIMEOUT.as_secs());
         assert!(CLI_PROMPT_TIMEOUT.as_secs() < SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs());
         assert!(SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs() < MAX_CLI_PROMPT_TIMEOUT_SECS);
+        assert!(MAX_CLI_PROMPT_TIMEOUT_SECS < CLI_ACTIVITY_MAX_CEILING_SECS);
 
         // 2. agy --print-timeout uses the activity ceiling so fw-daemon's idle watchdog governs liveness.
         let req = ResolvedPromptRequest {
@@ -12975,10 +12978,10 @@ mod tests {
             prompt_id: None,
         };
         let (interactive_args, _) = build_agy_command_args(&req, CLI_PROMPT_TIMEOUT).unwrap();
-        assert!(interactive_args.contains(&"1792s".to_owned()));
+        assert!(interactive_args.contains(&"14392s".to_owned()));
         let (scheduled_args, _) =
             build_agy_command_args(&req, SCHEDULED_CLI_PROMPT_TIMEOUT).unwrap();
-        assert!(scheduled_args.contains(&"1792s".to_owned()));
+        assert!(scheduled_args.contains(&"14392s".to_owned()));
         assert!(is_cli_timeout_message("error: command timed out after 172s"));
         assert!(is_cli_timeout_message("context deadline exceeded"));
         assert!(!is_cli_timeout_message("authentication failed: signed out"));
