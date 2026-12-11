@@ -233,9 +233,9 @@ pub const MAX_CLI_PROMPT_TIMEOUT_SECS: u64 = 1800;
 /// `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`).
 pub const CLI_PROMPT_TIMEOUT_ENV: &str = "FW_CLI_PROMPT_TIMEOUT_SECS";
 /// Bounded wall-clock timeout for interactive cloud CLI prompt execution (`claude`, `codex`, `gemini`, `agy`).
-pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Extended bounded wall-clock timeout for scheduled autopilot cloud CLI prompt runs.
-pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(900);
 /// Minimum timeout accepted by [`StdCliPromptRunner::with_timeout`] (keeps test timeouts non-zero).
 const MIN_CLI_RUNNER_TIMEOUT: Duration = Duration::from_millis(50);
 const CLI_EMPTY_OUTPUT: &str = "cli_empty_output";
@@ -3148,6 +3148,22 @@ pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> 
     Ok(secrets::redact_string(raw_reply))
 }
 
+/// Detect when a provider CLI exited non-zero due to its own internal timeout
+/// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
+/// instead of a misleading `cli_failed` ("updating or signed out") error.
+fn is_cli_timeout_message(lower: &str) -> bool {
+    const CLI_TIMEOUT_MARKERS: &[&str] = &[
+        "timed out",
+        "print-timeout",
+        "print timeout",
+        "deadline exceeded",
+        "context deadline exceeded",
+        "etimedout",
+        "operation timed out",
+    ];
+    CLI_TIMEOUT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 /// Resolve the effective CLI prompt timeout from an optional [`CLI_PROMPT_TIMEOUT_ENV`] value,
 /// clamping valid integer seconds to `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`
 /// and falling back to `default` when unset or unparseable.
@@ -3831,6 +3847,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 ));
                 if is_cli_quota_exhausted_message(&combined_lower) {
                     return Err(PromptError::QuotaExhausted(msg));
+                }
+                if is_cli_timeout_message(&combined_lower) {
+                    return Err(PromptError::Timeout("cli_timeout".into()));
                 }
                 return Err(PromptError::Backend(msg));
             }
@@ -12872,8 +12891,8 @@ mod tests {
     #[test]
     fn cli_prompt_timeout_constants_env_clamping_and_schedule_wiring_work() {
         // 1. Named timeout constants and ordering.
-        assert_eq!(CLI_PROMPT_TIMEOUT, Duration::from_secs(180));
-        assert_eq!(SCHEDULED_CLI_PROMPT_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(CLI_PROMPT_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(SCHEDULED_CLI_PROMPT_TIMEOUT, Duration::from_secs(900));
         assert!(MIN_CLI_PROMPT_TIMEOUT_SECS < CLI_PROMPT_TIMEOUT.as_secs());
         assert!(CLI_PROMPT_TIMEOUT.as_secs() < SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs());
         assert!(SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs() < MAX_CLI_PROMPT_TIMEOUT_SECS);
@@ -12890,10 +12909,13 @@ mod tests {
             prompt_id: None,
         };
         let (interactive_args, _) = build_agy_command_args(&req, CLI_PROMPT_TIMEOUT).unwrap();
-        assert!(interactive_args.contains(&"172s".to_owned()));
+        assert!(interactive_args.contains(&"592s".to_owned()));
         let (scheduled_args, _) =
             build_agy_command_args(&req, SCHEDULED_CLI_PROMPT_TIMEOUT).unwrap();
-        assert!(scheduled_args.contains(&"592s".to_owned()));
+        assert!(scheduled_args.contains(&"892s".to_owned()));
+        assert!(is_cli_timeout_message("error: command timed out after 172s"));
+        assert!(is_cli_timeout_message("context deadline exceeded"));
+        assert!(!is_cli_timeout_message("authentication failed: signed out"));
 
         // 3. Env override resolution falls back on unset/invalid values and clamps to [MIN, MAX].
         assert_eq!(
