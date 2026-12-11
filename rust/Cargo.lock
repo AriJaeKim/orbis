@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "fw-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "caseless",
  "chrono",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "fw-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "curve25519-dalek",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "fw-meters"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "libc",

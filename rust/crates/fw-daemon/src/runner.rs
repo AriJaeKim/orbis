@@ -227,7 +227,7 @@ fn build_command_plan_with_effort(
         }
     }
 
-    let (program, args) = match request.provider {
+    let (program, args, stdin_prompt) = match request.provider {
         AgentProvider::Claude => {
             let claude_mode = match request.permission_mode {
                 PermissionMode::ReadOnly => "plan",
@@ -248,7 +248,7 @@ fn build_command_plan_with_effort(
             if let Some(effort) = effort {
                 effort.append_cli_args("claude", &mut args);
             }
-            ("claude".to_owned(), args)
+            ("claude".to_owned(), args, Some(request.prompt.clone()))
         }
         AgentProvider::Codex => {
             let mut args = vec![
@@ -281,9 +281,34 @@ fn build_command_plan_with_effort(
                 }
             }
             args.push("-".into());
-            ("codex".to_owned(), args)
+            ("codex".to_owned(), args, Some(request.prompt.clone()))
         }
-        AgentProvider::Agy | AgentProvider::Bonsai | AgentProvider::Freehand => {
+        AgentProvider::Agy => {
+            let agy_mode = match request.permission_mode {
+                PermissionMode::ReadOnly | PermissionMode::Supervised => "plan",
+                PermissionMode::AutoAcceptEdits => "accept-edits",
+                PermissionMode::Auto | PermissionMode::FullAccess => "auto",
+            };
+            let mut args = vec![
+                "--output-format".into(),
+                "json".into(),
+                "--disable-slash-commands".into(),
+                "--mode".into(),
+                agy_mode.into(),
+                "--model".into(),
+                request.model.clone(),
+            ];
+            if request.permission_mode == PermissionMode::FullAccess {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            if let Some(effort) = effort {
+                args.push("--effort".into());
+                args.push(effort.as_str().into());
+            }
+            args.push(format!("--print={}", request.prompt));
+            ("agy".to_owned(), args, None)
+        }
+        AgentProvider::Bonsai | AgentProvider::Freehand => {
             return Err(RunnerError::InvalidInput(format!(
                 "{} CLI permission enforcement is unverified; refusing delegated execution",
                 request.provider.as_str()
@@ -310,7 +335,7 @@ fn build_command_plan_with_effort(
         args,
         cwd: request.worktree.clone(),
         env,
-        stdin_prompt: Some(request.prompt.clone()),
+        stdin_prompt,
     })
 }
 
@@ -1465,10 +1490,7 @@ impl SessionService {
         validate_id(&input.parent_thread_id)?;
         let provider = AgentProvider::parse(&input.provider)
             .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
-        if matches!(
-            provider,
-            AgentProvider::Agy | AgentProvider::Bonsai | AgentProvider::Freehand
-        ) {
+        if matches!(provider, AgentProvider::Bonsai | AgentProvider::Freehand) {
             return Err(ServiceError::InvalidInput(format!(
                 "{} CLI permission enforcement is unverified; refusing delegated execution",
                 provider.as_str()
@@ -2559,7 +2581,40 @@ pub(crate) mod tests {
             );
         }
 
-        for provider in [AgentProvider::Agy, AgentProvider::Bonsai] {
+        let agy_expected: &[(PermissionMode, &str, bool)] = &[
+            (PermissionMode::ReadOnly, "plan", false),
+            (PermissionMode::Supervised, "plan", false),
+            (PermissionMode::AutoAcceptEdits, "accept-edits", false),
+            (PermissionMode::Auto, "auto", false),
+            (PermissionMode::FullAccess, "auto", true),
+        ];
+        for &(mode, agy_mode, skip_perms) in agy_expected {
+            let mut req = sample_request(AgentProvider::Agy, "gemini-4-neon");
+            req.permission_mode = mode;
+            let plan = build_command_plan(&req).unwrap();
+            assert_eq!(plan.program, "agy");
+            let mut expected = vec![
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+                "--mode",
+                agy_mode,
+                "--model",
+                "gemini-4-neon",
+            ];
+            if skip_perms {
+                expected.push("--dangerously-skip-permissions");
+            }
+            expected.push("--print=Run unit checks");
+            assert_eq!(plan.args, expected);
+            assert_eq!(plan.stdin_prompt, None);
+            assert_eq!(
+                plan.env.get("FW_PERMISSION_MODE").map(String::as_str),
+                Some(mode.as_str())
+            );
+        }
+
+        for provider in [AgentProvider::Bonsai, AgentProvider::Freehand] {
             for mode in PermissionMode::ALL {
                 let mut request = sample_request(provider, "model");
                 request.permission_mode = mode;
@@ -2591,7 +2646,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        for (index, provider) in ["agy", "bonsai", "freehand"].into_iter().enumerate() {
+        for (index, provider) in ["bonsai", "freehand"].into_iter().enumerate() {
             let id = format!("del-unverified-{index}");
             let error = svc
                 .create_delegate(
@@ -2615,6 +2670,27 @@ pub(crate) mod tests {
             assert!(matches!(svc.get_delegate(&id), Err(ServiceError::NotFound(_))));
         }
         assert!(stub.recorded_runs().is_empty());
+
+        let (agy_run, agy_plan) = svc
+            .create_delegate(
+                StartDelegateRequest {
+                    id: Some("del-agy-verified".into()),
+                    parent_thread_id: "p-unverified".into(),
+                    provider: "agy".into(),
+                    model: "gemini-4-neon".into(),
+                    prompt: "Inspect repo status".into(),
+                    worktree: None,
+                    permission_mode: Some(PermissionMode::Auto),
+                    parent_permission_ceiling: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(agy_run.provider, "agy");
+        assert_eq!(agy_plan.program, "agy");
+        assert_eq!(agy_plan.stdin_prompt, None);
+        assert!(agy_plan.args.iter().any(|a| a == "--print=Inspect repo status"));
+        assert_eq!(stub.recorded_runs().len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 

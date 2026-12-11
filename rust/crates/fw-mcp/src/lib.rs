@@ -8,6 +8,9 @@
 //! - `rag_search`
 //! - `team_gate`
 //!
+//! It also exposes the Orbis delegation tools `delegate_task`, `task_status`, `task_list`, and
+//! `task_cancel`, which call the local `fw-daemon` `/v1/delegates` API over loopback HTTP.
+//!
 //! With `--collab-file PATH` it also lists the agent-collab tools `collab_read`, `collab_post`,
 //! `collab_status`, `roster_status`, `collab_headers`, and `collab_fetch`.
 //!
