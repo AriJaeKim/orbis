@@ -19,6 +19,7 @@
 
 use crate::{
     harness_api::redact_text,
+    html_render_safety::{MIME_PDF, MIME_SQLITE, MIME_SVG, MIME_ZIP, file_header_mime_type},
     http::{Head, Response, SCHEMA_VERSION, error, json_response},
     storage::{is_reparse_or_symlink, regular, verify_dir_no_reparse, verify_file_no_reparse},
 };
@@ -612,7 +613,13 @@ pub(crate) fn respond_file(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> R
     let truncated = raw.len() > MAX_WORKSPACE_FILE_BYTES;
     let slice = &raw[..raw.len().min(MAX_WORKSPACE_FILE_BYTES)];
     let size = meta.len();
-    if slice.contains(&0) {
+    let mime = file_header_mime_type(slice);
+    let binary = slice.contains(&0)
+        || mime.is_some_and(|m| {
+            matches!(m, MIME_PDF | MIME_SQLITE | MIME_ZIP)
+                || (m.starts_with("image/") && m != MIME_SVG)
+        });
+    if binary {
         return json_response(
             200,
             &json!({
@@ -623,6 +630,7 @@ pub(crate) fn respond_file(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> R
                 "size": size,
                 "size_bytes": size,
                 "binary": true,
+                "mime": mime,
                 "truncated": false,
                 "content": "",
             }),
@@ -639,6 +647,7 @@ pub(crate) fn respond_file(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> R
             "size": size,
             "size_bytes": size,
             "binary": false,
+            "mime": mime,
             "truncated": truncated,
             "content": text,
         }),
@@ -1052,7 +1061,8 @@ mod tests {
         let dir = make_temp_dir("trunc-bin");
         let big = "a".repeat(MAX_WORKSPACE_FILE_BYTES + 1024);
         fs::write(dir.join("big.txt"), &big).unwrap();
-        fs::write(dir.join("bin.dat"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        fs::write(dir.join("bin.dat"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(dir.join("spoof.png"), b"ordinary text").unwrap();
 
         let mut roots = WorkspaceRoots::new();
         roots.insert("demo", dir.clone());
@@ -1093,7 +1103,21 @@ mod tests {
         let vbin: Value = serde_json::from_slice(&r_bin.body).unwrap();
         assert_eq!(vbin["ok"], true);
         assert_eq!(vbin["binary"], true);
+        assert_eq!(vbin["mime"], "image/png");
         assert_eq!(vbin["content"], "");
+
+        let spoof = route_with_workspace_roots(
+            &get_req("/v1/workspace/file?root=demo&path=spoof.png", Some(tok_str)),
+            &snap,
+            Some(&roots),
+            Some(&tok),
+            Utc::now(),
+        );
+        assert_eq!(spoof.status, 200);
+        let body: Value = serde_json::from_slice(&spoof.body).unwrap();
+        assert_eq!(body["binary"], false);
+        assert_eq!(body["mime"], Value::Null);
+        assert_eq!(body["content"], "ordinary text");
 
         let _ = fs::remove_dir_all(&dir);
     }

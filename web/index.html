@@ -53289,8 +53289,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function buildSandboxedSrcdoc(rawHtml) {
-    const MAX_PREVIEW_CHARS = 256 * 1024;
-    const clipped = String(rawHtml || "").slice(0, MAX_PREVIEW_CHARS);
     const cspMeta =
       '<meta http-equiv="Content-Security-Policy" content="' +
       "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
@@ -53305,9 +53303,36 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       "background:#0b1020;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13.5px;line-height:1.45;}" +
       "*{box-sizing:border-box;max-width:100%;}" +
       "</style></head><body>" +
-      clipped +
+      rawHtml +
       "</body></html>"
     );
+  }
+
+  async function loadSandboxedVisual(card) {
+    const iframe = card.querySelector(".fw-visual-iframe");
+    const source = card.querySelector(".fw-visual-source code");
+    const status = card.querySelector(".fw-visual-status");
+    const html = source.textContent;
+    try {
+      const response = await fetch("/v1/preview/html/validate", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: html
+      });
+      const result = await response.json();
+      if (response.ok && result.ok === true) {
+        iframe.srcdoc = buildSandboxedSrcdoc(html);
+        iframe.hidden = !source.parentElement.hidden;
+        status.hidden = true;
+        return;
+      }
+      status.textContent = result.message || (response.status === 413
+        ? "HTML preview exceeds the size limit."
+        : "HTML preview could not be validated.");
+    } catch (_) {
+      status.textContent = "HTML preview validation is unavailable.";
+    }
   }
 
   function createSandboxedVisualCardEl(spec) {
@@ -53337,7 +53362,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     iframe.setAttribute("referrerpolicy", "no-referrer");
     iframe.setAttribute("loading", "lazy");
     iframe.setAttribute("title", spec.title || "Sandboxed HTML Visual");
-    iframe.srcdoc = buildSandboxedSrcdoc(spec.html);
+    iframe.hidden = true;
+
+    const status = document.createElement("p");
+    status.className = "fw-visual-status";
+    status.setAttribute("role", "status");
+    status.textContent = "Checking HTML preview...";
 
     const sourcePre = document.createElement("pre");
     sourcePre.className = "fw-visual-source";
@@ -53346,14 +53376,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     sourceCode.textContent = spec.html;
     sourcePre.appendChild(sourceCode);
 
-    card.append(header, iframe, sourcePre);
+    card.append(header, status, iframe, sourcePre);
+    loadSandboxedVisual(card);
     return card;
   }
 
   window.__fwIsSafeMediaUrl = isSafeMediaUrl;
   window.__fwIsValidThreadLinkId = isValidThreadLinkId;
   window.__fwExtractVisualSpec = extractVisualSpec;
-  window.__fwBuildSandboxedSrcdoc = buildSandboxedSrcdoc;
+  window.__fwLoadSandboxedVisual = loadSandboxedVisual;
 
   function appendInlineRich(parent, text) {
     const src = String(text || "");
@@ -54475,7 +54506,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         bodyDiv.className = "fw-md";
         const txt = String(m.content || m.text || "");
         if (typeof window.renderFwMarkdown === "function") {
-          try { bodyDiv.innerHTML = window.renderFwMarkdown(txt); } catch (_) { bodyDiv.textContent = txt; }
+          try {
+            bodyDiv.innerHTML = window.renderFwMarkdown(txt);
+            if (typeof window.__fwLoadSandboxedVisual === "function") {
+              for (const card of bodyDiv.querySelectorAll(".fw-visual-card")) window.__fwLoadSandboxedVisual(card);
+            }
+          } catch (_) { bodyDiv.textContent = txt; }
         } else {
           bodyDiv.style.whiteSpace = "pre-wrap";
           bodyDiv.textContent = txt;
@@ -63822,6 +63858,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   background: #0b1020;
   resize: vertical;
 }
+.fw-visual-iframe[hidden] {
+  display: none;
+}
 .fw-visual-source {
   margin: 0;
   padding: 10px 12px;
@@ -64093,16 +64132,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function renderVisualCardHtml(spec) {
     const title = escHtml(spec.title || "HTML Preview");
-    const srcdoc = typeof window.__fwBuildSandboxedSrcdoc === "function"
-      ? window.__fwBuildSandboxedSrcdoc(spec.html)
-      : String(spec.html || "");
     return (
       '<div class="fw-visual-card">' +
       '<div class="fw-visual-header">' +
       '<div class="fw-visual-header-left"><span class="fw-visual-title">' + title + '</span><span class="fw-visual-badge">Sandboxed</span></div>' +
       '<button type="button" class="fw-visual-toggle-btn" aria-pressed="false">View source</button>' +
       '</div>' +
-      '<iframe class="fw-visual-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" title="' + title + '" srcdoc="' + escHtml(srcdoc) + '"></iframe>' +
+      '<p class="fw-visual-status" role="status">Checking HTML preview...</p>' +
+      '<iframe class="fw-visual-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" title="' + title + '" hidden></iframe>' +
       '<pre class="fw-visual-source" hidden><code>' + escHtml(spec.html || "") + '</code></pre>' +
       '</div>'
     );
@@ -90316,7 +90353,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       if (!iframe || !source) return;
       const showingSource = !source.hidden;
       source.hidden = showingSource;
-      iframe.hidden = !showingSource;
+      iframe.hidden = !showingSource || !iframe.hasAttribute("srcdoc");
       toggleBtn.setAttribute("aria-pressed", String(!showingSource));
       toggleBtn.textContent = showingSource ? "View source" : "Show preview";
       return;
