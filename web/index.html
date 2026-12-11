@@ -66145,9 +66145,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         const packet = JSON.parse(wire);
         try { await navigator.clipboard.writeText(wire); }
         catch (_) { throw new Error("Clipboard access failed. Allow copying and try again."); }
-        const usage = packet.token_estimate.toLocaleString() + " / 16,000 estimated tokens ? " +
+        const usage = packet.token_estimate.toLocaleString() + " / 16,000 estimated tokens · " +
           (packet.byte_len / 1000).toFixed(1) + " / 64 KB";
-        if (typeof window.showToast === "function") window.showToast("Handoff copied ? " + usage + (packet.truncated ? " ? Shortened" : ""));
+        if (typeof window.showToast === "function") window.showToast("Handoff copied · " + usage + (packet.truncated ? " · Shortened" : ""));
       }));
       button("Import Handoff", () => showThreadActionStep(item, "import"));
       button("Copy Thread ID", () => run(async () => {

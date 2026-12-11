@@ -109,7 +109,9 @@ impl Export {
             .filter(|m| rolled_back(m))
             .filter_map(threads::message_run_id)
             .collect();
-        for m in history.iter().rev() {
+        // Charge the clear summary first, then spend the remainder newest first.
+        let (summary, recent) = history.split_at(usize::from(cleared));
+        for m in summary.iter().chain(recent.iter().rev()) {
             if rolled_back(m) || threads::message_run_id(m).is_some_and(|id| dropped.contains(id)) {
                 continue;
             }
@@ -123,14 +125,19 @@ impl Export {
                 packet.truncated = true;
                 continue;
             }
-            let mut content = clean(&m.content)?;
+            let Ok(mut content) = clean(&m.content) else {
+                packet.truncated = true;
+                continue;
+            };
             if cleared && m.id == history[0].id {
-                if encoded(&content).len() - 2 <= room {
+                let cost = encoded(&content).len() - 2;
+                if cost <= room {
+                    room -= cost;
                     packet.summary = content;
                 } else {
                     packet.truncated = true;
                 }
-                break;
+                continue;
             }
             if command && content.chars().count() > HANDOFF_COMMAND_OUTPUT_CHARS {
                 content = limit_command_output(&content);
@@ -201,8 +208,8 @@ impl Packet {
         now: DateTime<Utc>,
     ) -> Result<(String, Vec<ThreadMessage>), StoreError> {
         if self.schema_version != 1
-            || self.byte_len > HANDOFF_BYTE_CAP
-            || self.byte_len != encoded(&self).len() as u64
+            // HTTP bounds the original body. External JSON need not use serde's encoding.
+            || !(1..=HANDOFF_BYTE_CAP).contains(&self.byte_len)
             || self.token_estimate != self.byte_len.div_ceil(BYTES_PER_TOKEN)
             || self.deeplink_or_prompt.trim().is_empty()
             || (self.messages.is_empty() && self.summary.is_empty())
@@ -284,6 +291,48 @@ mod tests {
         let (_, messages) = incoming.hydrate(Utc::now()).unwrap();
         assert_eq!(messages[0].content, "New context");
         assert_eq!(messages.len(), 2);
+    }
+
+    #[test]
+    fn skips_unsafe_output_without_losing_good_history() {
+        let mut thread = fixture();
+        thread.messages[0].metadata = None;
+        thread.messages[0].content = "Continue here".into();
+        thread.messages[1].metadata = None;
+        thread.messages[1].content = "PRIVATE KEY----- sensitive".into();
+        thread.messages[2].content = "\x1b[32mPASS\x1b[0m".into();
+        let bytes = Export::default()
+            .build(&thread, &ContextPolicy::default())
+            .unwrap();
+        let packet: Packet = serde_json::from_slice(&bytes).unwrap();
+        assert!(packet.truncated);
+        assert_eq!(packet.messages.len(), 1);
+        assert_eq!(packet.messages[0].content, "Continue here");
+        assert!(!packet.messages[0].content.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn reserves_clear_summary_before_truncating_recent_history() {
+        let mut thread = fixture();
+        thread.clear_events.push(threads::ThreadClearEvent {
+            cleared_at: "example".into(),
+            cleared_count: 1,
+            handoff_message_id: "reply".into(),
+        });
+        thread.messages[1].metadata = None;
+        let summary = "Keep \"this\"\n".repeat(100);
+        thread.messages[1].content = summary.clone();
+        thread.messages[2].kind = None;
+        thread.messages[2].content = format!("{} end", "x".repeat(64_000));
+        let bytes = Export::default()
+            .build(&thread, &ContextPolicy::default())
+            .unwrap();
+        assert!(bytes.len() <= HANDOFF_BYTE_CAP as usize);
+        let packet: Packet = serde_json::from_slice(&bytes).unwrap();
+        assert!(packet.truncated);
+        assert_eq!(packet.summary, summary.trim());
+        assert_eq!(packet.messages.len(), 1);
+        assert!(packet.messages[0].content.ends_with(" end"));
     }
 
     #[test]

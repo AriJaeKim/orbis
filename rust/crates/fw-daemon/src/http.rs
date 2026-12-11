@@ -193,6 +193,7 @@ pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_THREAD_PATCH_BODY_BYTES: usize = 4096;
 
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_HANDOFF_EXPORT_BODY_BYTES: usize = 4 * 1024;
 /// Body cap for `POST /v1/prs/watch` and `POST /v1/prs/{id}/ci-rerun`.
 const MAX_PR_WATCH_BODY_BYTES: usize = 4 * 1024;
 const LICENSE_IMPORT_PATH: &str = "/v1/license/import";
@@ -1656,6 +1657,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,
         Resource::SecretsCancel(_) | Resource::SecretsConsume(_) => MAX_SECRET_ACTION_BODY_BYTES,
         Resource::Toggles => MAX_TOGGLES_BODY_BYTES,
+        Resource::ThreadHandoff(_) => MAX_HANDOFF_EXPORT_BODY_BYTES,
         Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
         Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
         Resource::LocalLlm(crate::local_llm::Action::Config) => crate::local_llm::MAX_CONFIG_BYTES,
@@ -9268,6 +9270,7 @@ mod tests {
         for path in [import, export] {
             assert_eq!(send_session(Some(&svc), &post(path, "", b"{}")).status, 401);
         }
+        assert_eq!(send(export, &[b' '; 4097]).status, 413);
         assert_eq!(send(import, &vec![b' '; 64_001]).status, 413);
         assert_eq!(send(import, b"{}").status, 400);
         assert_eq!(send("/v1/threads", br#"{"id":"example","title":"Example","provider":"codex","model":"example"}"#).status, 201);
@@ -9293,8 +9296,26 @@ mod tests {
         let stored = svc.get_thread(id).unwrap();
         assert_eq!(stored.messages.len(), 2);
         assert_eq!(stored.messages[1].content, packet["messages"][0]["content"]);
+        let fields = packet.as_object_mut().unwrap();
+        fields.remove("cwd");
+        fields.remove("branch");
+        let external = serde_json::to_string_pretty(&packet).unwrap()
+            .replace("Keep this", r"Keep \u2603");
+        let imported = send(import, external.as_bytes());
+        assert_eq!(imported.status, 201);
+        let data: Value = serde_json::from_slice(&imported.body).unwrap();
+        let stored = svc.get_thread(data["thread"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(stored.messages[0].content, "Keep \u{2603}");
+        let mut padded = external.into_bytes();
+        padded.resize(64_001, b' ');
+        assert_eq!(send(import, &padded).status, 413);
         packet["token_estimate"] = json!(0);
         assert_eq!(send(import, packet.to_string().as_bytes()).status, 400);
+        for size in [0_u64, 64_001] {
+            packet["byte_len"] = json!(size);
+            packet["token_estimate"] = json!(size.div_ceil(4));
+            assert_eq!(send(import, packet.to_string().as_bytes()).status, 400);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
