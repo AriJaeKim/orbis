@@ -1,0 +1,284 @@
+name: Preview Builds (Android APK, iOS IPA, macOS DMG)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'android/**'
+      - 'ios/**'
+      - 'desktop/**'
+      - 'web/**'
+      - '.github/workflows/preview-builds.yml'
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Platforms to build: all, mobile (android+ios), android, ios, or macos'
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - mobile
+          - android
+          - ios
+          - macos
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-builds-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  android-apk-preview:
+    name: Build Android APK (rolling preview)
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'mobile' || inputs.platforms == 'android' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Ensure Android SDK platform 35 and build-tools 35.0.0
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "${SDKMANAGER}" ]; then
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "${SDKMANAGER}" ] || [ ! -x "${SDKMANAGER}" ]; then
+            echo "::error::Android sdkmanager not found under ${SDK_ROOT}." >&2
+            exit 1
+          fi
+          { yes || true; } | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+      - name: Build unsigned preview APK
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          python3 -I -B -X utf8 android/fw-app/build_fw_apk.py --unsigned
+          APKS=(android/fw-app/build/fleet-watch-*-unsigned.apk)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected one unsigned APK under android/fw-app/build/, found ${#APKS[@]}." >&2
+            exit 1
+          fi
+          mkdir -p preview-out
+          cp "${APKS[0]}" preview-out/Orbis-android-preview.apk
+          (cd preview-out && sha256sum Orbis-android-preview.apk > Orbis-android-preview.apk.sha256)
+      - name: Upload Android preview artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: preview-android-apk
+          path: preview-out/
+          if-no-files-found: error
+
+  ios-ipa-preview:
+    name: Build iOS unsigned IPA (rolling preview)
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'mobile' || inputs.platforms == 'ios' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+      - name: Generate Xcode project and build unsigned preview IPA
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd ios/FleetWatchApp
+          xcodegen generate
+          PROJS=(*.xcodeproj)
+          if [ "${#PROJS[@]}" -eq 0 ]; then
+            echo "::error::xcodegen generate did not produce an .xcodeproj in ios/FleetWatchApp." >&2
+            exit 1
+          fi
+          XCODEPROJ="${PROJS[0]}"
+          SCHEME="$(python3 -I -B -X utf8 -c '
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcodebuild", "-list", "-json", "-project", sys.argv[1]], text=True))
+          schemes = data.get("project", {}).get("schemes", [])
+          if "FleetWatchApp" in schemes:
+              print("FleetWatchApp")
+          elif schemes:
+              print(schemes[0])
+          else:
+              sys.exit("No Xcode schemes found in project")
+          ' "${XCODEPROJ}")"
+          ARCHIVE_PATH="$(pwd)/build/FleetWatchApp.xcarchive"
+          rm -rf build
+          mkdir -p build
+          xcodebuild archive \
+            -project "${XCODEPROJ}" \
+            -scheme "${SCHEME}" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "${ARCHIVE_PATH}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          APPS=("${ARCHIVE_PATH}"/Products/Applications/*.app)
+          if [ "${#APPS[@]}" -eq 0 ]; then
+            echo "::error::No .app bundle found inside ${ARCHIVE_PATH}/Products/Applications." >&2
+            exit 1
+          fi
+          OUT_DIR="${GITHUB_WORKSPACE}/preview-out"
+          mkdir -p "${OUT_DIR}" build/ipa/Payload
+          cp -R "${APPS[0]}" build/ipa/Payload/
+          IPA_NAME="Orbis-ios-unsigned-preview.ipa"
+          (cd build/ipa && zip -r -y "${OUT_DIR}/${IPA_NAME}" Payload)
+          (cd "${OUT_DIR}" && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+      - name: Upload iOS preview artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: preview-ios-ipa
+          path: preview-out/
+          if-no-files-found: error
+
+  macos-dmg-preview:
+    name: Build macOS DMG (rolling preview)
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'macos' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: |
+            desktop/src-tauri -> target
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build Tauri v2 macOS desktop bundle (.dmg)
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run tauri -- build --bundles dmg
+      - name: Stage macOS preview DMG and SHA256
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p preview-out
+          DMG_FILES=(desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          if [ "${#DMG_FILES[@]}" -eq 0 ]; then
+            echo "::error::No macOS .dmg bundle was produced." >&2
+            exit 1
+          fi
+          cp "${DMG_FILES[0]}" "preview-out/Orbis-macos-arm64-preview.dmg"
+          (cd preview-out && shasum -a 256 "Orbis-macos-arm64-preview.dmg" > "Orbis-macos-arm64-preview.dmg.sha256")
+      - name: Upload macOS preview artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: preview-macos-dmg
+          path: preview-out/
+          if-no-files-found: error
+
+  publish-preview:
+    name: Publish Rolling Preview Release
+    needs: [android-apk-preview, ios-ipa-preview, macos-dmg-preview]
+    if: ${{ github.ref == 'refs/heads/main' && needs.android-apk-preview.result == 'success' && needs.ios-ipa-preview.result == 'success' && needs.macos-dmg-preview.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: preview-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download preview artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: preview-*
+          path: preview-staging
+          merge-multiple: true
+      - name: Verify checksums and build SHA256SUMS-preview.txt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd preview-staging
+          SHA_FILES=(*.sha256)
+          if [ "${#SHA_FILES[@]}" -eq 0 ]; then
+            echo "::error::No preview artifacts found in preview-staging/." >&2
+            exit 1
+          fi
+          for sha_file in "${SHA_FILES[@]}"; do
+            sed -i 's/\r$//' "${sha_file}"
+            sha256sum -c "${sha_file}"
+          done
+          mapfile -t ASSETS < <(find . -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS-preview.txt' -printf '%f\n' | LC_ALL=C sort)
+          sha256sum "${ASSETS[@]}" > SHA256SUMS-preview.txt
+          sha256sum -c SHA256SUMS-preview.txt
+      - name: Advance preview tag to current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${REPO}/git/ref/tags/preview" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${REPO}/git/refs/tags/preview" \
+              -f sha="${TARGET_SHA}" \
+              -F force=true >/dev/null
+          fi
+      - name: Publish rolling preview prerelease
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        with:
+          tag_name: preview
+          target_commitish: ${{ github.sha }}
+          name: Orbis Rolling Preview (Android APK, iOS IPA, macOS DMG)
+          prerelease: true
+          make_latest: false
+          body: |
+            Rolling preview builds from `main` (`${{ github.sha }}`).
+
+            - **Android APK (unsigned):** `Orbis-android-preview.apk`
+            - **iOS IPA (unsigned, for AltStore/SideStore/Xcode):** `Orbis-ios-unsigned-preview.ipa`
+            - **macOS Apple Silicon DMG:** `Orbis-macos-arm64-preview.dmg`
+
+            Verify integrity with `SHA256SUMS-preview.txt`.
+          fail_on_unmatched_files: true
+          files: |
+            preview-staging/*
