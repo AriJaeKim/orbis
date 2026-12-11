@@ -23,7 +23,8 @@ DEFAULT_VERSION="latest"
 DEFAULT_SUBDIR=".fleet-watch/bin"
 ASSET_PREFIX="fleet-watch"
 CHECKSUMS_FILENAME="SHA256SUMS.txt"
-HTTP_TIMEOUT_SECONDS=60
+HTTP_CONNECT_TIMEOUT_SECONDS=60
+HTTP_DOWNLOAD_MAX_SECONDS=600
 SHA256_HEX_LENGTH=64
 BINARY_FILE_MODE="0755"
 REQUIRED_BINARIES="fleet-watch fw-daemon fw-hook-shim fw-mcp"
@@ -144,9 +145,9 @@ download_file() {
   url="$1"
   out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout "$HTTP_TIMEOUT_SECONDS" --max-time "$HTTP_TIMEOUT_SECONDS" -A "orbis-installer" -o "$out" "$url"
+    curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_DOWNLOAD_MAX_SECONDS" -A "orbis-installer" -o "$out" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --timeout="$HTTP_TIMEOUT_SECONDS" -U "orbis-installer" -O "$out" "$url"
+    wget -q --timeout="$HTTP_CONNECT_TIMEOUT_SECONDS" -U "orbis-installer" -O "$out" "$url"
   else
     die "neither 'curl' nor 'wget' is available to download files."
   fi
@@ -169,7 +170,7 @@ resolve_release_tag() {
   latest_url="https://github.com/${REPO}/releases/latest"
   tag=""
   if command -v curl >/dev/null 2>&1; then
-    final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time "$HTTP_TIMEOUT_SECONDS" -A "orbis-installer" "$latest_url" 2>/dev/null || true)"
+    final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_CONNECT_TIMEOUT_SECONDS" -A "orbis-installer" "$latest_url" 2>/dev/null || true)"
     tag="$(printf '%s' "$final_url" | sed -n 's#.*/releases/tag/\([^/?#]*\)$#\1#p')"
   fi
 
@@ -202,7 +203,8 @@ compute_sha256() {
 parse_expected_sha256() {
   checksum_file="$1"
   target_asset="$2"
-  awk -v target="$target_asset" '
+  allow_bare="${3:-0}"
+  awk -v target="$target_asset" -v allow_bare="$allow_bare" '
     {
       gsub(/\r$/, "")
       if (NF >= 2) {
@@ -214,7 +216,7 @@ parse_expected_sha256() {
           print h
           exit 0
         }
-      } else if (NF == 1) {
+      } else if (NF == 1 && allow_bare == "1") {
         h = tolower($1)
         if (h ~ /^[0-9a-f]{64}$/) {
           print h
@@ -231,6 +233,9 @@ ASSET_NAME="${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
 
 if [ -n "$BASE_URL" ]; then
   DOWNLOAD_BASE="$(printf '%s' "$BASE_URL" | sed 's#/$##')"
+  if ! printf '%s' "$DOWNLOAD_BASE" | grep -Eq '^(https://|http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$))'; then
+    die "invalid --base-url '${BASE_URL}'; must use https:// (or http:// on loopback only)."
+  fi
 else
   DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/${TAG}"
 fi
@@ -258,7 +263,9 @@ TEMP_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$TEMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 ARCHIVE_PATH="${TEMP_DIR}/${ASSET_NAME}"
 CHECKSUMS_PATH="${TEMP_DIR}/${CHECKSUMS_FILENAME}"
@@ -276,7 +283,7 @@ fi
 if [ -z "$EXPECTED_HASH" ]; then
   SIDECAR_PATH="${TEMP_DIR}/${ASSET_NAME}.sha256"
   download_file "$SIDECAR_URL" "$SIDECAR_PATH"
-  EXPECTED_HASH="$(parse_expected_sha256 "$SIDECAR_PATH" "$ASSET_NAME")"
+  EXPECTED_HASH="$(parse_expected_sha256 "$SIDECAR_PATH" "$ASSET_NAME" 1)"
 fi
 
 if [ "${#EXPECTED_HASH}" -ne "$SHA256_HEX_LENGTH" ]; then

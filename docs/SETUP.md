@@ -14,7 +14,7 @@ irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh
 ```
 
-Preview without writing files using `-DryRun` (PowerShell) or `--dry-run` (sh).
+Preview without writing files using `ORBIS_DRY_RUN=1` (or `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1))) -DryRun` on PowerShell, or `curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh -s -- --dry-run` on sh). Override the install directory or opt into the background service with `ORBIS_INSTALL_DIR` / `ORBIS_INSTALL_SERVICE=1`.
 
 ## Get started from source
 

@@ -181,6 +181,60 @@ class TestInstallPs1Windows(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", proc.stderr + proc.stdout)
             self.assertFalse(install_dir.exists(), "failed checksum must not populate InstallDir")
 
+    def test_iex_dry_run_preserves_caller_scope_and_does_not_exit_session(self) -> None:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        self.assertIsNotNone(ps_bin)
+        cmd = (
+            "$env:ORBIS_VERSION='v0.1.0'; $env:ORBIS_DRY_RUN='1'; "
+            f"$script = Get-Content -Raw '{INSTALL_PS1}'; "
+            "Invoke-Expression $script; "
+            "Write-Output ('AFTER_IEX_OK:' + $ErrorActionPreference)"
+        )
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("AFTER_IEX_OK:Continue", proc.stdout)
+
+    def test_install_cmd_propagates_nonzero_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shutil.copyfile(INSTALL_CMD, tmp_path / "install.cmd")
+            (tmp_path / "install.ps1").write_text("exit 7\n", encoding="utf-8")
+            proc = subprocess.run(
+                ["cmd.exe", "/c", str(tmp_path / "install.cmd")],
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 7, proc.stderr + proc.stdout)
+
+    def test_path_helper_handles_single_entry_and_missing_session_under_strict_mode(self) -> None:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        self.assertIsNotNone(ps_bin)
+        cmd = (
+            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; "
+            "$currentUserPath = 'C:\\only'; $TargetDir = 'C:\\newbin'; "
+            "$entries = @($currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }); "
+            "$newUserPath = if ($entries.Count -gt 0) { ($entries + $TargetDir) -join ';' } else { $TargetDir }; "
+            "$sessionMatches = @('C:\\Windows' -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_.TrimEnd('\\').ToLowerInvariant() -eq $TargetDir.ToLowerInvariant() }); "
+            "Write-Output ($newUserPath + '|' + $sessionMatches.Count)"
+        )
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("C:\\only;C:\\newbin|0", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
