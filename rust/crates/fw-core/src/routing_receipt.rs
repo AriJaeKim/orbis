@@ -18,7 +18,7 @@
 //!    `false` on every [`RoutingDecisionReceipt`].
 #![forbid(unsafe_code)]
 
-use crate::{output_compactor::strip_ansi, secrets::redact_string};
+use crate::{output_compactor::strip_ansi_cow, secrets::redact_string};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,7 +168,7 @@ const OMITTED_SELECTOR_ID: &str = "<omitted>";
 fn sanitize_selector_text(value: &str) -> String {
     // Check both forms so discarded characters cannot hide or split token matches.
     let redacted = redact_string(value);
-    let printable: String = strip_ansi(&redacted)
+    let printable: String = strip_ansi_cow(&redacted)
         .chars()
         .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
         .collect();
