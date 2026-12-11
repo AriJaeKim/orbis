@@ -33,4 +33,5 @@ pub mod storage;
 pub mod tailnet_dispatch;
 pub mod thread_connectors;
 pub mod turn_meter;
+pub mod usage_merge;
 pub mod usage_pricing;
