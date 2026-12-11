@@ -5081,7 +5081,7 @@ mod tests {
         );
 
         // 2. Cancelled delegate with multi-byte UTF-8 summary compacts cleanly without splitting chars.
-        let utf8_summary = "æ—¥æœ¬èªžãƒ†ã‚¹ãƒˆðŸš€â€”".repeat(80);
+        let utf8_summary = "日本語テスト🚀—".repeat(80);
         let cancelled_utf8 = make_delegate(DelegateState::Cancelled, Some(utf8_summary));
         let compacted_utf8 =
             compact_settled_delegate_preview(&cancelled_utf8, SETTLED_PREVIEW_MAX_CHARS);
