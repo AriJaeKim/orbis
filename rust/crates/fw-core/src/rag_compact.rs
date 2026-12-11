@@ -125,13 +125,10 @@ fn dequantize_codes(codes: &[i8], scale: f32) -> Vec<f32> {
 /// Returns `(a . b, b . b)` in one pass. Callers guarantee equal lengths within
 /// [`MAX_DIMENSIONS`], which the build-time assertion above proves cannot overflow `i32`.
 fn dot_and_norm_sq(a: &[i8], b: &[i8]) -> (i32, i32) {
-    let a_blocks = a.chunks_exact(DOT_BLOCK_COMPONENTS);
-    let b_blocks = b.chunks_exact(DOT_BLOCK_COMPONENTS);
-    let remainder = a_blocks.remainder().iter().zip(b_blocks.remainder());
+    let (a_blocks, a_tail) = a.as_chunks::<DOT_BLOCK_COMPONENTS>();
+    let (b_blocks, b_tail) = b.as_chunks::<DOT_BLOCK_COMPONENTS>();
     let (mut dot, mut norm_sq) = (0, 0);
-    for (a_block, b_block) in a_blocks.zip(b_blocks) {
-        let a_block: &[i8; DOT_BLOCK_COMPONENTS] = a_block.try_into().expect("exact dot block");
-        let b_block: &[i8; DOT_BLOCK_COMPONENTS] = b_block.try_into().expect("exact dot block");
+    for (a_block, b_block) in a_blocks.iter().zip(b_blocks) {
         // Keep the fixed-width block unrolled even in the size-optimized release profile.
         macro_rules! accumulate {
             ($($component:literal),+) => {
@@ -144,7 +141,7 @@ fn dot_and_norm_sq(a: &[i8], b: &[i8]) -> (i32, i32) {
         }
         accumulate!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     }
-    for (&x, &y) in remainder {
+    for (&x, &y) in a_tail.iter().zip(b_tail) {
         let y = i32::from(y);
         dot += i32::from(x) * y;
         norm_sq += y * y;
