@@ -175,10 +175,12 @@ fn is_ignorable_dir_sync_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::PermissionDenied {
         return true;
     }
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS)
-    )
+    err.raw_os_error().is_some_and(|code| {
+        code == libc::EINVAL
+            || code == libc::ENOTSUP
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOSYS
+    })
 }
 
 #[cfg(any(windows, test))]
