@@ -32712,9 +32712,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           fwCopyTextToClipboard(formatTraceRowForCopy(row), btn, btn.textContent || "Copy");
           return;
         }
-        const scope = btn.closest(".fw-reply-subblock, .fw-reply-activity, .fw-rag-trace-card, .fw-work-card, #promptConsoleThinking");
+        const scope = btn.closest(".fw-reply-subblock, .fw-reply-activity, .fw-rag-trace-card, .fw-work-card, .fw-working-bubble, .fw-gem-activity-card, #promptConsoleThinking");
         if (scope) {
-          fwCopyTextToClipboard((scope.innerText || scope.textContent || "").trim(), btn, btn.textContent || "Copy");
+          const clone = scope.cloneNode(true);
+          clone.querySelectorAll(".fw-eng-copy-btn, .fw-rag-trace-copy").forEach((n) => n.remove());
+          fwCopyTextToClipboard((clone.innerText || clone.textContent || "").trim(), btn, btn.textContent || "Copy");
         }
       });
     }
@@ -33960,6 +33962,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       handleStopRequest();
     });
     stopInlineBtn?.addEventListener("click", handleStopRequest);
+    function isAdhocRoutingActive() {
+      try {
+        if (window.__fwSaveBacklogOn) return false;
+        const r = window.__fwPromptRouting;
+        if (r && typeof r.adhocMode === "string") return r.adhocMode === "adhoc";
+        const pm = localStorage.getItem("fw_orch_project_mode_v1") || "auto_rag";
+        const am = localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
+        return (pm === "existing" || pm === "auto_rag") && am === "adhoc";
+      } catch (_) {
+        return false;
+      }
+    }
+
     async function dispatchLiveOrchPrompt(message, opts) {
       let promptText = String(message || "").trim();
       if (!(opts && opts.skipNlRoute) && typeof window.__fwHandleNlModelRoute === "function") {
@@ -33975,12 +33990,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           promptText = routed.trailingPrompt;
         }
       }
-      if (!(opts && opts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
+      const adhocSend = isAdhocRoutingActive();
+      if (!adhocSend && !(opts && opts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
         try { await window.__fwEnsureConversationThread(promptText); } catch (_) {}
       }
       const promptId = (opts && opts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
-      const userEntry = (opts && opts.existingEntry) || addEntry("user", "You", promptText);
-      if (typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
+      const userEntry = adhocSend ? null : ((opts && opts.existingEntry) || addEntry("user", "You", promptText));
+      if (!adhocSend && typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
         window.__fwRecordLocalThreadMessage(window.__fwActiveChatThreadId, "user", promptText);
       }
       window.__fwLastPromptText = promptText;
@@ -33989,13 +34005,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       inline.value = promptText;
       draft.value = "";
       updateGoalClarity();
-      setOrchSendRunning(true, promptId);
-      setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
+      if (!adhocSend) {
+        setOrchSendRunning(true, promptId);
+        setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
+      }
       return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true })).then((result) => {
         if (result && result.aborted) {
           latestWorkSnapshot = null;
           addEntry("system", "Fleet Watch", "Prompt stopped.");
           setStatus("Stopped", "", "local", "live");
+          return result;
+        } else if (result && result.ok && (result.ad_hoc || result.detached)) {
+          latestWorkSnapshot = null;
+          const ahThread = result.thread || {
+            id: result.thread_id || ("adhoc_" + Date.now()),
+            prompt_preview: promptText,
+            status: result.status || "running",
+            provider: result.provider || "",
+            model: result.model || ""
+          };
+          if (typeof window.__fwRegisterAdhocThread === "function") {
+            window.__fwRegisterAdhocThread(ahThread, true);
+          }
+          setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
           return result;
         } else if (result && result.ok && result.reply) {
           chatPromptId = result.id || promptId || "";
@@ -35079,6 +35111,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         showToast("Prompt failed: " + errMsg);
         if (typeof pcAppendLog === "function") pcAppendLog("ERROR", "events", "Live prompt failed: " + errMsg);
         return { ok: false, error: errMsg };
+      }
+
+      if (data && data.ok && (data.ad_hoc || data.detached)) {
+        const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
+        $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
+        $("composerOutputBody").textContent = ahId
+          ? ("Started separate Ad-Hoc thread (" + ahId + ").")
+          : "Started separate Ad-Hoc thread.";
+        showToast("Ad-Hoc thread created");
+        return Object.assign({}, data, { ad_hoc: true, prompt_id: data.prompt_id || activePromptId });
       }
 
       const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
@@ -52795,7 +52837,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
       if (resp.ok && data.ok && data.reply) {
-        const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
+        if (data && data.ok && (data.ad_hoc || data.detached)) {
+        const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
+        $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
+        $("composerOutputBody").textContent = ahId
+          ? ("Started separate Ad-Hoc thread (" + ahId + ").")
+          : "Started separate Ad-Hoc thread.";
+        showToast("Ad-Hoc thread created");
+        return Object.assign({}, data, { ad_hoc: true, prompt_id: data.prompt_id || activePromptId });
+      }
+
+      const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
         p.prompts.push({
           text: "↳ " + data.reply,
           orch: (data.model || data.provider || "live") + " · " + sec,
@@ -65760,12 +65812,47 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   window.__fwEnsureConversationThread = ensureConversationThread;
 
+  function registerAdhocThread(ahThread, openNow) {
+    if (!ahThread) return null;
+    const ahId = String(ahThread.id || ahThread.thread_id || "").trim();
+    if (!ahId) return null;
+    const rawPreview = String(ahThread.prompt_preview || ahThread.title || ahId).trim();
+    const shortTitle = rawPreview.length > 48 ? (rawPreview.slice(0, 47).trimEnd() + "\u2026") : rawPreview;
+    const threadEntry = {
+      id: ahId,
+      thread_id: ahId,
+      title: "Ad-Hoc: " + shortTitle,
+      status: String(ahThread.status || "running"),
+      source: "Ad-Hoc",
+      provider: ahThread.provider || "",
+      model: ahThread.model || "",
+      snippet: rawPreview.slice(0, 120),
+      updated_at: ahThread.updated_at || new Date().toISOString(),
+      persisted: true,
+      ad_hoc: true
+    };
+    allThreads = withMainConsole([threadEntry].concat((allThreads || []).filter((t) => String(t && (t.thread_id || t.id) || "") !== ahId)));
+    window.__fwAllThreads = allThreads;
+    renderThreadList(allThreads, false);
+    renderSideChatsBar();
+    if (typeof window.__fwRefreshSidebarWorkers === "function") {
+      try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
+    }
+    if (openNow) {
+      loadThread(ahId);
+    }
+    return threadEntry;
+  }
+  window.__fwRegisterAdhocThread = registerAdhocThread;
+
   function saveMainConsoleSnapshot() {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
-    const hasContent = !!ts.querySelector('.orch-entry, .fw-chat-msg, .fw-chat-subagent-card');
+    const clone = ts.cloneNode(true);
+    clone.querySelectorAll("#fwOrchWorkingBubble").forEach((n) => n.remove());
+    const hasContent = !!clone.querySelector('.orch-entry, .fw-chat-msg, .fw-chat-subagent-card');
     if (hasContent) {
-      try { window.__fwSavedMainConsoleHtml = ts.innerHTML; } catch (_) {}
+      try { window.__fwSavedMainConsoleHtml = clone.innerHTML; } catch (_) {}
     }
   }
 
@@ -65780,9 +65867,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       ts.scrollTop = ts.scrollHeight;
       return;
     }
-    if (ts.querySelector('.orch-entry, .fw-chat-msg, .fw-chat-subagent-card')) {
-      return;
-    }
     ts.innerHTML = "";
     renderGeminiEmptyState();
   }
@@ -65790,6 +65874,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   async function loadThread(tid) {
     if (!tid) return;
     const prevTid = activeThreadId;
+    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) {
+      setDrawerOpen(false);
+      return;
+    }
     if (tid !== MAIN_CONSOLE_ID && (prevTid === MAIN_CONSOLE_ID || !prevTid)) {
       saveMainConsoleSnapshot();
     }
@@ -65801,9 +65889,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     setDrawerOpen(false);
     if (tid === MAIN_CONSOLE_ID) {
-      if (prevTid === MAIN_CONSOLE_ID) {
-        saveMainConsoleSnapshot();
-      }
       restoreMainConsoleView();
       return;
     }

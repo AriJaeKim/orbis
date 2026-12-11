@@ -3852,26 +3852,49 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
+            let remaining_wait = || -> Option<(&'static str, Duration)> {
+                let now_ms = elapsed_millis_u64(started);
+                let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
+                if idle_ms >= idle_timeout_ms {
+                    return None;
+                }
+                let hard_rem = hard_deadline.saturating_duration_since(Instant::now());
+                if hard_rem.is_zero() {
+                    return None;
+                }
+                let idle_rem = Duration::from_millis(idle_timeout_ms.saturating_sub(idle_ms));
+                if idle_rem <= hard_rem {
+                    Some(("cli_idle_timeout", idle_rem))
+                } else {
+                    Some(("cli_timeout", hard_rem))
+                }
+            };
+
             let out_bytes = match stdout_done {
                 Some(b) => b,
                 None => loop {
-                    let remaining = hard_deadline.saturating_duration_since(Instant::now());
-                    match out_rx.recv_timeout(remaining) {
+                    let Some((timeout_code, wait_dur)) = remaining_wait() else {
+                        return Err(timeout_err("cli_idle_timeout"));
+                    };
+                    match out_rx.recv_timeout(wait_dur) {
                         Ok(StdoutMsg::Line(l)) => emit_line(&l),
                         Ok(StdoutMsg::Done(b)) => break b,
-                        Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err("cli_timeout")),
+                        Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             return Err(PromptError::Backend("cli_stdout_read_failed".into()));
                         }
                     }
                 },
             };
-            let err_bytes = match err_rx
-                .recv_timeout(hard_deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(b) => b,
-                Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err("cli_timeout")),
-                Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            let err_bytes = {
+                let Some((timeout_code, wait_dur)) = remaining_wait() else {
+                    return Err(timeout_err("cli_idle_timeout"));
+                };
+                match err_rx.recv_timeout(wait_dur) {
+                    Ok(b) => b,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                }
             };
 
             if out_bytes.len() > self.max_output_bytes {
@@ -3905,10 +3928,11 @@ impl CliPromptRunner for StdCliPromptRunner {
                     "error",
                     elapsed_millis_u64(started),
                 ));
+                let stderr_lower = raw_err.to_ascii_lowercase();
                 if is_cli_quota_exhausted_message(&combined_lower) {
                     return Err(PromptError::QuotaExhausted(msg));
                 }
-                if is_cli_timeout_message(&combined_lower) {
+                if is_cli_timeout_message(&stderr_lower) {
                     return Err(PromptError::Timeout("cli_timeout".into()));
                 }
                 return Err(PromptError::Backend(msg));
@@ -12964,7 +12988,9 @@ mod tests {
         assert!(MIN_CLI_PROMPT_TIMEOUT_SECS < CLI_PROMPT_TIMEOUT.as_secs());
         assert!(CLI_PROMPT_TIMEOUT.as_secs() < SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs());
         assert!(SCHEDULED_CLI_PROMPT_TIMEOUT.as_secs() < MAX_CLI_PROMPT_TIMEOUT_SECS);
-        assert!(MAX_CLI_PROMPT_TIMEOUT_SECS < CLI_ACTIVITY_MAX_CEILING_SECS);
+        const {
+            assert!(MAX_CLI_PROMPT_TIMEOUT_SECS < CLI_ACTIVITY_MAX_CEILING_SECS);
+        }
 
         // 2. agy --print-timeout uses the activity ceiling so fw-daemon's idle watchdog governs liveness.
         let req = ResolvedPromptRequest {
