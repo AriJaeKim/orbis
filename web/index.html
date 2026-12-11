@@ -34183,7 +34183,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     window.__fwOrchAddEntry = addEntry;
     window.__fwOrchDispatchPrompt = dispatchLiveOrchPrompt;
-    window.__fwOrchIsRunning = () => Boolean(liveRunning || demoRunning);
+    window.__fwOrchIsRunning = () => Boolean(liveRunning || demoRunning || liveDispatchInFlight);
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
