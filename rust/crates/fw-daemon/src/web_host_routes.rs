@@ -321,6 +321,10 @@ pub struct PromptRequest {
     pub rag_auto_inject: Option<bool>,
     #[serde(default)]
     pub device_tier: Option<String>,
+    #[serde(default)]
+    pub delegate_mode: Option<String>,
+    #[serde(default)]
+    pub max_agents: Option<String>,
 }
 
 /// Validated, provider-resolved prompt request passed to [`PromptExecutor`].
@@ -7186,6 +7190,57 @@ fn valid_prompt_meta_field(raw: &str, max_len: usize) -> bool {
         && !raw.bytes().any(|b| b.is_ascii_control())
 }
 
+fn parse_delegate_mode(raw: Option<&str>) -> Result<Option<&'static str>, (u16, &'static str)> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "off" => Ok(Some("off")),
+        "smart" => Ok(Some("smart")),
+        "full" => Ok(Some("full")),
+        _ => Err((400, "invalid_delegate_mode")),
+    }
+}
+
+fn parse_max_agents(raw: Option<&str>) -> Result<Option<String>, (u16, &'static str)> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auto" | "unlimited") {
+        return Ok(Some(lower));
+    }
+    if let Ok(n) = trimmed.parse::<u16>()
+        && (1..=256).contains(&n)
+    {
+        return Ok(Some(n.to_string()));
+    }
+    Err((400, "invalid_max_agents"))
+}
+
+pub(crate) fn prepend_orbis_delegation_context(
+    prompt: &mut String,
+    delegate_mode: Option<&str>,
+    max_agents: Option<&str>,
+) {
+    let mode = match delegate_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("smart") => "smart",
+        Some("full") => "full",
+        _ => return,
+    };
+    let agents = max_agents
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unlimited");
+    let prefix = format!(
+        "[Orbis Auto-Delegate: mode={mode}, max_agents={agents}. Parallel independent subtasks can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`.]\n\n"
+    );
+    prompt.insert_str(0, &prefix);
+}
+
 fn valid_prompt_mode(raw: &str) -> bool {
     (1..=64).contains(&raw.len())
         && raw
@@ -7941,6 +7996,15 @@ pub fn respond_api_prompt_with_all_stores(
         return error(400, "invalid_mode");
     }
 
+    let delegate_mode = match parse_delegate_mode(req.delegate_mode.as_deref()) {
+        Ok(mode) => mode,
+        Err((status, code)) => return error(status, code),
+    };
+    let max_agents = match parse_max_agents(req.max_agents.as_deref()) {
+        Ok(agents) => agents,
+        Err((status, code)) => return error(status, code),
+    };
+
     let device_tier_override = match req
         .device_tier
         .as_deref()
@@ -8247,6 +8311,7 @@ pub fn respond_api_prompt_with_all_stores(
 
     let raw_prompt = req.prompt;
     let mut prompt_text = raw_prompt.clone();
+    prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents.as_deref());
     if !saved_paths.is_empty() {
         prompt_text.push_str("\n\nAttached files:\n");
         for path in &saved_paths {
@@ -13435,6 +13500,131 @@ mod tests {
                 .iter()
                 .any(|a| a.starts_with("--print=") && a.contains("first question") && a.contains("first answer"))
         );
+    }
+
+    #[test]
+    fn cli_orbis_delegation_context_respects_delegate_mode_and_max_agents() {
+        let mut smart_prompt = "Build the widgets".to_owned();
+        prepend_orbis_delegation_context(&mut smart_prompt, Some("smart"), Some("8"));
+        assert!(smart_prompt.starts_with(
+            "[Orbis Auto-Delegate: mode=smart, max_agents=8. Parallel independent subtasks can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`.]\n\nBuild the widgets"
+        ));
+
+        let mut full_prompt = "Audit all modules".to_owned();
+        prepend_orbis_delegation_context(&mut full_prompt, Some("full"), None);
+        assert!(full_prompt.starts_with(
+            "[Orbis Auto-Delegate: mode=full, max_agents=unlimited. Parallel independent subtasks can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`.]\n\nAudit all modules"
+        ));
+
+        let mut off_prompt = "Keep solo".to_owned();
+        prepend_orbis_delegation_context(&mut off_prompt, Some("off"), Some("16"));
+        assert_eq!(off_prompt, "Keep solo");
+
+        let mut none_prompt = "Default prompt".to_owned();
+        prepend_orbis_delegation_context(&mut none_prompt, None, Some("4"));
+        assert_eq!(none_prompt, "Default prompt");
+
+        // End-to-end POST /api/prompt forwards Orbis delegation context to CLI runner for smart/full only.
+        let transport = MockHarnessTransport::ok("unused", "bonsai-2.5-27b");
+        let native_runner = crate::native_harness::NativeHarnessRunner::new(
+            transport,
+            Arc::new(crate::native_harness::MapSecretProvider::new()),
+        );
+        let svc = Arc::new(HarnessService::new(
+            crate::harness_api::HarnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            native_runner,
+        ));
+        let mock_cli = Arc::new(MockCliPromptRunner::new("delegation ok"));
+        let exec = Arc::new(HarnessPromptExecutor::from_service(svc).with_cli_runner(mock_cli.clone()));
+        let cfg = WebHostConfig::new().with_prompt_executor(exec);
+        let (empty_status, empty_providers) = (json!({}), json!({}));
+        let snap = Snapshot {
+            status: &empty_status,
+            providers: &empty_providers,
+        };
+
+        for (payload, expect_prefix) in [
+            (
+                json!({
+                    "prompt": "Run smart fanout",
+                    "provider": "claude",
+                    "delegate_mode": "smart",
+                    "max_agents": "8"
+                }),
+                Some("[Orbis Auto-Delegate: mode=smart, max_agents=8."),
+            ),
+            (
+                json!({
+                    "prompt": "Run full fleet",
+                    "provider": "antigravity",
+                    "delegate_mode": "full",
+                    "max_agents": "unlimited"
+                }),
+                Some("[Orbis Auto-Delegate: mode=full, max_agents=unlimited."),
+            ),
+            (
+                json!({
+                    "prompt": "Run off mode",
+                    "provider": "claude",
+                    "delegate_mode": "off",
+                    "max_agents": "4"
+                }),
+                None,
+            ),
+            (
+                json!({
+                    "prompt": "Run omitted mode",
+                    "provider": "claude"
+                }),
+                None,
+            ),
+        ] {
+            let body = serde_json::to_vec(&payload).unwrap();
+            let resp = route_with_web_host(
+                &http_post("/api/prompt", &body, ""),
+                &snap,
+                &cfg,
+                None,
+                fixed_now(),
+            );
+            assert_eq!(resp.status, 200, "resp={}", String::from_utf8_lossy(&resp.body));
+            let recorded = mock_cli.recorded.lock().unwrap();
+            let last = recorded.last().expect("recorded CLI prompt");
+            if let Some(prefix) = expect_prefix {
+                assert!(
+                    last.prompt.starts_with(prefix),
+                    "expected prefix {prefix:?}, got {:?}",
+                    last.prompt
+                );
+                assert!(last.prompt.contains("fw-mcp `delegate_task`"));
+                assert!(last.prompt.contains("POST /v1/delegates"));
+            } else {
+                assert!(
+                    !last.prompt.contains("[Orbis Auto-Delegate:"),
+                    "unexpected Orbis delegation prefix in {:?}",
+                    last.prompt
+                );
+            }
+        }
+
+        // Invalid delegate_mode or max_agents fails closed with 400.
+        for bad_payload in [
+            json!({ "prompt": "hi", "provider": "claude", "delegate_mode": "evil\ninject" }),
+            json!({ "prompt": "hi", "provider": "claude", "delegate_mode": "smart", "max_agents": "999999" }),
+        ] {
+            let body = serde_json::to_vec(&bad_payload).unwrap();
+            let resp = route_with_web_host(
+                &http_post("/api/prompt", &body, ""),
+                &snap,
+                &cfg,
+                None,
+                fixed_now(),
+            );
+            assert_eq!(resp.status, 400);
+        }
     }
 
     #[test]

@@ -396,7 +396,8 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     assert_eq!(responses[1]["id"], "p1");
     assert_eq!(responses[1]["result"], json!({}));
 
-    // 3. tools/list lists all 6 tools with read-only annotations and additionalProperties=false
+    // 3. tools/list lists the 6 read-only tools plus the 4 delegate tools; the read-only ones
+    // carry read-only annotations, and every tool has additionalProperties=false
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -407,10 +408,20 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "usage_history",
             "pace_status",
             "rag_search",
-            "team_gate"
+            "team_gate",
+            "delegate_task",
+            "task_status",
+            "task_list",
+            "task_cancel"
         ]
     );
     for t in tools {
+        assert_eq!(t["inputSchema"]["additionalProperties"], false);
+    }
+    for t in tools
+        .iter()
+        .filter(|t| !matches!(t["name"].as_str(), Some("delegate_task" | "task_cancel")))
+    {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
         assert_eq!(t["annotations"]["destructiveHint"], false);
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
@@ -998,7 +1009,7 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
         .collect();
     assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "fw");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 10);
     assert_eq!(lines[2]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[3]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[4]["result"]["structuredContent"]["matched"], 1);

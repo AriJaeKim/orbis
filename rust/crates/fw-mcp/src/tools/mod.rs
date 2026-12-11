@@ -1,6 +1,7 @@
 //! Fleet Watch MCP tools, compact JSON schemas, and projection helpers.
 
 pub mod collab_tools;
+pub mod delegate_tools;
 pub mod lesson_tools;
 pub mod pace_status;
 pub mod queue_status;
@@ -169,6 +170,7 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
     if team_gate::mcp_tool_enabled(skill_dir) {
         tools.push(team_gate::descriptor());
     }
+    tools.extend(delegate_tools::descriptors());
     tools
 }
 
@@ -187,6 +189,9 @@ pub fn call_tool(
         "usage_history" => usage_history::handle_call(skill_dir, args, now),
         "rag_search" => rag_search::handle_call(skill_dir, args),
         "team_gate" => team_gate::handle_call(skill_dir, args, now),
+        tool if delegate_tools::is_delegate_tool(tool) => {
+            delegate_tools::handle_call(tool, args, skill_dir)
+        }
         _ => Err(BadArguments("unknown tool".to_owned())),
     }
 }
