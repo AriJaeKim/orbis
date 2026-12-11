@@ -128,16 +128,21 @@ public final class MicBridgeTest {
                         MicBridge.ACTIVITY_RESULT_OK, Collections.singletonList("   ")));
         expect("{\"ok\":false,\"text\":\"\",\"error\":\"cancelled\"}",
                 MicBridge.formatActivityResultPayload(MicBridge.ACTIVITY_RESULT_CANCELED, null));
+        expect(1, MicBridge.RECOGNIZER_RESULT_NO_MATCH);
+        expect(2, MicBridge.RECOGNIZER_RESULT_CLIENT_ERROR);
+        expect(3, MicBridge.RECOGNIZER_RESULT_SERVER_ERROR);
+        expect(4, MicBridge.RECOGNIZER_RESULT_NETWORK_ERROR);
+        expect(5, MicBridge.RECOGNIZER_RESULT_AUDIO_ERROR);
         expect("{\"ok\":false,\"text\":\"\",\"error\":\"no_match\"}",
-                MicBridge.formatActivityResultPayload(MicBridge.RECOGNIZER_RESULT_NO_MATCH, null));
-        expect("{\"ok\":false,\"text\":\"\",\"error\":\"audio_error\"}",
-                MicBridge.formatActivityResultPayload(MicBridge.RECOGNIZER_RESULT_AUDIO_ERROR, null));
-        expect("{\"ok\":false,\"text\":\"\",\"error\":\"network_error\"}",
-                MicBridge.formatActivityResultPayload(MicBridge.RECOGNIZER_RESULT_NETWORK_ERROR, null));
-        expect("{\"ok\":false,\"text\":\"\",\"error\":\"server_error\"}",
-                MicBridge.formatActivityResultPayload(MicBridge.RECOGNIZER_RESULT_SERVER_ERROR, null));
+                MicBridge.formatActivityResultPayload(1, null));
         expect("{\"ok\":false,\"text\":\"\",\"error\":\"client_error\"}",
-                MicBridge.formatActivityResultPayload(MicBridge.RECOGNIZER_RESULT_CLIENT_ERROR, null));
+                MicBridge.formatActivityResultPayload(2, null));
+        expect("{\"ok\":false,\"text\":\"\",\"error\":\"server_error\"}",
+                MicBridge.formatActivityResultPayload(3, null));
+        expect("{\"ok\":false,\"text\":\"\",\"error\":\"network_error\"}",
+                MicBridge.formatActivityResultPayload(4, null));
+        expect("{\"ok\":false,\"text\":\"\",\"error\":\"audio_error\"}",
+                MicBridge.formatActivityResultPayload(5, null));
         expect("{\"ok\":false,\"text\":\"\",\"error\":\"client_error\"}",
                 MicBridge.formatErrorPayload("   "));
 

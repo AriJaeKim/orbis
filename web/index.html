@@ -86110,9 +86110,14 @@ dialog[open] > .orbis-flow__drawer {
     }
   }
   window.addEventListener("fleetwatchvoiceresult", function (ev) {
-    if (!mic.nativeActive) return;
-    clearNativeVoiceState();
     var detail = ev && ev.detail && typeof ev.detail === "object" ? ev.detail : null;
+    if (!mic.nativeActive) {
+      if (detail && detail.ok && typeof detail.text === "string" && detail.text.trim()) {
+        toast("Voice result arrived late");
+      }
+      return;
+    }
+    clearNativeVoiceState();
     if (detail && detail.ok && typeof detail.text === "string" && detail.text.trim()) {
       putText(detail.text.trim());
       mic.btn = null;
@@ -86121,10 +86126,6 @@ dialog[open] > .orbis-flow__drawer {
       return;
     }
     var err = detail && detail.error ? String(detail.error) : "client_error";
-    if ((err === "unavailable" || err === "launch_failed") && window.isSecureContext !== false && canRecord) {
-      startRecorder();
-      return;
-    }
     mic.btn = null;
     setVisual("idle");
     if (err === "cancelled") return;

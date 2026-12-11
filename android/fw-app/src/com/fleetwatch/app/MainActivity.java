@@ -430,7 +430,10 @@ public final class MainActivity extends Activity {
         if (decision == MicBridge.PermissionDecision.GRANT_AUDIO) {
             grantAudioPermissionQuietly(request);
         } else if (decision == MicBridge.PermissionDecision.REQUEST_RUNTIME_PERMISSION) {
-            clearPendingAudioPermissionRequest();
+            if (pendingAudioPermissionRequest != null) {
+                denyPermissionRequestQuietly(request);
+                return;
+            }
             pendingAudioPermissionRequest = request;
             requestPermissions(
                     new String[]{Manifest.permission.RECORD_AUDIO},
@@ -504,7 +507,6 @@ public final class MainActivity extends Activity {
             return false;
         }
         if (!isVoiceInputAvailable()) {
-            dispatchVoiceResultToWeb(MicBridge.formatErrorPayload(MicBridge.ERROR_UNAVAILABLE));
             return false;
         }
         Intent intent = buildVoiceRecognitionIntent(languageTag);
@@ -514,7 +516,6 @@ public final class MainActivity extends Activity {
             return true;
         } catch (ActivityNotFoundException | SecurityException failed) {
             voiceRecognitionInFlight = false;
-            dispatchVoiceResultToWeb(MicBridge.formatErrorPayload(MicBridge.ERROR_LAUNCH_FAILED));
             return false;
         }
     }

@@ -23,9 +23,9 @@ final class MicBridge {
     static final int ACTIVITY_RESULT_CANCELED = 0;
     static final int RECOGNIZER_RESULT_NO_MATCH = 1;
     static final int RECOGNIZER_RESULT_CLIENT_ERROR = 2;
-    static final int RECOGNIZER_RESULT_AUDIO_ERROR = 3;
+    static final int RECOGNIZER_RESULT_SERVER_ERROR = 3;
     static final int RECOGNIZER_RESULT_NETWORK_ERROR = 4;
-    static final int RECOGNIZER_RESULT_SERVER_ERROR = 5;
+    static final int RECOGNIZER_RESULT_AUDIO_ERROR = 5;
 
     static final String EVENT_VOICE_RESULT = "fleetwatchvoiceresult";
     static final String CALLBACK_GLOBAL = "__fleetWatchVoiceResult";

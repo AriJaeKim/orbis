@@ -594,6 +594,34 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("MicBridge.REQUEST_AUDIO_PERMISSION", main_java)
         self.assertIn("MicBridge.REQUEST_VOICE_RECOGNITION", main_java)
         self.assertIn("clearPendingAudioPermissionRequest()", main_java)
+        self.assertNotIn("android.speech.RecognitionService", query_actions)
+
+        mic_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "MicBridge.java").read_text(encoding="utf-8")
+        expected_codes = {
+            "RESULT_NO_MATCH": ("RECOGNIZER_RESULT_NO_MATCH", 1),
+            "RESULT_CLIENT_ERROR": ("RECOGNIZER_RESULT_CLIENT_ERROR", 2),
+            "RESULT_SERVER_ERROR": ("RECOGNIZER_RESULT_SERVER_ERROR", 3),
+            "RESULT_NETWORK_ERROR": ("RECOGNIZER_RESULT_NETWORK_ERROR", 4),
+            "RESULT_AUDIO_ERROR": ("RECOGNIZER_RESULT_AUDIO_ERROR", 5),
+        }
+        for sdk_name, (bridge_name, expected_val) in expected_codes.items():
+            self.assertIn(f"static final int {bridge_name} = {expected_val};", mic_java)
+        sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+        android_jar = (
+            Path(sdk_root) / "platforms" / "android-35" / "android.jar"
+            if sdk_root
+            else None
+        )
+        javap = shutil.which("javap")
+        if android_jar and android_jar.is_file() and javap:
+            out = subprocess.check_output(
+                [javap, "-constants", "-cp", str(android_jar), "android.speech.RecognizerIntent"],
+                text=True,
+                timeout=30,
+                creationflags=NO_WINDOW,
+            )
+            for sdk_name, (_, expected_val) in expected_codes.items():
+                self.assertIn(f"int {sdk_name} = {expected_val};", out)
 
         build_py = (FW_APP / "build_fw_apk.py").read_text(encoding="utf-8")
         self.assertNotIn("ensure_debug_keystore", build_py)
