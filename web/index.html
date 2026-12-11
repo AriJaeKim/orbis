@@ -33967,9 +33967,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (window.__fwSaveBacklogOn) return false;
         const r = window.__fwPromptRouting;
         if (r && typeof r.adhocMode === "string") return r.adhocMode === "adhoc";
-        const pm = localStorage.getItem("fw_orch_project_mode_v1") || "auto_rag";
         const am = localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
-        return (pm === "existing" || pm === "auto_rag" || pm === "none") && am === "adhoc";
+        return am === "adhoc";
       } catch (_) {
         return false;
       }
@@ -35096,7 +35095,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               }
               if (window.__fwSaveBacklogOn) {
                 extra.save_to_backlog = true;
-              } else if ((pm === "existing" || pm === "auto_rag" || pm === "none") && am === "adhoc") {
+              } else if (am === "adhoc") {
                 extra.ad_hoc = true;
               }
               return extra;
@@ -61605,10 +61604,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         projGroup._sync();
         adhocGroup._sync();
         delAgentsGroup.hidden = delMode === "off";
-        const showAdhoc = projMode === "existing" || projMode === "auto_rag" || projMode === "none";
-        adhocGroup.hidden = !showAdhoc;
+        adhocGroup.hidden = false;
         existingSel.hidden = projMode !== "existing";
-        window.__fwPromptRouting = { projectMode: projMode, existingProject: existingProj, adhocMode: showAdhoc ? adhocMode : "off", delegateMode: delMode, maxAgents: delAgents };
+        window.__fwPromptRouting = { projectMode: projMode, existingProject: existingProj, adhocMode: adhocMode, delegateMode: delMode, maxAgents: delAgents };
       }
       pmWrap.append(delGroup, delAgentsGroup, projGroup, existingSel, adhocGroup);
       quickBar.appendChild(pmWrap);
@@ -65902,18 +65900,21 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!ahId) return null;
     const rawPreview = String(ahThread.prompt_preview || ahThread.title || ahId).trim();
     const shortTitle = rawPreview.length > 48 ? (rawPreview.slice(0, 47).trimEnd() + "\u2026") : rawPreview;
+    const projName = String(ahThread.project || (window.__fwPromptRouting && window.__fwPromptRouting.projectMode === "existing" ? window.__fwPromptRouting.existingProject : "") || "").trim();
     const threadEntry = {
       id: ahId,
       thread_id: ahId,
-      title: "Ad-Hoc: " + shortTitle,
+      title: (projName ? ("[" + projName + "] ") : "") + "Ad-Hoc: " + shortTitle,
       status: String(ahThread.status || "running"),
-      source: "Ad-Hoc",
+      source: projName ? ("Ad-Hoc · " + projName) : "Ad-Hoc",
+      project: projName,
       provider: ahThread.provider || "",
       model: ahThread.model || "",
       snippet: rawPreview.slice(0, 120),
       updated_at: ahThread.updated_at || new Date().toISOString(),
       persisted: true,
-      ad_hoc: true
+      ad_hoc: true,
+      ephemeral: true
     };
     allThreads = withMainConsole([threadEntry].concat((allThreads || []).filter((t) => String(t && (t.thread_id || t.id) || "") !== ahId)));
     window.__fwAllThreads = allThreads;
