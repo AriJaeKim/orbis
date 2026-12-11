@@ -17,6 +17,7 @@ pub mod maximize_usage;
 pub mod output_compactor;
 pub mod pacing;
 pub mod project_config;
+pub mod project_trust;
 pub mod provider_capabilities;
 pub mod providers;
 pub mod pulse_spectrum;
@@ -32,6 +33,7 @@ pub mod secrets;
 pub mod shared_checkout_guard;
 #[cfg(feature = "signing")]
 pub mod signing;
+pub mod skills_validator;
 pub mod slot_refill;
 pub mod source_utilization;
 pub mod standalone_cutover;
