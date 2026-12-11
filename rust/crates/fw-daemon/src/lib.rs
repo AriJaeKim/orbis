@@ -31,6 +31,7 @@ pub mod handoff_budget;
 pub mod hook_timers;
 pub mod idle_compaction;
 pub mod host;
+pub mod html_render_safety;
 pub mod http;
 pub mod keep_awake;
 pub mod launcher_watch;
