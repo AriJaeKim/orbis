@@ -522,11 +522,65 @@ fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions
                 |name| std::env::var_os(name).is_some(),
             );
             let ok = registry.ok;
-            let providers = registry.providers.into_iter().map(|(id,p)| (id, json!({"enabled":p.enabled,"auth_ready":p.auth_mode == "none" || p.unmetered || p.api_key_present,"auth_mode":p.auth_mode}))).collect::<Map<String, Value>>();
-            json_response(
-                200,
-                &json!({"schema_version":1,"ok":ok,"providers":providers}),
-            )
+            let mut providers = Map::new();
+            let mut root = Map::new();
+            root.insert("schema_version".into(), json!(1));
+            root.insert("ok".into(), json!(ok));
+            for (id, p) in registry.providers {
+                let auth_ready = match p.auth_mode.as_str() {
+                    "none" | "local" => true,
+                    "subscription" => p.enabled,
+                    "api_key" => p.api_key_present,
+                    _ => p.unmetered || p.api_key_present,
+                };
+                let auth_method = match p.auth_mode.as_str() {
+                    "subscription" => "cli_oauth",
+                    "api_key" => {
+                        if p.api_key_present {
+                            "api_key_env"
+                        } else {
+                            "none"
+                        }
+                    }
+                    "local" => "local",
+                    _ => "none",
+                };
+                let status = if !p.enabled {
+                    "offline"
+                } else if auth_ready {
+                    "connected"
+                } else {
+                    "auth_required"
+                };
+                let mut entry = Map::new();
+                entry.insert("enabled".into(), json!(p.enabled));
+                entry.insert("installed".into(), json!(true));
+                entry.insert("authenticated".into(), json!(auth_ready));
+                entry.insert("auth_ready".into(), json!(auth_ready));
+                entry.insert("auth_mode".into(), json!(p.auth_mode));
+                entry.insert("auth_method".into(), json!(auth_method));
+                entry.insert("status".into(), json!(status));
+                if let Some(ep) = p.base_url {
+                    entry.insert("endpoint".into(), json!(ep));
+                }
+                let val = Value::Object(entry);
+                if !matches!(id.as_str(), "schema_version" | "ok" | "providers") {
+                    root.insert(id.clone(), val.clone());
+                }
+                providers.insert(id, val);
+            }
+            if !root.contains_key("gemini") {
+                if let Some(agy) = providers.get("antigravity") {
+                    root.insert("gemini".into(), agy.clone());
+                }
+            }
+            if !root.contains_key("qwen4") {
+                if let Some(qwen) = providers.get("qwen-local") {
+                    root.insert("qwen4".into(), qwen.clone());
+                }
+            }
+            root.insert("providers".into(), Value::Object(providers));
+            json_response(200, &Value::Object(root))
         }
         _ => error(404, "not_found"),
     }
@@ -10369,6 +10423,89 @@ mod tests {
             "Content-Length: {}",
             text.split_once("\r\n\r\n").unwrap().1.len()
         )));
+    }
+
+    #[test]
+    fn provider_auth_reports_subscription_and_local_connected_with_ui_aliases() {
+        let d = crate::storage::tests::temp_root("fw-provider-auth-sub");
+        let daemon = d.join("daemon");
+        let skill = d.join("skill");
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("config.json"),
+            serde_json::to_vec_pretty(&json!({
+                "providers": {
+                    "claude": {
+                        "schema_version": 1,
+                        "enabled": true,
+                        "auth_mode": "subscription",
+                        "protocol": "anthropic"
+                    },
+                    "antigravity": {
+                        "schema_version": 1,
+                        "enabled": true,
+                        "auth_mode": "subscription",
+                        "protocol": "gemini"
+                    },
+                    "qwen-local": {
+                        "schema_version": 1,
+                        "enabled": true,
+                        "auth_mode": "local",
+                        "protocol": "openai",
+                        "base_url": "http://127.0.0.1:8096"
+                    },
+                    "missing-key": {
+                        "schema_version": 1,
+                        "enabled": true,
+                        "auth_mode": "api_key",
+                        "protocol": "openai",
+                        "api_key_env": "FW_TEST_UNSET_API_KEY_999"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let p = status();
+        let snap = Snapshot {
+            status: &p,
+            providers: &p,
+        };
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_rw_options(daemon, skill);
+        let addr = server.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .write_all(b"GET /api/providers/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n")
+                .unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let until = Instant::now() + Duration::from_secs(2);
+        while !client.is_finished() && Instant::now() < until {
+            server.serve_one(&snap).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let text = String::from_utf8(client.join().unwrap()).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"));
+        let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["providers"]["claude"]["auth_ready"], true);
+        assert_eq!(body["providers"]["claude"]["status"], "connected");
+        assert_eq!(body["providers"]["claude"]["auth_method"], "cli_oauth");
+        assert_eq!(body["claude"]["status"], "connected");
+        assert_eq!(body["gemini"]["status"], "connected");
+        assert_eq!(body["qwen4"]["status"], "connected");
+        assert_eq!(body["qwen4"]["endpoint"], "http://127.0.0.1:8096");
+        assert_eq!(body["providers"]["missing-key"]["auth_ready"], false);
+        assert_eq!(body["providers"]["missing-key"]["status"], "auth_required");
     }
 
     #[test]
