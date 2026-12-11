@@ -72,6 +72,7 @@ pub mod wake_inbox;
 pub mod wake_router;
 pub mod web_host_routes;
 mod worker;
+pub mod workspace_lease;
 pub mod workspace_routes;
 pub mod worktrees;
 pub use api::{Conditional, live_status, live_status_conditional};
