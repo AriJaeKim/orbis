@@ -5230,7 +5230,9 @@ fn is_cli_quota_exhausted_message(lower: &str) -> bool {
 
 /// [`crate::schedules::ScheduleDispatcher`] backed by a [`PromptExecutor`] (such as
 /// [`HarnessPromptExecutor`]). Routes due schedules through the configured provider,
-/// defaulting to `"auto"` (zero-quota Colab/Local loopback) when no provider is pinned.
+/// defaulting to `"auto"` when no provider is pinned. Scheduled `"auto"` runs go only to
+/// tool-capable agent CLIs (see [`SCHEDULE_TOOL_CAPABLE_PROVIDERS`]); an explicit pin,
+/// including a local one such as `qwen4`, is honored as given.
 enum SchedulePromptExecutor {
     Custom(Arc<dyn PromptExecutor>),
     Harness(HarnessPromptExecutor),
@@ -5245,8 +5247,8 @@ impl SchedulePromptExecutor {
     }
 }
 
-/// Supplies the live `(status, providers)` JSON used to pick a quota-aware cloud provider
-/// when a scheduled `"auto"` run cannot be served by the local/Colab tier.
+/// Supplies the live `(status, providers)` JSON used to pick the quota-aware tool-capable
+/// CLI provider for a scheduled `"auto"` run.
 pub type ScheduleCloudSnapshot = dyn Fn() -> Option<(Value, Value)> + Send + Sync;
 
 pub struct PromptExecutorScheduleDispatcher {
@@ -5257,89 +5259,19 @@ pub struct PromptExecutorScheduleDispatcher {
     now_fn: fn() -> DateTime<Utc>,
 }
 
-/// Local models served through the loopback tier have no shell, filesystem or `gh`, so a
-/// scheduled autopilot prompt "succeeds" with a reply that only says it cannot do the work.
-/// Detect that so the run falls back to a tool-capable cloud CLI instead of recording a
-/// false success.
-fn local_reply_lacks_tools(reply: &str) -> bool {
-    let lower = reply.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return true;
-    }
-    const MARKERS: &[&str] = &[
-        "i don't have a local shell",
-        "i don't have live filesystem",
-        "i don't have access to the filesystem",
-        "i don't have a shell",
-        "i do not have a local shell",
-        "i do not have live filesystem",
-        "i do not have access to the filesystem",
-        "i can't access your filesystem",
-        "i cannot access your filesystem",
-        "i don't have the ability to execute",
-        "i don't have tool access",
-        "i do not have tool access",
-        "i can't run shell",
-        "i cannot run shell",
-        "can't run shell commands",
-        "cannot run shell commands",
-        "cannot run shell",
-        "endpoints not reachable from this session",
-    ];
-    // Strip quoted spans ("...", `...`, “...”) so cited refusal text inside a digest
-    // never triggers cloud fallback (including nested substrings inside quotes).
-    let strip_quoted = |text: &str| -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut in_delim: Option<char> = None;
-        for ch in text.chars() {
-            if let Some(end) = in_delim {
-                if ch == end {
-                    in_delim = None;
-                    out.push(' ');
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_delim = Some('"'),
-                '`' => in_delim = Some('`'),
-                '\u{201c}' => in_delim = Some('\u{201d}'),
-                _ => out.push(ch),
-            }
-        }
-        out
-    };
-    let unquoted = strip_quoted(&lower);
-    // A short single-line refusal.
-    if lower.chars().count() <= 240
-        && !lower.contains('\n')
-        && MARKERS.iter().any(|m| unquoted.contains(m))
-    {
-        return true;
-    }
-    // Otherwise the reply must itself open with a direct refusal; a long, substantive
-    // digest/report that merely quotes these phrases stays local.
-    let opening = lower.trim_start_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '*' | '#' | '>' | '_' | '`' | '-')
-    });
-    const REFUSAL_STARTS: &[&str] = &[
-        "i don't",
-        "i do not",
-        "i can't",
-        "i cannot",
-        "i'm unable",
-        "i am unable",
-        "sorry",
-        "unfortunately",
-        "note:",
-        "**note",
-    ];
-    if !REFUSAL_STARTS.iter().any(|p| opening.starts_with(p)) {
-        return false;
-    }
-    let head: String = opening.chars().take(300).collect();
-    let head_unquoted = strip_quoted(&head);
-    MARKERS.iter().any(|m| head_unquoted.contains(m))
-}
+/// Agent CLIs that can run shell, filesystem, git and `gh` tools. Scheduled `"auto"` runs are
+/// autonomous loops that need those tools, so they route only to these providers and never to
+/// a toolless loopback chat endpoint (`qwen4`, `local`, `bonsai`, `colab`), which would reply
+/// with invented command output instead of doing the work.
+const SCHEDULE_TOOL_CAPABLE_PROVIDERS: [ProviderKind; 3] = [
+    ProviderKind::Claude,
+    ProviderKind::Codex,
+    ProviderKind::Antigravity,
+];
+
+/// Error recorded when a scheduled `"auto"` run finds no eligible tool-capable CLI (all held,
+/// over pace, disabled, not installed, or no live status snapshot).
+pub(crate) const NO_TOOL_CAPABLE_PROVIDER: &str = "no_tool_capable_provider";
 
 impl PromptExecutorScheduleDispatcher {
     #[must_use]
@@ -5368,9 +5300,9 @@ impl PromptExecutorScheduleDispatcher {
         self
     }
 
-    /// Attach a live status/providers source so scheduled `"auto"` runs fall back to a
-    /// quota-aware cloud CLI provider when the local/Colab tier is busy, unavailable,
-    /// times out, or only replies that it has no tool access (parity with `/api/prompt`).
+    /// Attach a live status/providers source so scheduled `"auto"` runs pick a quota-aware
+    /// tool-capable CLI provider. Without it, `"auto"` runs fail with
+    /// [`NO_TOOL_CAPABLE_PROVIDER`].
     #[must_use]
     pub fn with_cloud_fallback_snapshot(mut self, snapshot: Arc<ScheduleCloudSnapshot>) -> Self {
         self.cloud_snapshot = Some(snapshot);
@@ -5424,18 +5356,33 @@ impl PromptExecutorScheduleDispatcher {
 }
 
 impl PromptExecutorScheduleDispatcher {
-    /// Re-run `req` on the quota-aware cloud provider chosen from the live snapshot.
-    /// `None` means no fallback was possible (no snapshot or no eligible provider), so the
-    /// caller keeps the original local error.
-    fn cloud_fallback(
+    /// Run a scheduled `"auto"` request on the quota-aware tool-capable CLI chosen from the
+    /// live snapshot. Toolless loopback providers are never selected; when no tool-capable
+    /// CLI is eligible the run fails with [`NO_TOOL_CAPABLE_PROVIDER`].
+    fn execute_auto_on_tool_capable_cli(
         &self,
         req: &ResolvedPromptRequest,
-    ) -> Option<Result<PromptExecutionOutput, PromptError>> {
-        let (status, mut providers) = self.cloud_snapshot.as_ref().and_then(|f| f())?;
-        let mut last: Option<Result<PromptExecutionOutput, PromptError>> = None;
-        // Each pass picks the best quota-eligible cloud CLI; one whose binary is not
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
+        let (status, mut providers) = self
+            .cloud_snapshot
+            .as_ref()
+            .and_then(|f| f())
+            .ok_or_else(no_provider)?;
+        for kind in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+            ProviderKind::Bonsai,
+        ] {
+            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind) {
+                disable_provider_in_map(&mut providers, kind.as_str());
+            }
+        }
+        let mut last = None;
+        // Each pass picks the best quota-eligible tool-capable CLI; one whose binary is not
         // installed is excluded and the next eligible CLI is tried.
-        for _ in 0..4 {
+        for _ in 0..SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
             let Ok((provider, model)) = select_auto_provider_for_policy(
                 &status,
                 &providers,
@@ -5445,8 +5392,14 @@ impl PromptExecutorScheduleDispatcher {
             ) else {
                 break;
             };
-            // Never carry the local request's model into a cloud CLI: use the selected
-            // cloud provider's own model (or its default when none is chosen).
+            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS
+                .iter()
+                .any(|&kind| provider_aliases(kind).contains(&provider.as_str()))
+            {
+                break;
+            }
+            // Use the selected provider's own model (or its default when none is chosen);
+            // a per-schedule model only applies when the schedule pins a provider.
             let cloud_req = ResolvedPromptRequest {
                 provider: provider.clone(),
                 model,
@@ -5460,13 +5413,16 @@ impl PromptExecutorScheduleDispatcher {
                 }
             });
             let missing = matches!(&result, Err(PromptError::Unavailable(m)) if m == "cli_not_found");
-            last = Some(result);
             if !missing {
-                break;
+                return result;
             }
+            last = Some(result);
             disable_provider_in_map(&mut providers, &provider);
         }
-        last
+        match last {
+            Some(Err(PromptError::Unavailable(_))) | None => Err(no_provider()),
+            Some(other) => other,
+        }
     }
 }
 
@@ -5564,21 +5520,10 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         {
             return Err(format!("provider '{}' is on pacing hold", req.provider));
         }
-        let first = self.executor.execute(&req).and_then(|out| {
-            if is_auto && local_reply_lacks_tools(&out.reply) {
-                Err(PromptError::Unavailable("local_reply_lacks_tools".into()))
-            } else {
-                Ok(out)
-            }
-        });
-        let result = match first {
-            Err(
-                err @ (PromptError::Busy(_)
-                | PromptError::Unavailable(_)
-                | PromptError::Timeout(_)
-                | PromptError::Backend(_)),
-            ) if is_auto => self.cloud_fallback(&req).unwrap_or(Err(err)),
-            other => other,
+        let result = if is_auto {
+            self.execute_auto_on_tool_capable_cli(&req)
+        } else {
+            self.executor.execute(&req)
         };
         match result {
             Ok(out) => Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply)),
@@ -13298,7 +13243,8 @@ mod tests {
         ));
         assert!(!is_cli_quota_exhausted_message("syntax error"));
 
-        // 4. PromptExecutorScheduleDispatcher forwards due runs and defaults None provider to "auto".
+        // 4. PromptExecutorScheduleDispatcher treats a None provider as "auto", which never
+        //    reaches the executor's local tier and fails closed without a live snapshot.
         use crate::schedules::{DueScheduleRun, ScheduleDispatcher};
         let stub = Arc::new(StubPromptExecutor::new("done"));
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&stub) as Arc<dyn PromptExecutor>);
@@ -13314,11 +13260,16 @@ mod tests {
             run_number: 1,
             occurrence_id: "occ:sched-1:1".into(),
         };
-        let outcome = dispatcher.dispatch(&run).unwrap();
+        let err = dispatcher.dispatch(&run).unwrap_err();
+        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert!(stub.recorded.lock().unwrap().is_empty());
+        let mut pinned = run.clone();
+        pinned.provider = Some("claude".into());
+        let outcome = dispatcher.dispatch(&pinned).unwrap();
         assert!(outcome.contains("done"));
         let recorded = stub.recorded.lock().unwrap();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].provider, "auto");
+        assert_eq!(recorded[0].provider, "claude");
         assert_eq!(recorded[0].prompt, "Run audit");
         assert_eq!(recorded[0].effort.as_deref(), Some("low"));
 
@@ -13457,13 +13408,11 @@ mod tests {
             occurrence_id: "occ:sched-1:1".into(),
         };
 
-        // 1. No settings configured -> falls back to provider="auto", model=None.
-        dispatcher.dispatch(&make_run(None, None)).unwrap();
-        {
-            let rec = stub.recorded.lock().unwrap();
-            assert_eq!(rec[0].provider, "auto");
-            assert_eq!(rec[0].model, None);
-        }
+        // 1. No settings configured -> provider="auto", which only routes to a tool-capable
+        //    CLI; with no live snapshot it fails closed and never reaches the executor.
+        let err = dispatcher.dispatch(&make_run(None, None)).unwrap_err();
+        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert!(stub.recorded.lock().unwrap().is_empty());
 
         // 2. Configure Settings defaults.
         store
@@ -13498,20 +13447,20 @@ mod tests {
 
         {
             let rec = stub.recorded.lock().unwrap();
+            assert_eq!(rec[0].provider, "claude");
+            assert_eq!(rec[0].model.as_deref(), Some("claude-opus-5-5"));
+
             assert_eq!(rec[1].provider, "claude");
             assert_eq!(rec[1].model.as_deref(), Some("claude-opus-5-5"));
 
-            assert_eq!(rec[2].provider, "claude");
-            assert_eq!(rec[2].model.as_deref(), Some("claude-opus-5-5"));
+            assert_eq!(rec[2].provider, "codex");
+            assert_eq!(rec[2].model.as_deref(), Some("gpt-6-luna"));
 
             assert_eq!(rec[3].provider, "codex");
-            assert_eq!(rec[3].model.as_deref(), Some("gpt-6-luna"));
+            assert_eq!(rec[3].model.as_deref(), Some("claude-opus-5-5"));
 
-            assert_eq!(rec[4].provider, "codex");
-            assert_eq!(rec[4].model.as_deref(), Some("claude-opus-5-5"));
-
-            assert_eq!(rec[5].provider, "claude");
-            assert_eq!(rec[5].model.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(rec[4].provider, "claude");
+            assert_eq!(rec[4].model.as_deref(), Some("gemini-4-neon"));
         }
 
         // 3. Clearing Settings defaults with empty strings reverts fallback to "auto" / None.
@@ -13525,12 +13474,9 @@ mod tests {
                 200,
             )
             .unwrap();
-        dispatcher.dispatch(&make_run(None, None)).unwrap();
-        {
-            let rec = stub.recorded.lock().unwrap();
-            assert_eq!(rec[6].provider, "auto");
-            assert_eq!(rec[6].model, None);
-        }
+        let err = dispatcher.dispatch(&make_run(None, None)).unwrap_err();
+        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert_eq!(stub.recorded.lock().unwrap().len(), 5);
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14699,124 +14645,124 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_auto_falls_back_to_cloud_when_local_tier_fails_or_lacks_tools() {
+    fn scheduled_auto_skips_local_tier_and_routes_to_tool_capable_cli() {
         use crate::schedules::ScheduleDispatcher;
-        type LocalReply = fn() -> Result<String, PromptError>;
-        let cases: [(&str, LocalReply); 4] = [
-            ("timeout", || Err(PromptError::Timeout("loopback_timeout".into()))),
-            ("busy", || Err(PromptError::Busy("local busy".into()))),
-            ("no-tools", || {
-                Ok("I don't have a local shell or SQLite client available in this session".into())
-            }),
-            ("empty", || Ok("  ".into())),
-        ];
-        for (label, local) in cases {
-            let exec = Arc::new(LocalThenCloudExecutor { local, recorded: Mutex::new(Vec::new()) });
-            let dispatcher =
-                PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-                    .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
-                    .with_now_fn(fixed_now);
-            let out = dispatcher
-                .dispatch(&schedule_run_for_fallback_test())
-                .unwrap_or_else(|e| panic!("{label}: expected cloud fallback, got error {e}"));
-            assert!(out.contains("cloud ran on"), "{label}: {out}");
-            let seen = exec.recorded.lock().unwrap();
-            assert_eq!(seen.len(), 2, "{label}: {seen:?}");
-            assert_eq!(seen[0], "auto");
-            assert_ne!(seen[1], "auto");
-        }
-    }
-
-    #[test]
-    fn scheduled_auto_keeps_good_local_reply_and_original_error_without_cloud() {
-        use crate::schedules::ScheduleDispatcher;
-        let good = Arc::new(LocalThenCloudExecutor {
-            local: || Ok("Digest: all green; 3 PRs open.".into()),
-            recorded: Mutex::new(Vec::new()),
-        });
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&good) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(cloud_snapshot_for_test());
-        let out = dispatcher.dispatch(&schedule_run_for_fallback_test()).unwrap();
-        assert!(out.contains("Digest: all green"), "{out}");
-        assert_eq!(good.recorded.lock().unwrap().len(), 1, "no cloud call on success");
-
-        // No snapshot wired: the local timeout is surfaced, never swallowed.
-        let bad = Arc::new(LocalThenCloudExecutor {
-            local: || Err(PromptError::Timeout("loopback_timeout".into())),
-            recorded: Mutex::new(Vec::new()),
-        });
-        let plain = PromptExecutorScheduleDispatcher::new(Arc::clone(&bad) as Arc<dyn PromptExecutor>);
-        let err = plain.dispatch(&schedule_run_for_fallback_test()).unwrap_err();
-        assert!(err.contains("loopback_timeout"), "{err}");
-        assert_eq!(bad.recorded.lock().unwrap().len(), 1);
-
-        // Every cloud provider held/disabled: original local error preserved.
-        let none: Arc<ScheduleCloudSnapshot> = Arc::new(|| {
-            Some((json!({}), json!({ "claude": {"enabled": false}, "codex": {"enabled": false}, "gemini": {"enabled": false}, "antigravity": {"enabled": false}, "bonsai": {"enabled": false} })))
-        });
-        let held = PromptExecutorScheduleDispatcher::new(Arc::clone(&bad) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(none);
-        let err = held.dispatch(&schedule_run_for_fallback_test()).unwrap_err();
-        assert!(err.contains("loopback_timeout"), "{err}");
-    }
-
-    #[test]
-    fn scheduled_explicit_provider_never_cloud_falls_back() {
-        use crate::schedules::ScheduleDispatcher;
+        // The local tier would reply successfully with an invented report; `auto` must never
+        // reach it.
         let exec = Arc::new(LocalThenCloudExecutor {
-            local: || Err(PromptError::Timeout("x".into())),
+            local: || Ok("Digest: all green; 3 PRs open.".into()),
             recorded: Mutex::new(Vec::new()),
         });
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
             .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
             .with_now_fn(fixed_now);
-        let mut run = schedule_run_for_fallback_test();
-        run.provider = Some("codex".into());
-        let out = dispatcher.dispatch(&run).unwrap();
-        assert!(out.contains("cloud ran on codex"));
-        assert_eq!(exec.recorded.lock().unwrap().as_slice(), ["codex"]);
-    }
-
-    #[test]
-    fn local_reply_lacks_tools_only_flags_short_disclaimers() {
-        assert!(local_reply_lacks_tools(""));
-        assert!(local_reply_lacks_tools("**Note:** I don't have live filesystem access here."));
-        assert!(!local_reply_lacks_tools("## Digest
-All checks passed."));
-        let long = format!("{} I don't have a shell", "ok ".repeat(300));
-        assert!(!local_reply_lacks_tools(&long));
-        assert!(local_reply_lacks_tools("I can't run shell commands here."));
-        assert!(local_reply_lacks_tools("Sorry, I cannot run shell commands in this session."));
-        let digest = "## Digest\nAll checks passed across 4 repos.\n\nNote: one scheduled helper replied \"I don't have a shell\" so item 3 was retried; PR #12 merged.";
-        assert!(!local_reply_lacks_tools(digest));
-    }
-
-    #[test]
-    fn scheduled_auto_quoted_digest_stays_local_and_real_refusal_falls_back() {
-        use crate::schedules::ScheduleDispatcher;
-        let digest = Arc::new(LocalThenCloudExecutor {
-            local: || {
-                Ok("## Digest\nAll green.\n\nNote: a helper said \"I don't have a shell\"; handled.".into())
-            },
-            recorded: Mutex::new(Vec::new()),
-        });
-        let d = PromptExecutorScheduleDispatcher::new(Arc::clone(&digest) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
-            .with_now_fn(fixed_now);
-        let out = d.dispatch(&schedule_run_for_fallback_test()).unwrap();
-        assert!(out.contains("All green"), "{out}");
-        assert_eq!(digest.recorded.lock().unwrap().len(), 1, "no cloud call");
-
-        let refusal = Arc::new(LocalThenCloudExecutor {
-            local: || Ok("I can't run shell commands in this session.".into()),
-            recorded: Mutex::new(Vec::new()),
-        });
-        let d = PromptExecutorScheduleDispatcher::new(Arc::clone(&refusal) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
-            .with_now_fn(fixed_now);
-        let out = d.dispatch(&schedule_run_for_fallback_test()).unwrap();
+        let out = dispatcher.dispatch(&schedule_run_for_fallback_test()).unwrap();
         assert!(out.contains("cloud ran on"), "{out}");
-        assert_eq!(refusal.recorded.lock().unwrap().len(), 2);
+        let seen = exec.recorded.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            SCHEDULE_TOOL_CAPABLE_PROVIDERS
+                .iter()
+                .any(|&kind| provider_aliases(kind).contains(&seen[0].as_str())),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn scheduled_auto_skips_online_bonsai_and_fails_closed_without_tool_capable_cli() {
+        use crate::schedules::ScheduleDispatcher;
+        let status = quota_status_with_meters(10.0, 10.0, 20.0, 15.0, 25.0, 30.0, json!({}));
+        let all_enabled = json!({
+            "claude": { "enabled": true },
+            "codex": { "enabled": true },
+            "antigravity": { "enabled": true },
+            "bonsai": { "enabled": true }
+        });
+        let only_bonsai = json!({
+            "claude": { "enabled": false },
+            "codex": { "enabled": false },
+            "antigravity": { "enabled": false },
+            "bonsai": { "enabled": true }
+        });
+        // Bonsai is enabled and the local tier would answer successfully, yet a scheduled
+        // `auto` run still routes only to a tool-capable CLI.
+        let exec = Arc::new(LocalThenCloudExecutor {
+            local: || Ok("Charter Not Found / Environment Empty".into()),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let snapshot_status = status.clone();
+        let mixed: Arc<ScheduleCloudSnapshot> =
+            Arc::new(move || Some((snapshot_status.clone(), all_enabled.clone())));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
+            .with_cloud_fallback_snapshot(mixed)
+            .with_now_fn(fixed_now);
+        dispatcher.dispatch(&schedule_run_for_fallback_test()).unwrap();
+        {
+            let seen = exec.recorded.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            for toolless in ["auto", "bonsai", "qwen4", "local", "colab"] {
+                assert_ne!(seen[0], toolless, "{seen:?}");
+            }
+        }
+
+        // Only bonsai eligible: fail closed, never touching the executor.
+        let snapshot_status = status.clone();
+        let bonsai_only: Arc<ScheduleCloudSnapshot> =
+            Arc::new(move || Some((snapshot_status.clone(), only_bonsai.clone())));
+        let none_eligible = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
+            .with_cloud_fallback_snapshot(bonsai_only)
+            .with_now_fn(fixed_now);
+        let err = none_eligible.dispatch(&schedule_run_for_fallback_test()).unwrap_err();
+        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert_eq!(exec.recorded.lock().unwrap().len(), 1);
+
+        // Every tool-capable CLI on pacing hold: fail closed as well.
+        let held_status = quota_status_with_meters(
+            10.0,
+            10.0,
+            20.0,
+            15.0,
+            25.0,
+            30.0,
+            json!({ "claude": "hold", "codex": "hold", "antigravity": "hold" }),
+        );
+        let held: Arc<ScheduleCloudSnapshot> = Arc::new(move || {
+            Some((
+                held_status.clone(),
+                json!({ "claude": { "enabled": true }, "codex": { "enabled": true }, "antigravity": { "enabled": true }, "bonsai": { "enabled": true } }),
+            ))
+        });
+        let all_held = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
+            .with_cloud_fallback_snapshot(held)
+            .with_now_fn(fixed_now);
+        let err = all_held.dispatch(&schedule_run_for_fallback_test()).unwrap_err();
+        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert_eq!(exec.recorded.lock().unwrap().len(), 1);
+
+        // No live snapshot wired: fail closed.
+        let plain = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>);
+        let err = plain.dispatch(&schedule_run_for_fallback_test()).unwrap_err();
+        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert_eq!(exec.recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scheduled_explicit_provider_pin_is_honored_without_rerouting() {
+        use crate::schedules::ScheduleDispatcher;
+        for pin in ["codex", "qwen4", "bonsai"] {
+            let exec = Arc::new(LocalThenCloudExecutor {
+                local: || Err(PromptError::Timeout("x".into())),
+                recorded: Mutex::new(Vec::new()),
+            });
+            let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
+                .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+                .with_now_fn(fixed_now);
+            let mut run = schedule_run_for_fallback_test();
+            run.provider = Some(pin.into());
+            let out = dispatcher.dispatch(&run).unwrap();
+            assert!(out.contains(&format!("cloud ran on {pin}")), "{out}");
+            assert_eq!(exec.recorded.lock().unwrap().as_slice(), [pin]);
+        }
     }
 
     struct ModelRecordingExecutor {
@@ -14846,7 +14792,7 @@ All checks passed."));
     }
 
     #[test]
-    fn scheduled_cloud_fallback_never_passes_local_model_and_skips_missing_cli() {
+    fn scheduled_auto_never_passes_local_model_and_skips_missing_cli() {
         use crate::schedules::ScheduleDispatcher;
         let exec = Arc::new(ModelRecordingExecutor {
             calls: Mutex::new(Vec::new()),
@@ -14860,9 +14806,8 @@ All checks passed."));
         let out = dispatcher.dispatch(&run).unwrap();
         assert!(out.contains("cloud ran on"), "{out}");
         let calls = exec.calls.lock().unwrap();
-        assert_eq!(calls[0].0, "auto");
         assert!(calls.len() >= 2, "{calls:?}");
-        for (provider, model) in calls.iter().skip(1) {
+        for (provider, model) in calls.iter() {
             assert_ne!(provider, "auto");
             assert!(
                 model.as_deref().is_none_or(|m| !m.contains("qwen") && !m.contains("bonsai")),
