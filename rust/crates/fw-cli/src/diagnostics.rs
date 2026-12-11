@@ -1,7 +1,7 @@
 //! `fleet-watch diagnostics [--json] [--export PATH] [--skill-dir DIR]`
 //!
 //! Manual, read-only, redacted diagnostics inspector and deterministic `.zip` bundle exporter.
-//! Zero telemetry, zero network calls, zero Python/Tkinter dependencies.
+//! Optional read-only local trace view. No network calls or Python/Tkinter dependencies.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -58,6 +58,117 @@ pub struct DiagnosticsOutcome {
     pub exit_code: i32,
     pub json_output: Value,
     pub text_output: String,
+}
+
+struct TraceRow {
+    id: i64,
+    parent: Option<i64>,
+    op: String,
+    start: i64,
+    duration: u32,
+    failed: bool,
+}
+
+/// Reject untrusted labels and never echo SQLite errors or user paths.
+pub fn render_trace(dir: &Path, selector: &str) -> Result<String, &'static str> {
+    use rusqlite::OpenFlags;
+    const ERROR: &str = "local trace unavailable";
+    let id = match selector {
+        "latest" => None,
+        value => Some(
+            value
+                .parse::<i64>()
+                .map_err(|_| "expected a trace ID or latest")?,
+        ),
+    };
+    if dir.to_string_lossy().starts_with(r"\\") || dir.to_string_lossy().starts_with("//") {
+        return Err(ERROR);
+    }
+    let path = dir.join("daemon/telemetry.sqlite");
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let file = path.with_file_name(format!("telemetry.sqlite{suffix}"));
+        let (_, exists) = path_safety::prepare_safe_path(&file, false).map_err(|_| ERROR)?;
+        if (suffix.is_empty() || exists) && !file.is_file() {
+            return Err(ERROR);
+        }
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| ERROR)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")
+        .map_err(|_| ERROR)?;
+    let mut query=db.prepare("SELECT trace,id,parent,op,start_ms,duration_ms,failed FROM spans
+         WHERE trace=coalesce(?1,(SELECT trace FROM spans ORDER BY start_ms DESC,rowid DESC LIMIT 1))
+         ORDER BY start_ms,id LIMIT 513").map_err(|_|ERROR)?;
+    let rows = query
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                TraceRow {
+                    id: r.get(1)?,
+                    parent: r.get(2)?,
+                    op: r.get(3)?,
+                    start: r.get(4)?,
+                    duration: r.get(5)?,
+                    failed: r.get(6)?,
+                },
+            ))
+        })
+        .map_err(|_| ERROR)?;
+    let mut spans = Vec::new();
+    let mut trace = None;
+    for row in rows {
+        let (key, span) = row.map_err(|_| ERROR)?;
+        if span.start < 0 || !matches!(span.op.as_str(), "heartbeat" | "poll" | "meter" | "model") {
+            return Err(ERROR);
+        }
+        trace = Some(key);
+        spans.push(span);
+    }
+    if spans.len() > 512 {
+        return Err("trace exceeds 512 spans");
+    }
+    let trace = trace.ok_or("trace not found")?;
+    let mut output = format!("Trace {trace}\n");
+    let origin = spans[0].start;
+    let mut children = BTreeMap::new();
+    for span in &spans {
+        children
+            .entry(span.parent)
+            .or_insert_with(Vec::new)
+            .push(span);
+    }
+    // Treat missing parents as roots. A second pass covers cycles without recursion.
+    let ids: std::collections::BTreeSet<_> = spans.iter().map(|s| s.id).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for root in spans
+        .iter()
+        .filter(|s| s.parent.is_none_or(|p| !ids.contains(&p)))
+        .chain(&spans)
+    {
+        let mut stack = vec![(root, 0)];
+        while let Some((span, depth)) = stack.pop() {
+            if !seen.insert(span.id) {
+                continue;
+            }
+            let marker = if span.failed { "ERR" } else { "OK" };
+            output.push_str(&format!(
+                "{}+- [{}] {} #{} +{}ms {}ms\n",
+                "  ".repeat(depth),
+                marker,
+                span.op,
+                span.id,
+                span.start - origin,
+                span.duration
+            ));
+            if let Some(nodes) = children.get(&Some(span.id)) {
+                stack.extend(nodes.iter().rev().map(|&child| (child, depth + 1)));
+            }
+        }
+    }
+    Ok(output)
 }
 
 fn map_read_state(kind: ReadErrorKind) -> &'static str {
@@ -574,6 +685,50 @@ pub fn run_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_cli_orders_children_and_rejects_untrusted_labels() {
+        let td = DiagTestDir::new("trace");
+        let dir = td.path.join("daemon");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("telemetry.sqlite");
+        assert!(render_trace(&td.path, "latest").is_err());
+        assert!(!path.exists());
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+            CREATE TABLE spans(trace,id,parent,op,start_ms,duration_ms,failed);
+            INSERT INTO spans VALUES (7,3,1,'model',12,4,1),(7,1,NULL,'poll',10,6,0),
+             (7,2,1,'meter',12,3,0),(4,1,NULL,'heartbeat',1,1,0);",
+        )
+        .unwrap();
+        let expected="Trace 7\n+- [OK] poll #1 +0ms 6ms\n  +- [OK] meter #2 +2ms 3ms\n  +- [ERR] model #3 +2ms 4ms\n";
+        assert_eq!(render_trace(&td.path, "7").unwrap(), expected);
+        let mut args = vec![
+            "diagnostics".into(),
+            "--trace".into(),
+            "latest".into(),
+            "--skill-dir".into(),
+            td.path.display().to_string(),
+        ];
+        assert_eq!(crate::run_args(&args).stdout, expected);
+        args.push("--json".into());
+        assert_ne!(crate::run_args(&args).exit_code, 0);
+        args.pop();
+        args.extend([
+            "--export".into(),
+            td.path.join("export.zip").display().to_string(),
+        ]);
+        assert_ne!(crate::run_args(&args).exit_code, 0);
+        assert!(!td.path.join("export.zip").exists());
+        db.execute_batch("UPDATE spans SET op='private prompt' WHERE trace=7")
+            .unwrap();
+        assert_eq!(render_trace(&td.path, "7"), Err("local trace unavailable"));
+        assert_eq!(
+            render_trace(&td.path, "4").unwrap(),
+            "Trace 4\n+- [OK] heartbeat #1 +0ms 1ms\n"
+        );
+    }
 
     static DIAG_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

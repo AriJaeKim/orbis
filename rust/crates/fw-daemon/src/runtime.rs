@@ -1549,6 +1549,7 @@ where
         _ => empty_status(),
     };
     let mut poll = start_poll();
+    let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);
     if !options.slot_refill {
         // Feature off: never leave an old observation for the hook to read.
         let _ = slot_refill_publisher::clear(dir);
@@ -1556,6 +1557,7 @@ where
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
         if Instant::now() >= next {
+            let started = Instant::now();
             match poll() {
                 Ok(Value::Object(mut s)) => {
                     s.entry("error").or_insert(Value::Null);
@@ -1564,6 +1566,7 @@ where
                 Ok(_) => status["error"] = json!("invalid poll snapshot"),
                 Err(e) => status["error"] = json!(e.to_string()),
             }
+            let poll_duration = started.elapsed();
             status["pid"] = json!(std::process::id());
             status["start_time_s"] = json!(start_time_s);
             status["interval_s"] = json!(interval.as_secs_f64());
@@ -1574,6 +1577,9 @@ where
                 return Err(invalid("oversized heartbeat"));
             }
             atomic(&path, &bytes, None)?;
+            if let Some(store) = &mut telemetry {
+                store.record_heartbeat(started.elapsed(), poll_duration, !status["error"].is_null());
+            }
             if let Some(server) = &http {
                 server
                     .event_bus()

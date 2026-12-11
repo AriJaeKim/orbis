@@ -77,6 +77,7 @@ mod storage;
 pub mod subprocess_runner;
 pub mod t3_quota;
 pub mod tailscale;
+pub mod telemetry_sqlite;
 pub mod text_generation_prompts;
 pub mod thread_rag;
 pub mod threads;

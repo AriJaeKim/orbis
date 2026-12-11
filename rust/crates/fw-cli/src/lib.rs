@@ -530,12 +530,19 @@ fn run_diagnostics_cmd(args: &[String]) -> CliOutput {
     let mut skill_dir: Option<PathBuf> = None;
     let mut export_path: Option<PathBuf> = None;
     let mut now_raw: Option<String> = None;
+    let mut trace = None;
+    let mut bundle_option = false;
     let mut cfg = diagnostics::DiagnosticsConfig::default();
 
     let mut i = 0;
     while i < args.len() {
+        bundle_option |= !matches!(args[i].as_str(), "--trace" | "--skill-dir");
         match args[i].as_str() {
             "--json" => as_json = true,
+            "--trace" => match take_value(args, &mut i, "--trace") {
+                Ok(v) if trace.is_none() => trace = Some(v),
+                _ => return invalid_args("expected one --trace ID or latest", json_hint),
+            },
             "--export" | "--out" | "--output" => {
                 let flag = args[i].as_str();
                 match take_value(args, &mut i, flag) {
@@ -571,7 +578,8 @@ fn run_diagnostics_cmd(args: &[String]) -> CliOutput {
             },
             "-h" | "--help" => {
                 return ok_out(format!(
-                    "Usage: {BINARY_NAME} diagnostics [--json] [--export PATH] [--skill-dir DIR] [--max-file-bytes N] [--max-tail-bytes N] [--max-tail-lines N]\n\n\
+                    "Usage: {BINARY_NAME} diagnostics [--json] [--export PATH] [--skill-dir DIR] [--max-file-bytes N] [--max-tail-bytes N] [--max-tail-lines N]\n\
+                     {BINARY_NAME} diagnostics --trace ID|latest [--skill-dir DIR]\n\n\
                      Inspect Fleet Watch state read-only or export a redacted deterministic .zip bundle."
                 ));
             }
@@ -585,6 +593,19 @@ fn run_diagnostics_cmd(args: &[String]) -> CliOutput {
         Err(e) => return invalid_args(&e, as_json),
     };
     let dir = skill_dir.unwrap_or_else(default_skill_dir);
+    if let Some(id) = trace {
+        if bundle_option {
+            return invalid_args("--trace accepts only --skill-dir", as_json);
+        }
+        return match diagnostics::render_trace(&dir, id) {
+            Ok(text) => ok_out(text),
+            Err(message) => CliOutput {
+                exit_code: EXIT_ERROR,
+                stdout: String::new(),
+                stderr: format!("{message}\n"),
+            },
+        };
+    }
     let outcome = diagnostics::run_diagnostics(&dir, export_path.as_deref(), now_dt, &cfg);
 
     if as_json {
