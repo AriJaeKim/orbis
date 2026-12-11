@@ -449,9 +449,10 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
     );
     assert_eq!(status, 201, "{created}");
 
-    for (provider, model, expected_program) in [
-        ("claude", "claude-opus-4-6", "claude"),
-        ("codex", "gpt-5.3-codex", "codex"),
+    for (provider, model, expected_program, uses_stdin) in [
+        ("claude", "claude-opus-4-6", "claude", true),
+        ("codex", "gpt-5.3-codex", "codex", true),
+        ("agy", "gemini-3-pro", "agy", false),
     ] {
         let req = json!({
             "parent_thread_id": "thr_providers",
@@ -464,13 +465,16 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         assert_eq!(status, 201, "{provider}: {resp}");
         assert_eq!(resp["command_plan"]["program"], expected_program);
         assert_eq!(resp["command_plan"]["env"]["FW_PROVIDER"], provider);
-        assert_eq!(
-            resp["command_plan"]["stdin_prompt"],
-            format!("Task for {provider}")
-        );
+        if uses_stdin {
+            assert_eq!(
+                resp["command_plan"]["stdin_prompt"],
+                format!("Task for {provider}")
+            );
+        } else {
+            assert!(resp["command_plan"]["stdin_prompt"].is_null());
+        }
     }
     for (provider, model) in [
-        ("agy", "gemini-3-pro"),
         ("bonsai", "bonsai-2.5-27b"),
         ("freehand", "claude-opus-4-6"),
     ] {
@@ -487,7 +491,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         assert_eq!(status, 400, "{provider}: {response}");
         assert_eq!(response["error"]["code"], "invalid_request");
     }
-    assert_eq!(stub.recorded_plans().len(), 2);
+    assert_eq!(stub.recorded_plans().len(), 3);
 
     // Runner start failure returns 502 and persists `failed` state rather than leaving `starting`.
     stub.set_behavior(StubBehavior::FailStart {
