@@ -3,6 +3,28 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
+#[cfg(windows)]
+use std::thread;
+#[cfg(any(windows, test))]
+use std::time::{Duration, SystemTime};
+
+/// Bounded retries when Windows open-file locks (AV/indexer/readers) block a rename.
+/// Derived from `pingdotgg/t3code` (MIT, `packages/shared/src/atomicWrite.ts`): ~2 s cap.
+#[cfg(windows)]
+const LOCKED_RENAME_RETRIES: usize = 20;
+/// Delay between bounded Windows rename retries.
+#[cfg(windows)]
+const LOCKED_RENAME_RETRY_DELAY_MS: u64 = 100;
+#[cfg(windows)]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(windows)]
+const WIN_ERROR_LOCK_VIOLATION: i32 = 33;
+#[cfg(unix)]
+const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
+const UNIX_PERM_MASK: u32 = 0o777;
 
 pub(crate) fn invalid(s: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.into())
@@ -146,6 +168,110 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
         .sync_all()
 }
 
+/// Directory fsync can fail on read-restricted dirs or filesystems without dir sync
+/// even after the rename itself has already succeeded.
+#[cfg(unix)]
+fn is_ignorable_dir_sync_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    err.raw_os_error().is_some_and(|code| {
+        code == libc::EINVAL
+            || code == libc::ENOTSUP
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOSYS
+    })
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetVersion {
+    Missing,
+    Existing {
+        len: u64,
+        modified: Option<SystemTime>,
+        readonly: bool,
+    },
+}
+
+#[cfg(any(windows, test))]
+impl TargetVersion {
+    fn is_readonly(&self) -> bool {
+        matches!(self, Self::Existing { readonly: true, .. })
+    }
+}
+
+#[cfg(windows)]
+fn probe_target_version(path: &Path) -> Option<TargetVersion> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Some(TargetVersion::Existing {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            readonly: meta.permissions().readonly(),
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(TargetVersion::Missing),
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_rename_lock(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
+        )
+}
+
+#[cfg(all(not(windows), test))]
+fn is_windows_rename_lock(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Retries a Windows rename while an open-file lock clears, stopping early if
+/// the target is read-only or another writer replaces it concurrently.
+///
+/// Portions derived from `pingdotgg/t3code` (MIT License, Copyright (c) 2026 T3 Tools Inc.)
+/// — `packages/shared/src/atomicWrite.ts`.
+#[cfg(any(windows, test))]
+fn rename_with_lock_retry<F, V, S>(
+    max_retries: usize,
+    retry_delay: Duration,
+    mut probe_version: V,
+    mut try_rename: F,
+    mut sleep_fn: S,
+) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+    V: FnMut() -> Option<TargetVersion>,
+    S: FnMut(Duration),
+{
+    let before = probe_version();
+    let first_err = match try_rename() {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let Some(before_ver) = before else {
+        return Err(first_err);
+    };
+    if !is_windows_rename_lock(&first_err) || before_ver.is_readonly() {
+        return Err(first_err);
+    }
+    for _ in 0..max_retries {
+        sleep_fn(retry_delay);
+        let current = probe_version();
+        if current.as_ref() != Some(&before_ver) {
+            break;
+        }
+        match try_rename() {
+            Ok(()) => return Ok(()),
+            Err(e) if !is_windows_rename_lock(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Err(first_err)
+}
+
 pub(crate) fn regular(path: &Path, options: &mut OpenOptions) -> io::Result<(File, fs::Metadata)> {
     verify_parent_no_reparse(path)?;
     #[cfg(unix)]
@@ -235,13 +361,23 @@ pub(crate) fn atomic_with<T>(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(DEFAULT_NEW_FILE_MODE);
     }
     let mut f = options.open(&name)?;
     let temp = Temp(name);
     let out = write_fn(&mut f)?;
     if let Some(mode) = perms {
         f.set_permissions(mode)?;
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = match fs::symlink_metadata(path) {
+                Ok(meta) if !is_reparse_or_symlink(&meta) => meta.permissions().mode() & UNIX_PERM_MASK,
+                _ => DEFAULT_NEW_FILE_MODE,
+            };
+            f.set_permissions(Permissions::from_mode(mode))?;
+        }
     }
     f.sync_all()?;
     drop(f);
@@ -253,21 +389,35 @@ pub(crate) fn atomic_with<T>(
         };
         let src: Vec<_> = temp.0.as_os_str().encode_wide().chain(Some(0)).collect();
         let dst: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        if unsafe {
-            MoveFileExW(
-                src.as_ptr(),
-                dst.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        rename_with_lock_retry(
+            LOCKED_RENAME_RETRIES,
+            Duration::from_millis(LOCKED_RENAME_RETRY_DELAY_MS),
+            || probe_target_version(path),
+            || {
+                if unsafe {
+                    MoveFileExW(
+                        src.as_ptr(),
+                        dst.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                } == 0
+                {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            },
+            thread::sleep,
+        )?;
     }
     #[cfg(unix)]
     {
         fs::rename(&temp.0, path)?;
-        sync_dir(parent)?;
+        if let Err(err) = sync_dir(parent)
+            && !is_ignorable_dir_sync_error(&err)
+        {
+            return Err(err);
+        }
     }
     Ok(out)
 }
@@ -424,5 +574,94 @@ pub(crate) mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_with_lock_retry_recovers_after_transient_lock() {
+        let mut attempts = 0usize;
+        let mut sleeps = 0usize;
+        let res = rename_with_lock_retry(
+            5,
+            Duration::from_millis(1),
+            || Some(TargetVersion::Missing),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| sleeps += 1,
+        );
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, 2);
+    }
+
+    #[test]
+    fn rename_with_lock_retry_does_not_retry_readonly_or_non_lock_errors() {
+        let mut readonly_attempts = 0usize;
+        let err = rename_with_lock_retry(
+            5,
+            Duration::from_millis(1),
+            || {
+                Some(TargetVersion::Existing {
+                    len: 10,
+                    modified: None,
+                    readonly: true,
+                })
+            },
+            || {
+                readonly_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "readonly"))
+            },
+            |_| panic!("should not sleep for readonly target"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(readonly_attempts, 1);
+
+        let mut non_lock_attempts = 0usize;
+        let err = rename_with_lock_retry(
+            5,
+            Duration::from_millis(1),
+            || Some(TargetVersion::Missing),
+            || {
+                non_lock_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+            |_| panic!("should not sleep for non-lock error"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(non_lock_attempts, 1);
+    }
+
+    #[test]
+    fn rename_with_lock_retry_aborts_when_target_changes_concurrently() {
+        let mut probe_calls = 0usize;
+        let mut rename_calls = 0usize;
+        let err = rename_with_lock_retry(
+            5,
+            Duration::from_millis(1),
+            || {
+                probe_calls += 1;
+                Some(TargetVersion::Existing {
+                    len: if probe_calls == 1 { 10 } else { 20 },
+                    modified: None,
+                    readonly: false,
+                })
+            },
+            || {
+                rename_calls += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(rename_calls, 1);
+        assert_eq!(probe_calls, 2);
     }
 }
