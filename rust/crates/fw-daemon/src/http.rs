@@ -844,7 +844,7 @@ enum Resource<'a> {
     ColabSettings,
     RegressionSummary,
     TokenEconomics,
-    ResourceTelemetry,
+    TelemetryResources,
     TailscaleStatus,
     StandaloneCutover,
     CoachLessons,
@@ -1077,7 +1077,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         UPDATER_REMOVE_PATH => Some(Resource::UpdaterRemove),
         UPDATER_RESTORE_PATH => Some(Resource::UpdaterRestore),
         "/v1/token-economics" => Some(Resource::TokenEconomics),
-        "/v1/telemetry/resources" => Some(Resource::ResourceTelemetry),
+        "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
         crate::tailscale::TAILSCALE_STATUS_PATH | crate::tailscale::API_TAILSCALE_STATUS_PATH => {
             Some(Resource::TailscaleStatus)
         }
@@ -1316,7 +1316,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RegressionSummary
         | Resource::ColabStatus
         | Resource::TokenEconomics
-        | Resource::ResourceTelemetry
+        | Resource::TelemetryResources
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -1453,7 +1453,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::RegressionSummary
         | Resource::ColabStatus
         | Resource::TokenEconomics
-        | Resource::ResourceTelemetry
+        | Resource::TelemetryResources
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -2121,7 +2121,7 @@ fn representation(
         | Resource::ColabStop
         | Resource::ColabSettings
         | Resource::TokenEconomics
-        | Resource::ResourceTelemetry
+        | Resource::TelemetryResources
         | Resource::TailscaleStatus
         | Resource::StandaloneCutover
         | Resource::CoachLessons
@@ -2576,7 +2576,7 @@ fn preflight_head<'a>(
         && (matches!(
             res,
             Resource::TokenEconomics
-                | Resource::ResourceTelemetry
+                | Resource::TelemetryResources
                 | Resource::TailscaleStatus
                 | Resource::StandaloneCutover
                 | Resource::CoachLessons
@@ -5753,7 +5753,7 @@ fn respond_preflighted(
             now,
         );
     }
-    if res == Resource::ResourceTelemetry {
+    if res == Resource::TelemetryResources {
         let value = resource_telemetry
             .map(crate::resource_telemetry::ResourceTelemetry::snapshot)
             .unwrap_or_else(|| Arc::new(crate::resource_telemetry::empty_history()));
