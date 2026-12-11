@@ -86454,25 +86454,42 @@ dialog[open] > .orbis-flow__drawer {
   function init() {
     var group = document.getElementById("fwPhoneSettingsGroup");
     if (!group) return;
-    var b = bridge();
     var envTag = document.getElementById("fwPhoneEnvTag");
     var desc = document.getElementById("fwPhoneBubblesDesc");
     var toggle = document.getElementById("fwPhoneBubblesToggle");
-    group.classList.toggle("is-browser-only", !b);
-    if (envTag) { envTag.textContent = b ? "Android app" : "Browser"; envTag.classList.toggle("ok", !!b); }
 
-    function syncBubbles() {
+    function syncBridgeState() {
+      var b = bridge();
+      group.classList.toggle("is-browser-only", !b);
+      if (envTag) { envTag.textContent = b ? "Android app" : "Browser"; envTag.classList.toggle("ok", !!b); }
       if (!toggle) return;
       var r = call("getPageBubblesEnabled");
       if (r.ok) toggle.setAttribute("aria-checked", (r.value === true || r.value === "true") ? "true" : "false");
       toggle.disabled = !r.ok;
       if (desc) desc.textContent = r.ok ? "Show floating page bubbles over other apps." : "Android app only";
     }
-    syncBubbles();
+    syncBridgeState();
+    window.addEventListener("fleetwatchphoneready", syncBridgeState);
+    setTimeout(syncBridgeState, 400);
+    setTimeout(syncBridgeState, 1500);
+    var settingsBd = document.getElementById("settingsBackdrop");
+    if (settingsBd && typeof MutationObserver === "function") {
+      new MutationObserver(function () {
+        if (settingsBd.classList.contains("is-open")) syncBridgeState();
+      }).observe(settingsBd, { attributes: true, attributeFilter: ["class"] });
+    }
 
     var urlBtn = document.getElementById("fwPhoneServerUrlBtn");
     if (urlBtn) urlBtn.addEventListener("click", function () {
-      if (!call("openServerUrl").ok) toast("Server URL is available in the Android app only");
+      if (!call("openServerUrl").ok) {
+        var inp = document.getElementById("fwServerUrlInput");
+        if (inp) {
+          try { inp.scrollIntoView({ behavior: "smooth", block: "center" }); inp.focus(); } catch (_) {}
+          toast("Edit Server URL in App & Connection below");
+        } else {
+          toast("Server URL is available in the Android app only");
+        }
+      }
     });
     var reloadBtn = document.getElementById("fwPhoneReloadBtn");
     if (reloadBtn) reloadBtn.addEventListener("click", function () {
@@ -86480,16 +86497,47 @@ dialog[open] > .orbis-flow__drawer {
     });
     var apkBtn = document.getElementById("fwPhoneUpdateApkBtn");
     if (apkBtn) apkBtn.addEventListener("click", function () {
-      if (!call("updateApk").ok) toast("Update APK is available in the Android app only");
+      if (!call("updateApk").ok) {
+        try { window.open("https://github.com/AriJaeKim/orbis/releases/latest", "_blank", "noopener,noreferrer"); } catch (_) {}
+        toast("Opening latest Orbis Android APK release");
+      }
     });
     if (toggle) toggle.addEventListener("click", function () {
+      syncBridgeState();
       if (toggle.disabled) { toast("Page Bubbles is available in the Android app only"); return; }
       var next = toggle.getAttribute("aria-checked") !== "true";
       var r = call("setPageBubblesEnabled", next);
       if (r.ok) { toggle.setAttribute("aria-checked", next ? "true" : "false"); }
       else toast("Page Bubbles is available in the Android app only");
-      syncBubbles();
+      syncBridgeState();
     });
+  }
+
+  // Auto-refresh HttpOnly fw_session cookie once when a mobile tab/WebView wakes after daemon restart.
+  if (typeof window.fetch === "function" && !window.__fwSessionAutoRefreshInstalled) {
+    window.__fwSessionAutoRefreshInstalled = true;
+    var origFetch = window.fetch.bind(window);
+    var refreshPromise = null;
+    function refreshSessionCookie() {
+      if (!refreshPromise) {
+        refreshPromise = origFetch("/", { credentials: "same-origin", cache: "no-store" })
+          .catch(function () {})
+          .finally(function () { refreshPromise = null; });
+      }
+      return refreshPromise;
+    }
+    window.fetch = function (input, initOpts) {
+      var urlStr = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      var isSameOriginApi = /^\/(api|v1)\//.test(urlStr) || (urlStr.indexOf(location.origin + "/api/") === 0) || (urlStr.indexOf(location.origin + "/v1/") === 0);
+      return origFetch(input, initOpts).then(function (res) {
+        if (res && res.status === 401 && isSameOriginApi) {
+          return refreshSessionCookie().then(function () {
+            return origFetch(input, initOpts);
+          });
+        }
+        return res;
+      });
+    };
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();
@@ -90783,6 +90831,19 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   border-color: var(--u-line) !important;
   backdrop-filter: var(--u-surface-blur) !important;
   -webkit-backdrop-filter: var(--u-surface-blur) !important;
+}
+
+/* Keep modal sheets crisp & readable over dimmed backdrops in Light + Transparent / Ultra Clear */
+:root[data-theme="light"] body #settingsBackdrop.is-open {
+  background: rgba(15, 23, 42, 0.24) !important;
+}
+:root[data-fw-surface="transparent"][data-theme="light"] body .settings-sheet,
+:root[data-fw-surface="ultra_clear"][data-theme="light"] body .settings-sheet {
+  background: color-mix(in srgb, var(--bg-shell, #f8fafd) 90%, transparent) !important;
+}
+:root[data-fw-surface="transparent"]:not([data-theme="light"]) body .settings-sheet,
+:root[data-fw-surface="ultra_clear"]:not([data-theme="light"]) body .settings-sheet {
+  background: color-mix(in srgb, var(--bg-shell, #18191b) 86%, transparent) !important;
 }
 
 /* Keep sheet/drawer headers cleanly transparent inside already-blurred drawers */
