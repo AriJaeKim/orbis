@@ -197,9 +197,10 @@ const LICENSE_IMPORT_PATH: &str = "/v1/license/import";
 const MAX_CONCURRENT_WEB_PROMPTS: usize = 8;
 const MAX_CONCURRENT_TRACE_SSE: usize = 16;
 /// Hard ceiling on concurrently active HTTP connections (including SSE and async workers).
-/// `/v1/health` and `/healthz` bypass this cap with a tight bounded read timeout so hung
-/// clients or idle reverse-proxy pools can never starve liveness probes.
-pub const MAX_ACTIVE_CONNECTIONS: usize = 64;
+/// Sized well above the sum of per-feature caps (SSE 64 + trace SSE 16 + prompts 8 + device 4 + preview 2 = 94)
+/// so long-lived streams can never starve request/response traffic, and `/v1/health` / `/healthz` still
+/// bypass this cap with a tight bounded read timeout.
+pub const MAX_ACTIVE_CONNECTIONS: usize = 128;
 /// Tight read timeout used when checking whether an overflow connection is a health probe.
 const HEALTH_OVERFLOW_READ_DEADLINE: Duration = Duration::from_millis(100);
 /// Upper bound on the number of header fields.
@@ -2550,6 +2551,12 @@ fn preflight_head<'a>(
                 | Resource::SecretsSubmit(_)
                 | Resource::SecretsCancel(_)
                 | Resource::SecretsConsume(_)
+                | Resource::Devices
+                | Resource::DeviceScreenshot(_)
+                | Resource::DeviceAction(_)
+                | Resource::PreviewStatus
+                | Resource::PreviewOpen
+                | Resource::PreviewScreenshot
         ) && token.is_none()
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {
