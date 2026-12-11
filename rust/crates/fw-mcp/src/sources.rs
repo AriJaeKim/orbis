@@ -151,11 +151,12 @@ fn is_reparse_or_symlink(path: &Path) -> Result<bool, std::io::Error> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(true);
-        }
+        Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
-    Ok(false)
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
 }
 
 fn has_parent_dir(path: &Path) -> bool {
