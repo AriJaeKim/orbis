@@ -43,6 +43,11 @@ pub struct SidecarLock {
     id: Identity,
     _thread: PhantomData<Rc<()>>,
 }
+impl SidecarLock {
+    pub(crate) fn directory(&self) -> &VerifiedDir {
+        &self.dir
+    }
+}
 impl Drop for SidecarLock {
     fn drop(&mut self) {
         HELD.with(|held| held.borrow_mut().remove(&self.id));

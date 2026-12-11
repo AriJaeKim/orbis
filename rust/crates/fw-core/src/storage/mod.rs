@@ -244,6 +244,17 @@ impl VerifiedDir {
         Ok((data, before.len()))
     }
     pub fn atomic_replace(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.atomic_replace_checked(name, data, || Ok(()))
+    }
+
+    /// Recheck the caller's precondition after syncing and before each rename.
+    /// The caller must serialize writers through the entire operation.
+    pub(crate) fn atomic_replace_checked<E: From<io::Error>>(
+        &self,
+        name: &str,
+        data: &[u8],
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
         self.leaf(name)?;
         let stage = format!(".{name}.{}.tmp", unique_token()?);
         let mut file = self.open(&stage, Mode::Stage)?;
@@ -253,6 +264,7 @@ impl VerifiedDir {
             for attempt in 0..6 {
                 self.leaf(name)?;
                 self.verify(&stage, &file)?;
+                check()?;
                 match platform::rename(&self.handle, &stage, &file, name) {
                     Err(e)
                         if attempt < 5
@@ -260,7 +272,7 @@ impl VerifiedDir {
                     {
                         std::thread::sleep(Duration::from_millis(50 * (attempt + 1)))
                     }
-                    other => return other,
+                    other => return other.map_err(E::from),
                 }
             }
             unreachable!()

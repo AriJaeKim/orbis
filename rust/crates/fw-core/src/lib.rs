@@ -2,6 +2,7 @@
 pub mod cache_warming;
 pub mod compact_log;
 pub mod connectors;
+pub mod curated_memory;
 pub mod diagnostics;
 pub mod diff_helpers;
 pub mod direct_cli_runner;
