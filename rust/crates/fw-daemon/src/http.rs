@@ -5820,20 +5820,12 @@ impl LoopbackServer {
                     if head.method == "HEAD" {
                         response.body.clear();
                     }
-                    if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
-                        let _ = stream.write_all(&response.to_bytes());
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(std::net::Shutdown::Write);
-                    }
+                    reject_from_head(&mut stream, &response);
                     return Ok(true);
                 }
             },
             Err(response) => {
-                if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
-                    let _ = stream.write_all(&response.to_bytes());
-                    let _ = stream.flush();
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
-                }
+                reject_from_head(&mut stream, &response);
                 return Ok(true);
             }
         };
@@ -6099,6 +6091,7 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
     {
         return;
     }
+    let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     if stream.set_nonblocking(true).is_err() {
         return;
@@ -6108,6 +6101,7 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
     while discarded < MAX_BODY_BYTES {
         match stream.read(&mut chunk) {
             Ok(n) if n > 0 => discarded += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             _ => break,
         }
     }
@@ -10108,6 +10102,41 @@ mod tests {
             "expected 200 OK, got: {resp_str}"
         );
         assert!(resp_str.contains("\"schema_version\":1"));
+    }
+
+    #[test]
+    fn preflight_rejection_drains_buffered_body_for_clean_eof() {
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let addr = server.local_addr().unwrap();
+        let st = status();
+        let prov = providers();
+        let snap = Snapshot {
+            status: &st,
+            providers: &prov,
+        };
+        let body = br#"{"id":"wt_unauth","branch":"feat/unauth"}"#;
+        let req = format!(
+            "POST /v1/worktrees HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        );
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(req.as_bytes()).unwrap();
+        client.flush().unwrap();
+        assert!(server.serve_one(&snap).unwrap());
+        let mut resp = Vec::new();
+        client
+            .read_to_end(&mut resp)
+            .expect("preflight 401 with buffered body must close cleanly without TCP RST");
+        let text = String::from_utf8(resp).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "expected 401 Unauthorized, got: {text}"
+        );
+        assert!(text.contains("\"code\":\"unauthorized\""));
     }
 
     // ---- /v1/dashboard/snapshot ----

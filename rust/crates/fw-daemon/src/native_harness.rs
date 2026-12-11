@@ -4678,14 +4678,22 @@ mod tests {
             matches!(err, NativeHarnessError::TransportIo(ref m) if m.contains("connect deadline"))
         );
 
+        const PHASE_DEADLINE_TEST_OP_DELAY: Duration = Duration::from_millis(15);
+        const PHASE_DEADLINE_TEST_WINDOW: Duration = Duration::from_millis(300);
+        const PHASE_DEADLINE_WRITE_CHUNK_BYTES: usize = 1;
+        const PHASE_DEADLINE_WRITE_PAYLOAD_LEN: usize = 64;
+        const PHASE_DEADLINE_READ_CHUNK_BYTES: usize = 4;
+        const PHASE_DEADLINE_READ_BODY_LEN: usize = 256;
+
         // 2. Write phase enforces one absolute deadline and shrinks timeout per syscall.
         let mut slow_writer = MemoryStream::new(Vec::new());
-        slow_writer.per_op_delay = Duration::from_millis(20);
-        slow_writer.max_chunk = 1;
+        slow_writer.per_op_delay = PHASE_DEADLINE_TEST_OP_DELAY;
+        slow_writer.max_chunk = PHASE_DEADLINE_WRITE_CHUNK_BYTES;
+        let write_payload = vec![b'w'; PHASE_DEADLINE_WRITE_PAYLOAD_LEN];
         let write_err = write_all_with_deadline(
             &mut slow_writer,
-            b"0123456789abcdef",
-            Instant::now() + Duration::from_millis(65),
+            &write_payload,
+            Instant::now() + PHASE_DEADLINE_TEST_WINDOW,
             None,
         )
         .expect_err("slow write exceeding absolute deadline must fail");
@@ -4705,14 +4713,20 @@ mod tests {
         );
 
         // 3. Read phase enforces one absolute deadline and shrinks timeout per syscall.
-        let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n01234567890123456789".to_vec();
+        let read_body = "r".repeat(PHASE_DEADLINE_READ_BODY_LEN);
+        let payload = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            read_body.len(),
+            read_body
+        )
+        .into_bytes();
         let mut slow_reader = MemoryStream::new(payload);
-        slow_reader.per_op_delay = Duration::from_millis(20);
-        slow_reader.max_chunk = 4;
+        slow_reader.per_op_delay = PHASE_DEADLINE_TEST_OP_DELAY;
+        slow_reader.max_chunk = PHASE_DEADLINE_READ_CHUNK_BYTES;
         let read_err = read_http_response(
             &mut slow_reader,
             MAX_RESPONSE_BYTES,
-            Instant::now() + Duration::from_millis(65),
+            Instant::now() + PHASE_DEADLINE_TEST_WINDOW,
             None,
         )
         .expect_err("slow read exceeding absolute deadline must fail");
