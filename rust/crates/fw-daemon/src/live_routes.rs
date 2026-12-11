@@ -4587,9 +4587,15 @@ fn provider_script_next_hint(provider: &str, status: &str) -> Option<&'static st
     match provider {
         "bonsai" => Some("Start Bonsai on http://127.0.0.1:8089, then run this again."),
         "ollama" => Some("Start Ollama on http://127.0.0.1:11434, then run this again."),
-        "claude" => Some("Install or sign in to the Claude CLI, or set ANTHROPIC_API_KEY."),
-        "codex" => Some("Install or sign in to the Codex CLI, or set OPENAI_API_KEY."),
-        "gemini" => Some("Install or sign in to the Gemini/Antigravity CLI, or set GEMINI_API_KEY."),
+        "claude" => Some(
+            "Update or install the Claude CLI (claude update when installed), sign in, or set ANTHROPIC_API_KEY.",
+        ),
+        "codex" => Some(
+            "Update or install the Codex CLI (npm install -g @openai/codex@latest), sign in, or set OPENAI_API_KEY.",
+        ),
+        "gemini" => Some(
+            "Update or install the Gemini/Antigravity CLI (npm install -g @google/gemini-cli@latest), sign in, or set GEMINI_API_KEY.",
+        ),
         _ => None,
     }
 }
@@ -5093,6 +5099,20 @@ mod tests {
         assert_eq!(report.index_path.as_deref(), Some("symbols.sqlite3"));
         assert!(!backend.probe(&["foo".to_owned()]).available);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_script_next_hint_offers_update_or_install_for_cli_providers() {
+        for provider in ["claude", "codex", "gemini"] {
+            assert!(provider_script_next_hint(provider, "connected").is_none());
+            let hint = provider_script_next_hint(provider, "not_installed").unwrap();
+            assert!(hint.starts_with("Update or install"), "{provider}: {hint}");
+        }
+        assert!(
+            provider_script_next_hint("claude", "auth_required")
+                .unwrap()
+                .contains("claude update")
+        );
     }
 
     #[test]
