@@ -1,14 +1,18 @@
 //! Synchronous concurrency primitives for daemon threads.
 //!
 //! Portions derived from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.).
+//! The file mutation queue is inspired by earendil-works/pi (MIT License, see NOTICE).
 
 #![forbid(unsafe_code)]
 
+use fw_core::shared_checkout_guard::{canonicalize_nearest_ancestor, workspace_path_components};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::hash::Hash;
 use std::io;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -75,6 +79,35 @@ impl<K: Eq + Hash> Drop for KeyedLockGuard<'_, K> {
         } else {
             slots.remove(&self.key);
         }
+    }
+}
+
+/// Serializes in-process mutations targeting the same canonical file.
+#[derive(Default)]
+pub struct FileMutationQueue {
+    files: KeyedLock<Vec<OsString>>,
+}
+
+impl FileMutationQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolves the nearest existing ancestor for a file that has yet to be created.
+    /// Resolution errors leave the mutation unexecuted. Do not reenter for the same file.
+    pub fn with_file_mutation_lock<T>(
+        &self,
+        path: &Path,
+        mutate: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _guard = self.lock_file(path)?;
+        mutate()
+    }
+
+    /// Acquire the canonical file lock until the returned guard is dropped.
+    pub fn lock_file(&self, path: &Path) -> io::Result<KeyedLockGuard<'_, Vec<OsString>>> {
+        let resolved = canonicalize_nearest_ancestor(path)?;
+        Ok(self.files.lock(workspace_path_components(&resolved)))
     }
 }
 
@@ -417,6 +450,109 @@ mod tests {
         assert_eq!(lock.active_keys(), [BUSY]);
         drop(guard);
         assert!(lock.active_keys().is_empty());
+    }
+
+    #[test]
+    fn file_mutations_serialize_aliases_and_allow_distinct_files() {
+        let fixture = crate::storage::tests::RedirectFixture::new("fw-file-mutation");
+        let target = fixture.target.join("missing");
+        let alias = fixture.link.join(".").join("missing");
+        let distinct = fixture.target.join("other");
+        let queue = FileMutationQueue::new();
+        let key = workspace_path_components(&canonicalize_nearest_ancestor(&target).unwrap());
+        let (entered, observed) = mpsc::channel();
+        thread::scope(|scope| {
+            let held = queue.lock_file(&target).unwrap();
+            let entered_alias = entered.clone();
+            let queue = &queue;
+            scope.spawn(move || {
+                queue
+                    .with_file_mutation_lock(&alias, || {
+                        entered_alias.send("alias").unwrap();
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+            let deadline = Instant::now() + WAIT;
+            while queue.files.slots.lock().unwrap()[&key].is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "alias did not register for the held file"
+                );
+                thread::yield_now();
+            }
+            scope.spawn(move || {
+                queue
+                    .with_file_mutation_lock(&distinct, || {
+                        entered.send("distinct").unwrap();
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+            assert_eq!(observed.recv_timeout(WAIT).unwrap(), "distinct");
+            assert!(observed.try_recv().is_err());
+            drop(held);
+            assert_eq!(observed.recv_timeout(WAIT).unwrap(), "alias");
+        });
+        assert!(queue.files.active_keys().is_empty());
+    }
+
+    #[test]
+    fn file_mutation_keys_normalize_relative_paths() {
+        let path = Path::new("future-dir/../future-file");
+        let queue = FileMutationQueue::new();
+        let held = queue.lock_file(path).unwrap();
+        let absolute = std::env::current_dir().unwrap().join("future-file");
+        let expected =
+            workspace_path_components(&canonicalize_nearest_ancestor(&absolute).unwrap());
+        assert_eq!(queue.files.active_keys(), [expected]);
+        drop(held);
+        assert!(queue.files.active_keys().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_mutation_keys_ignore_case_for_missing_files() {
+        let queue = FileMutationQueue::new();
+        let expected = {
+            let _held = queue.lock_file(Path::new("future-\u{00c9}")).unwrap();
+            queue.files.active_keys()
+        };
+        let _held = queue.lock_file(Path::new("FUTURE-\u{00e9}")).unwrap();
+        assert_eq!(queue.files.active_keys(), expected);
+    }
+
+    #[test]
+    fn file_mutation_lock_releases_on_errors_and_unwind() {
+        let queue = FileMutationQueue::new();
+        let path = Path::new("future-file");
+        assert_eq!(
+            queue
+                .with_file_mutation_lock(path, || Err::<(), _>(io::Error::other("error")))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Other
+        );
+        assert!(queue.files.active_keys().is_empty());
+        assert!(
+            catch_unwind(|| {
+                let _ = queue.with_file_mutation_lock::<()>(path, || panic!("mutation unwound"));
+            })
+            .is_err()
+        );
+        assert!(queue.files.active_keys().is_empty());
+        assert_eq!(
+            queue
+                .with_file_mutation_lock(path, || Ok("retried"))
+                .unwrap(),
+            "retried"
+        );
+        assert!(queue.files.active_keys().is_empty());
+        assert!(
+            queue
+                .with_file_mutation_lock::<()>(Path::new(""), || panic!("unresolved path"))
+                .is_err_and(|err| err.kind() == io::ErrorKind::InvalidInput)
+        );
     }
 
     #[test]
