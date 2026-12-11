@@ -30,6 +30,17 @@ param(
     [switch]$NoPath
 )
 
+& {
+param(
+    [string]$Version,
+    [string]$InstallDir,
+    [string]$Repo,
+    [string]$BaseUrl,
+    [bool]$DryRun,
+    [bool]$InstallService,
+    [bool]$NoPath
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -132,7 +143,8 @@ function Resolve-ReleaseTag {
 function Parse-ExpectedSha256 {
     param(
         [string]$Text,
-        [string]$AssetName
+        [string]$AssetName,
+        [bool]$AllowBare = $false
     )
     foreach ($rawLine in ($Text -split "`r?`n")) {
         $line = $rawLine.Trim()
@@ -145,8 +157,8 @@ function Parse-ExpectedSha256 {
                 return $hash
             }
         }
-        # Format 2: bare "<64-hex>" (single-file .sha256 sidecar)
-        if ($line -match $SHA256_PATTERN) {
+        # Format 2: bare "<64-hex>" (single-file .sha256 sidecar only)
+        if ($AllowBare -and ($line -match $SHA256_PATTERN)) {
             return $line.ToLowerInvariant()
         }
     }
@@ -173,7 +185,7 @@ function Add-DirToUserPath {
     $currentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $entries = @()
     if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
-        $entries = $currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        $entries = @($currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     $normalizedTarget = $TargetDir.TrimEnd('\').ToLowerInvariant()
     foreach ($entry in $entries) {
@@ -183,7 +195,8 @@ function Add-DirToUserPath {
     }
     $newUserPath = if ($entries.Count -gt 0) { ($entries + $TargetDir) -join ';' } else { $TargetDir }
     [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-    if (($env:Path -split ';' | Where-Object { $_.TrimEnd('\').ToLowerInvariant() -eq $normalizedTarget }).Count -eq 0) {
+    $sessionMatches = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_.TrimEnd('\').ToLowerInvariant() -eq $normalizedTarget })
+    if ($sessionMatches.Count -eq 0) {
         $env:Path = "$TargetDir;$env:Path"
     }
     return $true
@@ -229,7 +242,11 @@ $tag = Resolve-ReleaseTag -RequestedVersion $Version -TargetRepo $Repo
 $assetName = "$ASSET_PREFIX-$tag-$ASSET_PLATFORM_WIN_X64$ASSET_EXTENSION_ZIP"
 
 $downloadBase = if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl.TrimEnd('/')
+    $trimmedBase = $BaseUrl.Trim().TrimEnd('/')
+    if ($trimmedBase -notmatch '^(https://|http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$))') {
+        throw "Invalid BaseUrl '$BaseUrl'. Must use https:// (or http:// on loopback only)."
+    }
+    $trimmedBase
 } else {
     "https://github.com/$Repo/releases/download/$tag"
 }
@@ -247,7 +264,7 @@ Write-Host "  InstallDir : $InstallDir"
 
 if ($DryRun) {
     Write-Host "Dry run complete; no files were downloaded or modified."
-    exit 0
+    return
 }
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("orbis-install-" + [Guid]::NewGuid().ToString("N"))
@@ -273,7 +290,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($expectedHash)) {
         $sidecarPath = Join-Path $tempRoot "$assetName.sha256"
         Invoke-DownloadFile -Uri $sidecarUrl -OutFile $sidecarPath
-        $expectedHash = Parse-ExpectedSha256 -Text (Get-Content -Path $sidecarPath -Raw) -AssetName $assetName
+        $expectedHash = Parse-ExpectedSha256 -Text (Get-Content -Path $sidecarPath -Raw) -AssetName $assetName -AllowBare $true
     }
 
     if ([string]::IsNullOrWhiteSpace($expectedHash) -or $expectedHash.Length -ne $SHA256_HEX_LENGTH) {
@@ -357,3 +374,4 @@ try {
         Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+} -Version $Version -InstallDir $InstallDir -Repo $Repo -BaseUrl $BaseUrl -DryRun ([bool]$DryRun) -InstallService ([bool]$InstallService) -NoPath ([bool]$NoPath)
