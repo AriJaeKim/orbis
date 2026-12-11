@@ -2,10 +2,11 @@ use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    time::{Duration, SystemTime},
 };
 #[cfg(windows)]
 use std::thread;
+#[cfg(any(windows, test))]
+use std::time::{Duration, SystemTime};
 
 /// Bounded retries when Windows open-file locks (AV/indexer/readers) block a rename.
 /// Derived from `pingdotgg/t3code` (MIT, `packages/shared/src/atomicWrite.ts`): ~2 s cap.
@@ -180,7 +181,7 @@ fn is_ignorable_dir_sync_error(err: &io::Error) -> bool {
     )
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TargetVersion {
     Missing,
@@ -191,7 +192,7 @@ enum TargetVersion {
     },
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 impl TargetVersion {
     fn is_readonly(&self) -> bool {
         matches!(self, Self::Existing { readonly: true, .. })
@@ -230,7 +231,7 @@ fn is_windows_rename_lock(err: &io::Error) -> bool {
 ///
 /// Portions derived from `pingdotgg/t3code` (MIT License, Copyright (c) 2026 T3 Tools Inc.)
 /// — `packages/shared/src/atomicWrite.ts`.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn rename_with_lock_retry<F, V, S>(
     max_retries: usize,
     retry_delay: Duration,
