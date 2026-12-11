@@ -26,9 +26,22 @@ pingdotgg/t3code under the MIT License (marked with per-file headers where
 applicable). Upstream trademarks, wordmarks, icons, visual assets, and brand
 palettes are excluded and remain the property of T3 Tools Inc.
 
+Portions derived from earendil-works/pi (https://github.com/earendil-works/pi):
+Orbis adapts prompt cache warming policy from Pi by Mario Zechner and
+Earendil Works under the MIT License below.
+
+Portions derived from NousResearch/hermes-agent
+(https://github.com/NousResearch/hermes-agent):
+Orbis adapts repetition detection from Hermes Agent under the MIT License
+below. The upstream LICENSE credits Copyright (c) 2025 Nous Research.
+Upstream credentials, the Google Cloud OAuth Client ID, Nous Portal
+endpoints, and upstream branding are excluded from the adaptation.
+
 MIT License
 
 Copyright (c) 2026 T3 Tools Inc.
+Copyright (c) 2026 Earendil Inc.
+Copyright (c) 2025 Nous Research
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

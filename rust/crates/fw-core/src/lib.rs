@@ -1,4 +1,5 @@
 //! Shared Fleet Watch data contracts and verified local storage.
+pub mod cache_warming;
 pub mod compact_log;
 pub mod connectors;
 pub mod diagnostics;
@@ -23,10 +24,12 @@ pub mod rag_compact;
 pub mod rag_directory;
 pub mod redact;
 pub mod remote_refill;
+pub mod repetition_guard;
 pub mod routing_receipt;
 pub mod scheduler;
 pub mod secret_references;
 pub mod secrets;
+pub mod shared_checkout_guard;
 #[cfg(feature = "signing")]
 pub mod signing;
 pub mod slot_refill;

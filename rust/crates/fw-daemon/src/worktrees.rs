@@ -17,6 +17,7 @@ use crate::{
     storage::{is_reparse_or_symlink, verify_dir_no_reparse},
     subprocess_runner::truncate_utf8_str,
     threads::validate_id,
+    workspace_lease::{with_checkpoint_restore_reservation, with_workspace_lease},
 };
 use fw_core::secrets;
 use fw_meters::ChildGuard;
@@ -1530,12 +1531,40 @@ fn create_worktree_with_timeout(
 
     let canonical_root = validate_worktree_root(worktree_root)?;
     let canonical_repo = validate_repo_path(repo_path, &canonical_root)?;
-    verify_repo_root(&canonical_repo, timeout)?;
-
     let candidate = canonical_root.join(worktree_id);
     verify_direct_child(&canonical_root, &candidate, worktree_id)?;
 
-    match fs::symlink_metadata(&candidate) {
+    with_lifecycle_workspace(&canonical_repo, &candidate, || {
+        create_worktree_locked(
+            &canonical_repo,
+            &canonical_root,
+            &candidate,
+            worktree_id,
+            branch_name,
+            base_ref,
+            timeout,
+        )
+    })
+}
+
+// Reserve the checkout before leasing the owning repo. All lifecycle callers
+// use this order, and the diff-cache mutex is never held while waiting.
+fn with_lifecycle_workspace<R>(repo: &Path, target: &Path, mutate: impl FnOnce() -> R) -> R {
+    with_checkpoint_restore_reservation(target, || with_workspace_lease(repo, mutate))
+}
+
+fn create_worktree_locked(
+    canonical_repo: &Path,
+    canonical_root: &Path,
+    candidate: &Path,
+    worktree_id: &str,
+    branch_name: &str,
+    base_ref: &str,
+    timeout: Duration,
+) -> Result<WorktreeInfo, WorktreeError> {
+    verify_repo_root(canonical_repo, timeout)?;
+
+    match fs::symlink_metadata(candidate) {
         Ok(meta) => {
             if is_reparse_or_symlink(&meta) {
                 return Err(WorktreeError::ForbiddenPath(
@@ -1551,7 +1580,7 @@ fn create_worktree_with_timeout(
     }
 
     // Verify base_ref resolves to a commit before attempting worktree creation.
-    let mut verify_cmd = git_command(&canonical_repo);
+    let mut verify_cmd = git_command(canonical_repo);
     verify_cmd.args([
         "rev-parse",
         "--verify",
@@ -1568,12 +1597,12 @@ fn create_worktree_with_timeout(
     // Phase 1: register the worktree without checking files out, with every content filter
     // visible from the owning repository disabled.
     let mut drivers = BTreeSet::new();
-    collect_filter_drivers(git_command(&canonical_repo), &mut drivers, timeout)?;
-    let mut add_cmd = git_command(&canonical_repo);
+    collect_filter_drivers(git_command(canonical_repo), &mut drivers, timeout)?;
+    let mut add_cmd = git_command(canonical_repo);
     neutralize_filter_drivers(&mut add_cmd, &drivers);
     add_cmd
         .args(["worktree", "add", "--no-checkout", "-b", branch_name, "--"])
-        .arg(path_for_git(&candidate))
+        .arg(path_for_git(candidate))
         .arg(base_ref);
     let add_out =
         run_git_bounded_with_timeout(add_cmd, MAX_COMMAND_STDOUT_BYTES, MAX_STDERR_BYTES, timeout)?;
@@ -1589,17 +1618,17 @@ fn create_worktree_with_timeout(
         });
     }
 
-    let post_meta = fs::symlink_metadata(&candidate)?;
+    let post_meta = fs::symlink_metadata(candidate)?;
     if is_reparse_or_symlink(&post_meta) || !post_meta.is_dir() {
         return Err(WorktreeError::ForbiddenPath(
             "created worktree path failed containment check".into(),
         ));
     }
-    let canonical_target = fs::canonicalize(&candidate)?;
-    verify_direct_child(&canonical_root, &canonical_target, worktree_id)?;
+    let canonical_target = fs::canonicalize(candidate)?;
+    verify_direct_child(canonical_root, &canonical_target, worktree_id)?;
 
     let wt_git_dir =
-        resolve_registered_worktree_git_dir(&canonical_repo, &canonical_target, timeout)?;
+        resolve_registered_worktree_git_dir(canonical_repo, &canonical_target, timeout)?;
 
     // Phase 2: config that only applies inside the new worktree (`includeIf "gitdir:..."`,
     // worktree config) is visible only now, so collect again in the worktree's own context
@@ -1653,7 +1682,7 @@ fn create_worktree_with_timeout(
         path: path_for_git(&canonical_target)
             .to_string_lossy()
             .into_owned(),
-        repo_path: path_for_git(&canonical_repo).to_string_lossy().into_owned(),
+        repo_path: path_for_git(canonical_repo).to_string_lossy().into_owned(),
         branch: branch_name.to_owned(),
         head_sha,
     })
@@ -1916,12 +1945,32 @@ fn remove_worktree_with_options_and_timeout(
     validate_worktree_id(worktree_id)?;
     let canonical_root = validate_worktree_root(worktree_root)?;
     let canonical_repo = validate_repo_path(repo_path, &canonical_root)?;
-    verify_repo_root(&canonical_repo, timeout)?;
-
     let candidate = canonical_root.join(worktree_id);
     verify_direct_child(&canonical_root, &candidate, worktree_id)?;
 
-    let sym_meta = match fs::symlink_metadata(&candidate) {
+    with_lifecycle_workspace(&canonical_repo, &candidate, || {
+        remove_worktree_locked(
+            &canonical_repo,
+            &canonical_root,
+            &candidate,
+            worktree_id,
+            force,
+            timeout,
+        )
+    })
+}
+
+fn remove_worktree_locked(
+    canonical_repo: &Path,
+    canonical_root: &Path,
+    candidate: &Path,
+    worktree_id: &str,
+    force: bool,
+    timeout: Duration,
+) -> Result<WorktreeRemoval, WorktreeError> {
+    verify_repo_root(canonical_repo, timeout)?;
+
+    let sym_meta = match fs::symlink_metadata(candidate) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(WorktreeError::NotFound(format!(
@@ -1941,8 +1990,8 @@ fn remove_worktree_with_options_and_timeout(
         ));
     }
 
-    let canonical_target = fs::canonicalize(&candidate)?;
-    verify_direct_child(&canonical_root, &canonical_target, worktree_id)?;
+    let canonical_target = fs::canonicalize(candidate)?;
+    verify_direct_child(canonical_root, &canonical_target, worktree_id)?;
     if canonical_target == canonical_repo {
         return Err(WorktreeError::ForbiddenPath(
             "refusing to remove primary repository".into(),
@@ -1969,7 +2018,7 @@ fn remove_worktree_with_options_and_timeout(
     // Confirm the target is actually registered as a linked worktree of `canonical_repo`
     // and resolve its authoritative metadata dir for the filter policy below.
     let wt_git_dir =
-        resolve_registered_worktree_git_dir(&canonical_repo, &canonical_target, timeout)?;
+        resolve_registered_worktree_git_dir(canonical_repo, &canonical_target, timeout)?;
 
     // Refuse fail-closed if ANY nested symlink or NTFS reparse point exists anywhere inside.
     verify_tree_no_reparse_bounded(
@@ -1987,13 +2036,13 @@ fn remove_worktree_with_options_and_timeout(
     // `worktree remove` runs `git status` inside the worktree to refuse dirty trees, which
     // may run clean filters: disable drivers from both the repo and the worktree context.
     let mut drivers = BTreeSet::new();
-    collect_filter_drivers(git_command(&canonical_repo), &mut drivers, timeout)?;
+    collect_filter_drivers(git_command(canonical_repo), &mut drivers, timeout)?;
     collect_filter_drivers(
         git_command_with_dirs(&wt_git_dir, &canonical_target),
         &mut drivers,
         timeout,
     )?;
-    let mut remove_cmd = git_command(&canonical_repo);
+    let mut remove_cmd = git_command(canonical_repo);
     neutralize_filter_drivers(&mut remove_cmd, &drivers);
     remove_cmd.args(["worktree", "remove"]);
     if force {
@@ -2022,14 +2071,14 @@ fn remove_worktree_with_options_and_timeout(
     }
 
     // Verify the worktree directory was completely removed; fail closed with Conflict on residuals.
-    verify_worktree_absent(&candidate, worktree_id)?;
+    verify_worktree_absent(candidate, worktree_id)?;
 
     Ok(WorktreeRemoval {
         id: worktree_id.to_owned(),
         path: path_for_git(&canonical_target)
             .to_string_lossy()
             .into_owned(),
-        repo_path: path_for_git(&canonical_repo).to_string_lossy().into_owned(),
+        repo_path: path_for_git(canonical_repo).to_string_lossy().into_owned(),
         removed: true,
     })
 }
@@ -2977,6 +3026,103 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    const LIFECYCLE_BLOCK_OBSERVATION: Duration = Duration::from_millis(500);
+    const LIFECYCLE_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn service_create_waits_for_the_owning_repository_lease() {
+        let fix = TempGitFixture::new("fw-wt-create-repo-lease");
+        let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+        let candidate = fix.worktree_root.join("wt_create_lease");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = with_workspace_lease(&fix.repo, || {
+            let worker = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                done_tx
+                    .send(service.create("wt_create_lease", "feat/create-lease", None, None))
+                    .unwrap();
+            });
+            started_rx.recv_timeout(LIFECYCLE_TEST_TIMEOUT).unwrap();
+            assert!(matches!(
+                done_rx.recv_timeout(LIFECYCLE_BLOCK_OBSERVATION),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(!candidate.exists());
+            worker
+        });
+        assert!(
+            done_rx
+                .recv_timeout(LIFECYCLE_TEST_TIMEOUT)
+                .unwrap()
+                .is_ok()
+        );
+        worker.join().unwrap();
+        assert!(candidate.join("README.md").is_file());
+    }
+
+    #[test]
+    fn service_remove_waits_for_overlapping_turn_start_reservation() {
+        use crate::workspace_lease::with_turn_start_reservation;
+
+        let fix = TempGitFixture::new("fw-wt-remove-target-reservation");
+        let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+        service
+            .create("wt_remove_lease", "feat/remove-lease", None, None)
+            .unwrap();
+        let candidate = fix.worktree_root.join("wt_remove_lease");
+        // The reservation's cwd may be a subdirectory, even one yet to be created.
+        let nested_cwd = candidate.join("future/subdir");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = with_turn_start_reservation(nested_cwd, || {
+            let worker = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                done_tx
+                    .send(service.remove("wt_remove_lease", false))
+                    .unwrap();
+            });
+            started_rx.recv_timeout(LIFECYCLE_TEST_TIMEOUT).unwrap();
+            assert!(matches!(
+                done_rx.recv_timeout(LIFECYCLE_BLOCK_OBSERVATION),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(candidate.join("README.md").is_file());
+            worker
+        });
+        assert!(
+            done_rx
+                .recv_timeout(LIFECYCLE_TEST_TIMEOUT)
+                .unwrap()
+                .unwrap()
+                .removed
+        );
+        worker.join().unwrap();
+        assert!(!candidate.exists());
+    }
+
+    #[test]
+    fn create_and_remove_leave_coordinator_available_after_errors() {
+        let fix = TempGitFixture::new("fw-wt-lifecycle-release-on-error");
+        let id = "wt_lifecycle_error";
+        let branch = "feat/lifecycle-error";
+        assert!(matches!(
+            create_worktree(&fix.repo, &fix.worktree_root, id, branch, "missing-ref"),
+            Err(WorktreeError::InvalidInput(_))
+        ));
+        create_worktree(&fix.repo, &fix.worktree_root, id, branch, "main").unwrap();
+        fs::write(fix.worktree_root.join(id).join("untracked.txt"), "keep").unwrap();
+        assert!(matches!(
+            remove_worktree(&fix.repo, &fix.worktree_root, id),
+            Err(WorktreeError::Conflict(_))
+        ));
+        assert!(
+            remove_worktree_with_options(&fix.repo, &fix.worktree_root, id, true)
+                .unwrap()
+                .removed
+        );
     }
 
     #[test]
