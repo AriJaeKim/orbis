@@ -22847,12 +22847,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     state.delegation.maxStreams = valid;
     savePass3State();
-    try {
-      localStorage.setItem("fw_orch_delegate_mode_v1", nextMode);
-      if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
-        window.__fwPromptRouting.delegateMode = nextMode;
-      }
-    } catch (_) {}
     renderDelegation();
     renderOverviewStatus();
     if (!silent) {
@@ -22865,9 +22859,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     state.delegation.agentCount = next;
     savePass3State();
     try {
-      localStorage.setItem("fw_orch_delegate_mode_v1", nextMode);
+      localStorage.setItem("fw_orch_delegate_agents_v1", String(next));
       if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
-        window.__fwPromptRouting.delegateMode = nextMode;
+        window.__fwPromptRouting.maxAgents = String(next);
       }
     } catch (_) {}
     renderDelegation();
@@ -35109,11 +35103,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 : ((r && typeof r.delegateMode === "string")
                   ? r.delegateMode
                   : (localStorage.getItem("fw_orch_delegate_mode_v1") || "full"));
-              const ma = (stateDel && (typeof stateDel.maxStreams === "string" || typeof stateDel.maxStreams === "number"))
-                ? String(stateDel.maxStreams)
+              const rawMa = (stateDel && (typeof stateDel.agentCount === "string" || typeof stateDel.agentCount === "number"))
+                ? String(stateDel.agentCount).trim().toLowerCase()
                 : ((r && (typeof r.maxAgents === "string" || typeof r.maxAgents === "number"))
-                  ? String(r.maxAgents)
-                  : (localStorage.getItem("fw_orch_delegate_agents_v1") || "unlimited"));
+                  ? String(r.maxAgents).trim().toLowerCase()
+                  : String(localStorage.getItem("fw_orch_delegate_agents_v1") || "unlimited").trim().toLowerCase());
+              const maNum = /^\d+$/.test(rawMa) ? parseInt(rawMa, 10) : NaN;
+              const ma = (rawMa === "auto" || rawMa === "unlimited")
+                ? rawMa
+                : (Number.isFinite(maNum) ? String(Math.max(1, Math.min(256, maNum))) : "unlimited");
               if (pm === "existing" && existingProj.trim()) {
                 extra.project = existingProj.trim();
                 extra.rag_auto_inject = true;

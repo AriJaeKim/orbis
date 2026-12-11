@@ -1510,6 +1510,11 @@ impl SessionService {
                 "prompt must be 1..=131072 bytes and non-blank".into(),
             ));
         }
+        if provider == AgentProvider::Agy && input.prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
+            return Err(ServiceError::InvalidInput(format!(
+                "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
+            )));
+        }
         if input.prompt.bytes().any(|b| b == 0) {
             return Err(ServiceError::InvalidInput(
                 "prompt must not contain NUL bytes".into(),
