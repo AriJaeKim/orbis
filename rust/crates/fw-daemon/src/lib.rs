@@ -46,6 +46,7 @@ pub mod model_catalog_routes;
 pub mod modular_choices;
 pub mod native_harness;
 mod pace;
+pub mod pairing_auth;
 pub mod phone_pwa;
 mod poll;
 pub mod pr_watch;
