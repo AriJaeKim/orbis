@@ -2912,6 +2912,7 @@ mod tests {
             path: DYNAMIC_RAG_POLICY_PATH,
             query: None,
             if_none_match: None,
+            if_modified_since: None,
             authorization: None,
             cookie: None,
             accept: None,

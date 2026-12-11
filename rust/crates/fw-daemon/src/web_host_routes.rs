@@ -167,7 +167,7 @@ pub const STEER_DELIVERY_ACTIVE_TURN: &str = "active_turn";
 pub const STEER_DELIVERY_NEXT_TURN: &str = "next_turn";
 const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
 const PROMPT_STDOUT_READ_CHUNK_BYTES: usize = 4096;
-const PROMPT_TRACE_SSE_HEARTBEAT: Duration = Duration::from_secs(15);
+const PROMPT_TRACE_SSE_HEARTBEAT: Duration = crate::http_guards::HEARTBEAT_INTERVAL;
 const PROMPT_TRACE_SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROMPT_TRACE_SSE_DURATION: Duration = Duration::from_secs(600);
 
@@ -1369,11 +1369,12 @@ impl PromptTraceStore {
                 let _ = stream.flush();
                 return;
             }
-            if last_send.elapsed() >= PROMPT_TRACE_SSE_HEARTBEAT {
-                if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                    return;
-                }
-                last_send = Instant::now();
+            if crate::http_guards::reserve_heartbeat(
+                &mut last_send,
+                Instant::now(),
+                Some(PROMPT_TRACE_SSE_HEARTBEAT),
+            ) && (stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err()) {
+                return;
             }
             let wait_for = PROMPT_TRACE_SSE_HEARTBEAT
                 .saturating_sub(last_send.elapsed())
@@ -6593,6 +6594,17 @@ pub fn respond_web_ui_asset(
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
 ) -> Response {
+    respond_web_ui_asset_conditional(rel_path, query, config, accept_encoding, if_none_match, None)
+}
+
+pub(crate) fn respond_web_ui_asset_conditional(
+    rel_path: &str,
+    query: Option<&str>,
+    config: Option<&WebHostConfig>,
+    accept_encoding: Option<&str>,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
+) -> Response {
     if query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
     }
@@ -6648,7 +6660,7 @@ pub fn respond_web_ui_asset(
         return error(403, "web_ui_asset_forbidden");
     }
 
-    let raw = match read_bounded_regular_file(
+    let (raw, metadata) = match read_bounded_regular_file(
         &candidate,
         cfg.max_web_ui_asset_bytes,
         "not_found",
@@ -6660,13 +6672,18 @@ pub fn respond_web_ui_asset(
         Err(resp) => return resp,
     };
     let tag = etag(&raw);
-    if if_none_match.is_some_and(|h| none_match(h, &tag)) {
+    let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
+    let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
+    if crate::http_guards::not_modified(&tag, modified, if_none_match, if_modified_since, chrono::Utc::now()) {
         let mut headers = vec![
             ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
             ("X-Content-Type-Options", "nosniff".into()),
             ("Connection", "close".into()),
             ("ETag", tag),
         ];
+        if let Some(date) = last_modified {
+            headers.push(("Last-Modified", date));
+        }
         if compressible {
             headers.push(("Vary", "Accept-Encoding".into()));
         }
@@ -6693,6 +6710,9 @@ pub fn respond_web_ui_asset(
         ("ETag", tag),
         ("Content-Length", body.len().to_string()),
     ];
+    if let Some(date) = last_modified {
+        headers.push(("Last-Modified", date));
+    }
     if compressible {
         headers.push(("Vary", "Accept-Encoding".into()));
     }
@@ -6739,7 +6759,7 @@ fn read_bounded_regular_file(
     forbidden_code: &'static str,
     read_failed_code: &'static str,
     too_large_code: &'static str,
-) -> Result<Vec<u8>, Response> {
+) -> Result<(Vec<u8>, fs::Metadata), Response> {
     if let Err(err) = validate_regular_file_path(path) {
         return Err(if err.kind() == io::ErrorKind::NotFound {
             error(404, not_found_code)
@@ -6749,7 +6769,7 @@ fn read_bounded_regular_file(
     }
     let mut open_opts = OpenOptions::new();
     open_opts.read(true);
-    let (file, _) = match regular(path, &mut open_opts) {
+    let (file, metadata) = match regular(path, &mut open_opts) {
         Ok(pair) => pair,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(error(404, not_found_code));
@@ -6767,7 +6787,7 @@ fn read_bounded_regular_file(
     if body.len() > max_bytes {
         return Err(error(503, too_large_code));
     }
-    Ok(body)
+    Ok((body, metadata))
 }
 
 /// Handle `GET /download/fleet-watch.apk` (or `HEAD`) with strict regular-file,
@@ -6809,7 +6829,7 @@ pub fn respond_apk_download_for_filename(
             }
         }
     };
-    let body = match read_bounded_regular_file(
+    let (body, _) = match read_bounded_regular_file(
         path,
         cfg.max_apk_bytes,
         "apk_not_found",
@@ -6861,7 +6881,7 @@ pub fn respond_apk_manifest(query: Option<&str>, config: Option<&WebHostConfig>)
         return error(404, "apk_manifest_not_found");
     };
     let manifest_path = parent.join(APK_MANIFEST_FILENAME);
-    let body = match read_bounded_regular_file(
+    let (body, _) = match read_bounded_regular_file(
         &manifest_path,
         MAX_APK_MANIFEST_BYTES,
         "apk_manifest_not_found",
@@ -15896,6 +15916,21 @@ mod tests {
             assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
             assert_eq!(resp.body, *expected_bytes);
             let tag = resp.header("ETag").expect("asset ETag").to_owned();
+
+            let modified = resp.header("Last-Modified").expect("asset mtime");
+            let since = format!("If-Modified-Since: {modified}\r\n");
+            for (headers, expected_status) in [
+                (since.clone(), 304),
+                (format!("{since}If-None-Match: \"stale\"\r\n"), 200),
+                (format!("{since}{since}"), 200),
+            ] {
+                let result = route_with_web_host(
+                    &http_get(&path, &headers), &snap, &cfg, None, fixed_now(),
+                );
+                assert_eq!(result.status, expected_status);
+                assert_eq!(result.header("Last-Modified"), Some(modified));
+                assert_eq!(result.body.is_empty(), expected_status == 304);
+            }
 
             // Matching If-None-Match returns 304 Not Modified with empty body.
             let resp_304 = route_with_web_host(

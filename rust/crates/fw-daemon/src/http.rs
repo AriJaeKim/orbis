@@ -133,7 +133,7 @@ use crate::{
         respond_api_prompt_with_all_stores, respond_apk_download,
         respond_apk_download_for_filename, respond_apk_manifest, respond_healthz,
         respond_hooks_toggle, respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
-        respond_thread_output, respond_web_ui_asset, respond_web_ui_index_with_token,
+        respond_thread_output, respond_web_ui_asset_conditional, respond_web_ui_index_with_token,
         respond_web_ui_spa_fallback_with_token,
     },
     worktrees::{
@@ -1870,24 +1870,7 @@ impl fmt::Debug for BearerToken {
     }
 }
 
-/// If-None-Match uses weak comparison (RFC 9110 13.1.2), so `W/"x"` matches `"x"`.
-/// Malformed members never match.
-pub(crate) fn none_match(header: &str, current: &str) -> bool {
-    let header = header.trim();
-    if header == "*" {
-        return true;
-    }
-    let current = current.strip_prefix("W/").unwrap_or(current);
-    header.split(',').any(|member| {
-        let tag = member.trim();
-        let tag = tag.strip_prefix("W/").unwrap_or(tag);
-        tag.len() >= 2
-            && tag.starts_with('"')
-            && tag.ends_with('"')
-            && !tag[1..tag.len() - 1].contains('"')
-            && tag == current
-    })
-}
+pub(crate) use crate::http_guards::none_match;
 
 fn hidden_key(key: &str) -> bool {
     secrets::is_forbidden_secret_field(key)
@@ -2344,6 +2327,7 @@ pub(crate) struct Head<'a> {
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
     pub(crate) if_none_match: Option<&'a str>,
+    pub(crate) if_modified_since: Option<&'a str>,
     pub(crate) authorization: Option<&'a str>,
     pub(crate) cookie: Option<&'a str>,
     pub(crate) accept: Option<Cow<'a, str>>,
@@ -2390,6 +2374,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     }
     let mut host = None;
     let mut if_none_match = None;
+    let mut if_modified_since = None;
     let mut authorization = None;
     let mut cookie = None;
     let mut accept: Option<Cow<'_, str>> = None;
@@ -2414,6 +2399,9 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             if host.replace(value).is_some() {
                 return Err(error(400, "duplicate_host"));
             }
+        } else if name.eq_ignore_ascii_case("if-modified-since") {
+            // Repeated dates are invalid. Keep an unparseable sentinel for all repeats.
+            if_modified_since = Some(if if_modified_since.is_some() { "" } else { value });
         } else if name.eq_ignore_ascii_case("if-none-match") {
             if if_none_match.replace(value).is_some() {
                 return Err(error(400, "duplicate_if_none_match"));
@@ -2481,6 +2469,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         path,
         query,
         if_none_match,
+        if_modified_since,
         authorization,
         cookie,
         accept,
@@ -2856,7 +2845,7 @@ fn map_worktree_error(err: WorktreeError) -> Response {
         WorktreeError::TimedOut(_) => error(504, "git_timeout"),
         WorktreeError::LimitExceeded(_) => error(502, "git_output_limit"),
         WorktreeError::GitFailed { .. } => error(502, "git_error"),
-        WorktreeError::Io(_) => error(500, "internal_error"),
+        WorktreeError::Io(_) => crate::http_guards::internal_error_response(),
     }
 }
 
@@ -3283,7 +3272,7 @@ fn map_hook_timer_error(err: HookTimerError) -> Response {
         HookTimerError::NotFound(_) => error(404, "not_found"),
         HookTimerError::CapacityExceeded => error(409, "hook_timer_limit_reached"),
         HookTimerError::Backlogged => error(429, "hook_timer_run_backlog_full"),
-        HookTimerError::Io(_) => error(500, "internal_error"),
+        HookTimerError::Io(_) => crate::http_guards::internal_error_response(),
     }
 }
 
@@ -3451,7 +3440,7 @@ fn map_schedule_error(err: ScheduleError) -> Response {
         ScheduleError::NotFound(_) => error(404, "not_found"),
         ScheduleError::CapacityExceeded => error(409, "schedule_limit_reached"),
         ScheduleError::Backlogged => error(429, "schedule_run_backlog_full"),
-        ScheduleError::Io(_) => error(500, "internal_error"),
+        ScheduleError::Io(_) => crate::http_guards::internal_error_response(),
     }
 }
 
@@ -3653,7 +3642,7 @@ fn map_service_error(err: ServiceError) -> Response {
             error(503, "runner_at_capacity")
         }
         ServiceError::Runner(_) => error(502, "runner_error"),
-        ServiceError::Internal(_) => error(500, "internal_error"),
+        ServiceError::Internal(_) => crate::http_guards::internal_error_response(),
         ServiceError::Unavailable(code) => error(503, code),
     }
 }
@@ -5331,12 +5320,13 @@ fn respond_preflighted(
         );
     }
     if let Resource::WebUiAsset(asset_rel) = res {
-        return respond_web_ui_asset(
+        return respond_web_ui_asset_conditional(
             asset_rel,
             head.query,
             web_host,
             head.accept_encoding.as_deref(),
             head.if_none_match,
+            head.if_modified_since,
         );
     }
     if res == Resource::ApkDownload {
@@ -7220,6 +7210,22 @@ mod tests {
         );
         assert_eq!(response.status, 304);
         assert!(response.body.is_empty());
+    }
+
+    #[test]
+    fn http_guards_internal_errors_discard_diagnostics() {
+        let diagnostic = "failed reading C:\\private\\keys\nstack at /srv/private/main.rs:12";
+        for response in [
+            map_service_error(ServiceError::Internal(diagnostic.into())),
+            map_hook_timer_error(HookTimerError::Io(diagnostic.into())),
+            map_schedule_error(ScheduleError::Io(diagnostic.into())),
+        ] {
+            assert_eq!(response.status, 500);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap(),
+                json!({"schema_version": SCHEMA_VERSION, "error": {"code": "internal_error"}})
+            );
+        }
     }
 
     #[test]
