@@ -17,10 +17,6 @@
 
 use std::sync::mpsc;
 use crate::{
-    html_render_safety::{
-        MIME_GIF, MIME_JPEG, MIME_PDF, MIME_PNG, MIME_SQLITE, MIME_SVG, MIME_WEBP, MIME_ZIP,
-        file_header_mime_type, image_mime_from_bytes,
-    },
     auto_policy::{
         AutoPolicy, AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN,
     },
@@ -43,8 +39,10 @@ use crate::{
         RAG_TRACE_EVENT_KIND, RagRouteInput, RagTraceRecord, truncate_utf8_bytes,
     },
     harness_api::HarnessService,
-    queued_run_order::{Lane, QueuedRun, queued_runs_in_delivery_order},
-    wake_inbox::{KIND_DELEGATE_COMPLETION, WakeInbox},
+    html_render_safety::{
+        MIME_GIF, MIME_JPEG, MIME_PDF, MIME_PNG, MIME_SQLITE, MIME_SVG, MIME_WEBP, MIME_ZIP,
+        file_header_mime_type, image_mime_from_bytes,
+    },
     http::{
         BearerToken, Response, RuntimeEnvironment, SCHEMA_VERSION, Snapshot, error,
         error_with_retry_after, etag, json_response, none_match,
@@ -58,6 +56,7 @@ use crate::{
         NativeHarnessRunner, NativeProviderTarget, SecretValue,
     },
     provider_eval::ProviderEvalStore,
+    queued_run_order::{Lane, QueuedRun, queued_runs_in_delivery_order},
     storage::{
         atomic, ensure_dir_no_reparse, invalid, is_reparse_or_symlink, nonce,
         read as storage_read, regular, regular_exists_no_follow, verify_dir_no_reparse,
@@ -69,6 +68,7 @@ use crate::{
         validate_model,
     },
     toggles::{ToggleState, ToggleStore},
+    wake_inbox::{KIND_DELEGATE_COMPLETION, KIND_DELEGATE_COMPLETION_BATCH, WakeInbox},
 };
 use chrono::{DateTime, Utc};
 use fw_core::{
@@ -1600,7 +1600,10 @@ impl PromptSteerQueue {
                 ordinal: position as u64,
                 queue_position: None,
                 requested_at_ms: requested_at_ms(&wake.emitted_at),
-                lane: if wake.kind == KIND_DELEGATE_COMPLETION {
+                lane: if matches!(
+                    wake.kind.as_str(),
+                    KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
+                ) {
                     Lane::DelegatedCompletion
                 } else {
                     Lane::Wake
@@ -9556,7 +9559,12 @@ pub fn respond_prompt_steer(
                 Err((status, code)) => return error(status, code),
             };
             let reject_when_idle = req.when_idle == IdleDispatchMode::RejectWhenIdle;
-            if reject_when_idle && req.thread_id.is_none() && req.prompt_id.is_some() {
+            if reject_when_idle
+                && req
+                    .thread_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+            {
                 return error(400, "thread_id_required_for_when_idle");
             }
             let enqueue = |target_active| {
@@ -14680,6 +14688,30 @@ mod tests {
         assert!(bounded.detail.chars().count() <= MAX_TRACE_DETAIL_CHARS);
         assert!(!bounded.detail.contains("sk-ant-"));
         assert!(bounded.detail.contains("<redacted>"));
+    }
+
+    #[test]
+    fn prompt_steer_reject_when_idle_requires_an_explicit_thread_id() {
+        let cfg = WebHostConfig::new();
+        for body in [
+            json!({"id": "prompt_123", "message": "Follow up", "whenIdle": "reject"}),
+            json!({"prompt_id": "prompt_123", "message": "Follow up", "whenIdle": "reject"}),
+            json!({"id": "prompt_123", "thread_id": " ", "message": "Follow up", "whenIdle": "reject"}),
+        ] {
+            let reply = respond_prompt_steer(
+                "POST",
+                None,
+                body.to_string().as_bytes(),
+                Some(&cfg),
+                Utc::now(),
+            );
+            assert_eq!(reply.status, 400);
+            assert_eq!(
+                parse_json_body(&reply)["error"]["code"],
+                "thread_id_required_for_when_idle"
+            );
+        }
+        assert!(cfg.prompt_steer_queue.list("prompt_123").is_empty());
     }
 
     #[test]
