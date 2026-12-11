@@ -69,7 +69,7 @@ const GIT_READ_CHUNK_BYTES: usize = 4 * 1024;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const BLOCKED_DIRS: &[&str] = &[
+pub(crate) const BLOCKED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
     "target",
@@ -248,14 +248,14 @@ struct TreeEntry {
     size: Option<u64>,
 }
 
-fn is_windows_device_name(seg: &str) -> bool {
+pub(crate) fn is_windows_device_name(seg: &str) -> bool {
     let trimmed = seg.trim_end_matches(['.', ' ']);
     let stem = trimmed.split('.').next().unwrap_or(trimmed);
     let low = stem.to_ascii_lowercase();
     WINDOWS_RESERVED_DEVICES.iter().any(|d| *d == low)
 }
 
-fn is_blocked_file(name: &str) -> bool {
+pub(crate) fn is_blocked_file(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     if low == ".env"
         || low.starts_with(".env.")

@@ -1,0 +1,367 @@
+//! Bounded local personal-file retrieval using the current Dynamic RAG policy.
+#![forbid(unsafe_code)]
+
+use crate::{
+    dynamic_rag::{
+        MAX_SNIPPET_BYTES_PER_HIT, RagHitItem, RagPolicyConfig, RagPolicyError,
+        extract_query_terms, truncate_utf8_bytes,
+    },
+    html_render_safety::{MIME_SVG, file_header_mime_type},
+    storage::{is_reparse_or_symlink, read, verify_dir_no_reparse},
+    workspace_routes::{BLOCKED_DIRS, is_blocked_file, is_windows_device_name},
+};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    env, fs, io,
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const MAX_PATHS_PER_LIST: usize = 64;
+const MAX_FILE_BYTES: usize = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCAN_ENTRIES: usize = 4096;
+const EXCLUDED_COMPONENTS: &[&str] = &[
+    "appdata",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "$recycle.bin",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".fleet-watch",
+    ".codex",
+    ".claude",
+    ".gemini",
+];
+
+// A slow filesystem call can outlive the request deadline. Allow one scanner at a time.
+static SCAN: Mutex<()> = Mutex::new(());
+
+pub(crate) fn default_roots() -> Vec<String> {
+    let profiles = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    let Some(profile) = profiles
+        .into_iter()
+        .filter_map(env::var_os)
+        .find_map(|value| {
+            let path = PathBuf::from(value);
+            valid_path(path.to_str()?).then_some(path)
+        })
+    else {
+        return Vec::new();
+    };
+    ["Documents", "Desktop", "Downloads"]
+        .into_iter()
+        .filter_map(|name| profile.join(name).into_os_string().into_string().ok())
+        .collect()
+}
+
+pub(crate) fn validate_paths(roots: &[String], excluded: &[String]) -> Result<(), RagPolicyError> {
+    for list in [roots, excluded] {
+        if list.len() > MAX_PATHS_PER_LIST {
+            return Err(RagPolicyError::InvalidInput("too_many_pc_paths"));
+        }
+        if !list.iter().all(|value| valid_path(value)) {
+            return Err(RagPolicyError::InvalidInput("invalid_pc_path"));
+        }
+    }
+    Ok(())
+}
+
+fn valid_path(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        && !value.chars().any(char::is_control)
+        && path.components().all(|component| match component {
+            Component::ParentDir => false,
+            #[cfg(windows)]
+            Component::Prefix(prefix) => matches!(prefix.kind(), std::path::Prefix::Disk(_)),
+            #[cfg(windows)]
+            Component::Normal(name) => name
+                .to_str()
+                .is_some_and(|name| !name.contains([':', '*', '?', '<', '>', '|', '"'])),
+            _ => true,
+        })
+}
+
+// Component boundaries keep an exclusion for "private" from affecting "private-notes".
+fn path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| {
+            #[cfg(windows)]
+            if let Component::Prefix(prefix) = part
+                && let std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) =
+                    prefix.kind()
+            {
+                return char::from(letter.to_ascii_lowercase()).to_string();
+            }
+            #[cfg(windows)]
+            if matches!(part, Component::RootDir) {
+                return String::from("\\");
+            }
+            let value = part.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                value.trim_end_matches([' ', '.']).to_lowercase()
+            } else {
+                value.into_owned()
+            }
+        })
+        .collect()
+}
+
+fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
+    #[cfg(unix)]
+    if [
+        "/etc", "/proc", "/sys", "/dev", "/run", "/System", "/Library",
+    ]
+    .iter()
+    .any(|root| path.starts_with(root))
+    {
+        return true;
+    }
+    path.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let Some(name) = name.to_str() else {
+            return true;
+        };
+        let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
+        EXCLUDED_COMPONENTS.contains(&name.as_str())
+            || BLOCKED_DIRS.contains(&name.as_str())
+            || is_blocked_file(&name)
+            || (cfg!(windows) && is_windows_device_name(&name))
+    }) || (!excluded.is_empty() && {
+        let key = path_key(path);
+        excluded.iter().any(|rule| key.starts_with(rule))
+    })
+}
+
+fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
+    let mut keys = Vec::new();
+    for value in paths {
+        let path = Path::new(value);
+        keys.push(path_key(path));
+        // Include the filesystem's canonical spelling, such as an existing Windows short name.
+        match path.canonicalize() {
+            Ok(canonical) => keys.push(path_key(&canonical)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(keys)
+}
+
+fn text_file(path: &Path, remaining_bytes: &mut usize) -> Option<String> {
+    let limit = MAX_FILE_BYTES.min(*remaining_bytes);
+    let raw = match read(path, limit) {
+        Ok(raw) => raw,
+        Err(_) => {
+            // An oversized or growing file may have used the full bounded read.
+            *remaining_bytes = remaining_bytes.saturating_sub(limit + 1);
+            return None;
+        }
+    };
+    *remaining_bytes -= raw.len();
+    if raw.contains(&0)
+        || file_header_mime_type(&raw)
+            .is_some_and(|mime| !mime.starts_with("text/") && mime != MIME_SVG)
+    {
+        return None;
+    }
+    String::from_utf8(raw).ok()
+}
+
+pub(crate) fn search(
+    policy: &RagPolicyConfig,
+    query: &str,
+    max_hits: usize,
+    timeout: Duration,
+) -> Option<Vec<RagHitItem>> {
+    let start = Instant::now();
+    let terms = extract_query_terms(query);
+    if terms.is_empty() || timeout.is_zero() {
+        return None;
+    }
+    let _guard = SCAN.try_lock().ok()?;
+    let excluded = exclusion_keys(&policy.excluded_paths).ok()?;
+    let mut dirs = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    for value in &policy.pc_roots {
+        let path = Path::new(value);
+        if start.elapsed() >= timeout {
+            break;
+        }
+        if !blocked(path, &excluded)
+            && verify_dir_no_reparse(path).is_ok()
+            && let Ok(root) = path.canonicalize()
+            && !blocked(&root, &excluded)
+            && visited.insert(path_key(&root))
+        {
+            dirs.push_back((root.clone(), root));
+        }
+    }
+    let mut scanned = false;
+    let mut hits = Vec::<RagHitItem>::new();
+    let mut remaining_entries = MAX_SCAN_ENTRIES;
+    let mut remaining_bytes = MAX_SCAN_BYTES;
+    'scan: while let Some((dir, root)) = dirs.pop_front() {
+        if start.elapsed() >= timeout {
+            break;
+        }
+        if verify_dir_no_reparse(&dir).is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        scanned = true;
+        for entry in entries {
+            if remaining_entries == 0 || remaining_bytes == 0 || start.elapsed() >= timeout {
+                break 'scan;
+            }
+            remaining_entries -= 1;
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if blocked(&path, &excluded) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
+            if meta.is_dir() && visited.insert(path_key(&path)) {
+                dirs.push_back((path, root.clone()));
+                continue;
+            }
+            if !meta.is_file() || meta.len() > MAX_FILE_BYTES as u64 {
+                continue;
+            }
+            let Some(text) = text_file(&path, &mut remaining_bytes) else {
+                continue;
+            };
+            let Some(hit) = best_line(&text, &terms, &root, &path) else {
+                continue;
+            };
+            hits.push(hit);
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.path_or_id.cmp(&b.path_or_id))
+            });
+            hits.truncate(max_hits);
+        }
+    }
+    scanned.then_some(hits)
+}
+
+fn best_line(text: &str, terms: &[String], root: &Path, path: &Path) -> Option<RagHitItem> {
+    let (line, matches) = text
+        .lines()
+        .map(|line| {
+            let folded = line.to_lowercase();
+            (
+                line,
+                terms
+                    .iter()
+                    .filter(|term| folded.contains(term.as_str()))
+                    .count(),
+            )
+        })
+        .max_by_key(|(_, matches)| *matches)?;
+    if matches == 0 {
+        return None;
+    }
+    Some(RagHitItem {
+        source: "personal_files".into(),
+        path_or_id: path.strip_prefix(root).ok()?.to_str()?.to_owned(),
+        kind: "document".into(),
+        score: matches as f64,
+        snippet: truncate_utf8_bytes(line.trim(), MAX_SNIPPET_BYTES_PER_HIT).to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamic_rag::{DynamicRagStage, RagRouteInput};
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn live_stage_filters_personal_files_and_reads_only_when_enabled() {
+        // The Windows OS temp directory is below AppData, which is intentionally excluded.
+        let fixture = Fixture(env::current_dir().unwrap().join(format!(
+            ".personal-rag-test-{}",
+            crate::storage::nonce().unwrap()
+        )));
+        fs::create_dir(&fixture.0).unwrap();
+        let root = &fixture.0;
+        let included = "quartzguide eligible text";
+        let hidden = "quartzguide excluded text";
+        fs::write(root.join("notes.md"), included).unwrap();
+        for name in [
+            ".env",
+            ".ENV.production",
+            "cert.PEM",
+            "server.key",
+            "cert.p12",
+            "cert.pfx",
+            "id_rsa.pub",
+            "id_ed25519-old",
+        ] {
+            fs::write(root.join(name), hidden).unwrap();
+        }
+        for name in EXCLUDED_COMPONENTS
+            .iter()
+            .chain(BLOCKED_DIRS)
+            .copied()
+            .chain(["private"])
+        {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("notes.md"), hidden).unwrap();
+        }
+        fs::create_dir(root.join("private-notes")).unwrap();
+        fs::write(root.join("private-notes/notes.md"), included).unwrap();
+        fs::write(root.join("image.txt"), b"GIF89aquartzguide").unwrap();
+        fs::write(root.join("sample.txt"), b"quartzguide\0data").unwrap();
+        let oversized = format!("{hidden}{}", "x".repeat(MAX_FILE_BYTES));
+        fs::write(root.join("oversized.md"), oversized).unwrap();
+
+        let mut policy = RagPolicyConfig {
+            pc_roots: [root, &root.join("Windows"), &root.join("private")]
+                .map(|p| p.to_str().unwrap().to_owned())
+                .to_vec(),
+            excluded_paths: vec![root.join("private").to_str().unwrap().to_owned()],
+            ..RagPolicyConfig::default()
+        };
+        let prompt = "recall quartzguide";
+        let input = RagRouteInput::for_prompt(prompt);
+        let disabled = DynamicRagStage::with_static_policy(policy.clone(), None);
+        assert_eq!(disabled.execute(&input, prompt).prompt, prompt);
+        policy.pc_indexing_enabled = true;
+        let enabled = DynamicRagStage::with_static_policy(policy, None);
+        let result = enabled.execute(&input, prompt);
+        assert_eq!(result.trace.rag_status, "ok");
+        assert_eq!(result.trace.rag_hits, 2);
+        assert!(result.prompt.contains(included));
+        assert!(result.prompt.contains("private-notes"));
+        assert!(!result.prompt.contains(hidden));
+        assert!(!result.prompt.contains("GIF89a"));
+    }
+}

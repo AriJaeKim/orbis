@@ -17184,6 +17184,38 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </details>
 
+          <details class="panel" id="fwPersonalRag">
+            <summary class="panel-head">Personal RAG</summary>
+            <form class="panel-body" id="fwPersonalRagForm">
+              <label><input type="checkbox" id="fwPersonalRagEnabled" disabled> Enable personal file retrieval</label>
+              <p>Search eligible local text files when you send a prompt. Matching excerpts can be included in requests to your selected model.</p>
+              <label for="fwPersonalRagRoots">Search roots (one absolute path per line)</label>
+              <textarea class="settings-input mono" id="fwPersonalRagRoots" rows="4" style="display:block;width:100%;box-sizing:border-box" disabled></textarea>
+              <label for="fwPersonalRagExcluded">Excluded files or folders (one absolute path per line)</label>
+              <textarea class="settings-input mono" id="fwPersonalRagExcluded" rows="4" style="display:block;width:100%;box-sizing:border-box" disabled></textarea>
+              <p>Search skips protected system folders, common secret files, binary files, and links. Each search has a time and file limit.</p>
+              <div class="fw-wave-action-row">
+                <button class="keycap-btn is-accent" id="fwPersonalRagSave" type="submit" disabled>Save personal RAG settings</button>
+                <button class="keycap-btn" id="fwPersonalRagLoad" type="button">Reload settings</button>
+                <span id="fwPersonalRagStatus" class="fw-wave-status" role="status"></span>
+              </div>
+            </form>
+          </details>
+
+          <details class="panel" id="fwStandingGrants">
+            <summary class="panel-head">Standing Grants <span class="tag mono" id="fwStandingGrantsBadge">Unknown</span></summary>
+            <form class="panel-body" id="fwStandingGrantsForm">
+              <label for="fwStandingGrantsContent">Standing grants (Markdown)</label>
+              <textarea class="settings-input mono" id="fwStandingGrantsContent" rows="10" style="display:block;width:100%;box-sizing:border-box" disabled></textarea>
+              <div class="fw-wave-action-row">
+                <button class="keycap-btn is-accent" id="fwStandingGrantsSave" type="submit" disabled>Save grants</button>
+                <button class="keycap-btn" id="fwStandingGrantsReset" type="button" disabled>Reset to template</button>
+                <button class="keycap-btn" id="fwStandingGrantsLoad" type="button">Reload grants</button>
+                <span id="fwStandingGrantsStatus" class="fw-wave-status" role="status"></span>
+              </div>
+            </form>
+          </details>
+
           <div class="panel" id="fleetRagPanel" data-min-id="fleet-rag-server">
             <div class="panel-head">
               <div class="panel-title"><span class="led ok"></span><span>Rag Server</span></div>
@@ -73758,6 +73790,147 @@ html, body {
     engRagApplyBtn.addEventListener("click", () => applyRagEngine(engRagSelect && engRagSelect.value, engRagCustomUrl && engRagCustomUrl.value));
   }
   if (ragRefreshBtn) ragRefreshBtn.addEventListener("click", loadRagEngine);
+
+  function putSettings(path, data) {
+    return apiJson(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    });
+  }
+
+  function bindPersonalRagSettings() {
+    const panel = document.getElementById("fwPersonalRag");
+    if (!panel) return;
+    const form = document.getElementById("fwPersonalRagForm");
+    const enabled = document.getElementById("fwPersonalRagEnabled");
+    const roots = document.getElementById("fwPersonalRagRoots");
+    const excluded = document.getElementById("fwPersonalRagExcluded");
+    const save = document.getElementById("fwPersonalRagSave");
+    const reload = document.getElementById("fwPersonalRagLoad");
+    const status = document.getElementById("fwPersonalRagStatus");
+    const path = "/v1/rag/policy";
+    let policy = null;
+    let busy = false;
+    const setBusy = (value) => {
+      busy = value;
+      reload.disabled = busy;
+      enabled.disabled = roots.disabled = excluded.disabled = save.disabled = busy || !policy;
+    };
+    async function load() {
+      if (busy) return;
+      setBusy(true);
+      const res = await apiJsonLive(path);
+      if (res.ok && res.data && res.data.policy) {
+        policy = res.data.policy;
+        enabled.checked = policy.pc_indexing_enabled === true;
+        roots.value = (policy.pc_roots || []).join("\n");
+        excluded.value = (policy.excluded_paths || []).join("\n");
+        setStatus(status, "", "");
+      } else {
+        policy = null;
+        roots.value = excluded.value = "";
+        enabled.checked = false;
+        setStatus(status, "Personal RAG settings are unavailable.", "is-err");
+      }
+      setBusy(false);
+    }
+    reload.addEventListener("click", load);
+    panel.addEventListener("toggle", () => { if (panel.open && !policy) load(); });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (busy || !policy) return;
+      const lines = (value) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const update = {
+        ...policy,
+        pc_indexing_enabled: enabled.checked,
+        pc_roots: lines(roots.value),
+        excluded_paths: lines(excluded.value)
+      };
+      delete update.updated_at_ms;
+      setBusy(true);
+      const res = await putSettings(path, update);
+      if (res.ok && res.data && res.data.policy) {
+        policy = res.data.policy;
+        setStatus(status, "Personal RAG settings saved.", "is-ok");
+      } else {
+        setStatus(status, res.status === 400
+          ? "Check the absolute paths and shorten long lists before saving."
+          : "Could not confirm the save. Reload to check the saved policy.", "is-err");
+      }
+      setBusy(false);
+    });
+  }
+
+  function bindStandingGrants() {
+    const panel = document.getElementById("fwStandingGrants");
+    if (!panel) return;
+    const form = document.getElementById("fwStandingGrantsForm");
+    const content = document.getElementById("fwStandingGrantsContent");
+    const badge = document.getElementById("fwStandingGrantsBadge");
+    const status = document.getElementById("fwStandingGrantsStatus");
+    const save = document.getElementById("fwStandingGrantsSave");
+    const reset = document.getElementById("fwStandingGrantsReset");
+    const reload = document.getElementById("fwStandingGrantsLoad");
+    const path = "/v1/grants";
+    const template = "# Standing Grants\n\nRecord actions you explicitly authorize here.\n";
+    const labels = { verified: "Verified", uninitialized: "Uninitialized", tampered: "Tampered" };
+    let savedState = null;
+    let dirty = false;
+    let busy = false;
+    function sync() {
+      badge.textContent = labels[savedState] || "Unknown";
+      badge.className = "tag mono" + (savedState === "verified" ? " ok" : savedState === "tampered" ? " amber" : "");
+      content.disabled = reset.disabled = busy || !savedState;
+      save.disabled = busy || !savedState || !dirty;
+      reload.disabled = busy;
+    }
+    function apply(data) {
+      savedState = data && Object.hasOwn(labels, data.status) ? data.status : null;
+      content.value = data && typeof data.content === "string" ? data.content : "";
+      dirty = savedState === "uninitialized";
+      setStatus(status, savedState === "tampered"
+        ? "Stored grants failed verification. Enter replacement grants or start from the template."
+        : savedState ? "" : "Standing grants are unavailable.", savedState === "verified" ? "" : "is-warn");
+    }
+    async function load() {
+      if (busy) return;
+      busy = true;
+      sync();
+      const res = await apiJsonLive(path);
+      apply(res.ok ? res.data : null);
+      busy = false;
+      sync();
+    }
+    reload.addEventListener("click", load);
+    panel.addEventListener("toggle", () => { if (panel.open && !savedState) load(); });
+    content.addEventListener("input", () => { dirty = true; sync(); });
+    reset.addEventListener("click", () => {
+      content.value = template;
+      dirty = true;
+      setStatus(status, "Template loaded. Save to apply it.", "");
+      sync();
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (busy || !savedState || !dirty) return;
+      busy = true;
+      sync();
+      const res = await putSettings(path, { content: content.value });
+      if (res.ok) {
+        apply(res.data);
+        if (savedState === "verified") setStatus(status, "Grants saved and verified.", "is-ok");
+      } else {
+        setStatus(status, res.status === 413
+          ? "Grants exceed the 64 KiB limit." : "Could not confirm the save. Reload to check verification.", "is-err");
+      }
+      busy = false;
+      sync();
+    });
+  }
+
+  bindPersonalRagSettings();
+  bindStandingGrants();
 
   // Curated Improvement Loops (6) & 24/7 Autopilot Loops (6) — Full In-App Editable
   const LOOP_OVERRIDES_STORAGE_KEY = "fw_loop_overrides_v1";
