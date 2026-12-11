@@ -4679,13 +4679,17 @@ mod tests {
         );
 
         // 2. Write phase enforces one absolute deadline and shrinks timeout per syscall.
+        // Use a wide enough deadline window so virtualized CI timer jitter cannot expire
+        // the entire phase during the first simulated op while still guaranteeing timeout.
+        const PHASE_TEST_OP_DELAY: Duration = Duration::from_millis(20);
+        const PHASE_TEST_DEADLINE: Duration = Duration::from_millis(200);
         let mut slow_writer = MemoryStream::new(Vec::new());
-        slow_writer.per_op_delay = Duration::from_millis(20);
+        slow_writer.per_op_delay = PHASE_TEST_OP_DELAY;
         slow_writer.max_chunk = 1;
         let write_err = write_all_with_deadline(
             &mut slow_writer,
-            b"0123456789abcdef",
-            Instant::now() + Duration::from_millis(65),
+            b"0123456789abcdef0123456789abcdef",
+            Instant::now() + PHASE_TEST_DEADLINE,
             None,
         )
         .expect_err("slow write exceeding absolute deadline must fail");
@@ -4705,14 +4709,14 @@ mod tests {
         );
 
         // 3. Read phase enforces one absolute deadline and shrinks timeout per syscall.
-        let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n01234567890123456789".to_vec();
+        let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec();
         let mut slow_reader = MemoryStream::new(payload);
-        slow_reader.per_op_delay = Duration::from_millis(20);
-        slow_reader.max_chunk = 4;
+        slow_reader.per_op_delay = PHASE_TEST_OP_DELAY;
+        slow_reader.max_chunk = 2;
         let read_err = read_http_response(
             &mut slow_reader,
             MAX_RESPONSE_BYTES,
-            Instant::now() + Duration::from_millis(65),
+            Instant::now() + PHASE_TEST_DEADLINE,
             None,
         )
         .expect_err("slow read exceeding absolute deadline must fail");

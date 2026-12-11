@@ -5820,20 +5820,12 @@ impl LoopbackServer {
                     if head.method == "HEAD" {
                         response.body.clear();
                     }
-                    if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
-                        let _ = stream.write_all(&response.to_bytes());
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(std::net::Shutdown::Write);
-                    }
+                    reject_from_head(&mut stream, &response);
                     return Ok(true);
                 }
             },
             Err(response) => {
-                if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
-                    let _ = stream.write_all(&response.to_bytes());
-                    let _ = stream.flush();
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
-                }
+                reject_from_head(&mut stream, &response);
                 return Ok(true);
             }
         };
@@ -6099,6 +6091,7 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
     {
         return;
     }
+    let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     if stream.set_nonblocking(true).is_err() {
         return;
@@ -12909,5 +12902,42 @@ mod tests {
             now,
         );
         assert_eq!(missing.status, 404);
+    }
+
+    #[test]
+    fn loopback_server_preflight_rejection_with_post_body_drains_without_reset() {
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let addr = server.local_addr().unwrap();
+        let payload = format!(r#"{{"name":"{}","prompt":"x"}}"#, "a".repeat(8192));
+        let req = format!(
+            "POST /v1/schedules HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).unwrap();
+            String::from_utf8(resp).unwrap()
+        });
+        let (s, p) = (status(), providers());
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !server.serve_one(&snap).unwrap() {
+            assert!(Instant::now() < deadline, "server did not accept client");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let text = client.join().unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 401 "),
+            "expected clean 401 response without reset: {text}"
+        );
+        assert!(text.contains("\"unauthorized\""), "{text}");
     }
 }
