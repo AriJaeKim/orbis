@@ -9,6 +9,7 @@ pub mod pace_status;
 pub mod queue_status;
 pub mod rag_search;
 mod schedule_tools;
+pub mod secret_tools;
 pub mod team_gate;
 mod thread_tools;
 pub mod usage_history;
@@ -171,6 +172,7 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
         usage_history::descriptor(),
         pace_status::descriptor(),
         rag_search::descriptor(),
+        secret_tools::descriptor(),
     ];
     if team_gate::mcp_tool_enabled(skill_dir) {
         tools.push(team_gate::descriptor());
@@ -197,6 +199,7 @@ pub fn call_tool(
         "queue_status" => queue_status::handle_call(queue_file, args, now),
         "usage_history" => usage_history::handle_call(skill_dir, args, now),
         "rag_search" => rag_search::handle_call(skill_dir, args),
+        "request_secret" => secret_tools::handle_call(skill_dir, args),
         "team_gate" => team_gate::handle_call(skill_dir, args, now),
         tool if delegate_tools::is_delegate_tool(tool) => {
             delegate_tools::handle_call(tool, args, skill_dir)
