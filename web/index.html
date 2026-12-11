@@ -15119,6 +15119,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   overflow: hidden;
 }
 .fw-thread-actions-buttons { display: grid; gap: 3px; }
+.fw-thread-actions-buttons textarea,
 .fw-thread-actions-buttons input,
 .fw-thread-actions-buttons button {
   min-height: 34px;
@@ -15133,6 +15134,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
 }
+.fw-thread-actions-buttons textarea,
 .fw-thread-actions-buttons input {
   border-color: var(--line-strong, rgba(255, 255, 255, 0.16));
   background: color-mix(in srgb, var(--surface-2, #192433) 86%, transparent);
@@ -66061,7 +66063,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     async function run(action) {
       if (threadActionBusy) return;
       threadActionBusy = true;
-      const controls = sheet.querySelectorAll("button, input");
+      const controls = sheet.querySelectorAll("button, input, textarea");
       controls.forEach((el) => { el.disabled = true; });
       error.hidden = true;
       try {
@@ -66075,7 +66077,31 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
     }
 
-    if (step === "rename") {
+    if (step === "import") {
+      heading.textContent = "Import Handoff";
+      const input = document.createElement("textarea");
+      input.rows = 5;
+      input.style.cssText = "width:100%;box-sizing:border-box;resize:vertical";
+      input.placeholder = "Paste a handoff packet to start a new thread";
+      input.setAttribute("aria-label", "Handoff JSON");
+      input.spellcheck = false;
+      buttons.appendChild(input);
+      button("Start new thread", () => run(async () => {
+        const body = input.value.trim();
+        if (!body || new TextEncoder().encode(body).length > 64000) throw new Error("Paste a packet of up to 64 KB.");
+        const response = await fetch("/v1/threads/import-handoff", {
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body
+        });
+        if (!response.ok) throw new Error("Could not import this packet. Check its format and size.");
+        const { thread } = await response.json();
+        allThreads = withMainConsole([{ ...thread, persisted: true, source: "Native" }, ...allThreads]);
+        window.__fwAllThreads = allThreads;
+        await loadThread(thread.id);
+        if (typeof window.showToast === "function") window.showToast("Handoff imported into a new thread");
+      }));
+      button("Cancel", () => showThreadActionStep(item, "actions"));
+      input.focus();
+    } else if (step === "rename") {
       const input = document.createElement("input");
       input.type = "text";
       input.value = item.title;
@@ -66110,6 +66136,20 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         button(item.starred ? "Unstar" : "Star", () => run(() => updateThreadAction(item.id, { starred: !item.starred })));
         if (item.id !== MAIN_CONSOLE_ID) button(item.archived ? "Unarchive" : "Archive", () => run(() => updateThreadAction(item.id, { archived: !item.archived })));
       }
+      if (item.persisted) button("Export Handoff", () => run(async () => {
+        const response = await fetch("/v1/threads/" + encodeURIComponent(item.id) + "/handoff", {
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}"
+        });
+        if (!response.ok) throw new Error("Could not export this thread. Check that it has shareable messages.");
+        const wire = await response.text();
+        const packet = JSON.parse(wire);
+        try { await navigator.clipboard.writeText(wire); }
+        catch (_) { throw new Error("Clipboard access failed. Allow copying and try again."); }
+        const usage = packet.token_estimate.toLocaleString() + " / 16,000 estimated tokens ? " +
+          (packet.byte_len / 1000).toFixed(1) + " / 64 KB";
+        if (typeof window.showToast === "function") window.showToast("Handoff copied ? " + usage + (packet.truncated ? " ? Shortened" : ""));
+      }));
+      button("Import Handoff", () => showThreadActionStep(item, "import"));
       button("Copy Thread ID", () => run(async () => {
         try { await navigator.clipboard.writeText(item.id); }
         catch (_) { throw new Error("Could not copy the thread ID."); }

@@ -870,6 +870,8 @@ enum Resource<'a> {
     Thread(&'a str),
     ThreadMessages(&'a str),
     ThreadClear(&'a str),
+    ThreadHandoff(&'a str),
+    ImportHandoff,
     ThreadArchive(&'a str),
     ThreadInterrupt(&'a str),
     ContextPolicy,
@@ -1148,6 +1150,13 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 .strip_prefix("/v1/threads/")
                 .or_else(|| path.strip_prefix("/api/threads/"))
             {
+                if rest == "import-handoff" {
+                    return Some(Resource::ImportHandoff);
+                }
+                if let Some(id) = rest.strip_suffix("/handoff") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadHandoff(id));
+                }
                 if let Some(id) = rest.strip_suffix("/clear") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadClear(id));
@@ -1400,6 +1409,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         }
         Resource::ThreadMessages(_)
         | Resource::LicenseImport
+        | Resource::ThreadHandoff(_)
+        | Resource::ImportHandoff
         | Resource::ThreadClear(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
@@ -1546,6 +1557,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         }
         Resource::ThreadMessages(_)
         | Resource::LicenseImport
+        | Resource::ThreadHandoff(_)
+        | Resource::ImportHandoff
         | Resource::ThreadClear(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
@@ -1643,6 +1656,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,
         Resource::SecretsCancel(_) | Resource::SecretsConsume(_) => MAX_SECRET_ACTION_BODY_BYTES,
         Resource::Toggles => MAX_TOGGLES_BODY_BYTES,
+        Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
         Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
         Resource::LocalLlm(crate::local_llm::Action::Config) => crate::local_llm::MAX_CONFIG_BYTES,
         Resource::LocalLlm(_) => 0,
@@ -2182,6 +2196,8 @@ fn representation(
         | Resource::Threads
         | Resource::Thread(_)
         | Resource::ThreadMessages(_)
+        | Resource::ThreadHandoff(_)
+        | Resource::ImportHandoff
         | Resource::ThreadClear(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
@@ -2593,6 +2609,7 @@ fn preflight_head<'a>(
     web_host_spa_fallback: bool,
 ) -> Result<Resource<'a>, Response> {
     let res = match resource(head.path) {
+        Some(Resource::ImportHandoff) if head.method != "POST" => Resource::Thread("import-handoff"),
         Some(res) => res,
         None if web_host_spa_fallback && is_spa_fallback_path(head.path) => {
             Resource::WebUiSpaFallback
@@ -4042,6 +4059,43 @@ fn respond_session(
                     &json!({"schema_version": SCHEMA_VERSION, "context_policy": policy}),
                 ),
                 Err(err) => map_service_error(err),
+            }
+        }
+        (Resource::ThreadHandoff(id), "POST") => {
+            if validate_id(id).is_err() {
+                return error(400, "invalid_id");
+            }
+            let request = if head.body.is_empty() {
+                crate::portable_handoff::Export::default()
+            } else {
+                match parse_json_body(head.body) {
+                    Ok(request) => request,
+                    Err(response) => return response,
+                }
+            };
+            match svc.get_thread(id).and_then(|thread| {
+                request.build(&thread, &svc.context_policy()?).map_err(Into::into)
+            }) {
+                Ok(bytes) => json_bytes_response(200, bytes),
+                Err(err) => map_service_error(err),
+            }
+        }
+        (Resource::ImportHandoff, "POST") => {
+            let packet: crate::portable_handoff::Packet = match parse_json_body(head.body) {
+                Ok(packet) => packet,
+                Err(response) => return response,
+            };
+            let (title, messages) = match packet.hydrate(now) {
+                Ok(data) => data,
+                Err(err) => return map_service_error(err.into()),
+            };
+            let store = svc.thread_store();
+            let Ok(store) = store.lock() else {
+                return crate::http_guards::internal_error_response();
+            };
+            match store.import_handoff(title, messages, now) {
+                Ok(thread) => json_response(201, &json!({"schema_version": SCHEMA_VERSION, "thread": thread})),
+                Err(err) => map_service_error(err.into()),
             }
         }
         (Resource::ThreadClear(id), "POST") => {
@@ -5923,6 +5977,8 @@ fn respond_preflighted(
             | Resource::Thread(_)
             | Resource::LegacyThreadDetail
             | Resource::ThreadMessages(_)
+            | Resource::ThreadHandoff(_)
+            | Resource::ImportHandoff
             | Resource::ThreadClear(_)
             | Resource::ThreadArchive(_)
             | Resource::ContextPolicy
@@ -9200,6 +9256,46 @@ mod tests {
         assert_eq!(after.status, 200);
         assert_eq!(body(&after)["context_policy"], valid);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn portable_handoff_http_round_trip() {
+        let (root, svc, _) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let export = "/v1/threads/example/handoff";
+        let import = "/v1/threads/import-handoff";
+        let send = |path: &str, body: &[u8]| send_session(Some(&svc), &post(path, &hdr, body));
+        for path in [import, export] {
+            assert_eq!(send_session(Some(&svc), &post(path, "", b"{}")).status, 401);
+        }
+        assert_eq!(send(import, &vec![b' '; 64_001]).status, 413);
+        assert_eq!(send(import, b"{}").status, 400);
+        assert_eq!(send("/v1/threads", br#"{"id":"example","title":"Example","provider":"codex","model":"example"}"#).status, 201);
+        let append = |id, content| {
+            let body = json!({"id":id,"role":"user","content":content}).to_string();
+            assert_eq!(send("/v1/threads/example/messages", body.as_bytes()).status, 201);
+        };
+        append("old", "discard me");
+        assert_eq!(send("/v1/threads/example/clear", br#"{"expected_last_message_id":"old","handoff_summary":"Keep this"}"#).status, 200);
+        append("new", "Continue now. password: example-secret");
+        let response = send(export, b"{}");
+        assert_eq!(response.status, 200);
+        let wire = std::str::from_utf8(&response.body).unwrap();
+        assert!(!wire.contains("discard me") && !wire.contains("example-secret"));
+        let mut packet: Value = serde_json::from_str(wire).unwrap();
+        assert_eq!(packet["byte_len"], wire.len());
+        assert_eq!(packet["summary"], "Keep this");
+        let created = send(import, wire.as_bytes());
+        assert_eq!(created.status, 201);
+        let data: Value = serde_json::from_slice(&created.body).unwrap();
+        let id = data["thread"]["id"].as_str().unwrap();
+        assert_ne!(id, "example");
+        let stored = svc.get_thread(id).unwrap();
+        assert_eq!(stored.messages.len(), 2);
+        assert_eq!(stored.messages[1].content, packet["messages"][0]["content"]);
+        packet["token_estimate"] = json!(0);
+        assert_eq!(send(import, packet.to_string().as_bytes()).status, 400);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

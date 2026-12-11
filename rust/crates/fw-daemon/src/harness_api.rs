@@ -377,19 +377,7 @@ fn assemble_thread_messages(
     prompt: String,
     budget_bytes: usize,
 ) -> Vec<ChatMessage> {
-    let (post_clear, handoff_active) = match thread.clear_events.last() {
-        Some(clear) => match thread
-            .messages
-            .iter()
-            .position(|m| m.id == clear.handoff_message_id)
-        {
-            Some(idx) => (&thread.messages[idx..], true),
-            // Fail closed: if a clear boundary exists but its handoff marker is absent,
-            // never leak pre-clear messages into model context.
-            None => (&[][..], false),
-        },
-        None => (&thread.messages[..], false),
-    };
+    let (post_clear, handoff_active) = thread.post_clear_messages();
 
     let has_handoff = handoff_active
         && post_clear.first().is_some_and(|m| {
