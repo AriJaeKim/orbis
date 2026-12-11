@@ -10,11 +10,17 @@ public final class PhoneSettingsBridgeTest {
     public static void main(String[] args) {
         testScriptContract();
         List<String> actions = new ArrayList<>();
+        List<String> voiceLangs = new ArrayList<>();
         boolean[] enabled = {false};
+        boolean[] voiceAvailable = {true};
         PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.5",
                 () -> actions.add("settings"), () -> actions.add("server"),
                 () -> actions.add("reload"), () -> actions.add("update"),
-                () -> enabled[0], value -> enabled[0] = value);
+                () -> enabled[0], value -> enabled[0] = value,
+                () -> voiceAvailable[0], lang -> {
+                    voiceLangs.add(lang == null ? "<default>" : lang);
+                    return voiceAvailable[0];
+                });
         expect("0.1.5", call(bridge, "getAppVersion", ""));
         expect("", call(bridge, "openPhoneSettings", ""));
         expect("", call(bridge, "openServerUrl", ""));
@@ -28,8 +34,16 @@ public final class PhoneSettingsBridgeTest {
         expect("true", call(bridge, "getPageBubblesEnabled", ""));
         expect("", call(bridge, "setPageBubblesEnabled", "false"));
         expect("false", call(bridge, "getPageBubblesEnabled", ""));
+        expect("true", call(bridge, "isVoiceInputAvailable", ""));
+        expect("true", call(bridge, "startVoiceInput", "en-US"));
+        expect("true", call(bridge, "startVoiceInput", "invalid;tag"));
+        voiceAvailable[0] = false;
+        expect("false", call(bridge, "isVoiceInputAvailable", ""));
+        expect("false", call(bridge, "startVoiceInput", ""));
+        expect(List.of("en-US", "<default>", "<default>"), voiceLangs);
         expect(null, call(bridge, "unknown", ""));
         actions.clear();
+        voiceLangs.clear();
         String update = PhoneSettingsBridge.PREFIX + "updateApk";
         for (String blocked : new String[]{null, "about:blank", "https://other.example/",
                 "https://fleet.example/", SERVER + "/login", SERVER + "/?untrusted=1"}) {
@@ -39,18 +53,26 @@ public final class PhoneSettingsBridgeTest {
                     PhoneSettingsBridge.PREFIX + "getAppVersion", ""));
             expect(null, bridge.invoke(SERVER, blocked, PAGE, true,
                     PhoneSettingsBridge.PREFIX + "setPageBubblesEnabled", "true"));
+            expect(null, bridge.invoke(SERVER, blocked, PAGE, true,
+                    PhoneSettingsBridge.PREFIX + "isVoiceInputAvailable", ""));
+            expect(null, bridge.invoke(SERVER, blocked, PAGE, true,
+                    PhoneSettingsBridge.PREFIX + "startVoiceInput", "en-US"));
         }
         expect(null, bridge.invoke(SERVER, PAGE, PAGE, false, update, ""));
+        expect(null, bridge.invoke(SERVER, PAGE, PAGE, false,
+                PhoneSettingsBridge.PREFIX + "startVoiceInput", "en-US"));
         expect(null, bridge.invoke("https://old.example", PAGE, PAGE, true, update, ""));
         expect("false", call(bridge, "getPageBubblesEnabled", ""));
         expect(List.of(), actions);
+        expect(List.of(), voiceLangs);
     }
 
     private static void testScriptContract() {
         String script = PhoneSettingsBridge.script("\"" + PAGE + "\"");
         expect(true, script.contains(PhoneSettingsBridge.PREFIX));
         for (String method : List.of("getAppVersion", "openPhoneSettings", "openServerUrl",
-                "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled")) {
+                "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled",
+                "isVoiceInputAvailable", "startVoiceInput")) {
             if (!script.contains(method + ":") || !script.contains("call('" + method + "'")) {
                 throw new AssertionError("Missing bridge script method: " + method);
             }

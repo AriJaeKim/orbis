@@ -141,8 +141,10 @@ class FwAndroidVerifierTests(unittest.TestCase):
                 cls.tmp.name,
                 str(VERIFIER),
                 str(VERIFIER.with_name("BubblePage.java")),
+                str(VERIFIER.with_name("MicBridge.java")),
                 str(VERIFIER.with_name("PhoneSettingsBridge.java")),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "BubblePageTest.java"),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "MicBridgeTest.java"),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "PhoneSettingsBridgeTest.java"),
                 str(CLI),
             ],
@@ -174,6 +176,10 @@ class FwAndroidVerifierTests(unittest.TestCase):
 
     def test_phone_settings_bridge_allowlist_and_actions(self) -> None:
         subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.PhoneSettingsBridgeTest"],
+                       check=True, timeout=30, creationflags=NO_WINDOW)
+
+    def test_mic_bridge_permissions_and_payloads(self) -> None:
+        subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.MicBridgeTest"],
                        check=True, timeout=30, creationflags=NO_WINDOW)
 
     def test_sha256_mismatch_and_size_bounds(self) -> None:
@@ -573,6 +579,49 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn('"Server URL"', main_java)
         self.assertIn('"Reload Page"', main_java)
         self.assertIn('"Update APK"', main_java)
+        self.assertIsNotNone(root.find(f"uses-permission[@{ns}name='android.permission.RECORD_AUDIO']"))
+        mic_feature = root.find(f"uses-feature[@{ns}name='android.hardware.microphone']")
+        self.assertIsNotNone(mic_feature)
+        self.assertEqual(mic_feature.get(ns + "required"), "false")
+        query_actions = [
+            el.get(ns + "name")
+            for el in root.findall("./queries/intent/action")
+        ]
+        self.assertIn("android.speech.action.RECOGNIZE_SPEECH", query_actions)
+        self.assertIn("onPermissionRequest(PermissionRequest request)", main_java)
+        self.assertIn("PermissionRequest.RESOURCE_AUDIO_CAPTURE", main_java)
+        self.assertNotIn("request.grant(request.getResources())", main_java)
+        self.assertIn("MicBridge.REQUEST_AUDIO_PERMISSION", main_java)
+        self.assertIn("MicBridge.REQUEST_VOICE_RECOGNITION", main_java)
+        self.assertIn("clearPendingAudioPermissionRequest()", main_java)
+        self.assertNotIn("android.speech.RecognitionService", query_actions)
+
+        mic_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "MicBridge.java").read_text(encoding="utf-8")
+        expected_codes = {
+            "RESULT_NO_MATCH": ("RECOGNIZER_RESULT_NO_MATCH", 1),
+            "RESULT_CLIENT_ERROR": ("RECOGNIZER_RESULT_CLIENT_ERROR", 2),
+            "RESULT_SERVER_ERROR": ("RECOGNIZER_RESULT_SERVER_ERROR", 3),
+            "RESULT_NETWORK_ERROR": ("RECOGNIZER_RESULT_NETWORK_ERROR", 4),
+            "RESULT_AUDIO_ERROR": ("RECOGNIZER_RESULT_AUDIO_ERROR", 5),
+        }
+        for sdk_name, (bridge_name, expected_val) in expected_codes.items():
+            self.assertIn(f"static final int {bridge_name} = {expected_val};", mic_java)
+        sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+        android_jar = (
+            Path(sdk_root) / "platforms" / "android-35" / "android.jar"
+            if sdk_root
+            else None
+        )
+        javap = shutil.which("javap")
+        if android_jar and android_jar.is_file() and javap:
+            out = subprocess.check_output(
+                [javap, "-constants", "-cp", str(android_jar), "android.speech.RecognizerIntent"],
+                text=True,
+                timeout=30,
+                creationflags=NO_WINDOW,
+            )
+            for sdk_name, (_, expected_val) in expected_codes.items():
+                self.assertIn(f"int {sdk_name} = {expected_val};", out)
 
         build_py = (FW_APP / "build_fw_apk.py").read_text(encoding="utf-8")
         self.assertNotIn("ensure_debug_keystore", build_py)

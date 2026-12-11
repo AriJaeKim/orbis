@@ -21,6 +21,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.speech.RecognizerIntent;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.Menu;
@@ -29,6 +30,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
 import android.webkit.JsPromptResult;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -80,6 +82,8 @@ public final class MainActivity extends Activity {
 
     private WebView webView;
     private ValueCallback<Uri[]> pendingFileChooserCallback;
+    private PermissionRequest pendingAudioPermissionRequest;
+    private boolean voiceRecognitionInFlight;
     private LinearLayout errorOverlay;
     private TextView errorDetail;
     private TextView errorAction;
@@ -175,6 +179,26 @@ public final class MainActivity extends Activity {
             }
 
             @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                if (request == null) {
+                    return;
+                }
+                runOnUiThread(() -> handleWebPermissionRequest(request));
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (request == null) {
+                    return;
+                }
+                runOnUiThread(() -> {
+                    if (pendingAudioPermissionRequest == request) {
+                        pendingAudioPermissionRequest = null;
+                    }
+                });
+            }
+
+            @Override
             public boolean onShowFileChooser(
                     WebView webView,
                     ValueCallback<Uri[]> filePathCallback,
@@ -237,6 +261,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(v, url, favicon);
+                clearPendingAudioPermissionRequest();
                 currentNavigationUrl = url != null ? url : "";
                 currentNavigationId = connectionState.onNavigationStarted();
             }
@@ -325,7 +350,8 @@ public final class MainActivity extends Activity {
 
     private final PhoneSettingsBridge phoneSettings = new PhoneSettingsBridge(APP_VERSION,
             this::showSettingsDialog, this::showUrlDialog, this::reloadPage, this::triggerApkUpdate,
-            this::getPageBubblesEnabled, this::setPageBubblesEnabled);
+            this::getPageBubblesEnabled, this::setPageBubblesEnabled,
+            this::isVoiceInputAvailable, this::startVoiceInput);
 
     private boolean getPageBubblesEnabled() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
@@ -370,12 +396,143 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code != REQUEST_BUBBLE_PERMISSION || results.length == 0) return;
+        if (code == MicBridge.REQUEST_AUDIO_PERMISSION) {
+            handleAudioPermissionResult(permissions, results);
+            return;
+        }
+        if (code != REQUEST_BUBBLE_PERMISSION || results == null || results.length == 0) return;
         if (results[0] == PackageManager.PERMISSION_GRANTED) {
             openBubbleSettings();
         } else {
             Toast.makeText(this, "Page bubbles need notifications. You can enable them in Android settings.",
                     Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void handleWebPermissionRequest(PermissionRequest request) {
+        if (isFinishing() || isDestroyed() || webView == null) {
+            denyPermissionRequestQuietly(request);
+            return;
+        }
+        String server = savedUrl(this);
+        Uri originUri = request.getOrigin();
+        String requestOrigin = originUri != null ? originUri.toString() : null;
+        boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+        boolean hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        MicBridge.PermissionDecision decision = MicBridge.decidePermission(
+                server,
+                requestOrigin,
+                webView.getUrl(),
+                transportAllowed,
+                request.getResources(),
+                hasRecordAudio);
+        if (decision == MicBridge.PermissionDecision.GRANT_AUDIO) {
+            grantAudioPermissionQuietly(request);
+        } else if (decision == MicBridge.PermissionDecision.REQUEST_RUNTIME_PERMISSION) {
+            if (pendingAudioPermissionRequest != null) {
+                denyPermissionRequestQuietly(request);
+                return;
+            }
+            pendingAudioPermissionRequest = request;
+            requestPermissions(
+                    new String[]{Manifest.permission.RECORD_AUDIO},
+                    MicBridge.REQUEST_AUDIO_PERMISSION);
+        } else {
+            denyPermissionRequestQuietly(request);
+        }
+    }
+
+    private void handleAudioPermissionResult(String[] permissions, int[] results) {
+        PermissionRequest pending = pendingAudioPermissionRequest;
+        pendingAudioPermissionRequest = null;
+        if (pending == null) {
+            return;
+        }
+        boolean granted = MicBridge.isRecordAudioGrantResult(
+                permissions, results, PackageManager.PERMISSION_GRANTED);
+        if (granted && !isFinishing() && !isDestroyed() && webView != null) {
+            String server = savedUrl(this);
+            Uri originUri = pending.getOrigin();
+            String requestOrigin = originUri != null ? originUri.toString() : null;
+            boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+            if (MicBridge.isTrustedMicOrigin(server, requestOrigin, webView.getUrl(), transportAllowed)) {
+                grantAudioPermissionQuietly(pending);
+                return;
+            }
+        }
+        denyPermissionRequestQuietly(pending);
+    }
+
+    private void clearPendingAudioPermissionRequest() {
+        PermissionRequest pending = pendingAudioPermissionRequest;
+        pendingAudioPermissionRequest = null;
+        if (pending != null) {
+            denyPermissionRequestQuietly(pending);
+        }
+    }
+
+    private static void grantAudioPermissionQuietly(PermissionRequest request) {
+        try {
+            request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+        } catch (IllegalStateException ignored) {
+        }
+    }
+
+    private static void denyPermissionRequestQuietly(PermissionRequest request) {
+        try {
+            request.deny();
+        } catch (IllegalStateException ignored) {
+        }
+    }
+
+    private Intent buildVoiceRecognitionIntent(String languageTag) {
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MicBridge.VOICE_MAX_RESULTS);
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.voice_input_prompt));
+        if (languageTag != null) {
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag);
+        }
+        return intent;
+    }
+
+    private boolean isVoiceInputAvailable() {
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        return intent.resolveActivity(getPackageManager()) != null;
+    }
+
+    private boolean startVoiceInput(String languageTag) {
+        if (isFinishing() || isDestroyed() || webView == null || voiceRecognitionInFlight) {
+            return false;
+        }
+        if (!isVoiceInputAvailable()) {
+            return false;
+        }
+        Intent intent = buildVoiceRecognitionIntent(languageTag);
+        try {
+            voiceRecognitionInFlight = true;
+            startActivityForResult(intent, MicBridge.REQUEST_VOICE_RECOGNITION);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException failed) {
+            voiceRecognitionInFlight = false;
+            return false;
+        }
+    }
+
+    private void dispatchVoiceResultToWeb(String jsonPayload) {
+        if (isFinishing() || isDestroyed() || webView == null) {
+            return;
+        }
+        String server = savedUrl(this);
+        boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+        String currentUrl = webView.getUrl();
+        if (!PhoneSettingsBridge.isAllowed(server, currentUrl, currentUrl, transportAllowed)) {
+            return;
+        }
+        String script = MicBridge.buildDispatchScript(server, jsonPayload);
+        if (script != null) {
+            webView.evaluateJavascript(script, null);
         }
     }
 
@@ -762,11 +919,21 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == MicBridge.REQUEST_VOICE_RECOGNITION) {
+            voiceRecognitionInFlight = false;
+            java.util.ArrayList<String> matches = data != null
+                    ? data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    : null;
+            dispatchVoiceResultToWeb(MicBridge.formatActivityResultPayload(resultCode, matches));
+            return;
+        }
         super.onActivityResult(requestCode, resultCode, data);
     }
 
     @Override
     protected void onDestroy() {
+        clearPendingAudioPermissionRequest();
+        voiceRecognitionInFlight = false;
         if (pendingFileChooserCallback != null) {
             pendingFileChooserCallback.onReceiveValue(null);
             pendingFileChooserCallback = null;
