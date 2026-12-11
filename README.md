@@ -138,6 +138,17 @@ From a clean checkout, run `python -I -B -X utf8 tools/verify.py --suite core`. 
 
 [Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/orbis/releases)
 
+## Local heartbeat traces
+
+Set `ORBIS_LOCAL_TRACE=1` in the daemon environment to record heartbeat timings.
+Recording is off by default. Restart without the variable to stop recording.
+Run `fleet-watch diagnostics --trace latest` or replace `latest` with a numeric
+trace ID. Use `--skill-dir DIR` for a custom root. This terminal view is separate
+from JSON and ZIP exports and reads only `daemon/telemetry.sqlite` on local disk.
+Each heartbeat flushes its batch. The store retains up to 100,000 spans across
+the newest 24 hours of event time, with 10-second summaries per operation and
+provider. The viewer displays up to 512 spans per trace.
+
 ## License & Thanks
 
 Orbis is open-source software licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for third-party notices and [Special Thanks](THANKS.md) for the people and projects behind Orbis.

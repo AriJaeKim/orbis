@@ -320,6 +320,7 @@ dependencies = [
  "hex",
  "libc",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
