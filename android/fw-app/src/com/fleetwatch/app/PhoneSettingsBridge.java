@@ -2,6 +2,7 @@ package com.fleetwatch.app;
 
 final class PhoneSettingsBridge {
     static final String PREFIX = "FleetWatchPhone.";
+    static final String METHOD_HAPTIC_TICK = "hapticTick";
     static final String METHOD_GET_APP_VERSION = "getAppVersion";
     static final String METHOD_OPEN_PHONE_SETTINGS = "openPhoneSettings";
     static final String METHOD_OPEN_SERVER_URL = "openServerUrl";
@@ -21,6 +22,7 @@ final class PhoneSettingsBridge {
     }
 
     private final String version;
+    private final Runnable hapticTick;
     private final Runnable settings;
     private final Runnable serverUrl;
     private final Runnable reload;
@@ -32,7 +34,9 @@ final class PhoneSettingsBridge {
 
     PhoneSettingsBridge(String version, Runnable settings, Runnable serverUrl, Runnable reload,
                         Runnable update, java.util.function.BooleanSupplier bubbles, BubbleSetting setBubbles,
-                        java.util.function.BooleanSupplier voiceAvailable, VoiceStarter startVoice) {
+                        java.util.function.BooleanSupplier voiceAvailable, VoiceStarter startVoice,
+                        Runnable hapticTick) {
+        this.hapticTick = hapticTick;
         this.version = version;
         this.settings = settings;
         this.serverUrl = serverUrl;
@@ -51,6 +55,7 @@ final class PhoneSettingsBridge {
     String invoke(String server, String caller, String current, boolean transportAllowed, String method, String value) {
         if (method == null || !isAllowed(server, caller, current, transportAllowed)) return null;
         switch (method) {
+            case PREFIX + METHOD_HAPTIC_TICK: hapticTick.run(); break;
             case PREFIX + METHOD_GET_APP_VERSION: return version;
             case PREFIX + METHOD_OPEN_PHONE_SETTINGS: settings.run(); break;
             case PREFIX + METHOD_OPEN_SERVER_URL: serverUrl.run(); break;
@@ -78,6 +83,7 @@ final class PhoneSettingsBridge {
                 "  const prompt = window.prompt.bind(window);",
                 "  const call = (method, value = '') => prompt('" + PREFIX + "' + method, value);",
                 "  Object.defineProperty(window, 'FleetWatchPhone', { value: Object.freeze({",
+                "    " + METHOD_HAPTIC_TICK + ": () => { call('" + METHOD_HAPTIC_TICK + "'); },",
                 "    " + METHOD_GET_APP_VERSION + ": () => call('" + METHOD_GET_APP_VERSION + "') || '',",
                 "    " + METHOD_OPEN_PHONE_SETTINGS + ": () => { call('" + METHOD_OPEN_PHONE_SETTINGS + "'); },",
                 "    " + METHOD_OPEN_SERVER_URL + ": () => { call('" + METHOD_OPEN_SERVER_URL + "'); },",
