@@ -9,6 +9,7 @@ mod io;
 mod ledger;
 mod meter;
 mod process;
+pub mod resource_monitor;
 mod scan_cache;
 
 pub use byok::ApiHeaders;
