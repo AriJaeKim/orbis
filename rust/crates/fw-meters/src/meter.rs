@@ -6,12 +6,14 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::antigravity_usage_limits::{BucketGroups, Pool, QuotaCommand};
 use crate::byok::ApiHeaders;
 use crate::io::{MAX_QUOTA_RESPONSE_BYTES, read_quota_response};
 use crate::process;
 
-const FIVE_HOUR: u32 = 300;
-const WEEKLY: u32 = 10_080;
+pub(crate) const FIVE_HOUR: u32 = 300;
+pub(crate) const WEEKLY: u32 = 10_080;
+pub(crate) const FULL_PERCENT: f64 = 100.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,7 +168,7 @@ pub fn poll(source: MeterSource<'_>, now: f64, max_age: Duration) -> Result<Mete
     }
 }
 
-fn document<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, MeterError> {
+pub(crate) fn document<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, MeterError> {
     if bytes.len() > MAX_QUOTA_RESPONSE_BYTES {
         return Err(MeterError::InvalidData);
     }
@@ -535,38 +537,6 @@ impl<'de> Deserialize<'de> for QuotaResponse {
     }
 }
 
-#[derive(Deserialize)]
-struct QuotaCommand {
-    name: Option<String>,
-    data: Option<BucketGroups>,
-}
-
-#[derive(Deserialize)]
-struct BucketGroups {
-    groups: Vec<BucketGroup>,
-}
-
-#[derive(Deserialize)]
-struct BucketGroup {
-    #[serde(alias = "displayName", alias = "display_name", alias = "name")]
-    name_label: Option<String>,
-    buckets: Vec<Bucket>,
-}
-
-#[derive(Deserialize)]
-struct Bucket {
-    #[serde(alias = "bucketId", alias = "bucket_id", alias = "id")]
-    identifier: Option<String>,
-    window: String,
-    #[serde(alias = "remainingFraction")]
-    remaining_fraction: Option<f64>,
-    #[serde(alias = "resetTime")]
-    reset_time: Option<String>,
-    #[serde(default)]
-    reset_passed: bool,
-    active: Option<bool>,
-}
-
 fn antigravity(
     quota: AntigravityQuota,
     observed_at: f64,
@@ -583,23 +553,19 @@ fn antigravity(
     .ok_or(MeterError::Unavailable)?;
     let mut five_hour = None;
     let mut weekly = None;
+    let target = if claude {
+        Pool::ClaudeAndGpt
+    } else {
+        Pool::Gemini
+    };
     for group in groups.groups {
-        let name = group.name_label.unwrap_or_default().to_ascii_lowercase();
+        let name = group.name_label.as_deref().unwrap_or_default();
         for bucket in group.buckets {
-            let id = bucket.identifier.unwrap_or_default().to_ascii_lowercase();
-            let names = || name.split(|c: char| !c.is_ascii_alphanumeric());
-            let is_gemini = id.starts_with("gemini-") || names().any(|s| s == "gemini");
-            let is_claude = id.starts_with("claude-")
-                || id.starts_with("3p-")
-                || names().any(|s| s == "claude");
-            if if claude {
-                is_gemini || !is_claude
-            } else {
-                !is_gemini
-            } {
+            if bucket.pool(name) != target {
                 continue;
             }
-            let (slot, minutes) = match bucket.window.as_str() {
+            let window = bucket.window.as_deref().ok_or(MeterError::InvalidData)?;
+            let (slot, minutes) = match window {
                 "5h" => (&mut five_hour, FIVE_HOUR),
                 "weekly" => (&mut weekly, WEEKLY),
                 _ => continue,
@@ -611,21 +577,26 @@ fn antigravity(
                     .remaining_fraction
                     .filter(|n| (0.0..=1.0).contains(n))
                     .ok_or(MeterError::InvalidData)?;
-                let reset_at = bucket
-                    .reset_time
-                    .as_deref()
-                    .and_then(iso_time)
-                    .ok_or(MeterError::InvalidData)?;
-                if reset_at <= now {
+                if bucket.idle() {
                     None
                 } else {
-                    if reset_at - observed_at > f64::from(minutes * 60 + 60) {
-                        return Err(MeterError::InvalidData);
+                    let reset_at = bucket
+                        .reset_time
+                        .as_deref()
+                        .and_then(iso_time)
+                        .ok_or(MeterError::InvalidData)?;
+                    if reset_at <= now {
+                        None
+                    } else {
+                        if reset_at - observed_at > f64::from(minutes * 60 + 60) {
+                            return Err(MeterError::InvalidData);
+                        }
+                        Some(Window {
+                            usage_percent: (FULL_PERCENT * (1.0 - fraction) * FULL_PERCENT)
+                                .round() / FULL_PERCENT,
+                            reset_at,
+                        })
                     }
-                    Some(Window {
-                        usage_percent: (100.0 * (1.0 - fraction) * 100.0).round() / 100.0,
-                        reset_at,
-                    })
                 }
             };
             if slot.replace(window).is_some() {
