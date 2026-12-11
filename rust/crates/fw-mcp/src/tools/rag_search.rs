@@ -1013,6 +1013,31 @@ pub(super) fn request_json(
     deadline: Instant,
     max_response_bytes: usize,
 ) -> Result<Value, DaemonError> {
+    let mut stream = send_loopback_request(endpoint, method, route, body, deadline)?;
+    read_http_json_response(&mut stream, deadline, max_response_bytes)
+}
+
+/// One loopback exchange that keeps the HTTP status and, when it parses, the JSON body of
+/// any status (so callers can surface the daemon's stable error `code`). Only transport
+/// and status-line failures are `Err`; body failures are reported in the inner result.
+pub(crate) fn loopback_exchange(
+    endpoint: &LocalApiEndpoint,
+    method: &str,
+    route: &str,
+    body: &str,
+    deadline: Instant,
+) -> Result<(u16, Result<Value, DaemonError>), DaemonError> {
+    let mut stream = send_loopback_request(endpoint, method, route, body, deadline)?;
+    read_http_response(&mut stream, deadline, MAX_HTTP_RESPONSE_BYTES)
+}
+
+fn send_loopback_request(
+    endpoint: &LocalApiEndpoint,
+    method: &str,
+    route: &str,
+    body: &str,
+    deadline: Instant,
+) -> Result<TcpStream, DaemonError> {
     if !endpoint.addr.ip().is_loopback() {
         return Err(DaemonError::Unreachable);
     }
@@ -1031,28 +1056,28 @@ pub(super) fn request_json(
         .set_write_timeout(Some(write_budget))
         .map_err(|_| DaemonError::Timeout)?;
 
-    write!(
-        stream,
+    use std::fmt::Write as _;
+    const HTTP_REQUEST_HEAD_RESERVE_BYTES: usize = 256;
+    let mut request = String::with_capacity(HTTP_REQUEST_HEAD_RESERVE_BYTES + body.len());
+    let _ = write!(
+        request,
         "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
         endpoint.addr, endpoint.token
-    )
-    .map_err(|_| DaemonError::Timeout)?;
-
+    );
     if !body.is_empty() {
-        write!(
-            stream,
+        let _ = write!(
+            request,
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
-        )
-        .map_err(|_| DaemonError::Timeout)?;
+        );
     }
+    request.push_str("\r\n");
+    request.push_str(body);
 
     stream
-        .write_all(b"\r\n")
-        .and_then(|()| stream.write_all(body.as_bytes()))
+        .write_all(request.as_bytes())
         .map_err(|_| DaemonError::Timeout)?;
-
-    read_http_json_response(&mut stream, deadline, max_response_bytes)
+    Ok(stream)
 }
 
 fn read_http_json_response(
@@ -1060,6 +1085,22 @@ fn read_http_json_response(
     deadline: Instant,
     max_response_bytes: usize,
 ) -> Result<Value, DaemonError> {
+    let (status, body) = read_http_response(stream, deadline, max_response_bytes)?;
+    if !(HTTP_STATUS_OK_MIN..=HTTP_STATUS_OK_MAX).contains(&status) {
+        return Err(match status {
+            HTTP_STATUS_UNAUTHORIZED | HTTP_STATUS_FORBIDDEN => DaemonError::AuthRejected,
+            HTTP_STATUS_SERVICE_UNAVAILABLE => DaemonError::Unavailable,
+            other => DaemonError::HttpError(other),
+        });
+    }
+    body
+}
+
+fn read_http_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> Result<(u16, Result<Value, DaemonError>), DaemonError> {
     let mut received = Vec::new();
     let header_end = loop {
         if let Some(pos) = received
@@ -1095,17 +1136,21 @@ fn read_http_json_response(
         .and_then(|code| code.parse::<u16>().ok())
         .filter(|&code| (HTTP_STATUS_VALID_MIN..=HTTP_STATUS_VALID_MAX).contains(&code))
         .ok_or(DaemonError::InvalidResponse)?;
+    let header_lines: Vec<String> = lines.map(str::to_owned).collect();
+    let body = read_http_body(stream, deadline, &header_lines, received, header_end, max_response_bytes);
+    Ok((status, body))
+}
 
-    if !(HTTP_STATUS_OK_MIN..=HTTP_STATUS_OK_MAX).contains(&status) {
-        return Err(match status {
-            HTTP_STATUS_UNAUTHORIZED | HTTP_STATUS_FORBIDDEN => DaemonError::AuthRejected,
-            HTTP_STATUS_SERVICE_UNAVAILABLE => DaemonError::Unavailable,
-            other => DaemonError::HttpError(other),
-        });
-    }
-
+fn read_http_body(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    header_lines: &[String],
+    mut received: Vec<u8>,
+    header_end: usize,
+    max_response_bytes: usize,
+) -> Result<Value, DaemonError> {
     let mut content_length: Option<usize> = None;
-    for line in lines {
+    for line in header_lines {
         let (key, value) = line.split_once(':').ok_or(DaemonError::InvalidResponse)?;
         if key.eq_ignore_ascii_case("transfer-encoding") {
             return Err(DaemonError::InvalidResponse);
