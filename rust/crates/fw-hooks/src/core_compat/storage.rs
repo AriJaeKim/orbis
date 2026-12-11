@@ -305,19 +305,18 @@ fn create_unique_temp(parent: &Path, base: &str) -> io::Result<(File, PathBuf)> 
 }
 
 fn is_retryable_replace_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-        if let Some(code) = err.raw_os_error() {
-            if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32 {
-                return true;
-            }
-        }
+        err.kind() == io::ErrorKind::PermissionDenied
+            || err.raw_os_error().is_some_and(|code| {
+                code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
+            })
     }
-    false
+    #[cfg(not(windows))]
+    {
+        err.kind() == io::ErrorKind::PermissionDenied
+    }
 }
 
 #[cfg(unix)]
