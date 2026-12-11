@@ -45,6 +45,7 @@ mod reviews;
 pub mod runner;
 pub mod runtime;
 pub mod schedules;
+pub mod secrets_prompt;
 pub mod service;
 mod slot_refill_publisher;
 pub mod sse;

@@ -101,6 +101,14 @@ use crate::{
         MAX_SCHEDULE_WRITE_BODY_BYTES, ScheduleAccess, ScheduleCategory, ScheduleError,
         SchedulePreviewRequest, ScheduleStatus, UpdateScheduleRequest, preview_schedule_local_times,
     },
+    secrets_prompt::{
+        MAX_CONCURRENT_SECRET_WAITS, MAX_SECRET_ACTION_BODY_BYTES, MAX_SECRET_REQUEST_BODY_BYTES,
+        MAX_SECRET_SUBMIT_BODY_BYTES, SECRETS_CANCEL_SUFFIX, SECRETS_CONSUME_SUFFIX,
+        SECRETS_ITEM_PREFIX, SECRETS_PENDING_PATH, SECRETS_REQUEST_PATH, SECRETS_SUBMIT_SUFFIX,
+        SecretPromptStore, respond_cancel as respond_secret_cancel,
+        respond_consume as respond_secret_consume, respond_pending as respond_secret_pending,
+        respond_request as respond_secret_request, respond_submit as respond_secret_submit,
+    },
     t3_quota::{T3QuotaConfig, project_quota},
     threads::{
         NewMessage, NewThread, ThreadPatch, validate_id, validate_project_id as validate_thread_project_id,
@@ -853,6 +861,11 @@ enum Resource<'a> {
     UpdaterRemove,
     UpdaterRestore,
     DispatchLedger,
+    SecretsRequest,
+    SecretsPending,
+    SecretsSubmit(&'a str),
+    SecretsCancel(&'a str),
+    SecretsConsume(&'a str),
 }
 fn resource(path: &str) -> Option<Resource<'_>> {
     match path {
@@ -970,6 +983,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         "/v1/dispatch/evaluate" => Some(Resource::DispatchEvaluate),
         DISPATCH_LEDGER_PATH => Some(Resource::DispatchLedger),
+        SECRETS_REQUEST_PATH => Some(Resource::SecretsRequest),
+        SECRETS_PENDING_PATH => Some(Resource::SecretsPending),
         SCHEDULE_PREVIEW_PATH | LEGACY_FW_SCHEDULE_PREVIEW_PATH | API_SCHEDULE_PREVIEW_PATH => {
             Some(Resource::SchedulePreview)
         }
@@ -1054,6 +1069,21 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::AdHocThread(id));
+            }
+            if let Some(rest) = path.strip_prefix(SECRETS_ITEM_PREFIX) {
+                if let Some(id) = rest.strip_suffix(SECRETS_SUBMIT_SUFFIX) {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::SecretsSubmit(id));
+                }
+                if let Some(id) = rest.strip_suffix(SECRETS_CANCEL_SUFFIX) {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::SecretsCancel(id));
+                }
+                if let Some(id) = rest.strip_suffix(SECRETS_CONSUME_SUFFIX) {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::SecretsConsume(id));
+                }
+                return None;
             }
             if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX) {
                 if let Some(id) = rest.strip_suffix(CUSTOM_SCRIPTS_RUN_SUFFIX) {
@@ -1168,7 +1198,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::LoopsCatalog
         | Resource::ProviderCapabilities
         | Resource::LegacyThreadDetail
-        | Resource::UpdaterStatus => ALLOW,
+        | Resource::UpdaterStatus
+        | Resource::SecretsPending => ALLOW,
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1224,7 +1255,11 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
         | Resource::CoachLessonsPropose
-        | Resource::CoachLessonsVerify => "POST",
+        | Resource::CoachLessonsVerify
+        | Resource::SecretsRequest
+        | Resource::SecretsSubmit(_)
+        | Resource::SecretsCancel(_)
+        | Resource::SecretsConsume(_) => "POST",
         Resource::ColabSettings => "PATCH",
         Resource::FeatureRequest(_) => "PATCH, DELETE",
         Resource::Review(_) => "GET",
@@ -1286,7 +1321,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::LoopsCatalog
         | Resource::ProviderCapabilities
         | Resource::LegacyThreadDetail
-        | Resource::UpdaterStatus => matches!(method, "GET" | "HEAD"),
+        | Resource::UpdaterStatus
+        | Resource::SecretsPending => matches!(method, "GET" | "HEAD"),
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1346,7 +1382,11 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
         | Resource::CoachLessonsPropose
-        | Resource::CoachLessonsVerify => method == "POST",
+        | Resource::CoachLessonsVerify
+        | Resource::SecretsRequest
+        | Resource::SecretsSubmit(_)
+        | Resource::SecretsCancel(_)
+        | Resource::SecretsConsume(_) => method == "POST",
         Resource::ColabSettings => method == "PATCH",
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
@@ -1391,6 +1431,9 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
             MAX_UPDATER_BODY_BYTES
         }
         Resource::CoachLessonsPropose | Resource::CoachLessonsVerify => MAX_COACH_WRITE_BODY_BYTES,
+        Resource::SecretsRequest => MAX_SECRET_REQUEST_BODY_BYTES,
+        Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,
+        Resource::SecretsCancel(_) | Resource::SecretsConsume(_) => MAX_SECRET_ACTION_BODY_BYTES,
         Resource::Toggles => MAX_TOGGLES_BODY_BYTES,
         Resource::WebPrompt => {
             if web_host_uploads {
@@ -2011,7 +2054,12 @@ fn representation(
         | Resource::HookTimers
         | Resource::HookTimer(_)
         | Resource::HookTimerRun(_)
-        | Resource::HookTimerLogs(_) => {
+        | Resource::HookTimerLogs(_)
+        | Resource::SecretsRequest
+        | Resource::SecretsPending
+        | Resource::SecretsSubmit(_)
+        | Resource::SecretsCancel(_)
+        | Resource::SecretsConsume(_) => {
             unreachable!("route handled by dedicated responder")
         }
     }
@@ -2395,6 +2443,11 @@ fn preflight_head<'a>(
                 | Resource::UpdaterCheck
                 | Resource::UpdaterRemove
                 | Resource::UpdaterRestore
+                | Resource::SecretsRequest
+                | Resource::SecretsPending
+                | Resource::SecretsSubmit(_)
+                | Resource::SecretsCancel(_)
+                | Resource::SecretsConsume(_)
         ) && token.is_none()
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {
@@ -3999,6 +4052,7 @@ struct RouteServices<'a> {
     provider_ingest_transport: Option<&'a Arc<dyn ProviderIngestTransport>>,
     provider_secret_lookup: Option<&'a Arc<dyn SecretLookup>>,
     repo_updater: Option<&'a Arc<RepoUpdater>>,
+    secrets_prompt: Option<&'a SecretPromptStore>,
 }
 
 /// Route one complete HTTP/1.1 request with optional [`SessionService`] backing the
@@ -4587,6 +4641,58 @@ pub fn route_with_repo_updater_and_schedules(
     )
 }
 
+/// Route a complete request with a [`SecretPromptStore`] backing `/v1/secrets/*`.
+pub fn route_with_secrets_prompt(
+    raw: &[u8],
+    snap: &Snapshot,
+    secrets_prompt: &SecretPromptStore,
+    token: Option<&BearerToken>,
+    now: DateTime<Utc>,
+) -> Response {
+    route_full(
+        raw,
+        snap,
+        RouteServices {
+            secrets_prompt: Some(secrets_prompt),
+            ..RouteServices::default()
+        },
+        token,
+        &T3QuotaConfig::default(),
+        now,
+    )
+}
+
+fn is_secrets_prompt_resource(res: Resource<'_>) -> bool {
+    matches!(
+        res,
+        Resource::SecretsRequest
+            | Resource::SecretsPending
+            | Resource::SecretsSubmit(_)
+            | Resource::SecretsCancel(_)
+            | Resource::SecretsConsume(_)
+    )
+}
+
+fn respond_secrets_prompt(
+    res: Resource<'_>,
+    head: &Head<'_>,
+    store: Option<&SecretPromptStore>,
+    shutdown: Option<&AtomicBool>,
+    now: DateTime<Utc>,
+) -> Response {
+    let Some(store) = store else {
+        return error(503, "secrets_prompt_unavailable");
+    };
+    match res {
+        Resource::SecretsRequest => respond_secret_request(head, store, shutdown, now),
+        Resource::SecretsPending => respond_secret_pending(head, store),
+        Resource::SecretsSubmit(id) => respond_secret_submit(head, id, store),
+        Resource::SecretsCancel(id) => respond_secret_cancel(head, id, store),
+        Resource::SecretsConsume(id) => respond_secret_consume(head, id, store),
+        _ => error(404, "not_found"),
+    }
+}
+
 fn route_full(
     raw: &[u8],
     snap: &Snapshot,
@@ -4628,6 +4734,8 @@ fn route_full(
                 respond_schedules(res, &head, services.schedules, now)
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, services.hook_timers, now)
+            } else if is_secrets_prompt_resource(res) {
+                respond_secrets_prompt(res, &head, services.secrets_prompt, None, now)
             } else {
                 respond_preflighted(
                     res,
@@ -5345,11 +5453,13 @@ pub struct LoopbackServer {
     hook_timers: HookTimerAccess,
     repo_updater: Option<Arc<RepoUpdater>>,
     dispatch_ledger: Option<DispatchLedgerStore>,
+    secrets_prompt: Arc<SecretPromptStore>,
     shutdown: Arc<AtomicBool>,
     verifying_worktree: Arc<Mutex<Option<String>>>,
     active_web_prompts: Arc<AtomicUsize>,
     active_script_runs: Arc<AtomicUsize>,
     active_trace_sse: Arc<AtomicUsize>,
+    active_secret_waits: Arc<AtomicUsize>,
 }
 
 struct ActiveVerifyGuard(Arc<Mutex<Option<String>>>);
@@ -5441,11 +5551,13 @@ impl LoopbackServer {
             hook_timers: HookTimerAccess::Disabled,
             repo_updater: None,
             dispatch_ledger: None,
+            secrets_prompt: Arc::new(SecretPromptStore::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             verifying_worktree: Arc::new(Mutex::new(None)),
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
             active_script_runs: Arc::new(AtomicUsize::new(0)),
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
+            active_secret_waits: Arc::new(AtomicUsize::new(0)),
         })
     }
     /// Set the runtime environment reported by `/v1/health` and `/v1/status`.
@@ -5543,6 +5655,11 @@ impl LoopbackServer {
     /// Attach a [`DispatchLedgerStore`] backing `GET`/`HEAD`/`POST`/`PATCH /v1/dispatch/ledger`.
     pub fn with_dispatch_ledger(mut self, store: DispatchLedgerStore) -> Self {
         self.dispatch_ledger = Some(store);
+        self
+    }
+    /// Attach an explicit [`SecretPromptStore`] backing `/v1/secrets/*`.
+    pub fn with_secrets_prompt(mut self, store: Arc<SecretPromptStore>) -> Self {
+        self.secrets_prompt = store;
         self
     }
     /// Attach a [`CustomProviderStore`] backing `/v1/providers/custom*` and `/v1/providers/ingest`.
@@ -5982,6 +6099,37 @@ impl LoopbackServer {
                 }
                 return Ok(true);
             }
+            if res == Resource::SecretsRequest {
+                let Some(slot) =
+                    try_acquire_slot(&self.active_secret_waits, MAX_CONCURRENT_SECRET_WAITS)
+                else {
+                    write_response(&mut stream, error(429, "secret_wait_busy"));
+                    return Ok(true);
+                };
+                let store_owned = Arc::clone(&self.secrets_prompt);
+                let shutdown_owned = Arc::clone(&self.shutdown);
+                let raw_owned = raw;
+                if std::thread::Builder::new()
+                    .name("fw-secret-request".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let response = match parse_head(&raw_owned) {
+                            Ok(parsed_head) => respond_secret_request(
+                                &parsed_head,
+                                &store_owned,
+                                Some(&shutdown_owned),
+                                Utc::now(),
+                            ),
+                            Err(err_resp) => err_resp,
+                        };
+                        write_response(&mut stream, response);
+                    })
+                    .is_err()
+                {
+                    // Guard drops if spawn failed.
+                }
+                return Ok(true);
+            }
             if let Resource::CustomScriptRun(id) = res {
                 let Some(slot) = try_acquire_slot(
                     &self.active_script_runs,
@@ -6031,6 +6179,14 @@ impl LoopbackServer {
                 respond_schedules(res, &head, Some(&self.schedules), Utc::now())
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, Some(&self.hook_timers), Utc::now())
+            } else if is_secrets_prompt_resource(res) {
+                respond_secrets_prompt(
+                    res,
+                    &head,
+                    Some(self.secrets_prompt.as_ref()),
+                    Some(&self.shutdown),
+                    Utc::now(),
+                )
             } else {
                 let host_memory = (res == Resource::DispatchEvaluate)
                     .then(sample_memory)
@@ -6159,6 +6315,7 @@ impl Drop for LoopbackServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.events.notify_all();
+        self.secrets_prompt.notify_all();
     }
 }
 

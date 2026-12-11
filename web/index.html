@@ -32950,6 +32950,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (typeof window.__fwRefreshSidebarWorkers === "function") {
         try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
       }
+      if (typeof window.__fwPollPendingSecrets === "function") {
+        try { window.__fwPollPendingSecrets(); } catch (_) {}
+      }
       if (!active) {
         if (fwTraceSource) {
           try { fwTraceSource.close(); } catch (_) {}
@@ -33344,6 +33347,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const liveDataSnap = liveRes && liveRes.ok ? await liveRes.json().catch(() => null) : null;
 
           if (statusData) window.__fwLastOrchStatus = statusData;
+          if (typeof window.__fwPollPendingSecrets === "function") {
+            try { window.__fwPollPendingSecrets(); } catch (_) {}
+          }
           if (liveDataSnap) {
             window.liveData = window.__fwLiveSnapshot = liveDataSnap;
             if (typeof window.__fwRefreshOrchPipeline === "function") {
@@ -40727,6 +40733,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } catch (_) {}
       if (typeof window.__fwRefreshSidebarWorkers === "function") {
         try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
+      }
+      if (typeof window.__fwPollPendingSecrets === "function") {
+        try { window.__fwPollPendingSecrets(); } catch (_) {}
       }
       if (force) showToast("Live telemetry refreshed (" + fmtClockShort(data.generated_at) + ")");
     } catch (err) {
@@ -52975,34 +52984,192 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
 <script id="fwUxPolishWaveScript">
 (function () {
-  // 0. T3-style safe DOM Markdown renderer (paragraphs, bold, italic, inline code, links, lists, fenced code)
+  // 0. T3-style safe DOM Markdown renderer (paragraphs, bold, italic, inline code, images, thread chips, links, lists, fenced code, sandboxed HTML visuals)
+  function isSafeMediaUrl(raw) {
+    const u = String(raw || "").trim();
+    if (!u || /[\s"'<>`\\\u0000-\u001f]/.test(u)) return false;
+    if (u.startsWith("/api/uploads/")) {
+      const rest = u.slice("/api/uploads/".length);
+      return rest.length > 0 && !rest.includes("..") && !rest.includes("%") && !rest.includes("?") && !rest.includes("#") && /^[A-Za-z0-9._/-]+$/.test(rest);
+    }
+    if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isValidThreadLinkId(id) {
+    return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/.test(String(id || ""));
+  }
+
+  function createThreadChipEl(label, tid) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fw-md-thread-chip";
+    btn.dataset.fwThreadId = tid;
+    btn.title = "Open thread " + tid;
+    btn.textContent = label || ("thread:" + tid);
+    return btn;
+  }
+
+  function extractVisualSpec(lang, bodyText) {
+    const low = String(lang || "").trim().toLowerCase();
+    const raw = String(bodyText || "");
+    if (low === "html-preview" || low === "orbis-visual" || low === "orbis_html_preview") {
+      return { html: raw, title: low === "orbis-visual" ? "Orbis Visual" : "HTML Preview" };
+    }
+    if (low === "html" && /<!--\s*orbis_html_preview\s*-->/i.test(raw)) {
+      return { html: raw, title: "HTML Preview" };
+    }
+    if ((low === "json" || low === "") && raw.includes("orbis_html_preview")) {
+      try {
+        const parsed = JSON.parse(raw.trim());
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          (parsed.orbis_html_preview === true || parsed.type === "orbis_html_preview") &&
+          typeof parsed.html === "string"
+        ) {
+          return {
+            html: parsed.html,
+            title: typeof parsed.title === "string" && parsed.title.trim()
+              ? parsed.title.trim().slice(0, 80)
+              : "HTML Preview"
+          };
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function buildSandboxedSrcdoc(rawHtml) {
+    const MAX_PREVIEW_CHARS = 256 * 1024;
+    const clipped = String(rawHtml || "").slice(0, MAX_PREVIEW_CHARS);
+    const cspMeta =
+      '<meta http-equiv="Content-Security-Policy" content="' +
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+      "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; " +
+      "object-src 'none'; base-uri 'none'; form-action 'none';" +
+      '">';
+    return (
+      "<!doctype html><html><head><meta charset=\"utf-8\">" +
+      cspMeta +
+      "<style>" +
+      "html,body{margin:0;padding:12px;box-sizing:border-box;color-scheme:dark;" +
+      "background:#0b1020;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13.5px;line-height:1.45;}" +
+      "*{box-sizing:border-box;max-width:100%;}" +
+      "</style></head><body>" +
+      clipped +
+      "</body></html>"
+    );
+  }
+
+  function createSandboxedVisualCardEl(spec) {
+    const card = document.createElement("div");
+    card.className = "fw-visual-card";
+    const header = document.createElement("div");
+    header.className = "fw-visual-header";
+    const titleWrap = document.createElement("span");
+    titleWrap.className = "fw-visual-title";
+    titleWrap.textContent = spec.title || "HTML Preview";
+    const badge = document.createElement("span");
+    badge.className = "fw-visual-badge";
+    badge.textContent = "Sandboxed";
+    const left = document.createElement("div");
+    left.className = "fw-visual-header-left";
+    left.append(titleWrap, badge);
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "fw-visual-toggle-btn";
+    toggleBtn.setAttribute("aria-pressed", "false");
+    toggleBtn.textContent = "View source";
+    header.append(left, toggleBtn);
+
+    const iframe = document.createElement("iframe");
+    iframe.className = "fw-visual-iframe";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.setAttribute("loading", "lazy");
+    iframe.setAttribute("title", spec.title || "Sandboxed HTML Visual");
+    iframe.srcdoc = buildSandboxedSrcdoc(spec.html);
+
+    const sourcePre = document.createElement("pre");
+    sourcePre.className = "fw-visual-source";
+    sourcePre.hidden = true;
+    const sourceCode = document.createElement("code");
+    sourceCode.textContent = spec.html;
+    sourcePre.appendChild(sourceCode);
+
+    card.append(header, iframe, sourcePre);
+    return card;
+  }
+
+  window.__fwIsSafeMediaUrl = isSafeMediaUrl;
+  window.__fwIsValidThreadLinkId = isValidThreadLinkId;
+  window.__fwExtractVisualSpec = extractVisualSpec;
+  window.__fwBuildSandboxedSrcdoc = buildSandboxedSrcdoc;
+
   function appendInlineRich(parent, text) {
     const src = String(text || "");
-    const pattern = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*[^*\n]+?\*)/g;
+    const pattern = /(`[^`\n]+?`|!\[([^\]\n]*)\]\(([^)\s]+)\)|\[([^\]\n]+)\]\((orbis-thread:\/\/([A-Za-z0-9][A-Za-z0-9._:-]{0,95})|https?:\/\/[^\s)]+)\)|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|\bthread:([A-Za-z0-9][A-Za-z0-9._:-]{1,95}))/g;
     let last = 0;
     let match;
     while ((match = pattern.exec(src)) !== null) {
       if (match.index > last) parent.appendChild(document.createTextNode(src.slice(last, match.index)));
       const token = match[0];
-      if (token.startsWith("**") && token.endsWith("**")) {
-        const strong = document.createElement("strong");
-        strong.textContent = token.slice(2, -2);
-        parent.appendChild(strong);
-      } else if (token.startsWith("`") && token.endsWith("`")) {
+      if (token.startsWith("`") && token.endsWith("`")) {
         const code = document.createElement("code");
         code.textContent = token.slice(1, -1);
         parent.appendChild(code);
-      } else if (token.startsWith("[") && match[2] && match[3]) {
-        const a = document.createElement("a");
-        a.href = match[3];
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.textContent = match[2];
-        parent.appendChild(a);
+      } else if (token.startsWith("![")) {
+        const alt = match[2] || "";
+        const imgUrl = match[3] || "";
+        if (isSafeMediaUrl(imgUrl)) {
+          const fig = document.createElement("span");
+          fig.className = "fw-md-media";
+          const img = document.createElement("img");
+          img.className = "fw-md-img";
+          img.src = imgUrl;
+          img.alt = alt;
+          img.loading = "lazy";
+          img.referrerPolicy = "no-referrer";
+          fig.appendChild(img);
+          parent.appendChild(fig);
+        } else {
+          parent.appendChild(document.createTextNode(alt ? ("[image: " + alt + "]") : token));
+        }
+      } else if (token.startsWith("[") && match[4] && match[5]) {
+        const label = match[4];
+        const href = match[5];
+        if (match[6] && isValidThreadLinkId(match[6])) {
+          parent.appendChild(createThreadChipEl(label, match[6]));
+        } else if (/^https?:\/\//i.test(href)) {
+          const a = document.createElement("a");
+          a.href = href;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = label;
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(label));
+        }
+      } else if (token.startsWith("**") && token.endsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = token.slice(2, -2);
+        parent.appendChild(strong);
       } else if (token.startsWith("*") && token.endsWith("*")) {
         const em = document.createElement("em");
         em.textContent = token.slice(1, -1);
         parent.appendChild(em);
+      } else if (match[7]) {
+        const rawTid = match[7].replace(/[.,;:!?]+$/, "");
+        const trailing = match[7].slice(rawTid.length);
+        if (isValidThreadLinkId(rawTid)) {
+          parent.appendChild(createThreadChipEl("thread:" + rawTid, rawTid));
+          if (trailing) parent.appendChild(document.createTextNode(trailing));
+        } else {
+          parent.appendChild(document.createTextNode(token));
+        }
       } else {
         parent.appendChild(document.createTextNode(token));
       }
@@ -53014,12 +53181,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   window.fwRenderRichText = function fwRenderRichText(container, rawText) {
     if (!container) return;
     container.replaceChildren();
+    const trimmedRaw = String(rawText || "").trim();
+    if (trimmedRaw.startsWith("{") && trimmedRaw.endsWith("}") && trimmedRaw.includes("orbis_html_preview")) {
+      const topSpec = extractVisualSpec("json", trimmedRaw);
+      if (topSpec) {
+        container.appendChild(createSandboxedVisualCardEl(topSpec));
+        return;
+      }
+    }
     const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
       if (line.trim().startsWith("```")) {
+        const fenceLang = line.trim().slice(3).trim().split(/\s+/)[0] || "";
         i++;
         const codeLines = [];
         while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -53027,11 +53203,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           i++;
         }
         if (i < lines.length) i++;
-        const pre = document.createElement("pre");
-        const code = document.createElement("code");
-        code.textContent = codeLines.join("\n");
-        pre.appendChild(code);
-        container.appendChild(pre);
+        const blockBody = codeLines.join("\n");
+        const visualSpec = extractVisualSpec(fenceLang, blockBody);
+        if (visualSpec) {
+          container.appendChild(createSandboxedVisualCardEl(visualSpec));
+        } else {
+          const pre = document.createElement("pre");
+          const code = document.createElement("code");
+          code.textContent = blockBody;
+          pre.appendChild(code);
+          container.appendChild(pre);
+        }
         continue;
       }
       const heading = /^(#{1,3})\s+(.+)$/.exec(line.trim());
@@ -54619,6 +54801,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       if (typeof window.__fwRefreshSidebarWorkers === "function") {
         try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
+      }
+      if (typeof window.__fwPollPendingSecrets === "function") {
+        try { window.__fwPollPendingSecrets(); } catch (_) {}
       }
       if (typeof window.__fwSyncFloatingAgentPill === "function") {
         try { window.__fwSyncFloatingAgentPill(); } catch (_) {}
@@ -63320,6 +63505,236 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   text-underline-offset: 2px;
 }
 
+/* Sandboxed HTML/chart visual cards */
+.fw-visual-card {
+  margin: 10px 0;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--line-strong, rgba(148,163,184,0.3)) 80%, transparent);
+  background: rgba(8, 12, 24, 0.86);
+  max-width: 100%;
+}
+.fw-visual-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  background: color-mix(in srgb, var(--bg-card, #0f172a) 90%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--line, rgba(148,163,184,0.22)) 80%, transparent);
+}
+.fw-visual-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.fw-visual-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink, #f8fafc);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fw-visual-badge {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  color: var(--ink-2, #cbd5e1);
+  background: color-mix(in srgb, var(--accent, #ec4899) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #ec4899) 34%, transparent);
+}
+.fw-visual-toggle-btn {
+  border: 1px solid var(--line-strong, rgba(148,163,184,0.34));
+  background: transparent;
+  color: var(--ink-2, #cbd5e1);
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fw-visual-toggle-btn:hover {
+  color: var(--ink, #ffffff);
+  border-color: var(--accent, #ec4899);
+}
+.fw-visual-iframe {
+  display: block;
+  width: 100%;
+  height: 340px;
+  min-height: 160px;
+  max-height: 540px;
+  border: 0;
+  background: #0b1020;
+  resize: vertical;
+}
+.fw-visual-source {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 360px;
+  overflow: auto;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-2, #cbd5e1);
+  background: rgba(6, 9, 18, 0.92);
+}
+
+/* Inline media embeds & clickable thread chips */
+.fw-md-media {
+  display: block;
+  margin: 8px 0;
+}
+.fw-md-img {
+  display: block;
+  max-width: 100%;
+  max-height: 380px;
+  border-radius: 10px;
+  object-fit: contain;
+  border: 1px solid color-mix(in srgb, var(--line, rgba(148,163,184,0.22)) 80%, transparent);
+  background: rgba(8, 10, 16, 0.45);
+}
+.fw-md-thread-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1.5px 8px;
+  margin: 0 1px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent, #ec4899) 46%, transparent);
+  background: color-mix(in srgb, var(--accent, #ec4899) 16%, transparent);
+  color: var(--ink, #f8fafc);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.85em;
+  line-height: 1.4;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+.fw-md-thread-chip::before {
+  content: "\21B3";
+  opacity: 0.82;
+  font-size: 0.9em;
+}
+.fw-md-thread-chip:hover {
+  background: color-mix(in srgb, var(--accent, #ec4899) 26%, transparent);
+  border-color: var(--accent, #ec4899);
+}
+
+/* Secure request_secret modal */
+.fw-secret-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 99990;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(3, 6, 15, 0.72);
+  backdrop-filter: blur(8px);
+}
+.fw-secret-backdrop.is-open {
+  display: flex;
+}
+.fw-secret-modal {
+  width: min(440px, 100%);
+  border-radius: 16px;
+  padding: 18px 20px;
+  background: var(--bg-card, #0f172a);
+  border: 1px solid color-mix(in srgb, var(--accent, #ec4899) 42%, var(--line-strong, rgba(148,163,184,0.3)));
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+  color: var(--ink, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.fw-secret-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fw-secret-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink, #f8fafc);
+}
+.fw-secret-pill {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent, #ec4899) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #ec4899) 38%, transparent);
+  color: var(--ink-2, #cbd5e1);
+  white-space: nowrap;
+}
+.fw-secret-hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2, #cbd5e1);
+}
+.fw-secret-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fw-secret-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong, rgba(148,163,184,0.34));
+  background: rgba(6, 9, 18, 0.72);
+  color: var(--ink, #f8fafc);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 13.5px;
+}
+.fw-secret-input:focus {
+  outline: none;
+  border-color: var(--accent, #ec4899);
+}
+.fw-secret-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-3, #94a3b8);
+}
+.fw-secret-err {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger, #f87171);
+  min-height: 16px;
+}
+.fw-secret-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.fw-secret-btn {
+  border-radius: 9px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--line-strong, rgba(148,163,184,0.34));
+  background: transparent;
+  color: var(--ink-2, #cbd5e1);
+}
+.fw-secret-btn.is-primary {
+  background: var(--accent, #ec4899);
+  border-color: var(--accent, #ec4899);
+  color: #ffffff;
+}
+.fw-secret-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 /* Collapsible Subagents -> compact pill */
 .fw-subagents-card.is-minimized {
   padding: 0 !important;
@@ -63386,8 +63801,22 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       codeTokens.push('<code class="fw-md-code">' + code + '</code>');
       return "\u0000CODE" + idx + "\u0000";
     });
-    // Markdown links: file:// links become clean file pills (like T3 Code), https links stay clickable
+    // Safe markdown images: allow only /api/uploads/..., https://, and raster data:image/
+    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+      const unescUrl = url.replace(/&amp;/g, "&");
+      const ok = typeof window.__fwIsSafeMediaUrl === "function"
+        ? window.__fwIsSafeMediaUrl(unescUrl)
+        : (/^\/api\/uploads\/(?!.*\.\.)/.test(unescUrl) || /^https:\/\//i.test(unescUrl) || /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl));
+      if (!ok) return alt ? ('[image: ' + alt + ']') : '';
+      return '<span class="fw-md-media"><img class="fw-md-img" src="' + escHtml(unescUrl) + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer"></span>';
+    });
+    // Markdown links: orbis-thread:// chips, file:// pills, and https links
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
+      const threadMatch = /^orbis-thread:\/\/([A-Za-z0-9][A-Za-z0-9._:-]{0,95})$/.exec(href);
+      if (threadMatch) {
+        const tid = threadMatch[1];
+        return '<button type="button" class="fw-md-thread-chip" data-fw-thread-id="' + escHtml(tid) + '" title="Open thread ' + escHtml(tid) + '">' + label + '</button>';
+      }
       if (/^file:\/\//i.test(href)) {
         return '<span class="fw-md-file-chip" title="' + href + '">' + label + '</span>';
       }
@@ -63396,14 +63825,44 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
       return '<span class="fw-md-file-chip">' + label + '</span>';
     });
+    // Bare inline thread:<id> clickable chips (outside HTML tags)
+    s = s.replace(/(<[^>]+>)|\bthread:([A-Za-z0-9][A-Za-z0-9._:-]{1,95})/g, (whole, tag, rawTid) => {
+      if (tag) return tag;
+      const tid = rawTid.replace(/[.,;:!?]+$/, "");
+      const trail = rawTid.slice(tid.length);
+      if (!tid) return whole;
+      return '<button type="button" class="fw-md-thread-chip" data-fw-thread-id="' + escHtml(tid) + '" title="Open thread ' + escHtml(tid) + '">thread:' + escHtml(tid) + '</button>' + trail;
+    });
     s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
     s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || "");
     return s;
   }
 
+  function renderVisualCardHtml(spec) {
+    const title = escHtml(spec.title || "HTML Preview");
+    const srcdoc = typeof window.__fwBuildSandboxedSrcdoc === "function"
+      ? window.__fwBuildSandboxedSrcdoc(spec.html)
+      : String(spec.html || "");
+    return (
+      '<div class="fw-visual-card">' +
+      '<div class="fw-visual-header">' +
+      '<div class="fw-visual-header-left"><span class="fw-visual-title">' + title + '</span><span class="fw-visual-badge">Sandboxed</span></div>' +
+      '<button type="button" class="fw-visual-toggle-btn" aria-pressed="false">View source</button>' +
+      '</div>' +
+      '<iframe class="fw-visual-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" title="' + title + '" srcdoc="' + escHtml(srcdoc) + '"></iframe>' +
+      '<pre class="fw-visual-source" hidden><code>' + escHtml(spec.html || "") + '</code></pre>' +
+      '</div>'
+    );
+  }
+
   function renderFwMarkdown(text) {
     const src = String(text == null ? "" : text).replace(/\r\n/g, "\n");
+    const trimmed = src.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}") && trimmed.includes("orbis_html_preview") && typeof window.__fwExtractVisualSpec === "function") {
+      const topSpec = window.__fwExtractVisualSpec("json", trimmed);
+      if (topSpec) return renderVisualCardHtml(topSpec);
+    }
     const blocks = [];
     const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
     let lastIdx = 0;
@@ -63417,7 +63876,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     return blocks.map((blk) => {
       if (blk.type === "code") {
-        return '<pre class="fw-md-pre"><code>' + escHtml(blk.text.replace(/\n$/, "")) + '</code></pre>';
+        const bodyText = blk.text.replace(/\n$/, "");
+        const spec = typeof window.__fwExtractVisualSpec === "function"
+          ? window.__fwExtractVisualSpec(blk.lang, bodyText)
+          : null;
+        if (spec) return renderVisualCardHtml(spec);
+        return '<pre class="fw-md-pre"><code>' + escHtml(bodyText) + '</code></pre>';
       }
       const lines = blk.text.split("\n");
       const out = [];
@@ -66385,6 +66849,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         }).join("");
       }
       streamEl.innerHTML = html;
+      if (typeof window.fwRenderRichText === "function") {
+        const bubbles = streamEl.querySelectorAll(".fw-chat-msg .fw-chat-bubble");
+        msgs.forEach((m, idx) => {
+          const b = bubbles[idx];
+          if (b) window.fwRenderRichText(b, m.content || m.text || "");
+        });
+      }
       streamEl.querySelectorAll("[data-open-inspector]").forEach((c) => c.addEventListener("click", openInspector));
       streamEl.scrollTop = streamEl.scrollHeight;
     } catch (e) {
@@ -89122,6 +89593,274 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
 
   pollUiVersion();
   window.setInterval(pollUiVersion, UI_VERSION_POLL_INTERVAL_MS);
+})();
+</script>
+<script id="fwT3VisualsAndSecretsScript">
+(() => {
+  "use strict";
+
+  // 1. Delegated interaction handlers for sandboxed visual source toggles and clickable thread chips
+  document.addEventListener("click", (ev) => {
+    const toggleBtn = ev.target && ev.target.closest ? ev.target.closest(".fw-visual-toggle-btn") : null;
+    if (toggleBtn) {
+      const card = toggleBtn.closest(".fw-visual-card");
+      if (!card) return;
+      const iframe = card.querySelector(".fw-visual-iframe");
+      const source = card.querySelector(".fw-visual-source");
+      if (!iframe || !source) return;
+      const showingSource = !source.hidden;
+      source.hidden = showingSource;
+      iframe.hidden = !showingSource;
+      toggleBtn.setAttribute("aria-pressed", String(!showingSource));
+      toggleBtn.textContent = showingSource ? "View source" : "Show preview";
+      return;
+    }
+
+    const threadChip = ev.target && ev.target.closest ? ev.target.closest(".fw-md-thread-chip[data-fw-thread-id]") : null;
+    if (threadChip) {
+      const tid = String(threadChip.getAttribute("data-fw-thread-id") || "").trim();
+      if (!tid) return;
+      if (typeof window.__fwIsValidThreadLinkId === "function" && !window.__fwIsValidThreadLinkId(tid)) return;
+      ev.preventDefault();
+      if (typeof window.__fwLoadChatThread === "function") {
+        window.__fwLoadChatThread(tid);
+      }
+    }
+  });
+
+  // 2. Secure request_secret modal + piggybacked /v1/secrets/pending poller
+  const MIN_POLL_GAP_MS = 1800;
+  let pollInFlight = false;
+  let lastPollAtMs = 0;
+  let activeRequest = null;
+  let submitting = false;
+  let modalRefs = null;
+
+  function ensureSecretModal() {
+    if (modalRefs) return modalRefs;
+    const backdrop = document.createElement("div");
+    backdrop.id = "fwSecretPromptBackdrop";
+    backdrop.className = "fw-secret-backdrop";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.setAttribute("aria-labelledby", "fwSecretModalTitle");
+
+    const modal = document.createElement("form");
+    modal.className = "fw-secret-modal";
+    modal.autocomplete = "off";
+
+    const head = document.createElement("div");
+    head.className = "fw-secret-head";
+    const title = document.createElement("h3");
+    title.id = "fwSecretModalTitle";
+    title.className = "fw-secret-title";
+    title.textContent = "Secret Required";
+    const pill = document.createElement("span");
+    pill.className = "fw-secret-pill";
+    head.append(title, pill);
+
+    const hint = document.createElement("p");
+    hint.className = "fw-secret-hint";
+    hint.hidden = true;
+
+    const inputRow = document.createElement("div");
+    inputRow.className = "fw-secret-input-row";
+    const input = document.createElement("input");
+    input.type = "password";
+    input.className = "fw-secret-input";
+    input.placeholder = "Enter secret value…";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.setAttribute("autocorrect", "off");
+    input.setAttribute("autocapitalize", "off");
+    input.setAttribute("data-1p-ignore", "true");
+    input.setAttribute("data-lpignore", "true");
+    input.setAttribute("aria-label", "Secret value");
+
+    const revealBtn = document.createElement("button");
+    revealBtn.type = "button";
+    revealBtn.className = "fw-secret-btn";
+    revealBtn.textContent = "Show";
+    revealBtn.setAttribute("aria-label", "Toggle visibility");
+    revealBtn.addEventListener("click", () => {
+      const nextVisible = input.type === "password";
+      input.type = nextVisible ? "text" : "password";
+      revealBtn.textContent = nextVisible ? "Hide" : "Show";
+    });
+    inputRow.append(input, revealBtn);
+
+    const note = document.createElement("p");
+    note.className = "fw-secret-note";
+    note.textContent = "Delivered securely to the local daemon. Never logged or saved to chat history.";
+
+    const errEl = document.createElement("p");
+    errEl.className = "fw-secret-err";
+    errEl.setAttribute("role", "alert");
+
+    const actions = document.createElement("div");
+    actions.className = "fw-secret-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "fw-secret-btn";
+    cancelBtn.textContent = "Cancel";
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "submit";
+    submitBtn.className = "fw-secret-btn is-primary";
+    submitBtn.textContent = "Submit";
+    actions.append(cancelBtn, submitBtn);
+
+    modal.append(head, hint, inputRow, note, errEl, actions);
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    function clearAndClose() {
+      input.value = "";
+      input.type = "password";
+      revealBtn.textContent = "Show";
+      errEl.textContent = "";
+      submitting = false;
+      submitBtn.disabled = false;
+      cancelBtn.disabled = false;
+      activeRequest = null;
+      backdrop.classList.remove("is-open");
+    }
+
+    async function handleCancel() {
+      if (!activeRequest || submitting) return;
+      const reqId = activeRequest.request_id;
+      submitting = true;
+      submitBtn.disabled = true;
+      cancelBtn.disabled = true;
+      input.value = "";
+      try {
+        await fetch("/v1/secrets/" + encodeURIComponent(reqId) + "/cancel", {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+      } catch (_) {}
+      clearAndClose();
+    }
+
+    cancelBtn.addEventListener("click", handleCancel);
+    backdrop.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        handleCancel();
+      }
+    });
+
+    modal.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (!activeRequest || submitting) return;
+      const secretVal = input.value;
+      if (!secretVal) {
+        errEl.textContent = "Please enter a value or click Cancel.";
+        input.focus();
+        return;
+      }
+      const reqId = activeRequest.request_id;
+      submitting = true;
+      submitBtn.disabled = true;
+      cancelBtn.disabled = true;
+      errEl.textContent = "";
+      input.value = "";
+      input.type = "password";
+      revealBtn.textContent = "Show";
+      try {
+        let resp = await fetch("/v1/secrets/" + encodeURIComponent(reqId) + "/submit", {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ value: secretVal })
+        });
+        if (resp && resp.status === 401) {
+          await fetch("/", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
+          resp = await fetch("/v1/secrets/" + encodeURIComponent(reqId) + "/submit", {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ value: secretVal })
+          });
+        }
+        if (!resp || !resp.ok) {
+          errEl.textContent = "Could not deliver secret (HTTP " + (resp ? resp.status : "error") + ").";
+          submitting = false;
+          submitBtn.disabled = false;
+          cancelBtn.disabled = false;
+          input.focus();
+          return;
+        }
+        clearAndClose();
+      } catch (_) {
+        errEl.textContent = "Network error submitting secret.";
+        submitting = false;
+        submitBtn.disabled = false;
+        cancelBtn.disabled = false;
+      }
+    });
+
+    modalRefs = { backdrop, title, pill, hint, input, revealBtn, errEl, clearAndClose };
+    return modalRefs;
+  }
+
+  function showSecretPrompt(req) {
+    const refs = ensureSecretModal();
+    activeRequest = req;
+    refs.title.textContent = String(req.label || "Secret Required");
+    refs.pill.textContent = req.delivery === "token" ? "One-shot token" : "Private 0600 file";
+    const hintText = String(req.hint || "").trim();
+    refs.hint.textContent = hintText;
+    refs.hint.hidden = !hintText;
+    refs.input.value = "";
+    refs.input.type = "password";
+    refs.revealBtn.textContent = "Show";
+    refs.errEl.textContent = "";
+    refs.backdrop.classList.add("is-open");
+    window.setTimeout(() => { try { refs.input.focus(); } catch (_) {} }, 30);
+  }
+
+  async function pollPendingSecrets() {
+    if (pollInFlight || window.FW_DEMO || document.hidden) return;
+    const now = Date.now();
+    if (now - lastPollAtMs < MIN_POLL_GAP_MS) return;
+    pollInFlight = true;
+    lastPollAtMs = now;
+    try {
+      let resp = await fetch("/v1/secrets/pending", {
+        cache: "no-store",
+        credentials: "same-origin"
+      }).catch(() => null);
+      if (resp && resp.status === 401) {
+        await fetch("/", { cache: "no-store", credentials: "same-origin" }).catch(() => null);
+        resp = await fetch("/v1/secrets/pending", {
+          cache: "no-store",
+          credentials: "same-origin"
+        }).catch(() => null);
+      }
+      if (!resp || !resp.ok) return;
+      const data = await resp.json().catch(() => null);
+      const pending = Array.isArray(data && data.pending) ? data.pending : [];
+      if (activeRequest) {
+        const stillThere = pending.some((p) => p && p.request_id === activeRequest.request_id);
+        if (!stillThere && !submitting && modalRefs) {
+          modalRefs.clearAndClose();
+        }
+      }
+      if (!activeRequest && pending.length > 0 && pending[0] && pending[0].request_id) {
+        showSecretPrompt(pending[0]);
+      }
+    } catch (_) {
+    } finally {
+      pollInFlight = false;
+    }
+  }
+
+  window.__fwPollPendingSecrets = pollPendingSecrets;
 })();
 </script>
 </body>

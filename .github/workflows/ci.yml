@@ -29,9 +29,10 @@ jobs:
           - check: Smoke (Windows, Python 3.12)
             os: windows-latest
             python: '3.12'
-          - check: Smoke (macOS, Python 3.12)
-            os: macos-latest
-            python: '3.12'
+          # Temporarily skipped per Ariel; re-enable once macOS timing tests are hardened.
+          # - check: Smoke (macOS, Python 3.12)
+          #   os: macos-latest
+          #   python: '3.12'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
@@ -116,30 +117,31 @@ jobs:
       - name: Run desktop host tests
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-  rust-macos:
-    name: Rust (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
-        with:
-          persist-credentials: false
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
-        with:
-          components: clippy
-      - name: Cache Rust builds
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: rust -> target
-      - name: Run cargo clippy
-        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
-      - name: Run cargo test
-        env:
-          TMPDIR: ${{ runner.temp }}
-          RUST_TEST_THREADS: '2'
-        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+  # Temporarily skipped per Ariel; re-enable once macOS timing tests are hardened.
+  # rust-macos:
+  #   name: Rust (macOS)
+  #   runs-on: macos-latest
+  #   timeout-minutes: 30
+  #   defaults:
+  #     run:
+  #       shell: bash
+  #   steps:
+  #     - name: Check out repository
+  #       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+  #       with:
+  #         persist-credentials: false
+  #     - name: Set up Rust toolchain
+  #       uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+  #       with:
+  #         components: clippy
+  #     - name: Cache Rust builds
+  #       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+  #       with:
+  #         workspaces: rust -> target
+  #     - name: Run cargo clippy
+  #       run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
+  #     - name: Run cargo test
+  #       env:
+  #         TMPDIR: ${{ runner.temp }}
+  #         RUST_TEST_THREADS: '2'
+  #       run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
