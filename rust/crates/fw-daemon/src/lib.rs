@@ -34,6 +34,7 @@ pub mod idle_compaction;
 pub mod host;
 pub mod html_render_safety;
 pub mod http;
+pub mod http_guards;
 pub mod keep_awake;
 pub mod launcher_watch;
 mod ledger;

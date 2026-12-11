@@ -38,7 +38,7 @@ pub const DEFAULT_SUBSCRIBER_QUEUE_CAPACITY: usize = 64;
 /// Default hard cap on concurrent active SSE subscribers.
 pub const DEFAULT_MAX_SUBSCRIBERS: usize = 64;
 /// Default idle duration (seconds) before emitting an unsequenced SSE keepalive heartbeat.
-pub const SSE_HEARTBEAT_IDLE_SECS: u64 = 15;
+pub const SSE_HEARTBEAT_IDLE_SECS: u64 = crate::http_guards::HEARTBEAT_INTERVAL.as_secs();
 /// Default idle heartbeat cadence for open SSE connections.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS);
 /// Default socket write timeout in seconds applied to SSE streams so wedged TCP peers disconnect.
@@ -1562,7 +1562,7 @@ pub fn stream_to_writer<W: Write>(
                     return StreamExit::Shutdown;
                 }
                 let now = Instant::now();
-                if should_emit_idle_heartbeat(last_activity, now, config.heartbeat_interval) {
+                if crate::http_guards::reserve_heartbeat(&mut last_activity, now, config.heartbeat_interval) {
                     // Emit an unsequenced heartbeat frame only after a full idle window so
                     // flowing real events suppress redundant keep-alives and never overwrite
                     // the client's Last-Event-ID or evict real events from the replay ring.
@@ -1570,7 +1570,6 @@ pub fn stream_to_writer<W: Write>(
                     if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
                         return StreamExit::IoError;
                     }
-                    last_activity = Instant::now();
                 }
             }
             RecvOutcome::Lagged => {
@@ -2659,7 +2658,7 @@ mod tests {
     #[test]
     fn idle_only_heartbeats_suppress_keepalive_during_event_flow_and_emit_when_idle() {
         const {
-            assert!(SSE_HEARTBEAT_IDLE_SECS == 15);
+            assert!(SSE_HEARTBEAT_IDLE_SECS == 20);
         }
         assert_eq!(
             DEFAULT_HEARTBEAT_INTERVAL,
