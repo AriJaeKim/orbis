@@ -39,6 +39,8 @@ use crate::{
         RAG_TRACE_EVENT_KIND, RagRouteInput, RagTraceRecord, truncate_utf8_bytes,
     },
     harness_api::HarnessService,
+    queued_run_order::{Lane, QueuedRun, queued_runs_in_delivery_order},
+    wake_inbox::{KIND_DELEGATE_COMPLETION, WakeInbox},
     http::{
         BearerToken, Response, RuntimeEnvironment, SCHEMA_VERSION, Snapshot, error,
         error_with_retry_after, etag, json_response, none_match,
@@ -154,6 +156,9 @@ pub const MAX_TRACE_RAG_ITEMS: usize = 8;
 pub const MAX_TRACE_ITEM_SNIPPET_CHARS: usize = 512;
 /// Maximum Unicode scalar values retained for item metadata fields (`source`, `kind`, `path_or_id`).
 pub const MAX_TRACE_ITEM_META_CHARS: usize = 160;
+/// Bound the amount of automatic event context added to any one prompt.
+const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
+const MAX_QUEUED_WAKE_NOTICE_BYTES: usize = 256;
 /// Maximum queued mid-turn steer messages retained per thread/prompt target.
 pub const MAX_QUEUED_STEERS: usize = 16;
 /// Maximum byte length of a single mid-turn steer message (4 KiB).
@@ -1516,6 +1521,84 @@ impl PromptSteerQueue {
             return Vec::new();
         };
         bucket.items.drain(..).collect()
+    }
+
+    /// Append queued input in delivery order and return the steers applied to this turn.
+    /// The active-thread guard serializes turns for the same thread.
+    fn apply_to_prompt(
+        &self,
+        thread_id: &str,
+        inbox: &WakeInbox,
+        prompt: &mut String,
+    ) -> (Vec<PromptSteerItem>, std::collections::HashSet<u64>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut empty = VecDeque::new();
+        let steers = inner
+            .buckets
+            .get_mut(thread_id)
+            .map_or(&mut empty, |bucket| &mut bucket.items);
+        let wakes = inbox.pending_for_prompt(thread_id);
+        let requested_at_ms = |timestamp: &str| {
+            DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
+        };
+        let runs: Vec<_> = steers
+            .iter()
+            .enumerate()
+            .map(|(position, steer)| QueuedRun {
+                id: steer.id.clone(),
+                ordinal: position as u64,
+                queue_position: None,
+                requested_at_ms: requested_at_ms(&steer.created_at),
+                lane: Lane::UserFollowUp,
+            })
+            .chain(wakes.iter().enumerate().map(|(position, wake)| QueuedRun {
+                id: wake.sequence.to_string(),
+                ordinal: position as u64,
+                queue_position: None,
+                requested_at_ms: requested_at_ms(&wake.emitted_at),
+                lane: if wake.kind == KIND_DELEGATE_COMPLETION {
+                    Lane::DelegatedCompletion
+                } else {
+                    Lane::Wake
+                },
+            }))
+            .collect();
+        if runs.is_empty() {
+            return (Vec::new(), std::collections::HashSet::new());
+        }
+
+        prompt.push_str(if wakes.is_empty() {
+            "\n\n[Steer instructions]:\n"
+        } else {
+            "\n\n[Queued thread updates]:\n"
+        });
+        let mut applied_steers = Vec::new();
+        let mut applied_wakes = std::collections::HashSet::new();
+        for run in queued_runs_in_delivery_order(&runs) {
+            if run.lane == Lane::UserFollowUp {
+                let steer = steers.pop_front().expect("ordered steer is still queued");
+                prompt.push_str("- ");
+                prompt.push_str(&steer.message);
+                prompt.push('\n');
+                applied_steers.push(steer);
+            } else {
+                if applied_wakes.len() == MAX_QUEUED_WAKE_NOTICES_PER_PROMPT {
+                    break;
+                }
+                let wake = &wakes[run.ordinal as usize];
+                let payload = secrets::redact_string(&wake.payload.to_string());
+                prompt.push_str("- Wake event (");
+                prompt.push_str(&wake.kind);
+                prompt.push_str("): ");
+                prompt.push_str(truncate_utf8_bytes(&payload, MAX_QUEUED_WAKE_NOTICE_BYTES));
+                prompt.push('\n');
+                applied_wakes.insert(wake.sequence);
+            }
+        }
+        (applied_steers, applied_wakes)
     }
 
     /// Move every steer queued under `from` to the front of `to`, keeping FIFO order.
@@ -4899,6 +4982,7 @@ pub struct WebHostConfig {
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, Arc<AtomicU8>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
+    prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
     pub(crate) task_routing_toggles: Option<ToggleStore>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
@@ -5011,6 +5095,11 @@ impl WebHostConfig {
         self
     }
 
+    pub(crate) fn with_prompt_wake_inbox(mut self, inbox: Arc<WakeInbox>) -> Self {
+        self.prompt_wake_inbox = inbox;
+        self
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -5029,6 +5118,7 @@ impl WebHostConfig {
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
             prompt_threads: None,
+            prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,
             task_routing_toggles: None,
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
@@ -8515,15 +8605,15 @@ pub fn respond_api_prompt_with_all_stores(
     }
 
     let mut applied_steers = Vec::new();
+    let mut applied_wakes = std::collections::HashSet::new();
     if let (Some(tid), Some(cfg)) = (thread_id.as_deref(), config) {
-        let drained = cfg.prompt_steer_queue.drain(tid);
+        let (drained, wakes) = cfg.prompt_steer_queue.apply_to_prompt(
+            tid,
+            &cfg.prompt_wake_inbox,
+            &mut prompt_text,
+        );
+        applied_wakes = wakes;
         if !drained.is_empty() {
-            prompt_text.push_str("\n\n[Steer instructions]:\n");
-            for item in &drained {
-                prompt_text.push_str("- ");
-                prompt_text.push_str(&item.message);
-                prompt_text.push('\n');
-            }
             if let Some(pid) = prompt_id.as_deref() {
                 let summary = drained
                     .iter()
@@ -8676,6 +8766,11 @@ pub fn respond_api_prompt_with_all_stores(
         Ok(out) => {
             if is_forbidden_model(&out.model) {
                 return error(502, "forbidden_model");
+            }
+            if let Some(cfg) = config
+                && !applied_wakes.is_empty()
+            {
+                cfg.prompt_wake_inbox.mark_applied_to_prompt(&applied_wakes);
             }
             let thread_reply_truncated = match recording {
                 Some((store, id)) => match append_thread_prompt_message(store, id, "assistant", &out.reply, Utc::now()) {
@@ -14229,6 +14324,62 @@ mod tests {
             MAX_QUEUED_STEERS
         );
         assert!(cfg.prompt_steer_queue.list("thr_bounds").is_empty());
+    }
+
+    #[test]
+    fn live_prompt_drains_three_lanes_in_request_order_and_keeps_inbox_cursor() {
+        let thread = "thr_three_lanes";
+        let now = fixed_now();
+        let inbox = Arc::new(WakeInbox::new());
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_executor(executor.clone())
+            .with_prompt_wake_inbox(inbox.clone());
+        cfg.prompt_steer_queue.enqueue(thread, "first steer", now).unwrap();
+        let later = now + chrono::Duration::seconds(1);
+        cfg.prompt_steer_queue.enqueue(thread, "second steer", later).unwrap();
+        inbox.push(
+            thread,
+            crate::wake_inbox::KIND_PR_UPDATE,
+            json!({"marker": "wake notice"}),
+            later.to_rfc3339(),
+        );
+        inbox.push(
+            thread,
+            KIND_DELEGATE_COMPLETION,
+            json!({"marker": "child finished"}),
+            later.to_rfc3339(),
+        );
+        inbox.push(
+            "other-thread",
+            KIND_DELEGATE_COMPLETION,
+            json!({"marker": "other child"}),
+            now.to_rfc3339(),
+        );
+
+        let payload = json!({"prompt":"go","provider":"claude","thread_id":thread}).to_string();
+        let request = http_post("/api/prompt", payload.as_bytes(), "");
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        assert_eq!(route_with_web_host(&request, &snap, &cfg, None, later).status, 200);
+        assert_eq!(route_with_web_host(&request, &snap, &cfg, None, later).status, 200);
+        let recorded = executor.recorded.lock().unwrap();
+        let prompt = &recorded[0].prompt;
+        let positions = ["first steer", "child finished", "wake notice", "second steer"]
+            .map(|marker| prompt.find(marker).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!prompt.contains("other child"));
+        assert!(!recorded[1].prompt.contains("[Queued thread updates]"));
+
+        let first_page = inbox.poll(Some(thread), 0, 1);
+        assert_eq!(first_page.events[0].kind, crate::wake_inbox::KIND_PR_UPDATE);
+        assert!(first_page.has_more);
+        let second_page = inbox.poll(Some(thread), first_page.next_since, 1);
+        assert_eq!(second_page.events[0].kind, KIND_DELEGATE_COMPLETION);
+        assert_eq!(inbox.pending_for_prompt("other-thread").len(), 1);
     }
 
     #[test]

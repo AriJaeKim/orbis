@@ -10,7 +10,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Mutex,
+};
 
 /// Maximum events retained across all threads.
 pub const MAX_INBOX_EVENTS: usize = 512;
@@ -47,11 +50,17 @@ pub struct InboxPage {
     pub has_more: bool,
 }
 
+#[derive(Debug)]
+struct RetainedEvent {
+    event: InboxEvent,
+    applied_to_prompt: bool,
+}
+
 #[derive(Debug, Default)]
 struct InboxState {
     sequence: u64,
     discarded_through: u64,
-    events: VecDeque<InboxEvent>,
+    events: VecDeque<RetainedEvent>,
 }
 
 /// Thread-safe bounded wake inbox shared by the session service and the PR watcher.
@@ -82,14 +91,17 @@ impl WakeInbox {
         if state.events.len() >= MAX_INBOX_EVENTS
             && let Some(evicted) = state.events.pop_front()
         {
-            state.discarded_through = evicted.sequence;
+            state.discarded_through = evicted.event.sequence;
         }
-        state.events.push_back(InboxEvent {
-            sequence,
-            thread_id: thread_id.to_owned(),
-            kind: kind.to_owned(),
-            emitted_at: emitted_at.into(),
-            payload,
+        state.events.push_back(RetainedEvent {
+            event: InboxEvent {
+                sequence,
+                thread_id: thread_id.to_owned(),
+                kind: kind.to_owned(),
+                emitted_at: emitted_at.into(),
+                payload,
+            },
+            applied_to_prompt: false,
         });
         sequence
     }
@@ -104,6 +116,7 @@ impl WakeInbox {
         let mut matching = state
             .events
             .iter()
+            .map(|record| &record.event)
             .filter(|e| e.sequence > since && thread_id.is_none_or(|id| e.thread_id == id));
         let events: Vec<InboxEvent> = matching.by_ref().take(limit).cloned().collect();
         let has_more = matching.next().is_some();
@@ -114,6 +127,29 @@ impl WakeInbox {
             discarded_through: state.discarded_through,
             next_since,
             has_more,
+        }
+    }
+
+    pub(crate) fn pending_for_prompt(&self, thread_id: &str) -> Vec<InboxEvent> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .events
+            .iter()
+            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
+            .map(|record| record.event.clone())
+            .collect()
+    }
+
+    pub(crate) fn mark_applied_to_prompt(&self, sequences: &HashSet<u64>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for record in &mut state.events {
+            if sequences.contains(&record.event.sequence) {
+                record.applied_to_prompt = true;
+            }
         }
     }
 
@@ -132,6 +168,7 @@ impl WakeInbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .events
             .iter()
+            .map(|record| &record.event)
             .filter(|e| e.thread_id == thread_id)
             .cloned()
             .collect()

@@ -7,38 +7,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// Rank of the most restrictive runtime mode.
-const RANK_APPROVAL_REQUIRED: u8 = 0;
-const RANK_AUTO_ACCEPT_EDITS: u8 = 1;
-const RANK_AUTO: u8 = 2;
-const RANK_FULL_ACCESS: u8 = 3;
+pub use fw_core::managed_policy::RuntimeMode;
+
 /// Rank of the most restrictive interaction mode.
 const RANK_PLAN: u8 = 0;
 const RANK_DEFAULT: u8 = 1;
 
-/// How much freedom an agent has, lowest to highest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuntimeMode {
-    ApprovalRequired,
-    AutoAcceptEdits,
-    Auto,
-    FullAccess,
-}
-
-impl RuntimeMode {
-    fn rank(self) -> u8 {
-        match self {
-            Self::ApprovalRequired => RANK_APPROVAL_REQUIRED,
-            Self::AutoAcceptEdits => RANK_AUTO_ACCEPT_EDITS,
-            Self::Auto => RANK_AUTO,
-            Self::FullAccess => RANK_FULL_ACCESS,
-        }
-    }
-}
-
 /// Whether `mode` grants more than `ceiling`; no ceiling allows every mode.
 pub fn is_runtime_mode_above(mode: RuntimeMode, ceiling: Option<RuntimeMode>) -> bool {
-    ceiling.is_some_and(|c| mode.rank() > c.rank())
+    mode.is_above(ceiling)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

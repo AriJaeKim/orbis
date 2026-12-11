@@ -4,6 +4,11 @@
 #![forbid(unsafe_code)]
 
 use crate::context_policy::ContextPolicy;
+use crate::dispatch_mode_limit::{
+    DispatchModes, DomainEvent, InteractionMode, RuntimeMode, exceeded_dispatch_mode_limit,
+    runtime_mode_ceiling_refusal,
+};
+use fw_core::managed_policy::{PolicyPlatform, managed_policy_path, read_managed_policy_file};
 use crate::wake_inbox::{KIND_DELEGATE_COMPLETION, WakeInbox};
 use crate::threads::{
     DelegateRun, DelegateState, MAX_SUMMARY_BYTES, NewDelegate, NewMessage, NewThread, StoreError,
@@ -125,6 +130,22 @@ impl PermissionMode {
         self > parent
     }
 
+    fn dispatch_modes(self) -> DispatchModes {
+        DispatchModes {
+            runtime_mode: match self {
+                Self::ReadOnly | Self::Supervised => RuntimeMode::ApprovalRequired,
+                Self::AutoAcceptEdits => RuntimeMode::AutoAcceptEdits,
+                Self::Auto => RuntimeMode::Auto,
+                Self::FullAccess => RuntimeMode::FullAccess,
+            },
+            interaction_mode: if self == Self::ReadOnly {
+                InteractionMode::Plan
+            } else {
+                InteractionMode::Default
+            },
+        }
+    }
+
     /// Resolve the requested mode (defaulting to [`PermissionMode::Supervised`]) and clamp it
     /// to the authoritative parent ceiling.
     pub fn enforce_ceiling(
@@ -132,7 +153,15 @@ impl PermissionMode {
         parent_ceiling: Option<PermissionMode>,
     ) -> Result<PermissionMode, RunnerError> {
         let effective = requested.unwrap_or_default();
-        Ok(parent_ceiling.map_or(effective, |ceiling| effective.min(ceiling)))
+        Ok(match parent_ceiling {
+            Some(ceiling)
+                if exceeded_dispatch_mode_limit(ceiling.dispatch_modes(), effective.dispatch_modes())
+                    .is_some() =>
+            {
+                ceiling
+            }
+            _ => effective,
+        })
     }
 }
 
@@ -1217,6 +1246,7 @@ pub enum ServiceError {
     NotFound(String),
     Conflict(String),
     RunnerUnconfigured,
+    RuntimeModeCeiling,
     Runner(RunnerError),
     Internal(String),
     /// A requested optional capability (such as worktree isolation) is not configured.
@@ -1230,6 +1260,7 @@ impl fmt::Display for ServiceError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::RunnerUnconfigured => write!(f, "no delegate runner configured"),
+            Self::RuntimeModeCeiling => f.write_str("managed runtime mode ceiling exceeded"),
             Self::Runner(err) => write!(f, "runner error: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
             Self::Unavailable(code) => write!(f, "unavailable: {code}"),
@@ -1471,6 +1502,7 @@ pub struct SessionService {
     pub(crate) delegate_logs_enabled: bool,
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
+    managed_policy_path: PathBuf,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     emitted_runs: Arc<Mutex<HashSet<String>>>,
@@ -1500,6 +1532,7 @@ impl SessionService {
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
             runner,
+            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
             wakeups: Arc::new(Mutex::new(Vec::new())),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             emitted_runs: Arc::new(Mutex::new(HashSet::new())),
@@ -1831,6 +1864,24 @@ impl SessionService {
         let permission_mode =
             PermissionMode::enforce_ceiling(input.permission_mode, Some(parent_ceiling))
                 .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+
+        let policy = read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| ServiceError::Unavailable("managed_policy_unavailable"))?;
+        if let Some(policy) = policy
+            && let Some(ceiling) = policy.limits.max_runtime_mode
+        {
+            let thread_id = &input.parent_thread_id;
+            let events = [DomainEvent::RunCreated {
+                thread_id: thread_id.clone(),
+            }];
+            let modes = HashMap::from([(
+                thread_id.clone(),
+                permission_mode.dispatch_modes().runtime_mode,
+            )]);
+            if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {
+                return Err(ServiceError::RuntimeModeCeiling);
+            }
+        }
 
         // Reserve runner capacity BEFORE persisting the delegate record so a 503
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
@@ -3074,6 +3125,73 @@ pub(crate) mod tests {
             Utc::now(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn live_delegate_dispatch_checks_managed_and_parent_modes_before_starting() {
+        let root = temp_root("fw-runner-managed-ceiling");
+        let stub = Arc::new(StubAgentRunner::new());
+        let mut svc = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+        svc.managed_policy_path = root.join("policy.json");
+        let now = Utc::now();
+        let parent = "parent-modes";
+        svc.create_thread(
+            NewThread {
+                id: Some(parent.into()),
+                title: "Parent".into(),
+                provider: "claude".into(),
+                model: "claude-opus-4-6".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+        let sidecar = root.join("sessions/permission-ceilings/parent-modes.json");
+        let set_parent = |mode: PermissionMode| {
+            fs::write(
+                &sidecar,
+                serde_json::json!({"schema_version": 1, "permission_ceiling": mode}).to_string(),
+            )
+            .unwrap();
+        };
+        fs::write(
+            &svc.managed_policy_path,
+            r#"{"schema_version":1,"organization":"Example","limits":{"max_runtime_mode":"auto-accept-edits"}}"#,
+        )
+        .unwrap();
+
+        set_parent(PermissionMode::FullAccess);
+        let mut request = delegate_request("child-modes", parent);
+        request.permission_mode = Some(PermissionMode::Auto);
+        assert!(matches!(
+            svc.create_delegate(request.clone(), now),
+            Err(ServiceError::RuntimeModeCeiling)
+        ));
+        assert!(matches!(
+            svc.get_delegate("child-modes"),
+            Err(ServiceError::NotFound(_))
+        ));
+        assert!(stub.recorded_runs().is_empty());
+
+        request.permission_mode = Some(PermissionMode::AutoAcceptEdits);
+        let (_, accepted) = svc.create_delegate(request, now).unwrap();
+        assert_eq!(accepted.env["FW_PERMISSION_MODE"], "auto_accept_edits");
+
+        set_parent(PermissionMode::ReadOnly);
+        let mut request = delegate_request("child-plan", parent);
+        request.permission_mode = Some(PermissionMode::Supervised);
+        request.parent_permission_ceiling = Some(PermissionMode::FullAccess);
+        let (_, planned) = svc.create_delegate(request, now).unwrap();
+        assert_eq!(planned.env["FW_PERMISSION_MODE"], "read_only");
+
+        fs::write(&svc.managed_policy_path, "{bad policy").unwrap();
+        let request = delegate_request("child-malformed-policy", parent);
+        assert!(matches!(
+            svc.create_delegate(request, now),
+            Err(ServiceError::Unavailable("managed_policy_unavailable"))
+        ));
+        assert_eq!(stub.recorded_runs().len(), 2);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn delegate_request(id: &str, parent: &str) -> StartDelegateRequest {
