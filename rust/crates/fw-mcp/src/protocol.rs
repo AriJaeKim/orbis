@@ -9,6 +9,7 @@ use crate::strict_json::{
     contains_nul, encode_compact_string, encode_frame, parse_strict_bytes, redact_secrets,
     MAX_FILE_JSON_DEPTH, MAX_OUTPUT_FRAME_BYTES, MAX_REQUEST_JSON_DEPTH,
 };
+use crate::tool_exposure::{SearchableTool, ToolExposure, ToolExposureMode, TOOL_SEARCH};
 use crate::tools::{
     call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context,
 };
@@ -24,6 +25,8 @@ pub const DEFAULT_SERVER_NAME: &str = "fw";
 pub const SERVER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-read-only");
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1 << 20; // 1 MiB
 pub const MAX_CANCELLED_TRACKED: usize = 256;
+const INLINE_TOOL_FRAME_BYTES: usize = 10_000;
+const STDIO_SESSION: &str = "stdio";
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -50,6 +53,8 @@ pub struct ServerConfig {
     pub fixed_now: Option<f64>,
     /// Token-efficiency switches for `tools/call` answers.
     pub compact: CompactOptions,
+    /// Start with core tools and discover additional tools through tool_search.
+    pub tool_exposure: bool,
 }
 
 impl ServerConfig {
@@ -64,6 +69,7 @@ impl ServerConfig {
             max_output_bytes: MAX_OUTPUT_FRAME_BYTES,
             fixed_now: None,
             compact: CompactOptions::default(),
+            tool_exposure: false,
         }
     }
 }
@@ -75,11 +81,12 @@ pub struct CancelledNotice {
     pub reason: Option<String>,
 }
 
-/// Stateful-per-session MCP server (holds only configuration and bounded cancellation log;
-/// all tool reads are stateless and read-only on each call).
+/// Stateful stdio session with a bounded cancellation log and optional tool discovery.
 pub struct McpServer {
     config: ServerConfig,
     cancelled: VecDeque<CancelledNotice>,
+    exposure: ToolExposure,
+    list_changed: bool,
 }
 
 impl McpServer {
@@ -87,6 +94,8 @@ impl McpServer {
         Self {
             config,
             cancelled: VecDeque::new(),
+            exposure: ToolExposure::new(),
+            list_changed: false,
         }
     }
 
@@ -105,6 +114,87 @@ impl McpServer {
             text.push_str(&collab_tools::instructions(&self.config.skill_dir));
         }
         text
+    }
+
+    fn tool_catalog(&self) -> Vec<Value> {
+        list_tools_with_context(
+            &self.config.skill_dir,
+            self.config.collab_file.as_deref(),
+            self.config.pinned_agent.as_deref(),
+        )
+    }
+
+    fn deferred_tool_page(&self, id: Value, cursor: Option<&Value>) -> Value {
+        let mut tools: Vec<_> = self.tool_catalog().into_iter().filter(|tool| {
+            tool["name"].as_str().is_some_and(|name| {
+                self.exposure.is_listed(STDIO_SESSION, name, ToolExposureMode::Deferred)
+            })
+        }).collect();
+        tools.push(json!({
+            "name": TOOL_SEARCH,
+            "description": "Find additional tools by keyword and add them to this session's tool list.",
+            "inputSchema": {
+                "type": "object", "properties": { "query": { "type": "string" } },
+                "required": ["query"], "additionalProperties": false
+            }
+        }));
+        let start = match cursor {
+            None => 0,
+            Some(cursor) => match cursor.as_str().and_then(|s| s.parse::<usize>().ok()) {
+                Some(index) if index < tools.len() => index,
+                _ => return jsonrpc_error(id, ERR_INVALID_PARAMS, "invalid cursor"),
+            },
+        };
+        let mut page = Vec::new();
+        let mut last_frame = None;
+        for (index, tool) in tools.iter().enumerate().skip(start) {
+            page.push(tool);
+            let mut result = json!({ "tools": page });
+            if index + 1 < tools.len() {
+                result["nextCursor"] = json!((index + 1).to_string());
+            }
+            let frame = jsonrpc_result(id.clone(), result);
+            if !fits_inline(&frame) {
+                break;
+            }
+            last_frame = Some(frame);
+        }
+        last_frame.unwrap_or_else(|| jsonrpc_error(id, ERR_INTERNAL, "tool descriptor exceeds inline budget"))
+    }
+
+    fn search_tools(&mut self, id: Value, args: &Map<String, Value>) -> Value {
+        let Some(query) = args.get("query").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+            return jsonrpc_error(id, ERR_INVALID_PARAMS, "query must be a non-empty string");
+        };
+        if args.len() != 1 {
+            return jsonrpc_error(id, ERR_INVALID_PARAMS, "unknown tool_search argument");
+        }
+        let catalog: Vec<_> = self.tool_catalog().into_iter().filter_map(|tool| {
+            Some(SearchableTool {
+                name: tool["name"].as_str()?.to_owned(),
+                description: tool["description"].as_str()?.to_owned(),
+                input_schema: tool["inputSchema"].clone(),
+                enabled: true,
+            })
+        }).collect();
+        let outcome = self.exposure.search(STDIO_SESSION, query, ToolExposureMode::Deferred, &catalog);
+        self.list_changed |= outcome.list_changed;
+        let matches: Vec<_> = outcome.tools.iter().map(|tool| tool.to_json()).collect();
+        let payload = json!({ "tools": matches });
+        let mut frame = jsonrpc_result(id.clone(), json!({
+            "content": [{ "type": "text", "text": payload.to_string() }],
+            "isError": false
+        }));
+        if !fits_inline(&frame) {
+            // Keep the JSON valid if quoting descriptions expands the content.
+            let names: Vec<_> = outcome.tools.iter().map(|tool| &tool.name).collect();
+            frame["result"]["content"][0]["text"] = json!({ "tools": names.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>() }).to_string().into();
+        }
+        if fits_inline(&frame) {
+            frame
+        } else {
+            jsonrpc_error(id, ERR_INVALID_REQUEST, "request id exceeds inline budget")
+        }
     }
 
     fn now_secs(&self) -> f64 {
@@ -189,7 +279,7 @@ impl McpServer {
                         "protocolVersion": version,
                         "capabilities": {
                             "tools": {
-                                "listChanged": false
+                                "listChanged": self.config.tool_exposure
                             }
                         },
                         "serverInfo": {
@@ -202,12 +292,12 @@ impl McpServer {
             }
             "ping" => Some(jsonrpc_result(id_val, json!({}))),
             "tools/list" => {
-                let tools = list_tools_with_context(
-                    &self.config.skill_dir,
-                    self.config.collab_file.as_deref(),
-                    self.config.pinned_agent.as_deref(),
-                );
-                Some(jsonrpc_result(id_val, json!({ "tools": tools })))
+                let frame = if self.config.tool_exposure {
+                    self.deferred_tool_page(id_val, params_map.get("cursor"))
+                } else {
+                    jsonrpc_result(id_val, json!({ "tools": self.tool_catalog() }))
+                };
+                Some(frame)
             }
             "tools/call" => {
                 let Some(tool_name) = params_map.get("name").and_then(Value::as_str) else {
@@ -224,6 +314,16 @@ impl McpServer {
                         ));
                     }
                 };
+                if self.config.tool_exposure {
+                    if tool_name == TOOL_SEARCH {
+                        return Some(self.search_tools(id_val, &args_map));
+                    }
+                    if !self.exposure.is_listed(STDIO_SESSION, tool_name, ToolExposureMode::Deferred)
+                        || !self.tool_catalog().iter().any(|tool| tool["name"] == tool_name)
+                    {
+                        return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
+                    }
+                }
                 let opts = &self.config.compact;
                 if opts.compact_default {
                     apply_compact_defaults(tool_name, &mut args_map);
@@ -372,10 +472,24 @@ impl McpServer {
                             return Ok(());
                         }
                     }
+                    if std::mem::take(&mut self.list_changed)
+                        && !write_safe_frame(
+                            &mut writer,
+                            &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
+                            Value::Null,
+                            max_output,
+                        )?
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
     }
+}
+
+fn fits_inline(frame: &Value) -> bool {
+    serde_json::to_vec(frame).is_ok_and(|bytes| bytes.len() < INLINE_TOOL_FRAME_BYTES)
 }
 
 fn is_valid_id(value: &Value) -> bool {

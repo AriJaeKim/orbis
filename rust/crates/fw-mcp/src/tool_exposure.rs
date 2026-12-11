@@ -61,7 +61,7 @@ pub struct ListedTool {
 }
 
 impl ListedTool {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut value = json!({ "name": self.name, "description": self.description });
         if let Some(schema) = &self.input_schema {
             value["inputSchema"] = schema.clone();
@@ -169,25 +169,16 @@ impl ToolExposure {
         matches.truncate(MAX_RESULTS);
         if proxy {
             return SearchOutcome {
-                tools: budgeted(matches.iter().map(|(t, _)| *t)),
+                tools: budgeted(matches.iter().map(|(t, _)| *t), true),
                 list_changed: false,
             };
         }
-        let list_changed = !matches.is_empty();
-        if list_changed {
-            self.load(session, matches.iter().map(|(t, _)| t.name.clone()));
+        let tools = budgeted(matches.iter().map(|(t, _)| *t), false);
+        let list_changed = tools.iter().any(|tool| !self.is_listed(session, &tool.name, mode));
+        if !tools.is_empty() {
+            self.load(session, tools.iter().map(|tool| tool.name.clone()));
         }
-        SearchOutcome {
-            tools: matches
-                .iter()
-                .map(|(t, _)| ListedTool {
-                    name: t.name.clone(),
-                    description: t.description.clone(),
-                    input_schema: None,
-                })
-                .collect(),
-            list_changed,
-        }
+        SearchOutcome { tools, list_changed }
     }
 
     /// Whether `tool` is visible to `session` in `mode`.
@@ -203,14 +194,14 @@ impl ToolExposure {
 }
 
 /// Fit results into the byte budget: full schema, else compact, else stop (never empty).
-fn budgeted<'a>(found: impl Iterator<Item = &'a SearchableTool>) -> Vec<ListedTool> {
+fn budgeted<'a>(found: impl Iterator<Item = &'a SearchableTool>, include_schema: bool) -> Vec<ListedTool> {
     let mut results: Vec<ListedTool> = Vec::new();
     let mut rendered: Vec<Value> = Vec::new();
     for tool in found {
         let full = ListedTool {
             name: tool.name.clone(),
             description: tool.description.clone(),
-            input_schema: Some(tool.input_schema.clone()),
+            input_schema: include_schema.then(|| tool.input_schema.clone()),
         };
         let compact = ListedTool {
             input_schema: None,

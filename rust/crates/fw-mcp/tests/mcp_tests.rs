@@ -963,6 +963,97 @@ fn test_commercial_neutral_labels_in_wire_output_and_sources() {
 }
 
 #[test]
+fn deferred_stdio_discovers_only_enabled_tools_and_notifies_on_unlock() {
+    let tmp = TempDir::new("deferred_stdio");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fw-mcp"))
+        .arg("--skill-dir")
+        .arg(&tmp.path)
+        .arg("--defer-tools")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let search = |id, query| json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": "tool_search", "arguments": { "query": query } }
+    });
+    let list = |id| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list" });
+    let mut input = child.stdin.take().unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        list(2),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"usage_status"}}),
+        search(3, "collab_read"),
+        search(4, "usage_status"),
+        search(5, "usage_status"),
+        list(6),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"usage_status"}}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let response = child.wait_with_output().unwrap();
+    assert!(response.status.success());
+    let output = std::str::from_utf8(&response.stdout).unwrap();
+    let frames: Vec<Value> = output.lines().map(|line| {
+        assert!(line.len() < 10_000);
+        serde_json::from_str(line).unwrap()
+    }).collect();
+    assert_eq!(frames.len(), 9);
+    assert_eq!(frames[0]["result"]["capabilities"]["tools"]["listChanged"], true);
+    let names = |frame: &Value| -> Vec<String> {
+        frame["result"]["tools"].as_array().unwrap().iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let mut direct = names(&frames[1]);
+    direct.sort();
+    assert_eq!(direct, ["delegate_task", "orchestrator_capabilities", "task_status", "tool_search"]);
+    let search_result = |frame: &Value| -> Value {
+        serde_json::from_str(frame["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(frames[2]["error"]["code"], ERR_INVALID_PARAMS);
+    assert_eq!(search_result(&frames[3])["tools"], json!([]));
+    assert_eq!(search_result(&frames[4])["tools"][0]["name"], "usage_status");
+    assert_eq!(frames[5]["method"], "notifications/tools/list_changed");
+    assert!(frames[5].get("id").is_none());
+    assert_eq!(search_result(&frames[6]), search_result(&frames[4]));
+    assert!(names(&frames[7]).iter().any(|name| name == "usage_status"));
+    assert_eq!(frames[8]["result"]["isError"], false);
+}
+
+#[test]
+fn deferred_tool_list_paginates_full_schemas_under_the_inline_limit() {
+    let tmp = TempDir::new("deferred_pages");
+    let mut config = ServerConfig::new(tmp.path.clone());
+    config.tool_exposure = true;
+    let mut server = McpServer::new(config);
+    // Exact names ensure each search unlocks the tool irrespective of other results.
+    let catalog = fw_mcp::tools::list_tools(&tmp.path);
+    for tool in &catalog {
+        server.handle_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "tool_search", "arguments": { "query": tool["name"] } }
+        })).unwrap();
+    }
+    let mut params = json!({});
+    let mut listed = Vec::new();
+    let mut pages = 0;
+    for _ in 0..=catalog.len() {
+        let frame = server.handle_value(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": params
+        })).unwrap();
+        assert!(frame.to_string().len() < 10_000);
+        pages += 1;
+        listed.extend(frame["result"]["tools"].as_array().unwrap().iter().cloned());
+        let Some(next) = frame["result"].get("nextCursor") else { break };
+        params = json!({ "cursor": next });
+    }
+    assert!(pages > 1);
+    assert_eq!(&listed[..catalog.len()], &catalog);
+    assert_eq!(listed[catalog.len()]["name"], "tool_search");
+}
+
+#[test]
 fn test_binary_stdio_round_trip_and_clean_eof() {
     let tmp = TempDir::new("binary_stdio");
     let now_approx = std::time::SystemTime::now()

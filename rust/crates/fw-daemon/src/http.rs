@@ -6377,6 +6377,34 @@ impl LoopbackServer {
     }
     /// Serve at most one pending connection. Returns `Ok(false)` when none was waiting.
     /// A broken client only loses its own connection.
+    pub(crate) fn tick_usage_limit_recovery(
+        &self, snap: &Snapshot<'_>, sessions: &SessionService, now: DateTime<Utc>,
+    ) {
+        let Some(slot) = try_acquire_slot(&self.active_web_prompts, MAX_CONCURRENT_WEB_PROMPTS) else {
+            return;
+        };
+        let store = sessions.thread_store();
+        let Some(held) = self.web_host.take_due_prompt(&store, snap.status, now) else {
+            return;
+        };
+        let config = self.web_host.clone()
+            .with_prompt_threads(store)
+            .with_prompt_wake_inbox(sessions.wake_inbox());
+        let status = snap.status.clone();
+        let providers = snap.providers.clone();
+        let recovery = held.clone();
+        if std::thread::Builder::new()
+            .name("fw-usage-limit-recovery".into())
+            .spawn(move || {
+                let _slot = slot;
+                recovery.resume(&Snapshot { status: &status, providers: &providers }, &config, now);
+            })
+            .is_err()
+        {
+            self.web_host.restore_held_prompt(held);
+        }
+    }
+
     pub fn serve_one(&self, snap: &Snapshot) -> io::Result<bool> {
         self.serve_one_with_sessions(snap, None)
     }

@@ -896,6 +896,8 @@ pub struct Options {
     /// Opt-in `/v1/prs` PR/CI watch with its background `gh` poll
     /// (`pr_watch.enabled: true`; off by default).
     pub pr_watch_enabled: bool,
+    /// Resume recorded web prompts after a known provider quota reset (off by default).
+    pub usage_limit_recovery: bool,
     /// Publish `slot_refill.json` each tick (`slot_refill.enabled: true`; off by default).
     pub slot_refill: bool,
     /// Local summary for `GET /v1/token-economics`. `None` leaves it unavailable.
@@ -1033,6 +1035,7 @@ impl Options {
             delegate_logs_enabled: endpoint_enabled("delegate_logs"),
             verify_endpoint_enabled: endpoint_enabled("verify_endpoint"),
             pr_watch_enabled: endpoint_enabled("pr_watch"),
+            usage_limit_recovery: endpoint_enabled("usage_limit_recovery"),
             slot_refill,
             token_economics_summary,
             token_economics_rates,
@@ -1406,6 +1409,11 @@ where
             } else {
                 web_host
             };
+            let web_host = if options.usage_limit_recovery {
+                web_host.with_usage_limit_recovery()
+            } else {
+                web_host
+            };
             web_host.with_dynamic_rag(Arc::clone(&dynamic_rag_stage))
         });
         let wake_router = match crate::wake_router::WakeRouter::open(options.wake_router.clone(), dir) {
@@ -1572,6 +1580,13 @@ where
                         snapshot: status.clone(),
                         updated_at: status["updated_at"].as_str().map(str::to_owned),
                     });
+                if options.usage_limit_recovery && let Some(sessions) = &sessions {
+                    server.tick_usage_limit_recovery(
+                        &Snapshot { status: &status, providers: &options.providers },
+                        sessions,
+                        Utc::now(),
+                    );
+                }
                 server.refresh_token_economics();
             }
             // Advisory data only: a publish failure must not stop the daemon.

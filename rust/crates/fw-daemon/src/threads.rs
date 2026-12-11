@@ -1444,6 +1444,12 @@ impl ThreadStore {
         self.threads_dir.join(format!("{id}.deleting"))
     }
 
+    pub(crate) fn allows_limit_recovery(&self, id: &str, now_ms: i64) -> bool {
+        self.read_preferences(id).is_ok_and(|prefs| {
+            !prefs.settled_override && prefs.snoozed_until_ms.is_none_or(|until| until <= now_ms)
+        })
+    }
+
     fn read_preferences(&self, id: &str) -> Result<ThreadPreferences, StoreError> {
         const MAX_PREFERENCES_BYTES: usize = 4096;
         match read(&self.preferences_path(id), MAX_PREFERENCES_BYTES) {
