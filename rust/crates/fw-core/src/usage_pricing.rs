@@ -28,6 +28,8 @@ SOFTWARE.
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
+use crate::cache_warming::CacheWarmingPrices;
+
 const PER_MILLION: f64 = 1_000_000.0;
 const TOKENS_PER_K: u64 = 1_000;
 const MAX_THRESHOLD_DIGITS: usize = 7;
@@ -73,6 +75,16 @@ struct Rates {
     read: f64,
     write: f64,
     hour: f64,
+    // Usage accounting keeps its fallbacks. Warming can only spend against
+    // cache rates backed by a quote (including known tier/speed scaling).
+    quoted_cache: CacheQuotes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CacheQuotes {
+    read: bool,
+    write: bool,
+    hour: bool,
 }
 
 impl Rates {
@@ -90,25 +102,44 @@ impl Rates {
         };
         let input = field("input_cost_per_token")?;
         let output = field("output_cost_per_token").or(output_fallback)?;
-        let cache = |name, base_field: fn(Self) -> f64, fallback| {
-            field(name)
-                .or_else(|| {
-                    base.filter(|b| b.input > 0.0)
-                        .map(|b| base_field(b) / b.input * input)
-                })
-                .unwrap_or(fallback)
-        };
-        let write = cache("cache_creation_input_token_cost", |b| b.write, input);
+        let cache =
+            |name, base_field: fn(Self) -> f64, quoted: fn(CacheQuotes) -> bool, fallback| {
+                if let Some(rate) = field(name) {
+                    return (rate, rate >= 0.0);
+                }
+                let inherited = base.filter(|b| b.input > 0.0);
+                let missing = entry.get(format!("{name}{suffix}")).is_none();
+                let rate = inherited.map_or(fallback, |b| base_field(b) / b.input * input);
+                (
+                    rate,
+                    missing && inherited.is_some_and(|b| quoted(b.quoted_cache)),
+                )
+            };
+        let (read, read_quoted) =
+            cache("cache_read_input_token_cost", |b| b.read, |q| q.read, input);
+        let (write, write_quoted) = cache(
+            "cache_creation_input_token_cost",
+            |b| b.write,
+            |q| q.write,
+            input,
+        );
+        let (hour, hour_quoted) = cache(
+            "cache_creation_input_token_cost_above_1hr",
+            |b| b.hour,
+            |q| q.hour,
+            write,
+        );
         Some(Self {
             input,
             output,
+            read,
             write,
-            read: cache("cache_read_input_token_cost", |b| b.read, input),
-            hour: cache(
-                "cache_creation_input_token_cost_above_1hr",
-                |b| b.hour,
-                write,
-            ),
+            hour,
+            quoted_cache: CacheQuotes {
+                read: read_quoted,
+                write: write_quoted,
+                hour: hour_quoted,
+            },
         })
     }
 
@@ -119,7 +150,24 @@ impl Rates {
             read: self.read * by,
             write: self.write * by,
             hour: self.hour * by,
+            quoted_cache: self.quoted_cache,
         }
+    }
+
+    fn merge(&mut self, other: Self) -> Option<()> {
+        let quoted_cache = self.quoted_cache;
+        if *self
+            != (Self {
+                quoted_cache,
+                ..other
+            })
+        {
+            return None;
+        }
+        self.quoted_cache.read &= other.quoted_cache.read;
+        self.quoted_cache.write &= other.quoted_cache.write;
+        self.quoted_cache.hour &= other.quoted_cache.hour;
+        Some(())
     }
 }
 
@@ -155,15 +203,14 @@ impl Speeds {
 
     fn merge(&mut self, other: &Self) -> Option<()> {
         fn fill(a: &mut Option<Rates>, b: Option<Rates>) -> Option<()> {
-            if a.is_some() && b.is_some() && *a != b {
-                return None;
+            if let (Some(a), Some(b)) = (a.as_mut(), b) {
+                a.merge(b)?;
+            } else {
+                *a = a.or(b);
             }
-            *a = a.or(b);
             Some(())
         }
-        if self.standard != other.standard {
-            return None;
-        }
+        self.standard.merge(other.standard)?;
         fill(&mut self.fast, other.fast)?;
         fill(&mut self.ultrafast, other.ultrafast)
     }
@@ -234,6 +281,12 @@ impl ModelRate {
             .find(|(threshold, _)| prompt > u128::from(**threshold) * calls)
             .map(|(_, tier)| tier)
             .unwrap_or(&self.base)
+    }
+
+    fn effective_rates(&self, tier: &Speeds, speed: Speed) -> Rates {
+        tier.selected(speed)
+            .or_else(|| self.base.selected(speed))
+            .unwrap_or(tier.standard)
     }
 }
 
@@ -313,6 +366,35 @@ impl RateTable {
         let key = model_key(model);
         priceable(&key) && !self.0.contains_key(&key)
     }
+
+    /// Looks up the quote for the same model, prompt tier, and speed used for
+    /// usage accounting. `usage` describes the request shape to price.
+    pub fn cache_warming_prices(
+        &self,
+        usage: &Usage<'_>,
+        overrides: Option<&Overrides>,
+    ) -> Option<CacheWarmingPrices> {
+        let rate = self.model_rate(usage, overrides)?;
+        let rates = rate.effective_rates(rate.tier(usage), usage.speed);
+        Some(CacheWarmingPrices {
+            input_usd_per_token: Some(rates.input),
+            cache_read_usd_per_token: rates.quoted_cache.read.then_some(rates.read),
+            cache_write_5m_usd_per_token: rates.quoted_cache.write.then_some(rates.write),
+            cache_write_1h_usd_per_token: rates.quoted_cache.hour.then_some(rates.hour),
+            output_usd_per_token: Some(rates.output),
+        })
+    }
+
+    fn model_rate<'a>(
+        &'a self,
+        usage: &Usage<'_>,
+        overrides: Option<&'a Overrides>,
+    ) -> Option<&'a ModelRate> {
+        overrides
+            .and_then(|o| o.0.get(usage.model.trim()))
+            .or_else(|| usage.rate_model.and_then(|m| self.lookup(m)))
+            .or_else(|| self.lookup(usage.model))
+    }
 }
 
 #[derive(Debug)]
@@ -339,6 +421,11 @@ impl Overrides {
                 .unwrap_or(price.input_per_million),
             write,
             hour: write,
+            quoted_cache: CacheQuotes {
+                read: price.cache_read_per_million.is_some(),
+                write: price.cache_write_per_million.is_some(),
+                hour: false,
+            },
         }
         .scaled(1.0 / PER_MILLION);
         self.0.insert(
@@ -420,17 +507,11 @@ pub fn price_usage(
         speed_premium_usd: 0.0,
         cache_savings_usd,
     };
-    let Some(rate) = custom
-        .or_else(|| usage.rate_model.and_then(|m| table.lookup(m)))
-        .or_else(|| table.lookup(usage.model))
-    else {
+    let Some(rate) = table.model_rate(usage, overrides) else {
         return reported.map(|cost| unsplit(cost, 0.0));
     };
     let tier = rate.tier(usage);
-    let rates = tier
-        .selected(usage.speed)
-        .or_else(|| rate.base.selected(usage.speed))
-        .unwrap_or(tier.standard);
+    let rates = rate.effective_rates(tier, usage.speed);
     let savings = usage.cached_input as f64 * (rates.input - rates.read);
     let categories = CategoryCost::calculate(usage, rates);
     let list = categories.total();

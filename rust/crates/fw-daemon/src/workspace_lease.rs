@@ -5,9 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+use fw_core::shared_checkout_guard::{canonicalize_nearest_ancestor, workspace_path_components};
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsString;
+use std::path::Path;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 /// Distinguishes exclusive checkpoint/worktree restore operations from shared turn startups.
@@ -22,7 +23,7 @@ pub enum ReservationKind {
 #[derive(Debug, Clone)]
 struct Reservation {
     id: u64,
-    cwd: PathBuf,
+    cwd: Vec<OsString>,
     kind: ReservationKind,
 }
 
@@ -45,7 +46,7 @@ struct ReservationState {
 
 /// Coordinates per-directory exclusive leases and overlapping-path restore/turn-start reservations.
 pub struct WorkspaceCoordinator {
-    leases: Mutex<HashMap<PathBuf, Arc<LeaseEntry>>>,
+    leases: Mutex<HashMap<Vec<OsString>, Arc<LeaseEntry>>>,
     reservations: Mutex<ReservationState>,
     reservation_cv: Condvar,
 }
@@ -68,7 +69,7 @@ impl WorkspaceCoordinator {
 
     /// Acquires a per-`cwd` non-reentrant exclusive lease and returns an RAII guard.
     pub fn acquire_lease<'a>(&'a self, cwd: impl AsRef<Path>) -> WorkspaceLeaseGuard<'a> {
-        let key = cwd.as_ref().to_path_buf();
+        let key = workspace_key(cwd.as_ref());
         let entry = {
             let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map
@@ -113,33 +114,27 @@ impl WorkspaceCoordinator {
         cwd: impl AsRef<Path>,
         kind: ReservationKind,
     ) -> WorkspaceReservationGuard<'a> {
-        let canonical = canonicalize_nearest_ancestor(cwd.as_ref());
+        let canonical = workspace_key(cwd.as_ref());
+        let mut probe = Reservation {
+            id: 0,
+            cwd: canonical,
+            kind,
+        };
         let mut state = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
-        let id = loop {
-            let probe = Reservation {
-                id: 0,
-                cwd: canonical.clone(),
-                kind,
-            };
-            let has_conflict = state
-                .active
-                .iter()
-                .any(|held| reservations_conflict(held, &probe));
-            if !has_conflict {
-                state.next_id = state.next_id.wrapping_add(1);
-                let id = state.next_id;
-                state.active.push(Reservation {
-                    id,
-                    cwd: canonical,
-                    kind,
-                });
-                break id;
-            }
+        while state
+            .active
+            .iter()
+            .any(|held| reservations_conflict(held, &probe))
+        {
             state = self
                 .reservation_cv
                 .wait(state)
                 .unwrap_or_else(|e| e.into_inner());
-        };
+        }
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        probe.id = id;
+        state.active.push(probe);
         drop(state);
 
         WorkspaceReservationGuard {
@@ -160,7 +155,7 @@ impl WorkspaceCoordinator {
         f()
     }
 
-    fn release_lease(&self, key: &Path, entry: &Arc<LeaseEntry>) {
+    fn release_lease(&self, key: &[OsString], entry: &Arc<LeaseEntry>) {
         let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         slot.held = false;
@@ -186,7 +181,7 @@ impl WorkspaceCoordinator {
 /// RAII guard for a per-workspace lease.
 pub struct WorkspaceLeaseGuard<'a> {
     coordinator: &'a WorkspaceCoordinator,
-    key: PathBuf,
+    key: Vec<OsString>,
     entry: Arc<LeaseEntry>,
 }
 
@@ -226,70 +221,15 @@ pub fn with_turn_start_reservation<R>(cwd: impl AsRef<Path>, f: impl FnOnce() ->
     GLOBAL_COORDINATOR.with_turn_start(cwd, f)
 }
 
-/// Canonicalizes `target` or, if it does not yet exist (e.g. a cleaned-up worktree about to be
-/// recreated), resolves its nearest existing ancestor and re-appends the remaining suffix.
-fn canonicalize_nearest_ancestor(target: &Path) -> PathBuf {
-    if let Ok(resolved) = fs::canonicalize(target) {
-        return resolved;
-    }
-    let mut missing_suffix = Vec::new();
-    let mut cur = target;
-    while let Some(name) = cur.file_name() {
-        missing_suffix.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        if parent == cur {
-            break;
-        }
-        cur = parent;
-        if let Ok(mut resolved) = fs::canonicalize(cur) {
-            for part in missing_suffix.into_iter().rev() {
-                resolved.push(part);
-            }
-            return resolved;
-        }
-    }
-    target.to_path_buf()
+fn workspace_key(cwd: &Path) -> Vec<OsString> {
+    canonicalize_nearest_ancestor(cwd)
+        .map(|canonical| workspace_path_components(&canonical))
+        .unwrap_or_default()
 }
 
-fn normalize_component(comp: Component<'_>) -> String {
-    let raw = comp.as_os_str().to_string_lossy();
-    #[cfg(windows)]
-    {
-        raw.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        raw.into_owned()
-    }
-}
-
-fn normalized_components(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(normalize_component(other)),
-        }
-    }
-    out
-}
-
-/// Returns `true` if `parent` equals `child` or is an ancestor directory of `child`.
-fn path_contains(parent: &Path, child: &Path) -> bool {
-    let parent_parts = normalized_components(parent);
-    let child_parts = normalized_components(child);
-    if parent_parts.is_empty() || parent_parts.len() > child_parts.len() {
-        return false;
-    }
-    parent_parts
-        .iter()
-        .zip(child_parts.iter())
-        .all(|(a, b)| a == b)
+fn path_contains(parent: &[OsString], child: &[OsString]) -> bool {
+    // An unresolvable empty key conservatively overlaps every workspace.
+    child.starts_with(parent)
 }
 
 fn reservations_conflict(a: &Reservation, b: &Reservation) -> bool {
@@ -304,6 +244,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
+    use std::{fs, path::PathBuf};
 
     const WAIT_STEP_MS: u64 = 15;
     const MAX_WAIT_POLLS: usize = 200;
@@ -422,12 +363,12 @@ mod tests {
 
     #[test]
     fn path_contains_handles_siblings_with_shared_prefix() {
-        let a = Path::new("/tmp/repo");
-        let b = Path::new("/tmp/repo-2");
-        let child = Path::new("/tmp/repo/sub");
-        assert!(path_contains(a, a));
-        assert!(path_contains(a, child));
-        assert!(!path_contains(a, b));
-        assert!(!path_contains(child, a));
+        let a = workspace_path_components(Path::new("/tmp/repo"));
+        let b = workspace_path_components(Path::new("/tmp/repo-2"));
+        let child = workspace_path_components(Path::new("/tmp/repo/sub"));
+        assert!(path_contains(&a, &a));
+        assert!(path_contains(&a, &child));
+        assert!(!path_contains(&a, &b));
+        assert!(!path_contains(&child, &a));
     }
 }
