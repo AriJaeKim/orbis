@@ -1,0 +1,28 @@
+.reply-toggle {
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--line, currentColor);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.3rem 0.65rem;
+  cursor: pointer;
+  white-space: nowrap;
+  width: fit-content;
+}
+.reply-toggle:hover:enabled { border-color: currentColor; }
+.reply-toggle:disabled { cursor: default; opacity: 0.65; }
+.reply-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.reply-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+.reply-preview > span { overflow: hidden; text-overflow: ellipsis; }
+.reply-preview > small { flex: none; opacity: 0.8; }
+@media (max-width: 640px) {
+  .reply-toggle { min-height: 2.25rem; }
+  .orch-top { flex-wrap: wrap; }
+}

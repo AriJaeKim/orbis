@@ -1,3 +1,4 @@
+import { ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
 import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import "./orchestratorPage.css";
 import { RichText } from "../../RichText";
@@ -134,6 +135,17 @@ function CopyEntryButton({ text }: { text: string }) {
 
 export function OrchestratorPageView(p: OrchestratorPageViewProps) {
   const entries = capStream(p.entries);
+  const thread = p.threadPills?.find(pill => pill.active)?.id ?? "";
+  const replyKey = (entry: StreamEntry) => entry.replyId ?? JSON.stringify([thread, entry.seq]);
+  const output = useReplyDisclosure(
+    "",
+    entries.filter(e => e.kind === "orchestrator").map(e => ({
+      id: replyKey(e),
+      streaming: e.streaming ?? (e.status === "streaming" || e.status === "running" ||
+        (!e.status && p.state.status === "running" && e === entries[entries.length - 1] &&
+          !e.partial && !e.finishReason)),
+    })),
+  );
   const stage = p.executionStage;
   const stageCollapsed = Boolean(p.stageCollapsed);
   const stageTitle = stage?.title || ORCHESTRATOR_PAGE_CONFIG.defaultStageTitle;
@@ -150,6 +162,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
         <button type="button" className="orch-back" onClick={p.onBack}>← Back</button>
         <strong>Orchestrator</strong>
         <span className={`orch-pill orch-${p.state.status}`} role="status">● {formatStatusPill(p.state)}</span>
+        {output.toolbar}
       </header>
       {p.threadPills && p.threadPills.length > 0 && (
         <div className="orch-thread-strip" role="tablist" aria-label="Chat threads">
@@ -188,7 +201,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
             : rawAgent;
           return (
             <li
-              key={e.seq}
+              key={e.replyId ?? e.seq}
               className={`orch-entry orch-${e.kind}${isPartial ? " orch-entry-partial" : ""}`}
               data-kind={e.kind}
               data-partial={isPartial ? "true" : undefined}
@@ -198,14 +211,12 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
                   {compactAgent}{e.status ? ` (${e.status})` : ""}:{" "}
                 </span>
               )}
-              {e.kind === "orchestrator" && e.ragTrace && (
-                <RagTraceCard trace={e.ragTrace} />
-              )}
-              {e.kind === "user" ? (
-                e.text
-              ) : (
-                <RichText text={e.text} />
-              )}
+              {e.kind === "orchestrator" ? (
+                <ReplyDisclosure {...output.props(replyKey(e))} text={e.text}>
+                  {e.ragTrace && <RagTraceCard trace={e.ragTrace} />}
+                  <RichText text={e.text} />
+                </ReplyDisclosure>
+              ) : e.kind === "user" ? e.text : <RichText text={e.text} />}
               {e.kind === "orchestrator" && (
                 <footer className="orch-msg-foot">
                   {isPartial && (

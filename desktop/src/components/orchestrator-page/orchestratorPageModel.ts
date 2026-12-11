@@ -50,6 +50,8 @@ export interface OrchestratorState {
 
 export interface StreamEntry {
   seq: number;
+  replyId?: string;
+  streaming?: boolean;
   kind: StreamEntryKind;
   text: string;
   agent?: string;

@@ -200,6 +200,10 @@ export function threadMessagesToStreamEntries(
     entries.push({
       seq: seq++,
       kind: mapRoleToStreamKind(msg.role),
+      ...(msg.role === "assistant" ? {
+        replyId: JSON.stringify([thread.id, msg.id]),
+        streaming: Boolean(delta && delta.length > msg.content.length && !msg.finish_reason && !isPartial),
+      } : {}),
       text,
       createdAt: msg.created_at,
       ...(isPartial ? { partial: true } : {}),
@@ -214,6 +218,8 @@ export function threadMessagesToStreamEntries(
       entries.push({
         seq: seq++,
         kind: "orchestrator",
+        replyId: JSON.stringify([thread.id, msgId]),
+        streaming: true,
         text,
       });
     }
