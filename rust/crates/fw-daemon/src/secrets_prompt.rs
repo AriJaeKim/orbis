@@ -218,8 +218,18 @@ impl SecretPromptStore {
         }
     }
 
-    /// Wake all blocked `POST /v1/secrets/request` waiters (called on daemon shutdown).
+    /// Wake all blocked `POST /v1/secrets/request` waiters and clean up unconsumed secret files on shutdown.
     pub fn notify_all(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, entry) in std::mem::take(&mut guard.entries) {
+            if let EntryState::FulfilledFile { file_path, .. } = entry.state {
+                let _ = std::fs::remove_file(file_path);
+            }
+        }
+        drop(guard);
         self.cv.notify_all();
     }
 
@@ -228,13 +238,21 @@ impl SecretPromptStore {
     }
 
     fn sweep_locked(inner: &mut StoreInner, now_mono: Instant) {
-        inner.entries.retain(|_, entry| match &entry.state {
-            EntryState::Pending => now_mono < entry.deadline,
-            EntryState::FulfilledFile { resolved_at, .. }
-            | EntryState::FulfilledToken { resolved_at, .. }
-            | EntryState::Cancelled { resolved_at } => {
-                now_mono.saturating_duration_since(*resolved_at) < UNCONSUMED_TTL
+        inner.entries.retain(|_, entry| {
+            let keep = match &entry.state {
+                EntryState::Pending => now_mono < entry.deadline,
+                EntryState::FulfilledFile { resolved_at, .. }
+                | EntryState::FulfilledToken { resolved_at, .. }
+                | EntryState::Cancelled { resolved_at } => {
+                    now_mono.saturating_duration_since(*resolved_at) < UNCONSUMED_TTL
+                }
+            };
+            if !keep
+                && let EntryState::FulfilledFile { file_path, .. } = &entry.state
+            {
+                let _ = std::fs::remove_file(file_path);
             }
+            keep
         });
     }
 
@@ -463,7 +481,11 @@ pub(crate) fn respond_request(
 
     loop {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            guard.entries.remove(&request_id);
+            if let Some(removed) = guard.entries.remove(&request_id)
+                && let EntryState::FulfilledFile { file_path, .. } = removed.state
+            {
+                let _ = std::fs::remove_file(file_path);
+            }
             return error(503, "daemon_shutting_down");
         }
         let resolved = match guard.entries.get(&request_id).map(|e| &e.state) {

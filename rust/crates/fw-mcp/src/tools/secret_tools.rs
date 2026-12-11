@@ -42,26 +42,16 @@ const HTTP_READ_CHUNK_BYTES: usize = 4_096;
 /// HTTP end-of-headers delimiter.
 const HTTP_HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
 
-/// Requested delivery mechanism for the secret.
+/// Requested delivery mechanism for the secret (file-only in MCP to prevent plaintext chat exposure).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryMode {
     File,
-    Token,
 }
 
 impl DeliveryMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::File => "file",
-            Self::Token => "token",
-        }
-    }
-
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "file" => Some(Self::File),
-            "token" => Some(Self::Token),
-            _ => None,
         }
     }
 }
@@ -125,8 +115,8 @@ pub fn descriptor() -> Value {
                 },
                 "delivery": {
                     "type": "string",
-                    "enum": ["file", "token"],
-                    "description": "Delivery mode: file (0600/user-only temp file, default) or token (one-shot in-memory value)."
+                    "enum": ["file"],
+                    "description": "Delivery mode: file (0600/user-only temp file, default; plaintext values are never returned in MCP tool output)."
                 },
                 "timeout_secs": {
                     "type": "integer",
@@ -196,10 +186,10 @@ pub fn parse_args(args: &Map<String, Value>) -> Result<RequestSecretArgs, BadArg
 
     let delivery = match args.get("delivery") {
         None => DeliveryMode::File,
-        Some(v) => v
-            .as_str()
-            .and_then(DeliveryMode::parse)
-            .ok_or_else(|| BadArguments("delivery must be file or token".to_owned()))?,
+        Some(v) => match v.as_str() {
+            Some("file") => DeliveryMode::File,
+            _ => return Err(BadArguments("delivery must be file (plaintext token delivery is disabled in MCP to avoid chat history exposure)".to_owned())),
+        },
     };
 
     let timeout_secs = match args.get("timeout_secs") {
@@ -339,17 +329,14 @@ pub fn execute_request_secret(
                 };
                 out.insert("file_path".to_owned(), Value::String(path.to_owned()));
             } else {
-                let Some(val) = resp.get("value").and_then(Value::as_str) else {
-                    return ToolOutput {
-                        payload: json!({
-                            "available": false,
-                            "status": "error",
-                            "reason": "missing_secret_value",
-                        }),
-                        is_error: true,
-                    };
+                return ToolOutput {
+                    payload: json!({
+                        "available": false,
+                        "status": "error",
+                        "reason": "unsupported_plaintext_delivery",
+                    }),
+                    is_error: true,
                 };
-                out.insert("value".to_owned(), Value::String(val.to_owned()));
             }
             ToolOutput {
                 payload: Value::Object(out),

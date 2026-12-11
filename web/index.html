@@ -52989,9 +52989,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const u = String(raw || "").trim();
     if (!u || /[\s"'<>`\\\u0000-\u001f]/.test(u)) return false;
     if (u.startsWith("/api/uploads/")) {
-      return !u.includes("..") && u.length > "/api/uploads/".length;
+      const rest = u.slice("/api/uploads/".length);
+      return rest.length > 0 && !rest.includes("..") && !rest.includes("%") && !rest.includes("?") && !rest.includes("#") && /^[A-Za-z0-9._/-]+$/.test(rest);
     }
-    if (/^https:\/\/[^\s"'<>`]+$/i.test(u)) return true;
     if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
       return true;
     }
@@ -53048,15 +53048,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const cspMeta =
       '<meta http-equiv="Content-Security-Policy" content="' +
       "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-      "img-src data: https:; font-src data:; connect-src 'none'; frame-src 'none'; " +
+      "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; " +
       "object-src 'none'; base-uri 'none'; form-action 'none';" +
       '">';
-    if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(clipped)) {
-      if (/<head[\s>]/i.test(clipped)) {
-        return clipped.replace(/<head([^>]*)>/i, "<head$1>" + cspMeta);
-      }
-      return clipped.replace(/<html([^>]*)>/i, "<html$1><head>" + cspMeta + "</head>");
-    }
     return (
       "<!doctype html><html><head><meta charset=\"utf-8\">" +
       cspMeta +
