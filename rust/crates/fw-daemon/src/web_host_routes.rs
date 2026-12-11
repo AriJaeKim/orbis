@@ -161,6 +161,10 @@ pub const MAX_STEER_MESSAGE_BYTES: usize = 4 * 1024;
 /// Upper bound on `POST /api/prompt/steer` JSON request bodies (8 KiB).
 pub const MAX_PROMPT_STEER_BODY_BYTES: usize = 8 * 1024;
 const MAX_STEER_QUEUES: usize = 64;
+/// `delivery` value for a steer posted while its target turn is still running.
+pub const STEER_DELIVERY_ACTIVE_TURN: &str = "active_turn";
+/// `delivery` value for a steer whose target has no running turn: it waits for the next turn.
+pub const STEER_DELIVERY_NEXT_TURN: &str = "next_turn";
 const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
 const PROMPT_STDOUT_READ_CHUNK_BYTES: usize = 4096;
 const PROMPT_TRACE_SSE_HEARTBEAT: Duration = Duration::from_secs(15);
@@ -1511,6 +1515,39 @@ impl PromptSteerQueue {
             return Vec::new();
         };
         bucket.items.drain(..).collect()
+    }
+
+    /// Move every steer queued under `from` to the front of `to`, keeping FIFO order.
+    ///
+    /// CLI executors cannot read stdin mid-turn, so steers that arrive while a turn runs are
+    /// carried to the thread's queue and applied by its next turn instead of being dropped.
+    /// Carried items were already admitted under the per-target cap, so none are rejected here.
+    pub fn carry_over(&self, from: &str, to: &str) -> usize {
+        if from == to {
+            return 0;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(source) = inner.buckets.remove(from) else {
+            return 0;
+        };
+        let mut moved = source.items;
+        if moved.is_empty() {
+            return 0;
+        }
+        let count = moved.len();
+        inner.seq_counter = inner.seq_counter.saturating_add(1);
+        let seq = inner.seq_counter;
+        let bucket = inner.buckets.entry(to.to_owned()).or_default();
+        for item in &mut moved {
+            to.clone_into(&mut item.target_id);
+        }
+        moved.extend(bucket.items.drain(..));
+        bucket.items = moved;
+        bucket.updated_seq = seq;
+        count
     }
 }
 
@@ -4946,6 +4983,12 @@ impl WebHostConfig {
         entry.insert(Arc::clone(&signal));
         let previous = PROMPT_INTERRUPT.replace(Some(Arc::clone(&signal)));
         Some(ActiveThreadPrompt { config: self, id, signal, previous })
+    }
+
+    fn is_thread_prompt_active(&self, id: &str) -> bool {
+        self.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
     }
 
     pub(crate) fn interrupt_thread_prompt(&self, id: &str) -> Response {
@@ -8636,9 +8679,25 @@ pub fn respond_api_prompt_with_all_stores(
     } else {
         (executor.execute_with_trace(&resolved, trace_store), Vec::new())
     };
-    let drained_prompt_steers = match (prompt_id.as_deref(), config) {
-        (Some(pid), Some(cfg)) => cfg.prompt_steer_queue.drain(pid),
-        _ => Vec::new(),
+    // Steers posted against this prompt_id mid-turn were never read by the CLI. Never drop them:
+    // carry them to the thread queue (applied by the next turn, on every outcome) or, without a
+    // thread, return them as `drained_steers` on success and otherwise leave them queued for
+    // `GET /api/prompt/steer?id=<prompt_id>&drain=1`.
+    let carried_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
+        (Some(pid), Some(tid), Some(cfg)) => {
+            let carried = cfg.prompt_steer_queue.carry_over(pid, tid);
+            if carried > 0 {
+                cfg.prompt_trace_store.push_event(pid, PromptTraceEvent::new(
+                    "status",
+                    &format!("Carried {carried} steer(s) to the next turn"),
+                    "",
+                    "running",
+                    elapsed_millis_u64(started),
+                ));
+            }
+            carried
+        }
+        _ => 0,
     };
     if active.as_ref().is_some_and(|prompt| !prompt.finish()) {
         if let (Some(pid), Some(store)) = (prompt_id.as_deref(), trace_store) {
@@ -8688,8 +8747,8 @@ pub fn respond_api_prompt_with_all_stores(
                 body_obj.insert("thread_reply_truncated".to_owned(), json!(thread_reply_truncated));
             }
             body_obj.insert("latency_ms".to_owned(), Value::Number(latency_ms.into()));
-            if let Some(pid) = prompt_id {
-                body_obj.insert("prompt_id".to_owned(), Value::String(pid));
+            if let Some(pid) = prompt_id.as_deref() {
+                body_obj.insert("prompt_id".to_owned(), Value::String(pid.to_owned()));
             }
             if !exec_attempts.is_empty()
                 && let Ok(val) = serde_json::to_value(&exec_attempts)
@@ -8701,10 +8760,17 @@ pub fn respond_api_prompt_with_all_stores(
             {
                 body_obj.insert("applied_steers".to_owned(), val);
             }
+            let drained_prompt_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
+                (Some(pid), None, Some(cfg)) => cfg.prompt_steer_queue.drain(pid),
+                _ => Vec::new(),
+            };
             if !drained_prompt_steers.is_empty()
                 && let Ok(val) = serde_json::to_value(&drained_prompt_steers)
             {
                 body_obj.insert("drained_steers".to_owned(), val);
+            }
+            if carried_steers > 0 {
+                body_obj.insert("carried_steers".to_owned(), json!(carried_steers));
             }
             if let (Some(tid), Some(cfg)) = (thread_id.as_deref(), config) {
                 let pending = cfg.prompt_steer_queue.list(tid).len();
@@ -9055,7 +9121,16 @@ pub fn respond_prompt_steer(
                 Ok(res) => res,
                 Err((status, code)) => return error(status, code),
             };
-            if cfg.prompt_trace_store.snapshot(target_id, None).found {
+            // `after: usize::MAX` checks the trace's state without cloning its events.
+            let trace = cfg.prompt_trace_store.snapshot(target_id, Some(usize::MAX));
+            let target_active =
+                cfg.is_thread_prompt_active(target_id) || (trace.found && !trace.done);
+            let delivery = if target_active {
+                STEER_DELIVERY_ACTIVE_TURN
+            } else {
+                STEER_DELIVERY_NEXT_TURN
+            };
+            if trace.found {
                 cfg.prompt_trace_store.push_event(
                     target_id,
                     PromptTraceEvent::new(
@@ -9074,6 +9149,8 @@ pub fn respond_prompt_steer(
                     "schema_version": SCHEMA_VERSION,
                     "steer": item,
                     "queued_count": queued_count,
+                    "target_active": target_active,
+                    "delivery": delivery,
                 }),
             )
         }
@@ -14186,6 +14263,145 @@ mod tests {
             MAX_QUEUED_STEERS
         );
         assert!(cfg.prompt_steer_queue.list("thr_bounds").is_empty());
+    }
+
+    #[test]
+    fn prompt_steer_queue_carry_over_keeps_fifo_and_retargets() {
+        let queue = PromptSteerQueue::new();
+        queue.enqueue("thr_carry", "thread steer", fixed_now()).unwrap();
+        queue.enqueue("pr_carry", "first mid-turn", fixed_now()).unwrap();
+        queue.enqueue("pr_carry", "second mid-turn", fixed_now()).unwrap();
+
+        assert_eq!(queue.carry_over("pr_carry", "thr_carry"), 2);
+        let carried = queue.list("thr_carry");
+        let messages: Vec<&str> = carried.iter().map(|s| s.message.as_str()).collect();
+        assert_eq!(messages, ["first mid-turn", "second mid-turn", "thread steer"]);
+        assert!(carried.iter().all(|s| s.target_id == "thr_carry"));
+        assert!(queue.list("pr_carry").is_empty());
+
+        assert_eq!(queue.carry_over("pr_carry", "thr_carry"), 0);
+        assert_eq!(queue.carry_over("thr_carry", "thr_carry"), 0);
+        assert_eq!(queue.list("thr_carry").len(), 3);
+    }
+
+    struct MidTurnSteerExecutor {
+        queue: Arc<PromptSteerQueue>,
+        fail: bool,
+        recorded: Mutex<Vec<String>>,
+    }
+
+    const MID_TURN_STEER: &str = "prefer the smaller diff";
+
+    impl PromptExecutor for MidTurnSteerExecutor {
+        fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+            self.recorded.lock().unwrap().push(request.prompt.clone());
+            // A steer POSTed against the running prompt while the CLI cannot read stdin.
+            let pid = request.prompt_id.as_deref().expect("prompt_id");
+            self.queue.enqueue(pid, MID_TURN_STEER, fixed_now()).unwrap();
+            if self.fail {
+                return Err(PromptError::Backend("cli_failed".into()));
+            }
+            Ok(PromptExecutionOutput {
+                reply: "done".into(),
+                provider: request.provider.clone(),
+                model: "default-model".into(),
+                latency_ms: Some(1),
+            })
+        }
+    }
+
+    #[test]
+    fn post_api_prompt_mid_turn_steers_are_carried_or_returned_never_dropped() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let queue = Arc::new(PromptSteerQueue::new());
+        let run = |fail: bool, payload: Value| {
+            let executor = Arc::new(MidTurnSteerExecutor {
+                queue: Arc::clone(&queue),
+                fail,
+                recorded: Mutex::new(Vec::new()),
+            });
+            let cfg = WebHostConfig::new()
+                .with_prompt_executor(executor.clone())
+                .with_prompt_steer_queue(Arc::clone(&queue));
+            let body = serde_json::to_vec(&payload).unwrap();
+            let resp = route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now());
+            let prompts = executor.recorded.lock().unwrap().clone();
+            (resp, prompts)
+        };
+
+        // No thread, success: the unread steer comes back as `drained_steers`.
+        let (resp, _) = run(false, json!({"prompt": "go", "provider": "claude", "prompt_id": "pr_solo_ok"}));
+        assert_eq!(resp.status, 200);
+        let body = parse_json_body(&resp);
+        assert_eq!(body["drained_steers"][0]["message"], MID_TURN_STEER);
+        assert!(queue.list("pr_solo_ok").is_empty());
+
+        // No thread, failure: the steer stays queued under the prompt_id for the client to drain.
+        let (resp, _) = run(true, json!({"prompt": "go", "provider": "claude", "prompt_id": "pr_solo_err"}));
+        assert_ne!(resp.status, 200);
+        assert_eq!(queue.list("pr_solo_err")[0].message, MID_TURN_STEER);
+
+        // Thread turn: the steer is carried to the thread and applied by its next turn.
+        let (resp, _) = run(false, json!({
+            "prompt": "go", "provider": "claude", "thread_id": "thr_carry", "prompt_id": "pr_thr_1"
+        }));
+        assert_eq!(resp.status, 200);
+        let body = parse_json_body(&resp);
+        assert_eq!(body["carried_steers"], 1);
+        assert_eq!(body["pending_steers"], 1);
+        assert!(body.get("drained_steers").is_none());
+        assert!(queue.list("pr_thr_1").is_empty());
+
+        let (resp, prompts) = run(false, json!({
+            "prompt": "next", "provider": "claude", "thread_id": "thr_carry", "prompt_id": "pr_thr_2"
+        }));
+        assert_eq!(resp.status, 200);
+        assert_eq!(parse_json_body(&resp)["applied_steers"][0]["message"], MID_TURN_STEER);
+        assert!(prompts[0].contains("[Steer instructions]:"));
+        assert!(prompts[0].contains(MID_TURN_STEER));
+
+        // A failed thread turn still carries its steer forward instead of dropping it.
+        let (resp, _) = run(true, json!({
+            "prompt": "go", "provider": "claude", "thread_id": "thr_carry_err", "prompt_id": "pr_thr_err"
+        }));
+        assert_ne!(resp.status, 200);
+        assert_eq!(queue.list("thr_carry_err")[0].message, MID_TURN_STEER);
+    }
+
+    #[test]
+    fn post_api_prompt_steer_reports_delivery_for_active_and_idle_targets() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let cfg = WebHostConfig::new();
+        let post = |payload: Value| {
+            let body = serde_json::to_vec(&payload).unwrap();
+            parse_json_body(&route_with_web_host(
+                &http_post("/api/prompt/steer", &body, ""), &snap, &cfg, None, fixed_now(),
+            ))
+        };
+
+        let idle = post(json!({"prompt_id": "pr_idle", "message": "late steer"}));
+        assert_eq!(idle["target_active"], false);
+        assert_eq!(idle["delivery"], STEER_DELIVERY_NEXT_TURN);
+
+        cfg.prompt_trace_store
+            .push_event("pr_live", PromptTraceEvent::new("status", "Running", "", "running", 0));
+        let live = post(json!({"prompt_id": "pr_live", "message": "mid-turn steer"}));
+        assert_eq!(live["target_active"], true);
+        assert_eq!(live["delivery"], STEER_DELIVERY_ACTIVE_TURN);
+
+        let _active = cfg.begin_thread_prompt("thr_live").expect("thread prompt starts");
+        let by_thread = post(json!({"thread_id": "thr_live", "message": "thread steer"}));
+        assert_eq!(by_thread["delivery"], STEER_DELIVERY_ACTIVE_TURN);
+
+        // The legacy client shape `{target_id, text}` is rejected loudly, never silently queued.
+        let legacy = route_with_web_host(
+            &http_post("/api/prompt/steer", br#"{"target_id":"pr_live","text":"x"}"#, ""),
+            &snap, &cfg, None, fixed_now(),
+        );
+        assert_eq!(legacy.status, 400);
+        assert_eq!(cfg.prompt_steer_queue.list("pr_live").len(), 1);
     }
 
     #[test]

@@ -33618,12 +33618,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       const hasSteerText = Boolean(draft.value.trim());
       if (hasSteerText) {
+        const queueMode = typeof window.__fwSteerQueueMode === "function" && window.__fwSteerQueueMode() === "queue";
         send.classList.remove("is-stop");
         send.classList.add("is-steer");
         send.type = "submit";
-        send.setAttribute("aria-label", "Steer active turn");
-        send.title = "Steer active turn (Enter)";
-        send.innerHTML = "↪";
+        send.setAttribute("aria-label", queueMode ? "Queue follow-up" : "Steer active turn");
+        send.title = queueMode ? "Queue follow-up (Enter)" : "Steer active turn (Enter)";
+        send.innerHTML = queueMode ? "+" : "↪";
         send.disabled = false;
         if (stopInlineBtn) stopInlineBtn.hidden = false;
       } else {
@@ -34024,6 +34025,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     });
     function handleStopRequest() {
+      try {
+        window.dispatchEvent(new CustomEvent("fw:orch-turn-stopped", {
+          detail: { threadKey: String(window.__fwOrchRunningThreadId || window.__fwActiveChatThreadId || "") }
+        }));
+      } catch (_) {}
       if (liveRunning) {
         stopActivePrompt();
       } else if (demoRunning) {
@@ -34131,6 +34137,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       activeLivePromptId = promptId;
       window.__fwActivePromptId = promptId;
+      window.__fwOrchRunningThreadId = originThreadId;
+      let turnOutcome = null;
       setOrchSendRunning(true, promptId);
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
       return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true })).then((result) => {
@@ -34196,15 +34204,83 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         addEntry("system", "Fleet Watch", "Prompt error: " + errMsg);
         setStatus("Error", "blocked", "local", "n/a");
         return { ok: false, error: errMsg };
+      }).then((outcome) => {
+        turnOutcome = outcome;
+        return outcome;
       }).finally(() => {
         if (activeLivePromptId === promptId) activeLivePromptId = "";
         if (window.__fwActivePromptId === promptId) window.__fwActivePromptId = "";
+        if (window.__fwOrchRunningThreadId === originThreadId) window.__fwOrchRunningThreadId = "";
         setOrchSendRunning(false);
+        // Lets the follow-up queue recover unread steers and drain the next queued message.
+        try {
+          window.dispatchEvent(new CustomEvent("fw:orch-turn-ended", {
+            detail: {
+              promptId,
+              threadKey: originThreadId,
+              stopped: Boolean(turnOutcome && turnOutcome.aborted),
+              offline: Boolean(turnOutcome && turnOutcome.networkError),
+              drainedSteers: (turnOutcome && Array.isArray(turnOutcome.drained_steers)) ? turnOutcome.drained_steers : []
+            }
+          }));
+        } catch (_) {}
       });
     }
     window.__fwOrchAddEntry = addEntry;
     window.__fwOrchDispatchPrompt = dispatchLiveOrchPrompt;
     window.__fwOrchIsRunning = () => Boolean(liveRunning || demoRunning || liveDispatchInFlight);
+
+    const STEER_STATE_WAITING = "waiting to be read";
+    const STEER_STATE_FOLLOW_UP = "turn ended · sent next";
+    const STEER_STATE_UNSENT = "not delivered · kept in queue";
+    // Steer the running turn via POST /api/prompt/steer. The CLI reads steers between turns,
+    // so any steer the turn could not read is returned to the follow-up queue, never dropped.
+    function steerActiveTurn(message) {
+      const text = String(message || "").trim();
+      if (!text) return false;
+      const steerTime = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      const promptId = activeLivePromptId || window.__fwActivePromptId || "";
+      const threadKey = String(window.__fwOrchRunningThreadId || window.__fwActiveChatThreadId || "");
+      const steerEntry = addEntry("user", "You", text, {
+        isSteer: true,
+        steerState: STEER_STATE_WAITING,
+        steerTime,
+        insertBeforeWorking: true
+      });
+      const setSteerState = (label) => {
+        if (steerEntry && steerEntry.steerStateEl) steerEntry.steerStateEl.textContent = label;
+      };
+      const sq = window.__fwSteerQueue;
+      const keepAsFollowUp = (label, steerId) => {
+        setSteerState(label);
+        if (sq) sq.addFollowUp(threadKey, text, { front: true, steerId: steerId || "" });
+      };
+      if (demo) return true;
+      if (!promptId) {
+        keepAsFollowUp(STEER_STATE_UNSENT, "");
+        return true;
+      }
+      fetch("/api/prompt/steer", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt_id: promptId, message: text })
+      }).then(async (resp) => {
+        const data = resp && resp.ok ? await resp.json().catch(() => null) : null;
+        if (!data || !data.ok || !data.steer) {
+          keepAsFollowUp(STEER_STATE_UNSENT, "");
+          return;
+        }
+        if (data.delivery === "next_turn") {
+          keepAsFollowUp(STEER_STATE_FOLLOW_UP, data.steer.id);
+          if (sq) sq.sweep(promptId, threadKey);
+          return;
+        }
+        if (sq) sq.trackSteer(promptId, threadKey, data.steer.id);
+      }).catch(() => keepAsFollowUp(STEER_STATE_UNSENT, ""));
+      return true;
+    }
+    window.__fwOrchSteer = steerActiveTurn;
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -34227,35 +34303,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             message = rActive.trailingPrompt;
           }
         }
-        const steerTime = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-        const targetId = window.__fwActiveChatThreadId || activeLivePromptId || chatPromptId || "";
         draft.value = "";
         inline.value = "";
         updateGoalClarity();
         syncRunningComposerButtons();
-        const steerEntry = addEntry("user", "You", message, {
-          isSteer: true,
-          steerState: "waiting to be read",
-          steerTime,
-          insertBeforeWorking: true
-        });
-        if (!demo) {
-          fetch("/api/prompt/steer", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ target_id: targetId, text: message })
-          }).then(async (resp) => {
-            if (!resp || !resp.ok) return;
-            const data = await resp.json().catch(() => null);
-            if (data && steerEntry && steerEntry.steerStateEl) {
-              if (data.status === "read" || data.read === true) {
-                steerEntry.steerStateEl.textContent = "read";
-              } else if (data.status && typeof data.status === "string" && data.status !== "queued") {
-                steerEntry.steerStateEl.textContent = data.status;
-              }
-            }
-          }).catch(() => {});
-        }
+        steerActiveTurn(message);
         return;
       }
       if (!message) return;
@@ -64132,11 +64184,46 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   border-color: var(--accent, #ec4899);
   color: var(--ink, #f8fafc);
 }
+.fw-sq-mini:disabled,
+.fw-sq-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.fw-sq-bar[hidden],
+.fw-sq-row[hidden],
+.fw-sq-head[hidden],
+.fw-sq-mini[hidden] {
+  display: none;
+}
+.fw-sq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.fw-sq-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3, #94a3b8);
+}
+.fw-sq-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 </style>
 <script id="fwSteerQueueScript">
 (function () {
   "use strict";
+  // T3-style follow-ups while a turn runs: Enter steers or queues (per toggle), the other action
+  // is one click away, and queued messages drain FIFO per thread when the active turn finishes.
   const MODE_KEY = "fw_send_mode_v1";
+  const STORE_KEY = "fw_followup_queue_v1";
+  const DEFAULT_THREAD_KEY = "main";
+  const MAX_QUEUED_FOLLOWUPS = 16;
+  const MAX_TRACKED_PROMPTS = 32;
+  const RUN_STATE_POLL_MS = 400;
+  const DRAIN_SETTLE_MS = 350;
   const form = document.getElementById("orchForm");
   const draft = document.getElementById("orchDraft");
   const card = form && form.querySelector(".orch-compose-card");
@@ -64148,175 +64235,345 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (saved === "steer" || saved === "queue") sendMode = saved;
   } catch (_) {}
 
-  const queue = [];
+  // threads: { [threadKey]: { items: [{ id, text, steerId }], paused } }
+  let store = { threads: {} };
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(STORE_KEY) || "null");
+    if (raw && raw.threads && typeof raw.threads === "object") store = raw;
+  } catch (_) {}
+  // A reload loses the turn these were queued behind: restore them paused so the user decides.
+  Object.keys(store.threads).forEach((key) => {
+    const t = store.threads[key];
+    if (!t || !Array.isArray(t.items)) delete store.threads[key];
+    else if (t.items.length) t.paused = true;
+  });
+  const seenSteerIds = new Set();
+  const steersByPrompt = new Map();
+  const endedPrompts = new Set();
+  let itemSeq = 0;
   let draining = false;
   let bypassSteerQueue = false;
+  let lastRenderSig = "";
+
+  function persist() {
+    try {
+      const keep = {};
+      Object.keys(store.threads).forEach((key) => {
+        const t = store.threads[key];
+        if (t && (t.items.length || t.paused)) keep[key] = t;
+      });
+      store.threads = keep;
+      if (Object.keys(keep).length) sessionStorage.setItem(STORE_KEY, JSON.stringify(store));
+      else sessionStorage.removeItem(STORE_KEY);
+    } catch (_) {}
+  }
+  function threadKeyOf(raw) {
+    return String(raw || "") || DEFAULT_THREAD_KEY;
+  }
+  function currentKey() {
+    return threadKeyOf(window.__fwActiveChatThreadId);
+  }
+  function bucket(key) {
+    const k = threadKeyOf(key);
+    if (!store.threads[k]) store.threads[k] = { items: [], paused: false };
+    return store.threads[k];
+  }
+  function newItem(text, steerId) {
+    itemSeq += 1;
+    if (steerId) seenSteerIds.add(steerId);
+    return { id: "fq_" + Date.now().toString(36) + "_" + itemSeq, text, steerId: steerId || "" };
+  }
+  function isRunActive() {
+    if (typeof window.__fwOrchIsRunning === "function") return window.__fwOrchIsRunning();
+    return Boolean(document.getElementById("fwOrchWorkingBubble"));
+  }
+  function isRunHere() {
+    return isRunActive() && threadKeyOf(window.__fwOrchRunningThreadId || window.__fwActiveChatThreadId) === currentKey();
+  }
+  function toast(msg) {
+    if (typeof window.showToast === "function") window.showToast(msg);
+  }
 
   const bar = document.createElement("div");
   bar.className = "fw-sq-bar";
   bar.id = "fwSteerQueueBar";
-
+  const qHead = document.createElement("div");
+  qHead.className = "fw-sq-head";
+  const qTitle = document.createElement("span");
+  qTitle.className = "fw-sq-title";
+  const qResume = document.createElement("button");
+  qResume.type = "button";
+  qResume.className = "fw-sq-mini";
+  qResume.textContent = "Resume queue";
+  qHead.append(qTitle, qResume);
   const qList = document.createElement("div");
   qList.className = "fw-sq-queue";
   qList.id = "fwQueuedPromptsList";
-
   const row = document.createElement("div");
   row.className = "fw-sq-row";
-
   const seg = document.createElement("div");
   seg.className = "fw-sq-seg";
   seg.setAttribute("role", "group");
-  seg.setAttribute("aria-label", "While working send mode");
-
+  seg.setAttribute("aria-label", "While working, Enter will");
   const btnQueue = document.createElement("button");
   btnQueue.type = "button";
   btnQueue.className = "fw-sq-btn";
   btnQueue.textContent = "Queue";
-
   const btnSteer = document.createElement("button");
   btnSteer.type = "button";
   btnSteer.className = "fw-sq-btn";
   btnSteer.textContent = "Steer";
-
+  seg.append(btnQueue, btnSteer);
   const hint = document.createElement("span");
   hint.className = "fw-sq-hint mono";
-
-  seg.append(btnQueue, btnSteer);
-  row.append(seg, hint);
-  bar.append(qList, row);
+  const altBtn = document.createElement("button");
+  altBtn.type = "button";
+  altBtn.className = "fw-sq-mini fw-sq-alt";
+  row.append(seg, hint, altBtn);
+  bar.append(qHead, qList, row);
   form.insertBefore(bar, card);
 
-  function isRunActive() {
-    const sendBtn = document.getElementById("orchSend");
-    return Boolean(document.getElementById("fwOrchWorkingBubble")) || Boolean(sendBtn && sendBtn.classList.contains("is-stop"));
-  }
+  function render() {
+    const key = currentKey();
+    const t = store.threads[key] || { items: [], paused: false };
+    const running = isRunActive();
+    const runHere = isRunHere();
+    const hasText = Boolean((draft.value || "").trim());
+    const sig = [key, running, runHere, hasText, sendMode, t.paused, t.items.map((i) => i.id).join(",")].join("|");
+    if (sig === lastRenderSig) return;
+    lastRenderSig = sig;
 
-  function syncUi() {
+    bar.hidden = !running && !t.items.length;
+    row.hidden = !running;
     btnQueue.classList.toggle("is-active", sendMode === "queue");
     btnSteer.classList.toggle("is-active", sendMode === "steer");
     btnQueue.setAttribute("aria-pressed", String(sendMode === "queue"));
     btnSteer.setAttribute("aria-pressed", String(sendMode === "steer"));
-    hint.textContent = sendMode === "steer"
-      ? "Steer: redirects active turn immediately"
-      : "Queue: runs after active turn finishes";
-    renderQueue();
-  }
+    btnSteer.disabled = !runHere;
+    if (!runHere) {
+      hint.textContent = "Another thread is running · Enter queues here";
+    } else {
+      hint.textContent = sendMode === "steer"
+        ? "Enter steers the running turn"
+        : "Enter queues after this turn";
+    }
+    const altSteers = runHere && sendMode === "queue";
+    altBtn.hidden = !runHere;
+    altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
+    altBtn.title = altSteers ? "Send this message into the running turn" : "Run this message after the turn finishes";
+    altBtn.disabled = !hasText;
 
-  function renderQueue() {
+    qHead.hidden = !t.items.length;
+    qTitle.textContent = t.paused
+      ? "Queued messages (" + t.items.length + ") · paused after stop"
+      : "Queued messages (" + t.items.length + ")";
+    qResume.hidden = !t.paused;
     qList.replaceChildren();
-    queue.forEach((text, idx) => {
+    t.items.forEach((entry, idx) => {
       const item = document.createElement("div");
       item.className = "fw-sq-item";
       const lbl = document.createElement("span");
       lbl.className = "fw-sq-item-text";
-      lbl.textContent = "Queued #" + (idx + 1) + ": " + text;
+      lbl.textContent = (idx + 1) + ". " + (entry.steerId ? "↪ " : "") + entry.text;
+      lbl.title = entry.text;
       const acts = document.createElement("span");
       acts.className = "fw-sq-item-actions";
-      const steerNow = document.createElement("button");
-      steerNow.type = "button";
-      steerNow.className = "fw-sq-mini";
-      steerNow.textContent = "Steer now";
-      steerNow.addEventListener("click", () => {
-        const [picked] = queue.splice(idx, 1);
-        renderQueue();
-        if (picked) dispatchSteer(picked);
-      });
+      const sendNow = document.createElement("button");
+      sendNow.type = "button";
+      sendNow.className = "fw-sq-mini";
+      sendNow.textContent = runHere ? "Send now (Steer)" : "Send now";
+      sendNow.disabled = running && !runHere;
+      sendNow.addEventListener("click", () => sendItemNow(key, entry.id));
       const rm = document.createElement("button");
       rm.type = "button";
       rm.className = "fw-sq-mini";
       rm.textContent = "×";
-      rm.setAttribute("aria-label", "Remove queued prompt");
-      rm.addEventListener("click", () => {
-        queue.splice(idx, 1);
-        renderQueue();
-      });
-      acts.append(steerNow, rm);
+      rm.setAttribute("aria-label", "Remove queued message");
+      rm.addEventListener("click", () => removeItem(key, entry.id));
+      acts.append(sendNow, rm);
       item.append(lbl, acts);
       qList.appendChild(item);
     });
+  }
+  function refresh() {
+    lastRenderSig = "";
+    render();
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function takeItem(key, itemId) {
+    const t = bucket(key);
+    const idx = t.items.findIndex((i) => i.id === itemId);
+    if (idx < 0) return null;
+    const [picked] = t.items.splice(idx, 1);
+    persist();
+    return picked;
+  }
+  function removeItem(key, itemId) {
+    takeItem(key, itemId);
+    refresh();
+  }
+  function submitAsNewTurn(text) {
+    draft.value = text;
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    bypassSteerQueue = true;
+    try { form.requestSubmit(); } finally { bypassSteerQueue = false; }
+  }
+  function sendItemNow(key, itemId) {
+    const picked = takeItem(key, itemId);
+    if (!picked) return;
+    bucket(key).paused = false;
+    persist();
+    if (isRunHere() && typeof window.__fwOrchSteer === "function") window.__fwOrchSteer(picked.text);
+    else if (!isRunActive()) submitAsNewTurn(picked.text);
+    else bucket(key).items.unshift(picked);
+    refresh();
+  }
+
+  function addFollowUp(threadKey, text, opts) {
+    const clean = String(text || "").trim();
+    if (!clean) return false;
+    const steerId = (opts && opts.steerId) || "";
+    if (steerId && seenSteerIds.has(steerId)) return true;
+    const t = bucket(threadKey);
+    // Recovered steers bypass the cap: a user's steering message is never dropped.
+    if (!steerId && !(opts && opts.front) && t.items.length >= MAX_QUEUED_FOLLOWUPS) return false;
+    const entry = newItem(clean, steerId);
+    if (opts && opts.front) {
+      const firstPlain = t.items.findIndex((i) => !i.steerId);
+      t.items.splice(firstPlain < 0 ? t.items.length : firstPlain, 0, entry);
+    } else {
+      t.items.push(entry);
+    }
+    persist();
+    refresh();
+    scheduleDrain();
+    return true;
+  }
+  function trackSteer(promptId, threadKey, steerId) {
+    if (!promptId || !steerId) return;
+    if (!steersByPrompt.has(promptId)) steersByPrompt.set(promptId, threadKeyOf(threadKey));
+    // The turn ended while this steer was in flight: recover it right away.
+    if (endedPrompts.has(promptId)) sweep(promptId, threadKey);
+  }
+  async function sweep(promptId, threadKey, drained) {
+    if (!promptId) return;
+    const found = Array.isArray(drained) ? drained.slice() : [];
+    try {
+      const resp = await fetch("/api/prompt/steer?id=" + encodeURIComponent(promptId) + "&drain=1", {
+        credentials: "same-origin",
+        cache: "no-store"
+      });
+      const data = resp.ok ? await resp.json().catch(() => null) : null;
+      if (data && Array.isArray(data.steers)) found.push(...data.steers);
+    } catch (_) {}
+    const fresh = found.filter((s) => s && s.id && s.message && !seenSteerIds.has(s.id));
+    if (!fresh.length) return;
+    const t = bucket(threadKey);
+    const firstPlain = t.items.findIndex((i) => !i.steerId);
+    const entries = fresh.map((s) => newItem(String(s.message), String(s.id)));
+    t.items.splice(firstPlain < 0 ? t.items.length : firstPlain, 0, ...entries);
+    persist();
+    refresh();
+    toast("Steer arrived after the turn ended · sending it next");
+    scheduleDrain();
+  }
+
+  function tryDrain() {
+    const key = currentKey();
+    const t = store.threads[key];
+    if (!t || !t.items.length || t.paused || draining || isRunActive()) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    draining = true;
+    const next = t.items.shift();
+    persist();
+    refresh();
+    try { submitAsNewTurn(next.text); } finally {
+      window.setTimeout(() => { draining = false; }, DRAIN_SETTLE_MS);
+    }
+  }
+  function scheduleDrain() {
+    window.setTimeout(tryDrain, DRAIN_SETTLE_MS);
   }
 
   function setMode(next) {
     sendMode = next === "steer" ? "steer" : "queue";
     try { localStorage.setItem(MODE_KEY, sendMode); } catch (_) {}
-    syncUi();
+    refresh();
   }
-
   btnQueue.addEventListener("click", () => setMode("queue"));
   btnSteer.addEventListener("click", () => setMode("steer"));
-
-  function dispatchSteer(text) {
-    const compStop = document.getElementById("composerSendBtn");
-    if (compStop && compStop.classList.contains("is-stop")) {
-      try { compStop.click(); } catch (_) {}
-    }
-    const orchStop = document.getElementById("orchSend");
-    if (orchStop && orchStop.classList.contains("is-stop")) {
-      try { orchStop.click(); } catch (_) {}
-    }
-    if (typeof window.showToast === "function") window.showToast("Steering active turn…");
-    window.setTimeout(() => {
-      draft.value = text;
-      draft.dispatchEvent(new Event("input", { bubbles: true }));
-      bypassSteerQueue = true;
-      try { form.requestSubmit(); } finally { bypassSteerQueue = false; }
-    }, 140);
-  }
-
-  const QUEUE_DRAIN_POLL_MS = 600;
-  const QUEUE_DRAIN_COOLDOWN_MS = 350;
-  let drainIntervalId = 0;
-  function stopDrainPoller() {
-    if (drainIntervalId) {
-      window.clearInterval(drainIntervalId);
-      drainIntervalId = 0;
-    }
-  }
-  function ensureDrainPoller() {
-    if (!drainIntervalId && queue.length > 0) {
-      drainIntervalId = window.setInterval(tryDrainQueue, QUEUE_DRAIN_POLL_MS);
-    }
-  }
-  function tryDrainQueue() {
-    if (!queue.length) {
-      stopDrainPoller();
-      return;
-    }
-    if (draining || isRunActive()) return;
-    draining = true;
-    const next = queue.shift();
-    renderQueue();
-    if (!queue.length) stopDrainPoller();
-    draft.value = next;
-    draft.dispatchEvent(new Event("input", { bubbles: true }));
-    bypassSteerQueue = true;
-    try { form.requestSubmit(); } finally {
-      bypassSteerQueue = false;
-      window.setTimeout(() => { draining = false; if (queue.length) ensureDrainPoller(); }, QUEUE_DRAIN_COOLDOWN_MS);
-    }
-  }
-
-  form.addEventListener("submit", (ev) => {
-    if (bypassSteerQueue) return;
+  qResume.addEventListener("click", () => {
+    bucket(currentKey()).paused = false;
+    persist();
+    refresh();
+    scheduleDrain();
+  });
+  function takeDraft() {
     const text = (draft.value || "").trim();
-    if (!text || !isRunActive()) return;
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
+    if (!text) return "";
     draft.value = "";
     draft.dispatchEvent(new Event("input", { bubbles: true }));
-    if (sendMode === "steer") {
-      dispatchSteer(text);
-    } else {
-      queue.push(text);
-      renderQueue();
-      ensureDrainPoller();
-      if (typeof window.showToast === "function") {
-        window.showToast("Queued (#" + queue.length + ") — will send when current turn finishes");
-      }
+    return text;
+  }
+  function queueDraft(text) {
+    if (addFollowUp(currentKey(), text)) {
+      toast("Queued (#" + bucket(currentKey()).items.length + ") · sends when the turn finishes");
+      return;
     }
-  }, true);
+    draft.value = text;
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    toast("Queue is full (" + MAX_QUEUED_FOLLOWUPS + ") · message kept in the composer");
+  }
+  altBtn.addEventListener("click", () => {
+    const text = takeDraft();
+    if (!text) return;
+    if (isRunHere() && sendMode === "queue" && typeof window.__fwOrchSteer === "function") window.__fwOrchSteer(text);
+    else queueDraft(text);
+    refresh();
+  });
 
-  syncUi();
+  form.addEventListener("submit", (ev) => {
+    if (bypassSteerQueue || !isRunActive()) return;
+    if (!(draft.value || "").trim()) return;
+    // Steer mode on the running thread falls through to the composer's steer handler.
+    if (sendMode === "steer" && isRunHere()) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    queueDraft(takeDraft());
+  }, true);
+  draft.addEventListener("input", render);
+
+  window.addEventListener("fw:orch-turn-stopped", (ev) => {
+    const key = threadKeyOf(ev.detail && ev.detail.threadKey);
+    bucket(key).paused = true;
+    persist();
+    refresh();
+  });
+  window.addEventListener("fw:orch-turn-ended", (ev) => {
+    const d = (ev && ev.detail) || {};
+    const key = threadKeyOf(d.threadKey);
+    if (d.promptId) {
+      endedPrompts.add(d.promptId);
+      if (endedPrompts.size > MAX_TRACKED_PROMPTS) endedPrompts.delete(endedPrompts.values().next().value);
+      steersByPrompt.delete(d.promptId);
+    }
+    if (d.stopped) bucket(key).paused = true;
+    else if (!d.offline && store.threads[key]) store.threads[key].paused = false;
+    persist();
+    refresh();
+    Promise.resolve(d.promptId ? sweep(d.promptId, key, d.drainedSteers) : null).finally(scheduleDrain);
+  });
+
+  window.__fwSteerQueueMode = () => (isRunHere() ? sendMode : "queue");
+  window.__fwSteerQueue = { addFollowUp, trackSteer, sweep };
+
+  // Run state and the active thread change outside this script; re-render and drain on change.
+  window.setInterval(() => {
+    render();
+    tryDrain();
+  }, RUN_STATE_POLL_MS);
+  render();
 })();
 </script>
 <!-- ═══ Fleet Mesh Sharing (Per-Machine Toggles + Shared Peer Local LLMs) ═══ -->
