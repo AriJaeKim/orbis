@@ -124,7 +124,9 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
             "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
         ) {
             if let Some(i) = args.iter().position(|a| {
-                let flag = a.trim_start_matches(['-', '/']).to_ascii_lowercase();
+                let flag = a
+                    .trim_start_matches(super::shell::PARAM_PREFIX)
+                    .to_ascii_lowercase();
                 flag.len() < a.len()
                     && !flag.is_empty()
                     && (flag == "ec" || "encodedcommand".starts_with(&flag))
@@ -207,23 +209,29 @@ pub(super) fn evaluate(
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
     let finding = if shell {
-        super::shell::inspect(cmd, cwd)
+        super::shell::inspect(cmd, cwd, tool == "PowerShell")
     } else {
         None
     };
-    if let Some(
-        reason @ (super::shell::Finding::ParserBudgetExceeded | super::shell::Finding::SelfRepo),
-    ) = finding
-    {
+    if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
         return Ok(reason.response());
     }
-    let malformed = cmd.contains('\0');
-    let variants = if malformed {
-        vec![cmd.replace('\0', ""), cmd.replace('\0', " ")]
+    // Bound both normalization and Coach parsing after lexer exhaustion.
+    let inputs = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
+        windows(cmd).into_iter().map(|(text, _)| text).collect()
     } else {
-        Vec::new()
+        vec![cmd]
     };
-    let texts = std::iter::once(cmd).chain(variants.iter().map(String::as_str));
+    let malformed = inputs.iter().any(|s| s.contains('\0'));
+    let variants: Vec<_> = inputs
+        .iter()
+        .filter(|s| s.contains('\0'))
+        .flat_map(|s| [s.replace('\0', ""), s.replace('\0', " ")])
+        .collect();
+    let texts = inputs
+        .iter()
+        .copied()
+        .chain(variants.iter().map(String::as_str));
     let coach = shell && texts.clone().any(|text| coach_owner_request(text, 0));
     let owner = || {
         envelope(

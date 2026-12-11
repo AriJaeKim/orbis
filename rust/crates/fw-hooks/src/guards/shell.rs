@@ -1,6 +1,7 @@
 //! Literal shell inspection only. No expansion, filesystem access or subprocesses.
 use super::{envelope, protected_branches::shell_command, Checked, Failure, COMMANDS};
 
+pub(super) const PARAM_PREFIX: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
 const BYTES: usize = 64 * 1024;
 const STEPS: usize = 48 * 1024;
 const TOKENS: usize = 4096;
@@ -67,7 +68,13 @@ impl Default for Budget {
 
 // Keep the original word and separator semantics for branch and Coach callers.
 // Each input scalar costs one step and each word or operator costs one token.
-fn lex(text: &str, budget: &mut Budget, scan: bool) -> Result<Vec<Vec<String>>, Finding> {
+fn lex(
+    text: &str,
+    budget: &mut Budget,
+    review: &mut Option<Finding>,
+    scan: bool,
+    powershell: bool,
+) -> Result<Vec<Vec<String>>, Finding> {
     use Finding::ParserBudgetExceeded as Exhausted;
     if text.len() > BYTES {
         return Err(Exhausted);
@@ -75,11 +82,73 @@ fn lex(text: &str, budget: &mut Budget, scan: bool) -> Result<Vec<Vec<String>>, 
     let (mut cmds, mut words, mut word) = (Vec::new(), Vec::new(), String::new());
     let (mut quote, mut started, mut depth) = (None, false, 0usize);
     let mut chars = text.chars().peekable();
-    let mut finding = None;
+    let mut comment = false;
+    let mut here = false;
+    let mut line_start = true;
+    let mut escaped = false;
     let mut substitutions = 0usize;
     while let Some(c) = chars.next() {
         budget.steps = budget.steps.checked_sub(1).ok_or(Exhausted)?;
         let next = chars.peek().copied();
+        let at_start = line_start;
+        line_start = matches!(c, '\n' | '\r');
+        // Check controls even in comments, here-strings and escaped text.
+        if scan {
+            match c {
+                // A presentation selector after an emoji is ordinary display text.
+                '\u{fe0e}' | '\u{fe0f}'
+                    if matches!(
+                        word.chars().next_back(),
+                        Some('\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
+                    ) => {}
+                '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}' => *review = Some(Finding::Invisible),
+                _ => {}
+            }
+        }
+        if comment && !line_start {
+            continue;
+        }
+        comment = false;
+        if escaped {
+            word.push(c);
+            escaped = false;
+            continue;
+        }
+        if here {
+            if at_start && c == '\'' && next == Some('@') {
+                here = false;
+                quote = None;
+                escaped = true;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        if quote.is_none() && !started && c == '#' {
+            comment = true;
+            continue;
+        }
+        if c == '\\'
+            && !powershell
+            && quote != Some('\'')
+            && (next == Some('"') || (quote.is_none() && next == Some('\'')))
+        {
+            started = true;
+            escaped = true;
+            continue;
+        }
+        if c == '\'' && quote.is_none() && word == "@" && matches!(next, Some('\r' | '\n')) {
+            here = true;
+        }
         if scan {
             if quote == Some('"') {
                 if c == '$' && next == Some('(') {
@@ -92,37 +161,24 @@ fn lex(text: &str, budget: &mut Budget, scan: bool) -> Result<Vec<Vec<String>>, 
                 }
             }
             match c {
-                // A presentation selector after an emoji is ordinary display text.
-                '\u{fe0e}' | '\u{fe0f}'
-                    if matches!(
-                        word.chars().next_back(),
-                        Some('\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
-                    ) => {}
-                '\u{ad}'
-                | '\u{61c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{e0100}'..='\u{e01ef}' => finding = Some(Finding::Invisible),
-                '$' if quote.is_none() && next == Some('\'') => finding = Some(Finding::Escape),
-                '\\' if quote != Some('\'')
-                    && matches!(next, Some('x' | 'u' | 'U' | '0'..='7'))
-                    && word.as_bytes().get(1) != Some(&b':')
-                    && chars.clone().nth(1).is_some_and(|v| v.is_ascii_hexdigit()) =>
+                '$' if quote.is_none() && next == Some('\'') => *review = Some(Finding::Escape),
+                '\\' if matches!(next, Some('x' | 'u' | 'U' | '0'..='7'))
+                    && chars.clone().nth(1).is_some_and(|v| v.is_ascii_hexdigit())
+                    && (words.first().is_some_and(|v: &String| v == "printf")
+                        || (words.first().is_some_and(|v| v == "echo")
+                            && words.get(1).is_some_and(|v| v == "-e"))) =>
                 {
-                    finding = Some(Finding::Escape)
+                    *review = Some(Finding::Escape)
                 }
-                '^' | '\x60'
-                    if quote != Some('\'')
-                        && next.is_some_and(|v| !v.is_whitespace())
-                        && (started
-                            || words.is_empty()
-                            || matches!(next, Some('&' | '|' | ';' | '>'))) =>
-                {
-                    finding = Some(Finding::Windows)
+                '\x60' if quote != Some('\'') => {
+                    if !powershell || (words.is_empty() && quote.is_none() && started) {
+                        *review = Some(Finding::Windows);
+                    }
+                    if powershell && next.is_some() {
+                        escaped = true;
+                        started = true;
+                        continue;
+                    }
                 }
                 _ => {}
             }
@@ -169,11 +225,11 @@ fn lex(text: &str, budget: &mut Budget, scan: bool) -> Result<Vec<Vec<String>>, 
             word.push(c);
         }
     }
-    if let Some(reason) = finding {
-        return Err(reason);
-    }
     if quote.is_some() {
-        return Err(Finding::Syntax);
+        if !scan {
+            return Err(Finding::Syntax);
+        }
+        review.get_or_insert(Finding::Syntax);
     }
     if started {
         budget.tokens = budget.tokens.checked_sub(1).ok_or(Exhausted)?;
@@ -186,64 +242,76 @@ fn lex(text: &str, budget: &mut Budget, scan: bool) -> Result<Vec<Vec<String>>, 
 }
 
 pub(super) fn split(text: &str) -> Checked<Vec<Vec<String>>> {
-    lex(text, &mut Budget::default(), false).map_err(|reason| match reason {
+    lex(text, &mut Budget::default(), &mut None, false, false).map_err(|reason| match reason {
         Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
         _ => Failure::Invalid,
     })
 }
 
-fn own_root(path: &str) -> bool {
-    path.split('/').any(|part| {
-        matches!(
-            part,
-            ".fleet-watch" | ".orbis" | "orbis" | "fleet-watch" | "claude-usage-watch"
-        )
-    })
+#[derive(Clone, Copy, Default)]
+enum Location {
+    #[default]
+    Ordinary,
+    Controls,
+    Claude,
+    Grants,
 }
 
-fn protected(path: &str, local: bool) -> bool {
-    let path = path.replace('\\', "/");
-    let path = path.trim_end_matches(['/', '.', ' ']);
-    let name = path.rsplit('/').next().unwrap_or("");
-    if matches!(
-        name,
-        "grants.md"
-            | "grants_approved.sha256"
-            | "hooks_toggles.json"
-            | "hooks-config.json"
-            | "hooks-guard-config.json"
-            | "fw-hook-shim"
-            | "fw-hook-shim.exe"
-            | "fw-daemon"
-            | "fw-daemon.exe"
-            | ".fleet-watch"
-            | ".orbis"
-    ) {
-        return true;
-    }
+fn location(path: &str) -> Location {
     if path
         .split('/')
-        .any(|p| matches!(p, ".fleet-watch" | ".orbis"))
-        && matches!(name, "*" | "config" | "grants" | "tools" | "bin")
+        .any(|p| matches!(p, ".fleet-watch" | ".orbis" | "c-watchdog"))
     {
-        return true;
+        Location::Controls
+    } else if path.ends_with("/.claude") || path == ".claude" {
+        Location::Claude
+    } else if path.ends_with("/.collab/ref") || path == ".collab/ref" {
+        Location::Grants
+    } else {
+        Location::Ordinary
     }
-    let relative = !path.starts_with('/') && !path.contains(':');
-    (own_root(path) || (local && relative))
-        && (matches!(
-            name,
-            "config.json"
-                | "config.toml"
-                | "daemon.lock"
-                | "daemon.pid"
-                | "hooks.json"
-                | "settings.json"
-        ) || path
-            .split('/')
-            .any(|p| matches!(p, "hooks" | "guards" | "fw-hooks" | "fw-daemon" | "daemon")))
 }
 
-fn self_repo_guard(exe: &str, args: &[String], local: bool) -> bool {
+fn protected(path: &str, local: Location) -> bool {
+    let path = path.replace('\\', "/");
+    let path = path.trim_end_matches('/');
+    let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = leaf
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', ' ']);
+    let glob = name.contains(['*', '?', '[']);
+    let relative = !path.starts_with('/') && !dir.contains(':') && !path.starts_with("~/");
+    let parent = match location(dir) {
+        Location::Ordinary if relative && matches!(dir, "" | ".") => local,
+        other => other,
+    };
+    matches!(
+        name,
+        ".fleet-watch" | ".orbis" | "c-watchdog" | "grants_approved.sha256"
+    ) || matches!(parent, Location::Controls)
+        || (relative && matches!(local, Location::Controls))
+        || (matches!(parent, Location::Claude) && (name == "settings.json" || glob))
+        || (matches!(parent, Location::Grants) && (name == "grants.md" || glob))
+        || (glob && name.starts_with("grant"))
+}
+
+fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
+    if matches!(exe, "stop-process" | "taskkill" | "pkill" | "killall") {
+        return args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "fw-daemon" | "fw-daemon.exe" | "fw-hook-shim" | "fw-hook-shim.exe"
+            )
+        });
+    }
+    if exe == "dd" {
+        return args
+            .iter()
+            .filter_map(|a| a.strip_prefix("of="))
+            .any(|p| protected(p, local));
+    }
     let write = matches!(
         exe,
         "rm" | "rmdir"
@@ -276,34 +344,43 @@ fn self_repo_guard(exe: &str, args: &[String], local: bool) -> bool {
             | "new-item"
             | "set-item"
             | "icacls"
-            | "stop-process"
-            | "taskkill"
-            | "pkill"
-            | "killall"
+            | "ln"
+            | "install"
     ) || (exe == "sed"
-        && args
-            .iter()
-            .any(|a| a.starts_with("-i") || a.starts_with("--in-place")));
+        && args.iter().any(|a| {
+            a.starts_with("--in-place")
+                || a.strip_prefix('-')
+                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
+        }));
     write && args.iter().any(|p| protected(p, local))
 }
 
-pub(super) fn inspect(text: &str, cwd: Option<&str>) -> Option<Finding> {
+pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
     let local = cwd
-        .is_some_and(|p| p.len() <= 16384 && own_root(&p.to_ascii_lowercase().replace('\\', "/")));
+        .filter(|p| p.len() <= 16384)
+        .map(|p| {
+            location(
+                p.to_ascii_lowercase()
+                    .replace('\\', "/")
+                    .trim_end_matches('/'),
+            )
+        })
+        .unwrap_or_default();
     let mut budget = Budget::default();
     if text.len() > BYTES {
         return Some(Finding::ParserBudgetExceeded);
     }
-    let mut pending = vec![(text.to_owned(), 0)];
-    while let Some((body, depth)) = pending.pop() {
+    let mut review = None;
+    let mut pending = vec![(text.to_owned(), 0, local, powershell)];
+    while let Some((body, depth, mut local, powershell)) = pending.pop() {
         if depth > 4 {
             return Some(Finding::ParserBudgetExceeded);
         }
-        let commands = match lex(&body, &mut budget, true) {
+        let commands = match lex(&body, &mut budget, &mut review, true, powershell) {
             Ok(commands) => commands,
             Err(reason) => return Some(reason),
         };
-        let mut local = local;
+        let creates_script = body.to_ascii_lowercase().contains("[scriptblock]::create");
         for mut words in commands {
             for word in &mut words {
                 word.make_ascii_lowercase();
@@ -318,26 +395,41 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>) -> Option<Finding> {
             while let Some((program, args)) = parts.split_first() {
                 let base = program.rsplit(['/', '\\']).next().unwrap_or("");
                 let exe = base.strip_suffix(".exe").unwrap_or(base);
+                if exe.contains('^') && exe.replace('^', "") == "cmd" {
+                    review = Some(Finding::Windows);
+                }
                 if self_repo_guard(exe, args, local) {
                     return Some(Finding::SelfRepo);
                 }
                 match exe {
                     "cd" | "pushd" | "set-location" => {
-                        local |= args.iter().any(|p| own_root(&p.replace('\\', "/")));
+                        if let Some(dir) = args.last() {
+                            let path = dir.replace('\\', "/");
+                            let dest = location(path.trim_end_matches('/'));
+                            if !matches!(dest, Location::Ordinary)
+                                || path.starts_with('/')
+                                || path.starts_with("~/")
+                                || path.contains(':')
+                            {
+                                local = dest;
+                            }
+                        }
                     }
-                    "iex" | "invoke-expression" => return Some(Finding::Windows),
+                    "iex" | "invoke-expression" => review = Some(Finding::Windows),
+                    "invoke-command" | "icm" if creates_script => review = Some(Finding::Windows),
                     "cmd"
-                        if args
-                            .iter()
-                            .any(|a| a.starts_with("/c") || a.starts_with("/k")) =>
+                        if args.iter().any(|a| {
+                            a.starts_with('/')
+                                && a.split('/').any(|flag| flag.starts_with(['c', 'k']))
+                        }) =>
                     {
-                        return Some(Finding::Windows)
+                        review = Some(Finding::Windows);
                     }
                     "pwsh" | "powershell" | "sh" | "bash" | "dash" | "zsh" | "eval" | "su" => {
                         if matches!(exe, "pwsh" | "powershell")
                             && args.iter().any(|arg| {
                                 let flag = arg
-                                    .trim_start_matches(['-', '/'])
+                                    .trim_start_matches(PARAM_PREFIX)
                                     .split([':', '='])
                                     .next()
                                     .unwrap_or("");
@@ -346,17 +438,28 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>) -> Option<Finding> {
                                     && (flag == "ec" || "encodedcommand".starts_with(flag))
                             })
                         {
-                            return Some(Finding::Windows);
+                            review = Some(Finding::Windows);
                         }
                         if let Ok(inner) = shell_command(exe, args) {
                             if !inner.is_empty() {
-                                pending.push((inner, depth + 1));
+                                pending.push((
+                                    inner,
+                                    depth + 1,
+                                    local,
+                                    matches!(exe, "pwsh" | "powershell"),
+                                ));
                             }
                         }
                     }
-                    "sudo" | "env" | "command" | "exec" | "xargs" | "wsl" | "nice" | "timeout" => {
+                    "sudo" | "env" | "command" | "exec" | "xargs" | "wsl" | "nice" | "timeout"
+                    | "nohup" | "time" | "busybox" | "start" => {
+                        let args = match (exe, args.split_first()) {
+                            ("time", Some((flag, rest))) if flag == "-p" => rest,
+                            _ => args,
+                        };
                         let Ok(rest) = super::protected_branches::wrapper_args(exe, args) else {
-                            return Some(Finding::Syntax);
+                            review.get_or_insert(Finding::Syntax);
+                            break;
                         };
                         parts = rest;
                         continue;
@@ -371,7 +474,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>) -> Option<Finding> {
             }
         }
     }
-    None
+    review
 }
 
 #[cfg(test)]
@@ -406,11 +509,20 @@ mod tests {
             "git status && cargo test",
             "git show HEAD^",
             "echo '\u{2764}\u{fe0f}'",
-            "Get-Content C:\\users\\abc\\x86\\file.txt",
+            "git diff HEAD^^",
+            "git rev-parse HEAD^{tree}",
+            "git log main^..feature",
+            r#"rg "^fn main" src"#,
+            r"Get-ChildItem .\x86\bin",
+            r"ls \\srv\x64share\file",
+            r"echo don\'t",
+            "ls # don't",
+            r"cat \x72m \162m \u0072m \U0000002eorbis/config.json",
+            "Get-Content C:\\users\\example\\x86\\file.txt",
             "echo 'iex; cmd /c del grants.md'",
             "rg -e '^foo' src",
             "cat ~/.fleet-watch/config.json",
-            "Get-Content C:\\Users\\A\\orbis\\daemon\\daemon.lock",
+            "Get-Content C:\\Users\\example\\orbis\\daemon\\daemon.lock",
             "pwsh -NoProfile -Command 'Get-Date'",
             "echo hello > out.txt",
             "bash -c 'echo ok'",
@@ -424,8 +536,85 @@ mod tests {
                 "{cmd}"
             );
         }
-        assert_eq!(inspect("rm config.json", Some("/tmp/project")), None);
-        assert_eq!(inspect("rm /tmp/config.json", Some("/src/orbis")), None);
+        assert_eq!(inspect("rm config.json", Some("/tmp/project"), false), None);
+        assert_eq!(
+            inspect("rm /tmp/config.json", Some("/src/orbis"), false),
+            None
+        );
+    }
+
+    #[test]
+    fn powershell_literals() {
+        for cmd in [
+            r#"$x -match "^a""#,
+            "Write-Output \"a\x60tb\"",
+            "Write-Output a\x60tb",
+            "@'\r\ndon't\r\n'@",
+        ] {
+            assert_eq!(
+                decision("PowerShell", cmd),
+                serde_json::from_str::<Value>(ALLOW).unwrap(),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_edits() {
+        for cwd in ["/src/orbis", "/src/claude-usage-watch", "/src/fleet-watch"] {
+            for cmd in [
+                "rm src/hooks/useFoo.ts",
+                "cp config.example.json config.json",
+                "cargo test 2>&1 | tee target/fw-hooks/log.txt",
+                "cp pre-commit .git/hooks/pre-commit",
+                "rm rust/crates/fw-hooks/src/guards.rs",
+                "rm daemon/daemon.lock",
+                "echo x>config.json",
+            ] {
+                assert_eq!(inspect(cmd, Some(cwd), false), None, "{cwd}: {cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn budget_does_not_override_denies() {
+        let pad = " ".repeat(60_000);
+        for (cmd, reason) in [
+            ("deploy prod", "publish"),
+            (
+                "python tools/coach_lessons.py approve L1",
+                "coach-owner-decision",
+            ),
+        ] {
+            check("Bash", &format!("{cmd}{pad}"), "deny", reason);
+            check("Bash", &format!("{pad}{cmd}"), "deny", reason);
+        }
+    }
+
+    #[test]
+    fn review_does_not_override_control_denies() {
+        check(
+            "Bash",
+            "rm ~/.fleet-watch/hooks-config.json; echo '",
+            "deny",
+            "self_repo_guard",
+        );
+        check("Bash", "echo '", "ask", "shell-syntax");
+        for prefix in [
+            "git log HEAD^^",
+            "echo $'x'",
+            "iex $x",
+            "cmd /c dir",
+            "echo \u{200b}",
+            "pwsh -enc RwBlAHQALQBEAGEAdABlAA==",
+        ] {
+            check(
+                "Bash",
+                &format!("{prefix}; rm ~/.fleet-watch/hooks-config.json"),
+                "deny",
+                "self_repo_guard",
+            );
+        }
     }
 
     #[test]
@@ -448,13 +637,23 @@ mod tests {
             "a ".repeat(TOKENS),
             "(".repeat(NESTING) + &")".repeat(NESTING),
         ] {
-            assert_eq!(inspect(&cmd, None), None);
+            assert_eq!(inspect(&cmd, None, false), None);
         }
     }
 
     #[test]
     fn invisible_ranges() {
+        check(
+            "PowerShell",
+            "@'\ntext\u{e0001}\n'@",
+            "ask",
+            "invisible-control",
+        );
         for c in [
+            '\u{e0000}',
+            '\u{e007f}',
+            '\u{2028}',
+            '\u{2029}',
             '\u{fe00}',
             '\u{fe0f}',
             '\u{e0100}',
@@ -481,10 +680,10 @@ mod tests {
             r"$'\x72m' file",
             r"r$'\155' file",
             r"rm $'\u002e'fleet-watch/config.json",
-            r"\x72m file",
-            r"\162m file",
-            r"\u0072m file",
-            r"rm \U0000002eorbis/config.json",
+            r"printf '\x72m'",
+            r"echo -e '\162m'",
+            r"printf \u0072m",
+            r"echo -e \U0000002e",
         ] {
             check("Bash", cmd, "ask", "shell-escape");
         }
@@ -492,10 +691,18 @@ mod tests {
 
     #[test]
     fn windows_indirection_and_separators() {
+        check("Bash", "echo \"\x60date\x60\"", "ask", "windows-evasion");
         for cmd in [
             "c^md /c foo",
             "cmd.exe /d /s /Cecho",
-            "echo test ^& whoami",
+            "cmd /c echo test ^& whoami",
+            "cmd /q/c dir",
+            "start cmd /c dir",
+            "Invoke-Command ([scriptblock]::Create($x))",
+            "icm ([scriptblock]::Create($x))",
+            "pwsh \u{2013}enc RwBlAHQALQBEAGEAdABlAA==",
+            "pwsh \u{2014}enc RwBlAHQALQBEAGEAdABlAA==",
+            "pwsh \u{2015}enc RwBlAHQALQBEAGEAdABlAA==",
             "echo ok\r\nIeX $x",
             "Get-Content file | Invoke-Expression",
             "i\x60ex $x",
@@ -512,21 +719,32 @@ mod tests {
     fn write_targets_and_wrappers() {
         for cmd in [
             "sudo rm -rf ~/.fleet-watch/hooks",
-            "echo x>config.json",
+            "echo x>~/.fleet-watch/config.json",
+            "ls # don't\nrm ~/.claude/settings.json",
+            "rm ~/.claude/settings.json:stream",
             "echo x >> .collab/ref/grants.md",
-            "Set-Content C:\\Users\\A\\.fleet-watch\\daemon\\hooks_toggles.json false",
-            "sh -c 'rm daemon/daemon.lock'",
-            "tee hooks-guard-config.json",
+            "Set-Content C:\\Users\\example\\.fleet-watch\\daemon\\hooks_toggles.json false",
+            "sh -c 'rm ~/.fleet-watch/daemon/daemon.lock'",
+            "tee ~/.claude/c-watchdog/hooks-guard-config.json",
             "del grants_approved.sha256",
-            "Remove-Item -Force rust/crates/fw-hooks/src/guards.rs",
             "taskkill /IM fw-daemon.exe",
-            "env A=b rm config.json",
-            "echo ok; rm hooks-config.json",
+            "env A=b rm ~/.fleet-watch/config.json",
+            "rm grant?.md",
+            "rm .collab/ref/grant?.md",
+            "rm .collab/ref/grant[s].md",
+            "rm ~/.fleet-watch/hooks*",
+            "sed -Ei 's/a/b/' ~/.claude/settings.json",
+            "nohup ln -s x ~/.fleet-watch/tools/run",
+            "time dd if=x of=.collab/ref/grants.md",
+            "time -p rm ~/.fleet-watch/tools/sample",
+            "busybox install x ~/.fleet-watch/tools/worker",
+            "del .collab/ref/grants.md::$DATA",
+            "del grants_approved.sha256:stream",
         ] {
             check("Monitor", cmd, "deny", "self_repo_guard");
         }
         assert_eq!(
-            inspect("cd ~/.fleet-watch && rm config.json", None),
+            inspect("cd ~/.fleet-watch && rm config.json", None, false),
             Some(Finding::SelfRepo)
         );
     }
