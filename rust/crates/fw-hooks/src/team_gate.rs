@@ -7,6 +7,8 @@
 //! `pools`, `pace_exempt_agents`, `orchestrators`, and `no_step_down_pools` default to empty
 //! so native `fw-hooks` contains no personal team labels and requires explicit config.
 
+#![forbid(unsafe_code)]
+
 use crate::core_compat::json::{finite_number, format_py_g, strict_u64};
 use crate::core_compat::pacing::casefold;
 use crate::core_compat::storage::{expand_user, read_json_object, resolve_path, ReadState};
@@ -213,6 +215,8 @@ pub struct GateSettings {
     pub channel: Option<String>,
     pub hook: HookSettings,
     pub burn_providers: BTreeSet<String>,
+    pub provider_pacing: Value,
+    pub pre_reset_burn_available: bool,
 }
 
 fn default_worker_tiers() -> BTreeMap<String, Vec<String>> {
@@ -282,6 +286,8 @@ impl Default for GateSettings {
             channel: None,
             hook: HookSettings::defaults(),
             burn_providers: BTreeSet::new(),
+            provider_pacing: Value::Null,
+            pre_reset_burn_available: true,
         }
     }
 }
@@ -1650,6 +1656,15 @@ pub fn admit_dispatch(
 // ---------------------------------------------------------------- decision (pure)
 
 pub fn meter_state(row: Option<&ProjectedWindow>, hold_at: f64, burn_mode: bool) -> MeterDecision {
+    let cap = if burn_mode {
+        hold_at.min(DEFAULT_HOLD_AT_PCT)
+    } else {
+        hold_at
+    };
+    meter_state_with_cap(row, cap, burn_mode)
+}
+
+fn meter_state_with_cap(row: Option<&ProjectedWindow>, cap: f64, burn_mode: bool) -> MeterDecision {
     let unknown = MeterDecision {
         state: HOLD.to_owned(),
         reason: "unknown".to_owned(),
@@ -1675,11 +1690,6 @@ pub fn meter_state(row: Option<&ProjectedWindow>, hold_at: f64, burn_mode: bool)
     if r.pace.level == "unknown" || used < 0.0 || !(0.0..=PCT_MAX).contains(&elapsed) {
         return unknown;
     }
-    let cap = if burn_mode {
-        hold_at.min(DEFAULT_HOLD_AT_PCT)
-    } else {
-        hold_at
-    };
     let (state, reason) = if used >= cap {
         (HOLD, "at_cap")
     } else if gap > 0.0 && !burn_mode {
@@ -2017,7 +2027,30 @@ pub fn decide_with_throttle(
                 let prov = m.split_once('/').map(|(p, _)| p).unwrap_or("");
                 let burn = settings.burn_providers.contains(prov);
                 let row = by_key.get(m).and_then(|opt| *opt);
-                meters.insert(m.clone(), meter_state(row, settings.hold_at_pct, burn));
+                let auto_burn = settings.pre_reset_burn_available
+                    && fw_core::pacing::gate_pre_reset_burn_active(
+                        &settings.provider_pacing,
+                        prov,
+                        |window| {
+                            let row = by_key.get(&format!("{prov}/{window}")).copied().flatten()?;
+                            if row.freshness != "fresh" || row.pace.level == "unknown" {
+                                return None;
+                            }
+                            Some((row.usage_percent?, row.reset_at?))
+                        },
+                        now,
+                    );
+                let decision = if auto_burn {
+                    let cap = if settings.hold_at_pct == DEFAULT_HOLD_AT_PCT {
+                        PCT_MAX
+                    } else {
+                        settings.hold_at_pct
+                    };
+                    meter_state_with_cap(row, cap, true)
+                } else {
+                    meter_state(row, settings.hold_at_pct, burn)
+                };
+                meters.insert(m.clone(), decision);
             }
         }
     }
@@ -2259,7 +2292,7 @@ pub fn evaluate_with_snapshot(
     config_errors: &[String],
     rows_override: Option<&[ProjectedWindow]>,
 ) -> GateDoc {
-    let (s, serr) = settings(config);
+    let (mut s, serr) = settings(config);
     let (pools, perr) = load_pools(config);
     let mut errors: Vec<String> = config_errors.to_vec();
     errors.extend(serr);
@@ -2287,6 +2320,17 @@ pub fn evaluate_with_snapshot(
         };
 
     let root_opt = resolve_path(skill).ok();
+    s.pre_reset_burn_available = root_opt.as_ref().is_some_and(|root| {
+        let (raw, state, _) = read_json_object(
+            &root.join(DAEMON_DIR).join("toggles.json"),
+            Some(root),
+            false,
+        );
+        if let Some(raw) = raw {
+            s.provider_pacing = raw["provider_pacing"].clone();
+        }
+        matches!(state, ReadState::Ok | ReadState::Missing)
+    });
     let prior_val = if s.daemon_file {
         root_opt.as_ref().and_then(|root| {
             let path = root.join(DAEMON_DIR).join(FILE);

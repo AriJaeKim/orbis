@@ -191,6 +191,8 @@ pub struct ProviderPacingSettings {
     pub hard_cap_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_reset_burn_window_mins: Option<u64>,
     #[serde(default)]
     pub always_active: bool,
     #[serde(default)]
@@ -198,8 +200,9 @@ pub struct ProviderPacingSettings {
 }
 
 impl ProviderPacingSettings {
-    /// Validate pacing mode, percentage thresholds, stream cap, and `daily_cu_cap` (`1..=3000`).
+    /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        validate_pre_reset_burn_window(self.pre_reset_burn_window_mins)?;
         if let Some(ref mode) = self.mode
             && !validate_pacing_mode(mode)
         {
@@ -227,6 +230,18 @@ impl ProviderPacingSettings {
         }
         Ok(())
     }
+}
+
+fn validate_pre_reset_burn_window(window_mins: Option<u64>) -> Result<(), ToggleError> {
+    use fw_core::pacing::{MAX_PRE_RESET_BURN_WINDOW_MINS, MIN_PRE_RESET_BURN_WINDOW_MINS};
+    if window_mins.is_some_and(|mins| {
+        !(MIN_PRE_RESET_BURN_WINDOW_MINS..=MAX_PRE_RESET_BURN_WINDOW_MINS).contains(&mins)
+    }) {
+        return Err(ToggleError::InvalidInput(
+            "invalid_pre_reset_burn_window_mins",
+        ));
+    }
+    Ok(())
 }
 
 fn default_true() -> bool {
@@ -585,6 +600,8 @@ pub struct ProviderPacingPatch {
     pub hard_cap_pct: Option<Option<f64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub max_streams: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub pre_reset_burn_window_mins: Option<Option<u64>>,
     #[serde(default)]
     pub always_active: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -592,8 +609,9 @@ pub struct ProviderPacingPatch {
 }
 
 impl ProviderPacingPatch {
-    /// Validate any supplied pacing fields and `daily_cu_cap`.
+    /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        validate_pre_reset_burn_window(self.pre_reset_burn_window_mins.flatten())?;
         if let Some(Some(ref mode)) = self.mode
             && !validate_pacing_mode(mode)
         {
@@ -1026,6 +1044,9 @@ impl ToggleStore {
                         }
                         if let Some(streams) = pacing_patch.max_streams {
                             entry.max_streams = streams;
+                        }
+                        if let Some(mins) = pacing_patch.pre_reset_burn_window_mins {
+                            entry.pre_reset_burn_window_mins = mins;
                         }
                         if let Some(v) = pacing_patch.always_active {
                             entry.always_active = v;
@@ -1775,6 +1796,44 @@ mod tests {
         assert!(auth_over_head.starts_with("HTTP/1.1 413 Content Too Large"));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pre_reset_burn_window_persists_per_provider_and_rejects_invalid_patches() {
+        let dir = crate::storage::tests::temp_root("pacing-reset-window");
+        let store = ToggleStore::new(&dir);
+        let patch = parse_toggle_patch(br#"{"provider_pacing":{"claude":{"pre_reset_burn_window_mins":0},"codex":{"pre_reset_burn_window_mins":180}}}"#).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        let saved = ToggleStore::new(&dir).load().unwrap();
+        assert_eq!(
+            saved.provider_pacing["claude"].pre_reset_burn_window_mins,
+            Some(0)
+        );
+        assert_eq!(
+            saved.provider_pacing["codex"].pre_reset_burn_window_mins,
+            Some(180)
+        );
+        assert!(
+            parse_toggle_patch(
+                br#"{"provider_pacing":{"codex":{"pre_reset_burn_window_mins":181}}}"#
+            )
+            .is_err()
+        );
+
+        let clear = parse_toggle_patch(
+            br#"{"provider_pacing":{"claude":{"pre_reset_burn_window_mins":null}}}"#,
+        )
+        .unwrap();
+        let saved = store.apply_patch(&clear, 2).unwrap();
+        assert_eq!(
+            saved.provider_pacing["claude"].pre_reset_burn_window_mins,
+            None
+        );
+        assert_eq!(
+            saved.provider_pacing["codex"].pre_reset_burn_window_mins,
+            Some(180)
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

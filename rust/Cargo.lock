@@ -390,6 +390,7 @@ version = "0.1.3"
 dependencies = [
  "base64",
  "caseless",
+ "fw-core",
  "hex",
  "jiff",
  "libc",

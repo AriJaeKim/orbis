@@ -58,9 +58,11 @@ pub const MAX_RAG_ENGINE_BODY_BYTES: usize = 4 * 1024;
 /// Upper bound on persisted `rag-engine.json` file size (16 KiB).
 pub const MAX_RAG_ENGINE_FILE_BYTES: usize = 16 * 1024;
 /// Upper bound on `POST /v1/loops/toggle` request bodies (4 KiB).
-pub const MAX_LOOPS_TOGGLE_BODY_BYTES: usize = 4 * 1024;
+// Allow JSON escaping of the full prompt and the rest of the editor fields.
+pub const MAX_LOOPS_TOGGLE_BODY_BYTES: usize = 56 * 1024;
 /// Upper bound on persisted `loops-config.json` file size (32 KiB).
-pub const MAX_LOOPS_CONFIG_FILE_BYTES: usize = 32 * 1024;
+// Each catalog entry can have its own bounded prompt override.
+pub const MAX_LOOPS_CONFIG_FILE_BYTES: usize = 768 * 1024;
 /// Upper bound on validated external HTTP RAG endpoint URLs.
 pub const MAX_EXTERNAL_URL_LEN: usize = 512;
 /// Upper bound on loop cadence expressions (5-field cron or shorthand interval).
@@ -412,9 +414,21 @@ pub struct LoopCatalogSpec {
     pub default_provider: &'static str,
 }
 
+const AUDITOR_ID: &str = "design_cohesiveness_auditor";
+const AUDITOR_PROMPT: &str = "Read docs/WAYS_OF_WORKING.md. Audit recent commits, affected UI panels, HTTP routes, and documentation together. Check long-term viability, end-to-end planning, in-app editing and custom creation, named constants with units, Rust's #![forbid(unsafe_code)], honest unknowns, plain user-facing language, and parity between dark and light themes. Report each verified finding with severity, file:line evidence, user impact, and the smallest coherent fix. State any gaps in what you could verify. Report findings without changing files.";
+
 /// Curated Fleet Watch loop catalog split into Improvement Loops and 24/7 Autopilot Loops.
 pub const LOOP_CATALOG: &[LoopCatalogSpec] = &[
     // Improvement Loops (`category: "improvement"`)
+    LoopCatalogSpec {
+        id: AUDITOR_ID,
+        category: LoopCategory::Improvement,
+        name: "Design Cohesiveness & Ways-of-Working Auditor",
+        description: "Checks recent changes against Orbis engineering and design rules.",
+        default_enabled: false,
+        default_cadence: "0 */6 * * *",
+        default_provider: "auto",
+    },
     LoopCatalogSpec {
         id: "ui_design_guide",
         category: LoopCategory::Improvement,
@@ -607,6 +621,12 @@ pub struct LoopOverride {
     pub cadence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<LoopCategory>,
     #[serde(default)]
     pub updated_at_ms: i64,
 }
@@ -639,6 +659,7 @@ impl LoopsConfig {
             return Err(ModularChoicesError::InvalidInput("invalid_schema_version"));
         }
         for (id, entry) in &self.overrides {
+            validate_loop_text(entry.name.as_deref(), entry.prompt.as_deref())?;
             if find_catalog_loop(id).is_none() {
                 return Err(ModularChoicesError::InvalidInput("unknown_loop_id"));
             }
@@ -673,6 +694,8 @@ pub struct LoopCatalogEntry {
     pub default_cadence: String,
     pub provider: String,
     pub default_provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     pub has_override: bool,
     pub updated_at_ms: i64,
 }
@@ -693,7 +716,7 @@ pub struct ResolvedLoopCatalog {
 }
 
 /// Request payload accepted by `POST /v1/loops/toggle`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoopToggleRequest {
     pub id: String,
@@ -703,6 +726,29 @@ pub struct LoopToggleRequest {
     pub cadence: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub provider: Option<Option<String>>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub category: Option<LoopCategory>,
+}
+
+const MAX_LOOP_NAME_BYTES: usize = 96;
+const MAX_LOOP_PROMPT_BYTES: usize = 8 * 1024;
+
+fn validate_loop_text(name: Option<&str>, prompt: Option<&str>) -> Result<(), ModularChoicesError> {
+    if name
+        .is_some_and(|s| s.trim().is_empty() || s.len() > MAX_LOOP_NAME_BYTES || s.contains('\0'))
+    {
+        return Err(ModularChoicesError::InvalidInput("invalid_loop_name"));
+    }
+    if prompt
+        .is_some_and(|s| s.trim().is_empty() || s.len() > MAX_LOOP_PROMPT_BYTES || s.contains('\0'))
+    {
+        return Err(ModularChoicesError::InvalidInput("invalid_loop_prompt"));
+    }
+    Ok(())
 }
 
 impl LoopToggleRequest {
@@ -711,7 +757,14 @@ impl LoopToggleRequest {
         let Some(spec) = find_catalog_loop(&self.id) else {
             return Err(ModularChoicesError::InvalidInput("unknown_loop_id"));
         };
-        if self.enabled.is_none() && self.cadence.is_none() && self.provider.is_none() {
+        validate_loop_text(self.name.as_deref(), self.prompt.as_deref())?;
+        if self.enabled.is_none()
+            && self.cadence.is_none()
+            && self.provider.is_none()
+            && self.name.is_none()
+            && self.prompt.is_none()
+            && self.category.is_none()
+        {
             return Err(ModularChoicesError::InvalidInput("empty_loop_update"));
         }
         if let Some(Some(cadence)) = &self.cadence
@@ -943,6 +996,15 @@ impl ModularChoicesStore {
                 Some(s) => Some(s.clone()),
             };
         }
+        if let Some(name) = &req.name {
+            entry.name = Some(name.trim().to_owned());
+        }
+        if let Some(prompt) = &req.prompt {
+            entry.prompt = Some(prompt.clone());
+        }
+        if let Some(category) = req.category {
+            entry.category = Some(category);
+        }
         entry.updated_at_ms = now_ms;
         config.schema_version = MODULAR_CHOICES_SCHEMA_VERSION;
         config.updated_at_ms = now_ms;
@@ -979,7 +1041,10 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
         .and_then(|o| o.provider.as_deref())
         .unwrap_or(spec.default_provider);
     let has_override = ov.is_some_and(|o| {
-        o.enabled.is_some_and(|v| v != spec.default_enabled)
+        o.name.is_some()
+            || o.prompt.is_some()
+            || o.category.is_some()
+            || o.enabled.is_some_and(|v| v != spec.default_enabled)
             || o.cadence
                 .as_deref()
                 .is_some_and(|v| v != spec.default_cadence)
@@ -991,8 +1056,11 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
 
     LoopCatalogEntry {
         id: spec.id.to_owned(),
-        category: spec.category,
-        name: spec.name.to_owned(),
+        category: ov.and_then(|o| o.category).unwrap_or(spec.category),
+        name: ov
+            .and_then(|o| o.name.as_deref())
+            .unwrap_or(spec.name)
+            .to_owned(),
         description: spec.description.to_owned(),
         enabled,
         default_enabled: spec.default_enabled,
@@ -1001,6 +1069,9 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
         default_cadence: spec.default_cadence.to_owned(),
         provider: provider.to_owned(),
         default_provider: spec.default_provider.to_owned(),
+        prompt: ov
+            .and_then(|o| o.prompt.clone())
+            .or_else(|| (spec.id == AUDITOR_ID).then(|| AUDITOR_PROMPT.to_owned())),
         has_override,
         updated_at_ms,
     }
@@ -1014,11 +1085,11 @@ fn resolve_catalog(
     let mut autopilot = Vec::new();
     let mut loops = Vec::new();
     for spec in LOOP_CATALOG {
-        if category_filter.is_some_and(|cat| cat != spec.category) {
+        let entry = resolve_entry(spec, config);
+        if category_filter.is_some_and(|cat| cat != entry.category) {
             continue;
         }
-        let entry = resolve_entry(spec, config);
-        match spec.category {
+        match entry.category {
             LoopCategory::Improvement => improvement.push(entry.clone()),
             LoopCategory::Autopilot => autopilot.push(entry.clone()),
         }
@@ -1416,6 +1487,7 @@ mod tests {
         assert_eq!(
             improvement_ids,
             vec![
+                "design_cohesiveness_auditor",
                 "ui_design_guide",
                 "smart_glasses_perf",
                 "rag_quality",
@@ -1494,6 +1566,7 @@ mod tests {
                     enabled: Some(true),
                     cadence: Some(Some("30m".into())),
                     provider: Some(Some("gemini".into())),
+                    ..LoopToggleRequest::default()
                 },
                 1_765_200_010_000,
             )
@@ -1522,6 +1595,7 @@ mod tests {
                     enabled: None,
                     cadence: Some(None),
                     provider: Some(Some(String::new())),
+                    ..LoopToggleRequest::default()
                 },
                 1_765_200_020_000,
             )
@@ -1581,6 +1655,7 @@ mod tests {
                     enabled: Some(true),
                     cadence: None,
                     provider: None,
+                    ..LoopToggleRequest::default()
                 },
                 100,
             ),
@@ -1617,6 +1692,7 @@ mod tests {
                     enabled: Some(false),
                     cadence: None,
                     provider: None,
+                    ..LoopToggleRequest::default()
                 },
                 100,
             ),
@@ -1821,7 +1897,7 @@ mod tests {
         };
         let tok = bearer();
 
-        // GET /v1/loops/catalog returns both clean groups (6 + 6 = 12).
+        // GET /v1/loops/catalog includes the opt-in auditor template.
         let catalog_resp = route_with_modular_choices(
             &req_bytes("GET", LOOPS_CATALOG_PATH, &auth_hdr(), b""),
             &snap,
@@ -1832,9 +1908,9 @@ mod tests {
         assert_eq!(catalog_resp.status, 200);
         let body = parsed_body(&catalog_resp);
         assert_eq!(body["schema_version"], SCHEMA_VERSION);
-        assert_eq!(body["groups"]["improvement"].as_array().unwrap().len(), 6);
+        assert_eq!(body["groups"]["improvement"].as_array().unwrap().len(), 7);
         assert_eq!(body["groups"]["autopilot"].as_array().unwrap().len(), 6);
-        assert_eq!(body["loops"].as_array().unwrap().len(), 12);
+        assert_eq!(body["loops"].as_array().unwrap().len(), 13);
 
         // Filtered GET by category.
         let filtered = route_with_modular_choices(
@@ -1851,9 +1927,45 @@ mod tests {
         );
         assert_eq!(filtered.status, 200);
         let fbody = parsed_body(&filtered);
-        assert_eq!(fbody["groups"]["improvement"].as_array().unwrap().len(), 6);
+        assert_eq!(fbody["groups"]["improvement"].as_array().unwrap().len(), 7);
         assert_eq!(fbody["groups"]["autopilot"].as_array().unwrap().len(), 0);
-        assert_eq!(fbody["loops"].as_array().unwrap().len(), 6);
+        assert_eq!(fbody["loops"].as_array().unwrap().len(), 7);
+        let auditor = fbody["loops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == AUDITOR_ID)
+            .unwrap();
+        assert_eq!(auditor["prompt"], AUDITOR_PROMPT);
+        assert_eq!(auditor["enabled"], false);
+        let audit_update = br#"{"id":"design_cohesiveness_auditor","name":"My design audit","prompt":"Report only verified findings.","category":"autopilot"}"#;
+        let update = route_with_modular_choices(
+            &req_bytes(
+                "POST",
+                LOOPS_TOGGLE_PATH,
+                &post_hdr(audit_update.len()),
+                audit_update,
+            ),
+            &snap,
+            Some(&store),
+            Some(&tok),
+            at_now(),
+        );
+        assert_eq!(update.status, 200);
+        let saved = store
+            .resolved_catalog(Some(LoopCategory::Autopilot))
+            .unwrap();
+        let edited = saved
+            .loops
+            .iter()
+            .find(|entry| entry.id == AUDITOR_ID)
+            .unwrap();
+        assert_eq!(edited.name, "My design audit");
+        assert_eq!(
+            edited.prompt.as_deref(),
+            Some("Report only verified findings.")
+        );
+        assert!(!edited.opted_in);
 
         // Invalid category query rejected.
         let bad_cat = route_with_modular_choices(

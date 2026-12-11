@@ -2055,8 +2055,11 @@ fn sanitized_status(snap: &Snapshot) -> Value {
     sanitize(snap.status)
 }
 
-fn derived_pacing(snap: &Snapshot) -> Value {
-    sanitize(&pacing_view(snap.status))
+fn derived_pacing(snap: &Snapshot, now: DateTime<Utc>) -> Value {
+    let mut view = pacing_view(snap.status);
+    view["pre_reset_burn"] =
+        crate::dispatch_eval::pre_reset_burn_status(snap.status, snap.providers, now);
+    sanitize(&view)
 }
 
 fn providers_view(snap: &Snapshot) -> Value {
@@ -2078,7 +2081,7 @@ fn dashboard_snapshot_response(
             "captured_at": now.to_rfc3339(),
             "environment": environment.as_str(),
             "status": sanitized_status(snap),
-            "pacing": derived_pacing(snap),
+            "pacing": derived_pacing(snap, now),
             "providers": providers_view(snap),
         }),
     )
@@ -2088,6 +2091,7 @@ fn representation(
     res: Resource<'_>,
     snap: &Snapshot,
     environment: RuntimeEnvironment,
+    now: DateTime<Utc>,
 ) -> (Value, &'static str) {
     match res {
         Resource::Health => (
@@ -2109,7 +2113,7 @@ fn representation(
             "no-cache",
         ),
         Resource::Pacing => (
-            json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap)}),
+            json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap, now)}),
             "no-cache",
         ),
         Resource::Providers => (
@@ -5366,6 +5370,35 @@ fn respond_preflighted(
     if res == Resource::Healthz {
         return respond_healthz(head.query, environment);
     }
+    let mut pacing_status;
+    let pacing_snapshot;
+    let snap = if matches!(
+        res,
+        Resource::Pacing
+            | Resource::DashboardSnapshot
+            | Resource::DispatchEvaluate
+            | Resource::Delegates
+    ) && let Some(store) = toggles
+    {
+        let state = match store.load() {
+            Ok(state) => state,
+            Err(_) => return error(503, "pacing_settings_unavailable"),
+        };
+        pacing_status = snap.status.clone();
+        crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, &state);
+        crate::runtime::overlay_persisted_pacing_modes(
+            &mut pacing_status,
+            &Value::Null,
+            Some(&state),
+        );
+        pacing_snapshot = Snapshot {
+            status: &pacing_status,
+            providers: snap.providers,
+        };
+        &pacing_snapshot
+    } else {
+        snap
+    };
     if res == Resource::WebPrompt {
         let web_with_threads = web_host.zip(sessions).map(|(config, sessions)| {
             config
@@ -5809,7 +5842,7 @@ fn respond_preflighted(
     if res == Resource::EventsStream {
         return crate::sse::sse_handshake_response();
     }
-    let (mut value, cache) = representation(res, snap, environment);
+    let (mut value, cache) = representation(res, snap, environment, now);
     if res == Resource::Status
         && let Some(slots) = web_host
             .and_then(|cfg| cfg.prompt_executor.as_deref())
@@ -7350,7 +7383,13 @@ mod tests {
         assert_eq!(p["weekly_pct"], 45.1);
         assert!(p["session_left_m"].is_null());
         assert!(p.get("pid").is_none() && p.get("token").is_none());
-        assert_eq!(p.as_object().unwrap().len(), PACING_FIELDS.len());
+        assert_eq!(p.as_object().unwrap().len(), PACING_FIELDS.len() + 1);
+        let claude = &p["pre_reset_burn"]["providers"]["claude"];
+        assert_eq!(
+            claude["pre_reset_burn_window_mins"],
+            fw_core::pacing::DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+        );
+        assert!(claude["pre_reset_burn_active"].is_null());
     }
 
     #[test]

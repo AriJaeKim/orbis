@@ -1,4 +1,5 @@
 //! `team_gate` MCP tool: fail-closed dispatch gate evaluation with commercial-neutral defaults.
+#![forbid(unsafe_code)]
 
 use crate::pacing::{json_finite, PROVIDERS};
 use crate::sources::{read_json_object, resolve_skill_root, SourceState};
@@ -15,6 +16,7 @@ use std::sync::OnceLock;
 const SCHEMA: &str = "fw.team_gate/1";
 const THROTTLE_SCHEMA: &str = "fw.throttle/1";
 const GATE_FILE: &str = "team_gate.json";
+const DEFAULT_HOLD_AT_PCT: f64 = 99.0;
 const THROTTLE_FILE: &str = "throttle.json";
 const CONFIG_FILE: &str = "config.json";
 const CONFIG_KEY: &str = "dispatch_gate";
@@ -276,7 +278,7 @@ impl GateSettings {
         let failover = read_bool("failover", false, &mut errors);
 
         let reopen_margin_pts = read_num("reopen_margin_pts", 0.5, 0.0, 50.0, &mut errors);
-        let hold_at_pct = read_num("hold_at_pct", 99.0, 1.0, 100.0, &mut errors);
+        let hold_at_pct = read_num("hold_at_pct", DEFAULT_HOLD_AT_PCT, 1.0, fw_core::pacing::QUOTA_EXHAUSTED_PCT, &mut errors);
         let prior_max_age_s = read_num("prior_max_age_s", 30.0 * MINUTE_S, MINUTE_S, DAY_S, &mut errors);
         let clock_skew_s = read_num("clock_skew_s", MINUTE_S, 0.0, HOUR_S, &mut errors);
         let rate_window_s = read_num("rate_window_s", MINUTE_S, 1.0, HOUR_S, &mut errors);
@@ -1399,6 +1401,14 @@ pub fn handle_call(
     };
     let throttle_state = load_throttle_state(throttle_val.as_ref(), now, &settings);
 
+    let pacing = resolve_skill_root(skill_dir).and_then(|root| {
+        let result = read_json_object(&root.join("daemon").join("toggles.json"), Some(&root));
+        match result.state {
+            SourceState::Ok => result.value.map(|v| v["provider_pacing"].clone()),
+            SourceState::Missing => Some(Value::Null),
+            _ => None,
+        }
+    });
     let mut meter_decisions: HashMap<String, MeterDecision> = HashMap::new();
     for spec in pools.values() {
         for m in &spec.meters {
@@ -1406,7 +1416,21 @@ pub fn handle_call(
                 let prov = m.split('/').next().unwrap_or("");
                 let burn = settings.burn_providers.contains(prov);
                 let row = by_key.get(m).and_then(Option::as_ref);
-                meter_decisions.insert(m.clone(), evaluate_meter(row, settings.hold_at_pct, burn));
+                let auto_burn = pacing.as_ref().is_some_and(|profiles| {
+                    fw_core::pacing::gate_pre_reset_burn_active(profiles, prov, |window| {
+                        let row = by_key.get(&format!("{prov}/{window}"))?.as_ref()?;
+                        if row["freshness"] != "fresh" || row["pace"]["level"] == "unknown" {
+                            return None;
+                        }
+                        Some((row["usage_percent"].as_f64()?, row["reset_at"].as_f64()?))
+                    }, now)
+                });
+                let cap = if auto_burn && settings.hold_at_pct == DEFAULT_HOLD_AT_PCT {
+                    fw_core::pacing::QUOTA_EXHAUSTED_PCT
+                } else {
+                    settings.hold_at_pct
+                };
+                meter_decisions.insert(m.clone(), evaluate_meter(row, cap, burn || auto_burn));
             }
         }
     }

@@ -232,6 +232,8 @@ pub struct UpdateScheduleRequest {
     pub category: Option<ScheduleCategory>,
     #[serde(default)]
     pub status: Option<ScheduleStatus>,
+    #[serde(default)]
+    pub provider: Option<String>,
     /// Display-only time zone for previews; an empty string clears it.
     #[serde(default, alias = "time_zone")]
     pub timezone: Option<String>,
@@ -1069,6 +1071,7 @@ impl ScheduleStore {
             cadence,
             category,
             status,
+            provider,
             timezone,
             reasoning_effort,
         } = patch;
@@ -1078,6 +1081,7 @@ impl ScheduleStore {
             && category.is_none()
             && status.is_none()
             && timezone.is_none()
+            && provider.is_none()
             && reasoning_effort.is_none()
         {
             return Err(ScheduleError::InvalidInput("no fields to update".into()));
@@ -1086,6 +1090,9 @@ impl ScheduleStore {
             .map(|raw| validate_short_label(&raw, "name", MAX_NAME_LEN))
             .transpose()?;
         let prompt = prompt.map(|raw| validate_prompt(&raw)).transpose()?;
+        let provider = provider
+            .map(|raw| validate_optional_id(Some(raw), "provider"))
+            .transpose()?;
         if let Some(status) = &status {
             validate_requested_status(status)?;
         }
@@ -1122,6 +1129,9 @@ impl ScheduleStore {
             }
             if let Some(timezone) = timezone {
                 record.timezone = timezone;
+            }
+            if let Some(provider) = provider {
+                record.provider = provider;
             }
             if let Some(reasoning_effort) = reasoning_effort {
                 record.reasoning_effort = reasoning_effort;
@@ -1888,7 +1898,10 @@ impl ScheduleService {
                         name: entry.name.clone(),
                         prompt: format!(
                             "[Fleet Watch Loop: {} ({})] {} {}",
-                            entry.name, entry.id, entry.description, BUILTIN_LOOP_PROMPT_GUARDRAIL
+                            entry.name,
+                            entry.id,
+                            entry.prompt.as_deref().unwrap_or(&entry.description),
+                            BUILTIN_LOOP_PROMPT_GUARDRAIL
                         ),
                         target_thread_id: None,
                         provider,
@@ -4448,6 +4461,7 @@ mod tests {
                         enabled: Some(true),
                         cadence: Some(Some("60s".to_owned())),
                         provider: None,
+                        ..LoopToggleRequest::default()
                     },
                     1,
                 )
@@ -4489,6 +4503,7 @@ mod tests {
                         enabled: Some(false),
                         cadence: None,
                         provider: None,
+                        ..LoopToggleRequest::default()
                     },
                     1,
                 )
@@ -4501,6 +4516,7 @@ mod tests {
                     enabled: Some(true),
                     cadence: Some(Some("60s".to_owned())),
                     provider: Some(Some("claude".to_owned())),
+                    ..LoopToggleRequest::default()
                 },
                 2,
             )
@@ -4532,6 +4548,7 @@ mod tests {
                     enabled: Some(false),
                     cadence: None,
                     provider: None,
+                    ..LoopToggleRequest::default()
                 },
                 100_000,
             )
@@ -4548,6 +4565,7 @@ mod tests {
                     enabled: Some(true),
                     cadence: Some(Some("*/2 * * * *".to_owned())),
                     provider: None,
+                    ..LoopToggleRequest::default()
                 },
                 120_000,
             )

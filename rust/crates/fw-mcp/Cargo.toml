@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "=0.23.1"
 caseless.workspace = true
+fw-core = { path = "../fw-core", default-features = false }
 hex.workspace = true
 jiff = { version = "=1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 regex.workspace = true
