@@ -73,11 +73,13 @@ class IdentityTests(Fixture):
         self.assertTrue(ctb.run(self.root)["ok"])
 
     def test_version_mismatch_with_package_json(self):
-        self.edit_text(ctb.PACKAGE_JSON, '"version": "0.1.0"', '"version": "0.2.0"')
+        cur = self.conf()["version"]
+        self.edit_text(ctb.PACKAGE_JSON, f'"version": "{cur}"', '"version": "9.9.9"')
         self.assert_fails("identity", "version mismatch")
 
     def test_version_mismatch_with_cargo_toml(self):
-        self.edit_text(ctb.CARGO_TOML, 'version = "0.1.0"', 'version = "0.1.1"')
+        cur = self.conf()["version"]
+        self.edit_text(ctb.CARGO_TOML, f'version = "{cur}"', 'version = "9.9.9"')
         self.assert_fails("identity", "version mismatch")
 
     def test_non_semver_version(self):
@@ -362,7 +364,8 @@ class CliTests(Fixture):
         self.assertIs(json.loads(raw)["ok"], True)
 
     def test_fail_exit_one(self):
-        self.edit_text(ctb.PACKAGE_JSON, '"version": "0.1.0"', '"version": "9.9.9"')
+        cur = self.conf()["version"]
+        self.edit_text(ctb.PACKAGE_JSON, f'"version": "{cur}"', '"version": "9.9.9"')
         code, text = self.cli()
         self.assertEqual(code, 1)
         self.assertIn("RESULT: FAIL", text)

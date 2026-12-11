@@ -1,6 +1,6 @@
 [package]
 name = "fleet-watch-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fleet Watch desktop shell: a Tauri window over the headless Fleet Watch JSON contracts"
 license = "MIT"
 edition = "2021"

@@ -151,8 +151,9 @@ class ValidateTests(Fixture):
         self.assertTrue(any("unsafe-eval" in p for p in self.release_problems()))
 
     def test_version_mismatch_fails_via_bundle_gate(self):
+        cur = self.conf()["version"]
         path = self.root / ctb.PACKAGE_JSON
-        path.write_text(path.read_text(encoding="utf-8").replace('"version": "0.1.0"', '"version": "0.2.0"', 1),
+        path.write_text(path.read_text(encoding="utf-8").replace(f'"version": "{cur}"', '"version": "9.9.9"', 1),
                         encoding="utf-8")
         self.assertTrue(any("version mismatch" in p for p in self.release_problems()))
 
@@ -180,7 +181,7 @@ class StageTests(Fixture):
         text = self.staged(source_date_epoch="1700000000")
         manifest = json.loads((self.stage_dir / trp.MANIFEST_NAME).read_text(encoding="utf-8"))
         self.assertEqual(text, (self.stage_dir / trp.MANIFEST_NAME).read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.1.0")
+        self.assertEqual(manifest["version"], self.conf()["version"])
         self.assertEqual(manifest["product"], "Orbis")
         self.assertEqual(manifest["identifier"], "app.fleetwatch.desktop")
         self.assertEqual(manifest["target"], trp.DEFAULT_TARGET)

@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-watch-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fw-cli",
  "serde",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "caseless",
  "chrono",
