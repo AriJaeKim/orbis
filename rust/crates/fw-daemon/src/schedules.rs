@@ -748,7 +748,12 @@ pub(crate) fn is_orchestrator(name: &str, target_thread_id: Option<&str>) -> boo
             let label = label.trim().to_ascii_lowercase();
             ORCHESTRATOR_LABELS.iter().any(|&role| {
                 label.strip_prefix(role).is_some_and(|suffix| {
-                    suffix.is_empty() || suffix.starts_with([' ', '-', '_', ':', '/', '\u{2014}'])
+                    if role.len() == 1 {
+                        suffix.is_empty() || suffix.starts_with([':', '/'])
+                    } else {
+                        suffix.is_empty()
+                            || suffix.starts_with([' ', '-', '_', ':', '/', '\u{2014}'])
+                    }
                 })
             })
         })

@@ -718,6 +718,7 @@ impl State {
                 .map_or(0, |pos| pos + 1),
             None => ids.len().saturating_sub(FIRST_RUN_LOOKBACK),
         };
+        let is_first_poll = previous.is_none();
         let mut recent = previous.map_or_else(VecDeque::new, |cursor| cursor.recent);
         let mut seen: BTreeSet<String> = recent.iter().cloned().collect();
         for (entry, id) in entries.iter().zip(&ids).skip(start) {
@@ -741,10 +742,14 @@ impl State {
                         .any(|alias| entry.author.eq_ignore_ascii_case(alias))
             });
             let bot = senders.next().filter(|_| senders.next().is_none());
-            let recent = entry.published_ms.is_some_and(|at_ms| {
-                at_ms <= now_ms
-                    && at_ms > now_ms.saturating_sub(BOT_LOOP_WINDOW_SECS * MILLIS_PER_SEC)
-            });
+            let recent = if is_first_poll {
+                entry.published_ms.is_some_and(|at_ms| {
+                    at_ms <= now_ms
+                        && at_ms > now_ms.saturating_sub(BOT_LOOP_WINDOW_SECS * MILLIS_PER_SEC)
+                })
+            } else {
+                true
+            };
             let recipients = subscribers
                 .iter()
                 .filter(|(target, subscriber)| {

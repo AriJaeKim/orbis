@@ -49,7 +49,9 @@ const BM25_B: f64 = 0.75;
 const BM25_IDF_SMOOTHING: f64 = 0.5;
 const TOOL_NAME_WEIGHT: f64 = 3.0;
 const TOOL_DESCRIPTION_WEIGHT: f64 = 1.0;
+const TOOL_SUBSTRING_BONUS: f64 = 0.5;
 const MIN_STEM_BYTES: usize = 3;
+const MIN_PREFIX_MATCH_BYTES: usize = 3;
 
 /// How the client discovers tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -175,7 +177,6 @@ fn identifiers(text: &str) -> impl Iterator<Item = &str> {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum NameMatch {
     None,
-    Substring,
     Prefix,
     ExactTerm,
     ExactQuery,
@@ -220,27 +221,36 @@ impl<'a> SearchDocument<'a> {
     }
 
     fn name_match(&self, query: &str, identifiers: &[&str]) -> NameMatch {
-        if self.name == query.trim() {
+        let trimmed = query.trim();
+        if self.name == trimmed {
             NameMatch::ExactQuery
         } else if identifiers.contains(&self.name.as_str()) {
             NameMatch::ExactTerm
-        } else if identifiers.iter().any(|&term| self.name.starts_with(term)) {
+        } else if (!trimmed.is_empty() && self.name.starts_with(trimmed))
+            || identifiers
+                .iter()
+                .any(|&term| term.len() >= MIN_PREFIX_MATCH_BYTES && self.name.starts_with(term))
+        {
             NameMatch::Prefix
-        } else if identifiers.iter().any(|&term| self.name.contains(term)) {
-            NameMatch::Substring
         } else {
             NameMatch::None
         }
     }
 
-    fn score(&self, idf: &[(Cow<'_, str>, f64)], average_length: f64) -> f64 {
+    fn score(
+        &self,
+        idf: &[(Cow<'_, str>, f64)],
+        average_length: f64,
+        identifiers: &[&str],
+    ) -> f64 {
         // An all-empty text field contributes no term frequency.
         let norm = if average_length > 0.0 {
             BM25_K1 * (1.0 - BM25_B + BM25_B * self.description_length as f64 / average_length)
         } else {
             BM25_K1
         };
-        idf.iter()
+        let bm25: f64 = idf
+            .iter()
             .map(|(term, idf)| {
                 let term = term.as_ref();
                 let text_score = self.description_counts.get(term).map_or(0.0, |&count| {
@@ -254,7 +264,16 @@ impl<'a> SearchDocument<'a> {
                 };
                 idf * (text_score + name_score)
             })
-            .sum()
+            .sum();
+        let substring_bonus = if identifiers
+            .iter()
+            .any(|&term| term.len() >= MIN_PREFIX_MATCH_BYTES && self.name.contains(term))
+        {
+            TOOL_SUBSTRING_BONUS
+        } else {
+            0.0
+        };
+        bm25 + substring_bonus
     }
 }
 
@@ -305,7 +324,7 @@ fn rank_tools<'a>(
         .iter()
         .filter_map(|doc| {
             let name_match = doc.name_match(&query, &identifiers);
-            let score = doc.score(&idf, average_length);
+            let score = doc.score(&idf, average_length, &identifiers);
             (name_match != NameMatch::None || score > 0.0).then_some((doc.tool, name_match, score))
         })
         .collect();
@@ -738,5 +757,42 @@ mod tests {
         exposure.search("s", "schedule", ToolExposureMode::Deferred, &catalog());
         assert!(exposure.is_listed("s", "usage_status", ToolExposureMode::Deferred));
         assert!(exposure.is_listed("s", "schedule_task", ToolExposureMode::Deferred));
+    }
+
+    #[test]
+    fn natural_language_short_words_do_not_outrank_bm25_matches() {
+        let mut tools: Vec<SearchableTool> = (1..=12)
+            .map(|idx| SearchableTool {
+                name: format!("thread_action_{idx:02}"),
+                description: "Perform an unrelated thread operation.".to_string(),
+                input_schema: json!({"type": "object"}),
+                enabled: true,
+            })
+            .collect();
+        tools.push(SearchableTool {
+            name: "notify_client".to_string(),
+            description: "Send a notification to the client.".to_string(),
+            input_schema: json!({"type": "object"}),
+            enabled: true,
+        });
+        let ranked = rank_tools(&tools, "send a notification", false);
+        assert_eq!(ranked.first().map(|t| t.name.as_str()), Some("notify_client"));
+
+        let repo_tools = vec![
+            SearchableTool {
+                name: "pr_link".to_string(),
+                description: "Attach a pull request URL.".to_string(),
+                input_schema: json!({"type": "object"}),
+                enabled: true,
+            },
+            SearchableTool {
+                name: "fs_read".to_string(),
+                description: "List files in the repo.".to_string(),
+                input_schema: json!({"type": "object"}),
+                enabled: true,
+            },
+        ];
+        let ranked_repo = rank_tools(&repo_tools, "list files in repo", false);
+        assert_eq!(ranked_repo.first().map(|t| t.name.as_str()), Some("fs_read"));
     }
 }
