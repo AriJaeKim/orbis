@@ -379,8 +379,22 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
     );
     assert_eq!(status, 200);
     assert_eq!(saved["context_policy"], policy);
+    // Re-fetch after delegate completion & cancellation wakeups so expected_last_message_id matches head.
+    let (status, pre_clear) = http_exchange(
+        port2,
+        "GET",
+        &format!("/v1/threads/{thread_id}"),
+        &bearer2,
+        b"",
+    );
+    assert_eq!(status, 200);
+    let pre_clear_msgs = pre_clear["thread"]["messages"].as_array().unwrap();
+    let pre_clear_count = pre_clear_msgs.len();
+    assert!(pre_clear_count >= 2, "expected user message plus delegate wakeup(s)");
+    let last_msg_id = pre_clear_msgs.last().unwrap()["id"].clone();
+
     let clear = json!({
-        "expected_last_message_id": fetched["thread"]["messages"][0]["id"],
+        "expected_last_message_id": last_msg_id,
         "handoff_summary": "Resume with the schema results.\nToken: fake-credential",
     });
     let (status, cleared) = http_exchange(
@@ -396,7 +410,10 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
         cleared["thread"]["messages"][0]["content"],
         "Resume with the schema results.\n<redacted>"
     );
-    assert_eq!(cleared["thread"]["clear_events"][0]["cleared_count"], 1);
+    assert_eq!(
+        cleared["thread"]["clear_events"][0]["cleared_count"],
+        pre_clear_count
+    );
 
     stop2.store(true, Ordering::Relaxed);
     daemon2.join().unwrap().unwrap();
