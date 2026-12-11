@@ -12,6 +12,7 @@ pub mod coach_lessons;
 pub mod colab_keepwarm;
 pub mod colab_pacing;
 pub mod colab_routes;
+pub mod concurrency;
 pub mod context_policy;
 pub mod custom_scripts;
 pub mod cutover_routes;
