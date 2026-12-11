@@ -1056,25 +1056,26 @@ fn send_loopback_request(
         .set_write_timeout(Some(write_budget))
         .map_err(|_| DaemonError::Timeout)?;
 
-    write!(
-        stream,
+    use std::fmt::Write as _;
+    const HTTP_REQUEST_HEAD_RESERVE_BYTES: usize = 256;
+    let mut request = String::with_capacity(HTTP_REQUEST_HEAD_RESERVE_BYTES + body.len());
+    let _ = write!(
+        request,
         "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
         endpoint.addr, endpoint.token
-    )
-    .map_err(|_| DaemonError::Timeout)?;
-
+    );
     if !body.is_empty() {
-        write!(
-            stream,
+        let _ = write!(
+            request,
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
-        )
-        .map_err(|_| DaemonError::Timeout)?;
+        );
     }
+    request.push_str("\r\n");
+    request.push_str(body);
 
     stream
-        .write_all(b"\r\n")
-        .and_then(|()| stream.write_all(body.as_bytes()))
+        .write_all(request.as_bytes())
         .map_err(|_| DaemonError::Timeout)?;
     Ok(stream)
 }
