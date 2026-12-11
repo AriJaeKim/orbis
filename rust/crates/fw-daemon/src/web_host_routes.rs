@@ -7926,6 +7926,7 @@ pub(crate) fn execute_auto_with_fallback(
 
 fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
     const MAX_HISTORY_BYTES: usize = 12 * 1024;
+    const ITEM_ENVELOPE_RESERVE: usize = 128;
     let mut history = Vec::new();
     let mut bytes = 0;
     for message in thread.messages.iter().rev() {
@@ -7933,10 +7934,21 @@ fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
             continue;
         }
         let item = json!({"role":message.role,"content":message.content});
-        bytes += item.to_string().len() + 1;
-        if bytes > MAX_HISTORY_BYTES || history.len() == MAX_PROMPT_HISTORY_ITEMS {
+        let item_len = item.to_string().len() + 1;
+        if history.len() == MAX_PROMPT_HISTORY_ITEMS {
             break;
         }
+        if bytes + item_len > MAX_HISTORY_BYTES {
+            if history.is_empty() {
+                let bounded = truncate_utf8_bytes(
+                    &message.content,
+                    MAX_HISTORY_BYTES.saturating_sub(ITEM_ENVELOPE_RESERVE),
+                );
+                history.push(json!({"role":message.role,"content":bounded}));
+            }
+            break;
+        }
+        bytes += item_len;
         history.push(item);
     }
     history.reverse();
