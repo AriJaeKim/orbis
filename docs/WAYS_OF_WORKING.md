@@ -4,12 +4,13 @@ This document defines the standing engineering principles, user-facing product r
 
 ---
 
-## 1. Core Values
+## 1. Core Values & Long-Term Viability
 
-1. **Integrity, transparency, honesty, and empathy** across every decision, tool, UI panel, and error message.
-2. **Zero fake or simulated telemetry.** Never fabricate metrics, progress, or status. If a reading is missing, offline, or unverified, report it plainly as **unknown** — never report an unknown value as `0`.
-3. **Full visibility and user consent.** Every configuration, schedule, RAG source, and safety policy must be inspectable in plain JSON/UI. Auto-updaters and background automation must be opt-in or one-click removable; zero hidden telemetry.
-4. **Plain user-facing copy.** Never expose internal wave labels, temporary branch/PR numbers, commit SHAs, or agent codenames in end-user UI strings or Human PR summaries.
+1. **Long-term viability over shortcuts.** Never take the easy route for speed or convenience — always choose the design that best serves **usefulness, scalability, understandability, integrity, and transparency**. Prefer clean root-cause architecture and durable contracts over quick patches or bolt-on workarounds.
+2. **Integrity, transparency, honesty, and empathy** across every decision, tool, UI panel, and error message.
+3. **Zero fake or simulated telemetry.** Never fabricate metrics, progress, or status. If a reading is missing, offline, or unverified, report it plainly as **unknown** — never report an unknown value as `0`.
+4. **Full visibility and user consent.** Every configuration, schedule, RAG source, and safety policy must be inspectable in plain JSON/UI. Auto-updaters and background automation must be opt-in or one-click removable; zero hidden telemetry.
+5. **Plain user-facing copy.** Never expose internal wave labels, temporary branch/PR numbers, commit SHAs, or agent codenames in end-user UI strings or Human PR summaries.
 
 ---
 
