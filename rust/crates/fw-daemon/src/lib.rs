@@ -28,6 +28,7 @@ pub mod harness_api;
 pub mod hook_timers;
 pub mod host;
 pub mod http;
+pub mod keep_awake;
 mod ledger;
 mod license;
 pub mod live_routes;

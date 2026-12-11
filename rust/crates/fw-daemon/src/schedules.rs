@@ -1609,6 +1609,7 @@ pub struct ScheduleService {
     last_tick: Mutex<Option<ScheduleTickReport>>,
     modular_choices: Option<crate::modular_choices::ModularChoicesStore>,
     loop_states: Mutex<BTreeMap<String, LoopScheduleState>>,
+    keep_awake: Option<Arc<crate::keep_awake::KeepAwake>>,
 }
 
 impl ScheduleService {
@@ -1646,7 +1647,17 @@ impl ScheduleService {
             last_tick: Mutex::new(None),
             modular_choices: None,
             loop_states: Mutex::new(BTreeMap::new()),
+            keep_awake: None,
         }
+    }
+
+    /// Attach a [`KeepAwake`](crate::keep_awake::KeepAwake) controller so the
+    /// host stays awake while scheduled runs are dispatching (plus its grace
+    /// window between back-to-back runs).
+    #[must_use]
+    pub fn with_keep_awake(mut self, keep_awake: Arc<crate::keep_awake::KeepAwake>) -> Self {
+        self.keep_awake = Some(keep_awake);
+        self
     }
 
     /// Attach a [`ModularChoicesStore`](crate::modular_choices::ModularChoicesStore)
@@ -1713,6 +1724,11 @@ impl ScheduleService {
         now_ms: i64,
         mut report: ScheduleTickReport,
     ) -> ScheduleTickReport {
+        let _keep_awake_guard = if runs.is_empty() {
+            None
+        } else {
+            self.keep_awake.as_ref().map(|ka| ka.acquire())
+        };
         let mut outcomes = Vec::with_capacity(runs.len());
         for run in &runs {
             let dispatched = catch_unwind(AssertUnwindSafe(|| self.dispatcher.dispatch(run)));
@@ -1933,6 +1949,14 @@ impl ScheduleService {
     }
 }
 
+impl Drop for ScheduleService {
+    fn drop(&mut self) {
+        if let Some(ref ka) = self.keep_awake {
+            ka.shutdown();
+        }
+    }
+}
+
 /// How the HTTP layer reaches schedules. Anything but `Ready` answers 503.
 #[derive(Clone, Default)]
 pub enum ScheduleAccess {
@@ -1961,7 +1985,10 @@ impl ScheduleAccess {
         match ScheduleStore::open(state_dir.join(SCHEDULES_FILE_NAME)) {
             Ok(store) => Self::Ready(Arc::new(
                 ScheduleService::new(store, dispatcher)
-                    .with_modular_choices(crate::modular_choices::ModularChoicesStore::new(state_dir)),
+                    .with_modular_choices(crate::modular_choices::ModularChoicesStore::new(state_dir))
+                    .with_keep_awake(crate::keep_awake::KeepAwake::new(Duration::from_secs(
+                        crate::keep_awake::DEFAULT_RELEASE_GRACE_SECS,
+                    ))),
             )),
             Err(err) => {
                 eprintln!("fw-daemon: failed to open schedules store: {err}");
