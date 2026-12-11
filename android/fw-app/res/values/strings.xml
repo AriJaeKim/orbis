@@ -7,4 +7,5 @@
     <string name="action_save">Save</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_reload">Reload</string>
+    <string name="voice_input_prompt">Speak now</string>
 </resources>

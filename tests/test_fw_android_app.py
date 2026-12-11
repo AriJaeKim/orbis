@@ -141,8 +141,10 @@ class FwAndroidVerifierTests(unittest.TestCase):
                 cls.tmp.name,
                 str(VERIFIER),
                 str(VERIFIER.with_name("BubblePage.java")),
+                str(VERIFIER.with_name("MicBridge.java")),
                 str(VERIFIER.with_name("PhoneSettingsBridge.java")),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "BubblePageTest.java"),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "MicBridgeTest.java"),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "PhoneSettingsBridgeTest.java"),
                 str(CLI),
             ],
@@ -174,6 +176,10 @@ class FwAndroidVerifierTests(unittest.TestCase):
 
     def test_phone_settings_bridge_allowlist_and_actions(self) -> None:
         subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.PhoneSettingsBridgeTest"],
+                       check=True, timeout=30, creationflags=NO_WINDOW)
+
+    def test_mic_bridge_permissions_and_payloads(self) -> None:
+        subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.MicBridgeTest"],
                        check=True, timeout=30, creationflags=NO_WINDOW)
 
     def test_sha256_mismatch_and_size_bounds(self) -> None:
@@ -573,6 +579,21 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn('"Server URL"', main_java)
         self.assertIn('"Reload Page"', main_java)
         self.assertIn('"Update APK"', main_java)
+        self.assertIsNotNone(root.find(f"uses-permission[@{ns}name='android.permission.RECORD_AUDIO']"))
+        mic_feature = root.find(f"uses-feature[@{ns}name='android.hardware.microphone']")
+        self.assertIsNotNone(mic_feature)
+        self.assertEqual(mic_feature.get(ns + "required"), "false")
+        query_actions = [
+            el.get(ns + "name")
+            for el in root.findall("./queries/intent/action")
+        ]
+        self.assertIn("android.speech.action.RECOGNIZE_SPEECH", query_actions)
+        self.assertIn("onPermissionRequest(PermissionRequest request)", main_java)
+        self.assertIn("PermissionRequest.RESOURCE_AUDIO_CAPTURE", main_java)
+        self.assertNotIn("request.grant(request.getResources())", main_java)
+        self.assertIn("MicBridge.REQUEST_AUDIO_PERMISSION", main_java)
+        self.assertIn("MicBridge.REQUEST_VOICE_RECOGNITION", main_java)
+        self.assertIn("clearPendingAudioPermissionRequest()", main_java)
 
         build_py = (FW_APP / "build_fw_apk.py").read_text(encoding="utf-8")
         self.assertNotIn("ensure_debug_keystore", build_py)

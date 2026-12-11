@@ -2,9 +2,22 @@ package com.fleetwatch.app;
 
 final class PhoneSettingsBridge {
     static final String PREFIX = "FleetWatchPhone.";
+    static final String METHOD_GET_APP_VERSION = "getAppVersion";
+    static final String METHOD_OPEN_PHONE_SETTINGS = "openPhoneSettings";
+    static final String METHOD_OPEN_SERVER_URL = "openServerUrl";
+    static final String METHOD_RELOAD_PAGE = "reloadPage";
+    static final String METHOD_UPDATE_APK = "updateApk";
+    static final String METHOD_GET_PAGE_BUBBLES_ENABLED = "getPageBubblesEnabled";
+    static final String METHOD_SET_PAGE_BUBBLES_ENABLED = "setPageBubblesEnabled";
+    static final String METHOD_IS_VOICE_INPUT_AVAILABLE = "isVoiceInputAvailable";
+    static final String METHOD_START_VOICE_INPUT = "startVoiceInput";
 
     interface BubbleSetting {
         void set(boolean enabled);
+    }
+
+    interface VoiceStarter {
+        boolean start(String languageTag);
     }
 
     private final String version;
@@ -14,9 +27,12 @@ final class PhoneSettingsBridge {
     private final Runnable update;
     private final java.util.function.BooleanSupplier bubbles;
     private final BubbleSetting setBubbles;
+    private final java.util.function.BooleanSupplier voiceAvailable;
+    private final VoiceStarter startVoice;
 
     PhoneSettingsBridge(String version, Runnable settings, Runnable serverUrl, Runnable reload,
-                        Runnable update, java.util.function.BooleanSupplier bubbles, BubbleSetting setBubbles) {
+                        Runnable update, java.util.function.BooleanSupplier bubbles, BubbleSetting setBubbles,
+                        java.util.function.BooleanSupplier voiceAvailable, VoiceStarter startVoice) {
         this.version = version;
         this.settings = settings;
         this.serverUrl = serverUrl;
@@ -24,6 +40,8 @@ final class PhoneSettingsBridge {
         this.update = update;
         this.bubbles = bubbles;
         this.setBubbles = setBubbles;
+        this.voiceAvailable = voiceAvailable;
+        this.startVoice = startVoice;
     }
 
     static boolean isAllowed(String server, String caller, String current, boolean transportAllowed) {
@@ -31,18 +49,22 @@ final class PhoneSettingsBridge {
     }
 
     String invoke(String server, String caller, String current, boolean transportAllowed, String method, String value) {
-        if (!isAllowed(server, caller, current, transportAllowed)) return null;
+        if (method == null || !isAllowed(server, caller, current, transportAllowed)) return null;
         switch (method) {
-            case PREFIX + "getAppVersion": return version;
-            case PREFIX + "openPhoneSettings": settings.run(); break;
-            case PREFIX + "openServerUrl": serverUrl.run(); break;
-            case PREFIX + "reloadPage": reload.run(); break;
-            case PREFIX + "updateApk": update.run(); break;
-            case PREFIX + "getPageBubblesEnabled": return Boolean.toString(bubbles.getAsBoolean());
-            case PREFIX + "setPageBubblesEnabled":
+            case PREFIX + METHOD_GET_APP_VERSION: return version;
+            case PREFIX + METHOD_OPEN_PHONE_SETTINGS: settings.run(); break;
+            case PREFIX + METHOD_OPEN_SERVER_URL: serverUrl.run(); break;
+            case PREFIX + METHOD_RELOAD_PAGE: reload.run(); break;
+            case PREFIX + METHOD_UPDATE_APK: update.run(); break;
+            case PREFIX + METHOD_GET_PAGE_BUBBLES_ENABLED: return Boolean.toString(bubbles.getAsBoolean());
+            case PREFIX + METHOD_SET_PAGE_BUBBLES_ENABLED:
                 if (!"true".equals(value) && !"false".equals(value)) return null;
                 setBubbles.set(Boolean.parseBoolean(value));
                 break;
+            case PREFIX + METHOD_IS_VOICE_INPUT_AVAILABLE:
+                return Boolean.toString(voiceAvailable != null && voiceAvailable.getAsBoolean());
+            case PREFIX + METHOD_START_VOICE_INPUT:
+                return Boolean.toString(startVoice != null && startVoice.start(MicBridge.sanitizeLanguageTag(value)));
             default: return null;
         }
         return "";
@@ -56,15 +78,21 @@ final class PhoneSettingsBridge {
                 "  const prompt = window.prompt.bind(window);",
                 "  const call = (method, value = '') => prompt('" + PREFIX + "' + method, value);",
                 "  Object.defineProperty(window, 'FleetWatchPhone', { value: Object.freeze({",
-                "    getAppVersion: () => call('getAppVersion') || '',",
-                "    openPhoneSettings: () => { call('openPhoneSettings'); },",
-                "    openServerUrl: () => { call('openServerUrl'); },",
-                "    reloadPage: () => { call('reloadPage'); },",
-                "    updateApk: () => { call('updateApk'); },",
-                "    getPageBubblesEnabled: () => call('getPageBubblesEnabled') === 'true',",
-                "    setPageBubblesEnabled: (enabled) => {",
-                "      if (typeof enabled === 'boolean') call('setPageBubblesEnabled', String(enabled));",
-                "    }",
+                "    " + METHOD_GET_APP_VERSION + ": () => call('" + METHOD_GET_APP_VERSION + "') || '',",
+                "    " + METHOD_OPEN_PHONE_SETTINGS + ": () => { call('" + METHOD_OPEN_PHONE_SETTINGS + "'); },",
+                "    " + METHOD_OPEN_SERVER_URL + ": () => { call('" + METHOD_OPEN_SERVER_URL + "'); },",
+                "    " + METHOD_RELOAD_PAGE + ": () => { call('" + METHOD_RELOAD_PAGE + "'); },",
+                "    " + METHOD_UPDATE_APK + ": () => { call('" + METHOD_UPDATE_APK + "'); },",
+                "    " + METHOD_GET_PAGE_BUBBLES_ENABLED + ": () => call('"
+                        + METHOD_GET_PAGE_BUBBLES_ENABLED + "') === 'true',",
+                "    " + METHOD_SET_PAGE_BUBBLES_ENABLED + ": (enabled) => {",
+                "      if (typeof enabled === 'boolean') call('" + METHOD_SET_PAGE_BUBBLES_ENABLED
+                        + "', String(enabled));",
+                "    },",
+                "    " + METHOD_IS_VOICE_INPUT_AVAILABLE + ": () => call('"
+                        + METHOD_IS_VOICE_INPUT_AVAILABLE + "') === 'true',",
+                "    " + METHOD_START_VOICE_INPUT + ": (lang) => call('"
+                        + METHOD_START_VOICE_INPUT + "', typeof lang === 'string' ? lang : '') === 'true'",
                 "  }) });",
                 "  window.dispatchEvent(new Event('fleetwatchphoneready'));",
                 "})(" + quotedEntryUrl + ");");

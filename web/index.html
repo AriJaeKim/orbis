@@ -86069,10 +86069,68 @@ dialog[open] > .orbis-flow__drawer {
   [0, 300, 1200, 3000].forEach(function (ms) { setTimeout(mountAll, ms); });
   document.addEventListener("click", function () { setTimeout(function () { mountAll(); syncAll(); }, 60); }, true);
 
-  /* ---------- (3) Mic: live dictation + MediaRecorder -> /api/transcribe ---------- */
+  /* ---------- (3) Mic: Android native voice bridge + live dictation + MediaRecorder -> /api/transcribe ---------- */
   var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
   var canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
-  var mic = { rec: null, recorder: null, stream: null, btn: null, target: null, base: "", sep: "", timer: 0 };
+  var NATIVE_VOICE_TIMEOUT_MS = 60000;
+  var mic = { rec: null, recorder: null, stream: null, btn: null, target: null, base: "", sep: "", timer: 0, nativeActive: false, nativeTimer: 0 };
+
+  function phoneVoiceBridge() {
+    try {
+      var b = window.FleetWatchPhone;
+      if (b && typeof b.isVoiceInputAvailable === "function" && typeof b.startVoiceInput === "function") {
+        return b;
+      }
+    } catch (_) {}
+    return null;
+  }
+  function clearNativeVoiceState() {
+    if (mic.nativeTimer) { clearTimeout(mic.nativeTimer); mic.nativeTimer = 0; }
+    mic.nativeActive = false;
+  }
+  function startNativeVoice(bridge) {
+    try {
+      if (!bridge.isVoiceInputAvailable()) return false;
+      var lang = (navigator.language || "en-US");
+      if (!bridge.startVoiceInput(lang)) return false;
+      mic.nativeActive = true;
+      setVisual("listening");
+      toast("Listening…");
+      mic.nativeTimer = setTimeout(function () {
+        if (mic.nativeActive) {
+          clearNativeVoiceState();
+          mic.btn = null;
+          setVisual("idle");
+        }
+      }, NATIVE_VOICE_TIMEOUT_MS);
+      return true;
+    } catch (_) {
+      clearNativeVoiceState();
+      return false;
+    }
+  }
+  window.addEventListener("fleetwatchvoiceresult", function (ev) {
+    if (!mic.nativeActive) return;
+    clearNativeVoiceState();
+    var detail = ev && ev.detail && typeof ev.detail === "object" ? ev.detail : null;
+    if (detail && detail.ok && typeof detail.text === "string" && detail.text.trim()) {
+      putText(detail.text.trim());
+      mic.btn = null;
+      setVisual("idle");
+      toast("Voice transcribed");
+      return;
+    }
+    var err = detail && detail.error ? String(detail.error) : "client_error";
+    if ((err === "unavailable" || err === "launch_failed") && window.isSecureContext !== false && canRecord) {
+      startRecorder();
+      return;
+    }
+    mic.btn = null;
+    setVisual("idle");
+    if (err === "cancelled") return;
+    if (err === "no_match") { toast("No speech detected"); return; }
+    toast("Voice input error: " + err);
+  });
 
   function pickTarget(btn) {
     var full = btn && btn.id === "orchVoiceBtn";
@@ -86209,6 +86267,9 @@ dialog[open] > .orbis-flow__drawer {
     }
   }
   function onMic(btn) {
+    if (mic.nativeActive) {
+      return;
+    }
     if (mic.rec || mic.recorder || (mic.btn && btn.classList.contains("is-transcribing"))) {
       if (!btn.classList.contains("is-transcribing")) { stopMic(); toast("Voice input stopped"); }
       return;
@@ -86217,6 +86278,10 @@ dialog[open] > .orbis-flow__drawer {
     if (!target) return;
     mic.btn = btn; mic.target = target; mic.base = target.value || "";
     mic.sep = mic.base && !/\s$/.test(mic.base) ? " " : "";
+    var nativeBridge = phoneVoiceBridge();
+    if (nativeBridge && startNativeVoice(nativeBridge)) {
+      return;
+    }
     var secure = window.isSecureContext !== false;
     if (!secure) { mic.btn = null; insecureHelp(target); return; }
     var fallback = canRecord ? function () { startRecorder(); } : null;
