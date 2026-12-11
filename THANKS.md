@@ -55,7 +55,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)** — Coding agent, lifecycle hooks, and status-line patterns that helped inspire Orbis's pacing and safety tooling.
 - **[OpenAI Codex CLI](https://github.com/openai/codex)** — Open-source terminal coding agent and workflow conventions.
 - **[Gemini / Antigravity CLI](https://github.com/google-gemini/gemini-cli)** — Gemini agent CLI workflows and multi-provider orchestration support.
-- **T3 Code** — Thread-centric multi-agent desktop workflow and orchestration inspiration.
+- **[pingdotgg/t3code](https://github.com/pingdotgg/t3code)** (MIT License, Copyright (c) 2026 T3 Tools Inc.) — Thread-centric multi-agent orchestration, runtime reliability, and telemetry patterns adapted into Orbis (see [NOTICE](NOTICE) for full MIT license text; upstream trademarks and visual assets are not used).
 
 ## X Posts, Write-Ups & Community Concepts
 
