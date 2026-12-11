@@ -42,6 +42,26 @@ impl Drop for TempDir {
     }
 }
 
+#[test]
+fn phone_settings_fallback_only_mounts_when_general_lacks_the_builtin_card() {
+    use fw_daemon::web_host_routes::{WebHostConfig, respond_web_ui_index};
+
+    let dir = TempDir::new("phone-settings");
+    let index = dir.0.join("index.html");
+    let builtin = r#"<div id="fwPhoneSettingsGroup">Phone Settings</div>"#;
+    for (content, expected) in [
+        (builtin, builtin),
+        ("", include_str!("../src/phone_settings.html")),
+    ] {
+        let general = |body: &str| format!(r#"<div id="settingsPageGeneral">{body}</div>"#);
+        fs::write(&index, general(content)).unwrap();
+        let config = WebHostConfig::new().with_web_ui_index_path(&index);
+        let response = respond_web_ui_index(None, Some(&config));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, general(expected).as_bytes());
+    }
+}
+
 struct RunningServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
