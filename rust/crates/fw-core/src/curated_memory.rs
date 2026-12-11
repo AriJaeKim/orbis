@@ -195,10 +195,10 @@ mod tests {
         fn new() -> Self {
             let mut id = [0; 16];
             getrandom::fill(&mut id).unwrap();
-            let path = std::env::temp_dir()
-                .canonicalize()
-                .unwrap()
-                .join(format!("orbis-memory-{id:02x?}"));
+            let temp = std::env::temp_dir();
+            #[cfg(unix)]
+            let temp = temp.canonicalize().unwrap();
+            let path = temp.join(format!("orbis-memory-{id:02x?}"));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -352,6 +352,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_redirected_root() {
+        let root = Sandbox::new();
+        let outside = Sandbox::new();
+        let link = root.0.join("redirect");
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside.0, &link).unwrap();
+        assert!(CuratedMemorySnapshot::load(&link).is_err());
+    }
+
+    #[test]
     fn rejects_link_substituted_after_capture() {
         #[cfg(unix)]
         use std::os::unix::fs::symlink;
@@ -363,15 +384,17 @@ mod tests {
         let base = root.load();
         let target = outside.0.join(User.filename());
         let link = root.0.join(Memory.filename());
-        let result = symlink(&target, link);
+        let result = symlink(&target, &link);
         #[cfg(windows)]
         if result
             .as_ref()
             .is_err_and(|e| e.raw_os_error() == Some(1314))
         {
-            eprintln!("symlink privilege unavailable");
-            return;
+            fs::hard_link(&target, &link).unwrap();
+        } else {
+            result.unwrap();
         }
+        #[cfg(unix)]
         result.unwrap();
         assert!(CuratedMemorySnapshot::load(&root.0).is_err());
         assert!(base.stage(Memory, "changed").unwrap().commit().is_err());
