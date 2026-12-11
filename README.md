@@ -42,17 +42,17 @@ If you run more than one AI coding tool, you end up juggling tabs, burning throu
 
 ## See Orbis in Action
 
-*All screenshots and walkthrough captures below use Orbis's built-in synthetic demo telemetry.*
+*The screenshots and walkthrough show the Orbis Webview with synthetic demo telemetry.*
 
-![Orbis walkthrough demo switching across Overview, Timeline, Orbit topology, experience modes, and the Alabaster light theme](docs/media/orbis-demo.gif)
+![Orbis Webview walkthrough showing the Main Console, animated Orbit topology, sample project threads, and the Alabaster light theme](docs/media/orbis-demo.gif)
 
-| Dark theme — Overview & provider meters | Light theme — Alabaster |
+| Main Console in Obsidian | Main Console in Alabaster |
 | --- | --- |
-| ![Orbis desktop overview in dark theme showing live telemetry and Claude and Codex provider meters](docs/media/orbis-desktop-dark.png) | ![Orbis desktop overview in Alabaster light theme showing live telemetry and provider meters](docs/media/orbis-desktop-light.png) |
+| ![Orbis Main Console in the Obsidian dark theme, showing active threads and orchestrator outputs](docs/media/orbis-desktop-dark.png) | ![Orbis Main Console in the Alabaster light theme, showing active threads and orchestrator outputs](docs/media/orbis-desktop-light.png) |
 
-| Orbit topology visualizer | Mobile web UI (390×844) |
+| Orbit topology visualizer | Mobile Monitor (390×844) |
 | --- | --- |
-| ![Orbis Orbit topology visualizer inspecting the Weekly pacing node and connected provider meters](docs/media/orbis-orbit-visualizer.png) | ![Orbis mobile web UI showing live telemetry, Claude weekly meter, and bottom navigation](docs/media/orbis-mobile.png) |
+| ![Orbis 3D Orbit visualizer with the Claude provider node selected and its weekly quota in the inspector](docs/media/orbis-orbit-visualizer.png) | ![Orbis mobile Monitor showing the synthetic status summary, provider meters, and compact navigation](docs/media/orbis-mobile.png) |
 
 ## Set Up Orbis With Any AI Assistant (Copy & Paste Prompt)
 
