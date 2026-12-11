@@ -479,12 +479,21 @@ fn opt_in_http_api_serves_loopback_with_private_bearer_token() {
         providers: json!({"anthropic": {"api_key_env": "ANTHROPIC_API_KEY", "api_key": "sk-ant-never"}}),
         ..Options::default()
     };
+    let changed = Arc::new(AtomicBool::new(false));
+    let poll_changed = changed.clone();
     let runner = thread::spawn(move || {
         run_with_options(
             &dir,
             Duration::from_millis(25),
             &flag,
-            || Ok(json!({"weekly_pct":7,"level":"under"})),
+            || {
+                let pct = if poll_changed.load(Ordering::Relaxed) {
+                    8
+                } else {
+                    7
+                };
+                Ok(json!({"weekly_pct":pct,"level":"under"}))
+            },
             &options,
         )
     });
@@ -513,33 +522,69 @@ fn opt_in_http_api_serves_loopback_with_private_bearer_token() {
         }
         let ok = http_get(port, path, &bearer);
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{path} {ok}");
-        let tag = header(&ok, "ETag").unwrap().to_owned();
-        // The heartbeat changes status every poll, so retry until a revalidation lands
-        // between two polls; pacing and providers are stable and hit at once.
-        let mut revalidated = false;
-        for _ in 0..50 {
-            let fresh = http_get(port, path, &bearer);
-            let tag = header(&fresh, "ETag").unwrap().to_owned();
-            let again = http_get(port, path, &format!("{bearer}If-None-Match: {tag}\r\n"));
-            if again.starts_with("HTTP/1.1 304 Not Modified\r\n") {
-                revalidated = true;
-                break;
-            }
+        let tag = header(&ok, "ETag").unwrap();
+        let conditional = format!("{bearer}If-None-Match: {tag}\r\n");
+        if path == "/v1/status" {
+            assert!(ok.contains("\"weekly_pct\":7") && !ok.contains(&token));
+            changed.store(true, Ordering::Relaxed);
+            until(|| live_status(&d.0).is_ok_and(|s| s["weekly_pct"] == 8));
+            let updated = http_get(port, path, &conditional);
+            assert!(updated.starts_with("HTTP/1.1 200 OK\r\n"), "{updated}");
+            assert!(updated.contains("\"weekly_pct\":8"), "{updated}");
+            assert_ne!(header(&updated, "ETag").unwrap(), tag);
+        } else {
+            let cached = http_get(port, path, &conditional);
+            assert!(
+                cached.starts_with("HTTP/1.1 304 Not Modified\r\n"),
+                "{path} {cached}"
+            );
+            assert_eq!(header(&cached, "ETag"), Some(tag));
         }
-        assert!(revalidated, "{path} never returned 304 (first tag {tag})");
     }
-    let status = http_get(port, "/v1/status", &bearer);
-    assert!(status.contains("\"weekly_pct\":7"), "{status}");
-    assert!(!status.contains(&token), "status must not carry the token");
     let providers = http_get(port, "/v1/providers", &bearer);
     assert!(providers.contains("ANTHROPIC_API_KEY") && !providers.contains("sk-ant-never"));
-    // The line API keeps working beside it.
-    assert_eq!(live_status(&d.0).unwrap()["weekly_pct"], 7);
 
     stop.store(true, Ordering::Relaxed);
     runner.join().unwrap().unwrap();
     // Stopping closes the HTTP listener with the loop.
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[test]
+fn opt_in_http_api_serves_loopback_with_private_bearer_token_status_revalidation() {
+    use fw_daemon::http::{BearerToken, LoopbackServer, Snapshot};
+
+    let token = "0123456789abcdef0123456789abcdef";
+    let server = LoopbackServer::bind(0, Some(BearerToken::new(token).unwrap())).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let runner = thread::spawn(move || {
+        // Advance the snapshot by request count so scheduling cannot change the validator.
+        for pct in [7, 7, 8] {
+            let snapshot = Snapshot {
+                status: &json!({"weekly_pct": pct}),
+                providers: &Value::Null,
+            };
+            until(|| server.serve_one(&snapshot).unwrap());
+        }
+    });
+
+    let bearer = format!("Authorization: Bearer {token}\r\n");
+    let first = http_get(port, "/v1/status", &bearer);
+    assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+    let tag = header(&first, "ETag").unwrap();
+    let conditional = format!("{bearer}If-None-Match: {tag}\r\n");
+    let cached = http_get(port, "/v1/status", &conditional);
+    assert!(
+        cached.starts_with("HTTP/1.1 304 Not Modified\r\n"),
+        "{cached}"
+    );
+    assert_eq!(header(&cached, "ETag"), Some(tag));
+    assert_eq!(cached.split_once("\r\n\r\n").unwrap().1, "");
+    let updated = http_get(port, "/v1/status", &conditional);
+    assert!(updated.starts_with("HTTP/1.1 200 OK\r\n"), "{updated}");
+    assert!(updated.contains("\"weekly_pct\":8"), "{updated}");
+    assert_ne!(header(&updated, "ETag").unwrap(), tag);
+    runner.join().unwrap();
 }
 
 #[test]
