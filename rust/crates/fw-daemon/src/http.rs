@@ -213,6 +213,9 @@ const ETAG_HEX_LEN: usize = 32;
 const IO_DEADLINE: Duration = Duration::from_millis(500);
 /// Extended read deadline for multi-megabyte media attachment uploads (> MAX_BODY_BYTES).
 const LARGE_BODY_IO_DEADLINE: Duration = Duration::from_secs(5);
+/// Extended write deadline for outbound HTTP responses (covers large SPA HTML/media payloads over
+/// high-latency cellular/DERP links such as Tailscale Serve on 5G).
+const RESPONSE_WRITE_DEADLINE: Duration = Duration::from_secs(15);
 const READ_CHUNK: usize = 1024;
 const BODY_READ_CHUNK: usize = 64 * 1024;
 const ALLOW: &str = "GET, HEAD";
@@ -6680,7 +6683,10 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
 }
 
 fn write_response(stream: &mut TcpStream, response: Response) {
-    if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
+    if stream
+        .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
+        .is_ok()
+    {
         let _ = stream.write_all(&response.to_bytes());
         let _ = stream.flush();
     }
