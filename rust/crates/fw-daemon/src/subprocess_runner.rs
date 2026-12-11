@@ -1265,6 +1265,11 @@ impl Drop for SubprocessAgentRunner {
 }
 
 impl AgentRunner for SubprocessAgentRunner {
+    fn active_delegate_count(&self) -> Option<usize> {
+        let runs = self.runs.lock().ok()?;
+        Some(count_in_flight(&runs) + runs.reserved_slots)
+    }
+
     fn log_tail(&self, run_id: &str, max_bytes: usize) -> Option<(String, bool)> {
         self.log_page(run_id, None, max_bytes).ok()??.into_tail()
     }

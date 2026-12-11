@@ -42,6 +42,37 @@ To use a custom installation, pass the same `--skill-dir DIR` to both executable
 
 Use `fw-daemon --install-service` only when persistent startup is wanted. For a supervised container or a local terminal, run `fw-daemon --run` in the foreground.
 
+## Balance delegation across machines
+
+Authenticated clients can read the daemon policy, current capacity and suggested placement at
+`GET /v1/delegation/balance`. Use `PUT /v1/delegation/balance/policy` to replace the policy
+returned by that route. The policy is stored atomically as `delegation-balance.json` in the daemon
+state directory. The default caps are 85% host RAM, 85% host CPU and two active native delegates per
+node. Each recent dispatch adds a 15-point penalty by default. Set host weights in `node_weights`
+using `local` or the peer's full Tailscale DNS name. A larger weight gives a host more preference.
+
+- On each participating daemon, set `local_capabilities` to the verified provider and toolchain
+  tags available there, such as `provider:codex` and `toolchain:rust`. The daemon adds its OS tag.
+- For a remote target, enable private Tailscale Serve HTTPS for that daemon's loopback HTTP port and
+  restrict tailnet access to trusted dispatchers. Add the peer's full lowercase Tailscale DNS name
+  to `peers` on the dispatcher with its HTTPS Serve port, for example
+  `"peers": {"workstation.example.ts.net": {"port": 8444}}`. The dispatcher needs `curl` on its PATH.
+- The capacity view lists `credential_env` for each configured peer. Set that variable in the
+  dispatcher's daemon environment to the peer daemon's bearer token. That token grants access to the
+  peer daemon, so share it only with a trusted dispatcher. Restart the dispatcher to pick up
+  environment changes, then read the balance route to start refreshing peer capacity.
+- To place a delegation, include `"target_node": "auto"` with `POST /v1/delegates`. Optionally pass
+  `required_capabilities`, such as `["toolchain:rust"]`. The selected provider must also be
+  advertised. Existing requests without `target_node` use standard local dispatch. Requests with
+  an explicit local repo path or worktree only consider the local machine.
+- A remote daemon needs the parent thread with its own permission ceiling. It rechecks local
+  capacity, managed policy, and the requested permission mode before starting. Its configured repo
+  supplies the default worktree base. Remote runs, logs and completion notices live on the selected
+  daemon. Use the returned `target_node` and delegate ID to query that daemon.
+- Unreachable or unsampled nodes have unknown load and cannot be selected. If the source cannot
+  confirm whether the peer accepted a request, it returns the peer name and delegate ID. Check that
+  peer for the ID before submitting a new request.
+
 ## Read-only MCP without a watcher
 
 Configure the client's stdio server to run the trusted local `fw-mcp` executable. Review the tools and client permissions before enabling the connection.

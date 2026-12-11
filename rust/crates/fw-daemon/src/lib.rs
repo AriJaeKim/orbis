@@ -81,6 +81,8 @@ pub mod thread_rag;
 pub mod threads;
 mod token_economics;
 mod resource_telemetry;
+mod tailnet_dispatch;
+mod workload_balancer;
 pub mod toggles;
 mod tokens;
 pub mod updater;
