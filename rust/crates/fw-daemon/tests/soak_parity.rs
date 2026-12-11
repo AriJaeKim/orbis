@@ -412,9 +412,9 @@ fn soak_parity_core_v1_endpoints_and_worktrees_auth_gate() {
 
     let (auth_get_status, auth_get_body, _) =
         http_exchange(port, "GET", "/v1/worktrees", &bearer, b"");
-    assert_eq!(auth_get_status, 405);
+    assert_eq!(auth_get_status, 503);
     assert_schema_version("GET /v1/worktrees (auth)", &auth_get_body);
-    assert_eq!(auth_get_body["error"]["code"], "method_not_allowed");
+    assert_eq!(auth_get_body["error"]["code"], "worktrees_unavailable");
 
     let (auth_post_status, auth_post_body, _) =
         http_exchange(port, "POST", "/v1/worktrees", &bearer, br"{}");

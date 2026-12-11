@@ -57,7 +57,7 @@ use crate::{
         read as storage_read, regular, regular_exists_no_follow, verify_dir_no_reparse,
         verify_file_no_reparse, verify_parent_no_reparse,
     },
-    threads::validate_model,
+    threads::{MAX_MESSAGE_CONTENT_BYTES, NewMessage, StoreError, ThreadRecord, ThreadStore, validate_model},
     toggles::{ToggleState, ToggleStore},
 };
 use chrono::{DateTime, Utc};
@@ -66,11 +66,13 @@ use fw_core::{
     redact::scrub_for_export,
     secrets,
 };
+use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
     fmt,
@@ -81,7 +83,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -311,6 +313,9 @@ pub struct PromptRequest {
     pub prompt_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Dispatch using the stored thread's settings/history and save the turn there.
+    #[serde(default)]
+    pub record_in_thread: bool,
     #[serde(default)]
     pub touched_paths: Vec<String>,
     #[serde(default)]
@@ -3729,7 +3734,10 @@ impl CliPromptRunner for StdCliPromptRunner {
             0,
         ));
 
-        let mut child = match cmd.spawn() {
+        if thread_prompt_interrupted() {
+            return Err(PromptError::InvalidInput("prompt_interrupted".into()));
+        }
+        let mut child = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 push_trace(PromptTraceEvent::new(
@@ -3755,19 +3763,17 @@ impl CliPromptRunner for StdCliPromptRunner {
         };
 
         if let Some(prompt_text) = stdin_prompt
-            && let Some(mut stdin) = child.stdin.take()
+            && let Some(mut stdin) = child.child_mut().stdin.take()
         {
-            let _ = stdin.write_all(prompt_text.as_bytes());
+            thread::spawn(move || {
+                let _ = stdin.write_all(prompt_text.as_bytes());
+            });
         }
 
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+        let Some(stdout) = child.child_mut().stdout.take() else {
             return Err(PromptError::Backend("cli_stdout_unavailable".into()));
         };
-        let Some(stderr) = child.stderr.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+        let Some(stderr) = child.child_mut().stderr.take() else {
             return Err(PromptError::Backend("cli_stderr_unavailable".into()));
         };
 
@@ -3818,32 +3824,32 @@ impl CliPromptRunner for StdCliPromptRunner {
         let out_bytes = (|| -> Result<Vec<u8>, PromptError> {
             let mut stdout_done: Option<Vec<u8>> = None;
             let status = loop {
+                if thread_prompt_interrupted() {
+                    return Err(PromptError::InvalidInput("prompt_interrupted".into()));
+                }
                 while let Ok(msg) = out_rx.try_recv() {
                     match msg {
                         StdoutMsg::Line(l) => emit_line(&l),
                         StdoutMsg::Done(b) => stdout_done = Some(b),
                     }
                 }
-                match child.try_wait() {
-                    Ok(Some(status)) => break status,
+                match child.try_wait_exited() {
+                    Ok(Some(status)) => {
+                        child.kill_and_wait();
+                        break status;
+                    }
                     Ok(None) => {
                         let now_ms = elapsed_millis_u64(started);
                         let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
                         if idle_ms >= idle_timeout_ms {
-                            let _ = child.kill();
-                            let _ = child.wait();
                             return Err(timeout_err("cli_idle_timeout"));
                         }
                         if Instant::now() >= hard_deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
                             return Err(timeout_err("cli_timeout"));
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
                     Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
                         push_trace(PromptTraceEvent::new(
                             "error",
                             "CLI wait failed",
@@ -4853,9 +4859,50 @@ pub struct WebHostConfig {
     pub prompt_history_path: Option<PathBuf>,
     pub prompt_trace_store: Arc<PromptTraceStore>,
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
+    active_thread_prompts: Arc<Mutex<BTreeMap<String, Arc<AtomicU8>>>>,
+    prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
     pub(crate) task_routing_toggles: Option<ToggleStore>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
+}
+
+const PROMPT_RUNNING: u8 = 0;
+const PROMPT_INTERRUPTED: u8 = 1;
+const PROMPT_FINISHING: u8 = 2;
+
+thread_local! {
+    // Prompt executors run synchronously on the HTTP worker. Keep the cancellation signal
+    // on that worker so scheduled/unrelated runs cannot observe another thread's interrupt.
+    static PROMPT_INTERRUPT: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
+}
+
+fn thread_prompt_interrupted() -> bool {
+    PROMPT_INTERRUPT.with_borrow(|signal| {
+        signal.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) == PROMPT_INTERRUPTED)
+    })
+}
+
+struct ActiveThreadPrompt<'a> {
+    config: &'a WebHostConfig,
+    id: &'a str,
+    signal: Arc<AtomicU8>,
+    previous: Option<Arc<AtomicU8>>,
+}
+
+impl ActiveThreadPrompt<'_> {
+    fn finish(&self) -> bool {
+        self.signal.compare_exchange(
+            PROMPT_RUNNING, PROMPT_FINISHING, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    }
+}
+
+impl Drop for ActiveThreadPrompt<'_> {
+    fn drop(&mut self) {
+        self.config.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).remove(self.id);
+        PROMPT_INTERRUPT.replace(self.previous.take());
+    }
 }
 
 impl Default for WebHostConfig {
@@ -4887,6 +4934,39 @@ impl fmt::Debug for WebHostConfig {
 }
 
 impl WebHostConfig {
+    fn begin_thread_prompt<'a>(&'a self, id: &'a str) -> Option<ActiveThreadPrompt<'a>> {
+        use std::collections::btree_map::Entry;
+
+        let mut active = self.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Entry::Vacant(entry) = active.entry(id.to_owned()) else {
+            return None;
+        };
+        let signal = Arc::new(AtomicU8::new(PROMPT_RUNNING));
+        entry.insert(Arc::clone(&signal));
+        let previous = PROMPT_INTERRUPT.replace(Some(Arc::clone(&signal)));
+        Some(ActiveThreadPrompt { config: self, id, signal, previous })
+    }
+
+    pub(crate) fn interrupt_thread_prompt(&self, id: &str) -> Response {
+        let active = self.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(signal) = active.get(id) else {
+            return error(409, "no_active_thread_prompt");
+        };
+        if signal.compare_exchange(
+            PROMPT_RUNNING, PROMPT_INTERRUPTED, Ordering::AcqRel, Ordering::Acquire,
+        ) == Err(PROMPT_FINISHING) {
+            return error(409, "no_active_thread_prompt");
+        }
+        json_response(202, &json!({"thread_id":id,"interrupt_requested":true}))
+    }
+
+    pub(crate) fn with_prompt_threads(mut self, store: Arc<Mutex<ThreadStore>>) -> Self {
+        self.prompt_threads = Some(store);
+        self
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -4903,6 +4983,8 @@ impl WebHostConfig {
             prompt_history_path: None,
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
+            active_thread_prompts: Arc::default(),
+            prompt_threads: None,
             dynamic_rag: None,
             task_routing_toggles: None,
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
@@ -7501,7 +7583,11 @@ pub(crate) fn execute_auto_with_fallback(
         let attempt_started = Instant::now();
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-        let raw_res = executor.execute_auto_with_context(&current_req, trace_store, &ctx.policy);
+        let raw_res = if thread_prompt_interrupted() {
+            Err(PromptError::InvalidInput("prompt_interrupted".into()))
+        } else {
+            executor.execute_auto_with_context(&current_req, trace_store, &ctx.policy)
+        };
         let exec_res = if is_cloud_candidate {
             raw_res.and_then(|out| {
                 if out.reply.trim().is_empty() {
@@ -7838,6 +7924,45 @@ pub(crate) fn execute_auto_with_fallback(
     })
 }
 
+fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
+    const MAX_HISTORY_BYTES: usize = 12 * 1024;
+    let mut history = Vec::new();
+    let mut bytes = 0;
+    for message in thread.messages.iter().rev() {
+        if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
+            continue;
+        }
+        let item = json!({"role":message.role,"content":message.content});
+        bytes += item.to_string().len() + 1;
+        if bytes > MAX_HISTORY_BYTES || history.len() == MAX_PROMPT_HISTORY_ITEMS {
+            break;
+        }
+        history.push(item);
+    }
+    history.reverse();
+    history
+}
+
+fn append_thread_prompt_message(
+    store: &Mutex<ThreadStore>,
+    id: &str,
+    role: &str,
+    content: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    let bounded = truncate_utf8_bytes(content, MAX_MESSAGE_CONTENT_BYTES);
+    let partial = bounded.len() != content.len();
+    let threads = store.lock().map_err(|_| io::Error::other("thread store lock poisoned"))?;
+    threads.append_message(id, NewMessage {
+        id: None,
+        role: role.to_owned(),
+        content: bounded.to_owned(),
+        finish_reason: None,
+        partial,
+    }, now)?;
+    Ok(partial)
+}
+
 /// Handle `POST /api/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
 /// [`crate::ad_hoc::AdHocStore`], and [`crate::feature_requests::FeatureRequestStore`]
 /// backing decoupled Ad-Hoc detached background threads and Backlog saves.
@@ -7876,7 +8001,7 @@ pub fn respond_api_prompt_with_all_stores(
         Ok(v) => v,
         Err(_) => return error(400, "invalid_json"),
     };
-    let req: PromptRequest = match serde_json::from_value(parsed_value) {
+    let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
     };
@@ -7888,7 +8013,7 @@ pub fn respond_api_prompt_with_all_stores(
     }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
-    if wants_adhoc && wants_backlog {
+    if (wants_adhoc && wants_backlog) || (req.record_in_thread && (wants_adhoc || wants_backlog)) {
         return error(400, "invalid_request");
     }
     if wants_backlog {
@@ -7971,11 +8096,6 @@ pub fn respond_api_prompt_with_all_stores(
         return error(400, "invalid_touched_path");
     }
 
-    let history_messages = match validate_and_extract_prompt_history(req.history) {
-        Ok(msgs) => msgs,
-        Err((status, code)) => return error(status, code),
-    };
-
     if let Some(env_val) = req
         .env
         .as_deref()
@@ -8046,6 +8166,46 @@ pub fn respond_api_prompt_with_all_stores(
             Some(raw.to_owned())
         }
         None => None,
+    };
+
+    let active = match thread_id.as_deref().zip(config) {
+        Some((id, config)) => match config.begin_thread_prompt(id) {
+            Some(active) => Some(active),
+            None => return error(409, "thread_prompt_already_running"),
+        },
+        None => None,
+    };
+    let recording = if req.record_in_thread {
+        let Some(id) = thread_id.as_deref() else {
+            return error(400, "missing_thread_id");
+        };
+        let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) else {
+            return error(503, "threads_unavailable");
+        };
+        let Ok(threads) = store.lock() else {
+            return error(503, "threads_unavailable");
+        };
+        let thread = match threads.get_thread(id) {
+            Ok(thread) => thread,
+            Err(StoreError::NotFound(_)) => return error(404, "thread_not_found"),
+            Err(StoreError::InvalidInput(_)) => return error(400, "invalid_thread_id"),
+            Err(_) => return error(500, "thread_read_failed"),
+        };
+        if thread.archived {
+            return error(409, "thread_archived");
+        }
+        req.history = Some(recent_thread_history(&thread));
+        req.provider = Some(thread.provider);
+        req.model = Some(thread.model);
+        req.resolved_model = None;
+        req.project = thread.project_id;
+        Some((store, id))
+    } else {
+        None
+    };
+    let history_messages = match validate_and_extract_prompt_history(req.history) {
+        Ok(msgs) => msgs,
+        Err((status, code)) => return error(status, code),
     };
 
     let req_resolved_model = match req
@@ -8419,6 +8579,11 @@ pub fn respond_api_prompt_with_all_stores(
         prompt_id: prompt_id.clone(),
     };
 
+    if let Some((store, id)) = recording
+        && append_thread_prompt_message(store, id, "user", &raw_prompt, now).is_err()
+    {
+        return error(500, "thread_user_message_save_failed");
+    }
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     let started = Instant::now();
     let (exec_result, exec_attempts): (
@@ -8440,12 +8605,14 @@ pub fn respond_api_prompt_with_all_stores(
         match execute_auto_with_fallback(executor, &resolved, trace_store, &fallback_ctx) {
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
-                if failure.no_eligible_cloud_after_loopback {
+                if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
                     return error(503, "no_eligible_provider");
                 }
                 (Err(failure.error), Vec::new())
             }
         }
+    } else if thread_prompt_interrupted() {
+        (Err(PromptError::InvalidInput("prompt_interrupted".into())), Vec::new())
     } else {
         (executor.execute_with_trace(&resolved, trace_store), Vec::new())
     };
@@ -8453,11 +8620,26 @@ pub fn respond_api_prompt_with_all_stores(
         (Some(pid), Some(cfg)) => cfg.prompt_steer_queue.drain(pid),
         _ => Vec::new(),
     };
+    if active.as_ref().is_some_and(|prompt| !prompt.finish()) {
+        if let (Some(pid), Some(store)) = (prompt_id.as_deref(), trace_store) {
+            store.push_event(pid, PromptTraceEvent::new(
+                "error", "Interrupted", "prompt_interrupted", "error", elapsed_millis_u64(started),
+            ));
+        }
+        return error(409, "prompt_interrupted");
+    }
     match exec_result {
         Ok(out) => {
             if is_forbidden_model(&out.model) {
                 return error(502, "forbidden_model");
             }
+            let thread_reply_truncated = match recording {
+                Some((store, id)) => match append_thread_prompt_message(store, id, "assistant", &out.reply, Utc::now()) {
+                    Ok(partial) => partial,
+                    Err(_) => return error(500, "thread_reply_save_failed"),
+                },
+                None => false,
+            };
             let latency_ms = out
                 .latency_ms
                 .unwrap_or_else(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -8481,6 +8663,10 @@ pub fn respond_api_prompt_with_all_stores(
             body_obj.insert("reply".to_owned(), Value::String(out.reply));
             body_obj.insert("provider".to_owned(), Value::String(out.provider));
             body_obj.insert("model".to_owned(), Value::String(out.model));
+            if let Some((_, id)) = recording {
+                body_obj.insert("thread_id".to_owned(), json!(id));
+                body_obj.insert("thread_reply_truncated".to_owned(), json!(thread_reply_truncated));
+            }
             body_obj.insert("latency_ms".to_owned(), Value::Number(latency_ms.into()));
             if let Some(pid) = prompt_id {
                 body_obj.insert("prompt_id".to_owned(), Value::String(pid));
@@ -9525,6 +9711,101 @@ mod tests {
                 latency_ms: self.latency_ms,
             })
         }
+    }
+
+    #[test]
+    fn thread_interrupt_is_authenticated_and_scoped_to_the_active_prompt() {
+        struct BlockingExecutor {
+            started: std::sync::mpsc::Sender<()>,
+            resume: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl PromptExecutor for BlockingExecutor {
+            fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                assert_eq!(request.history.len(), 1);
+                assert_eq!(request.history[0].content, "earlier message");
+                self.started.send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(thread_prompt_interrupted());
+                Ok(PromptExecutionOutput {
+                    reply: "late reply".into(),
+                    provider: request.provider.clone(),
+                    model: "claude-sonnet-4-5".into(),
+                    latency_ms: None,
+                })
+            }
+        }
+
+        let (started, ready) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let root = temp_dir("recorded-prompt");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        store.lock().unwrap().create_thread(crate::threads::NewThread {
+            id: Some("thread-1".into()),
+            title: "Test thread".into(),
+            provider: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
+            project_id: None,
+        }, fixed_now()).unwrap();
+        append_thread_prompt_message(&store, "thread-1", "user", "earlier message", fixed_now()).unwrap();
+        let config = WebHostConfig::new()
+            .with_prompt_threads(Arc::clone(&store))
+            .with_prompt_executor(Arc::new(BlockingExecutor {
+                started,
+                resume: Mutex::new(paused),
+            }));
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let status = json!({});
+        let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
+        let snap = Snapshot { status: &status, providers: &providers };
+        let run = |request: &[u8]| route_with_web_host(request, &snap, &config, Some(&token), fixed_now());
+        let prompt = http_post("/api/prompt",
+            br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true}"#,
+            &auth);
+
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run(&prompt));
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(run(&prompt).status, 409);
+            assert_eq!(run(&http_post("/v1/threads/thread-1/interrupt", b"", "")).status, 401);
+            assert_eq!(run(&http_post("/v1/threads/thread-2/interrupt", b"", &auth)).status, 409);
+            let interrupt = http_post("/v1/threads/thread-1/interrupt", b"", &auth);
+            assert_eq!(run(&interrupt).status, 202);
+            resume.send(()).unwrap();
+            let response = worker.join().unwrap();
+            assert_eq!(response.status, 409);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"],
+                "prompt_interrupted"
+            );
+            assert_eq!(run(&interrupt).status, 409);
+        });
+        let thread = store.lock().unwrap().get_thread("thread-1").unwrap();
+        assert_eq!(thread.messages.len(), 2);
+        assert_eq!(thread.messages[1].content, "ping");
+
+        let stub = Arc::new(StubPromptExecutor::new("new reply"));
+        let config = config.with_prompt_executor(stub.clone());
+        let response = route_with_web_host(&prompt, &snap, &config, Some(&token), fixed_now());
+        assert_eq!(response.status, 200);
+        let thread = store.lock().unwrap().get_thread("thread-1").unwrap();
+        assert_eq!(thread.messages.len(), 4);
+        assert_eq!(thread.messages[3].role, "assistant");
+        assert_eq!(thread.messages[3].content, "new reply");
+        assert_eq!(stub.recorded.lock().unwrap()[0].history.len(), 2);
+
+        let long_reply = "€".repeat(MAX_MESSAGE_CONTENT_BYTES / 3 + 1);
+        let config = config.with_prompt_executor(Arc::new(StubPromptExecutor::new(&long_reply)));
+        let response = route_with_web_host(&prompt, &snap, &config, Some(&token), fixed_now());
+        let result: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(result["reply"], long_reply);
+        assert_eq!(result["thread_reply_truncated"], true);
+        let thread = store.lock().unwrap().get_thread("thread-1").unwrap();
+        assert!(thread.messages[5].partial);
+        assert_eq!(thread.messages[5].content.len(), MAX_MESSAGE_CONTENT_BYTES - 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     struct StubThreadReader {

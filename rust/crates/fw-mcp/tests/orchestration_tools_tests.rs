@@ -1,0 +1,489 @@
+//! Exercise the native tool registry and daemon HTTP contracts using synthetic state.
+
+use fw_mcp::tools::{call_tool, list_tools, ToolOutput};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "synthetic_orchestration_bearer_0123456789";
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct SkillDir(PathBuf);
+
+impl SkillDir {
+    fn new() -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = root.join(format!("fw_mcp_orchestration_{}_{id}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("daemon")).unwrap();
+        Self(path)
+    }
+
+    fn publish(&self, listener: &TcpListener) {
+        let config = json!({"http_port":listener.local_addr().unwrap().port(),"token":TOKEN});
+        fs::write(self.0.join("daemon/local-api.json"), config.to_string()).unwrap();
+    }
+
+    fn call(&self, name: &str, args: Value) -> ToolOutput {
+        call_tool(name, args.as_object().unwrap(), &self.0, None, 0.0).unwrap()
+    }
+}
+
+impl Drop for SkillDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Exchange {
+    request: &'static str,
+    body: Value,
+    status: u16,
+    response: Value,
+}
+
+fn exchange(request: &'static str, body: Value, status: u16, response: Value) -> Exchange {
+    Exchange {
+        request,
+        body,
+        status,
+        response,
+    }
+}
+
+fn spawn_daemon(steps: Vec<Exchange>) -> (SkillDir, JoinHandle<()>) {
+    let skill = SkillDir::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    skill.publish(&listener);
+    listener.set_nonblocking(true).unwrap();
+    let worker = thread::spawn(move || {
+        for step in steps {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("missing daemon request {}: {error}", step.request),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), format!("{} HTTP/1.1", step.request));
+            let mut authorized = false;
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("Authorization: Bearer ") {
+                    authorized = value.trim_end() == TOKEN;
+                }
+                if let Some(value) = line.strip_prefix("Content-Length: ") {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            assert!(authorized);
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let body = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            assert_eq!(body, step.body);
+            let response = step.response.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                step.status,
+                response.len(),
+                response
+            )
+            .unwrap();
+        }
+    });
+    (skill, worker)
+}
+
+fn assert_ok(result: ToolOutput) -> Value {
+    assert!(!result.is_error, "{}", result.payload);
+    result.payload
+}
+
+fn thread_fixture() -> Value {
+    json!({"id":"thread-1","provider":"test","model":"test-model","project_id":"sample.project","messages":[]})
+}
+
+#[test]
+fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
+    let skill = SkillDir::new();
+    let tools = list_tools(&skill.0);
+    for (name, read_only, destructive) in [
+        ("orchestrator_capabilities", true, false),
+        ("thread_list", true, false),
+        ("thread_read", true, false),
+        ("thread_launch", false, false),
+        ("thread_send", false, false),
+        ("thread_interrupt", false, true),
+        ("thread_organize", false, false),
+        ("schedule_task", false, false),
+        ("schedule_list", true, false),
+        ("schedule_delete", false, true),
+        ("worktree_list", true, false),
+        ("worktree_create", false, false),
+        ("worktree_remove", false, true),
+    ] {
+        let matching: Vec<_> = tools.iter().filter(|t| t["name"] == name).collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0]["inputSchema"]["additionalProperties"], false);
+        assert_eq!(matching[0]["annotations"]["readOnlyHint"], read_only);
+        assert_eq!(matching[0]["annotations"]["destructiveHint"], destructive);
+    }
+}
+
+#[test]
+fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_credentials() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange(
+            "GET /v1/providers",
+            Value::Null,
+            200,
+            json!({"providers":{"providers":{
+                "test":{"models":["test-model"],"enabled":true,"base_url":"http://example.invalid","api_key":"synthetic"},
+                "unreported":{"models":[]}
+            }}}),
+        ),
+        exchange(
+            "GET /v1/providers/auth",
+            Value::Null,
+            200,
+            json!({"ok":true,"providers":{
+                "test":{"authenticated":true,"status":"connected","endpoint":"http://example.invalid"}
+            }}),
+        ),
+        exchange(
+            "GET /v1/health",
+            Value::Null,
+            200,
+            json!({"ok":true,"version":"1.2.3","environment":"staging"}),
+        ),
+    ]);
+    let response = assert_ok(skill.call("orchestrator_capabilities", json!({})));
+    assert_eq!(
+        response["providers"]["test"]["models"],
+        json!(["test-model"])
+    );
+    assert_eq!(response["providers"]["test"]["auth"]["authenticated"], true);
+    assert!(response["providers"]["unreported"]["auth"].is_null());
+    assert_eq!(response["daemon"]["version"], "1.2.3");
+    assert!(response["supported_options"]["thread_launch"].is_object());
+    assert!(!response.to_string().contains("example.invalid"));
+    assert!(!response.to_string().contains("synthetic"));
+    worker.join().unwrap();
+}
+
+#[test]
+fn thread_list_passes_filters_and_thread_read_returns_a_page() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange(
+            "GET /v1/threads?project=sample.project&limit=2&archived=false",
+            Value::Null,
+            200,
+            json!({"threads":[{"id":"thread-1"}]}),
+        ),
+        exchange(
+            "GET /v1/threads/thread-1?max_bytes=512&cursor=abcd",
+            Value::Null,
+            200,
+            json!({"thread":{"id":"thread-1","messages":[]},"older_cursor":"ef01","has_more":true}),
+        ),
+    ]);
+    let list = skill.call(
+        "thread_list",
+        json!({"project":"sample.project","limit":2,"archived":false}),
+    );
+    assert_eq!(assert_ok(list)["threads"][0]["id"], "thread-1");
+    let page = skill.call(
+        "thread_read",
+        json!({"id":"thread-1","max_bytes":512,"cursor":"abcd"}),
+    );
+    assert_eq!(assert_ok(page)["older_cursor"], "ef01");
+    worker.join().unwrap();
+}
+
+#[test]
+fn thread_launch_without_prompt_only_creates_the_thread() {
+    let create = json!({"title":"Example","provider":"test","model":"test-model","project_id":"sample.project"});
+    let (skill, worker) = spawn_daemon(vec![exchange(
+        "POST /v1/threads",
+        create.clone(),
+        201,
+        json!({"thread":thread_fixture()}),
+    )]);
+    let result = assert_ok(skill.call("thread_launch", create));
+    assert_eq!(result["thread"]["id"], "thread-1");
+    assert!(result.get("dispatch").is_none());
+    worker.join().unwrap();
+}
+
+#[test]
+fn thread_launch_dispatches_a_recorded_prompt() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange(
+            "POST /v1/threads",
+            json!({"title":"Example","provider":"test","model":"test-model"}),
+            201,
+            json!({"thread":thread_fixture()}),
+        ),
+        exchange(
+            "POST /api/prompt",
+            json!({"thread_id":"thread-1","prompt":"Hello","record_in_thread":true,"effort":"high"}),
+            200,
+            json!({"ok":true,"reply":"World","thread_id":"thread-1"}),
+        ),
+    ]);
+    let result = skill.call(
+        "thread_launch",
+        json!({"title":"Example","provider":"test","model":"test-model",
+        "prompt":"Hello","effort":"high"}),
+    );
+    assert_eq!(assert_ok(result)["dispatch"]["reply"], "World");
+    worker.join().unwrap();
+}
+
+#[test]
+fn thread_send_dispatches_a_recorded_prompt_to_the_existing_thread() {
+    let (skill, worker) = spawn_daemon(vec![exchange(
+        "POST /api/prompt",
+        json!({"thread_id":"thread-1","prompt":"Continue","record_in_thread":true}),
+        200,
+        json!({"ok":true,"reply":"Answer","thread_id":"thread-1"}),
+    )]);
+    let result = skill.call("thread_send", json!({"id":"thread-1","prompt":"Continue"}));
+    assert_eq!(assert_ok(result)["thread_id"], "thread-1");
+    worker.join().unwrap();
+}
+
+#[test]
+fn launch_failure_returns_created_id_for_follow_up() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange(
+            "POST /v1/threads",
+            json!({"title":"Example","provider":"test","model":"test-model"}),
+            201,
+            json!({"thread":thread_fixture()}),
+        ),
+        exchange(
+            "POST /api/prompt",
+            json!({"thread_id":"thread-1","prompt":"Hello","record_in_thread":true}),
+            503,
+            json!({"error":{"message":TOKEN}}),
+        ),
+    ]);
+    let result = skill.call(
+        "thread_launch",
+        json!({"title":"Example","provider":"test","model":"test-model","prompt":"Hello"}),
+    );
+    assert!(result.is_error);
+    assert_eq!(result.payload["thread"]["id"], "thread-1");
+    assert_eq!(result.payload["stage"], "dispatch");
+    assert_eq!(result.payload["http_status"], 503);
+    assert!(!result.payload.to_string().contains(TOKEN));
+    worker.join().unwrap();
+}
+
+#[test]
+fn thread_interrupt_and_organize_preserve_daemon_contract() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange(
+            "POST /v1/threads/thread-1/interrupt",
+            Value::Null,
+            202,
+            json!({"thread_id":"thread-1","interrupt_requested":true}),
+        ),
+        exchange(
+            "PATCH /v1/threads/thread-1",
+            json!({"title":"Renamed","archived":false,"pinned":true}),
+            200,
+            json!({"thread":{"id":"thread-1","title":"Renamed","archived":false,"pinned":true}}),
+        ),
+    ]);
+    let interrupted = skill.call("thread_interrupt", json!({"id":"thread-1"}));
+    assert_eq!(assert_ok(interrupted)["interrupt_requested"], true);
+    let organized = skill.call(
+        "thread_organize",
+        json!({"id":"thread-1","title":"Renamed","archived":false,"pinned":true}),
+    );
+    assert_eq!(assert_ok(organized)["thread"]["title"], "Renamed");
+    worker.join().unwrap();
+}
+
+#[test]
+fn schedules_support_once_recurring_listing_and_deletion() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange(
+            "POST /v1/schedules",
+            json!({"name":"Once","prompt":"Check","max_iterations":1,
+            "target_thread_id":"thread-1","cadence":{"kind":"cron","expression":"0 12 * * *"}}),
+            201,
+            json!({"schedule":{"id":"sch-1","max_iterations":1}}),
+        ),
+        exchange(
+            "POST /v1/schedules",
+            json!({"name":"Recurring","prompt":"Check","status":"paused",
+            "cadence":{"kind":"cron","expression":"30 12 * * *"}}),
+            201,
+            json!({"schedule":{"id":"sch-2"}}),
+        ),
+        exchange(
+            "GET /v1/schedules?compact=1&category=custom",
+            Value::Null,
+            200,
+            json!({"schedules":[{"id":"sch-1"},{"id":"sch-2"}]}),
+        ),
+        exchange(
+            "DELETE /v1/schedules/sch-1",
+            Value::Null,
+            200,
+            json!({"deleted":true,"id":"sch-1"}),
+        ),
+    ]);
+    let once = skill.call(
+        "schedule_task",
+        json!({"name":"Once","prompt":"Check","cron":"0 12 * * *",
+        "once":true,"target_thread_id":"thread-1"}),
+    );
+    assert_eq!(assert_ok(once)["schedule"]["max_iterations"], 1);
+    let recurring = skill.call(
+        "schedule_task",
+        json!({"name":"Recurring","prompt":"Check","cron":"30 12 * * *","status":"paused"}),
+    );
+    assert_eq!(assert_ok(recurring)["schedule"]["id"], "sch-2");
+    let listed = skill.call("schedule_list", json!({"category":"custom"}));
+    assert_eq!(assert_ok(listed)["schedules"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        assert_ok(skill.call("schedule_delete", json!({"id":"sch-1"})))["deleted"],
+        true
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn worktrees_list_create_and_clean_remove_without_exposing_host_paths() {
+    let row =
+        json!({"id":"wt-1","branch":"feat/example","head_sha":"abc","path":"/tmp/fixture/wt-1"});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange(
+            "GET /v1/worktrees",
+            Value::Null,
+            200,
+            json!({"worktrees":[row.clone()]}),
+        ),
+        exchange(
+            "POST /v1/worktrees",
+            json!({"id":"wt-1","branch":"feat/example","base_ref":"origin/main"}),
+            201,
+            json!({"worktree":row}),
+        ),
+        exchange(
+            "DELETE /v1/worktrees/wt-1",
+            Value::Null,
+            200,
+            json!({"worktree":{"id":"wt-1","removed":true,"path":"/tmp/fixture/wt-1"}}),
+        ),
+    ]);
+    let list = assert_ok(skill.call("worktree_list", json!({})));
+    assert_eq!(
+        list["worktrees"][0],
+        json!({"id":"wt-1","branch":"feat/example","head_sha":"abc"})
+    );
+    let create = skill.call(
+        "worktree_create",
+        json!({"id":"wt-1","branch":"feat/example","base_ref":"origin/main"}),
+    );
+    assert_eq!(assert_ok(create)["worktree"]["head_sha"], "abc");
+    let remove = skill.call("worktree_remove", json!({"id":"wt-1"}));
+    assert_eq!(
+        assert_ok(remove)["worktree"],
+        json!({"id":"wt-1","removed":true})
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn schema_validation_rejects_invalid_requests_before_daemon_discovery() {
+    let skill = SkillDir::new();
+    for (name, args) in [
+        (
+            "orchestrator_capabilities",
+            json!({"url":"http://example.invalid"}),
+        ),
+        ("thread_list", json!({"project":"x&limit=1"})),
+        ("thread_read", json!({"id":"../escape"})),
+        (
+            "thread_launch",
+            json!({"title":"Example","model":"test-model"}),
+        ),
+        ("thread_send", json!({"id":"thread-1","prompt":"  "})),
+        ("thread_interrupt", json!({"id":"a/interrupt"})),
+        ("thread_organize", json!({"id":"thread-1"})),
+        ("schedule_list", json!({"compact":"true"})),
+        (
+            "schedule_task",
+            json!({"name":"Test","prompt":"Check","cron":"0 1 * * *","once":true,"max_iterations":2}),
+        ),
+        ("schedule_delete", json!({"id":"../sch-1"})),
+        ("worktree_list", json!({"force":true})),
+        ("worktree_create", json!({"id":"wt-1","branch":false})),
+        ("worktree_remove", json!({"id":"wt-1","force":true})),
+    ] {
+        assert!(
+            call_tool(name, args.as_object().unwrap(), &skill.0, None, 0.0).is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn reports_unconfigured_unreachable_and_auth_rejected_daemon() {
+    let skill = SkillDir::new();
+    let missing = skill.call("thread_list", json!({}));
+    assert!(missing.is_error);
+    assert_eq!(missing.payload["reason"], "daemon_unconfigured");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    skill.publish(&listener);
+    drop(listener);
+    let offline = skill.call("thread_list", json!({}));
+    assert!(offline.is_error);
+    assert_eq!(offline.payload["reason"], "daemon_unreachable");
+
+    let (skill, worker) = spawn_daemon(vec![exchange(
+        "GET /v1/worktrees",
+        Value::Null,
+        401,
+        json!({"error":{"message":TOKEN}}),
+    )]);
+    let rejected = skill.call("worktree_list", json!({}));
+    assert!(rejected.is_error);
+    assert_eq!(rejected.payload["reason"], "daemon_auth_rejected");
+    assert!(!rejected.payload.to_string().contains(TOKEN));
+    worker.join().unwrap();
+}

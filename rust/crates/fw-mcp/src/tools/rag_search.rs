@@ -174,7 +174,7 @@ impl fmt::Debug for LocalApiEndpoint {
 
 /// Failure category for loopback `fw-daemon` communication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DaemonError {
+pub(super) enum DaemonError {
     Unreachable,
     Timeout,
     AuthRejected,
@@ -184,7 +184,7 @@ enum DaemonError {
 }
 
 impl DaemonError {
-    fn reason(self) -> &'static str {
+    pub(super) fn reason(self) -> &'static str {
         match self {
             Self::Unreachable => "daemon_unreachable",
             Self::Timeout => "daemon_timeout",
@@ -1002,6 +1002,17 @@ fn loopback_request(
     body: &str,
     deadline: Instant,
 ) -> Result<Value, DaemonError> {
+    request_json(endpoint, method, route, body, deadline, MAX_HTTP_RESPONSE_BYTES)
+}
+
+pub(super) fn request_json(
+    endpoint: &LocalApiEndpoint,
+    method: &str,
+    route: &str,
+    body: &str,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> Result<Value, DaemonError> {
     if !endpoint.addr.ip().is_loopback() {
         return Err(DaemonError::Unreachable);
     }
@@ -1041,10 +1052,14 @@ fn loopback_request(
         .and_then(|()| stream.write_all(body.as_bytes()))
         .map_err(|_| DaemonError::Timeout)?;
 
-    read_http_json_response(&mut stream, deadline)
+    read_http_json_response(&mut stream, deadline, max_response_bytes)
 }
 
-fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, DaemonError> {
+fn read_http_json_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> Result<Value, DaemonError> {
     let mut received = Vec::new();
     let header_end = loop {
         if let Some(pos) = received
@@ -1103,7 +1118,7 @@ fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<
                 .trim()
                 .parse::<usize>()
                 .ok()
-                .filter(|&len| len <= MAX_HTTP_RESPONSE_BYTES)
+                .filter(|&len| len <= max_response_bytes)
                 .ok_or(DaemonError::InvalidResponse)?;
             content_length = Some(parsed);
         }
@@ -1126,7 +1141,7 @@ fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<
             &received[header_end..end]
         }
         None => {
-            let max_total = header_end + MAX_HTTP_RESPONSE_BYTES;
+            let max_total = header_end + max_response_bytes;
             while received.len() <= max_total {
                 if !read_more(stream, deadline, &mut received, HTTP_READ_CHUNK_BYTES)? {
                     break;

@@ -1390,6 +1390,10 @@ impl SessionService {
         Ok(store.get_thread(id)?)
     }
 
+    pub(crate) fn thread_store(&self) -> Arc<Mutex<ThreadStore>> {
+        Arc::clone(&self.store)
+    }
+
     pub fn patch_thread(&self, id: &str, patch: ThreadPatch) -> Result<ThreadRecord, ServiceError> {
         let store = self
             .store
