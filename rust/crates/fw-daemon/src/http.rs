@@ -51,6 +51,10 @@ use crate::{
     design_docs::{
         DESIGN_DOC_ALLOW, DesignDocStore, MAX_DESIGN_DOC_BODY_BYTES, respond_design_doc,
     },
+    device_routes::{
+        DEVICE_ACTION_SUFFIX, DEVICE_SCREENSHOT_SUFFIX, DEVICES_ITEM_PREFIX, DEVICES_PATH,
+        MAX_CONCURRENT_DEVICE_OPS, MAX_DEVICE_BODY_BYTES,
+    },
     dispatch_eval::{DispatchEvalRequest, MAX_DISPATCH_EVAL_BODY_BYTES, evaluate_at},
     dispatch_ledger::{
         DISPATCH_LEDGER_ALLOW, DISPATCH_LEDGER_PATH, DispatchLedgerStore,
@@ -79,6 +83,10 @@ use crate::{
         LOOPS_CATALOG_PATH, LOOPS_TOGGLE_PATH, MAX_LOOPS_TOGGLE_BODY_BYTES,
         MAX_RAG_ENGINE_BODY_BYTES, ModularChoicesStore, RAG_ENGINE_PATH, respond_loops_catalog,
         respond_loops_toggle, respond_rag_engine,
+    },
+    preview_routes::{
+        MAX_CONCURRENT_PREVIEW_OPS, MAX_PREVIEW_BODY_BYTES, PREVIEW_OPEN_PATH,
+        PREVIEW_SCREENSHOT_PATH, PREVIEW_STATUS_PATH, PreviewSessionStore,
     },
     provider_eval::{
         LEGACY_PROVIDER_CAPABILITIES_PATH, LEGACY_PROVIDER_EVAL_PATH, LEGACY_PROVIDER_OUTCOME_PATH,
@@ -188,6 +196,12 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 const LICENSE_IMPORT_PATH: &str = "/v1/license/import";
 const MAX_CONCURRENT_WEB_PROMPTS: usize = 8;
 const MAX_CONCURRENT_TRACE_SSE: usize = 16;
+/// Hard ceiling on concurrently active HTTP connections (including SSE and async workers).
+/// `/v1/health` and `/healthz` bypass this cap with a tight bounded read timeout so hung
+/// clients or idle reverse-proxy pools can never starve liveness probes.
+pub const MAX_ACTIVE_CONNECTIONS: usize = 64;
+/// Tight read timeout used when checking whether an overflow connection is a health probe.
+const HEALTH_OVERFLOW_READ_DEADLINE: Duration = Duration::from_millis(100);
 /// Upper bound on the number of header fields.
 pub const MAX_HEADERS: usize = 64;
 /// Nesting beyond this depth is replaced by `null` when a snapshot is served.
@@ -681,11 +695,33 @@ impl Response {
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
-    /// Serialize as an HTTP/1.1 response. Every connection closes after one exchange.
+    /// Return `true` when this response carries an SSE stream (`text/event-stream`).
+    pub fn is_sse(&self) -> bool {
+        self.header("content-type").is_some_and(|v| {
+            v.trim()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        })
+    }
+    /// Serialize as an HTTP/1.1 response. Every non-SSE connection always emits
+    /// `Connection: close` so reverse proxies (such as Tailscale) never pool stale
+    /// keep-alive sockets against the single-request loopback server.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status)).into_bytes();
+        let sse = self.is_sse();
+        let mut has_close = false;
         for (name, value) in &self.headers {
+            if !sse && name.eq_ignore_ascii_case("connection") {
+                if !has_close {
+                    out.extend_from_slice(b"Connection: close\r\n");
+                    has_close = true;
+                }
+                continue;
+            }
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        if !sse && !has_close {
+            out.extend_from_slice(b"Connection: close\r\n");
         }
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&self.body);
@@ -869,6 +905,12 @@ enum Resource<'a> {
     SecretsSubmit(&'a str),
     SecretsCancel(&'a str),
     SecretsConsume(&'a str),
+    Devices,
+    DeviceScreenshot(&'a str),
+    DeviceAction(&'a str),
+    PreviewStatus,
+    PreviewOpen,
+    PreviewScreenshot,
 }
 fn resource(path: &str) -> Option<Resource<'_>> {
     match path {
@@ -990,6 +1032,10 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         DISPATCH_LEDGER_PATH => Some(Resource::DispatchLedger),
         SECRETS_REQUEST_PATH => Some(Resource::SecretsRequest),
         SECRETS_PENDING_PATH => Some(Resource::SecretsPending),
+        DEVICES_PATH => Some(Resource::Devices),
+        PREVIEW_STATUS_PATH => Some(Resource::PreviewStatus),
+        PREVIEW_OPEN_PATH => Some(Resource::PreviewOpen),
+        PREVIEW_SCREENSHOT_PATH => Some(Resource::PreviewScreenshot),
         SCHEDULE_PREVIEW_PATH | LEGACY_FW_SCHEDULE_PREVIEW_PATH | API_SCHEDULE_PREVIEW_PATH => {
             Some(Resource::SchedulePreview)
         }
@@ -1148,6 +1194,16 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return single_segment(rest).then_some(Resource::HookTimer(rest));
             }
+            if let Some(rest) = path.strip_prefix(DEVICES_ITEM_PREFIX) {
+                let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
+                if let Some(id) = rest.strip_suffix(DEVICE_SCREENSHOT_SUFFIX) {
+                    return single_segment(id).then_some(Resource::DeviceScreenshot(id));
+                }
+                if let Some(id) = rest.strip_suffix(DEVICE_ACTION_SUFFIX) {
+                    return single_segment(id).then_some(Resource::DeviceAction(id));
+                }
+                return None;
+            }
             if let Some(filename) = path.strip_prefix(APK_DOWNLOAD_PREFIX) {
                 return (!filename.is_empty()
                     && !filename.contains('/')
@@ -1207,7 +1263,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ProviderCapabilities
         | Resource::LegacyThreadDetail
         | Resource::UpdaterStatus
-        | Resource::SecretsPending => ALLOW,
+        | Resource::SecretsPending
+        | Resource::Devices
+        | Resource::PreviewStatus => ALLOW,
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1270,7 +1328,11 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::SecretsRequest
         | Resource::SecretsSubmit(_)
         | Resource::SecretsCancel(_)
-        | Resource::SecretsConsume(_) => "POST",
+        | Resource::SecretsConsume(_)
+        | Resource::DeviceScreenshot(_)
+        | Resource::DeviceAction(_)
+        | Resource::PreviewOpen
+        | Resource::PreviewScreenshot => "POST",
         Resource::ColabSettings => "PATCH",
         Resource::FeatureRequest(_) => "PATCH, DELETE",
         Resource::Review(_) => "GET",
@@ -1333,7 +1395,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ProviderCapabilities
         | Resource::LegacyThreadDetail
         | Resource::UpdaterStatus
-        | Resource::SecretsPending => matches!(method, "GET" | "HEAD"),
+        | Resource::SecretsPending
+        | Resource::Devices
+        | Resource::PreviewStatus => matches!(method, "GET" | "HEAD"),
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1400,7 +1464,11 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::SecretsRequest
         | Resource::SecretsSubmit(_)
         | Resource::SecretsCancel(_)
-        | Resource::SecretsConsume(_) => method == "POST",
+        | Resource::SecretsConsume(_)
+        | Resource::DeviceScreenshot(_)
+        | Resource::DeviceAction(_)
+        | Resource::PreviewOpen
+        | Resource::PreviewScreenshot => method == "POST",
         Resource::ColabSettings => method == "PATCH",
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
@@ -1496,6 +1564,8 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
+        Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
+        Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
         _ => MAX_BODY_BYTES,
     }
 }
@@ -2077,7 +2147,13 @@ fn representation(
         | Resource::SecretsPending
         | Resource::SecretsSubmit(_)
         | Resource::SecretsCancel(_)
-        | Resource::SecretsConsume(_) => {
+        | Resource::SecretsConsume(_)
+        | Resource::Devices
+        | Resource::DeviceScreenshot(_)
+        | Resource::DeviceAction(_)
+        | Resource::PreviewStatus
+        | Resource::PreviewOpen
+        | Resource::PreviewScreenshot => {
             unreachable!("route handled by dedicated responder")
         }
     }
@@ -4079,6 +4155,7 @@ struct RouteServices<'a> {
     provider_secret_lookup: Option<&'a Arc<dyn SecretLookup>>,
     repo_updater: Option<&'a Arc<RepoUpdater>>,
     secrets_prompt: Option<&'a SecretPromptStore>,
+    preview_sessions: Option<&'a PreviewSessionStore>,
 }
 
 /// Route one complete HTTP/1.1 request with optional [`SessionService`] backing the
@@ -4800,6 +4877,7 @@ fn route_full(
                     services.provider_secret_lookup.map(|s| s.as_ref()),
                     services.repo_updater,
                     services.dispatch_ledger,
+                    services.preview_sessions,
                     services.environment,
                     now,
                     None,
@@ -4858,6 +4936,7 @@ fn respond_preflighted(
     provider_secret_lookup: Option<&dyn SecretLookup>,
     repo_updater: Option<&Arc<RepoUpdater>>,
     dispatch_ledger: Option<&DispatchLedgerStore>,
+    preview_sessions: Option<&PreviewSessionStore>,
     environment: RuntimeEnvironment,
     now: DateTime<Utc>,
     host_memory: Option<MemorySnapshot>,
@@ -4992,6 +5071,50 @@ fn respond_preflighted(
             web_host,
             now,
         );
+    }
+    if res == Resource::Devices {
+        return crate::device_routes::respond_list(head.query);
+    }
+    if let Resource::DeviceScreenshot(id) = res {
+        return crate::device_routes::respond_screenshot(
+            id,
+            head.query,
+            head.body,
+            web_host,
+            effective_daemon_dir,
+            now,
+        );
+    }
+    if let Resource::DeviceAction(id) = res {
+        return crate::device_routes::respond_action(id, head.query, head.body);
+    }
+    if matches!(
+        res,
+        Resource::PreviewStatus | Resource::PreviewOpen | Resource::PreviewScreenshot
+    ) {
+        let ephemeral;
+        let store = match preview_sessions {
+            Some(store) => store,
+            None => {
+                ephemeral = PreviewSessionStore::new();
+                &ephemeral
+            }
+        };
+        return match res {
+            Resource::PreviewStatus => crate::preview_routes::respond_status(head.query, store),
+            Resource::PreviewOpen => {
+                crate::preview_routes::respond_open(head.query, head.body, store, now)
+            }
+            Resource::PreviewScreenshot => crate::preview_routes::respond_screenshot(
+                head.query,
+                head.body,
+                store,
+                web_host,
+                effective_daemon_dir,
+                now,
+            ),
+            _ => unreachable!(),
+        };
     }
     if res == Resource::Clarify {
         return crate::clarify::respond(head, clarify_backend.map(|b| b.as_ref()));
@@ -5487,12 +5610,17 @@ pub struct LoopbackServer {
     repo_updater: Option<Arc<RepoUpdater>>,
     dispatch_ledger: Option<DispatchLedgerStore>,
     secrets_prompt: Arc<SecretPromptStore>,
+    preview_sessions: PreviewSessionStore,
     shutdown: Arc<AtomicBool>,
     verifying_worktree: Arc<Mutex<Option<String>>>,
+    active_connections: Arc<AtomicUsize>,
+    max_active_connections: usize,
     active_web_prompts: Arc<AtomicUsize>,
     active_script_runs: Arc<AtomicUsize>,
     active_trace_sse: Arc<AtomicUsize>,
     active_secret_waits: Arc<AtomicUsize>,
+    active_device_ops: Arc<AtomicUsize>,
+    active_preview_ops: Arc<AtomicUsize>,
 }
 
 struct ActiveVerifyGuard(Arc<Mutex<Option<String>>>);
@@ -5585,13 +5713,27 @@ impl LoopbackServer {
             repo_updater: None,
             dispatch_ledger: None,
             secrets_prompt: Arc::new(SecretPromptStore::new()),
+            preview_sessions: PreviewSessionStore::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
             verifying_worktree: Arc::new(Mutex::new(None)),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            max_active_connections: MAX_ACTIVE_CONNECTIONS,
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
             active_script_runs: Arc::new(AtomicUsize::new(0)),
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
             active_secret_waits: Arc::new(AtomicUsize::new(0)),
+            active_device_ops: Arc::new(AtomicUsize::new(0)),
+            active_preview_ops: Arc::new(AtomicUsize::new(0)),
         })
+    }
+    /// Set the maximum concurrently active HTTP connections before shedding non-health traffic.
+    pub fn with_max_active_connections(mut self, max: usize) -> Self {
+        self.max_active_connections = max.max(1);
+        self
+    }
+    /// Current number of active HTTP connections (including open SSE and async worker sockets).
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
     }
     /// Set the runtime environment reported by `/v1/health` and `/v1/status`.
     pub fn with_environment(mut self, environment: RuntimeEnvironment) -> Self {
@@ -5898,11 +6040,92 @@ impl LoopbackServer {
             }
             Err(e) => return Err(e),
         };
-        if !peer.ip().is_loopback() || stream.set_nonblocking(false).is_err() {
+        if !peer.ip().is_loopback()
+            || stream.set_nonblocking(false).is_err()
+            || stream.set_read_timeout(Some(IO_DEADLINE)).is_err()
+            || stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
             return Ok(true);
         }
+        let Some(conn_slot) =
+            try_acquire_slot(&self.active_connections, self.max_active_connections)
+        else {
+            // Even when all connection slots are occupied (for example by SSE streams or
+            // slow proxy clients), allow fast liveness probes through so `/v1/health` and
+            // `/healthz` are never starved.
+            let probe_until = Instant::now() + HEALTH_OVERFLOW_READ_DEADLINE;
+            if let Ok(raw) = read_request_head(&mut stream, probe_until)
+                && let Ok(head) = parse_head(&raw)
+                && matches!(head.method, "GET" | "HEAD")
+                && let Some(res @ (Resource::Health | Resource::Healthz)) = resource(head.path)
+            {
+                let mut resp = if res == Resource::Healthz {
+                    respond_healthz(head.query, self.environment)
+                } else {
+                    respond_preflighted(
+                        Resource::Health,
+                        &head,
+                        None,
+                        snap,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &self.t3_quota,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        self.environment,
+                        Utc::now(),
+                        None,
+                    )
+                };
+                if head.method == "HEAD" {
+                    resp.body.clear();
+                }
+                write_response(&mut stream, resp);
+            } else {
+                write_response(
+                    &mut stream,
+                    error_with_retry_after(
+                        503,
+                        "too_many_connections",
+                        "Active HTTP connection limit reached; retry shortly.",
+                        1,
+                    ),
+                );
+            }
+            return Ok(true);
+        };
         let until = Instant::now() + IO_DEADLINE;
         let Ok(mut raw) = read_request_head(&mut stream, until) else {
+            let _ = stream.shutdown(Shutdown::Both);
             return Ok(true);
         };
         let (need_body, body_start, is_head) = match parse_head(&raw) {
@@ -5935,6 +6158,7 @@ impl LoopbackServer {
                                 let _ = std::thread::Builder::new()
                                     .name("fw-sse-client".into())
                                     .spawn(move || {
+                                        let _conn_slot = conn_slot;
                                         crate::sse::serve_sse_stream(
                                             stream,
                                             subscription,
@@ -5972,6 +6196,7 @@ impl LoopbackServer {
                                     if std::thread::Builder::new()
                                         .name("fw-prompt-trace-sse".into())
                                         .spawn(move || {
+                                            let _conn_slot = conn_slot;
                                             let _slot = slot;
                                             store.serve_sse(
                                                 stream,
@@ -5982,7 +6207,7 @@ impl LoopbackServer {
                                         })
                                         .is_err()
                                     {
-                                        // Guard drops if spawn failed.
+                                        // Guards drop if spawn failed.
                                     }
                                 } else {
                                     reject_from_head(&mut stream, &error(503, "too_many_subscribers"));
@@ -6026,6 +6251,7 @@ impl LoopbackServer {
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
                 .is_err()
             {
+                let _ = stream.shutdown(Shutdown::Both);
                 return Ok(true);
             }
             if raw.len().saturating_sub(body_start) != content_len {
@@ -6038,7 +6264,7 @@ impl LoopbackServer {
             && let Some(res) = resource(head.path)
         {
             if res == Resource::HarnessPrompt {
-                self.serve_harness(stream, &head, sessions);
+                self.serve_harness(stream, &head, sessions, conn_slot);
                 return Ok(true);
             }
             if res == Resource::WebPrompt {
@@ -6061,6 +6287,7 @@ impl LoopbackServer {
                 if std::thread::Builder::new()
                     .name("fw-web-prompt".into())
                     .spawn(move || {
+                        let _conn_slot = conn_slot;
                         let _slot = slot;
                         let response = match parse_head(&raw_owned) {
                             Ok(parsed_head) => {
@@ -6113,6 +6340,7 @@ impl LoopbackServer {
                                 let cleanup = Arc::clone(&active);
                                 match std::thread::Builder::new().name("fw-verify".into()).spawn(
                                     move || {
+                                        let _conn_slot = conn_slot;
                                         let _permit = ActiveVerifyGuard(active);
                                         let response = verify_response(job, verifier.as_ref());
                                         write_response(&mut stream, response);
@@ -6177,6 +6405,7 @@ impl LoopbackServer {
                 if std::thread::Builder::new()
                     .name("fw-custom-script-run".into())
                     .spawn(move || {
+                        let _conn_slot = conn_slot;
                         let _slot = slot;
                         let response = match parse_head(&raw_owned) {
                             Ok(parsed_head) => respond_script_run(
@@ -6192,6 +6421,104 @@ impl LoopbackServer {
                     .is_err()
                 {
                     // Guard drops if spawn failed.
+                }
+                return Ok(true);
+            }
+            if matches!(
+                res,
+                Resource::Devices | Resource::DeviceScreenshot(_) | Resource::DeviceAction(_)
+            ) {
+                let Some(slot) =
+                    try_acquire_slot(&self.active_device_ops, MAX_CONCURRENT_DEVICE_OPS)
+                else {
+                    write_response(&mut stream, error(429, "device_busy"));
+                    return Ok(true);
+                };
+                let web_host_owned = self.web_host.clone();
+                let daemon_dir_owned = self
+                    .rw_options
+                    .as_ref()
+                    .map(|r| r.daemon_dir.clone())
+                    .or_else(|| self.live_services.as_ref().and_then(|s| s.daemon_dir.clone()));
+                let raw_owned = raw;
+                if std::thread::Builder::new()
+                    .name("fw-device-op".into())
+                    .spawn(move || {
+                        let _conn_slot = conn_slot;
+                        let _slot = slot;
+                        let mut response = match parse_head(&raw_owned) {
+                            Ok(parsed_head) => match resource(parsed_head.path) {
+                                Some(Resource::Devices) => {
+                                    crate::device_routes::respond_list(parsed_head.query)
+                                }
+                                Some(Resource::DeviceScreenshot(id)) => {
+                                    crate::device_routes::respond_screenshot(
+                                        id,
+                                        parsed_head.query,
+                                        parsed_head.body,
+                                        Some(&web_host_owned),
+                                        daemon_dir_owned.as_deref(),
+                                        Utc::now(),
+                                    )
+                                }
+                                Some(Resource::DeviceAction(id)) => {
+                                    crate::device_routes::respond_action(
+                                        id,
+                                        parsed_head.query,
+                                        parsed_head.body,
+                                    )
+                                }
+                                _ => error(404, "not_found"),
+                            },
+                            Err(err_resp) => err_resp,
+                        };
+                        if is_head {
+                            response.body.clear();
+                        }
+                        write_response(&mut stream, response);
+                    })
+                    .is_err()
+                {
+                    // Guards drop if spawn failed.
+                }
+                return Ok(true);
+            }
+            if res == Resource::PreviewScreenshot {
+                let Some(slot) =
+                    try_acquire_slot(&self.active_preview_ops, MAX_CONCURRENT_PREVIEW_OPS)
+                else {
+                    write_response(&mut stream, error(429, "preview_busy"));
+                    return Ok(true);
+                };
+                let preview_store = self.preview_sessions.clone();
+                let web_host_owned = self.web_host.clone();
+                let daemon_dir_owned = self
+                    .rw_options
+                    .as_ref()
+                    .map(|r| r.daemon_dir.clone())
+                    .or_else(|| self.live_services.as_ref().and_then(|s| s.daemon_dir.clone()));
+                let raw_owned = raw;
+                if std::thread::Builder::new()
+                    .name("fw-preview-shot".into())
+                    .spawn(move || {
+                        let _conn_slot = conn_slot;
+                        let _slot = slot;
+                        let response = match parse_head(&raw_owned) {
+                            Ok(parsed_head) => crate::preview_routes::respond_screenshot(
+                                parsed_head.query,
+                                parsed_head.body,
+                                &preview_store,
+                                Some(&web_host_owned),
+                                daemon_dir_owned.as_deref(),
+                                Utc::now(),
+                            ),
+                            Err(err_resp) => err_resp,
+                        };
+                        write_response(&mut stream, response);
+                    })
+                    .is_err()
+                {
+                    // Guards drop if spawn failed.
                 }
                 return Ok(true);
             }
@@ -6261,6 +6588,7 @@ impl LoopbackServer {
                     self.provider_secret_lookup.as_deref(),
                     self.repo_updater.as_ref(),
                     self.dispatch_ledger.as_ref(),
+                    Some(&self.preview_sessions),
                     self.environment,
                     Utc::now(),
                     host_memory,
@@ -6276,12 +6604,19 @@ impl LoopbackServer {
             }
             write_response(&mut stream, response);
         }
+        drop(conn_slot);
         Ok(true)
     }
 
     /// Validate the prompt on the poll thread, then run inference on a bounded worker
     /// that owns the connection so a slow target cannot stall the daemon API.
-    fn serve_harness(&self, mut stream: TcpStream, head: &Head<'_>, sessions: Option<&SessionService>) {
+    fn serve_harness(
+        &self,
+        mut stream: TcpStream,
+        head: &Head<'_>,
+        sessions: Option<&SessionService>,
+        conn_slot: ActiveSlotGuard,
+    ) {
         let ready = harness_preflight(
             head,
             self.harness.as_ref(),
@@ -6289,11 +6624,10 @@ impl LoopbackServer {
             self.token.as_ref(),
             self.web_host.has_web_ui(),
         )
-                .and_then(|(service, prepared)| match service.try_acquire() {
-                Some(slot) => Ok((Arc::clone(service), prepared, slot)),
-                None => Err(error(429, "harness_busy")),
-            },
-        );
+        .and_then(|(service, prepared)| match service.try_acquire() {
+            Some(slot) => Ok((Arc::clone(service), prepared, slot)),
+            None => Err(error(429, "harness_busy")),
+        });
         let (service, prepared, slot) = match ready {
             Ok(ready) => ready,
             Err(response) => {
@@ -6304,6 +6638,7 @@ impl LoopbackServer {
         let _ = std::thread::Builder::new()
             .name("fw-harness-prompt".into())
             .spawn(move || {
+                let _conn_slot = conn_slot;
                 let _slot = slot;
                 let response = service.execute(prepared);
                 write_response(&mut stream, response);
@@ -6341,8 +6676,8 @@ fn write_response(stream: &mut TcpStream, response: Response) {
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_ok() {
         let _ = stream.write_all(&response.to_bytes());
         let _ = stream.flush();
-        let _ = stream.shutdown(Shutdown::Write);
     }
+    let _ = stream.shutdown(Shutdown::Write);
 }
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
@@ -13242,5 +13577,161 @@ mod tests {
         let bad_head = b"BADREQUEST\r\n\r\n{\"trailing\":true}";
         let resp_400 = send_and_read_to_eof(bad_head);
         assert!(resp_400.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp_400}");
+    }
+
+    #[test]
+    fn to_bytes_enforces_connection_close_except_sse() {
+        let bare = Response {
+            status: 200,
+            headers: vec![("Content-Type", "application/json".into())],
+            body: b"{}".to_vec(),
+        };
+        let wire = String::from_utf8(bare.to_bytes()).unwrap();
+        assert!(wire.contains("\r\nConnection: close\r\n"));
+
+        let keep_alive = Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type", "text/plain".into()),
+                ("Connection", "keep-alive".into()),
+            ],
+            body: b"ok".to_vec(),
+        };
+        let wire_ka = String::from_utf8(keep_alive.to_bytes()).unwrap();
+        assert!(wire_ka.contains("\r\nConnection: close\r\n"));
+        assert!(!wire_ka.to_ascii_lowercase().contains("keep-alive"));
+
+        let sse = Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type", "text/event-stream".into()),
+                ("Connection", "keep-alive".into()),
+            ],
+            body: Vec::new(),
+        };
+        let wire_sse = String::from_utf8(sse.to_bytes()).unwrap();
+        assert!(wire_sse.contains("\r\nConnection: keep-alive\r\n"));
+    }
+
+    #[test]
+    fn active_connection_cap_sheds_overflow_but_keeps_health_unstarved() {
+        let server = LoopbackServer::bind(0, None)
+            .unwrap()
+            .with_max_active_connections(1);
+        let addr = server.local_addr().unwrap();
+        let (s, p) = (status(), providers());
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+
+        // Hold the sole active connection slot to simulate a busy/hung worker pool.
+        let held_slot = try_acquire_slot(&server.active_connections, 1).unwrap();
+        assert_eq!(server.active_connections(), 1);
+
+        // Non-health request gets 503 too_many_connections with Connection: close.
+        let mut status_client = TcpStream::connect(addr).unwrap();
+        status_client
+            .write_all(b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        assert!(server.serve_one(&snap).unwrap());
+        let mut resp_bytes = Vec::new();
+        status_client.read_to_end(&mut resp_bytes).unwrap();
+        let resp_text = String::from_utf8(resp_bytes).unwrap();
+        assert!(resp_text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(resp_text.contains("Connection: close\r\n"));
+        assert!(resp_text.contains("too_many_connections"));
+
+        // `/v1/health` still succeeds with 200 OK and Connection: close despite saturation.
+        let mut health_client = TcpStream::connect(addr).unwrap();
+        health_client
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        assert!(server.serve_one(&snap).unwrap());
+        let mut health_bytes = Vec::new();
+        health_client.read_to_end(&mut health_bytes).unwrap();
+        let health_text = String::from_utf8(health_bytes).unwrap();
+        assert!(health_text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(health_text.contains("Connection: close\r\n"));
+
+        drop(held_slot);
+        assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn preview_and_device_routes_enforce_auth_and_validation() {
+        let (s, p) = (status(), providers());
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+        let tok = bearer();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let now = Utc::now();
+        let post_json = |path: &str, headers: &str, payload: &Value| -> Vec<u8> {
+            let body = serde_json::to_vec(payload).unwrap();
+            let mut req = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&body);
+            req
+        };
+
+        // Unauthenticated requests are rejected with 401.
+        assert_eq!(
+            route_with_auth(&get("/v1/devices", ""), &snap, Some(&tok)).status,
+            401
+        );
+        assert_eq!(
+            route_with_auth(&get("/v1/preview/status", ""), &snap, Some(&tok)).status,
+            401
+        );
+
+        // Authenticated preview open validates URLs and updates shared session store.
+        let store = PreviewSessionStore::new();
+        let bad_open = post_json("/v1/preview/open", &hdr, &json!({"url": "file:///etc/passwd"}));
+        let bad_resp = route_full(
+            &bad_open,
+            &snap,
+            RouteServices {
+                preview_sessions: Some(&store),
+                ..RouteServices::default()
+            },
+            Some(&tok),
+            &T3QuotaConfig::default(),
+            now,
+        );
+        assert_eq!(bad_resp.status, 400);
+
+        let good_open = post_json(
+            "/v1/preview/open",
+            &hdr,
+            &json!({"url": "http://127.0.0.1:4173/dashboard"}),
+        );
+        let good_resp = route_full(
+            &good_open,
+            &snap,
+            RouteServices {
+                preview_sessions: Some(&store),
+                ..RouteServices::default()
+            },
+            Some(&tok),
+            &T3QuotaConfig::default(),
+            now,
+        );
+        assert_eq!(good_resp.status, 200);
+        assert_eq!(good_resp.header("connection"), Some("close"));
+        assert_eq!(body(&good_resp)["url"], "http://127.0.0.1:4173/dashboard");
+
+        // Invalid device action is rejected before spawning any process.
+        let bad_action = post_json(
+            "/v1/devices/emulator-5554/action",
+            &hdr,
+            &json!({"action": "shell_exec", "text": "rm -rf /"}),
+        );
+        let bad_action_resp = route_with_auth(&bad_action, &snap, Some(&tok));
+        assert_eq!(bad_action_resp.status, 400);
     }
 }

@@ -1604,7 +1604,9 @@ pub fn serve_sse_stream(
     {
         return StreamExit::IoError;
     }
-    stream_to_writer(&mut stream, &mut subscription, config, shutdown)
+    let exit = stream_to_writer(&mut stream, &mut subscription, config, shutdown);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    exit
 }
 
 #[cfg(test)]
