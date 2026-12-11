@@ -2,6 +2,7 @@ package com.fleetwatch.app;
 
 /** Small JVM-only test runner; no Android runtime or test framework is required. */
 public final class ConnectionStateDeciderTest {
+    private static final String SERVER = "https://fleet.example.com";
     private static int assertions;
 
     public static void main(String[] args) {
@@ -13,7 +14,9 @@ public final class ConnectionStateDeciderTest {
         tailscaleProfileHasVpnGuidance();
         tailscaleCgnatIpProfileHasVpnGuidance();
         stalePageFinishDoesNotClearFailure();
-        System.out.println("PASS: 8 tests, " + assertions + " assertions");
+        redirectedPageStillGetsTrustedFeatures();
+        doubleBackExitWindow();
+        System.out.println("PASS: 10 tests, " + assertions + " assertions");
     }
 
     private static void missingUrlOffersUrlSetup() {
@@ -85,7 +88,7 @@ public final class ConnectionStateDeciderTest {
         ConnectionStateDecider state = new ConnectionStateDecider();
         long failedNavigation = state.onNavigationStarted();
         state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.RETRY_CONNECTION);
-        equal(false, state.onPageFinished(failedNavigation));
+        equal(false, state.onPageFinished(failedNavigation, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
 
         state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.CHECK_SERVER_CERTIFICATE);
         equal(false, state.takeNetworkRetry(true));
@@ -97,9 +100,42 @@ public final class ConnectionStateDeciderTest {
         equal(false, state.takeNetworkRetry(true));
         state.onMainFrameFailure(failedNavigation, ConnectionStateDecider.Action.RETRY_CONNECTION);
         long retryNavigation = state.onNavigationStarted();
-        equal(false, state.onPageFinished(failedNavigation));
+        equal(false, state.onPageFinished(failedNavigation, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
         equal(false, state.takeNetworkRetry(true));
-        equal(true, state.onPageFinished(retryNavigation));
+        equal(true, state.onPageFinished(retryNavigation, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
+    }
+
+    private static void redirectedPageStillGetsTrustedFeatures() {
+        ConnectionStateDecider state = new ConnectionStateDecider();
+        long id = state.onNavigationStarted();
+        for (String url : new String[] {SERVER + "/", SERVER + "/index.html"}) {
+            ConnectionStateDecider.PageFinish page = state.onPageFinished(id, SERVER, SERVER, url, url, true);
+            equal(true, page.injectPhoneSettings);
+            equal(true, page.attachBubbles);
+            equal(false, page.clearOverlay);
+        }
+        String foreign = "https://other.example.com/";
+        ConnectionStateDecider.PageFinish blocked = state.onPageFinished(id, SERVER, SERVER, foreign, foreign, true);
+        equal(false, blocked.injectPhoneSettings);
+        equal(false, blocked.attachBubbles);
+        equal(false, blocked.clearOverlay);
+        equal(false, state.onPageFinished(id, SERVER, SERVER, SERVER, foreign, true).injectPhoneSettings);
+        equal(false, state.onPageFinished(id, SERVER, SERVER, SERVER, SERVER, false).injectPhoneSettings);
+
+        state.onMainFrameFailure(id, ConnectionStateDecider.Action.RETRY_CONNECTION);
+        ConnectionStateDecider.PageFinish failed = state.onPageFinished(id, SERVER, SERVER, SERVER, SERVER, true);
+        equal(true, failed.injectPhoneSettings);
+        equal(true, failed.attachBubbles);
+        equal(false, failed.clearOverlay);
+    }
+
+    private static void doubleBackExitWindow() {
+        equal(false, ConnectionStateDecider.shouldExit(-1, 0));
+        equal(true, ConnectionStateDecider.shouldExit(0, 1_999));
+        equal(false, ConnectionStateDecider.shouldExit(100, 2_100));
+        equal(false, ConnectionStateDecider.shouldExit(100, 2_101));
+        equal(true, ConnectionStateDecider.shouldExit(2_101, 2_102));
+        equal(false, ConnectionStateDecider.shouldExit(100, 99));
     }
 
     private static void equal(Object expected, Object actual) {

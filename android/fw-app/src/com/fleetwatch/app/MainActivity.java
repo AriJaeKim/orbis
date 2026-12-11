@@ -70,8 +70,34 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
     private static final String APP_VERSION = "0.1.7";
-    private static final String CANVAS_BG_COLOR = "#0B0F17";
+    private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
+    private static final int CARD_BG_COLOR = 0xFF151D2B;
+    private static final int CARD_BORDER_COLOR = 0xFF26354B;
+    private static final int CARD_DETAIL_COLOR = 0xFFB7C5D9;
+    private static final int OVERLAY_PADDING_DP = 20;
+    private static final int CARD_SIDE_PADDING_DP = 24;
+    private static final int CARD_TOP_PADDING_DP = 28;
+    private static final int CARD_BOTTOM_PADDING_DP = 16;
+    private static final int CARD_RADIUS_DP = 22;
+    private static final int CARD_BORDER_DP = 1;
+    private static final int DETAIL_TOP_PADDING_DP = 12;
+    private static final int DETAIL_BOTTOM_PADDING_DP = 24;
+    private static final int ACTION_RADIUS_DP = 24;
+    private static final int ACTION_MIN_HEIGHT_DP = 48;
+    private static final int SETTINGS_MIN_HEIGHT_DP = 52;
+    private static final int TITLE_TEXT_SP = 22;
+    private static final int BODY_TEXT_SP = 15;
+    private static final int ACTION_TEXT_SP = 16;
+    private static final int PROGRESS_HEIGHT_DP = 2;
+    private static final float PROGRESS_START_FRACTION = 0.05f;
+    private static final int PROGRESS_FADE_MS = 180;
+    private static final float DISABLED_ACTION_ALPHA = 0.5f;
+    private static final float FULL_PROGRESS_PERCENT = 100f;
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
+    private static final int READ_TIMEOUT_MS = 20_000;
+    private static final int RESPONSE_BUFFER_BYTES = 4096;
+    private static final int INSTALL_BUFFER_BYTES = 16384;
     private static final int MAX_REDIRECTS = 2;
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
@@ -89,7 +115,7 @@ public final class MainActivity extends Activity {
     private View errorOverlay;
     private TextView errorTitle;
     private View progress;
-    private long exitDeadline;
+    private long lastBackMs = -1;
     private ConnectivityManager connectivity;
     private boolean certificateFailure;
     private TextView errorDetail;
@@ -103,17 +129,17 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor(CANVAS_BG_COLOR));
-        if (Build.VERSION.SDK_INT >= 30) {
+        root.setBackgroundColor(CANVAS_BG_COLOR);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             getWindow().setDecorFitsSystemWindows(false);
             getWindow().setNavigationBarContrastEnforced(false);
         }
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::onBackPressed);
         }
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            if (Build.VERSION.SDK_INT >= 30) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars()
                                 | WindowInsets.Type.displayCutout()
@@ -130,7 +156,7 @@ public final class MainActivity extends Activity {
         });
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor(CANVAS_BG_COLOR));
+        webView.setBackgroundColor(CANVAS_BG_COLOR);
         configureWebView(webView);
         root.addView(webView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -147,7 +173,7 @@ public final class MainActivity extends Activity {
         progress.setPivotX(0);
         progress.setVisibility(View.GONE);
         root.addView(progress, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, dp(2), Gravity.TOP));
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(PROGRESS_HEIGHT_DP), Gravity.TOP));
         setContentView(root);
         loadSavedUrl();
     }
@@ -174,7 +200,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onProgressChanged(WebView web, int percent) {
                 if (progress.getVisibility() == View.VISIBLE) {
-                    progress.setScaleX(Math.max(progress.getScaleX(), percent / 100f));
+                    progress.setScaleX(Math.max(progress.getScaleX(), percent / FULL_PROGRESS_PERCENT));
                 }
             }
 
@@ -261,7 +287,7 @@ public final class MainActivity extends Activity {
                     return new WebResourceResponse(
                             "text/plain",
                             "utf-8",
-                            403,
+                            HttpURLConnection.HTTP_FORBIDDEN,
                             "Forbidden",
                             java.util.Collections.emptyMap(),
                             new ByteArrayInputStream(new byte[0]));
@@ -292,9 +318,9 @@ public final class MainActivity extends Activity {
                 currentNavigationUrl = url != null ? url : "";
                 currentNavigationId = connectionState.onNavigationStarted();
                 certificateFailure = false;
-                exitDeadline = 0;
+                lastBackMs = -1;
                 progress.animate().cancel();
-                progress.setScaleX(0.05f);
+                progress.setScaleX(PROGRESS_START_FRACTION);
                 progress.setAlpha(1f);
                 progress.setVisibility(View.VISIBLE);
             }
@@ -302,22 +328,21 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
-                if (!currentNavigationUrl.equals(url) || !connectionState.onPageFinished(currentNavigationId)) {
-                    return;
-                }
                 progress.setScaleX(1f);
-                progress.animate().alpha(0f).setDuration(180)
+                progress.animate().alpha(0f).setDuration(PROGRESS_FADE_MS)
                         .withEndAction(() -> progress.setVisibility(View.GONE)).start();
                 String server = savedUrl(MainActivity.this);
-                if (PhoneSettingsBridge.isAllowed(server, url, v.getUrl(),
-                        !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this))) {
+                ConnectionStateDecider.PageFinish page = connectionState.onPageFinished(
+                        currentNavigationId, currentNavigationUrl, server, url, v.getUrl(),
+                        !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this));
+                if (page.injectPhoneSettings) {
                     v.evaluateJavascript(PhoneSettingsBridge.script(
                             org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && BubblePage.isDocument(server, url)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && page.attachBubbles) {
                     BubbleWebView.attach(v, server, null);
                 }
-                if (ApkUpdateVerifier.isSameOrigin(server, url)) {
+                if (page.clearOverlay) {
                     webView.setVisibility(View.VISIBLE);
                     errorOverlay.setVisibility(View.GONE);
                 }
@@ -333,9 +358,10 @@ public final class MainActivity extends Activity {
             @Override
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
-                boolean vpnBlocked = response.getStatusCode() == 403 && isCleartextUrl(request.getUrl().toString())
+                boolean vpnBlocked = response.getStatusCode() == HttpURLConnection.HTTP_FORBIDDEN
+                        && isCleartextUrl(request.getUrl().toString())
                         && !hasActiveVpnTransport(MainActivity.this);
-                if (vpnBlocked || response.getStatusCode() >= 500) {
+                if (vpnBlocked || response.getStatusCode() >= HttpURLConnection.HTTP_INTERNAL_ERROR) {
                     showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
                 }
             }
@@ -651,14 +677,14 @@ public final class MainActivity extends Activity {
             }
             HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
             conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(10_000);
-            conn.setReadTimeout(20_000);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestMethod("GET");
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_OK) {
                 return new ValidatedConnection(conn, currentUrl);
             }
-            if (code >= 300 && code < 400) {
+            if (code >= HttpURLConnection.HTTP_MULT_CHOICE && code < HttpURLConnection.HTTP_BAD_REQUEST) {
                 String location = conn.getHeaderField("Location");
                 conn.disconnect();
                 if (redirects >= MAX_REDIRECTS) {
@@ -675,7 +701,7 @@ public final class MainActivity extends Activity {
 
     private String readBoundedText(InputStream in, long maxBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
+        byte[] buf = new byte[RESPONSE_BUFFER_BYTES];
         long total = 0L;
         int n;
         while ((n = in.read(buf)) != -1) {
@@ -738,14 +764,14 @@ public final class MainActivity extends Activity {
             PackageInstaller.SessionParams params =
                     new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setAppPackageName(getPackageName());
-            if (Build.VERSION.SDK_INT >= 31) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
             }
             int sessionId = installer.createSession(params);
             session = installer.openSession(sessionId);
             try (InputStream verifiedIn = new FileInputStream(stagedApk);
                  OutputStream out = session.openWrite("fleet-watch-update.apk", 0, stagedLength)) {
-                byte[] buf = new byte[16384];
+                byte[] buf = new byte[INSTALL_BUFFER_BYTES];
                 int n;
                 while ((n = verifiedIn.read(buf)) > 0) {
                     out.write(buf, 0, n);
@@ -754,7 +780,7 @@ public final class MainActivity extends Activity {
             }
             Intent callback = new Intent(this, InstallResultReceiver.class);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= 31) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 flags |= PendingIntent.FLAG_MUTABLE;
             }
             PendingIntent pi = PendingIntent.getBroadcast(this, sessionId, callback, flags);
@@ -802,32 +828,34 @@ public final class MainActivity extends Activity {
     private View buildErrorOverlay() {
         ScrollView overlay = new ScrollView(this);
         overlay.setFillViewport(true);
-        overlay.setBackgroundColor(Color.parseColor(CANVAS_BG_COLOR));
+        overlay.setBackgroundColor(CANVAS_BG_COLOR);
         LinearLayout center = new LinearLayout(this);
         center.setGravity(Gravity.CENTER);
-        center.setPadding(dp(20), dp(20), dp(20), dp(20));
+        int padding = dp(OVERLAY_PADDING_DP);
+        center.setPadding(padding, padding, padding, padding);
         overlay.addView(center);
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(24), dp(28), dp(24), dp(16));
-        GradientDrawable surface = rounded(0xFF151D2B, 22);
-        surface.setStroke(dp(1), 0xFF26354B);
+        int side = dp(CARD_SIDE_PADDING_DP);
+        card.setPadding(side, dp(CARD_TOP_PADDING_DP), side, dp(CARD_BOTTOM_PADDING_DP));
+        GradientDrawable surface = rounded(CARD_BG_COLOR, CARD_RADIUS_DP);
+        surface.setStroke(dp(CARD_BORDER_DP), CARD_BORDER_COLOR);
         card.setBackground(surface);
         center.addView(card, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
 
-        errorTitle = cardText("", 22, Color.WHITE);
+        errorTitle = cardText("", TITLE_TEXT_SP, Color.WHITE);
         errorTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         card.addView(errorTitle);
-        errorDetail = cardText("", 15, 0xFFB7C5D9);
-        errorDetail.setPadding(0, dp(12), 0, dp(24));
+        errorDetail = cardText("", BODY_TEXT_SP, CARD_DETAIL_COLOR);
+        errorDetail.setPadding(0, dp(DETAIL_TOP_PADDING_DP), 0, dp(DETAIL_BOTTOM_PADDING_DP));
         card.addView(errorDetail);
-        errorAction = cardText("Retry", 16, 0xFF0B0F17);
-        errorAction.setBackground(rounded(ACCENT, 24));
-        errorAction.setMinHeight(dp(48));
+        errorAction = cardText("Retry", ACTION_TEXT_SP, CANVAS_BG_COLOR);
+        errorAction.setBackground(rounded(ACCENT, ACTION_RADIUS_DP));
+        errorAction.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
         card.addView(errorAction);
-        TextView settings = cardText("Switch server / Settings", 15, ACCENT);
-        settings.setMinHeight(dp(52));
+        TextView settings = cardText("Switch server / Settings", BODY_TEXT_SP, ACCENT);
+        settings.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
         settings.setOnClickListener(v -> showSettingsDialog());
         card.addView(settings);
         return overlay;
@@ -902,10 +930,10 @@ public final class MainActivity extends Activity {
             return;
         }
         if (errorOverlay.getVisibility() == View.VISIBLE) {
-            errorTitle.setText("Reconnecting?");
+            errorTitle.setText("Reconnecting\u2026");
             errorDetail.setText("Connecting to your Orbis server");
             errorAction.setEnabled(false);
-            errorAction.setAlpha(0.5f);
+            errorAction.setAlpha(DISABLED_ACTION_ALPHA);
         }
         webView.loadUrl(saved);
     }
@@ -1018,7 +1046,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
-        exitDeadline = 0;
+        lastBackMs = -1;
         CookieManager.getInstance().flush();
         super.onPause();
     }
@@ -1154,12 +1182,15 @@ public final class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
-            exitDeadline = 0;
+            lastBackMs = -1;
             webView.goBack();
-        } else if (SystemClock.elapsedRealtime() < exitDeadline) {
+            return;
+        }
+        long nowMs = SystemClock.elapsedRealtime();
+        if (ConnectionStateDecider.shouldExit(lastBackMs, nowMs)) {
             finish();
         } else {
-            exitDeadline = SystemClock.elapsedRealtime() + 2000;
+            lastBackMs = nowMs;
             Toast.makeText(this, "Press back again to exit", Toast.LENGTH_SHORT).show();
         }
     }

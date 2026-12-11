@@ -4,6 +4,12 @@ import java.net.URI;
 
 /** Pure connection guidance and WebView navigation state for JVM-side tests. */
 final class ConnectionStateDecider {
+    private static final long BACK_EXIT_WINDOW_MS = 2_000;
+
+    static boolean shouldExit(long lastBackMs, long nowMs) {
+        return lastBackMs >= 0 && nowMs >= lastBackMs && nowMs - lastBackMs < BACK_EXIT_WINDOW_MS;
+    }
+
     static final int ERROR_HOST_LOOKUP = -2;
     static final int ERROR_CONNECT = -6;
     static final int ERROR_IO = -7;
@@ -85,12 +91,24 @@ final class ConnectionStateDecider {
         }
     }
 
-    /** Returns true only for a finish belonging to the current, non-failed navigation. */
-    boolean onPageFinished(long navigationId) {
-        if (navigationId != currentNavigationId || navigationId <= failedNavigationId) {
-            return false;
+    static final class PageFinish {
+        final boolean injectPhoneSettings;
+        final boolean attachBubbles;
+        final boolean clearOverlay;
+
+        PageFinish(boolean injectPhoneSettings, boolean attachBubbles, boolean clearOverlay) {
+            this.injectPhoneSettings = injectPhoneSettings;
+            this.attachBubbles = attachBubbles;
+            this.clearOverlay = clearOverlay;
         }
-        failedNavigationId = -1;
-        return true;
+    }
+
+    PageFinish onPageFinished(long navigationId, String startedUrl, String server, String url,
+                              String currentUrl, boolean transportAllowed) {
+        // Redirects can change the URL. Only overlay dismissal depends on the original navigation.
+        boolean clearOverlay = navigationId == currentNavigationId && navigationId > failedNavigationId
+                && startedUrl.equals(url) && ApkUpdateVerifier.isSameOrigin(server, url);
+        return new PageFinish(PhoneSettingsBridge.isAllowed(server, url, currentUrl, transportAllowed),
+                BubblePage.isDocument(server, url), clearOverlay);
     }
 }
