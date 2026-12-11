@@ -15724,7 +15724,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span class="fw-declutter-summary-left">
                   <span class="led accent"></span>
                   <span>Pinned Projects Quick-Jump</span>
-                  <span class="tag mono" id="fwProjPinnedMirrorPill">0 pinned</span>
+                  <span class="tag mono" id="ovPinnedProjectsCount">0 pinned</span>
                 </span>
                 <span class="fw-proj-quickjump-actions">
                   <button class="mini-btn fw-quickjump-dismiss-btn" id="fwPinnedQuickJumpDismissBtn" type="button" aria-label="Dismiss Pinned Projects Quick-Jump" title="Dismiss Pinned Projects Quick-Jump">&times;</button>
@@ -15732,20 +15732,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </span>
               </summary>
               <div class="fw-declutter-body">
-                <div class="panel" id="overviewPinnedProjectsPanel" data-min-id="overview-pinned-projects">
-                  <div class="panel-head" style="margin-bottom:4px;">
-                    <div class="panel-title">
-                      <span class="led accent"></span>
-                      <span>Pinned Projects</span>
-                      <span class="tag mono" id="ovPinnedProjectsCount">0 pinned</span>
-                    </div>
-                    <div class="fw-head-right">
-                      <button class="mini-btn" id="ovOpenProjectsTabBtn" type="button">All Projects →</button>
-                      <button class="fw-min-btn" type="button" data-min-target="overview-pinned-projects" aria-expanded="true" aria-label="Minimize Pinned Projects" title="Minimize / Expand">&minus;</button>
-                    </div>
-                  </div>
-                  <div class="fw-ov-pins-grid" id="overviewPinnedProjectsGrid"></div>
+                <div class="fw-head-right" style="justify-content:flex-end;margin-bottom:8px;">
+                  <button class="mini-btn" id="ovOpenProjectsTabBtn" type="button">All Projects &rarr;</button>
                 </div>
+                <div class="fw-ov-pins-grid" id="overviewPinnedProjectsGrid"></div>
               </div>
             </details>
 
@@ -17556,8 +17546,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <strong id="localLlmTitle">Local LLM</strong>
                 <span class="tag mono warn" id="localLlmStatus" role="status">Unknown</span>
               </div>
-              <button class="keycap-btn is-accent" id="localLlmToggle" type="button" disabled>Start</button>
+              <button class="keycap-btn is-accent" id="localLlmToggle" aria-describedby="localLlmExternalHelp" type="button" disabled>Start</button>
             </div>
+            <p class="section-sub local-llm-message" id="localLlmExternalHelp" hidden></p>
             <p class="mono local-llm-message" id="localLlmSummary" hidden></p>
             <details>
               <summary>Configuration</summary>
@@ -41109,6 +41100,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const card = $("localLlmControl");
     const badge = $("localLlmStatus");
     const toggle = $("localLlmToggle");
+    const externalHelp = $("localLlmExternalHelp");
     const summary = $("localLlmSummary");
     const feedback = $("localLlmFeedback");
     const form = $("localLlmForm");
@@ -41137,6 +41129,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       toggle.textContent = managed || external ? "Stop" : "Start";
       toggle.disabled = busy || !bearer || (!managed && state !== "stopped");
       toggle.title = external ? "Started outside Orbis. Stop it in the app that started it." : "";
+      externalHelp.textContent = toggle.title;
+      externalHelp.hidden = !external;
       save.disabled = busy || !bearer || managed;
       const details = [];
       if (snapshot?.model_name) details.push(snapshot.model_name);
@@ -41158,9 +41152,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
-    async function request(path, options) {
+    async function request(path, options, retryBusy = true) {
       const response = await fetch("/api/local-llm/" + path, { ...buildAuxFetchInit(), ...options });
       const data = await response.json().catch(() => ({}));
+      if (retryBusy && response.status === 503 && (data.error?.code ?? data.error) === "local_llm_busy") {
+        await new Promise(resolve => setTimeout(resolve, 400));
+        return request(path, options, false);
+      }
       if (!response.ok) throw new Error(data.message || "Local LLM request failed (HTTP " + response.status + ").");
       if (path === "status") bearer = response.headers.get("X-Orbis-Local-LLM-Bearer");
       return data;
@@ -52421,13 +52419,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function renderOverviewPinned() {
     const grid = byId("overviewPinnedProjectsGrid");
     const count = byId("ovPinnedProjectsCount");
-    const mirrorPill = byId("fwProjPinnedMirrorPill");
     if (!grid) return;
     const pinned = projects
       .filter((p) => !p.archived && p.pinnedOverview)
       .sort((a, b) => (a.priority || 9) - (b.priority || 9));
     if (count) count.textContent = pinned.length + " pinned";
-    if (mirrorPill) mirrorPill.textContent = pinned.length + " pinned";
     if (!pinned.length) {
       grid.innerHTML = '<div class="live-empty-note" style="grid-column:1/-1;">No projects pinned to Quick-Jump yet. Open <strong>Projects Directory</strong> below and click <strong>Overview</strong> on any project.</div>';
       return;
@@ -69344,6 +69340,15 @@ details.new-advanced-menu > summary:hover {
     box-shadow: 0 1px 4px rgba(0,0,0,0.45);
   }
 }
+@media (max-width: 640px) {
+  /* Scroll the tools with Projects so the hint and header stay clear. */
+  body:has(#tab-quotas.is-active) .fw-mobile-corner-tools {
+    position: absolute;
+  }
+  #tab-quotas {
+    padding-top: 50px;
+  }
+}
 @media (min-width: 1024px) {
   .fw-mobile-corner-tools {
     display: none !important;
@@ -80016,7 +80021,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
   function syncMirrorPills() {
     var pairs = [
       ["fwProjectsAllCount", "fwProjDirectoryCountPill", "Browse"],
-      ["ovPinnedProjectsCount", "fwProjPinnedMirrorPill", "0 pinned"],
       ["regressionReceiptsSummaryTag", "fwProjRegMirrorPill", "Receipts"],
       ["liveSwimlaneEtaPill", "fwProjEtaMirrorPill", "ETAs"],
       ["proGuidePill", "fwMonGuideMirrorPill", "LIVE"],
