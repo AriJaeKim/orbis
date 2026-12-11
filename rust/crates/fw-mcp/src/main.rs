@@ -32,6 +32,7 @@ fn print_help() {
            --server-name NAME     Name advertised in initialize (fw or deprecated cuw; default: fw)\n\
            --max-line-bytes N     Maximum bytes per JSON-RPC input line (default: {DEFAULT_MAX_LINE_BYTES})\n\
            --max-output-bytes N   Maximum bytes per JSON-RPC output line (default: 4194304)\n\
+           --defer-tools          Discover additional tools with tool_search (opt-in)\n\
            --compact-default      Default tools to compact answers (also {COMPACT_ENV}=1)\n\
            --max-tool-text-bytes N  Cap one tool answer; a cut answer ends in [truncated] (default: {DEFAULT_MAX_TOOL_TEXT_BYTES})\n\
            --keep-delivery-receipts  Keep collab delivery receipt lines (default: stripped)\n\
@@ -52,6 +53,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     let mut server_name = DEFAULT_SERVER_NAME.to_owned();
     let mut max_line_bytes = DEFAULT_MAX_LINE_BYTES;
     let mut max_output_bytes = fw_mcp::strict_json::MAX_OUTPUT_FRAME_BYTES;
+    let mut tool_exposure = false;
     let mut compact = CompactOptions {
         compact_default: env_flag_on(env::var(COMPACT_ENV).ok().as_deref()),
         ..CompactOptions::default()
@@ -130,6 +132,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
                     return Err("--max-output-bytes must be at least 256".to_owned());
                 }
             }
+            "--defer-tools" => tool_exposure = true,
             "--compact-default" => compact.compact_default = true,
             "--keep-delivery-receipts" => compact.strip_delivery_receipts = false,
             "--omit-empty-metadata" => compact.omit_empty_metadata = true,
@@ -206,6 +209,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     cfg.max_line_bytes = max_line_bytes;
     cfg.max_output_bytes = max_output_bytes;
     cfg.compact = compact;
+    cfg.tool_exposure = tool_exposure;
     Ok(Some(cfg))
 }
 

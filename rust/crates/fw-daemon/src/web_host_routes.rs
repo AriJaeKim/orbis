@@ -63,7 +63,7 @@ use crate::{
         read as storage_read, regular, regular_exists_no_follow, verify_dir_no_reparse,
         verify_file_no_reparse, verify_parent_no_reparse,
     },
-    threads::{MAX_MESSAGE_CONTENT_BYTES, NewMessage, StoreError, ThreadRecord, ThreadStore, validate_model},
+    threads::{MAX_MESSAGE_CONTENT_BYTES, NewMessage, StoreError, ThreadMessage, ThreadRecord, ThreadStore, validate_model},
     toggles::{ToggleState, ToggleStore},
 };
 use chrono::{DateTime, Utc};
@@ -4935,6 +4935,49 @@ struct WebUiIndexCacheState {
     misses: u64,
 }
 
+const MAX_HELD_PROMPTS: usize = 256;
+
+#[derive(Debug, Clone)]
+pub(crate) struct HeldPrompt {
+    candidate: crate::usage_limit_recovery::LimitRecoveryCandidate,
+    provider: String,
+    model: String,
+    project: Option<String>,
+    effort: Option<String>,
+    delegate_mode: Option<&'static str>,
+    max_agents: Option<String>,
+}
+
+impl HeldPrompt {
+    fn matches_thread(&self, thread: &ThreadRecord) -> bool {
+        !thread.archived
+            && thread.messages.last().map(|message| &message.id) == self.candidate.latest_run_id.as_ref()
+            && thread.provider == self.provider
+            && thread.model == self.model
+            && thread.project_id == self.project
+    }
+
+    pub(crate) fn resume(
+        self,
+        snap: &Snapshot<'_>,
+        config: &WebHostConfig,
+        now: DateTime<Utc>,
+    ) {
+        let body = json!({
+            "prompt": crate::usage_limit_recovery::RESUME_TEXT,
+            "thread_id": self.candidate.id,
+            "record_in_thread": true,
+            "effort": self.effort,
+            "delegate_mode": self.delegate_mode,
+            "max_agents": self.max_agents,
+        });
+        let _ = respond_api_prompt_inner(
+            None, body.to_string().as_bytes(), snap, Some(config), None, None, None, None,
+            now, Some(&self),
+        );
+    }
+}
+
 /// Configuration and injectable backends for the Stage-1 web host routes.
 #[derive(Clone)]
 pub struct WebHostConfig {
@@ -4952,6 +4995,7 @@ pub struct WebHostConfig {
     pub prompt_trace_store: Arc<PromptTraceStore>,
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, Arc<AtomicU8>>>>,
+    held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
@@ -5041,6 +5085,36 @@ impl WebHostConfig {
         Some(ActiveThreadPrompt { config: self, id, signal, previous })
     }
 
+    pub(crate) fn with_usage_limit_recovery(mut self) -> Self {
+        self.held_prompts = Some(Arc::default());
+        self
+    }
+
+    pub(crate) fn take_due_prompt(&self, status: &Value, now: DateTime<Utc>) -> Option<HeldPrompt> {
+        use crate::usage_limit_recovery::{LimitRecoveryCommand, limit_recovery_command};
+
+        let mut held = self.held_prompts.as_ref()?.lock().ok()?;
+        let (id, _) = held.iter().find(|(id, prompt)| {
+            !self.is_thread_prompt_active(id)
+                && matches!(
+                    limit_recovery_command(&prompt.candidate, true, now.timestamp_millis(), false),
+                    Some(LimitRecoveryCommand::Resume { .. })
+                )
+                && crate::dispatch_eval::exhausted_reset_ms(status, &prompt.provider, now).is_none()
+        })?;
+        let id = id.clone();
+        held.remove(&id)
+    }
+
+    pub(crate) fn restore_held_prompt(&self, prompt: HeldPrompt) {
+        if let Some(held) = &self.held_prompts
+            && let Ok(mut held) = held.lock()
+            && held.len() < MAX_HELD_PROMPTS
+        {
+            held.entry(prompt.candidate.id.clone()).or_insert(prompt);
+        }
+    }
+
     fn is_thread_prompt_active(&self, id: &str) -> bool {
         self.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5088,6 +5162,7 @@ impl WebHostConfig {
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
+            held_prompts: None,
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,
@@ -8034,23 +8109,22 @@ fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
 }
 
 fn append_thread_prompt_message(
-    store: &Mutex<ThreadStore>,
+    threads: &ThreadStore,
     id: &str,
     role: &str,
     content: &str,
     now: DateTime<Utc>,
-) -> Result<bool, StoreError> {
+) -> Result<ThreadMessage, StoreError> {
     let bounded = truncate_utf8_bytes(content, MAX_MESSAGE_CONTENT_BYTES);
     let partial = bounded.len() != content.len();
-    let threads = store.lock().map_err(|_| io::Error::other("thread store lock poisoned"))?;
-    threads.append_message(id, NewMessage {
+    let (message, _) = threads.append_message(id, NewMessage {
         id: None,
         role: role.to_owned(),
         content: bounded.to_owned(),
         finish_reason: None,
         partial,
     }, now)?;
-    Ok(partial)
+    Ok(message)
 }
 
 /// Handle `POST /api/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
@@ -8067,6 +8141,25 @@ pub fn respond_api_prompt_with_all_stores(
     ad_hoc_store: Option<&crate::ad_hoc::AdHocStore>,
     feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
     now: DateTime<Utc>,
+) -> Response {
+    respond_api_prompt_inner(
+        query, body, snap, config, auto_policy, provider_eval, ad_hoc_store, feature_requests,
+        now, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn respond_api_prompt_inner(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    config: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    ad_hoc_store: Option<&crate::ad_hoc::AdHocStore>,
+    feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
+    now: DateTime<Utc>,
+    recovery: Option<&HeldPrompt>,
 ) -> Response {
     if query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
@@ -8288,6 +8381,11 @@ pub fn respond_api_prompt_with_all_stores(
         };
         if thread.archived {
             return error(409, "thread_archived");
+        }
+        if let Some(recovery) = recovery
+            && !recovery.matches_thread(&thread)
+        {
+            return error(409, "recovery_superseded");
         }
         req.history = Some(recent_thread_history(&thread));
         req.provider = Some(thread.provider);
@@ -8677,10 +8775,28 @@ pub fn respond_api_prompt_with_all_stores(
         prompt_id: prompt_id.clone(),
     };
 
-    if let Some((store, id)) = recording
-        && append_thread_prompt_message(store, id, "user", &raw_prompt, now).is_err()
+    let user_message = match recording {
+        Some((store, id)) => {
+            let Ok(store) = store.lock() else {
+                return error(503, "threads_unavailable");
+            };
+            if let Some(recovery) = recovery
+                && !store.get_thread(id).is_ok_and(|thread| recovery.matches_thread(&thread))
+            {
+                return error(409, "recovery_superseded");
+            }
+            match append_thread_prompt_message(&store, id, "user", &raw_prompt, now) {
+                Ok(message) => Some(message),
+                Err(_) => return error(500, "thread_user_message_save_failed"),
+            }
+        }
+        None => None,
+    };
+    if recovery.is_none() && user_message.is_some()
+        && let Some((id, held)) = thread_id.as_ref().zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
+        && let Ok(mut held) = held.lock()
     {
-        return error(500, "thread_user_message_save_failed");
+        held.remove(id);
     }
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     let started = Instant::now();
@@ -8753,10 +8869,15 @@ pub fn respond_api_prompt_with_all_stores(
                 cfg.prompt_wake_inbox.mark_applied_to_prompt(&applied_wakes);
             }
             let thread_reply_truncated = match recording {
-                Some((store, id)) => match append_thread_prompt_message(store, id, "assistant", &out.reply, Utc::now()) {
-                    Ok(partial) => partial,
-                    Err(_) => return error(500, "thread_reply_save_failed"),
-                },
+                Some((store, id)) => {
+                    let Ok(store) = store.lock() else {
+                        return error(500, "thread_reply_save_failed");
+                    };
+                    match append_thread_prompt_message(&store, id, "assistant", &out.reply, Utc::now()) {
+                        Ok(message) => message.partial,
+                        Err(_) => return error(500, "thread_reply_save_failed"),
+                    }
+                }
                 None => false,
             };
             let latency_ms = out
@@ -8846,7 +8967,60 @@ pub fn respond_api_prompt_with_all_stores(
         }
         Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
         Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
-        Err(PromptError::QuotaExhausted(_)) => error(503, "quota_exhausted"),
+        Err(PromptError::QuotaExhausted(_)) => {
+            use crate::usage_limit_recovery::{
+                LimitRecoveryCandidate, LimitRecoveryCommand, LimitRecoveryState,
+                USAGE_LIMIT_ERROR_CLASS, limit_recovery_command,
+            };
+
+            let failed_at = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            if recovery.is_none()
+                && let Some(cfg) = config.filter(|cfg| cfg.held_prompts.is_some())
+                && let Some((_, id)) = recording
+                && let Some(message) = user_message
+                && let Some(model) = resolved.model
+                && let Some(reset_at_ms) = crate::dispatch_eval::exhausted_reset_ms(
+                    snap.status, &resolved.provider, failed_at,
+                )
+            {
+                let failed_ms = failed_at.timestamp_millis();
+                let mut candidate = LimitRecoveryCandidate {
+                    id: id.to_owned(),
+                    status: "failed".into(),
+                    last_error_class: Some(USAGE_LIMIT_ERROR_CLASS.into()),
+                    usage_limit_reset_at_ms: Some(reset_at_ms),
+                    latest_run_id: Some(message.id),
+                    latest_run_completed_at_ms: Some(failed_ms),
+                    updated_at_ms: failed_ms,
+                    archived: false,
+                    settled_override: None,
+                    has_pending_runtime_request: false,
+                    limit_recovery: None,
+                    snoozed_until_ms: None,
+                };
+                if let Some(LimitRecoveryCommand::Arm { limit_recovery, .. }) =
+                    limit_recovery_command(&candidate, true, failed_ms, false)
+                {
+                    candidate.limit_recovery = Some(LimitRecoveryState {
+                        run_id: limit_recovery.run_id,
+                        reset_at_ms: limit_recovery.reset_at_ms,
+                        auto_resume: limit_recovery.auto_resume,
+                        snooze: limit_recovery.snooze,
+                        request_id: None,
+                    });
+                    cfg.restore_held_prompt(HeldPrompt {
+                        candidate,
+                        provider: resolved.provider,
+                        model,
+                        project: resolved.project,
+                        effort: resolved.effort,
+                        delegate_mode,
+                        max_agents,
+                    });
+                }
+            }
+            error(503, "quota_exhausted")
+        }
         Err(PromptError::Busy(msg)) => {
             let safe_msg = if msg == LOCAL_PROVIDER_BUSY_MESSAGE {
                 LOCAL_PROVIDER_BUSY_MESSAGE
@@ -9851,6 +10025,80 @@ mod tests {
     }
 
     #[test]
+    fn usage_limit_tick_resumes_recorded_prompt_once_after_reset() {
+        struct QuotaExecutor(Mutex<Vec<ResolvedPromptRequest>>);
+
+        impl PromptExecutor for QuotaExecutor {
+            fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                self.0.lock().unwrap().push(request.clone());
+                Err(PromptError::QuotaExhausted("quota".into()))
+            }
+        }
+
+        let root = temp_dir("quota-prompt-tick");
+        let sessions = crate::runner::SessionService::without_runner(ThreadStore::open(&root).unwrap());
+        let now = fixed_now();
+        for id in ["limited", "expired", "superseded"] {
+            sessions.thread_store().lock().unwrap().create_thread(crate::threads::NewThread {
+                id: Some(id.into()),
+                title: id.into(),
+                provider: "claude".into(),
+                model: "claude-sonnet-4-5".into(),
+                project_id: None,
+            }, now).unwrap();
+        }
+        let executor = Arc::new(QuotaExecutor(Mutex::new(Vec::new())));
+        let web = WebHostConfig::new()
+            .with_usage_limit_recovery()
+            .with_prompt_threads(sessions.thread_store())
+            .with_prompt_executor(executor.clone());
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let server = crate::http::LoopbackServer::bind(0, None).unwrap().with_web_host(web.clone());
+        let reset = now + chrono::Duration::minutes(2);
+        let status_at = |reset: DateTime<Utc>| json!({"meters": {"claude": {
+            "ok": true,
+            "as_of": now.timestamp(),
+            "five_hour": {"pct": 100, "resets_at_epoch": reset.timestamp()},
+        }}});
+        let status = status_at(reset);
+        let expired = status_at(now - chrono::Duration::seconds(1));
+        let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
+        let snap = Snapshot { status: &status, providers: &providers };
+        for (id, status) in [("limited", &status), ("expired", &expired), ("superseded", &status)] {
+            let body = json!({"prompt":"original task","thread_id":id,"record_in_thread":true});
+            let request = http_post("/api/prompt", body.to_string().as_bytes(),
+                "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n");
+            let response = route_with_web_host(
+                &request, &Snapshot { status, providers: &providers }, &web, Some(&token), now,
+            );
+            assert_eq!(response.status, 503);
+            assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"], "quota_exhausted");
+        }
+        append_thread_prompt_message(
+            &sessions.thread_store().lock().unwrap(), "superseded", "user", "new turn", now,
+        ).unwrap();
+        assert!(web.take_due_prompt(&status, now).is_none());
+        for _ in 0..3 {
+            server.tick_usage_limit_recovery(&snap, &sessions, reset);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while executor.0.lock().unwrap().len() < 4 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let calls = executor.0.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[3].prompt.contains(crate::usage_limit_recovery::RESUME_TEXT));
+        assert_eq!(calls[3].history[0].content, "original task");
+        drop(calls);
+        assert!(web.take_due_prompt(&status, reset).is_none());
+        let limited = sessions.get_thread("limited").unwrap();
+        assert_eq!(limited.messages.len(), 2);
+        assert_eq!(limited.messages[1].content, crate::usage_limit_recovery::RESUME_TEXT);
+        assert_eq!(sessions.get_thread("expired").unwrap().messages.len(), 1);
+        assert_eq!(sessions.get_thread("superseded").unwrap().messages.len(), 2);
+    }
+
+    #[test]
     fn thread_interrupt_is_authenticated_and_scoped_to_the_active_prompt() {
         struct BlockingExecutor {
             started: std::sync::mpsc::Sender<()>,
@@ -9884,7 +10132,7 @@ mod tests {
             model: "claude-sonnet-4-5".into(),
             project_id: None,
         }, fixed_now()).unwrap();
-        append_thread_prompt_message(&store, "thread-1", "user", "earlier message", fixed_now()).unwrap();
+        append_thread_prompt_message(&store.lock().unwrap(), "thread-1", "user", "earlier message", fixed_now()).unwrap();
         let config = WebHostConfig::new()
             .with_prompt_threads(Arc::clone(&store))
             .with_prompt_executor(Arc::new(BlockingExecutor {
