@@ -3,7 +3,9 @@
 //! Provider probes accept explicit inputs. The normalized output carries no paths,
 //! account identifiers, credentials, or provider error bodies.
 
+pub mod antigravity_usage_limits;
 mod byok;
+pub mod claude_usage_limits;
 mod compact;
 mod io;
 mod ledger;
