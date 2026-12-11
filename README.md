@@ -66,7 +66,19 @@ Install the Tauri desktop package for your platform, or build the app from its s
 
 ## Quick setup (5 minutes)
 
-Download a platform archive and verify its checksum, or build the binaries from the repository root.
+Install the latest checksum-verified prebuilt binaries for your platform:
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1 | iex
+```
+
+**macOS (Apple Silicon) / Linux (x86_64):**
+```sh
+curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh
+```
+
+Or build the binaries from the repository root:
 
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml --workspace
