@@ -223,7 +223,7 @@ pub fn line_hash(line: &str) -> String {
     digest[..HASH_HEX_CHARS].to_owned()
 }
 
-/// Session dedup. `prev` is the session's saved `inject` state (`{"h": [hash..], "at": t}`).
+/// Session dedup. `prev` is the session's saved `inject` state (`{"h": [hash..], "at": t, "block": digest}`).
 ///
 /// Returns the lines to inject now and, when anything is injected, the new state to save
 /// (the hashes of the full current line set). Within `ttl_s` of the last injection a line whose
@@ -234,18 +234,40 @@ pub fn dedup(
     now: f64,
     ttl_s: f64,
 ) -> (Vec<String>, Option<Value>) {
-    let hashes: Vec<String> = lines.iter().map(|l| line_hash(l)).collect();
+    // Length framing distinguishes a single multi-line advisory from multiple lines.
+    // Empty output is the hook protocol's skip marker. Never refresh the TTL on a hit.
+    let mut digest = Sha256::new();
+    for line in lines {
+        digest.update((line.len() as u64).to_be_bytes());
+        digest.update(line.as_bytes());
+    }
+    let block = format!("{:x}", digest.finalize());
     let prev_hashes = prev.and_then(|p| {
         let obj = p.as_object()?;
         let at = obj.get("at").and_then(finite_number)?;
-        if at > now || now - at >= ttl_s {
+        if !now.is_finite() || !ttl_s.is_finite() || at > now || now - at >= ttl_s {
             return None;
         }
         let list = obj.get("h")?.as_array()?;
-        Some(list.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        let prior = obj.get("block")?.as_str()?;
+        if prior.len() != 64
+            || !prior.bytes().all(|b| b.is_ascii_hexdigit())
+            || list.len() > MAX_STATE_HASHES
+        {
+            return None;
+        }
+        let seen = list.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+        Some((prior, seen))
     });
+    if prev_hashes
+        .as_ref()
+        .is_some_and(|(prior, _)| *prior == block)
+    {
+        return (Vec::new(), None);
+    }
+    let hashes: Vec<String> = lines.iter().map(|l| line_hash(l)).collect();
     let emit: Vec<String> = match prev_hashes {
-        Some(seen) => lines
+        Some((_, seen)) => lines
             .iter()
             .zip(&hashes)
             .filter(|(_, h)| !seen.contains(&h.as_str()))
@@ -257,7 +279,7 @@ pub fn dedup(
         return (emit, None);
     }
     let keep = hashes.len().saturating_sub(MAX_STATE_HASHES);
-    let state = json!({ "h": hashes[keep..], "at": now });
+    let state = json!({ "h": hashes[keep..], "at": now, "block": block });
     (emit, Some(state))
 }
 
@@ -301,6 +323,23 @@ mod tests {
     #[test]
     fn compact_line_collapses_whitespace() {
         assert_eq!(compact_line("  a \t b\u{3000}c  "), "a b c");
+    }
+
+    #[test]
+    fn block_hit_survives_line_eviction_and_refresh_replays_everything() {
+        let lines: Vec<_> = (0..MAX_STATE_HASHES + 1)
+            .map(|i| format!("alert {i}"))
+            .collect();
+        let (first, state) = dedup(&lines, None, 10., 60.);
+        assert_eq!(first, lines);
+        let saved = state.unwrap();
+        assert_eq!(dedup(&lines, Some(&saved), 11., 60.), (vec![], None));
+        assert_eq!(dedup(&lines, None, 11., 60.).0, lines);
+        assert_eq!(dedup(&lines, Some(&saved), 11., 0.).0, lines);
+        assert_eq!(dedup(&lines, Some(&saved), 70., 60.).0, lines);
+        let mut changed = lines.clone();
+        changed[0] = "replacement".into();
+        assert_eq!(dedup(&changed, Some(&saved), 11., 60.).0, ["replacement"]);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use fw_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -1203,6 +1204,14 @@ pub trait ChatTransport: Send + Sync {
         false
     }
 
+    /// Opt in only for a stateful adapter implementing the v1 prefix protocol.
+    /// Return the digest actually retained for this opaque window (empty after
+    /// eviction/compaction). None preserves ordinary stateless Chat Completions.
+    /// The adapter must atomically check the base before expanding any patch.
+    fn prefix_receipt(&self, _window: &str) -> Option<String> {
+        None
+    }
+
     fn post_chat_completions(
         &self,
         request: &ChatTransportRequest,
@@ -2104,6 +2113,10 @@ impl ChatMessage {
 pub struct NativeChatRequest {
     pub target: NativeProviderTarget,
     pub messages: Vec<ChatMessage>,
+    /// Stable thread identity including its reset/compaction generation.
+    pub prompt_window: Option<String>,
+    /// Ordered OpenAI-compatible tool declarations.
+    pub tools: Vec<Value>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
     pub enable_thinking: Option<bool>,
@@ -2130,6 +2143,8 @@ impl NativeChatRequest {
         Self {
             target,
             messages,
+            prompt_window: None,
+            tools: Vec::new(),
             temperature: None,
             max_tokens: None,
             enable_thinking: None,
@@ -2265,9 +2280,50 @@ impl fmt::Debug for NativeChatResponse {
     }
 }
 
+// Keep only bounded fingerprints, never prompt text or tool arguments.
+#[derive(Clone)]
+struct PrefixSnapshot {
+    digest: String,
+    system: Vec<[u8; 32]>,
+    tools: Vec<[u8; 32]>,
+}
+
+fn fingerprint(value: &Value) -> [u8; 32] {
+    // Hash the bytes in wire order, including object key order.
+    Sha256::digest(value.to_string()).into()
+}
+
+// A patch describes the new sequence in order. [start,count] copies a run from
+// the immutable base, objects are literal replacements/additions. Omitted old
+// positions disappear. null keeps the entire sequence and [] clears it.
+fn positional_patch(old: &[[u8; 32]], new: &[[u8; 32]], values: &[Value]) -> Value {
+    if old == new {
+        return Value::Null;
+    }
+    let positions: BTreeMap<_, _> = old.iter().enumerate().map(|(i, h)| (h, i)).collect();
+    let mut edits = Vec::new();
+    let mut i = 0;
+    while i < new.len() {
+        if let Some(&start) = positions.get(&new[i]) {
+            let count = old[start..]
+                .iter()
+                .zip(&new[i..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            edits.push(json!([start, count]));
+            i += count;
+        } else {
+            edits.push(values[i].clone());
+            i += 1;
+        }
+    }
+    Value::Array(edits)
+}
+
 /// Direct native OpenAI-compatible chat-completions runner.
 pub struct NativeHarnessRunner {
     transport: Arc<dyn ChatTransport>,
+    prefixes: std::sync::Mutex<BTreeMap<String, PrefixSnapshot>>,
     secrets: Arc<dyn SecretProvider>,
     allowed_origins: Vec<String>,
     request_timeout: Duration,
@@ -2287,6 +2343,7 @@ impl NativeHarnessRunner {
     pub fn new(transport: Arc<dyn ChatTransport>, secrets: Arc<dyn SecretProvider>) -> Self {
         Self {
             transport,
+            prefixes: std::sync::Mutex::default(),
             secrets,
             allowed_origins: Vec::new(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -2329,6 +2386,64 @@ impl NativeHarnessRunner {
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
+    }
+
+    // Full frames keep ordinary messages/tools plus a receipt descriptor.
+    // Delta frames carry only the dynamic tail and the two positional patches.
+    fn prepare_prefix(
+        &self,
+        request: &NativeChatRequest,
+        payload: &mut Value,
+    ) -> Option<(String, PrefixSnapshot)> {
+        let id = request
+            .prompt_window
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())?;
+        let window = format!(
+            "{:x}",
+            Sha256::digest(
+                json!([id, request.target.base_url(), request.target.model()]).to_string()
+            )
+        );
+        let receipt = self.transport.prefix_receipt(&window)?;
+        let count = request
+            .messages
+            .iter()
+            .take_while(|m| m.role == ChatRole::System)
+            .count();
+        // Bound metadata independently of the byte budget (many tiny messages).
+        if count + request.tools.len() > 1024 {
+            return None;
+        }
+        let messages = payload["messages"].as_array()?;
+        let system: Vec<_> = messages[..count].iter().map(fingerprint).collect();
+        let tools: Vec<_> = request.tools.iter().map(fingerprint).collect();
+        let mut hash = Sha256::new();
+        hash.update(b"v1");
+        hash.update(window.as_bytes());
+        hash.update((count as u64).to_be_bytes());
+        for h in system.iter().chain(&tools) {
+            hash.update(h);
+        }
+        let digest = format!("v1:{:x}", hash.finalize());
+        let mut frame = json!({"window":window, "digest":digest});
+        let previous = self.prefixes.lock().ok()?.get(&window).cloned();
+        if let Some(old) = previous.filter(|s| s.digest == receipt) {
+            frame["base"] = json!(receipt);
+            frame["system"] = positional_patch(&old.system, &system, &messages[..count]);
+            frame["tools"] = positional_patch(&old.tools, &tools, &request.tools);
+            payload["messages"].as_array_mut()?.drain(..count);
+            payload.as_object_mut()?.remove("tools");
+        }
+        payload["fw_prefix"] = frame;
+        Some((
+            window,
+            PrefixSnapshot {
+                digest,
+                system,
+                tools,
+            },
+        ))
     }
 
     /// Execute one non-streaming `/v1/chat/completions` call against `request.target`.
@@ -2375,7 +2490,8 @@ impl NativeHarnessRunner {
             }
         };
 
-        let payload = build_chat_completions_payload(request)?;
+        let mut payload = build_chat_completions_payload(request)?;
+        let pending = self.prepare_prefix(request, &mut payload);
         let body_json = serde_json::to_vec(&payload).map_err(|e| {
             NativeHarnessError::InvalidConfig(format!("failed to serialize request payload: {e}"))
         })?;
@@ -2413,8 +2529,18 @@ impl NativeHarnessRunner {
             });
         }
 
-        parse_chat_completions_response(&resp.body, request.target.model(), is_openrouter)
-            .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))
+        let response =
+            parse_chat_completions_response(&resp.body, request.target.model(), is_openrouter)
+                .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
+        if let Some((key, snapshot)) = pending
+            && let Ok(mut cache) = self.prefixes.lock()
+        {
+            if cache.len() >= 64 && !cache.contains_key(&key) {
+                cache.pop_first();
+            }
+            cache.insert(key, snapshot);
+        }
+        Ok(response)
     }
 }
 
@@ -2427,6 +2553,14 @@ pub(crate) fn validate_chat_request(request: &NativeChatRequest) -> Result<(), N
         ));
     }
     let mut total_bytes = 0usize;
+    for tool in &request.tools {
+        if !tool.is_object() {
+            return Err(NativeHarnessError::InvalidConfig(
+                "tool declaration must be an object".into(),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(tool.to_string().len());
+    }
     for msg in &request.messages {
         if msg.content.bytes().any(|b| b == 0) {
             return Err(NativeHarnessError::InvalidConfig(
@@ -2473,6 +2607,9 @@ pub fn build_chat_completions_payload(
             NativeHarnessError::InvalidConfig(format!("failed to encode messages: {e}"))
         })?,
     );
+    if !request.tools.is_empty() {
+        obj.insert("tools".into(), Value::Array(request.tools.clone()));
+    }
     if let Some(temperature) = request.temperature {
         let num = serde_json::Number::from_f64(temperature).ok_or_else(|| {
             NativeHarnessError::InvalidConfig("temperature must be a finite JSON number".into())
@@ -2516,7 +2653,11 @@ pub fn build_chat_completions_payload_with_context_clamp(
 ) -> Result<Value, NativeHarnessError> {
     let mut payload = build_chat_completions_payload(request)?;
     if let Some(requested) = request.max_tokens {
-        let estimated_input = estimate_chat_messages_tokens(&request.messages);
+        let tool_cost = payload
+            .get("tools")
+            .map_or(0, |tools| (tools.to_string().len() as u64).div_ceil(4));
+        let estimated_input =
+            estimate_chat_messages_tokens(&request.messages).saturating_add(tool_cost);
         let clamped = crate::context_policy::clamp_max_output_tokens(
             policy,
             requested,
@@ -3042,6 +3183,139 @@ mod tests {
             received
         });
         (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[test]
+    fn positional_edits_reconstruct_order_and_duplicate_sections_byte_for_byte() {
+        let sections = |names: &str| {
+            names
+                .chars()
+                .map(|c| json!({"role":"system","content":c}))
+                .collect::<Vec<_>>()
+        };
+        let hashes = |items: &[Value]| items.iter().map(fingerprint).collect::<Vec<_>>();
+        for before in ["", "a", "aba", "abcd"] {
+            let old = sections(before);
+            for after in ["", "a", "aba", "abcd", "dcba", "abxcyd", "aaab"] {
+                let new = sections(after);
+                let patch = positional_patch(&hashes(&old), &hashes(&new), &new);
+                let mut restored = Vec::new();
+                if let Some(edits) = patch.as_array() {
+                    for edit in edits {
+                        if edit.is_array() {
+                            let start = edit[0].as_u64().unwrap() as usize;
+                            let count = edit[1].as_u64().unwrap() as usize;
+                            restored.extend_from_slice(&old[start..start + count]);
+                        } else {
+                            restored.push(edit.clone());
+                        }
+                    }
+                } else {
+                    restored.clone_from(&old);
+                }
+                assert_eq!(
+                    serde_json::to_vec(&restored).unwrap(),
+                    serde_json::to_vec(&new).unwrap()
+                );
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PrefixAdapter {
+        receipt: Mutex<Option<String>>,
+        sent: Mutex<Value>,
+    }
+
+    impl ChatTransport for PrefixAdapter {
+        fn prefix_receipt(&self, _: &str) -> Option<String> {
+            self.receipt.lock().unwrap().clone()
+        }
+
+        fn post_chat_completions(
+            &self,
+            request: &ChatTransportRequest,
+        ) -> Result<ChatTransportResponse, NativeHarnessError> {
+            let body: Value = serde_json::from_slice(&request.body_json).unwrap();
+            if let Some(hash) = body["fw_prefix"]["digest"].as_str() {
+                *self.receipt.lock().unwrap() = Some(hash.to_owned());
+            }
+            *self.sent.lock().unwrap() = body;
+            Ok(ChatTransportResponse {
+                status: 200,
+                body: json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]})
+                    .to_string()
+                    .into_bytes(),
+            })
+        }
+    }
+
+    #[test]
+    fn threaded_prefix_requires_ack_and_replays_after_compaction_or_reset() {
+        let adapter = Arc::new(PrefixAdapter::default());
+        let runner = NativeHarnessRunner::new(adapter.clone(), Arc::new(EnvSecretProvider));
+        let mut req = NativeChatRequest::new(
+            NativeProviderTarget::default(),
+            vec![
+                ChatMessage::system("stable"),
+                ChatMessage::system("policy"),
+                ChatMessage::user("question"),
+            ],
+        );
+        req.prompt_window = Some("thread-a".into());
+        req.tools = vec![json!({"name":"a"}), json!({"name":"b"})];
+        let send = |req: &NativeChatRequest| {
+            runner.complete(req).unwrap();
+            adapter.sent.lock().unwrap().clone()
+        };
+        let full = build_chat_completions_payload(&req).unwrap();
+        assert_eq!(send(&req), full);
+        *adapter.receipt.lock().unwrap() = Some(String::new());
+        let first = send(&req);
+        assert_eq!(first["messages"], full["messages"]);
+        assert_eq!(first["tools"], full["tools"]);
+        req.messages[2] = ChatMessage::user("next");
+        let second = send(&req);
+        assert_eq!(second["fw_prefix"]["base"], first["fw_prefix"]["digest"]);
+        assert_eq!(second["fw_prefix"]["system"], Value::Null);
+        assert_eq!(second["fw_prefix"]["tools"], Value::Null);
+        assert_eq!(
+            second["messages"],
+            json!([{"role":"user","content":"next"}])
+        );
+        assert!(second.get("tools").is_none());
+        req.tools.insert(1, json!({"name":"c"}));
+        assert_eq!(
+            send(&req)["fw_prefix"]["tools"],
+            json!([[0,1],{"name":"c"},[1,1]])
+        );
+        req.tools.remove(0);
+        assert_eq!(send(&req)["fw_prefix"]["tools"], json!([[1, 2]]));
+        req.tools[1]["description"] = json!("new");
+        req.messages[1] = ChatMessage::system("revised");
+        let edited = send(&req);
+        assert_eq!(
+            edited["fw_prefix"]["tools"],
+            json!([[0,1],{"name":"b","description":"new"}])
+        );
+        assert_eq!(
+            edited["fw_prefix"]["system"],
+            json!([[0,1],{"role":"system","content":"revised"}])
+        );
+        for receipt in ["", "v0:stale", "v1:wrong"] {
+            *adapter.receipt.lock().unwrap() = Some(receipt.into());
+            let replay = send(&req);
+            assert_eq!(replay["messages"], json!(req.messages));
+            assert_eq!(replay["tools"], json!(req.tools));
+            assert!(replay["fw_prefix"].get("base").is_none());
+        }
+        req.prompt_window = Some("thread-b".into());
+        assert_eq!(send(&req)["tools"], json!(req.tools));
+        req.tools.clear();
+        req.messages.drain(..2);
+        let cleared = send(&req);
+        assert_eq!(cleared["fw_prefix"]["tools"], json!([]));
+        assert_eq!(cleared["fw_prefix"]["system"], json!([]));
     }
 
     #[test]

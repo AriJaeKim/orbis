@@ -343,6 +343,7 @@ where
     let mut me: Map<String, Value>;
     let off: u64;
 
+    let first_look = existing_me.is_none();
     if let Some(prev) = existing_me {
         me = prev;
         let saved_off = me.get("off").and_then(strict_u64);
@@ -388,6 +389,9 @@ where
         out.extend_from_slice(&lines[start..]);
     } else {
         me = Map::new();
+        off = end_offset(&ev);
+    }
+    if first_look || (cfg.compact && cfg.dedup && cfg.dedup_ttl_s == 0.0) {
         if let Some(pl) = st.get("pace_line").and_then(Value::as_str) {
             if !pl.is_empty() {
                 let prefix = if stale { "last known (stale): " } else { "" };
@@ -406,7 +410,6 @@ where
                 }
             }
         }
-        off = end_offset(&ev);
     }
 
     let err = if !stale {
@@ -434,6 +437,10 @@ where
         me.insert("warned".to_owned(), json!(now));
     }
 
+    let refreshed = cfg.compact
+        && cfg.dedup
+        && cfg.dedup_ttl_s == 0.0
+        && me.remove(inject::STATE_KEY).is_some();
     let mut inject_state: Option<Value> = None;
     let emitted: Vec<String> = if cfg.compact {
         let lines = inject::compact_lines(&out);
@@ -454,7 +461,8 @@ where
     let prev_off_int = me.get("off").and_then(strict_u64);
     let prev_id = me.get("id").and_then(Value::as_str);
     let last_seen = number(me.get("seen"), Some(0.0));
-    let dirty = !out.is_empty()
+    let dirty = refreshed
+        || !out.is_empty()
         || prev_off_int != Some(off)
         || prev_id != Some(cur.as_str())
         || prev_err != err
@@ -514,7 +522,13 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
     };
     let event = py_str_or(data.get("hook_event_name"), "UserPromptSubmit");
     let sid = py_str_or(data.get("session_id"), "?");
-    let text = inject::cap_utf8(&compute_cfg(skill, &sid, cfg), cfg.max_bytes);
+    // SessionStart also fires after compaction, with the same session id.
+    // An anonymous event cannot establish continuity with a previous caller.
+    let mut effective = cfg.clone();
+    if event == "SessionStart" || sid == "?" || sid.trim().is_empty() {
+        effective.dedup_ttl_s = 0.0;
+    }
+    let text = inject::cap_utf8(&compute_cfg(skill, &sid, &effective), cfg.max_bytes);
     if !text.is_empty() && EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
         let mut inner = Map::new();
         inner.insert("hookEventName".to_owned(), Value::String(event));
