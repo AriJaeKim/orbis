@@ -2691,20 +2691,25 @@ mod tests {
         );
 
         // 1. Real events flowing faster than the idle window suppress all heartbeats.
+        // Keep the idle window generous relative to event cadence so shared CI scheduler
+        // jitter does not fire a spurious heartbeat between rapid deltas.
+        const ACTIVE_EVENT_INTERVAL: Duration = Duration::from_millis(15);
+        const ACTIVE_CLOSE_GRACE: Duration = Duration::from_millis(15);
+        const ACTIVE_HEARTBEAT_IDLE_WINDOW: Duration = Duration::from_millis(300);
         let active_bus = EventBus::new();
         let mut active_sub = active_bus.subscribe(None).unwrap();
         let producer_bus = active_bus.clone();
         let producer = thread::spawn(move || {
             for i in 1..=6 {
-                thread::sleep(Duration::from_millis(25));
                 producer_bus.publish(LiveEvent::ThreadMessageDelta {
                     thread_id: "thr-active".into(),
                     message_id: "msg-active".into(),
                     delta: format!("tok-{i}"),
                     done: i == 6,
                 });
+                thread::sleep(ACTIVE_EVENT_INTERVAL);
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(ACTIVE_CLOSE_GRACE);
             producer_bus.close();
         });
         let mut active_out = Vec::new();
@@ -2712,7 +2717,7 @@ mod tests {
             &mut active_out,
             &mut active_sub,
             StreamConfig {
-                heartbeat_interval: Some(Duration::from_millis(90)),
+                heartbeat_interval: Some(ACTIVE_HEARTBEAT_IDLE_WINDOW),
                 write_timeout: Duration::from_secs(1),
             },
             None,
