@@ -65,3 +65,26 @@ for (const value of [false, true]) {
     assert.equal(enabled, value);
 }
 assert.deepEqual(calls, ["browser reload", "reload", "server", "update", "settings", false, true]);
+
+const index = fs.readFileSync(path.join(__dirname, "../../web/index.html"), "utf8");
+const card = index.split('id="fwPhoneSettingsGroup"')[1].split('id="fwPhoneBubblesRow"')[0];
+assert.match(card, /<button[^>]*id="fwPhoneAndroidSettingsBtn"[^>]*>Open Android Settings<\/button>/);
+const android = eventTarget();
+const notices = [];
+const app = eventTarget({ showToast: message => notices.push(message) });
+const elements = {
+    fwPhoneSettingsGroup: { classList: { toggle() {} } },
+    fwPhoneAndroidSettingsBtn: android,
+};
+vm.runInNewContext(index.match(/<script id="fwPhoneSettings20261210">([\s\S]*?)<\/script>/)[1], {
+    window: app,
+    document: { getElementById: id => elements[id] },
+    setTimeout() {},
+});
+android.dispatch("click");
+assert.deepEqual(notices, ["Android Settings is available in the Android app only"]);
+app.FleetWatchPhone = window.FleetWatchPhone;
+app.dispatch("fleetwatchphoneready");
+android.dispatch("click");
+assert.equal(calls.at(-1), "settings");
+assert.equal(notices.length, 1);

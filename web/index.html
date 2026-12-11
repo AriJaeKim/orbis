@@ -17775,6 +17775,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <button class="mini-btn is-accent" id="fwPhoneUpdateApkBtn" type="button">Update APK</button>
             </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Android Settings</div>
+                <div class="setting-desc">Manage settings in the Orbis Android app.</div>
+              </div>
+              <button class="mini-btn" id="fwPhoneAndroidSettingsBtn" type="button">Open Android Settings</button>
+            </div>
             <div class="setting-row" id="fwPhoneBubblesRow">
               <div>
                 <div class="setting-name">Page Bubbles</div>
@@ -87388,6 +87395,10 @@ dialog[open] > .orbis-flow__drawer {
         try { window.open("https://github.com/AriJaeKim/orbis/releases/latest", "_blank", "noopener,noreferrer"); } catch (_) {}
         toast("Opening latest Orbis Android APK release");
       }
+    });
+    var androidBtn = document.getElementById("fwPhoneAndroidSettingsBtn");
+    if (androidBtn) androidBtn.addEventListener("click", function () {
+      if (!call("openPhoneSettings").ok) toast("Android Settings is available in the Android app only");
     });
     if (toggle) toggle.addEventListener("click", function () {
       syncBridgeState();

@@ -6651,10 +6651,10 @@ fn load_or_cache_web_ui_index(
     }
 
     let actual_len = raw.len() as u64;
-    // The configured legacy dashboard is maintained outside this repository.
-    // Mount the bundled controls in its General tab, before caching the response.
+    // Only legacy dashboards need the fallback controls in General.
     if cfg.ui_dir.is_none()
         && let Ok(html) = std::str::from_utf8(&raw)
+        && !html.contains(r#"id="fwPhoneSettingsGroup""#)
         && let Some(start) = html.find(" id=\"settingsPageGeneral\"")
         && let Some(end) = html[start..].find('>')
     {
