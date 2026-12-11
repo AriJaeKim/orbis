@@ -53288,6 +53288,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return null;
   }
 
+  const PREVIEW_HTTP_PAYLOAD_TOO_LARGE = 413;
+  const PREVIEW_MARKER_PREFIX_RE = /^\s*(?:\uFEFF)?(?:<!--\s*orbis_html_preview\s*-->\s*)+/i;
+  const PREVIEW_FULL_DOC_RE = /^\s*(?:\uFEFF)?(?:<!doctype\s+html\b|<html\b)/i;
+  const PREVIEW_FRAGMENT_TAG_RE = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
+
   function buildSandboxedSrcdoc(rawHtml) {
     const cspMeta =
       '<meta http-equiv="Content-Security-Policy" content="' +
@@ -53295,6 +53300,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; " +
       "object-src 'none'; base-uri 'none'; form-action 'none';" +
       '">';
+    const cleaned = String(rawHtml || "").replace(PREVIEW_MARKER_PREFIX_RE, "");
+    if (PREVIEW_FULL_DOC_RE.test(cleaned)) {
+      if (/<head\b[^>]*>/i.test(cleaned)) {
+        return cleaned.replace(/<head\b[^>]*>/i, (m) => m + cspMeta);
+      }
+      return cleaned.replace(/<html\b[^>]*>/i, (m) => m + "<head>" + cspMeta + "</head>");
+    }
     return (
       "<!doctype html><html><head><meta charset=\"utf-8\">" +
       cspMeta +
@@ -53303,31 +53315,43 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       "background:#0b1020;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13.5px;line-height:1.45;}" +
       "*{box-sizing:border-box;max-width:100%;}" +
       "</style></head><body>" +
-      rawHtml +
+      cleaned +
       "</body></html>"
     );
+  }
+
+  function preparePreviewHtmlForValidation(rawHtml) {
+    const cleaned = String(rawHtml || "").replace(PREVIEW_MARKER_PREFIX_RE, "");
+    if (PREVIEW_FULL_DOC_RE.test(cleaned)) {
+      return cleaned;
+    }
+    if (PREVIEW_FRAGMENT_TAG_RE.test(cleaned.trim())) {
+      return buildSandboxedSrcdoc(cleaned);
+    }
+    return String(rawHtml || "");
   }
 
   async function loadSandboxedVisual(card) {
     const iframe = card.querySelector(".fw-visual-iframe");
     const source = card.querySelector(".fw-visual-source code");
     const status = card.querySelector(".fw-visual-status");
-    const html = source.textContent;
+    const rawHtml = source.textContent;
+    const candidateHtml = preparePreviewHtmlForValidation(rawHtml);
     try {
       const response = await fetch("/v1/preview/html/validate", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "text/plain; charset=utf-8" },
-        body: html
+        body: candidateHtml
       });
       const result = await response.json();
       if (response.ok && result.ok === true) {
-        iframe.srcdoc = buildSandboxedSrcdoc(html);
+        iframe.srcdoc = buildSandboxedSrcdoc(rawHtml);
         iframe.hidden = !source.parentElement.hidden;
         status.hidden = true;
         return;
       }
-      status.textContent = result.message || (response.status === 413
+      status.textContent = result.message || (response.status === PREVIEW_HTTP_PAYLOAD_TOO_LARGE
         ? "HTML preview exceeds the size limit."
         : "HTML preview could not be validated.");
     } catch (_) {
@@ -73666,7 +73690,7 @@ html, body {
     } else {
       activeRagEngine = null;
       const msg = (res.status === 404 || res.status === 405 || res.status === 501)
-        ? "— (Wave B endpoint /v1/rag/engine not yet active on daemon)"
+        ? "— (daemon endpoint /v1/rag/engine unavailable)"
         : ("— (unavailable · HTTP " + (res.status || "offline") + ")");
       setStatus(ragStatus, msg, "is-warn");
       setStatus(engRagStatus, msg, "is-warn");
@@ -73698,7 +73722,7 @@ html, body {
         setStatus(engRagStatus, okMsg, "is-ok");
         toast(okMsg);
       } else if (res.status === 404 || res.status === 405 || res.status === 501) {
-        const msg = "Wave B endpoint POST /v1/rag/engine not yet active on this daemon (HTTP " + res.status + ").";
+        const msg = "Daemon endpoint POST /v1/rag/engine unavailable (HTTP " + res.status + ").";
         setStatus(ragStatus, msg, "is-warn");
         setStatus(engRagStatus, msg, "is-warn");
       } else {
@@ -76387,17 +76411,30 @@ html, body {
       if (dlgSaveBtn) dlgSaveBtn.disabled = true;
       setFeedback("Saving schedule to daemon…", "");
       try {
+        const MIN_DAEMON_INTERVAL_SECS = 60;
         const parsedCad = parseScheduleCadence(values.cadence);
-        const body = Object.assign({
-          name: values.name,
-          provider: values.provider || "auto",
-          prompt: values.prompt,
-          enabled,
-          status: enabled ? "active" : "paused",
-          cadence: parsedCad.cadence
-        }, parsedCad.cadence === "cron" ? { cron: parsedCad.cron } : { every_secs: parsedCad.every_secs });
+        const cadenceObj = parsedCad.cadence === "cron"
+          ? { kind: "cron", expression: parsedCad.cron }
+          : { kind: "interval", interval_secs: Math.max(MIN_DAEMON_INTERVAL_SECS, Number(parsedCad.every_secs) || DEFAULT_SCHED_INTERVAL_SECS) };
 
         const hasDaemonId = Boolean(existing && existing.daemon_id);
+        const body = hasDaemonId
+          ? {
+              name: values.name,
+              prompt: values.prompt,
+              cadence: cadenceObj,
+              category: "custom",
+              status: enabled ? "active" : "paused"
+            }
+          : {
+              name: values.name,
+              provider: values.provider || "auto",
+              prompt: values.prompt,
+              cadence: cadenceObj,
+              category: "custom",
+              status: enabled ? "active" : "paused"
+            };
+
         const res = hasDaemonId
           ? await apiJson("/v1/schedules/" + encodeURIComponent(existing.daemon_id), {
               method: "PATCH",
@@ -76458,7 +76495,7 @@ html, body {
       const res = await apiJson("/v1/schedules/" + encodeURIComponent(entry.daemon_id), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: nextEnabled, status: nextEnabled ? "active" : "paused" })
+        body: JSON.stringify({ status: nextEnabled ? "active" : "paused" })
       });
       if (res.ok) {
         entry.sync_target = "daemon";

@@ -1588,7 +1588,7 @@ impl PromptSteerQueue {
                 applied_steers.push(steer);
             } else {
                 if applied_wakes.len() == MAX_QUEUED_WAKE_NOTICES_PER_PROMPT {
-                    break;
+                    continue;
                 }
                 let wake = &wakes[run.ordinal as usize];
                 let payload = secrets::redact_string(&wake.payload.to_string());
@@ -5053,6 +5053,14 @@ impl ActiveThreadPrompt<'_> {
         state.recorded = true;
         Ok(true)
     }
+
+    fn clear_recorded(&self) {
+        let mut active = self.config.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = active.get_mut(self.id) {
+            state.recorded = false;
+        }
+    }
 }
 
 impl Drop for ActiveThreadPrompt<'_> {
@@ -5166,18 +5174,21 @@ impl WebHostConfig {
     }
 
     pub(crate) fn interrupt_thread_prompt(&self, id: &str) -> Response {
-        let active = self.active_thread_prompts.lock()
+        let mut active = self.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(state) = active.get(id) else {
+        let Some(state) = active.get_mut(id) else {
             return error(409, "no_active_thread_prompt");
         };
         if state.signal.load(Ordering::Acquire) == PROMPT_FINISHING {
             return error(409, "no_active_thread_prompt");
         }
-        if state.recorded && self.finish_recorded_prompt(
-            id, crate::restart_continuation::RunStatus::Cancelled,
-        ).is_err() {
-            return error(500, "thread_interrupt_save_failed");
+        if state.recorded {
+            if self.finish_recorded_prompt(
+                id, crate::restart_continuation::RunStatus::Cancelled,
+            ).is_err() {
+                return error(500, "thread_interrupt_save_failed");
+            }
+            state.recorded = false;
         }
         if state.signal.compare_exchange(
             PROMPT_RUNNING, PROMPT_INTERRUPTED, Ordering::AcqRel, Ordering::Acquire,
@@ -8936,12 +8947,19 @@ fn respond_api_prompt_inner(
                         return error(500, "thread_reply_save_failed");
                     };
                     drop(store);
-                    if let Some(config) = config
-                        && let Err(error) = config.finish_recorded_prompt(
+                    if let Some(config) = config {
+                        match config.finish_recorded_prompt(
                             id, crate::restart_continuation::RunStatus::Completed,
-                        )
-                    {
-                        eprintln!("warning: failed to settle completed prompt: {error}");
+                        ) {
+                            Ok(()) => {
+                                if let Some(active_prompt) = active.as_ref() {
+                                    active_prompt.clear_recorded();
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("warning: failed to settle completed prompt: {error}");
+                            }
+                        }
                     }
                     message.partial
                 }
