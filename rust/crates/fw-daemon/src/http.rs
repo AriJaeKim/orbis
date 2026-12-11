@@ -2804,6 +2804,10 @@ struct CreateDelegateBody {
     #[serde(default)]
     model: Option<String>,
     prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_size: Option<usize>,
     #[serde(default)]
     worktree: Option<String>,
     /// `"worktree"` runs the delegate in a fresh git worktree; `"none"` (or absent) keeps
@@ -3760,6 +3764,11 @@ fn place_delegate(
     now: DateTime<Utc>,
 ) -> Result<DelegatePlacement, Response> {
     let mut input: CreateDelegateBody = parse_json_body(head.body)?;
+    let batch = crate::wake_inbox::DelegateBatch::from_fields(
+        input.batch_group_id.take(),
+        input.batch_size.take(),
+    )
+    .map_err(|code| error(400, code))?;
     let isolation = match crate::runner::validate_isolation(
         input.isolation.as_deref(),
         input.base_branch.as_deref(),
@@ -3801,7 +3810,18 @@ fn place_delegate(
             );
         }
         let route_policy = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt)
+            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, || {
+                let parent = svc
+                    .get_thread(&input.parent_thread_id)
+                    .map_err(|err| match err {
+                        ServiceError::NotFound(_) => (404, "not_found"),
+                        _ => (503, "auto_policy_unavailable"),
+                    })?;
+                if parent.archived {
+                    return Err((409, "thread_archived"));
+                }
+                Ok(())
+            })
             .map_err(|(status, code)| error(status, code))?;
         let rule = crate::auto_task_routing::resolve_rule(
             &rules,
@@ -3840,7 +3860,11 @@ fn place_delegate(
             }
             balancer.check_remote_claim(id, None, now)?;
         }
-        let local_only = target == "local" || input.worktree.is_some() || input.repo_path.is_some();
+        // A batch's completions must reach the same process-local parent inbox.
+        let local_only = target == "local"
+            || input.worktree.is_some()
+            || input.repo_path.is_some()
+            || batch.is_some();
         let mut requirements = input.required_capabilities.clone();
         let provider_capability = format!("provider:{provider}");
         if !requirements.contains(&provider_capability) {
@@ -3915,6 +3939,7 @@ fn place_delegate(
         },
         isolation,
         effort,
+        batch,
         now,
     ) {
         Ok((delegate, command_plan, provisioned)) => {
@@ -3993,7 +4018,7 @@ fn respond_session(
             ) {
                 Ok(thread) => {
                     if let Some(policy) = auto_policy {
-                        policy.reset_session_denials(id);
+                        policy.release_session_denials(id);
                     }
                     json_response(
                         200,
@@ -4125,20 +4150,26 @@ fn respond_session(
             if patch.archived == Some(true) && crate::threads::ThreadStore::ensure_removable(id).is_err() {
                 return error(409, "main_console_protected");
             }
+            let archiving = patch.archived == Some(true);
             match svc.patch_thread(id, patch) {
-                Ok(thread) => json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "thread": {
-                            "id": thread.id,
-                            "title": thread.title,
-                            "pinned": thread.pinned,
-                            "starred": thread.starred,
-                            "archived": thread.archived,
-                        },
-                    }),
-                ),
+                Ok(thread) => {
+                    if archiving && let Some(policy) = auto_policy {
+                        policy.release_session_denials(id);
+                    }
+                    json_response(
+                        200,
+                        &json!({
+                            "schema_version": SCHEMA_VERSION,
+                            "thread": {
+                                "id": thread.id,
+                                "title": thread.title,
+                                "pinned": thread.pinned,
+                                "starred": thread.starred,
+                                "archived": thread.archived,
+                            },
+                        }),
+                    )
+                }
                 Err(err) => map_service_error(err),
             }
         }
@@ -4147,7 +4178,12 @@ fn respond_session(
                 return error(409, "main_console_protected");
             }
             match svc.delete_thread(id) {
-                Ok(()) => json_response(200, &json!({"schema_version": SCHEMA_VERSION, "ok": true})),
+                Ok(()) => {
+                    if let Some(policy) = auto_policy {
+                        policy.release_session_denials(id);
+                    }
+                    json_response(200, &json!({"schema_version": SCHEMA_VERSION, "ok": true}))
+                }
                 Err(err) => map_service_error(err),
             }
         }
@@ -15045,6 +15081,54 @@ mod tests {
         let r = send_session(Some(&svc), &post("/v1/wake/inbox", &hdr, b"{}"));
         assert_eq!(r.status, 405);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wake_inbox_route_batches_completed_and_cancelled_delegates() {
+        use crate::wake_inbox::{KIND_DELEGATE_COMPLETION_BATCH, MIN_DELEGATE_BATCH_SIZE};
+
+        let (root, svc, stub) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: Vec<u8>| send_session(Some(&svc), &raw);
+        let parent = send(post(
+            "/v1/threads",
+            &hdr,
+            br#"{"id":"thr_group","title":"Parent","provider":"claude","model":"claude-opus-4-6"}"#,
+        ));
+        assert_eq!(parent.status, 201);
+        let delegate = |id, batch_size| {
+            let payload = json!({
+                "id": id, "parent_thread_id": "thr_group", "provider": "codex",
+                "model": "gpt-5.3-codex", "prompt": "go",
+                "batch_group_id": "parallel", "batch_size": batch_size,
+            });
+            send(post("/v1/delegates", &hdr, payload.to_string().as_bytes()))
+        };
+        let bad = delegate("del_a", MIN_DELEGATE_BATCH_SIZE - 1);
+        assert_eq!(
+            (bad.status, code(&bad)),
+            (400, "invalid_delegate_batch".to_owned())
+        );
+        assert_eq!(delegate("del_a", MIN_DELEGATE_BATCH_SIZE).status, 201);
+        stub.finish_success("del_a", "done a").unwrap();
+
+        let poll = || {
+            body(&send(get("/v1/wake/inbox?thread_id=thr_group", &hdr)))["inbox"]["events"].clone()
+        };
+        assert_eq!(poll(), json!([]));
+        assert_eq!(delegate("del_b", MIN_DELEGATE_BATCH_SIZE).status, 201);
+        let cancel = send(post("/v1/delegates/del_b/cancel", &hdr, b"{}"));
+        assert_eq!(cancel.status, 200);
+
+        let wakes = poll();
+        assert_eq!(wakes.as_array().unwrap().len(), 1);
+        assert_eq!(wakes[0]["kind"], KIND_DELEGATE_COMPLETION_BATCH);
+        let results = &wakes[0]["payload"]["completed"];
+        assert_eq!(results[0]["run_id"], "del_a");
+        assert_eq!(results[0]["summary"], "done a");
+        assert_eq!(results[1]["run_id"], "del_b");
+        assert_eq!(results[1]["state"], "cancelled");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

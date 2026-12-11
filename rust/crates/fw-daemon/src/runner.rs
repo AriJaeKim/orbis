@@ -8,13 +8,15 @@ use crate::dispatch_mode_limit::{
     DispatchModes, DomainEvent, InteractionMode, RuntimeMode, exceeded_dispatch_mode_limit,
     runtime_mode_ceiling_refusal,
 };
-use fw_core::managed_policy::{PolicyPlatform, managed_policy_path, read_managed_policy_file};
-use crate::wake_inbox::{KIND_DELEGATE_COMPLETION, WakeInbox};
 use crate::threads::{
     DelegateRun, DelegateState, MAX_SUMMARY_BYTES, NewDelegate, NewMessage, NewThread, StoreError,
     ThreadMessage, ThreadPatch, ThreadRecord, ThreadStore, validate_id, validate_model,
 };
+#[cfg(test)]
+use crate::wake_inbox::KIND_DELEGATE_COMPLETION;
+use crate::wake_inbox::{BatchAdmissionError, DelegateBatch, WakeInbox};
 use chrono::{DateTime, Utc};
+use fw_core::managed_policy::{PolicyPlatform, managed_policy_path, read_managed_policy_file};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -1406,9 +1408,9 @@ impl CoordinatedSink {
             queue.push(event.clone());
         }
         if event.state.is_terminal() {
-            self.inbox.push(
+            self.inbox.complete_delegate(
                 &event.parent_thread_id,
-                KIND_DELEGATE_COMPLETION,
+                &event.run_id,
                 completion_payload(&event, worktree.as_deref(), message_id.as_deref()),
                 event.emitted_at.clone(),
             );
@@ -1870,7 +1872,7 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
-        self.create_delegate_isolated(input, None, effort, now)
+        self.create_delegate_isolated(input, None, effort, None, now)
             .map(|(run, plan, _)| (run, plan))
     }
 
@@ -1884,6 +1886,7 @@ impl SessionService {
         mut input: StartDelegateRequest,
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
+        batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
@@ -1956,27 +1959,48 @@ impl SessionService {
             }
         };
 
-        let created = {
+        let created = (|| {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-            store.create_delegate(
-                NewDelegate {
-                    id: input.id,
-                    parent_thread_id: input.parent_thread_id,
-                    provider: provider.as_str().into(),
-                    model: input.model,
-                    worktree: input.worktree,
-                },
-                now,
-            )
-        };
+            let parent = input.parent_thread_id;
+            let persist = |id| {
+                store.create_delegate(
+                    NewDelegate {
+                        id,
+                        parent_thread_id: parent.clone(),
+                        provider: provider.as_str().into(),
+                        model: input.model,
+                        worktree: input.worktree,
+                    },
+                    now,
+                )
+            };
+            let Some(batch) = &batch else {
+                return Ok(persist(input.id)?);
+            };
+            let id = match input.id {
+                Some(id) => id,
+                None => crate::threads::generate_id("del")?,
+            };
+            self.inbox
+                .register_batch_member(&parent, batch, &id, || persist(Some(id.clone())))
+                .map_err(|err| match err {
+                    BatchAdmissionError::AtCapacity => {
+                        ServiceError::Unavailable("delegate_batch_at_capacity")
+                    }
+                    BatchAdmissionError::Conflict => {
+                        ServiceError::Conflict("delegate batch membership conflict".into())
+                    }
+                    BatchAdmissionError::Persist(err) => err.into(),
+                })
+        })();
         let created = match created {
             Ok(created) => created,
             Err(err) => {
                 release_provisioned(&provisioned);
-                return Err(err.into());
+                return Err(err);
             }
         };
 
@@ -1992,6 +2016,13 @@ impl SessionService {
         let plan = match build_command_plan_with_effort(&request, effort) {
             Ok(plan) => plan,
             Err(e) => {
+                if let Some(batch) = &batch {
+                    self.inbox.unregister_batch_member(
+                        &created.parent_thread_id,
+                        batch,
+                        &created.id,
+                    );
+                }
                 release_provisioned(&provisioned);
                 return Err(ServiceError::InvalidInput(e.to_string()));
             }
@@ -3433,6 +3464,7 @@ pub(crate) mod tests {
                 delegate_request("d-none", "p-iso"),
                 Some(isolation.clone()),
                 None,
+                None,
                 Utc::now(),
             )
             .unwrap_err();
@@ -3448,6 +3480,7 @@ pub(crate) mod tests {
             .create_delegate_isolated(
                 delegate_request("d-iso", "p-iso"),
                 Some(isolation.clone()),
+                None,
                 None,
                 Utc::now(),
             )
@@ -3479,7 +3512,7 @@ pub(crate) mod tests {
         let mut anonymous = delegate_request("unused", "p-iso");
         anonymous.id = None;
         let (run, _, provisioned) = svc
-            .create_delegate_isolated(anonymous, Some(isolation.clone()), None, Utc::now())
+            .create_delegate_isolated(anonymous, Some(isolation.clone()), None, None, Utc::now())
             .unwrap();
         assert_eq!(provisioned.unwrap().id, run.id);
 
@@ -3487,7 +3520,7 @@ pub(crate) mod tests {
         let mut explicit = delegate_request("d-explicit", "p-iso");
         explicit.worktree = Some("C:/elsewhere".into());
         assert!(matches!(
-            svc.create_delegate_isolated(explicit, Some(isolation.clone()), None, Utc::now()),
+            svc.create_delegate_isolated(explicit, Some(isolation.clone()), None, None, Utc::now()),
             Err(ServiceError::InvalidInput(_))
         ));
         // An existing delegate id is a conflict, not a second worktree.
@@ -3495,6 +3528,7 @@ pub(crate) mod tests {
             svc.create_delegate_isolated(
                 delegate_request("d-iso", "p-iso"),
                 Some(isolation.clone()),
+                None,
                 None,
                 Utc::now()
             ),
@@ -3508,6 +3542,7 @@ pub(crate) mod tests {
             svc.create_delegate_isolated(
                 delegate_request("d-fail-prov", "p-iso"),
                 Some(isolation.clone()),
+                None,
                 None,
                 Utc::now()
             ),
@@ -3523,6 +3558,7 @@ pub(crate) mod tests {
             svc.create_delegate_isolated(
                 delegate_request("d-start-fail", "p-iso"),
                 Some(isolation),
+                None,
                 None,
                 Utc::now()
             )

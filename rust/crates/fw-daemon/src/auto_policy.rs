@@ -130,12 +130,18 @@ impl FrozenSecurityFlags {
             forbid_unsafe_auto_approve: true,
             max_runtime_mode: PermissionMode::Supervised,
             confirmation_rules: launch_policy.ok().map(|policy| {
-                policy
+                let mut rules = Vec::new();
+                for rule in AutoPolicy::default()
                     .high_risk_rules
                     .into_iter()
-                    .filter(|rule| rule.action == RiskAction::EscalateAndConfirm)
-                    .collect::<Vec<_>>()
-                    .into()
+                    .chain(policy.high_risk_rules)
+                    .filter(|rule| rule.enabled && rule.action == RiskAction::EscalateAndConfirm)
+                {
+                    if !rules.contains(&rule) {
+                        rules.push(rule);
+                    }
+                }
+                rules.into()
             }),
         }
     }
@@ -703,8 +709,8 @@ impl AutoPolicyStore {
         &self.security
     }
 
-    /// Reset the latch only after the session has been explicitly cleared.
-    pub(crate) fn reset_session_denials(&self, session: &str) {
+    /// Release all breaker slots for a cleared, archived or deleted session.
+    pub(crate) fn release_session_denials(&self, session: &str) {
         self.breaker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -716,17 +722,20 @@ impl AutoPolicyStore {
         &self,
         session: &str,
         prompt: &str,
+        verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
     ) -> Result<AutoRoutePolicy, (u16, &'static str)> {
         let mut breaker = self
             .breaker
             .lock()
             .map_err(|_| (503, "auto_policy_unavailable"))?;
-        breaker.check(session, AUTO_DELEGATE_ACTOR)?;
         let policy = self.load().map_err(|_| (503, "auto_policy_unavailable"))?;
         if policy.auto_delegate_mode == AutoDelegateMode::Off {
-            breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
             return Err((409, "auto_delegate_disabled"));
         }
+        // Verify under the breaker lock so archive/delete cleanup cannot race
+        // with a decision that would put a removed session back into the table.
+        verify_active_session()?;
+        breaker.check(session, AUTO_DELEGATE_ACTOR)?;
         let launch_rules = self
             .security
             .confirmation_rules
@@ -1445,11 +1454,15 @@ mod tests {
 
         for _ in 1..MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate(SESSION, RISKY),
+                store.authorize_auto_delegate(SESSION, RISKY, || Ok(())),
                 Err((409, "auto_delegate_requires_confirmation"))
             );
         }
-        assert!(store.authorize_auto_delegate(SESSION, ALLOWED).is_ok());
+        assert!(
+            store
+                .authorize_auto_delegate(SESSION, ALLOWED, || Ok(()))
+                .is_ok()
+        );
 
         let mut reloaded = AutoPolicy::default();
         reloaded
@@ -1465,12 +1478,12 @@ mod tests {
         );
         for _ in 0..MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate(SESSION, RISKY),
+                store.authorize_auto_delegate(SESSION, RISKY, || Ok(())),
                 Err((409, "auto_delegate_requires_confirmation"))
             );
         }
         assert_eq!(
-            store.authorize_auto_delegate(SESSION, ALLOWED),
+            store.authorize_auto_delegate(SESSION, ALLOWED, || Ok(())),
             Err((409, "consecutive_denial_breaker_tripped"))
         );
         assert_eq!(
@@ -1478,8 +1491,108 @@ mod tests {
             PermissionMode::Supervised
         );
 
-        store.reset_session_denials(SESSION);
-        assert!(store.authorize_auto_delegate(SESSION, ALLOWED).is_ok());
+        store.release_session_denials(SESSION);
+        assert!(
+            store
+                .authorize_auto_delegate(SESSION, ALLOWED, || Ok(()))
+                .is_ok()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disabled_auto_delegate_does_not_increment_the_breaker() {
+        let root = temp_root("off-auto-policy");
+        let store = AutoPolicyStore::new(&root);
+        let mut policy = AutoPolicy {
+            auto_delegate_mode: AutoDelegateMode::Off,
+            ..AutoPolicy::default()
+        };
+        std::fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+
+        for _ in 0..=MAX_CONSECUTIVE_DENIALS {
+            assert_eq!(
+                store.authorize_auto_delegate("session", "Review authentication", || Ok(())),
+                Err((409, "auto_delegate_disabled"))
+            );
+        }
+        policy.auto_delegate_mode = AutoDelegateMode::Smart;
+        std::fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+        assert!(
+            store
+                .authorize_auto_delegate("session", "Adjust the palette", || Ok(()))
+                .is_ok()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn weakened_launch_policy_cannot_remove_default_confirmation_rules() {
+        let root = temp_root("weakened-launch-policy");
+        let mut launch = AutoPolicy::default();
+        let rule = launch
+            .high_risk_rules
+            .iter_mut()
+            .find(|rule| rule.id == "coder_auth")
+            .unwrap();
+        rule.patterns = vec!["launch_only_risk".into()];
+        launch
+            .high_risk_rules
+            .retain(|rule| rule.id == "coder_auth");
+        std::fs::write(
+            root.join(AUTO_POLICY_FILE_NAME),
+            serde_json::to_vec(&launch).unwrap(),
+        )
+        .unwrap();
+        let store = AutoPolicyStore::new(&root);
+        let prompt = "Review the authentication migration";
+        assert!(
+            !store
+                .load()
+                .unwrap()
+                .classify_prompt(prompt, &[])
+                .requires_action_confirmation
+        );
+        assert_eq!(
+            store.authorize_auto_delegate("session", prompt, || Ok(())),
+            Err((409, "auto_delegate_requires_confirmation"))
+        );
+        std::fs::write(
+            store.policy_path(),
+            serde_json::to_vec(&AutoPolicy::default()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.authorize_auto_delegate("session", "Review launch_only_risk", || Ok(())),
+            Err((409, "auto_delegate_requires_confirmation"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn releasing_a_session_frees_latched_capacity_without_resetting_others() {
+        let root = temp_root("release-denial-session");
+        let store = AutoPolicyStore::new(&root);
+        {
+            let mut breaker = store.breaker.lock().unwrap();
+            for n in 0..MAX_TRACKED_DENIAL_SESSIONS {
+                for _ in 0..MAX_CONSECUTIVE_DENIALS {
+                    breaker.record_denial(&format!("session-{n}"), AUTO_DELEGATE_ACTOR);
+                }
+            }
+        }
+        let authorize =
+            |session| store.authorize_auto_delegate(session, "Adjust the palette", || Ok(()));
+        assert_eq!(
+            authorize("new"),
+            Err((503, "consecutive_denial_breaker_at_capacity"))
+        );
+        store.release_session_denials("session-0");
+        assert!(authorize("new").is_ok());
+        assert_eq!(
+            authorize("session-1"),
+            Err((409, "consecutive_denial_breaker_tripped"))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

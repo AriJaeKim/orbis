@@ -71,6 +71,9 @@ pub const DEFAULT_LIST_LIMIT: u64 = 20;
 pub const MIN_LIST_LIMIT: u64 = 1;
 /// Largest accepted `task_list` `limit`.
 pub const MAX_LIST_LIMIT: u64 = 100;
+/// Bounds for group membership on the fw-daemon delegate API.
+const MIN_DELEGATE_BATCH_SIZE: u64 = 2;
+const MAX_DELEGATE_BATCH_SIZE: u64 = 16;
 /// Largest accepted id (`task_id`, `parent_thread_id`) length in bytes.
 pub const MAX_ID_BYTES: usize = 128;
 /// Largest accepted `provider` length in bytes.
@@ -154,6 +157,7 @@ pub enum DelegateRequest {
         provider: String,
         model: Option<String>,
         worktree: Option<String>,
+        batch: Option<(String, u64)>,
     },
     Status {
         task_id: String,
@@ -185,6 +189,7 @@ impl DelegateRequest {
                 provider,
                 model,
                 worktree,
+                batch,
             } => {
                 let mut body = Map::new();
                 body.insert("parent_thread_id".to_owned(), json!(parent_thread_id));
@@ -195,6 +200,10 @@ impl DelegateRequest {
                 body.insert("prompt".to_owned(), json!(prompt));
                 if let Some(worktree) = worktree {
                     body.insert("worktree".to_owned(), json!(worktree));
+                }
+                if let Some((group_id, size)) = batch {
+                    body.insert("batch_group_id".to_owned(), json!(group_id));
+                    body.insert("batch_size".to_owned(), json!(size));
                 }
                 ("POST", DELEGATES_PATH.to_owned(), Value::Object(body).to_string())
             }
@@ -248,6 +257,10 @@ fn delegate_task_descriptor() -> Value {
             "type": "object",
             "additionalProperties": false,
             "required": ["prompt"],
+            "dependentRequired": {
+                "batch_group_id": ["batch_size"],
+                "batch_size": ["batch_group_id"]
+            },
             "properties": {
                 "parent_thread_id": {
                     "type": "string",
@@ -274,6 +287,19 @@ fn delegate_task_descriptor() -> Value {
                     "minLength": 1,
                     "maxLength": MAX_MODEL_BYTES,
                     "description": "Optional model id."
+                },
+                "batch_group_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_ID_BYTES,
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "description": "Use the same group ID and batch_size across one parent's parallel tasks. Use a fresh ID for each batch."
+                },
+                "batch_size": {
+                    "type": "integer",
+                    "minimum": MIN_DELEGATE_BATCH_SIZE,
+                    "maximum": MAX_DELEGATE_BATCH_SIZE,
+                    "description": "Expected group membership. One inbox wake carries the results when the group finishes or its wait after the first completion expires."
                 },
                 "worktree": {
                     "type": "string",
@@ -496,7 +522,15 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
         DELEGATE_TASK => {
             reject_unknown_args(
                 args,
-                &["parent_thread_id", "prompt", "provider", "model", "worktree"],
+                &[
+                    "parent_thread_id",
+                    "prompt",
+                    "provider",
+                    "model",
+                    "worktree",
+                    "batch_group_id",
+                    "batch_size",
+                ],
             )?;
             let parent_thread_id = match args.get("parent_thread_id") {
                 None => DEFAULT_PARENT_THREAD_ID.to_owned(),
@@ -536,12 +570,31 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
             };
             let model = optional_text(args, "model", MAX_MODEL_BYTES)?;
             let worktree = optional_text(args, "worktree", MAX_WORKTREE_BYTES)?;
+            let batch = match (args.get("batch_group_id"), args.get("batch_size")) {
+                (None, None) => None,
+                (Some(_), Some(size)) => {
+                    let group_id = required_id(args, "batch_group_id")?;
+                    let size = size
+                        .as_u64()
+                        .filter(|size| (MIN_DELEGATE_BATCH_SIZE..=MAX_DELEGATE_BATCH_SIZE).contains(size))
+                        .ok_or_else(|| BadArguments(format!(
+                            "batch_size must be an integer from {MIN_DELEGATE_BATCH_SIZE} through {MAX_DELEGATE_BATCH_SIZE}"
+                        )))?;
+                    Some((group_id, size))
+                }
+                _ => {
+                    return Err(BadArguments(
+                        "batch_group_id and batch_size must be supplied together".into(),
+                    ))
+                }
+            };
             Ok(DelegateRequest::Create {
                 parent_thread_id,
                 prompt,
                 provider,
                 model,
                 worktree,
+                batch,
             })
         }
         TASK_STATUS => {
@@ -1069,7 +1122,9 @@ mod tests {
                 "prompt": "Fix it",
                 "provider": "codex",
                 "model": "gpt-5.3-codex",
-                "worktree": "C:/wt/t1"
+                "worktree": "C:/wt/t1",
+                "batch_group_id": "parallel-fixes",
+                "batch_size": MIN_DELEGATE_BATCH_SIZE
             }),
             &dir.0,
         );
@@ -1082,11 +1137,37 @@ mod tests {
                 "provider": "codex",
                 "model": "gpt-5.3-codex",
                 "prompt": "Fix it",
-                "worktree": "C:/wt/t1"
+                "worktree": "C:/wt/t1",
+                "batch_group_id": "parallel-fixes",
+                "batch_size": MIN_DELEGATE_BATCH_SIZE
             })
         );
         assert!(!out.is_error);
         assert_eq!(out.payload["result"]["delegate"]["id"], "del_2");
+    }
+
+    #[test]
+    fn delegate_batch_requires_paired_bounded_arguments() {
+        for invalid in [
+            json!({"prompt": "x", "batch_group_id": "group"}),
+            json!({"prompt": "x", "batch_size": MIN_DELEGATE_BATCH_SIZE}),
+            json!({"prompt": "x", "batch_group_id": "../group", "batch_size": MIN_DELEGATE_BATCH_SIZE}),
+            json!({"prompt": "x", "batch_group_id": "a".repeat(MAX_ID_BYTES + 1), "batch_size": MIN_DELEGATE_BATCH_SIZE}),
+            json!({"prompt": "x", "batch_group_id": "group", "batch_size": MIN_DELEGATE_BATCH_SIZE - 1}),
+            json!({"prompt": "x", "batch_group_id": "group", "batch_size": MAX_DELEGATE_BATCH_SIZE + 1}),
+            json!({"prompt": "x", "batch_group_id": "group", "batch_size": "2"}),
+            json!({"prompt": "x", "batch_group_id": null, "batch_size": null}),
+        ] {
+            assert!(
+                parse_request(DELEGATE_TASK, &args(invalid.clone())).is_err(),
+                "{invalid}"
+            );
+        }
+        let valid = args(json!({
+            "prompt": "x", "batch_group_id": "a".repeat(MAX_ID_BYTES),
+            "batch_size": MAX_DELEGATE_BATCH_SIZE,
+        }));
+        assert!(parse_request(DELEGATE_TASK, &valid).is_ok());
     }
 
     #[test]

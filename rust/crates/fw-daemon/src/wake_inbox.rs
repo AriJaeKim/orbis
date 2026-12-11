@@ -6,13 +6,16 @@
 //! The inbox is in-memory and bounded to [`MAX_INBOX_EVENTS`]; the oldest event is dropped
 //! first and `discarded_through` reports the highest dropped sequence so a reader can detect
 //! a gap.
+//! Grouped result delivery inspired by NousResearch/hermes-agent
+//! (tools/delegate_task_tool.py, MIT). See NOTICE.
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
-    sync::Mutex,
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 /// Maximum events retained across all threads.
@@ -21,8 +24,20 @@ pub const MAX_INBOX_EVENTS: usize = 512;
 pub const DEFAULT_POLL_LIMIT: usize = 50;
 pub const MAX_POLL_LIMIT: usize = 200;
 
+/// Minimum and maximum numbers of children in an explicit completion batch.
+pub const MIN_DELEGATE_BATCH_SIZE: usize = 2;
+pub const MAX_DELEGATE_BATCH_SIZE: usize = 16;
+/// Maximum group ID length in ASCII bytes.
+pub const MAX_BATCH_GROUP_ID_BYTES: usize = 128;
+/// Maximum open groups across all inbox threads.
+pub const MAX_TRACKED_BATCH_GROUPS: usize = 64;
+/// Seconds to wait for siblings after the first terminal result.
+pub const BATCH_WAIT_TIMEOUT_SECS: u64 = 30;
+
 /// Wake kind emitted when a delegated child reaches a terminal state.
 pub const KIND_DELEGATE_COMPLETION: &str = "delegate_completion";
+/// Wake kind emitted once for a completed or timed-out group.
+pub const KIND_DELEGATE_COMPLETION_BATCH: &str = "delegate_completion_batch";
 /// Wake kind emitted when a watched PR's checks, reviews or lifecycle change.
 pub const KIND_PR_UPDATE: &str = "pr_update";
 
@@ -51,9 +66,60 @@ pub struct InboxPage {
 }
 
 #[derive(Debug)]
+pub(crate) struct DelegateBatch {
+    group_id: String,
+    size: usize,
+}
+
+impl DelegateBatch {
+    pub(crate) fn from_fields(
+        group_id: Option<String>,
+        size: Option<usize>,
+    ) -> Result<Option<Self>, &'static str> {
+        match (group_id, size) {
+            (None, None) => Ok(None),
+            (Some(group_id), Some(size))
+                if !group_id.is_empty()
+                    && group_id.len() <= MAX_BATCH_GROUP_ID_BYTES
+                    && group_id != "."
+                    && !group_id.contains("..")
+                    && group_id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                    && (MIN_DELEGATE_BATCH_SIZE..=MAX_DELEGATE_BATCH_SIZE).contains(&size) =>
+            {
+                Ok(Some(Self { group_id, size }))
+            }
+            _ => Err("invalid_delegate_batch"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum BatchAdmissionError<E> {
+    AtCapacity,
+    Conflict,
+    Persist(E),
+}
+
+#[derive(Debug)]
+struct BatchMember {
+    id: String,
+    completion: Option<Value>,
+}
+
+#[derive(Debug)]
+struct BatchGroup {
+    size: usize,
+    members: Vec<BatchMember>,
+    deadline: Option<Instant>,
+}
+
+#[derive(Debug)]
 struct RetainedEvent {
     event: InboxEvent,
     applied_to_prompt: bool,
+    completed_batch_runs: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +127,93 @@ struct InboxState {
     sequence: u64,
     discarded_through: u64,
     events: VecDeque<RetainedEvent>,
+    batches: BTreeMap<(String, String), BatchGroup>,
+    completed_batch_runs: HashSet<String>,
+}
+
+impl InboxState {
+    fn push(
+        &mut self,
+        thread_id: &str,
+        kind: &str,
+        payload: Value,
+        emitted_at: String,
+        completed_batch_runs: Vec<String>,
+    ) -> u64 {
+        self.sequence = self.sequence.saturating_add(1);
+        if self.events.len() >= MAX_INBOX_EVENTS
+            && let Some(evicted) = self.events.pop_front()
+        {
+            self.discarded_through = evicted.event.sequence;
+            for id in evicted.completed_batch_runs {
+                self.completed_batch_runs.remove(&id);
+            }
+        }
+        self.events.push_back(RetainedEvent {
+            event: InboxEvent {
+                sequence: self.sequence,
+                thread_id: thread_id.to_owned(),
+                kind: kind.to_owned(),
+                emitted_at,
+                payload,
+            },
+            applied_to_prompt: false,
+            completed_batch_runs,
+        });
+        self.sequence
+    }
+
+    fn publish_batch(&mut self, key: (String, String), group: BatchGroup, timed_out: bool) {
+        let (thread_id, group_id) = key;
+        let unregistered_count = group.size - group.members.len();
+        let mut completed = Vec::new();
+        let mut completed_ids = Vec::new();
+        let mut pending = Vec::new();
+        for member in group.members {
+            if let Some(payload) = member.completion {
+                completed.push(payload);
+                self.completed_batch_runs.insert(member.id.clone());
+                completed_ids.push(member.id);
+            } else {
+                pending.push(member.id);
+            }
+        }
+        self.push(
+            &thread_id,
+            KIND_DELEGATE_COMPLETION_BATCH,
+            json!({
+                "batch_group_id": group_id,
+                "batch_size": group.size,
+                "timed_out": timed_out,
+                "completed": completed,
+                "pending_run_ids": pending,
+                "unregistered_count": unregistered_count,
+            }),
+            chrono::Utc::now().to_rfc3339(),
+            completed_ids,
+        );
+    }
+
+    fn flush_expired(&mut self, now: Instant) {
+        let mut expired: Vec<_> = self
+            .batches
+            .iter()
+            .filter_map(|(key, group)| {
+                group
+                    .deadline
+                    .filter(|&deadline| deadline <= now)
+                    .map(|deadline| (deadline, key.clone()))
+            })
+            .collect();
+        expired.sort_unstable();
+        for (_, key) in expired {
+            let group = self
+                .batches
+                .remove(&key)
+                .expect("expired group is still present");
+            self.publish_batch(key, group, true);
+        }
+    }
 }
 
 /// Thread-safe bounded wake inbox shared by the session service and the PR watcher.
@@ -74,6 +227,17 @@ impl WakeInbox {
         Self::default()
     }
 
+    // Wake consumers pull from this inbox. Materialize expired batches before any
+    // consumer observes a cursor and before admitting or recording a completion.
+    fn ready_state(&self) -> MutexGuard<'_, InboxState> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.flush_expired(Instant::now());
+        state
+    }
+
     /// Append a wake event for `thread_id` and return its sequence.
     pub fn push(
         &self,
@@ -82,37 +246,136 @@ impl WakeInbox {
         payload: Value,
         emitted_at: impl Into<String>,
     ) -> u64 {
+        self.ready_state()
+            .push(thread_id, kind, payload, emitted_at.into(), Vec::new())
+    }
+
+    // Admit and persist under the same inbox lock so a timeout cannot publish a
+    // pending ID for a child whose creation ultimately fails.
+    pub(crate) fn register_batch_member<T, E>(
+        &self,
+        thread_id: &str,
+        batch: &DelegateBatch,
+        run_id: &str,
+        persist: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, BatchAdmissionError<E>> {
+        let mut state = self.ready_state();
+        let key = (thread_id.to_owned(), batch.group_id.clone());
+        if state.completed_batch_runs.contains(run_id)
+            || state
+                .batches
+                .values()
+                .any(|group| group.members.iter().any(|member| member.id == run_id))
+            || state.events.iter().any(|record| {
+                let event = &record.event;
+                event.thread_id == thread_id
+                    && event.kind == KIND_DELEGATE_COMPLETION_BATCH
+                    && event.payload["batch_group_id"].as_str() == Some(&batch.group_id)
+            })
+        {
+            return Err(BatchAdmissionError::Conflict);
+        }
+        match state.batches.get(&key) {
+            Some(group) if group.size != batch.size || group.members.len() == group.size => {
+                return Err(BatchAdmissionError::Conflict);
+            }
+            None if state.batches.len() >= MAX_TRACKED_BATCH_GROUPS => {
+                return Err(BatchAdmissionError::AtCapacity);
+            }
+            _ => {}
+        }
+        let child = persist().map_err(BatchAdmissionError::Persist)?;
+        let group = state.batches.entry(key).or_insert_with(|| BatchGroup {
+            size: batch.size,
+            members: Vec::new(),
+            deadline: None,
+        });
+        group.members.push(BatchMember {
+            id: run_id.to_owned(),
+            completion: None,
+        });
+        Ok(child)
+    }
+
+    // Release membership when command planning fails before the run starts.
+    pub(crate) fn unregister_batch_member(
+        &self,
+        thread_id: &str,
+        batch: &DelegateBatch,
+        run_id: &str,
+    ) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.sequence = state.sequence.saturating_add(1);
-        let sequence = state.sequence;
-        if state.events.len() >= MAX_INBOX_EVENTS
-            && let Some(evicted) = state.events.pop_front()
-        {
-            state.discarded_through = evicted.event.sequence;
+        let key = (thread_id.to_owned(), batch.group_id.clone());
+        if let Some(group) = state.batches.get_mut(&key) {
+            group.members.retain(|member| member.id != run_id);
+            if group.members.is_empty() {
+                state.batches.remove(&key);
+            }
         }
-        state.events.push_back(RetainedEvent {
-            event: InboxEvent {
-                sequence,
-                thread_id: thread_id.to_owned(),
-                kind: kind.to_owned(),
-                emitted_at: emitted_at.into(),
+    }
+
+    pub(crate) fn complete_delegate(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        payload: Value,
+        emitted_at: String,
+    ) {
+        let mut state = self.ready_state();
+        if state.completed_batch_runs.contains(run_id) {
+            return;
+        }
+        let Some((key, group, index)) = state.batches.iter_mut().find_map(|(key, group)| {
+            if key.0 != thread_id {
+                return None;
+            }
+            let index = group
+                .members
+                .iter()
+                .position(|member| member.id == run_id)?;
+            Some((key, group, index))
+        }) else {
+            // Ungrouped children and children that finish after their group's
+            // timeout both deliver immediately.
+            state.push(
+                thread_id,
+                KIND_DELEGATE_COMPLETION,
                 payload,
-            },
-            applied_to_prompt: false,
-        });
-        sequence
+                emitted_at,
+                Vec::new(),
+            );
+            return;
+        };
+        if group.members[index].completion.is_some() {
+            return;
+        }
+        group.members[index].completion = Some(payload);
+        if group.members.len() == group.size
+            && group
+                .members
+                .iter()
+                .all(|member| member.completion.is_some())
+        {
+            let key = key.clone();
+            let group = state
+                .batches
+                .remove(&key)
+                .expect("completed group is still present");
+            state.publish_batch(key, group, false);
+        } else {
+            group.deadline.get_or_insert_with(|| {
+                Instant::now() + Duration::from_secs(BATCH_WAIT_TIMEOUT_SECS)
+            });
+        }
     }
 
     /// Return up to `limit` events with `sequence > since`, optionally for one thread.
     pub fn poll(&self, thread_id: Option<&str>, since: u64, limit: usize) -> InboxPage {
         let limit = limit.clamp(1, MAX_POLL_LIMIT);
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.ready_state();
         let mut matching = state
             .events
             .iter()
@@ -131,9 +394,7 @@ impl WakeInbox {
     }
 
     pub(crate) fn pending_for_prompt(&self, thread_id: &str) -> Vec<InboxEvent> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.ready_state()
             .events
             .iter()
             .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
@@ -155,17 +416,12 @@ impl WakeInbox {
 
     /// Highest sequence ever issued.
     pub fn latest_sequence(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sequence
+        self.ready_state().sequence
     }
 
     /// All retained events for one thread, oldest first.
     pub fn events_for(&self, thread_id: &str) -> Vec<InboxEvent> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.ready_state()
             .events
             .iter()
             .map(|record| &record.event)
@@ -218,6 +474,171 @@ mod tests {
         assert!(!empty.has_more);
         // Limit is clamped to at least one event.
         assert_eq!(inbox.poll(Some("t"), 0, 0).events.len(), 1);
+    }
+
+    fn batch(id: &str, size: usize) -> DelegateBatch {
+        DelegateBatch::from_fields(Some(id.into()), Some(size))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn register(
+        inbox: &WakeInbox,
+        thread: &str,
+        batch: &DelegateBatch,
+        run: &str,
+    ) -> Result<(), BatchAdmissionError<std::convert::Infallible>> {
+        inbox.register_batch_member(thread, batch, run, || Ok(()))
+    }
+
+    fn complete(inbox: &WakeInbox, thread: &str, run: &str) {
+        inbox.complete_delegate(thread, run, json!({"run_id": run}), "now".into());
+    }
+
+    #[test]
+    fn all_members_deliver_one_batch_and_duplicates_do_not_advance_it() {
+        let inbox = WakeInbox::new();
+        let group = batch("parallel", MIN_DELEGATE_BATCH_SIZE);
+        register(&inbox, "parent", &group, "one").unwrap();
+        register(&inbox, "parent", &group, "two").unwrap();
+        complete(&inbox, "parent", "one");
+        complete(&inbox, "parent", "one");
+        assert!(inbox.pending_for_prompt("parent").is_empty());
+
+        complete(&inbox, "parent", "two");
+        complete(&inbox, "parent", "two");
+        let events = inbox.events_for("parent");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sequence, 1);
+        assert_eq!(events[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
+        assert_eq!(
+            events[0].payload,
+            json!({
+                "batch_group_id": "parallel",
+                "batch_size": MIN_DELEGATE_BATCH_SIZE,
+                "timed_out": false,
+                "completed": [{"run_id": "one"}, {"run_id": "two"}],
+                "pending_run_ids": [],
+                "unregistered_count": 0,
+            })
+        );
+        assert_eq!(inbox.pending_for_prompt("parent"), events);
+    }
+
+    #[test]
+    fn timeout_flushes_partial_results_and_reports_unknown_members() {
+        const EXPECTED_CHILDREN: usize = 3;
+        let inbox = WakeInbox::new();
+        let group = batch("parallel", EXPECTED_CHILDREN);
+        register(&inbox, "parent", &group, "one").unwrap();
+        register(&inbox, "parent", &group, "two").unwrap();
+        complete(&inbox, "parent", "one");
+        assert!(
+            inbox
+                .poll(Some("parent"), 0, MAX_POLL_LIMIT)
+                .events
+                .is_empty()
+        );
+
+        {
+            let mut state = inbox.state.lock().unwrap();
+            state.batches.values_mut().next().unwrap().deadline = Some(Instant::now());
+        }
+        let events = inbox.poll(Some("parent"), 0, MAX_POLL_LIMIT).events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
+        assert_eq!(
+            events[0].payload,
+            json!({
+                "batch_group_id": "parallel",
+                "batch_size": EXPECTED_CHILDREN,
+                "timed_out": true,
+                "completed": [{"run_id": "one"}],
+                "pending_run_ids": ["two"],
+                "unregistered_count": 1,
+            })
+        );
+
+        assert!(matches!(
+            register(&inbox, "parent", &group, "too-late"),
+            Err(BatchAdmissionError::Conflict)
+        ));
+        complete(&inbox, "parent", "one");
+        complete(&inbox, "parent", "two");
+        let late = inbox
+            .poll(Some("parent"), events[0].sequence, MAX_POLL_LIMIT)
+            .events;
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].kind, KIND_DELEGATE_COMPLETION);
+        assert_eq!(late[0].payload["run_id"], "two");
+    }
+
+    #[test]
+    fn ungrouped_completion_wakes_immediately_while_a_batch_is_waiting() {
+        let inbox = WakeInbox::new();
+        register(
+            &inbox,
+            "parent",
+            &batch("parallel", MIN_DELEGATE_BATCH_SIZE),
+            "one",
+        )
+        .unwrap();
+        complete(&inbox, "parent", "one");
+        complete(&inbox, "parent", "ungrouped");
+        let events = inbox.events_for("parent");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, KIND_DELEGATE_COMPLETION);
+        assert_eq!(events[0].payload["run_id"], "ungrouped");
+    }
+
+    #[test]
+    fn group_cap_allows_existing_groups_to_finish_and_releases_their_slots() {
+        let inbox = WakeInbox::new();
+        for n in 0..MAX_TRACKED_BATCH_GROUPS {
+            register(
+                &inbox,
+                "parent",
+                &batch(&format!("group-{n}"), MIN_DELEGATE_BATCH_SIZE),
+                &format!("run-{n}"),
+            )
+            .unwrap();
+        }
+        let new_group = batch("another-group", MIN_DELEGATE_BATCH_SIZE);
+        assert!(matches!(
+            register(&inbox, "parent", &new_group, "new"),
+            Err(BatchAdmissionError::AtCapacity)
+        ));
+        assert!(matches!(
+            register(
+                &inbox,
+                "parent",
+                &batch("group-0", MAX_DELEGATE_BATCH_SIZE),
+                "sibling"
+            ),
+            Err(BatchAdmissionError::Conflict)
+        ));
+        register(
+            &inbox,
+            "parent",
+            &batch("group-0", MIN_DELEGATE_BATCH_SIZE),
+            "sibling",
+        )
+        .unwrap();
+        complete(&inbox, "parent", "run-0");
+        complete(&inbox, "parent", "sibling");
+        register(&inbox, "parent", &new_group, "new").unwrap();
+        assert_eq!(inbox.events_for("parent").len(), 1);
+    }
+
+    #[test]
+    fn same_group_id_is_scoped_to_each_parent() {
+        let inbox = WakeInbox::new();
+        let group = batch("same", MIN_DELEGATE_BATCH_SIZE);
+        register(&inbox, "parent-a", &group, "a").unwrap();
+        register(&inbox, "parent-b", &group, "b").unwrap();
+        complete(&inbox, "parent-a", "a");
+        complete(&inbox, "parent-b", "b");
+        assert_eq!(inbox.latest_sequence(), 0);
     }
 
     #[test]
