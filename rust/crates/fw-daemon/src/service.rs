@@ -69,6 +69,7 @@ fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn checked(cmd: &mut Command) -> io::Result<()> {
     let output = cmd.output()?;
     if output.status.success() {
@@ -439,6 +440,7 @@ fn launch(
     staging: bool,
 ) -> io::Result<Option<ExitReceiver>> {
     verify_dir_no_reparse(dir)?;
+    #[allow(unused_variables)]
     if !detached && let Some(id) = registration(dir)? {
         #[cfg(windows)]
         {
@@ -579,6 +581,7 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(30));
     }
+    #[allow(unused_variables)]
     if let Some(id) = registration(dir)? {
         #[cfg(windows)]
         checked(scheduler().args(["/Change", "/TN", &id, "/Disable"]))?;
