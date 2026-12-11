@@ -74342,7 +74342,7 @@ html, body {
       loopEditRunNowBtn.disabled = false;
       loopEditRunNowBtn.title = hasSched
         ? ("Trigger immediate run via POST /v1/schedules/" + item.schedule_id + "/run")
-        : "Requires a daemon-backed sched-* schedule ID";
+        : "Register this loop in the daemon and trigger an immediate run";
     }
 
     if (loopEditDeleteBtn) {
@@ -74364,7 +74364,7 @@ html, body {
     } else if (isScheduleBackedId(item.schedule_id)) {
       setStatus(loopEditStatusBanner, "Backed by native daemon schedule " + item.schedule_id + " (PATCH /v1/schedules/" + item.schedule_id + ").", "is-ok");
     } else if (item.pendingSync) {
-      setStatus(loopEditStatusBanner, "Local override active — pending daemon Wave B upgrade.", "is-warn");
+      setStatus(loopEditStatusBanner, "Saved locally — not yet synced to the daemon.", "is-warn");
     } else {
       setStatus(loopEditStatusBanner, "Edits persist to daemon when available, with automatic localStorage fallback.", "");
     }
@@ -74391,7 +74391,7 @@ html, body {
       res = await apiJson("/v1/schedules/" + encodeURIComponent(schedId), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: Boolean(nextEnabled), status: nextEnabled ? "active" : "paused" })
+        body: JSON.stringify({ status: nextEnabled ? "active" : "paused" })
       });
     } else {
       res = await apiJson("/v1/loops/toggle", {
@@ -74451,14 +74451,57 @@ html, body {
         updated_at: new Date().toISOString()
       });
       writeLoopOverrides(store);
-      setBothLoopBanners("Saved locally — pending daemon Wave B upgrade (\"" + label + "\" " + (nextEnabled ? "active" : "paused") + ").", "is-warn");
-      toast("Saved locally — pending daemon Wave B upgrade");
+      setBothLoopBanners("Saved locally — daemon unreachable (\"" + label + "\" " + (nextEnabled ? "active" : "paused") + ").", "is-warn");
+      toast("Saved locally (daemon unreachable)");
       renderAllLoops();
       return;
     }
 
     const detail = formatLoopApiError(res);
     setBothLoopBanners("Toggle failed for " + label + ": " + detail, "is-err");
+  }
+
+  function toDaemonScheduleCategory(category) {
+    return normalizeLoopCategory(category, LOOP_CAT_IMPROVEMENT) === LOOP_CAT_AUTOPILOT
+      ? "autopilot"
+      : "custom";
+  }
+
+  function buildDaemonCreateSchedulePayload(opts) {
+    const parsedCadence = parseCadencePayload(opts.cadenceRaw);
+    const payload = {
+      name: opts.name,
+      prompt: opts.prompt,
+      cadence: parsedCadence.cadenceObj,
+      category: toDaemonScheduleCategory(opts.category),
+      status: opts.enabled ? "active" : "paused"
+    };
+    if (opts.provider) payload.provider = opts.provider;
+    return { payload, parsedCadence };
+  }
+
+  function buildDaemonPatchSchedulePayload(opts) {
+    const parsedCadence = parseCadencePayload(opts.cadenceRaw);
+    return {
+      payload: {
+        name: opts.name,
+        prompt: opts.prompt,
+        cadence: parsedCadence.cadenceObj,
+        category: toDaemonScheduleCategory(opts.category),
+        status: opts.enabled ? "active" : "paused"
+      },
+      parsedCadence
+    };
+  }
+
+  function extractScheduleIdFromResponse(data) {
+    if (!data || typeof data !== "object") return "";
+    return String(
+      (data.schedule && data.schedule.id)
+      || data.schedule_id
+      || data.id
+      || ""
+    ).trim();
   }
 
   async function saveLoopFromEditor() {
@@ -74494,25 +74537,30 @@ html, body {
     const baseSlug = slugify(name).slice(0, LOOP_ID_SLUG_MAX_LEN) || "custom-loop";
     const loopId = isNew ? ("custom-" + baseSlug + "-" + Date.now().toString(36)) : activeEditingLoop.id;
     let scheduleId = (!isNew && activeEditingLoop.schedule_id) ? String(activeEditingLoop.schedule_id) : "";
-    const parsedCadence = parseCadencePayload(cadenceRaw);
-    const desc = deriveShortDesc(prompt, !isNew && activeEditingLoop.desc && prompt === activeEditingLoop.prompt ? activeEditingLoop.desc : "");
-
-    const schedulePayload = Object.assign({
+    const { payload: createSchedulePayload, parsedCadence } = buildDaemonCreateSchedulePayload({
       name,
       category,
+      cadenceRaw,
       provider,
       prompt,
-      enabled,
-      status: enabled ? "active" : "paused",
-      cadence: parsedCadence.cadence
-    }, parsedCadence.cadence === "cron" ? { cron: parsedCadence.cron } : { every_secs: parsedCadence.every_secs });
+      enabled
+    });
+    const { payload: patchSchedulePayload } = buildDaemonPatchSchedulePayload({
+      name,
+      category,
+      cadenceRaw,
+      provider,
+      prompt,
+      enabled
+    });
+    const desc = deriveShortDesc(prompt, !isNew && activeEditingLoop.desc && prompt === activeEditingLoop.prompt ? activeEditingLoop.desc : "");
 
     if (loopEditSaveBtn) loopEditSaveBtn.disabled = true;
     setStatus(loopEditStatusBanner, "Saving \"" + name + "\"…", "");
 
     let daemonSaved = false;
     let daemonErrorDetail = "";
-    let waveBNotReady = false;
+    let daemonUnavailable = false;
 
     try {
       let res;
@@ -74520,17 +74568,17 @@ html, body {
         res = await apiJson("/v1/schedules/" + encodeURIComponent(scheduleId), {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(schedulePayload)
+          body: JSON.stringify(patchSchedulePayload)
         });
       } else if (isNew) {
         res = await apiJson("/v1/schedules", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(schedulePayload)
+          body: JSON.stringify(createSchedulePayload)
         });
-        if (res.ok && res.data && typeof res.data === "object") {
-          const createdId = res.data.id || res.data.schedule_id || (res.data.schedule && res.data.schedule.id) || "";
-          if (createdId) scheduleId = String(createdId);
+        if (res.ok) {
+          const createdId = extractScheduleIdFromResponse(res.data);
+          if (createdId) scheduleId = createdId;
         }
       } else {
         res = await apiJson("/v1/loops/toggle", {
@@ -74543,8 +74591,19 @@ html, body {
             enabled
           })
         });
-        if (res.ok && res.data && typeof res.data === "object" && (res.data.schedule_id || (res.data.schedule && res.data.schedule.id))) {
-          scheduleId = String(res.data.schedule_id || res.data.schedule.id);
+        if (res.ok) {
+          const linkedId = extractScheduleIdFromResponse(res.data);
+          if (linkedId) scheduleId = linkedId;
+        } else if (isWaveBUnavailableStatus(res.status)) {
+          res = await apiJson("/v1/schedules", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(createSchedulePayload)
+          });
+          if (res.ok) {
+            const createdId = extractScheduleIdFromResponse(res.data);
+            if (createdId) scheduleId = createdId;
+          }
         }
       }
 
@@ -74571,10 +74630,10 @@ html, body {
           }
         });
         if (isScheduleBackedId(scheduleId)) {
-          nativeSchedulesById[scheduleId] = Object.assign({}, nativeSchedulesById[scheduleId] || {}, schedulePayload, { id: scheduleId });
+          nativeSchedulesById[scheduleId] = Object.assign({}, nativeSchedulesById[scheduleId] || {}, createSchedulePayload, { id: scheduleId });
         }
       } else if (isWaveBUnavailableStatus(res.status) || res.status === 0 || res.status === LOOP_HTTP_UNAUTHORIZED || res.status === LOOP_HTTP_FORBIDDEN) {
-        waveBNotReady = true;
+        daemonUnavailable = true;
       } else {
         daemonErrorDetail = formatLoopApiError(res);
       }
@@ -74611,11 +74670,11 @@ html, body {
         setStatus(loopEditStatusBanner, msg, "is-ok");
         toast("Saved to daemon");
         closeLoopEditor();
-      } else if (waveBNotReady) {
-        const msg = "Saved locally — pending daemon Wave B upgrade (\"" + name + "\").";
+      } else if (daemonUnavailable) {
+        const msg = "Saved locally — daemon unavailable (\"" + name + "\").";
         setBothLoopBanners(msg, "is-warn");
         setStatus(loopEditStatusBanner, msg, "is-warn");
-        toast("Saved locally — pending daemon Wave B upgrade");
+        toast("Saved locally (daemon unavailable)");
         closeLoopEditor();
       } else {
         const msg = "Saved locally (daemon returned: " + daemonErrorDetail + ").";
@@ -74631,17 +74690,103 @@ html, body {
 
   async function runLoopNowFromEditor() {
     if (!activeEditingLoop) return;
-    const schedId = String(activeEditingLoop.schedule_id || "").trim();
-    const label = activeEditingLoop.name || activeEditingLoop.id;
-    if (!isScheduleBackedId(schedId)) {
-      const msg = "Run Now requires a daemon-backed schedule ID (sched-*). Pending daemon Wave B upgrade for \"" + label + "\".";
-      setStatus(loopEditStatusBanner, msg, "is-warn");
-      toast("No daemon schedule ID yet");
-      return;
-    }
+    const loopId = activeEditingLoop.id;
+    let schedId = String(activeEditingLoop.schedule_id || "").trim();
+    const name = String((loopEditName && loopEditName.value) || activeEditingLoop.name || loopId).trim();
+    const category = normalizeLoopCategory((loopEditCategory && loopEditCategory.value) || activeEditingLoop.category, LOOP_CAT_IMPROVEMENT);
+    const cadenceRaw = String((loopEditCadence && loopEditCadence.value) || activeEditingLoop.cadence || "hourly").trim() || "hourly";
+    const provider = normalizeProviderValue((loopEditProvider && loopEditProvider.value) || activeEditingLoop.provider);
+    const prompt = String((loopEditPrompt && loopEditPrompt.value) || activeEditingLoop.prompt || activeEditingLoop.desc || "").trim();
+    const enabled = loopEditStatusToggle
+      ? (loopEditStatusToggle.getAttribute("aria-checked") === "true")
+      : (activeEditingLoop.enabled !== false);
+    const label = name || loopId;
+
     if (loopEditRunNowBtn) loopEditRunNowBtn.disabled = true;
-    setStatus(loopEditStatusBanner, "Triggering POST /v1/schedules/" + schedId + "/run…", "");
     try {
+      if (!isScheduleBackedId(schedId)) {
+        if (!name || !prompt) {
+          setStatus(loopEditStatusBanner, "Loop Name and Prompt are required before registering and running.", "is-err");
+          toast("Name and prompt required");
+          return;
+        }
+        setStatus(loopEditStatusBanner, "Registering \"" + label + "\" in daemon via POST /v1/schedules…", "");
+        const { payload: createSchedulePayload, parsedCadence } = buildDaemonCreateSchedulePayload({
+          name,
+          category,
+          cadenceRaw,
+          provider,
+          prompt,
+          enabled
+        });
+        const regRes = await apiJson("/v1/schedules", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(createSchedulePayload)
+        });
+        if (!regRes.ok) {
+          const detail = formatLoopApiError(regRes);
+          setStatus(loopEditStatusBanner, "Could not register schedule before Run Now: " + detail, "is-err");
+          toast("Schedule registration failed");
+          return;
+        }
+        const createdId = extractScheduleIdFromResponse(regRes.data);
+        if (!isScheduleBackedId(createdId)) {
+          setStatus(loopEditStatusBanner, "Daemon created schedule but returned no sched-* ID.", "is-err");
+          toast("Invalid schedule ID returned");
+          return;
+        }
+        schedId = createdId;
+        activeEditingLoop.schedule_id = schedId;
+        const desc = deriveShortDesc(prompt, activeEditingLoop.desc || "");
+        const savedLive = Object.assign({}, loopsLiveMap[loopId] || {}, {
+          id: loopId,
+          schedule_id: schedId,
+          name,
+          category,
+          cadence: parsedCadence.label,
+          provider,
+          prompt,
+          desc,
+          enabled
+        });
+        loopsLiveMap[loopId] = savedLive;
+        [catalogImprovement, catalogAutopilot].forEach((arr) => {
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i] && String(arr[i].id) === String(loopId)) {
+              arr[i] = Object.assign({}, arr[i], savedLive);
+            }
+          }
+        });
+        nativeSchedulesById[schedId] = Object.assign({}, nativeSchedulesById[schedId] || {}, createSchedulePayload, { id: schedId });
+        const store = readLoopOverrides();
+        const record = {
+          id: loopId,
+          schedule_id: schedId,
+          name,
+          category,
+          cadence: parsedCadence.label,
+          provider,
+          prompt,
+          desc,
+          enabled,
+          is_custom: Boolean(activeEditingLoop.isCustom),
+          pending_sync: false,
+          updated_at: new Date().toISOString()
+        };
+        if (record.is_custom) {
+          store.custom[loopId] = record;
+          delete store.overrides[loopId];
+        } else {
+          store.overrides[loopId] = record;
+        }
+        writeLoopOverrides(store);
+        if (loopEditModeTag) loopEditModeTag.textContent = schedId;
+        if (loopEditRunNowBtn) loopEditRunNowBtn.title = "Trigger immediate run via POST /v1/schedules/" + schedId + "/run";
+        renderAllLoops();
+      }
+
+      setStatus(loopEditStatusBanner, "Triggering POST /v1/schedules/" + schedId + "/run…", "");
       const res = await apiJson("/v1/schedules/" + encodeURIComponent(schedId) + "/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -74653,7 +74798,7 @@ html, body {
         setBothLoopBanners(msg, "is-ok");
         toast("Triggered " + label);
       } else if (isWaveBUnavailableStatus(res.status) || res.status === LOOP_HTTP_UNAUTHORIZED || res.status === LOOP_HTTP_FORBIDDEN) {
-        const msg = "POST /v1/schedules/" + schedId + "/run returned HTTP " + res.status + " — verify daemon auth or Wave B upgrade.";
+        const msg = "POST /v1/schedules/" + schedId + "/run returned HTTP " + res.status + " — verify daemon auth and schedule status.";
         setStatus(loopEditStatusBanner, msg, "is-warn");
         toast("Run Now unavailable (HTTP " + res.status + ")");
       } else {
@@ -74900,7 +75045,7 @@ html, body {
       catalogImprovement = [];
       catalogAutopilot = [];
       const msg = isWaveBUnavailableStatus(res.status)
-        ? "All loops editable locally · Wave B daemon endpoint /v1/loops/catalog not yet active (HTTP " + res.status + ")."
+        ? "All loops editable locally · daemon endpoint /v1/loops/catalog unavailable (HTTP " + res.status + ")."
         : ("Loop catalog offline (HTTP " + (res.status || "offline") + ") · local edits enabled.");
       setBothLoopBanners(msg, "is-warn");
     }
