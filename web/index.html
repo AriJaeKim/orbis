@@ -51835,11 +51835,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const STORAGE_KEY = "fw.projects.v1";
 
   const DEFAULT_PROJECTS = [];
-  const LEGACY_SAMPLE_PROJECT_IDS = new Set([
-    "proj-sample-web",
-    "proj-api-service",
-    "proj-local-compute"
-  ]);
+  const LEGACY_SAMPLE_PROJECT_NAMES = {
+    "proj-sample-web": "Sample Web App",
+    "proj-api-service": "API Service",
+    "proj-local-compute": "Local Compute"
+  };
+
+  function isUneditedLegacySample(p) {
+    if (!p || typeof p !== "object") return false;
+    const expected = LEGACY_SAMPLE_PROJECT_NAMES[p.id];
+    return Boolean(expected && String(p.name || "").trim() === expected);
+  }
 
   function loadProjects() {
     try {
@@ -51847,7 +51853,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          const cleaned = parsed.filter((p) => p && !LEGACY_SAMPLE_PROJECT_IDS.has(p.id));
+          const cleaned = parsed.filter((p) => p && !isUneditedLegacySample(p));
           if (cleaned.length !== parsed.length) {
             try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned)); } catch (_) {}
           }
@@ -51857,6 +51863,117 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } catch (_) {}
     return DEFAULT_PROJECTS.slice();
   }
+
+  async function hydrateProjectsFromDaemonWorkspaces() {
+    if (projects.length > 0) return;
+    try {
+      const res = await fetch("/v1/workspace/tree", { credentials: "same-origin", cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const roots = Array.isArray(data && data.roots) ? data.roots : [];
+      if (!roots.length) return;
+      const discovered = roots.map((r, idx) => {
+        const rootName = typeof r === "string" ? r : String((r && (r.name || r.id || r.path)) || ("Workspace " + (idx + 1)));
+        const slug = rootName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || ("ws-" + (idx + 1));
+        return {
+          id: "proj-ws-" + slug,
+          name: rootName.slice(0, 80),
+          priority: idx + 1,
+          status: "active",
+          repoTag: rootName + " · Workspace",
+          matchTerms: [rootName.toLowerCase()],
+          pinnedProject: idx < 2,
+          pinnedOverview: idx < 2,
+          orchestrator: "Automatic",
+          goal: "Connected local workspace repository.",
+          queue: [],
+          timeline: [],
+          docs: [],
+          rules: [],
+          threads: [],
+          prompts: []
+        };
+      });
+      if (discovered.length && projects.length === 0) {
+        projects = discovered;
+        saveProjects();
+        if (typeof renderAll === "function") renderAll();
+      }
+    } catch (_) {}
+  }
+  setTimeout(hydrateProjectsFromDaemonWorkspaces, 300);
+
+  // Pull-to-refresh when scrolled to the very top of the page
+  (function installPullToRefresh() {
+    if (window.__fwPullToRefreshInstalled) return;
+    window.__fwPullToRefreshInstalled = true;
+    const PULL_THRESHOLD_PX = 76;
+    const PULL_MAX_PX = 128;
+    const PULL_RESET_MS = 420;
+    let startY = 0;
+    let pulling = false;
+    let refreshing = false;
+    let deltaY = 0;
+
+    const pill = document.createElement("div");
+    pill.id = "fwPullToRefreshPill";
+    pill.setAttribute("aria-live", "polite");
+    pill.style.cssText =
+      "position:fixed;top:12px;left:50%;transform:translate(-50%,-72px);z-index:9999;" +
+      "padding:8px 16px;border-radius:999px;font-size:12.5px;font-weight:600;" +
+      "background:rgba(17,24,39,0.92);color:#e2e8f0;border:1px solid rgba(138,180,248,0.45);" +
+      "box-shadow:0 8px 24px rgba(0,0,0,0.45);pointer-events:none;opacity:0;" +
+      "transition:transform 280ms cubic-bezier(0.22,1,0.36,1),opacity 220ms ease;";
+    pill.textContent = "Pull to refresh";
+    document.body.appendChild(pill);
+
+    function isAtTop() {
+      const scroller = document.scrollingElement || document.documentElement;
+      return (window.scrollY || (scroller && scroller.scrollTop) || 0) <= 0;
+    }
+
+    window.addEventListener("touchstart", (ev) => {
+      if (refreshing || ev.touches.length !== 1 || !isAtTop()) {
+        pulling = false;
+        return;
+      }
+      startY = ev.touches[0].clientY;
+      deltaY = 0;
+      pulling = true;
+    }, { passive: true });
+
+    window.addEventListener("touchmove", (ev) => {
+      if (!pulling || refreshing || ev.touches.length !== 1) return;
+      const dy = ev.touches[0].clientY - startY;
+      if (dy <= 0 || !isAtTop()) {
+        deltaY = 0;
+        pill.style.opacity = "0";
+        pill.style.transform = "translate(-50%,-72px)";
+        return;
+      }
+      deltaY = Math.min(PULL_MAX_PX, dy * 0.55);
+      pill.style.opacity = String(Math.min(1, deltaY / PULL_THRESHOLD_PX));
+      pill.style.transform = "translate(-50%," + Math.round(deltaY - 56) + "px)";
+      pill.textContent = deltaY >= PULL_THRESHOLD_PX ? "Release to refresh" : "Pull to refresh";
+    }, { passive: true });
+
+    window.addEventListener("touchend", () => {
+      if (!pulling) return;
+      pulling = false;
+      if (deltaY >= PULL_THRESHOLD_PX && !refreshing) {
+        refreshing = true;
+        pill.style.opacity = "1";
+        pill.style.transform = "translate(-50%,8px)";
+        pill.textContent = "Refreshing…";
+        window.location.reload();
+        setTimeout(() => { refreshing = false; }, PULL_RESET_MS);
+      } else {
+        pill.style.opacity = "0";
+        pill.style.transform = "translate(-50%,-72px)";
+      }
+      deltaY = 0;
+    }, { passive: true });
+  })();
 
   let projects = loadProjects();
   let activeProjectId = null;
@@ -68739,7 +68856,22 @@ details.new-advanced-menu > summary:hover {
     user-select: none !important;
     -webkit-user-select: none !important;
     cursor: grab !important;
-    transition: width 200ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 160ms ease, transform 160ms ease, box-shadow 160ms ease !important;
+    transition: width 520ms cubic-bezier(0.22, 1, 0.36, 1), height 520ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 520ms cubic-bezier(0.22, 1, 0.36, 1), left 520ms cubic-bezier(0.22, 1, 0.36, 1), right 520ms cubic-bezier(0.22, 1, 0.36, 1), top 520ms cubic-bezier(0.22, 1, 0.36, 1), bottom 520ms cubic-bezier(0.22, 1, 0.36, 1), opacity 420ms ease, transform 520ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease !important;
+  }
+  @keyframes fwOrbPillMorphIn {
+    0% { opacity: 0.35; transform: scale(0.76) translateY(8px); }
+    65% { opacity: 1; transform: scale(1.02) translateY(-1px); }
+    100% { opacity: 1; transform: scale(1) translateY(0); }
+  }
+  @keyframes fwOrbTabReveal {
+    0% { opacity: 0; transform: scale(0.84) translateY(6px); }
+    100% { opacity: 1; transform: scale(1) translateY(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bottom-nav, .bottom-nav.is-pill-open, .bottom-nav.is-pill-open .bottom-tab {
+      transition: none !important;
+      animation: none !important;
+    }
   }
   .bottom-nav.has-custom-pos:not(.is-pill-open) {
     right: auto !important;
@@ -68791,6 +68923,7 @@ details.new-advanced-menu > summary:hover {
     gap: 2px !important;
     touch-action: auto !important;
     cursor: default !important;
+    animation: fwOrbPillMorphIn 520ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
   }
   .bottom-nav.is-pill-open #fwNavOrbToggle {
     display: none !important;
@@ -68800,6 +68933,7 @@ details.new-advanced-menu > summary:hover {
     flex: 1 1 0;
     min-width: 0;
     padding: 4px 2px !important;
+    animation: fwOrbTabReveal 480ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
   }
   .bottom-nav.is-pill-open .bottom-tab-orbit .orbit-medallion {
     margin-top: 0 !important;
