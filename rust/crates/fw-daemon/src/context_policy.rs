@@ -1141,11 +1141,28 @@ pub fn build_deterministic_fallback_summary(turns: &[CompactionTurn]) -> String 
     render_fallback_summary(turns, |_| {})
 }
 
+fn truncate_utf8_preview(text: &str, max_bytes: usize) -> String {
+    const ELLIPSIS: &str = "...";
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let keep = max_bytes.saturating_sub(ELLIPSIS.len());
+    let mut boundary = keep.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let mut out = String::with_capacity(boundary + ELLIPSIS.len());
+    out.push_str(&text[..boundary]);
+    out.push_str(ELLIPSIS);
+    out
+}
+
 fn render_fallback_summary(
     turns: &[CompactionTurn],
     mut on_covered: impl FnMut((usize, usize)),
 ) -> String {
     const SECTION_BUDGET_BYTES: usize = MAX_FALLBACK_SUMMARY_BYTES / EPISTEMIC_SECTIONS.len();
+    const MAX_FALLBACK_RECORD_PREVIEW_BYTES: usize = 160;
     const OMITTED: &str = "- Additional records remain in the transcript.\n";
     const NO_EVIDENCE: &str = "- No entries supplied for this section.\n";
     const BULLET: &str = "- ";
@@ -1156,18 +1173,31 @@ fn render_fallback_summary(
         summary.push_str("## ");
         summary.push_str(heading);
         summary.push('\n');
-        let mut entries = section_entries(turns, section).peekable();
-        if entries.peek().is_none() {
+        let entries: Vec<_> = section_entries(turns, section).collect();
+        if entries.is_empty() {
             summary.push_str(NO_EVIDENCE);
+            continue;
+        }
+        let retained_count = entries
+            .iter()
+            .filter(|(_, entry)| !entry.replaceable_by_summary())
+            .count();
+        if retained_count > 0 {
+            let line = format!(
+                "- {retained_count} non-replaceable record(s) retained verbatim in the transcript.\n"
+            );
+            if summary.len() + line.len() + OMITTED.len() <= section_end {
+                summary.push_str(&line);
+            }
         }
         let mut omitted = false;
         for (position, entry) in entries {
-            let available = section_end - summary.len() - OMITTED.len();
-            if entry.content.len() > available {
-                omitted = true;
+            if !entry.replaceable_by_summary() {
                 continue;
             }
-            let quoted = quote_record(&entry.content);
+            let available = section_end.saturating_sub(summary.len() + OMITTED.len());
+            let preview = truncate_utf8_preview(&entry.content, MAX_FALLBACK_RECORD_PREVIEW_BYTES);
+            let quoted = quote_record(&preview);
             if BULLET.len() + quoted.len() + '\n'.len_utf8() > available {
                 omitted = true;
                 continue;
@@ -1175,9 +1205,7 @@ fn render_fallback_summary(
             summary.push_str(BULLET);
             summary.push_str(&quoted);
             summary.push('\n');
-            if entry.replaceable_by_summary() {
-                on_covered(position);
-            }
+            on_covered(position);
         }
         if omitted {
             summary.push_str(OMITTED);
@@ -1249,23 +1277,33 @@ pub fn compact_context(
         .filter(|summary| {
             !summary.trim().is_empty() && estimate_entry_tokens(summary) < replaceable_tokens
         });
-    result.summary = Some(match summary {
+    result.summary = match summary {
         Some(summary) => {
             for turn in &mut result.turns[..historical] {
                 turn.retain(|entry| !entry.replaceable_by_summary());
             }
-            CompactionSummary::Model(summary)
+            Some(CompactionSummary::Model(summary))
         }
         None => {
             let mut covered = Vec::new();
-            let summary = render_fallback_summary(&result.turns, |position| covered.push(position));
-            covered.sort_unstable();
-            for (turn, entry) in covered.into_iter().rev() {
-                result.turns[turn].remove(entry);
+            let fallback =
+                render_fallback_summary(&result.turns, |position| covered.push(position));
+            let removed_tokens = estimate_tokens(
+                covered
+                    .iter()
+                    .map(|&(turn, entry)| &result.turns[turn][entry]),
+            );
+            if !covered.is_empty() && estimate_entry_tokens(&fallback) < removed_tokens {
+                covered.sort_unstable();
+                for (turn, entry) in covered.into_iter().rev() {
+                    result.turns[turn].remove(entry);
+                }
+                Some(CompactionSummary::Fallback(fallback))
+            } else {
+                None
             }
-            CompactionSummary::Fallback(summary)
         }
-    });
+    };
     Some(result)
 }
 
@@ -1488,8 +1526,7 @@ mod tests {
         ]);
         let expected = build_deterministic_fallback_summary(&turns);
         assert!(expected.len() <= MAX_FALLBACK_SUMMARY_BYTES);
-        assert!(expected.contains("quota remains unknown"));
-        assert!(expected.contains("Additional records remain in the transcript"));
+        assert!(expected.contains("non-replaceable record(s) retained verbatim"));
         for (_, heading) in EPISTEMIC_SECTIONS {
             assert!(expected.contains(heading));
         }
@@ -1501,8 +1538,48 @@ mod tests {
                 result.summary,
                 Some(CompactionSummary::Fallback(expected.clone()))
             );
-            assert_eq!(result.turns, turns);
+            // Replaceable VerifiedFact moved into bounded fallback; non-replaceable entries stay verbatim.
+            assert_eq!(result.turns[0], turns[0][1..]);
         }
+    }
+
+    #[test]
+    fn fallback_never_increases_estimated_token_count() {
+        let tiny_turns = with_recent(vec![
+            entry(CompactionEntryKind::VerifiedFact, "ok"),
+            entry(CompactionEntryKind::Unknown, "quota remains unknown"),
+        ]);
+        let tiny_input = CompactionInput {
+            used_tokens: Some(100_000),
+            ..compaction_input(&tiny_turns)
+        };
+        let tiny_result = compact_context(&compaction_policy(), tiny_input, |_| None).unwrap();
+        assert_eq!(tiny_result.summary, None);
+        assert_eq!(tiny_result.turns, tiny_turns);
+
+        let padding = "verified context record ".repeat(20);
+        let turns = with_recent(vec![
+            entry(CompactionEntryKind::VerifiedFact, format!("fact-1 {padding}")),
+            entry(CompactionEntryKind::VerifiedFact, format!("fact-2 {padding}")),
+            entry(CompactionEntryKind::Conversation, format!("note-1 {padding}")),
+            entry(CompactionEntryKind::Conversation, format!("note-2 {padding}")),
+            entry(CompactionEntryKind::Unknown, "quota remains unknown"),
+        ]);
+        let before_tokens = estimate_tokens(turns.iter().flatten());
+        let input = CompactionInput {
+            used_tokens: Some(100_000),
+            ..compaction_input(&turns)
+        };
+        let result = compact_context(&compaction_policy(), input, |_| None).unwrap();
+        let Some(CompactionSummary::Fallback(summary)) = result.summary else {
+            panic!("expected net-shrinking deterministic fallback");
+        };
+        let after_tokens =
+            estimate_tokens(result.turns.iter().flatten()) + estimate_entry_tokens(&summary);
+        assert!(
+            after_tokens < before_tokens,
+            "fallback must strictly reduce estimated tokens ({after_tokens} < {before_tokens})"
+        );
     }
 
     #[test]
@@ -1523,8 +1600,8 @@ mod tests {
         };
         assert!(summary.contains("\"tests passed\""));
         assert!(summary.contains("\"unverified claim\""));
-        assert!(summary.contains("\"quota remains unknown\""));
-        assert_eq!(result.turns[0], turns[0][2..]);
+        assert!(summary.contains("1 non-replaceable record(s) retained verbatim"));
+        assert_eq!(result.turns[0], vec![turns[0][2].clone()]);
         assert_eq!(&result.turns[1..], &turns[1..]);
     }
 
@@ -1674,7 +1751,7 @@ mod tests {
             result.summary,
             Some(CompactionSummary::Fallback(_))
         ));
-        assert_eq!(result.turns, turns);
+        assert!(result.turns[0].is_empty());
     }
 
     #[test]
