@@ -5,8 +5,10 @@
 //! shared [`WakeInbox`] for the watching thread when checks reach a terminal pass or fail,
 //! when reviews change, or when the PR merges or closes (which also removes the watch).
 //! Failed CI logs and failed-job reruns go through `gh run view --log-failed`,
-//! `gh pr checks` and `gh run rerun --failed`. A missing or failing `gh` never panics or
-//! blocks the daemon: requests answer `gh_unavailable` and the tick records the error.
+//! `gh pr checks` and `gh run rerun --failed`. A missing or failing `gh` never panics
+//! the daemon: requests answer `gh_unavailable`, background ticks run asynchronously
+//! without blocking HTTP traffic, and synchronous `gh` requests are strictly bounded
+//! by [`GH_TIMEOUT`] and [`MAX_REQUEST_GH_BUDGET`].
 #![forbid(unsafe_code)]
 
 use crate::wake_inbox::{KIND_PR_UPDATE, WakeInbox};
@@ -47,7 +49,8 @@ const STATE_VERSION: u32 = 1;
 const MAX_STATE_BYTES: usize = 1024 * 1024;
 const MAX_VIEW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FAILED_CHECK_NAMES: usize = 20;
-const GH_TIMEOUT: Duration = Duration::from_secs(20);
+const GH_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REQUEST_GH_BUDGET: Duration = Duration::from_secs(30);
 const GH_POLL: Duration = Duration::from_millis(20);
 const VIEW_FIELDS: &str = "number,title,state,isDraft,headRefOid,reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup";
 
@@ -933,12 +936,16 @@ impl PrWatcher {
         let max_bytes = max_bytes
             .unwrap_or(DEFAULT_LOG_BYTES)
             .clamp(MIN_LOG_BYTES, MAX_LOG_BYTES);
+        let request_deadline = Instant::now() + MAX_REQUEST_GH_BUDGET;
         let run_ids = match run_id {
             Some(0) => return Err(PrWatchError::new(400, "invalid_run_id")),
             Some(run) => vec![run],
             None => self.current_failed_runs(&pr)?,
         };
         if run_ids.is_empty() {
+            if Instant::now() >= request_deadline {
+                return Err(PrWatchError::new(504, "gh_timeout"));
+            }
             let checks = self.gh.pr_checks(&pr, max_bytes)?;
             return Ok(json!({
                 "id": id,
@@ -953,6 +960,10 @@ impl PrWatcher {
         let per_run = (max_bytes / take).max(MIN_LOG_BYTES);
         let mut runs = Vec::new();
         for run in run_ids.iter().take(take) {
+            if Instant::now() >= request_deadline {
+                runs.push(json!({ "run_id": run, "error": "gh_timeout" }));
+                break;
+            }
             match self.gh.run_log_failed(&pr, *run, per_run) {
                 Ok(out) => runs.push(json!({
                     "run_id": run,
@@ -976,6 +987,7 @@ impl PrWatcher {
     /// runs (409 `no_failed_runs` when none).
     pub fn ci_rerun(&self, id: &str, run_id: Option<u64>) -> Result<Value, PrWatchError> {
         let pr = self.watched_pr(id)?;
+        let request_deadline = Instant::now() + MAX_REQUEST_GH_BUDGET;
         let run_ids = match run_id {
             Some(0) => return Err(PrWatchError::new(400, "invalid_run_id")),
             Some(run) => vec![run],
@@ -987,6 +999,10 @@ impl PrWatcher {
         let mut rerun = Vec::new();
         let mut errors = Vec::new();
         for run in run_ids.iter().take(MAX_RUNS_PER_REQUEST) {
+            if Instant::now() >= request_deadline {
+                errors.push(json!({ "run_id": run, "error": "gh_timeout" }));
+                break;
+            }
             match self.gh.rerun_failed(&pr, *run) {
                 Ok(()) => rerun.push(*run),
                 Err(GhError::Unavailable) => return Err(GhError::Unavailable.into()),
