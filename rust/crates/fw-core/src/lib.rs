@@ -6,6 +6,7 @@ pub mod direct_cli_runner;
 pub mod feedback_scrub;
 pub mod harness_adapter;
 pub mod headless_doctor;
+pub mod jira_adf;
 pub mod json;
 #[cfg(feature = "signing")]
 pub mod license;
