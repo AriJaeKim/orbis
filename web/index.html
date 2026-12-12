@@ -20054,6 +20054,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       </div>
     </header>
     <div class="orch-stream-wrap">
+      <aside id="sideChat" aria-label="Side Chat" hidden>
+        <header><strong>Side Chat</strong><button type="button" aria-label="Close Side Chat">×</button></header>
+        <small>Notes stay on this device until you queue or steer them.</small>
+        <div id="sideNotes" role="log" aria-label="Side messages"></div>
+        <form id="sideCompose">
+          <textarea rows="2" required aria-label="Side message" placeholder="Question or follow-up…"></textarea>
+          <footer><label><input type="checkbox"> Auto-Queue</label><button>Add note</button></footer>
+        </form>
+        <small role="alert"></small>
+      </aside>
       <div class="orch-stream" id="orchStream" role="log" aria-label="Conversation" tabindex="0"></div>
       <div class="orch-threads-block" id="orchThreadsBlock" hidden>
         <div class="orch-threads-head">
@@ -20099,6 +20109,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <div class="orch-pipeline-stages" id="orchPipelineStages" role="list"></div>
       </section>
       <div class="orch-floating-bar">
+        <button type="button" id="sideToggle" class="orch-floating-pill" aria-controls="sideChat" aria-expanded="false">Side Chat</button>
         <button class="orch-floating-pill" id="orchFloatingPill" type="button" title="Inspect active and recent subagents">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span id="orchFloatingAgents">Subagents</span>
@@ -35017,7 +35028,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     async function dispatchLiveOrchPrompt(message, opts) {
       // Ad-Hoc sends spawn independent detached threads, so they never wait on (or block)
       // the main console's in-flight prompt.
-      if (isAdhocRoutingActive()) return runLiveOrchPrompt(message, opts);
+      if (!opts?.sideChat && isAdhocRoutingActive()) return runLiveOrchPrompt(message, opts);
       if (liveDispatchInFlight) return { ok: false, duplicate: true };
       liveDispatchInFlight = true;
       try {
@@ -35071,11 +35082,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
       let createdProject = opts?.project;
-      if (!createdProject && window.__fwPromptRouting?.projectMode === "create") {
+      if (!opts?.sideChat && !createdProject && window.__fwPromptRouting?.projectMode === "create") {
         try { createdProject = await window.FW_PROJECT_CREATE?.preparePrompt?.(promptText); }
         catch (err) { return { ok: false, error: err.message }; }
       }
-      const adhocSend = !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
+      const adhocSend = !opts?.sideChat && !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       if (adhocSend) {
@@ -35087,7 +35098,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           .then((result) => finishAdhocDispatch(result, promptText));
       }
       if (opts?.overview) openPage(true);
-      if (!opts?.existingEntry) {
+      if (!opts?.sideChat && !opts?.existingEntry) {
         inline.value = "";
         draft.value = "";
         afterSendPaint(() => {
@@ -35103,6 +35114,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       jumpToLatest();
       const fail = (reason) => {
         receipt.textContent = "Send failed: " + reason + " ";
+        if (opts?.sideChat) return { ok: false, error: reason };
         const retry = document.createElement("button");
         retry.type = "button";
         retry.className = "mini-btn";
@@ -35132,7 +35144,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let turnOutcome = null;
       setOrchSendRunning(true, promptId);
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, afterSendPaint, project: createdProject })).then((result) => {
+      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, sideChat: opts?.sideChat, afterSendPaint, project: createdProject })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
           latestWorkSnapshot = null;
@@ -35173,7 +35185,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             }));
           } catch (_) {}
           return result;
-        } else if (result && result.networkError && navigator.onLine === false && typeof window.__fwPromotePendingPrompt === "function") {
+        } else if (!opts?.sideChat && result && result.networkError && navigator.onLine === false && typeof window.__fwPromotePendingPrompt === "function") {
           latestWorkSnapshot = null;
           setStatus("Waiting for connection", "warn", "offline", "cached");
           receipt.remove();
@@ -35193,7 +35205,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }).catch((err) => {
         latestWorkSnapshot = null;
         const errMsg = err?.message || "request failed";
-        if (typeof window.__fwPromotePendingPrompt === "function" && navigator.onLine === false) {
+        if (!opts?.sideChat && typeof window.__fwPromotePendingPrompt === "function" && navigator.onLine === false) {
           setStatus("Waiting for connection", "warn", "offline", "cached");
           receipt.remove();
           window.__fwPromotePendingPrompt(userEntry, promptText, promptId);
@@ -36207,7 +36219,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       sendBtn.innerHTML = '<span>■</span><span>Stop</span>';
     }
     try {
-      const sentAttachments = state.attachments.slice(0, 8);
+      const sentAttachments = submitOpts?.sideChat ? [] : state.attachments.slice(0, 8);
       const attachmentsPayload = sentAttachments.map((item) => {
         if (typeof item === "string") return { name: item, type: "text/plain", size: 0, content: "", binary: false };
         return {
@@ -36339,6 +36351,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           })()),
           ...(project?.mainThreadId ? { project: project.ragProjectId || project.id, thread_id: project.mainThreadId,
             record_in_thread: true, rag_auto_inject: true, ad_hoc: false } : {}),
+          ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         });
       let resp = await fetch("/api/prompt", {
@@ -66256,7 +66269,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return picked;
   }
   function removeItem(key, itemId) {
-    takeItem(key, itemId);
+    const removed = takeItem(key, itemId);
+    if (removed?.sideId) window.__fwSideChat?.update(key, removed.sideId, "Draft");
     refresh();
   }
   function submitAsNewTurn(text) {
@@ -66270,7 +66284,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!picked) return;
     bucket(key).paused = false;
     persist();
-    if (isRunHere() && typeof window.__fwOrchSteer === "function") window.__fwOrchSteer(picked.text);
+    if (picked.sideId && isRunHere()) window.__fwSideChat?.steer(key, picked.sideId);
+    else if (picked.sideId && !isRunActive()) runFollowUp(key, picked);
+    else if (isRunHere() && typeof window.__fwOrchSteer === "function") window.__fwOrchSteer(picked.text);
     else if (!isRunActive()) submitAsNewTurn(picked.text);
     else bucket(key).items.unshift(picked);
     refresh();
@@ -66285,6 +66301,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     // Recovered steers bypass the cap: a user's steering message is never dropped.
     if (!steerId && !(opts && opts.front) && t.items.length >= MAX_QUEUED_FOLLOWUPS) return false;
     const entry = newItem(clean, steerId);
+    if (opts?.sideId) entry.sideId = opts.sideId;
     if (opts && opts.front) {
       const firstPlain = t.items.findIndex((i) => !i.steerId);
       t.items.splice(firstPlain < 0 ? t.items.length : firstPlain, 0, entry);
@@ -66317,7 +66334,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!fresh.length) return;
     const t = bucket(threadKey);
     const firstPlain = t.items.findIndex((i) => !i.steerId);
-    const entries = fresh.map((s) => newItem(String(s.message), String(s.id)));
+    const entries = fresh.map((s) => {
+      const item = newItem(String(s.message), String(s.id));
+      const sideId = window.__fwSideChat?.recover(threadKey, item.steerId);
+      if (sideId) item.sideId = sideId;
+      return item;
+    });
     t.items.splice(firstPlain < 0 ? t.items.length : firstPlain, 0, ...entries);
     persist();
     refresh();
@@ -66325,17 +66347,55 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     scheduleDrain();
   }
 
-  function tryDrain() {
+  async function runFollowUp(key, item) {
+    if (!item.sideId) return submitAsNewTurn(item.text);
+    const side = window.__fwSideChat;
+    side?.update(key, item.sideId, "Running");
+    try {
+      const result = await window.__fwOrchDispatchPrompt?.(item.text, {
+        sideChat: true, skipEnsureThread: true, skipNlRoute: true
+      });
+      side?.update(key, item.sideId, result?.ok && !result.aborted ? "Sent" : "Failed");
+    } catch (_) {
+      side?.update(key, item.sideId, "Failed");
+    }
+  }
+
+  // Detached turns run outside the foreground composer. Only drain after the
+  // daemon confirms the selected Ad-Hoc turn has finished.
+  async function tryDrain() {
     const key = currentKey();
     const t = store.threads[key];
     if (!t || !t.items.length || t.paused || draining || isRunActive()) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     draining = true;
-    const next = t.items.shift();
-    persist();
-    refresh();
-    try { submitAsNewTurn(next.text); } finally {
-      window.setTimeout(() => { draining = false; }, DRAIN_SETTLE_MS);
+    let delay = DRAIN_SETTLE_MS;
+    const head = t.items[0];
+    try {
+      if (head.sideId && key.startsWith("adhoc_")) {
+        const response = await fetch("/api/adhoc/" + encodeURIComponent(key), {
+          credentials: "same-origin", cache: "no-store"
+        });
+        const data = response.ok && await response.json();
+        if (currentKey() !== key || t.items[0] !== head || t.paused || isRunActive()) return;
+        if (data?.ok !== true || data.thread?.id !== key) throw Error();
+        if (data.thread.status === "running") {
+          delay = 1800;
+          return;
+        }
+        if (!["completed", "failed"].includes(data.thread.status)) throw Error();
+      }
+      takeItem(key, head.id);
+      refresh();
+      await runFollowUp(key, head);
+    } catch {
+      if (head.sideId && t.items[0] === head) {
+        takeItem(key, head.id);
+        window.__fwSideChat?.update(key, head.sideId, "Failed");
+        refresh();
+      }
+    } finally {
+      window.setTimeout(() => { draining = false; }, delay);
     }
   }
   function scheduleDrain() {
@@ -66412,16 +66472,188 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   });
 
   window.__fwSteerQueueMode = () => (isRunHere() ? sendMode : "queue");
-  window.__fwSteerQueue = { addFollowUp, trackSteer, sweep };
+  window.__fwSteerQueue = { addFollowUp, trackSteer, sweep, currentKey, isRunHere };
 
   // Run state and the active thread change outside this script; re-render and drain on change.
   window.setInterval(() => {
+    window.__fwSideChat?.sync();
     render();
     tryDrain();
   }, RUN_STATE_POLL_MS);
   render();
 })();
 </script>
+<style>
+#sideChat {
+  position:absolute; inset:8px 8px 8px auto; width:320px; z-index:8;
+  box-sizing:border-box; padding:14px; border-radius:16px; font-size:14px;
+  color:var(--menu-text); background:var(--menu-fill); box-shadow:var(--menu-shadow);
+  border:1px solid var(--line-strong);
+  -webkit-backdrop-filter:var(--menu-blur); backdrop-filter:var(--menu-blur);
+}
+#sideChat:not([hidden]) { display:flex; flex-direction:column; gap:8px }
+#sideChat:not([hidden]) ~ #orchStream { margin-inline-end:336px }
+#sideChat :is(header,footer,label,nav) { display:flex; align-items:center; gap:6px }
+#sideChat :is(header,footer) { justify-content:space-between }
+#sideNotes { overflow:auto; flex:1; overscroll-behavior:contain }
+#sideNotes article { border-top:1px solid var(--line-strong); padding:10px 0 }
+#sideNotes p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 0 8px }
+#sideNotes span { padding:4px 8px; border-radius:20px; background:var(--menu-selected); margin-right:auto; font-size:12px }
+#sideNotes [data-state="Failed"] { outline:1px solid currentColor }
+#sideChat :is(button,textarea) { color:inherit; background:var(--menu-field); border:1px solid var(--line-strong); border-radius:10px; padding:7px; font:inherit }
+#sideChat button { cursor:pointer; min-width:36px }
+#sideChat button:disabled { opacity:.55; cursor:default }
+#sideChat textarea { width:100%; box-sizing:border-box; resize:vertical; max-height:25vh }
+#sideChat :focus-visible { outline:2px solid var(--menu-ring); outline-offset:-2px }
+@media (max-width: 800px) {
+  #sideChat { inset:auto 0 0; width:100%; height:min(100%,65dvh); border-radius:16px 16px 0 0 }
+  #sideChat:not([hidden]) ~ #orchStream { margin-inline-end:0 }
+  #orchPage.is-docked-main #sideToggle, #sideToggle, #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 !important }
+  #sideChat textarea { font-size:16px }
+}
+</style>
+<script id="sideChatScript">
+(() => {
+  const pane = document.getElementById("sideChat");
+  const toggle = document.getElementById("sideToggle");
+  const queue = window.__fwSteerQueue;
+  if (!pane || !toggle || !queue) return;
+  const form = pane.querySelector("form");
+  const input = form.querySelector("textarea");
+  const auto = form.querySelector("input");
+  const list = pane.querySelector("[role=log]");
+  const prefix = "fw_side_chat_v1:";
+  const threads = new Map();
+  let active;
+  function read(name) {
+    try { return JSON.parse(localStorage.getItem(prefix + name)); } catch { return null; }
+  }
+  function save(name, value) {
+    try { localStorage.setItem(prefix + name, JSON.stringify(value)); }
+    catch { pane.querySelector("[role=alert]").textContent = "Storage unavailable. Changes are temporary."; }
+  }
+  function thread(key) {
+    if (!threads.has(key)) {
+      const data = read("thread:" + key);
+      const notes = Array.isArray(data?.notes) ? data.notes.filter(n =>
+        typeof n?.text === "string" && typeof n.id === "string") : [];
+      for (const n of notes) {
+        if (n.state === "Running" || n.state === "Sending") n.state = "Failed";
+      }
+      threads.set(key, { notes, draft: typeof data?.draft === "string" ? data.draft : "" });
+    }
+    return threads.get(key);
+  }
+  function sync() {
+    const key = queue.currentKey();
+    if (key === active) return;
+    active = key;
+    input.value = thread(key).draft;
+    auto.checked = false;
+    form.querySelector("button").textContent = "Add note";
+    render();
+  }
+  function update(key, id, state) {
+    const data = thread(key);
+    const note = data.notes.find(n => n.id === id);
+    if (!note) return;
+    note.state = state;
+    save("thread:" + key, data);
+    if (key === active) render();
+  }
+  async function deliver(key, note, action) {
+    if (key !== queue.currentKey()) return sync();
+    note.action = action;
+    update(key, note.id, "Sending");
+    try {
+      if (action === "Queue") {
+        if (!queue.addFollowUp(key, note.text, { sideId: note.id })) throw Error();
+        update(key, note.id, "Queued");
+        return;
+      }
+      const prompt = queue.isRunHere() && window.__fwActivePromptId;
+      if (!prompt && !window.__fwActiveChatThreadId) throw Error();
+      const target = prompt ? { prompt_id: prompt } : { thread_id: key };
+      const response = await fetch("/api/prompt/steer", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...target, message: note.text })
+      });
+      const data = response.ok && await response.json();
+      if (data?.ok !== true || !data.steer?.id) throw Error();
+      note.steerId = data.steer.id;
+      if (prompt && data.delivery === "next_turn") {
+        queue.addFollowUp(key, note.text, { front: true, steerId: data.steer.id, sideId: note.id });
+        queue.sweep(prompt, key);
+      } else if (prompt) queue.trackSteer(prompt, key, data.steer.id);
+      update(key, note.id, data.delivery === "next_turn" ? "Queued" : "Steered");
+    } catch { update(key, note.id, "Failed"); }
+  }
+  function render() {
+    const key = active;
+    list.replaceChildren();
+    for (const note of thread(key).notes) {
+      const row = document.createElement("article");
+      const body = document.createElement("p");
+      body.textContent = note.text;
+      const actions = document.createElement("nav");
+      const chip = document.createElement("span");
+      chip.textContent = chip.dataset.state = note.state;
+      actions.append(chip);
+      for (const label of note.state === "Failed" ? ["Retry", "Queue", "Steer"] : ["Queue", "Steer"]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.disabled = !["Draft", "Failed"].includes(note.state);
+        button.onclick = () => deliver(key, note, label === "Retry" ? note.action : label);
+        actions.append(button);
+      }
+      row.append(body, actions);
+      list.append(row);
+    }
+  }
+  function open(show) {
+    pane.hidden = !show;
+    toggle.setAttribute("aria-expanded", String(show));
+    save("open", show);
+    if (show) sync();
+  }
+  toggle.onclick = () => { open(pane.hidden); if (!pane.hidden) input.focus(); };
+  pane.querySelector("header button").onclick = () => { open(false); toggle.focus(); };
+  pane.onkeydown = event => {
+    if (event.key === "Escape") pane.querySelector("header button").click();
+  };
+  input.oninput = () => {
+    thread(active).draft = input.value;
+    save("thread:" + active, thread(active));
+  };
+  auto.onchange = () => { form.querySelector("button").textContent = auto.checked ? "Queue" : "Add note"; };
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (active !== queue.currentKey()) return sync();
+    const text = input.value.trim();
+    if (!text) return;
+    const note = { text, id: Date.now().toString(36) + Math.random().toString(36).slice(2) };
+    thread(active).notes.push(note);
+    thread(active).draft = input.value = "";
+    update(active, note.id, "Draft");
+    if (auto.checked) deliver(active, note, "Queue");
+    list.scrollTop = list.scrollHeight;
+    input.focus();
+  };
+  window.__fwSideChat = { sync, update, recover(key, steerId) {
+    const note = thread(key).notes.find(n => n.steerId === steerId);
+    if (note) update(key, note.id, "Queued");
+    return note?.id;
+  }, steer(key, id) {
+    const note = thread(key).notes.find(n => n.id === id);
+    if (note) deliver(key, note, "Steer");
+  }};
+  sync();
+  open(read("open") === true);
+})();
+</script>
+
 <!-- ═══ Fleet Mesh Sharing (Per-Machine Toggles + Shared Peer Local LLMs) ═══ -->
 <style id="fwFleetMeshStyle">
   .fwm-card {
@@ -93738,6 +93970,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 :root[data-fw-surface="transparent"] body #orchPageDialog .fw-working-bubble,
 :root[data-fw-surface="transparent"] body .orch-floating-pill,
 :root[data-fw-surface="transparent"] body .fw-chats-floating-pill,
+:root[data-fw-surface="transparent"] body #sideChat,
 :root[data-fw-surface="transparent"] body .orch-side-chat-pill,
 :root[data-fw-surface="transparent"] body .fw-ov-pill-bar,
 :root[data-fw-surface="transparent"] body .fw-gemini-chip,
@@ -94014,7 +94247,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     .fw-subs-card, .orch-compose-card, #orchPage .orch-compose-card, #orchPage.is-docked-main .orch-compose-card,
     #orchPage.is-docked-main .orch-entry[data-kind="user"], #orchPageDialog .orch-compose-card, #orchPageDialog .orch-page-head, #orchPageDialog .orch-msg,
     #orchPageDialog .orch-floating-pill, #orchPageDialog .fw-working-bubble, .orch-floating-pill, .fw-chats-floating-pill,
-    .orch-side-chat-pill, .fw-ov-pill-bar, .fw-gemini-chip, .fw-p3-row,
+    #sideChat, .orch-side-chat-pill, .fw-ov-pill-bar, .fw-gemini-chip, .fw-p3-row,
     .list-row, .switch-row, .fw-loop-card, .fw-loop-mini-row,
     .fw-sched-card, .inbox-item, .inbox-card, .orch-sub-card,
     .fw-ti-node, .theme-card, .ob-mode-card, .fw-rag-opt,
