@@ -1092,7 +1092,7 @@ fn populate_vector_stats(report: &mut RagContentsReport, fw_dir: Option<&Path>) 
     }
 }
 
-fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
+pub(crate) fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
     if fw_dir.as_os_str().is_empty() || has_parent_dir(fw_dir) {
         return Vec::new();
     }
@@ -1110,50 +1110,49 @@ fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir(&vectors_dir) else {
         return Vec::new();
     };
-    struct Candidate {
-        name: String,
-        path: PathBuf,
-        on_disk_bytes: u64,
-        updated_at: Option<String>,
-    }
-    let mut candidates = Vec::new();
+    // Preserve producer-owned legacy files outside the managed catalog.
+    let mut files = crate::rag_collections::shard_files(&vectors_dir);
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(fname) = path.file_name().and_then(OsStr::to_str) else {
+        let Some(stem) = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.strip_suffix(".vectors.sqlite3"))
+        else {
             continue;
         };
-        let Some(stem) = fname.strip_suffix(".vectors.sqlite3") else {
-            continue;
-        };
-        if stem.is_empty() || !regular_exists_no_follow(&path).unwrap_or(false) {
-            continue;
+        if !stem.is_empty()
+            && !files.iter().any(|(p, _, _)| p == &path)
+            && regular_exists_no_follow(&path).unwrap_or(false)
+        {
+            files.push((path.clone(), redact_string(stem), ""));
         }
-        let Some((size_bytes, latest_mtime)) = vector_file_stats(&path) else {
-            continue;
-        };
-        candidates.push(Candidate {
-            name: redact_string(stem),
-            path,
-            on_disk_bytes: size_bytes,
-            updated_at: latest_mtime.and_then(system_time_to_rfc3339),
-        });
     }
-    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut candidates = files
+        .into_iter()
+        .filter_map(|(path, name, domain)| {
+            let (size, mtime) = vector_file_stats(&path)?;
+            Some((redact_string(&name), path, domain, size, mtime))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
     candidates.truncate(MAX_VECTOR_COLLECTIONS);
     if candidates.is_empty() {
         return Vec::new();
     }
     candidates
         .into_iter()
-        .map(|c| {
-            let stats = crate::rag_sqlite::vector_stats(&c.path).unwrap_or_default();
+        .map(|(name, path, domain, size, mtime)| {
+            let stats = crate::rag_sqlite::vector_stats(&path).unwrap_or_default();
             json!({
-                "name": c.name,
+                "domain": if domain.is_empty() { &name } else { domain },
+                "name": name,
+                "quantization": stats.quantization,
                 "vectors": stats.rows,
                 "model": stats.model,
                 "dimensions": stats.dimensions,
-                "on_disk_bytes": c.on_disk_bytes,
-                "updated_at": c.updated_at,
+                "on_disk_bytes": size,
+                "updated_at": mtime.and_then(system_time_to_rfc3339),
             })
         })
         .collect()

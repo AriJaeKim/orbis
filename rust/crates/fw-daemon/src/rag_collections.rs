@@ -25,8 +25,9 @@ pub(crate) const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_CATALOG_BYTES: usize = 256 * 1024;
 const MAX_COLLECTIONS: usize = 384;
 const MAX_VECTOR_FILE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_SCAN_ROWS: usize = 50_000;
-const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const AUTO_SHARD_VECTOR_CAP: usize = 50_000;
+// Even at 4096 dimensions the contiguous code buffer stays at 4 MiB.
+const SEARCH_BATCH: usize = 1024;
 const MAX_KEY_BYTES: usize = 128;
 const CATALOG_VERSION: u8 = 1;
 const CATALOG: &str = "collections.json";
@@ -128,6 +129,10 @@ impl Key {
     }
 
     fn path(&self, root: &Path) -> Result<PathBuf> {
+        self.part_path(root, 0)
+    }
+
+    fn part_path(&self, root: &Path, part: usize) -> Result<PathBuf> {
         self.validate()?;
         let dir = match &self.project_id {
             Some(project) => root.join("projects").join(project),
@@ -139,13 +144,48 @@ impl Key {
             .id
             .as_ref()
             .map_or_else(|| domain.to_owned(), |id| format!("{domain}.{id}"));
-        let path = dir.join(format!("{stem}.vectors.sqlite3"));
+        // Keep the original file as logical p0. Put the suffix after .vectors
+        // so a custom id ending in -p1 cannot alias a partition.
+        let suffix = if part == 0 {
+            String::new()
+        } else {
+            format!("-p{part}")
+        };
+        let path = dir.join(format!("{stem}.vectors{suffix}.sqlite3"));
         if !rag_sqlite::validate_sidecars_no_reparse(&path)
             || regular_exists_no_follow(&path).is_err()
         {
             return Err(UNAVAILABLE);
         }
         Ok(path)
+    }
+    fn parts(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for part in 0..=MAX_COLLECTIONS {
+            let path = self.part_path(root, part)?;
+            if !regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
+                break;
+            }
+            if part == MAX_COLLECTIONS {
+                return Err("collection_full");
+            }
+            paths.push(path);
+        }
+        Ok(paths)
+    }
+
+    fn shard_name(&self, part: usize, split: bool) -> String {
+        let mut name = self.domain.name().to_owned();
+        if let Some(project) = &self.project_id {
+            name.push_str(&format!("-{project}"));
+        }
+        if let Some(id) = &self.id {
+            name.push_str(&format!(".{id}"));
+        }
+        if split {
+            name.push_str(&format!("-p{part}"));
+        }
+        name
     }
 }
 
@@ -266,17 +306,42 @@ impl Catalog {
     }
 }
 
-fn stats(root: &Path, entry: Entry, deadline: Instant) -> Value {
-    let file = entry.key.path(root).ok().and_then(|path| {
-        let (size, modified) = vector_file_stats(&path)?;
+/// Map physical files to logical names without exposing paths to HTTP clients.
+pub(crate) fn shard_files(root: &Path) -> Vec<(PathBuf, String, &'static str)> {
+    let mut files = Vec::new();
+    let Ok(entries) = Catalog::load(root).and_then(|c| c.inventory(root)) else {
+        return files;
+    };
+    for entry in entries {
+        let Ok(parts) = entry.key.parts(root) else {
+            continue;
+        };
+        let split = parts.len() > 1;
+        for (part, path) in parts.into_iter().enumerate() {
+            files.push((
+                path,
+                entry.key.shard_name(part, split),
+                entry.key.domain.name(),
+            ));
+            if files.len() == MAX_COLLECTIONS {
+                return files;
+            }
+        }
+    }
+    files
+}
+
+fn stats(entry: &Entry, path: Option<&Path>, shard: String, deadline: Instant) -> Value {
+    let file = path.and_then(|path| {
+        let (size, modified) = vector_file_stats(path)?;
         let stats = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
-            .then(|| rag_sqlite::vector_stats(&path))
+            .then(|| rag_sqlite::vector_stats(path))
             .flatten()
             .unwrap_or_default();
         Some((size, modified.and_then(system_time_to_rfc3339), stats))
     });
     let slot = entry.key.domain.slot();
-    json!({"capability_slot":slot, "default_engine":slot.default_active_engine(),
+    json!({"shard":shard, "quantization":file.as_ref().and_then(|f| f.2.quantization), "capability_slot":slot, "default_engine":slot.default_active_engine(),
         "name":entry.name, "enabled":entry.enabled, "project_id":entry.key.project_id,
         "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2.rows),
         "model":file.as_ref().and_then(|f| f.2.model.as_deref()),
@@ -302,6 +367,8 @@ enum Request {
     Search {
         project_id: Option<String>,
         domains: BTreeSet<Domain>,
+        #[serde(default)]
+        all_projects: bool,
         scope: String,
         vector: Vec<f32>,
         top_k: usize,
@@ -321,22 +388,21 @@ fn upsert(
     digest: &str,
     model: Option<&str>,
     vector: &[f32],
+    cap: usize,
 ) -> Result<()> {
     if model.is_some_and(|m| !valid_key(m)) {
         return Err("invalid_model");
     }
-    if !valid_key(scope) || !valid_key(digest) || QuantizedVector::quantize(vector).is_err() {
+    if !valid_key(scope) || !valid_key(digest) {
         return Err("invalid_vector");
     }
-    let path = key.path(root)?;
-    ensure_dir_no_reparse(path.parent().ok_or(INVALID)?).map_err(|_| UNAVAILABLE)?;
-    let existing = regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)?;
-    if existing && vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 >= MAX_VECTOR_FILE_BYTES {
-        return Err("collection_full");
-    }
-    if existing {
-        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-        let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
+    let encoded = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
+    let parts = key.parts(root)?;
+    let mut target = None;
+    let mut producer = model.map(str::to_owned);
+    let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+    for (part, path) in parts.iter().enumerate() {
+        let conn = rag_sqlite::open_readonly_sqlite(path, deadline).ok_or(UNAVAILABLE)?;
         let dimensions: i64 = conn
             .query_row("SELECT dimensions FROM collection_info", [], |r| r.get(0))
             .map_err(|_| "unmanaged_collection")?;
@@ -345,16 +411,58 @@ fn upsert(
         }
         // Older managed shards contain only dimensions. Never label their
         // existing rows with the model from a single new embedding.
-        if let Some(model) = model {
-            let stored: String = conn
-                .query_row("SELECT model FROM collection_info", [], |r| r.get(0))
-                .map_err(|_| "model_unverified")?;
-            if model != stored {
+        let stored = conn
+            .query_row(
+                "SELECT model FROM collection_info WHERE length(CAST(model AS BLOB)) <= 128",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        if let Some(expected) = &producer {
+            if stored.as_ref().ok_or("model_unverified")? != expected {
                 return Err("model_mismatch");
             }
+        } else {
+            producer = stored;
         }
-    } else if model.is_none() {
-        return Err("model_required");
+        // A replacement must stay in its original partition even when full.
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vectors WHERE scope=? AND digest=?)",
+                params![scope, digest],
+                |r| r.get(0),
+            )
+            .map_err(|_| UNAVAILABLE)?;
+        if present
+            || (part + 1 == parts.len()
+                && conn
+                    .query_row("SELECT count(*) FROM vectors", [], |r| r.get::<_, i64>(0))
+                    .map_err(|_| UNAVAILABLE)?
+                    < cap as i64)
+        {
+            target = Some((
+                path.clone(),
+                rag_sqlite::vector_encoding(&conn).ok_or("invalid_index")?,
+            ));
+            break;
+        }
+    }
+    let existing = target.is_some();
+    let (path, encoding) = match target {
+        Some(pair) => pair,
+        None => {
+            if parts.len() >= MAX_COLLECTIONS {
+                return Err("collection_full");
+            }
+            if producer.is_none() {
+                return Err("model_required");
+            }
+            (key.part_path(root, parts.len())?, "i8")
+        }
+    };
+    ensure_dir_no_reparse(path.parent().ok_or(INVALID)?).map_err(|_| UNAVAILABLE)?;
+    if existing && vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 >= MAX_VECTOR_FILE_BYTES {
+        return Err("collection_full");
     }
     let sql = || -> rusqlite::Result<()> {
         let mut conn = Connection::open(&path)?;
@@ -372,20 +480,40 @@ fn upsert(
         if !existing {
             tx.execute_batch(
                 "CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL,
-                vec BLOB NOT NULL, PRIMARY KEY(scope,digest));
-                CREATE TABLE collection_info(dimensions INTEGER NOT NULL, model TEXT NOT NULL);",
+                vec BLOB NOT NULL, scale REAL NOT NULL, PRIMARY KEY(scope,digest));
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE VIEW collection_info AS SELECT
+                    CAST((SELECT value FROM meta WHERE key='dimensions') AS INTEGER) AS dimensions,
+                    (SELECT value FROM meta WHERE key='model_id') AS model;",
             )?;
             tx.execute(
-                "INSERT INTO collection_info VALUES (?,?)",
-                params![vector.len() as i64, model],
+                "INSERT INTO meta VALUES ('dimensions',?),('model_id',?),('quantization','i8')",
+                params![vector.len().to_string(), producer],
             )?;
         }
-        let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        tx.execute(
-            "INSERT INTO vectors(scope,digest,vec) VALUES(?,?,?)
+        if encoding == "i8" {
+            tx.execute(
+                "INSERT INTO vectors(scope,digest,vec,scale) VALUES(?,?,?,?)
+                ON CONFLICT(scope,digest) DO UPDATE SET vec=excluded.vec,scale=excluded.scale",
+                params![
+                    scope,
+                    digest,
+                    encoded
+                        .codes()
+                        .iter()
+                        .map(|&code| code as u8)
+                        .collect::<Vec<_>>(),
+                    encoded.scale()
+                ],
+            )?;
+        } else {
+            let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            tx.execute(
+                "INSERT INTO vectors(scope,digest,vec) VALUES(?,?,?)
             ON CONFLICT(scope,digest) DO UPDATE SET vec=excluded.vec",
-            params![scope, digest, bytes],
-        )?;
+                params![scope, digest, bytes],
+            )?;
+        }
         tx.commit()
     };
     sql().map_err(|_| UNAVAILABLE)
@@ -409,77 +537,98 @@ fn search(
         return Err("invalid_query");
     }
     let query = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
-    let mut index = QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let width = std::mem::size_of_val(vector);
-    let max_rows = MAX_SCAN_ROWS.min(MAX_SCAN_BYTES / width);
-    let mut ids = Vec::new();
+    let mut best = Vec::new();
     for entry in entries.iter().filter(|e| e.enabled) {
-        if Instant::now() >= deadline {
-            return Err("scan_limit");
-        }
-        let path = entry.key.path(root)?;
-        if !regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
-            continue;
-        }
-        if vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 > MAX_VECTOR_FILE_BYTES {
-            return Err("collection_too_large");
-        }
-        let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT CASE WHEN length(CAST(digest AS BLOB)) <= ?1 THEN digest END,
-                      CASE WHEN length(vec) = ?2 THEN vec END
-                      FROM vectors WHERE scope=?3 ORDER BY digest LIMIT ?4",
-            )
-            .map_err(|_| UNAVAILABLE)?;
-        let mut rows = stmt
-            .query(params![
-                MAX_KEY_BYTES as i64,
-                width as i64,
-                scope,
-                (max_rows - ids.len() + 1) as i64
-            ])
-            .map_err(|_| UNAVAILABLE)?;
-        while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
-            if ids.len() >= max_rows || Instant::now() >= deadline {
+        for path in entry.key.parts(root)? {
+            if Instant::now() >= deadline {
                 return Err("scan_limit");
             }
-            let digest = row
-                .get_ref(0)
-                .map_err(|_| UNAVAILABLE)?
-                .as_str()
-                .map_err(|_| UNAVAILABLE)?;
-            let bytes = row
-                .get_ref(1)
-                .map_err(|_| UNAVAILABLE)?
-                .as_blob()
-                .map_err(|_| UNAVAILABLE)?;
-            if !valid_key(digest) || bytes.len() != width {
-                return Err("invalid_index");
+            if vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 > MAX_VECTOR_FILE_BYTES {
+                return Err("collection_too_large");
             }
-            let values: Vec<_> = bytes
-                .as_chunks::<{ size_of::<f32>() }>()
-                .0
-                .iter()
-                .map(|&b| f32::from_ne_bytes(b))
-                .collect();
-            index.push(&values).map_err(|_| "invalid_index")?;
-            ids.push((&entry.key, digest.to_owned()));
+            let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
+            let compact = rag_sqlite::vector_encoding(&conn).ok_or("invalid_index")? == "i8";
+            let width = if compact {
+                vector.len()
+            } else {
+                std::mem::size_of_val(vector)
+            };
+            let scale = if compact { "scale" } else { "NULL" };
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT CASE WHEN length(CAST(digest AS BLOB)) <= ?1 THEN digest END,
+                      CASE WHEN length(vec) = ?2 THEN vec END, {scale}
+                      FROM vectors WHERE scope=?3 ORDER BY digest"
+                ))
+                .map_err(|_| UNAVAILABLE)?;
+            let mut rows = stmt
+                .query(params![MAX_KEY_BYTES as i64, width as i64, scope])
+                .map_err(|_| UNAVAILABLE)?;
+            loop {
+                let mut index =
+                    QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
+                let mut ids = Vec::new();
+                while ids.len() < SEARCH_BATCH {
+                    let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? else {
+                        break;
+                    };
+                    if Instant::now() >= deadline {
+                        return Err("scan_limit");
+                    }
+                    let digest = row
+                        .get_ref(0)
+                        .map_err(|_| UNAVAILABLE)?
+                        .as_str()
+                        .map_err(|_| UNAVAILABLE)?;
+                    let bytes = row
+                        .get_ref(1)
+                        .map_err(|_| UNAVAILABLE)?
+                        .as_blob()
+                        .map_err(|_| UNAVAILABLE)?;
+                    if !valid_key(digest) || bytes.len() != width {
+                        return Err("invalid_index");
+                    }
+                    if compact {
+                        index
+                            .push_encoded(bytes, row.get(2).map_err(|_| "invalid_index")?)
+                            .map_err(|_| "invalid_index")?;
+                    } else {
+                        let values: Vec<_> = bytes
+                            .as_chunks::<{ size_of::<f32>() }>()
+                            .0
+                            .iter()
+                            .map(|&b| f32::from_ne_bytes(b))
+                            .collect();
+                        index.push(&values).map_err(|_| "invalid_index")?;
+                    }
+                    ids.push(digest.to_owned());
+                }
+                best.extend(
+                    index
+                        .search(&query, top_k)
+                        .map_err(|_| UNAVAILABLE)?
+                        .into_iter()
+                        .map(|hit| Hit {
+                            key: entry.key.clone(),
+                            digest: ids[hit.row].clone(),
+                            score: hit.score,
+                        }),
+                );
+                best.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.key.cmp(&b.key))
+                        .then_with(|| a.digest.cmp(&b.digest))
+                });
+                best.truncate(top_k);
+                if ids.len() < SEARCH_BATCH {
+                    break;
+                }
+            }
         }
     }
-    let hits = index.search(&query, top_k).map_err(|_| UNAVAILABLE)?;
-    Ok(hits
-        .into_iter()
-        .map(|h| {
-            let (key, digest) = &ids[h.row];
-            Hit {
-                key: (*key).clone(),
-                digest: digest.clone(),
-                score: h.score,
-            }
-        })
-        .collect())
+    Ok(best)
 }
 
 fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Result<Value> {
@@ -489,11 +638,21 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
         None => {
             let deadline =
                 Instant::now() + Duration::from_millis(rag_sqlite::SQLITE_STATS_DEADLINE_MS);
-            let collections: Vec<_> = catalog
-                .inventory(root)?
-                .into_iter()
-                .map(|entry| stats(root, entry, deadline))
-                .collect();
+            let mut collections = Vec::new();
+            for entry in catalog.inventory(root)? {
+                let parts = entry.key.parts(root)?;
+                for part in 0..parts.len().max(1) {
+                    if collections.len() >= MAX_COLLECTIONS {
+                        return Err("catalog_full");
+                    }
+                    collections.push(stats(
+                        &entry,
+                        parts.get(part).map(PathBuf::as_path),
+                        entry.key.shard_name(part, parts.len() > 1),
+                        deadline,
+                    ));
+                }
+            }
             Ok(json!({"collections":collections, "personal_enabled":personal_enabled}))
         }
         Some(Request::Configure { collection }) => {
@@ -527,12 +686,21 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
                     return Err("catalog_full");
                 }
             }
-            upsert(root, &key, &scope, &digest, model.as_deref(), &vector)?;
+            upsert(
+                root,
+                &key,
+                &scope,
+                &digest,
+                model.as_deref(),
+                &vector,
+                AUTO_SHARD_VECTOR_CAP,
+            )?;
             Ok(json!({"ok":true}))
         }
         Some(Request::Search {
             project_id,
             domains,
+            all_projects,
             scope,
             vector,
             top_k,
@@ -544,7 +712,14 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             if domains.contains(&Domain::Personal) && !(personal_enabled && include_personal) {
                 return Err("personal_opt_in_required");
             }
-            let mut entries = catalog.for_project(project_id.as_deref());
+            let mut entries = if all_projects {
+                if project_id.is_some() {
+                    return Err(INVALID);
+                }
+                catalog.inventory(root)?
+            } else {
+                catalog.for_project(project_id.as_deref())
+            };
             entries.retain(|e| domains.contains(&e.key.domain));
             entries.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(json!({"hits":search(root, &entries, &scope, &vector, top_k)?}))
@@ -777,6 +952,142 @@ mod tests {
     }
 
     #[test]
+    fn scoped_symbols_and_explicit_global_merge() {
+        let fw = temp_root("repo-shards");
+        let root = fw.join("index/vectors");
+        for (project, vector) in [("orbis", [0., 1.]), ("pmi", [1., 0.])] {
+            put(
+                &root,
+                &json!({"domain":"symbols","project_id":project}),
+                project,
+                vector,
+            );
+            let hits = run(&root, query(Some(project), &["symbols"]), false).unwrap();
+            assert_eq!(hits["hits"][0]["digest"], project);
+        }
+        let mut req = query(None, &["symbols"]);
+        assert_eq!(run(&root, req.clone(), false).unwrap()["hits"], json!([]));
+        req["all_projects"] = json!(true);
+        req["top_k"] = json!(2);
+        let hits = run(&root, req.clone(), false).unwrap();
+        assert_eq!(hits["hits"][0]["digest"], "pmi");
+        assert_eq!(hits["hits"][1]["digest"], "orbis");
+        req["project_id"] = json!("orbis");
+        assert_eq!(run(&root, req, false), Err(INVALID));
+        let live = crate::live_routes::scan_vector_collections(&fw);
+        assert_eq!(live.len(), 2);
+        for (row, name) in live.iter().zip(["symbols-orbis", "symbols-pmi"]) {
+            assert_eq!(row["name"], name);
+            assert_eq!(row["domain"], "symbols");
+            assert_eq!(row["quantization"], "i8");
+            assert_eq!(row["vectors"], 1);
+            assert_eq!(row["model"], "org/demo");
+            assert_eq!(row["dimensions"], 2);
+            assert!(row["on_disk_bytes"].as_u64().unwrap() > 0);
+        }
+    }
+
+    #[test]
+    fn split_and_replace_by_digest_across_partitions() {
+        assert_eq!(AUTO_SHARD_VECTOR_CAP, 50_000);
+        let fw = temp_root("split-shards");
+        let root = fw.join("index/vectors");
+        let key: Key =
+            serde_json::from_value(json!({"domain":"symbols","project_id":"orbis"})).unwrap();
+        for digest in ["a", "b", "c", "d", "e"] {
+            upsert(&root, &key, "model", digest, Some("org/demo"), &[0., 1.], 2).unwrap();
+        }
+        upsert(&root, &key, "model", "c", None, &[1., 0.], 2).unwrap();
+        let hits = run(&root, query(Some("orbis"), &["symbols"]), false).unwrap();
+        assert_eq!(hits["hits"][0]["digest"], "c");
+        let listing = execute(&root, None, false).unwrap();
+        let live = crate::live_routes::scan_vector_collections(&fw);
+        assert_eq!(live.len(), 3);
+        for (part, count) in [2, 2, 1].into_iter().enumerate() {
+            let name = format!("symbols-orbis-p{part}");
+            let row = listing["collections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["shard"] == name)
+                .unwrap();
+            assert_eq!(row["vectors"], count);
+            assert_eq!(row["quantization"], "i8");
+            assert_eq!(live[part]["name"], name);
+            assert_eq!(live[part]["vectors"], count);
+        }
+    }
+
+    #[test]
+    fn managed_float_shard_keeps_its_format_and_merges_batches() {
+        let root = temp_root("managed-float");
+        let path = root.join("symbols.vectors.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE collection_info(dimensions INTEGER, model TEXT);
+            INSERT INTO collection_info VALUES(2,'org/demo');
+            CREATE TABLE vectors(scope TEXT,digest TEXT,vec BLOB,PRIMARY KEY(scope,digest));",
+        )
+        .unwrap();
+        let bytes: Vec<_> = [0f32, 1.].into_iter().flat_map(f32::to_ne_bytes).collect();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?)
+            INSERT INTO vectors SELECT 'model', CAST(x AS TEXT), ? FROM n",
+            params![SEARCH_BATCH as i64, bytes],
+        )
+        .unwrap();
+        put(&root, &json!({"domain":"symbols"}), "winner", [1., 0.]);
+        let hit = run(&root, query(None, &["symbols"]), false).unwrap();
+        assert_eq!(hit["hits"][0]["digest"], "winner");
+        let stored: Vec<u8> = conn
+            .query_row("SELECT vec FROM vectors WHERE digest='winner'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            stored,
+            [1f32, 0.]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn compact_blobs_round_trip_with_float_ranking() {
+        let root = temp_root("compact-roundtrip");
+        let key = json!({"domain":"lessons"});
+        let query_vec: Vec<f32> = (0..384).map(|i| (i as f32).sin()).collect();
+        let mut expected = Vec::new();
+        for (digest, offset) in [("a", 1.0), ("b", 0.1), ("c", 2.5)] {
+            let values: Vec<f32> = (0..384).map(|i| (i as f32 + offset).sin()).collect();
+            expected.push((
+                digest,
+                fw_core::rag_compact::cosine_f32(&query_vec, &values).unwrap(),
+            ));
+            run(&root,json!({"action":"upsert","key":key,"model":"demo","scope":"model","digest":digest,"vector":values}),false).unwrap();
+        }
+        let path = root.join("lessons.vectors.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        let bytes: i64 = conn
+            .query_row("SELECT sum(length(vec)) FROM vectors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bytes * 4, 3 * 384 * 4);
+        let mut req = query(None, &["lessons"]);
+        req["vector"] = json!(query_vec);
+        req["top_k"] = json!(3);
+        let hits = run(&root, req.clone(), false).unwrap();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+        assert_eq!(hits["hits"].as_array().unwrap().len(), 3);
+        for (hit, (digest, score)) in hits["hits"].as_array().unwrap().iter().zip(expected) {
+            assert_eq!(hit["digest"], digest);
+            assert!((hit["score"].as_f64().unwrap() - f64::from(score)).abs() < 0.005);
+        }
+        conn.execute("UPDATE vectors SET scale=-1", []).unwrap();
+        assert_eq!(run(&root, req, false), Err("invalid_index"));
+    }
+
+    #[test]
     fn legacy_files_are_scope_filtered_read_only_and_never_project_fallbacks() {
         let root = temp_root("collection-legacy");
         for domain in ["symbols", "lessons"] {
@@ -793,6 +1104,10 @@ mod tests {
             }
             drop(conn);
             let before = fs::read(&path).unwrap();
+            assert_eq!(
+                rag_sqlite::vector_stats(&path).unwrap().quantization,
+                Some("f32")
+            );
             assert_eq!(
                 run(&root, query(None, &[domain]), false).unwrap()["hits"][0]["digest"],
                 "model"

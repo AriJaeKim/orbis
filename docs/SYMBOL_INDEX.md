@@ -122,7 +122,14 @@ digests in project docs and threads.
 - Domains are `symbols`, `docs`, `threads`, `lessons` and `personal`. Select a
   nonempty set. Search ranks all enabled collections within that set and
   project together. Omitting the project selects only shared files. A missing
-  project never falls back to shared files.
+  project never falls back to shared files. Set `all_projects: true` without
+  a project ID to merge shared and project results for the same scope.
+- New managed files use signed int8 codes with one float scale per row.
+  Existing float files keep their format. Each 50,000-row partition has its
+  own listing with `quantization` and a logical shard name such as
+  `symbols-orbis`. On overflow the original file becomes logical
+  `symbols-orbis-p0` and the next file is `symbols.vectors-p1.sqlite3`.
+  Use the structured project, domain and custom ID for routing.
 - Use lowercase ASCII project and custom IDs up to 64 bytes, starting with a
   letter or digit. Dots, underscores and hyphens are allowed. Consecutive dots,
   trailing dots and Windows device names are rejected.

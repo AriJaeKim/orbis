@@ -309,9 +309,31 @@ fn query_u64_scalar(conn: &Connection, sql: &str) -> Option<u64> {
 
 #[derive(Default)]
 pub(crate) struct VectorStats {
+    pub quantization: Option<&'static str>,
     pub rows: Option<u64>,
     pub model: Option<String>,
     pub dimensions: Option<u32>,
+}
+
+/// Legacy files have no encoding marker. Never infer an encoding from blob length.
+pub(crate) fn vector_encoding(conn: &Connection) -> Option<&'static str> {
+    let tables = load_table_names(conn)?;
+    if !tables.contains("vectors")
+        || !load_table_columns(conn, "vectors")
+            .iter()
+            .any(|c| c == "vec")
+    {
+        return None;
+    }
+    if tables.contains("meta") {
+        let marker = conn.query_row("SELECT CASE value WHEN 'i8' THEN 1 WHEN 'f32' THEN 0 END FROM meta WHERE key='quantization'", [], |r| r.get::<_,i32>(0));
+        match marker {
+            Ok(1) => return Some("i8"),
+            Ok(0) | Err(rusqlite::Error::QueryReturnedNoRows) => (),
+            _ => return None,
+        }
+    }
+    Some("f32")
 }
 
 /// Share one read-only connection and deadline across count and metadata.
@@ -320,7 +342,10 @@ pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_VECTOR_COUNT_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
     let tables = load_table_names(&conn)?;
-    let mut stats = VectorStats::default();
+    let mut stats = VectorStats {
+        quantization: vector_encoding(&conn),
+        ..Default::default()
+    };
     if tables.contains("collection_info") {
         stats.dimensions = conn
             .query_row("SELECT dimensions FROM collection_info", [], |r| r.get(0))
