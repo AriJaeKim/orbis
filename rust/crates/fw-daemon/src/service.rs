@@ -69,7 +69,7 @@ fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn checked(cmd: &mut Command) -> io::Result<()> {
     let output = cmd.output()?;
     if output.status.success() {
@@ -349,8 +349,13 @@ fn scheduler() -> Command {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod launchd;
+
 /// Explicit per-user registration. Registration does not start the service.
-pub fn install(dir: &Path, runner: &Path) -> io::Result<()> {
+pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = staging;
     let _control = control(dir)?;
     verify_dir_no_reparse(dir)?;
     verify_file_no_reparse(runner)?;
@@ -397,12 +402,14 @@ pub fn install(dir: &Path, runner: &Path) -> io::Result<()> {
         )?;
         checked(command("systemctl").args(["--user", "daemon-reload"]))?;
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    launchd::install(&id, &runner, &dir, staging)?;
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (&runner, &id);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "launchd registration is scheduled for Phase 5",
+            "service registration is unavailable on this platform",
         ));
     }
     #[allow(unreachable_code)]
@@ -457,8 +464,10 @@ fn launch(
             )?;
             checked(command("systemctl").args(["--user", "start", &format!("{id}.service")]))?;
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         return Err(io::ErrorKind::Unsupported.into());
+        #[cfg(target_os = "macos")]
+        launchd::start(&id)?;
         #[allow(unreachable_code)]
         return Ok(None);
     }
@@ -585,6 +594,8 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
     if let Some(id) = registration(dir)? {
         #[cfg(windows)]
         checked(scheduler().args(["/Change", "/TN", &id, "/Disable"]))?;
+        #[cfg(target_os = "macos")]
+        launchd::bootout(&id)?;
         #[cfg(target_os = "linux")]
         checked(command("systemctl").args([
             "--user",
@@ -592,7 +603,7 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
             "--now",
             &format!("{id}.service"),
         ]))?;
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         return Err(io::ErrorKind::Unsupported.into());
     }
     Ok(())

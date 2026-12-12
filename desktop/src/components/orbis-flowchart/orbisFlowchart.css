@@ -348,7 +348,7 @@
   overflow: auto;
   overscroll-behavior: contain;
 }
-.orbis-flow-drawer::backdrop { background: rgb(4 8 16 / 70%); backdrop-filter: blur(2px); }
+.orbis-flow-drawer::backdrop { background: rgb(4 8 16 / 70%); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
 .orbis-flow-drawer-header {
   position: sticky;
   top: 0;

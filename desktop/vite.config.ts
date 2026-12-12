@@ -8,6 +8,6 @@ export default defineConfig({
   plugins: [react()],
   clearScreen: false,
   server: { port: DEV_PORT, strictPort: true, watch: { ignored: ["**/src-tauri/**"] } },
-  build: { target: "es2021", outDir: "dist", emptyOutDir: true },
+  build: { target: ["es2021", "safari14"], outDir: "dist", emptyOutDir: true },
   test: { environment: "node", include: ["src/**/*.test.{ts,tsx}"] },
 });

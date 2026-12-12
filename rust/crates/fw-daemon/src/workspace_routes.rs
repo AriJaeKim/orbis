@@ -895,16 +895,9 @@ mod tests {
     };
     use chrono::Utc;
     use serde_json::Value;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("fw-ws-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::storage::tests::temp_root(&format!("fw-ws-{tag}"))
     }
 
     fn get_req(path: &str, token: Option<&str>) -> Vec<u8> {

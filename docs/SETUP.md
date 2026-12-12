@@ -9,7 +9,7 @@ Both scripts verify the archive against `SHA256SUMS.txt` before extracting to `~
 irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1 | iex
 ```
 
-**macOS (Apple Silicon) / Linux (x86_64):**
+**macOS (Apple Silicon or Intel, command line) / Linux (x86_64):**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh
 ```
@@ -37,6 +37,12 @@ fleet-watch doctor --json
 ```
 
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
+
+## macOS setup
+
+For command-line installs, add `export PATH="$HOME/.fleet-watch/bin:$PATH"` to `~/.zshrc` or `~/.bash_profile`. The daemon checks Homebrew under `/opt/homebrew` and `/usr/local` after the login PATH. Local LLM checks the configured binary and bundled tools before the Homebrew llama.cpp formula. Ollama uses its existing local HTTP endpoint.
+
+`fw-daemon --install-service` registers a per-user `~/Library/LaunchAgents/com.orbis.fleet-watch-*.plist` for the next graphical login. Use `fw-daemon --start` in that session to load it immediately. `fw-daemon --stop` unloads it and leaves it stopped across logins until the next explicit start. Use the same `--state-dir` or `--staging` on each command. To unregister permanently, stop first and remove only the matching plist and `service.json` receipt in the state directory. The receipt name identifies the plist.
 
 ## Service mode, Linux headless and containers
 

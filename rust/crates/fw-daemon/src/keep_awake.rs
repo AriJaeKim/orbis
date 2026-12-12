@@ -77,7 +77,7 @@ impl SleepInhibitor for PlatformSleepInhibitor {
             return Ok(());
         }
         let pid = std::process::id().to_string();
-        let child = Command::new("caffeinate")
+        let child = Command::new("/usr/bin/caffeinate")
             .args(["-i", "-w", &pid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -94,6 +94,20 @@ impl SleepInhibitor for PlatformSleepInhibitor {
             let _ = child.wait();
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_caffeinate_is_owned_and_reaped() {
+    let mut inhibitor = PlatformSleepInhibitor::new();
+    inhibitor.acquire().unwrap();
+    let child = inhibitor.child.as_mut().unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    let pid = child.id();
+    inhibitor.acquire().unwrap();
+    assert_eq!(inhibitor.child.as_ref().unwrap().id(), pid);
+    inhibitor.release();
+    assert!(inhibitor.child.is_none());
 }
 
 #[cfg(target_os = "linux")]

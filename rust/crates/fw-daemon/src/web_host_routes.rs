@@ -10353,7 +10353,7 @@ mod tests {
         net::TcpStream,
         sync::Mutex,
         thread,
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        time::Duration,
     };
 
     fn fixed_now() -> DateTime<Utc> {
@@ -10369,16 +10369,7 @@ mod tests {
     }
 
     fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "fw-web-host-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::storage::tests::temp_root(&format!("fw-web-host-{label}"))
     }
 
     struct StubPromptExecutor {
