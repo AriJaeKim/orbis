@@ -78,6 +78,8 @@ public final class MainActivity extends Activity {
 
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
+    private static final String KEY_PREVIOUS = "previous_server_url";
+    private static final String KEY_RECENT = "recent_server_urls";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
     private static final boolean DEFAULT_PIP_ENABLED = false;
     private static final boolean DEFAULT_MESSAGE_BUBBLES_ENABLED = true;
@@ -137,6 +139,7 @@ public final class MainActivity extends Activity {
     private boolean certificateFailure;
     private TextView errorDetail;
     private TextView errorAction;
+    private TextView switchBack;
     private final ConnectionStateDecider connectionState = new ConnectionStateDecider();
     private long currentNavigationId;
     private String currentNavigationUrl = "";
@@ -370,18 +373,19 @@ public final class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
-                    if (!certificateFailure) showOfflineError(error != null ? error.getErrorCode() : 0, false);
+                    if (certificateFailure) return;
+                    showOfflineError(error != null ? error.getErrorCode() : 0, false,
+                            request.getUrl(), error != null ? error.getDescription() : "Connection failed");
                 }
             }
 
             @Override
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
-                boolean vpnBlocked = response.getStatusCode() == HttpURLConnection.HTTP_FORBIDDEN
-                        && isCleartextUrl(request.getUrl().toString())
-                        && !hasActiveVpnTransport(MainActivity.this);
-                if (vpnBlocked || response.getStatusCode() >= HttpURLConnection.HTTP_INTERNAL_ERROR) {
-                    showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+                int status = response.getStatusCode();
+                if (status >= HttpURLConnection.HTTP_BAD_REQUEST) {
+                    showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false,
+                            request.getUrl(), "HTTP " + status);
                 }
             }
 
@@ -1062,7 +1066,14 @@ public final class MainActivity extends Activity {
         errorAction.setBackground(rounded(ACCENT, ACTION_RADIUS_DP));
         errorAction.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
         card.addView(errorAction);
-        TextView settings = cardText("Switch server / Settings", BODY_TEXT_SP, ACCENT);
+        switchBack = cardText("", ACTION_TEXT_SP, ACCENT);
+        switchBack.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
+        card.addView(switchBack);
+        TextView change = cardText("Change Server URL", ACTION_TEXT_SP, ACCENT);
+        change.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
+        change.setOnClickListener(v -> showUrlDialog());
+        card.addView(change);
+        TextView settings = cardText("Settings", BODY_TEXT_SP, ACCENT);
         settings.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
         settings.setOnClickListener(v -> showSettingsDialog());
         card.addView(settings);
@@ -1070,6 +1081,10 @@ public final class MainActivity extends Activity {
     }
 
     private void showOfflineError(int code, boolean tlsFailure) {
+        showOfflineError(code, tlsFailure, null, "");
+    }
+
+    private void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
         String url = savedUrl(this);
         ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
                 !url.isEmpty(), code, tlsFailure, url);
@@ -1098,6 +1113,11 @@ public final class MainActivity extends Activity {
                         ? "Check that Tailscale is on and your server is online."
                         : "Check your connection and make sure your server is online.");
         }
+        if (!url.isEmpty()) {
+            String address = failed == null ? url : failed.buildUpon().clearQuery().fragment(null).build().toString();
+            errorDetail.setText(address + "\n" + summary + "\n" + errorDetail.getText());
+        }
+        updateSwitchBack();
         errorOverlay.setVisibility(View.VISIBLE);
     }
 
@@ -1139,7 +1159,8 @@ public final class MainActivity extends Activity {
         }
         if (errorOverlay.getVisibility() == View.VISIBLE) {
             errorTitle.setText("Reconnecting\u2026");
-            errorDetail.setText("Connecting to your Orbis server");
+            errorDetail.setText(saved);
+            updateSwitchBack();
             errorAction.setEnabled(false);
             errorAction.setAlpha(DISABLED_ACTION_ALPHA);
         }
@@ -1163,35 +1184,69 @@ public final class MainActivity extends Activity {
         return ApkUpdateVerifier.isValidServerUrl(raw);
     }
 
+    private ServerHistory serverHistory() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        return new ServerHistory(savedUrl(this), prefs.getString(KEY_PREVIOUS, ""), prefs.getString(KEY_RECENT, ""));
+    }
+
+    private void updateSwitchBack() {
+        String previous = serverHistory().previous();
+        switchBack.setVisibility(previous.isEmpty() ? View.GONE : View.VISIBLE);
+        switchBack.setText("Switch Back to Previous Server\n" + previous);
+        switchBack.setOnClickListener(v -> saveServer(previous));
+    }
+
+    private void saveServer(String candidate) {
+        ServerHistory history = serverHistory().switchTo(candidate);
+        if (messageBubblesEnabled(this) && !history.current.equals(savedUrl(this))) {
+            MessageBubbles.clear(this);
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_URL, history.current)
+                .putString(KEY_PREVIOUS, history.previous())
+                .putString(KEY_RECENT, history.encode())
+                .apply();
+        loadSavedUrl();
+    }
+
     private void showUrlDialog() {
+        ServerHistory history = serverHistory();
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout choices = new LinearLayout(this);
+        choices.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(choices);
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setHint(R.string.settings_hint);
-        input.setText(savedUrl(this));
+        input.setText(history.current);
+        choices.addView(input);
 
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Orbis v" + APP_VERSION + " — Server URL")
-                .setView(input)
-                .setPositiveButton(R.string.action_save, (d, which) -> {
-                    String candidate = input.getText().toString().trim();
-                    if (!isValidUrl(candidate)) {
-                        Toast.makeText(
-                                this,
-                                "Enter a valid https:// or Tailscale IP Orbis URL",
-                                Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    if (messageBubblesEnabled(this) && !candidate.equals(savedUrl(this))) {
-                        MessageBubbles.clear(this);
-                    }
-                    getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                            .edit()
-                            .putString(KEY_URL, candidate)
-                            .apply();
-                    loadSavedUrl();
-                })
+                .setView(scroll)
+                .setPositiveButton(R.string.action_save, null)
                 .setNegativeButton(R.string.action_cancel, null)
-                .show();
+                .create();
+        for (String url : history.recent) {
+            android.widget.Button choice = new android.widget.Button(this);
+            choice.setAllCaps(false);
+            choice.setText(url);
+            choice.setOnClickListener(v -> {
+                dialog.dismiss();
+                saveServer(url);
+            });
+            choices.addView(choice);
+        }
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String candidate = input.getText().toString().trim();
+            if (!isValidUrl(candidate)) {
+                input.setError("Enter a valid https:// or Tailscale IP Orbis URL");
+                return;
+            }
+            dialog.dismiss();
+            saveServer(candidate);
+        });
     }
 
     @Override
@@ -1398,6 +1453,10 @@ public final class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (errorOverlay.getVisibility() == View.VISIBLE) {
+            showUrlDialog();
+            return;
+        }
         if (webView != null && webView.canGoBack()) {
             lastBackMs = -1;
             webView.goBack();

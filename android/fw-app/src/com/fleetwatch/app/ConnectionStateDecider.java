@@ -105,9 +105,10 @@ final class ConnectionStateDecider {
 
     PageFinish onPageFinished(long navigationId, String startedUrl, String server, String url,
                               String currentUrl, boolean transportAllowed) {
-        // Redirects can change the URL. Only overlay dismissal depends on the original navigation.
+        // A successful same-origin redirect can finish at a different path than it started.
         boolean clearOverlay = navigationId == currentNavigationId && navigationId > failedNavigationId
-                && startedUrl.equals(url) && ApkUpdateVerifier.isSameOrigin(server, url);
+                && transportAllowed && ApkUpdateVerifier.isSameOrigin(server, startedUrl)
+                && ApkUpdateVerifier.isSameOrigin(server, url) && url.equals(currentUrl);
         return new PageFinish(PhoneSettingsBridge.isAllowed(server, url, currentUrl, transportAllowed),
                 BubblePage.isDocument(server, url), clearOverlay);
     }
