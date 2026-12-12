@@ -1,10 +1,9 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
 use fw_daemon::{launcher_watch, live_status, runtime, service, shell_env, updater};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     thread,
@@ -15,15 +14,7 @@ fn error(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
 }
 fn default_dir() -> io::Result<PathBuf> {
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|p| PathBuf::from(p).join(".claude"))
-        });
-    Ok(config
-        .ok_or_else(|| error("specify --state-dir"))?
-        .join("skills/usage-ledger/daemon"))
+    fw_core::skill_dir::default_daemon_state_dir().ok_or_else(|| error("specify --state-dir"))
 }
 
 fn health(binary: &Path, version: &str) -> io::Result<()> {
@@ -67,20 +58,25 @@ fn health(binary: &Path, version: &str) -> io::Result<()> {
     }
     Ok(())
 }
+/// Most processes a console can list when it was created just for this process.
 #[cfg(windows)]
-fn attach_foreground_console() {
-    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Console::*};
-    // The scheduled runner has the GUI subsystem to avoid flashing a console.
-    // Interactive commands still write JSON to the parent terminal. Preserve
-    // redirected handles supplied by callers such as Tauri and PowerShell.
-    if env::args_os().any(|a| a == "--background-run") {
+const SOLE_CONSOLE_OWNER: u32 = 1;
+/// Scheduled and detached runs (`--background-run`) must never leave a console window on screen.
+///
+/// The binary uses the console subsystem so interactive `--status`, `--start` and `--run`
+/// print to, and block, the caller's terminal. Spawns by this crate use `CREATE_NO_WINDOW`,
+/// so they own no console. A console that lists only this process was made for it (for
+/// example by Task Scheduler); release it so its window closes.
+#[cfg(windows)]
+fn release_background_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    if !env::args_os().any(|a| a == "--background-run") {
         return;
     }
-    unsafe {
-        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-        if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
-            AttachConsole(ATTACH_PARENT_PROCESS);
-        }
+    let mut pids = [0u32; 2];
+    let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    if attached == SOLE_CONSOLE_OWNER {
+        unsafe { FreeConsole() };
     }
 }
 /// Maps the JSON result to the process exit code: 0 on success,
@@ -228,6 +224,18 @@ fn execute() -> io::Result<Value> {
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
+            // Only a person at a terminal resumes after `--stop`; supervisors keep the marker.
+            if service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
+                == service::RunGate::BlockedByStopMarker
+            {
+                return Ok(json!({
+                    "ok": true,
+                    "action": "run",
+                    "started": false,
+                    "reason": "stopped_marker_present",
+                    "hint": "daemon was stopped with --stop; run fw-daemon --start, or --run from a terminal, to resume",
+                }));
+            }
             shell_env::hydrate_login_shell_env();
             runtime::install_signals()?;
             let _launcher_watch = launcher_watch::start_from_env();
@@ -269,7 +277,7 @@ fn execute() -> io::Result<Value> {
 }
 fn main() -> ExitCode {
     #[cfg(windows)]
-    attach_foreground_console();
+    release_background_console();
     let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
     println!("{value}");
     ExitCode::from(exit_code(&value))
@@ -292,6 +300,16 @@ mod tests {
 
     fn os_args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn default_state_dir_is_the_daemon_folder_of_the_shared_default_skill_dir() {
+        // Same resolver `fleet-watch` and `fw-mcp` use, so `doctor` finds this daemon's state.
+        match (default_dir(), fw_core::skill_dir::default_skill_dir()) {
+            (Ok(state), Some(skill)) => assert_eq!(state, skill.join("daemon")),
+            (Err(_), None) => {}
+            (state, skill) => panic!("daemon {state:?} and shared default {skill:?} disagree"),
+        }
     }
 
     #[test]

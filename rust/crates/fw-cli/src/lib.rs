@@ -87,29 +87,29 @@ pub(crate) fn invalid_args(msg: &str, json_mode: bool) -> CliOutput {
     }
 }
 
+/// Default skill directory: `FW_SKILL_DIR` / `FLEET_WATCH_SKILL_DIR`, then a working
+/// directory that is itself a Fleet Watch folder, then the one default shared with
+/// `fw-daemon` and `fw-mcp` ([`fw_core::skill_dir`]).
 pub(crate) fn default_skill_dir() -> PathBuf {
-    for var in ["FW_SKILL_DIR", "FLEET_WATCH_SKILL_DIR"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
+    if let Some(dir) = fw_core::skill_dir::skill_dir_from_env() {
+        return dir;
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("daemon").is_dir() || cwd.join("config.json").is_file() {
-            return cwd;
-        }
-        let nested = cwd.join("usage-ledger");
-        if nested.is_dir() {
-            return nested;
-        }
-        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            return PathBuf::from(home).join(".fleet-watch");
-        }
-        return cwd;
+    let cwd = std::env::current_dir().ok();
+    if let Some(dir) = cwd.as_deref().and_then(fleet_watch_folder_in) {
+        return dir;
     }
-    PathBuf::from(".")
+    fw_core::skill_dir::default_skill_dir()
+        .or(cwd)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `cwd` itself, or its `usage-ledger` child, when it already holds Fleet Watch data.
+fn fleet_watch_folder_in(cwd: &Path) -> Option<PathBuf> {
+    if cwd.join("daemon").is_dir() || cwd.join("config.json").is_file() {
+        return Some(cwd.to_path_buf());
+    }
+    let nested = cwd.join("usage-ledger");
+    nested.is_dir().then_some(nested)
 }
 
 pub(crate) fn resolve_now(raw: Option<&str>) -> Result<DateTime<FixedOffset>, String> {

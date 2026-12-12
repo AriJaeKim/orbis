@@ -841,3 +841,46 @@ fn local_api_corrupt_or_invalid_schema_blocks_and_line_only_is_ok() {
     assert_eq!(check(&doc, "local_api")["reason"], "local_api_http_disabled");
     assert_eq!(check(&doc, "local_api")["details"]["http_configured"], false);
 }
+
+/// Runs `doctor` with no `--skill-dir`, an empty working directory and a controlled
+/// environment, so only the shared default can find the data folder.
+fn doctor_default_dir(fx: &Fixture, envs: &[(&str, &Path)]) -> Value {
+    let cwd = fx.root.join("elsewhere");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(&cwd)
+        .args(["doctor", "--json", "--now", NOW_ISO])
+        .args(["--bin-dir", fx.bin_dir().to_str().unwrap()])
+        .env_remove("FW_SKILL_DIR")
+        .env_remove("FLEET_WATCH_SKILL_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("HOME", fx.root.join("no-home"))
+        .env("USERPROFILE", fx.root.join("no-home"));
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let out = cmd.output().unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn default_skill_dir_is_the_claude_usage_ledger_folder_fw_daemon_writes() {
+    let fx = Fixture::empty();
+    let config_root = fx.root.join("claude-config");
+    // The folder `fw-daemon --run` uses by default: <config>/skills/usage-ledger/daemon.
+    fs::create_dir_all(config_root.join("skills").join("usage-ledger").join("daemon")).unwrap();
+    let doc = doctor_default_dir(&fx, &[("CLAUDE_CONFIG_DIR", &config_root)]);
+    assert_eq!(check(&doc, "skill_dir")["state"], "ok", "{doc}");
+    assert_eq!(check(&doc, "state_dir")["state"], "ok", "{doc}");
+}
+
+#[test]
+fn default_skill_dir_honors_both_environment_overrides() {
+    for var in ["FW_SKILL_DIR", "FLEET_WATCH_SKILL_DIR"] {
+        let fx = Fixture::empty();
+        let skill = fx.root.join("skill");
+        let doc = doctor_default_dir(&fx, &[(var, &skill)]);
+        assert_eq!(check(&doc, "skill_dir")["state"], "ok", "{var}: {doc}");
+        assert_eq!(check(&doc, "state_dir")["state"], "ok", "{var}: {doc}");
+    }
+}

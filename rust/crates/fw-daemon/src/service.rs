@@ -318,6 +318,53 @@ mod tests {
     }
 
     #[test]
+    fn foreground_run_after_stop_clears_the_marker_but_supervised_runs_keep_it() {
+        let dir = temp_root("fw-run-after-stop");
+        let marker = dir.join(STOP_MARKER_FILE);
+        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Clear);
+
+        stop(&dir, Duration::from_secs(1)).unwrap();
+        assert!(marker.is_file(), "--stop must leave its marker");
+        // Task Scheduler, systemd, launchd and the desktop app are not terminals.
+        assert_eq!(
+            gate_run_after_stop(&dir, false).unwrap(),
+            RunGate::BlockedByStopMarker
+        );
+        assert!(marker.is_file(), "a supervised run must not clear the marker");
+
+        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Resumed);
+        assert!(!marker.exists(), "a terminal run resumes after --stop");
+        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Clear);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreground_run_keeps_the_marker_while_the_stopped_daemon_still_holds_its_lock() {
+        let dir = temp_root("fw-run-after-stop-held");
+        atomic(&dir.join(STOP_MARKER_FILE), b"{}", None).unwrap();
+        let held = lock(&dir.join("daemon.lock")).unwrap().expect("daemon lock");
+        assert_eq!(
+            gate_run_after_stop(&dir, true).unwrap(),
+            RunGate::BlockedByStopMarker
+        );
+        assert!(dir.join(STOP_MARKER_FILE).is_file());
+        drop(held);
+        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Resumed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_still_clears_the_stop_marker() {
+        let dir = temp_root("fw-start-clears-marker");
+        let marker = dir.join(STOP_MARKER_FILE);
+        atomic(&marker, b"{}", None).unwrap();
+        // Not detached, no registration, bogus runner: start removes the marker before launching.
+        let _ = start(&dir, &dir.join("missing-runner"), true, false, Duration::from_millis(50));
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn registration_fails_closed_on_redirect_dangling_link_or_dir() {
         let root = temp_root("fw-service-reg");
         assert_eq!(registration(&root).unwrap(), None);
@@ -532,7 +579,7 @@ fn start_inner(
     wait: Duration,
 ) -> io::Result<Start> {
     let _control = control(dir)?;
-    remove_if_present(&dir.join("stopped.json"))?;
+    remove_if_present(&dir.join(STOP_MARKER_FILE))?;
     let held = lock(&dir.join("daemon.lock"))?.is_none();
     let child = if held {
         None
@@ -572,11 +619,48 @@ fn start_inner(
     }
 }
 
-/// The marker survives logon, reboot and duplicate starts. Only an explicit start clears it.
+/// Marker file `stop` writes into the state directory.
+const STOP_MARKER_FILE: &str = "stopped.json";
+
+/// What a foreground `--run` found about the `--stop` marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunGate {
+    /// No marker: run normally.
+    Clear,
+    /// A person at a terminal asked to run, so the old `--stop` marker was removed.
+    Resumed,
+    /// A supervisor or background run must keep honoring `--stop`; do not start.
+    BlockedByStopMarker,
+}
+
+/// Decides whether `--run` may start after `--stop`.
+///
+/// `interactive` means a person launched the run from a terminal, which is as explicit as
+/// `--start`, so the marker is cleared. Task Scheduler, systemd, launchd and the desktop
+/// app are not terminals and keep honoring the marker. A marker whose daemon still holds
+/// its lock is left alone: that daemon is still shutting down.
+pub fn gate_run_after_stop(dir: &Path, interactive: bool) -> io::Result<RunGate> {
+    let marker = dir.join(STOP_MARKER_FILE);
+    if !regular_exists_no_follow(&marker)? {
+        return Ok(RunGate::Clear);
+    }
+    if !interactive {
+        return Ok(RunGate::BlockedByStopMarker);
+    }
+    let _control = control(dir)?;
+    if lock(&dir.join("daemon.lock"))?.is_none() {
+        return Ok(RunGate::BlockedByStopMarker);
+    }
+    remove_if_present(&marker)?;
+    Ok(RunGate::Resumed)
+}
+
+/// The marker survives logon, reboot and duplicate starts. Only an explicit start, or a
+/// `--run` from a terminal, clears it.
 pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
     let _control = control(dir)?;
     atomic(
-        &dir.join("stopped.json"),
+        &dir.join(STOP_MARKER_FILE),
         &serde_json::to_vec(&json!({"by":"fw-daemon --stop","written":chrono::Utc::now()}))?,
         None,
     )?;
