@@ -474,6 +474,16 @@ pub(crate) fn respond_tree(
         Ok(v) => v,
         Err(code) => return error(400, code),
     };
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(403, "file_policy_blocked");
+    };
+    let visible_roots = || {
+        let mut names = roots.names();
+        if crate::file_policy::active(&policy) {
+            names.retain(|name| roots.permits_project(name, &policy));
+        }
+        names
+    };
     let (rname, target, clean_rel) = match resolve_safe_path(roots, &raw_root, &raw_rel) {
         Ok(v) => v,
         Err((status, code)) => {
@@ -483,13 +493,10 @@ pub(crate) fn respond_tree(
                     "schema_version": SCHEMA_VERSION,
                     "ok": false,
                     "error": code,
-                    "roots": roots.names(),
+                    "roots": visible_roots(),
                 }),
             );
         }
-    };
-    let Ok(policy) = crate::file_policy::load(policy_dir) else {
-        return error(403, "file_policy_blocked");
     };
     if !crate::file_policy::visible_path(&target, &policy) {
         return error(403, "file_policy_blocked");
@@ -501,7 +508,7 @@ pub(crate) fn respond_tree(
                 "schema_version": SCHEMA_VERSION,
                 "ok": false,
                 "error": "not_a_directory",
-                "roots": roots.names(),
+                "roots": visible_roots(),
             }),
         );
     }
@@ -512,7 +519,7 @@ pub(crate) fn respond_tree(
                 "schema_version": SCHEMA_VERSION,
                 "ok": false,
                 "error": "symlink_blocked",
-                "roots": roots.names(),
+                "roots": visible_roots(),
             }),
         );
     }
@@ -526,7 +533,7 @@ pub(crate) fn respond_tree(
                     "schema_version": SCHEMA_VERSION,
                     "ok": false,
                     "error": "unreadable_directory",
-                    "roots": roots.names(),
+                    "roots": visible_roots(),
                 }),
             );
         }
@@ -582,7 +589,7 @@ pub(crate) fn respond_tree(
             "schema_version": SCHEMA_VERSION,
             "ok": true,
             "root": rname,
-            "roots": roots.names(),
+            "roots": visible_roots(),
             "path": clean_rel,
             "entries": entries,
             "truncated": truncated,

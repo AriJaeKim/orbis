@@ -4721,6 +4721,10 @@ pub(crate) fn respond_rag_contents(
         populate_vector_stats(&mut report, live.and_then(|s| s.fw_dir.as_deref()));
     }
     if crate::file_policy::active(&policy) {
+        // Aggregate labels and the index name can contain hidden paths.
+        report.index_path = None;
+        report.sources.clear();
+        report.collections.clear();
         report.files.retain(|file| {
             file["path"]
                 .as_str()
@@ -5110,6 +5114,20 @@ mod tests {
         assert_eq!(response.status, 200);
         let body: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["files"], json!([{"path": std::env::temp_dir().join("visible.txt")}]));
+        assert_eq!(body["sources"], json!([]));
+        let probe = http_get("/v1/rag/probe?q=rust", &auth_hdr());
+        let probe = crate::http::parse_head(&probe).unwrap_or_else(|_| panic!("invalid probe"));
+        for (mode, files, hits) in [("specific", 0, 0), ("exclusions", 1, 0), ("full_access", 2, 1)] {
+            let mut saved = policy.clone();
+            saved["mode"] = json!(mode);
+            std::fs::write(dir.join("file-policy.json"), saved.to_string()).unwrap();
+            let response = respond_rag_contents(&head, Some(&services), Some(&dir));
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["files"].as_array().unwrap().len(), files);
+            let response = respond_rag_probe(&probe, Some(&services), Some(&dir));
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["hits"].as_array().unwrap().len(), hits);
+        }
     }
 
     #[test]
