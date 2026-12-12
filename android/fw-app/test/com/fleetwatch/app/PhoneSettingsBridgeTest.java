@@ -39,7 +39,7 @@ public final class PhoneSettingsBridgeTest {
         expect("0.1.7", call(bridge, "getAppVersion", ""));
         expect("", call(bridge, "openPhoneSettings", ""));
         expect("", call(bridge, "openServerUrl", ""));
-        for (String bad : List.of("https://a@b", "https://host/path", "http://100.64.0.1", "javascript:bad")) {
+        for (String bad : List.of("https://a@b", "https://host/path", "http://stage.example", "javascript:bad")) {
             expect("false", call(bridge, "setServerUrl", bad));
         }
         expect("true", call(bridge, "setServerUrl", "https://stage.example"));
