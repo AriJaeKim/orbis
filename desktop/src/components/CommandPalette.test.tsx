@@ -67,7 +67,7 @@ describe("fuzzyMatchScore", () => {
 });
 
 describe("CommandPalette", () => {
-  it("opens on Ctrl+K in App and closes on Esc", () => {
+  it.each(["ctrlKey", "metaKey"])("opens on %s+K in App and closes on Esc", (modifier) => {
     render(<App />);
     expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
 
@@ -75,7 +75,7 @@ describe("CommandPalette", () => {
     expect(fireEvent.keyDown(window, { key: "K", shiftKey: true })).toBe(true);
     expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
 
-    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "k", [modifier]: true });
     expect(screen.getByRole("dialog", { name: "Command palette" })).toBeTruthy();
 
     const search = screen.getByRole("combobox", { name: "Command search" });

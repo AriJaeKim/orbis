@@ -70,6 +70,40 @@ fn until(mut predicate: impl FnMut() -> bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_install_registers_one_valid_agent_without_starting_it() {
+    let home = State::new();
+    let dir = home.0.join("state & data");
+    for _ in 0..2 {
+        let result = Command::new(binary())
+            .env("HOME", &home.0)
+            .args(["--install-service", "--staging", "--state-dir"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(!dir.join("daemon.lock").exists());
+    }
+    let receipt: Value = serde_json::from_slice(&fs::read(dir.join("service.json")).unwrap()).unwrap();
+    let label = format!("com.orbis.{}", receipt["name"].as_str().unwrap());
+    let agents = home.0.join("Library/LaunchAgents");
+    assert_eq!(fs::read_dir(&agents).unwrap().count(), 1);
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(agents.join(format!("{label}.plist")))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let plist: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plist["Label"], label);
+    assert_eq!(plist["ProgramArguments"], json!([
+        binary().canonicalize().unwrap(), "--run", "--state-dir", dir, "--staging"
+    ]));
+    assert_eq!(plist["RunAtLoad"], true);
+    assert_eq!(plist["KeepAlive"]["SuccessfulExit"], false);
+}
+
 #[test]
 fn cli_start_duplicate_status_stop_and_explicit_restart() {
     let d = State::new();
@@ -388,7 +422,7 @@ fn redirected_state_dir_is_rejected_across_runtime_service_and_live_status() {
     assert_eq!(start_nested.outcome, Outcome::Failed);
 
     assert!(service::stop(&link.0, Duration::from_millis(50)).is_err());
-    assert!(service::install(&link.0, &binary()).is_err());
+    assert!(service::install(&link.0, &binary(), false).is_err());
     assert!(live_status(&link.0).is_err());
     assert!(saved_meter(&link.0).is_err());
 

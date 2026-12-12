@@ -272,6 +272,28 @@ impl ChildGuard {
         }
     }
 
+    /// Create a new session without a controlling terminal. The child also leads
+    /// its own process group, so timeout cleanup works as in `spawn_in_tree`.
+    #[cfg(unix)]
+    pub fn spawn_in_session(cmd: &mut Command) -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+
+        // Do not set process_group(0) first: a group leader cannot call setsid.
+        // SAFETY: Only async-signal-safe setsid and errno capture run after fork.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(Self {
+            child: cmd.spawn()?,
+            kill_process_group: true,
+        })
+    }
+
     #[cfg(windows)]
     fn spawn_in_windows_job(
         cmd: &mut Command,
@@ -303,7 +325,7 @@ impl ChildGuard {
     /// Polls whether the direct child has exited without prematurely releasing its
     /// Unix PID/PGID while process-group cleanup is still armed.
     ///
-    /// On Unix, when process-group termination is armed (`spawn_in_tree`), this inspects
+    /// On Unix, when process-group termination is armed, this inspects
     /// exit status via `waitid(..., WEXITED | WNOHANG | WNOWAIT)` so the zombie stays
     /// kernel-pinned until [`Self::terminate_tree`] / [`Self::kill_and_wait`] kills any
     /// surviving grandchildren and reaps the child. If `waitid` is unavailable or fails
@@ -403,7 +425,7 @@ impl ChildGuard {
                 && pgid > 0
             {
                 // SAFETY: `pgid > 0`, targeting the dedicated process group created by
-                // `process_group(0)` in `spawn_in_tree`.
+                // `process_group(0)` or `setsid()` before exec.
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
                 }
@@ -731,6 +753,20 @@ mod unix_pgid_tests {
     use std::process::{Command, Stdio};
 
     use super::ChildGuard;
+
+    #[test]
+    fn session_child_leads_its_own_session_and_process_group() {
+        let mut guard = ChildGuard::spawn_in_session(Command::new("/bin/sleep").arg("30")).unwrap();
+        let pid = libc::pid_t::try_from(guard.child_mut().id()).unwrap();
+        // SAFETY: Both calls only query the live child by its process ID.
+        unsafe {
+            assert_eq!(libc::getsid(pid), pid);
+            assert_eq!(libc::getpgid(pid), pid);
+        }
+        assert!(guard.kill_process_group);
+        guard.kill_and_wait();
+        assert!(!guard.child_mut().wait().unwrap().success());
+    }
 
     #[test]
     fn terminate_tree_disarms_pgid_kill_before_reap_and_drop() {

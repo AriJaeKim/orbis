@@ -135,8 +135,11 @@ detect_platform() {
     Darwin:arm64|Darwin:aarch64)
       printf '%s' "macos-arm64"
       ;;
+    Darwin:x86_64|Darwin:amd64)
+      printf '%s' "macos-x86_64"
+      ;;
     *)
-      die "unsupported platform '${os_name}/${arch_name}'. Prebuilt archives target Linux x86_64 and macOS arm64. Build from source using docs/SETUP.md."
+      die "unsupported platform '${os_name}/${arch_name}'. Prebuilt archives target Linux x86_64 and macOS arm64 or x86_64. Build from source using docs/SETUP.md."
       ;;
   esac
 }
@@ -171,12 +174,12 @@ resolve_release_tag() {
   tag=""
   if command -v curl >/dev/null 2>&1; then
     final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_CONNECT_TIMEOUT_SECONDS" -A "orbis-installer" "$latest_url" 2>/dev/null || true)"
-    tag="$(printf '%s' "$final_url" | sed -n 's#.*/releases/tag/\([^/?#]*\)$#\1#p')"
+    tag="$(printf '%s' "$final_url" | sed -n 's|.*/releases/tag/\([^/?#]*\)$|\1|p')"
   fi
 
   if [ -z "$tag" ]; then
     api_url="https://api.github.com/repos/${REPO}/releases/latest"
-    api_tmp="$(mktemp)"
+    api_tmp="$(mktemp "${TMPDIR:-/tmp}/orbis-tag.XXXXXXXX")"
     if download_file "$api_url" "$api_tmp" 2>/dev/null; then
       tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$api_tmp" | head -n 1)"
     fi
@@ -212,13 +215,13 @@ parse_expected_sha256() {
         f = $2
         sub(/^\*/, "", f)
         sub(/^\.\//, "", f)
-        if (h ~ /^[0-9a-f]{64}$/ && f == target) {
+        if (length(h) == 64 && h ~ /^[0-9a-f]+$/ && f == target) {
           print h
           exit 0
         }
       } else if (NF == 1 && allow_bare == "1") {
         h = tolower($1)
-        if (h ~ /^[0-9a-f]{64}$/) {
+        if (length(h) == 64 && h ~ /^[0-9a-f]+$/) {
           print h
           exit 0
         }
@@ -259,7 +262,7 @@ fi
 need_cmd tar
 need_cmd mktemp
 
-TEMP_DIR="$(mktemp -d)"
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orbis-install.XXXXXXXX")"
 cleanup() {
   rm -rf "$TEMP_DIR"
 }
@@ -324,8 +327,15 @@ if ! is_truthy "$NO_PATH"; then
   case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
-      printf '\nAdd Orbis to your PATH:\n'
-      printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
+      case "$PLATFORM" in
+        macos-*)
+          printf '\nAdd this line to ~/.zshrc (zsh) or ~/.bash_profile (bash):\n'
+          printf '  # Homebrew normally uses /opt/homebrew/bin on Apple Silicon or /usr/local/bin on Intel.\n'
+          ;;
+        *) printf '\nAdd Orbis to your PATH:\n' ;;
+      esac
+      quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
+      printf "  export PATH='%s':\"\$PATH\"\n" "$quoted_dir"
       ;;
   esac
 fi
@@ -333,6 +343,9 @@ fi
 if is_truthy "$INSTALL_SERVICE"; then
   printf 'Registering background service (fw-daemon --install-service)...\n'
   "${INSTALL_DIR}/fw-daemon" --install-service
+  case "$PLATFORM" in
+    macos-*) printf 'LaunchAgent registered for next login. To start now run fw-daemon --start.\n' ;;
+  esac
 else
   printf '\nNext steps:\n'
   printf '  1. Start the daemon in a terminal : fw-daemon --run\n'

@@ -262,7 +262,7 @@ fn execute() -> io::Result<Value> {
             service::stop(&dir, wait)?;
             return Ok(json!({"ok":true,"action":"stop","daemon":{"running":false}}));
         }
-        "--install-service" => service::install(&dir, &env::current_exe()?)?,
+        "--install-service" => service::install(&dir, &env::current_exe()?, cli.staging)?,
         _ => unreachable!(),
     }
     Ok(json!({"ok":true,"action":cli.action.trim_start_matches("--")}))

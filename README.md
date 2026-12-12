@@ -83,7 +83,7 @@ Install the latest checksum-verified prebuilt binaries for your platform:
 irm https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.ps1 | iex
 ```
 
-**macOS (Apple Silicon) / Linux (x86_64):**
+**macOS (Apple Silicon or Intel, command line) / Linux (x86_64):**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh
 ```

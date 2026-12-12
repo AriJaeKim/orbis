@@ -117,31 +117,35 @@ jobs:
       - name: Run desktop host tests
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-  # Temporarily skipped per Ariel; re-enable once macOS timing tests are hardened.
-  # rust-macos:
-  #   name: Rust (macOS)
-  #   runs-on: macos-latest
-  #   timeout-minutes: 30
-  #   defaults:
-  #     run:
-  #       shell: bash
-  #   steps:
-  #     - name: Check out repository
-  #       uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
-  #       with:
-  #         persist-credentials: false
-  #     - name: Set up Rust toolchain
-  #       uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
-  #       with:
-  #         components: clippy
-  #     - name: Cache Rust builds
-  #       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-  #       with:
-  #         workspaces: rust -> target
-  #     - name: Run cargo clippy
-  #       run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
-  #     - name: Run cargo test
-  #       env:
-  #         TMPDIR: ${{ runner.temp }}
-  #         RUST_TEST_THREADS: '2'
-  #       run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+  # The broad timing-sensitive jobs remain paused. Compile all targets and
+  # execute deterministic Mac-specific checks on the native runner.
+  macos-compat:
+    name: macOS compatibility
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          components: clippy
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: rust -> target
+      - name: Run cargo clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
+      - name: Test macOS service, discovery, process and host behavior
+        run: |
+          export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-core --lib -- own_process_start_time_matches_itself
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --lib -- macos_ service::launchd::
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --test daemon -- macos_install
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-meters --lib -- process::
+          python3 -I -B -X utf8 -m unittest discover -s tests -p test_macos_install.py -v

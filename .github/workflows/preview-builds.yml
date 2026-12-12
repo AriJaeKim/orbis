@@ -193,13 +193,13 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
-          npm run tauri -- build --bundles dmg
+          npm run tauri -- build --bundles dmg --target aarch64-apple-darwin
       - name: Stage macOS preview DMG and SHA256
         run: |
           set -euo pipefail
           shopt -s nullglob
           mkdir -p preview-out
-          DMG_FILES=(desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          DMG_FILES=(desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
           if [ "${#DMG_FILES[@]}" -eq 0 ]; then
             echo "::error::No macOS .dmg bundle was produced." >&2
             exit 1

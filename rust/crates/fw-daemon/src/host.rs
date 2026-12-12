@@ -1,8 +1,8 @@
 //! Host memory pressure, read straight from the operating system.
 //!
 //! The reader never spawns a subprocess: it is meant to run while the machine is short of
-//! memory. Windows uses `GlobalMemoryStatusEx`, Linux reads `/proc/meminfo`, and every other
-//! platform reports unknown. Unknown is `None`, never zero.
+//! memory. Windows uses `GlobalMemoryStatusEx`, Linux reads `/proc/meminfo`, and macOS
+//! reads Mach host statistics. Unknown is `None`, never zero.
 
 /// Used share of physical memory, in percent, at or above which pressure is `Warning`.
 pub const WARNING_USED_PERCENT: f64 = 80.0;
@@ -400,7 +400,11 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[path = "host_macos.rs"]
+mod platform;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::{CommitSnapshot, CpuTimes, MemorySnapshot};
 

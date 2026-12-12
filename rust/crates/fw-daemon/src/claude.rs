@@ -260,6 +260,9 @@ fn probe(mut command: Command, timeout: Duration) -> io::Result<(Value, f64)> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     }
+    #[cfg(target_os = "macos")]
+    let mut process = fw_meters::ChildGuard::spawn_in_tree(&mut command)?;
+    #[cfg(not(target_os = "macos"))]
     let mut process = fw_meters::ChildGuard::new(command.spawn()?);
     let mut stdin = process.child_mut().stdin.take().expect("piped stdin");
     let stdout = process.child_mut().stdout.take().expect("piped stdout");
@@ -312,7 +315,7 @@ fn probe(mut command: Command, timeout: Duration) -> io::Result<(Value, f64)> {
             // Give the headless CLI a chance to exit on EOF before the guard reaps it.
             let exit_by = deadline.min(Instant::now() + Duration::from_millis(500));
             while Instant::now() < exit_by {
-                if let Some(status) = process.child_mut().try_wait()? {
+                if let Some(status) = process.try_wait_exited()? {
                     if !status.success() {
                         return Err(io::Error::other("Claude usage probe exited unsuccessfully"));
                     }

@@ -65,7 +65,20 @@ fn cli_path_from(agy_bin: Option<OsString>, local_app_data: Option<OsString>) ->
     existing_file(PathBuf::from(local).join("agy").join("bin").join("agy.exe"))
 }
 
+#[cfg(target_os = "macos")]
+fn macos_cli_path(explicit: Option<OsString>, path: Option<OsString>) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return cli_path_from(explicit, None);
+    }
+    let crate::web_host_routes::ResolvedCliTarget::Direct(exe) =
+        crate::web_host_routes::resolve_cli_target("agy", path.as_deref())?;
+    Some(exe)
+}
+
 pub(crate) fn cli_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return macos_cli_path(env::var_os("AGY_BIN"), env::var_os("PATH"));
+    #[cfg(not(target_os = "macos"))]
     cli_path_from(env::var_os("AGY_BIN"), env::var_os("LOCALAPPDATA"))
 }
 
@@ -1767,6 +1780,20 @@ mod tests {
         }
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_agy_uses_path_only_without_an_override() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("fw-agy-mac");
+        let exe = root.join("agy");
+        fs::write(&exe, "").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = Some(root.as_os_str().to_owned());
+        assert_eq!(macos_cli_path(None, path.clone()), Some(exe));
+        assert_eq!(macos_cli_path(Some("missing".into()), path), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -239,6 +239,29 @@ fn discover(root: PathBuf, kind: FileKind) -> Option<PathBuf> {
     first.filter(|path| kind.valid_path(path))
 }
 
+#[cfg(target_os = "macos")]
+const BREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
+
+// Homebrew links bin/llama-server into a versioned Cellar. Resolve only
+// this known link and validate the final regular file, never arbitrary PATH.
+#[cfg(target_os = "macos")]
+fn brew_server(prefix: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = prefix.join("bin/llama-server").canonicalize().ok()?;
+    let cellar = prefix.join("Cellar/llama.cpp");
+    if !path.starts_with(cellar) || !FileKind::Binary.valid_path(&path) {
+        return None;
+    }
+    (path.metadata().ok()?.permissions().mode() & 0o111 != 0).then_some(path)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_brew_link(path: &Path, prefixes: &[&str]) -> Option<PathBuf> {
+    prefixes.iter().map(Path::new)
+        .find(|prefix| path == prefix.join("bin/llama-server"))
+        .and_then(brew_server)
+}
+
 struct Files {
     binary: Option<PathBuf>,
     model: Option<PathBuf>,
@@ -246,11 +269,15 @@ struct Files {
 
 impl Files {
     fn resolve(root: &Path, config: &Config) -> Self {
+        let binary = config.binary_path.clone()
+            .or_else(|| discover(root.join("tools").join("llama-cpp"), FileKind::Binary));
+        #[cfg(target_os = "macos")]
+        let binary = match binary {
+            Some(path) => Some(resolve_brew_link(&path, &BREW_PREFIXES).unwrap_or(path)),
+            None => BREW_PREFIXES.into_iter().find_map(|p| brew_server(Path::new(p))),
+        };
         Self {
-            binary: config
-                .binary_path
-                .clone()
-                .or_else(|| discover(root.join("tools").join("llama-cpp"), FileKind::Binary)),
+            binary,
             model: config
                 .model_path
                 .clone()
@@ -449,6 +476,14 @@ impl LocalLlm {
                 (config.binary_path.as_deref(), FileKind::Binary),
                 (config.model_path.as_deref(), FileKind::Model),
             ] {
+                // Keep the stable Homebrew link in the saved config. Resolve
+                // and revalidate it again at launch after formula upgrades.
+                #[cfg(target_os = "macos")]
+                if matches!(kind, FileKind::Binary)
+                    && path.is_some_and(|p| resolve_brew_link(p, &BREW_PREFIXES).is_some())
+                {
+                    continue;
+                }
                 if path.is_some_and(|path| !kind.valid_path(path)) {
                     return Err(ApiError(400, "invalid_local_llm_config", kind.path_error()));
                 }
@@ -849,6 +884,28 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_brew_server_requires_an_executable_in_the_formula_cellar() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = temp_root("fw-macos-brew");
+        let bin = root.join("bin/llama-server");
+        let formula = root.join("Cellar/llama.cpp/123/bin/llama-server");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(formula.parent().unwrap()).unwrap();
+        fs::write(&formula, "").unwrap();
+        symlink(&formula, &bin).unwrap();
+        assert_eq!(brew_server(&root), None);
+        fs::set_permissions(&formula, fs::Permissions::from_mode(0o755)).unwrap();
+        let prefixes = [root.to_str().unwrap()];
+        assert_eq!(resolve_brew_link(&bin, &prefixes), Some(formula));
+        assert_eq!(resolve_brew_link(&bin, &["/unrelated"]), None);
+        fs::remove_file(&bin).unwrap();
+        symlink("/bin/sh", &bin).unwrap();
+        assert_eq!(brew_server(&root), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

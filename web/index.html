@@ -2126,6 +2126,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    -webkit-backdrop-filter: blur(6px);
     backdrop-filter: blur(6px);
   }
 
@@ -2142,6 +2143,7 @@
     background: var(--orb-bg-panel-glass);
     color: var(--orb-text);
     white-space: nowrap;
+    -webkit-backdrop-filter: blur(6px);
     backdrop-filter: blur(6px);
   }
 
@@ -2173,6 +2175,7 @@
     border: 1px solid var(--orb-line);
     padding: 3px 6px;
     white-space: nowrap;
+    -webkit-backdrop-filter: blur(6px);
     backdrop-filter: blur(6px);
   }
 
@@ -2182,6 +2185,7 @@
     border: 1px solid var(--orb-line-strong);
     background: var(--orb-bg-panel-glass);
     pointer-events: auto;
+    -webkit-backdrop-filter: blur(6px);
     backdrop-filter: blur(6px);
   }
 
@@ -11448,6 +11452,7 @@
     inset: 0;
     z-index: 1120;
     background: rgba(5, 7, 12, 0.72);
+    -webkit-backdrop-filter: blur(6px);
     backdrop-filter: blur(6px);
     display: none;
     align-items: center;
@@ -11615,6 +11620,7 @@
     border-radius: 999px;
     background: rgba(14, 17, 24, 0.8);
     border: 1px solid rgba(255, 255, 255, 0.14);
+    -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
     color: var(--ink);
     font-size: 11.5px;
@@ -12385,6 +12391,7 @@
 
 .orbis-flow__drawer::backdrop {
   background: rgb(4 8 16 / 70%);
+  -webkit-backdrop-filter: blur(2px);
   backdrop-filter: blur(2px);
 }
 
@@ -15095,7 +15102,7 @@ body.fw-full-edit .fw-inner-drop-over{outline:2px solid var(--u-accent,var(--acc
 body.fw-full-edit .fw-group-drop-over{outline:2px dashed var(--u-accent,var(--accent,#60a5fa))!important;outline-offset:4px;background:color-mix(in srgb,var(--u-accent,var(--accent,#60a5fa)) 7%,transparent)}
 body.fw-full-edit .fw-size-grid.fw-grid-extract-over{outline:2px dashed color-mix(in srgb,var(--u-accent,var(--accent,#60a5fa)) 75%,transparent);outline-offset:6px;border-radius:14px}
 .fw-detached-card{background:var(--u-surface,var(--surface,rgba(18,22,30,.72)));border:1px solid var(--u-border,var(--border,rgba(255,255,255,.1)));border-radius:var(--u-radius-md,14px);padding:12px}
-.fw-detach-return-btn{display:none;position:absolute;top:6px;right:30px;z-index:8;border:1px solid color-mix(in srgb,var(--u-accent,var(--accent,#60a5fa)) 45%,transparent);background:color-mix(in srgb,var(--u-surface,rgba(15,18,24,.9)) 92%,transparent);color:var(--u-ink,var(--ink,#eef2f8));border-radius:999px;font-size:11px;line-height:1;padding:4px 8px;cursor:pointer;backdrop-filter:blur(8px)}
+.fw-detach-return-btn{display:none;position:absolute;top:6px;right:30px;z-index:8;border:1px solid color-mix(in srgb,var(--u-accent,var(--accent,#60a5fa)) 45%,transparent);background:color-mix(in srgb,var(--u-surface,rgba(15,18,24,.9)) 92%,transparent);color:var(--u-ink,var(--ink,#eef2f8));border-radius:999px;font-size:11px;line-height:1;padding:4px 8px;cursor:pointer;-webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px)}
 body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;align-items:center;gap:4px}
 .fw-detach-return-btn:hover{border-color:var(--u-accent,var(--accent,#60a5fa));color:var(--u-accent,var(--accent,#60a5fa))}
 }
@@ -41692,7 +41699,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }, { passive: false });
       sc.addEventListener("touchend", () => { pinchStartDist = 0; }, { passive: true });
       sc.addEventListener("wheel", (ev) => {
-        if (ev.ctrlKey) {
+        if (ev.ctrlKey || ev.metaKey) {
           ev.preventDefault();
           applySwimlaneZoom(swimlaneZoom + (ev.deltaY < 0 ? 0.18 : -0.18));
         }
@@ -45440,7 +45447,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     pct.addEventListener("click", () => set(1));
     bar.querySelector(".fwx-zoom-fit").addEventListener("click", fit);
     mount.addEventListener("wheel", (ev) => {
-      if (!ev.ctrlKey) return;
+      if (!ev.ctrlKey && !ev.metaKey) return;
       ev.preventDefault();
       set(zoom * (ev.deltaY < 0 ? 1.1 : 1 / 1.1));
     }, { passive: false });
@@ -47309,7 +47316,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   .fws-summary[data-tone="bad"] { color: var(--danger, #E05252); }
   .fws-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex: 0 1 auto; }
   .fws-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; border-radius: var(--radius-lg, 10px); border: 1px solid var(--line-strong, rgba(255,255,255,.13)); background: color-mix(in srgb, var(--bg-card, #14161A) 92%, transparent); color: var(--ink, #EDEFF2); box-shadow: 0 24px 64px rgba(0,0,0,.55), var(--inset-top, none); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
-  .fws-dialog::backdrop { background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(4px); }
+  .fws-dialog::backdrop { background: rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
   .fws-form { display: flex; flex-direction: column; gap: 12px; padding: 16px; overflow-y: auto; max-height: calc(100dvh - 34px); box-sizing: border-box; }
   .fws-dlg-head, .fws-dlg-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .fws-dlg-foot { justify-content: flex-end; padding-top: 4px; }
@@ -54834,7 +54841,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     box-shadow: 0 22px 56px rgba(0, 0, 0, 0.62);
     overflow: hidden;
   }
-  #fwProvUsageDialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(3px); }
+  #fwProvUsageDialog::backdrop { background: rgba(0, 0, 0, 0.52); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
   #fwProvUsageDialog[open] { display: flex; flex-direction: column; }
   .fw-pu-card-hint { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   @media (max-width: 640px) {
@@ -64960,6 +64967,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   justify-content: center;
   padding: 16px;
   background: rgba(3, 6, 15, 0.72);
+  -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
 }
 .fw-secret-backdrop.is-open {
@@ -71700,7 +71708,7 @@ html, body {
     btn.setAttribute("aria-pressed", String(!!collapsed));
     btn.setAttribute("aria-expanded", String(!collapsed));
     btn.setAttribute("aria-label", collapsed ? "Open Chats sidebar" : "Collapse Chats sidebar");
-    btn.title = collapsed ? "Open Chats sidebar (Ctrl+B)" : "Collapse Chats sidebar (Ctrl+B)";
+    btn.title = collapsed ? "Open Chats sidebar (Ctrl+B / Cmd+B)" : "Collapse Chats sidebar (Ctrl+B / Cmd+B)";
     if (collapsed) {
       btn.innerHTML =
         '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">' +
@@ -71774,7 +71782,7 @@ html, body {
       { label: "Go to Monitor (Usage, Devices, Queues)", kbd: "g m", run: () => window.switchTab && window.switchTab("monitor") },
       { label: "Go to Fleet", kbd: "g f", run: () => window.switchTab && window.switchTab("fleet") },
       { label: "Start New Chat", kbd: "New +", run: () => window.fwStartNewChat() },
-      { label: "Toggle Threads Sidebar", kbd: "Ctrl+B", run: () => shell && setDesktopSidebarCollapsed(!shell.classList.contains("is-sidebar-collapsed")) },
+      { label: "Toggle Threads Sidebar", kbd: "Ctrl+B / Cmd+B", run: () => shell && setDesktopSidebarCollapsed(!shell.classList.contains("is-sidebar-collapsed")) },
       { label: "Open Workers / Subagents", kbd: "Workers", run: () => { if (typeof window.__fwOpenSidebarWorkersTab === "function") window.__fwOpenSidebarWorkersTab(); else if (typeof window.__fwOpenSubagentInspector === "function") window.__fwOpenSubagentInspector(null); } },
       { label: "Switch Experience Mode", kbd: "Mode", run: () => { if (typeof window.fwOpenModePicker === "function") window.fwOpenModePicker(); } },
       { label: "Open Settings", kbd: "Settings", run: () => (document.getElementById("openSettingsBtn") || document.querySelector(".app-header [aria-label='Settings']"))?.click() },
@@ -79040,6 +79048,7 @@ body::after,
   border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
   border-radius: 24px !important;
   box-shadow: var(--gem-shadow, 0 10px 28px rgba(0, 0, 0, 0.24)) !important;
+  -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
 
@@ -80270,6 +80279,7 @@ dialog[open] {
   font-size: 10.5px !important;
   font-weight: 500 !important;
   letter-spacing: 0 !important;
+  -webkit-backdrop-filter: blur(10px) !important;
   backdrop-filter: blur(10px) !important;
 }
 #tab-constellation .orb-node-label.is-selected {

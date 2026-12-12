@@ -269,6 +269,8 @@ jobs:
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
@@ -281,38 +283,38 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
-      - name: Build Rust release binaries (fw-daemon, fw-cli, fw-hooks, fw-mcp)
+      - name: Build and checksum native archives for Apple Silicon and Intel
         run: |
           set -euo pipefail
-          cargo build --manifest-path rust/Cargo.toml --release --locked -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
-      - name: Package Rust release archive and SHA256
-        # Crate binary targets: fw-daemon -> fw-daemon, fw-cli -> fleet-watch, fw-hooks -> fw-hook-shim, fw-mcp -> fw-mcp.
-        run: |
-          set -euo pipefail
-          ARCH="$(uname -m)"
-          BUNDLE_NAME="fleet-watch-${RELEASE_TAG}-macos-${ARCH}"
-          STAGE_DIR="staging/${BUNDLE_NAME}"
-          mkdir -p "${STAGE_DIR}" release-out
-          for bin in fw-daemon fleet-watch fw-hook-shim fw-mcp; do
-            test -f "rust/target/release/${bin}"
-            cp "rust/target/release/${bin}" "${STAGE_DIR}/"
+          mkdir -p release-out
+          for ARCH in arm64 x86_64; do
+            TARGET="${ARCH/arm64/aarch64}-apple-darwin"
+            cargo build --manifest-path rust/Cargo.toml --release --locked --target "$TARGET" \
+              -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
+            BUNDLE_NAME="fleet-watch-${RELEASE_TAG}-macos-${ARCH}"
+            STAGE_DIR="staging/${BUNDLE_NAME}"
+            mkdir -p "${STAGE_DIR}"
+            for bin in fw-daemon fleet-watch fw-hook-shim fw-mcp; do
+              cp "rust/target/${TARGET}/release/${bin}" "${STAGE_DIR}/"
+              lipo "${STAGE_DIR}/${bin}" -verify_arch "${ARCH}"
+            done
+            cp LICENSE NOTICE "${STAGE_DIR}/"
+            ARCHIVE_NAME="${BUNDLE_NAME}.tar.gz"
+            tar -czf "release-out/${ARCHIVE_NAME}" -C staging "${BUNDLE_NAME}"
+            (cd release-out && shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
           done
-          cp LICENSE NOTICE "${STAGE_DIR}/"
-          ARCHIVE_NAME="${BUNDLE_NAME}.tar.gz"
-          tar -czf "release-out/${ARCHIVE_NAME}" -C staging "${BUNDLE_NAME}"
-          (cd release-out && shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
       - name: Build Tauri v2 macOS desktop bundle (.dmg)
         working-directory: desktop
         run: |
           set -euo pipefail
           npm ci
-          npm run tauri -- build --bundles dmg
+          npm run tauri -- build --bundles dmg --target aarch64-apple-darwin
       - name: Stage macOS desktop bundle and SHA256
         run: |
           set -euo pipefail
           shopt -s nullglob
           mkdir -p release-out
-          DMG_FILES=(desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          DMG_FILES=(desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
           if [ "${#DMG_FILES[@]}" -eq 0 ]; then
             echo "::error::No macOS .dmg bundle was produced." >&2
             exit 1

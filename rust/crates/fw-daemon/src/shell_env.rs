@@ -270,8 +270,8 @@ pub fn list_login_shell_candidates(
     out
 }
 
-/// Returns standard POSIX CLI directories to append as a last resort when no
-/// login-shell or `launchctl` probe returned a PATH.
+/// Append after the user's PATH. A successful macOS login probe may still
+/// contain only system paths, especially under launchd.
 pub fn list_fallback_posix_cli_dirs(home: Option<&str>, is_macos: bool) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(3);
     dirs.push(if is_macos {
@@ -287,7 +287,23 @@ pub fn list_fallback_posix_cli_dirs(home: Option<&str>, is_macos: bool) -> Vec<P
     });
     dirs.push(PathBuf::from("/usr/local/bin"));
     if let Some(h) = trim_non_empty(home) {
-        dirs.push(PathBuf::from(h).join(".local/bin"));
+        let home = Path::new(h);
+        dirs.push(home.join(".local/bin"));
+        if is_macos {
+            dirs.push(home.join(".cargo/bin"));
+            dirs.push(home.join(".fleet-watch/bin"));
+            dirs.push(home.join(".nvm/current/bin"));
+            if let Ok(entries) = home.join(".nvm/versions/node").read_dir() {
+                // Prefer the newest installed stable Node if nvm did not set PATH.
+                let mut versions: Vec<_> = entries.flatten().filter_map(|entry| {
+                    let name = entry.file_name();
+                    let version = semver::Version::parse(name.to_str()?.strip_prefix('v')?).ok()?;
+                    version.pre.is_empty().then(|| (version, entry.path().join("bin")))
+                }).collect();
+                versions.sort_unstable_by(|a, b| b.cmp(a));
+                dirs.extend(versions.into_iter().map(|(_, bin)| bin));
+            }
+        }
     }
     dirs
 }
@@ -443,8 +459,18 @@ fn run_bounded_probe(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    // Interactive zsh can open /dev/tty even with null stdin and get stopped
+    // by SIGTTOU if it shares the foreground daemon's controlling terminal.
+    #[cfg(target_os = "macos")]
+    let mut child = fw_meters::ChildGuard::spawn_in_session(&mut cmd)
+        .map_err(|_| ProbeError::Failed)?;
+    #[cfg(target_os = "macos")]
+    let stdout = child.child_mut().stdout.take();
+    #[cfg(not(target_os = "macos"))]
     let mut child = cmd.spawn().map_err(|_| ProbeError::Failed)?;
-    let mut stdout = child.stdout.take().ok_or(ProbeError::Failed)?;
+    #[cfg(not(target_os = "macos"))]
+    let stdout = child.stdout.take();
+    let mut stdout = stdout.ok_or(ProbeError::Failed)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut buf = Vec::new();
@@ -457,7 +483,11 @@ fn run_bounded_probe(
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        match child.try_wait() {
+        #[cfg(target_os = "macos")]
+        let result = child.try_wait_exited();
+        #[cfg(not(target_os = "macos"))]
+        let result = child.try_wait();
+        match result {
             Ok(Some(status)) => {
                 if !status.success() {
                     return Err(ProbeError::Failed);
@@ -471,8 +501,11 @@ fn run_bounded_probe(
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return Err(ProbeError::TimedOut);
                 }
                 thread::sleep(Duration::from_millis(PROBE_POLL_INTERVAL_MS));
@@ -586,12 +619,13 @@ pub fn hydrate_login_shell_env() {
 
     let mut patch = compute_login_shell_patch(&current, &probed, launchctl_path.as_deref(), false);
 
-    if !probed.contains_key("PATH") && launchctl_path.is_none() {
+    if platform == PlatformKind::MacOs || (!probed.contains_key("PATH") && launchctl_path.is_none()) {
         let home = env::var("HOME").ok();
         let existing_cli_dirs: Vec<String> =
             list_fallback_posix_cli_dirs(home.as_deref(), matches!(platform, PlatformKind::MacOs))
                 .into_iter()
-                .filter(|dir| dir.is_dir())
+                .filter(|dir| dir.is_absolute() && dir.is_dir())
+                .filter(|dir| !dir.as_os_str().as_encoded_bytes().contains(&b':'))
                 .filter_map(|dir| dir.into_os_string().into_string().ok())
                 .collect();
         if !existing_cli_dirs.is_empty() {
@@ -612,6 +646,40 @@ pub fn hydrate_login_shell_env() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_login_adds_brew_cargo_and_nvm_in_version_order() {
+        let home = crate::storage::tests::temp_root("fw-macos-shell");
+        let versions = home.join(".nvm/versions/node");
+        for v in ["v9.0.0", "v22.1.0", "v23.0.0-beta", "other"] {
+            std::fs::create_dir_all(versions.join(v).join("bin")).unwrap();
+        }
+        let dirs = list_fallback_posix_cli_dirs(home.to_str(), true);
+        assert_eq!(dirs, [
+            PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin"),
+            home.join(".local/bin"), home.join(".cargo/bin"), home.join(".fleet-watch/bin"),
+            home.join(".nvm/current/bin"), versions.join("v22.1.0/bin"), versions.join("v9.0.0/bin"),
+        ]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_interactive_zsh_probe_has_no_controlling_terminal() {
+        let result = run_bounded_probe(
+            "/bin/zsh",
+            &["-filc", "if ( : </dev/tty ); then exit 1; fi; print -r -- probe-ok"],
+            LOGIN_SHELL_TIMEOUT_MS,
+        );
+        assert!(matches!(result, Ok(out) if out.trim() == "probe-ok"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_probe_reaps_background_pipe_holders_on_timeout() {
+        let result = run_bounded_probe("/bin/sh", &["-c", "sleep 30 & wait"], 100);
+        assert!(matches!(result, Err(ProbeError::TimedOut)));
+    }
 
     #[test]
     fn merge_path_entries_deduplicates_preserving_preferred_order() {

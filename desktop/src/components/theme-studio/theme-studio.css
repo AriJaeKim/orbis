@@ -115,6 +115,7 @@
   background: var(--ts-head-bg, var(--ts-bg-card, var(--fw-bg-card, #131822)));
   color: var(--ts-head-ink, var(--ts-ink, var(--fw-ink, #eef2f8)));
   border: 1px solid color-mix(in srgb, var(--fw-orb-outer, #33415c) 65%, transparent);
+  -webkit-backdrop-filter: blur(var(--fw-glass-blur-px, 0px));
   backdrop-filter: blur(var(--fw-glass-blur-px, 0px));
 }
 
@@ -167,6 +168,7 @@
   background: var(--fw-bg-card, var(--panel, #131822));
   color: var(--ts-ink, var(--fw-ink, var(--text, #eef2f8)));
   border: 1px solid color-mix(in srgb, var(--fw-orb-outer, #33415c) 65%, transparent);
+  -webkit-backdrop-filter: blur(var(--fw-glass-blur-px, 0px));
   backdrop-filter: blur(var(--fw-glass-blur-px, 0px));
 }
 
