@@ -68,37 +68,98 @@ fn bootout_ok(code: Option<i32>) -> bool {
     matches!(code, Some(0 | 3 | 113))
 }
 
+const LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS: usize = 5;
+const LAUNCHCTL_BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+enum Action<'a> {
+    Start(&'a Path),
+    Stop,
+}
+
 #[cfg(target_os = "macos")]
-pub(super) fn bootout(id: &str) -> io::Result<()> {
-    let output = command("/bin/launchctl")
-        .args(["bootout", &format!("{}/com.orbis.{id}", domain())])
-        .output()?;
-    if bootout_ok(output.status.code()) {
-        return Ok(());
+fn run(cmd: &mut Command) -> io::Result<(Option<i32>, String)> {
+    let output = cmd.output()?;
+    Ok((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    ))
+}
+
+fn change_state(
+    domain: &str,
+    id: &str,
+    action: Action<'_>,
+    mut run: impl FnMut(&mut Command) -> io::Result<(Option<i32>, String)>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<()> {
+    let target = format!("{domain}/com.orbis.{id}");
+    let mut control = |verb: &str| {
+        let (code, stderr) = run(command("/bin/launchctl").args([verb, &target]))?;
+        let ok = match verb {
+            "bootout" => bootout_ok(code),
+            "enable" => code.is_some() && stderr.to_ascii_lowercase().ends_with("already enabled"),
+            "disable" => {
+                code.is_some() && stderr.to_ascii_lowercase().ends_with("already disabled")
+            }
+            _ => false,
+        };
+        if code == Some(0) || ok {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "launchctl {verb} {code:?}: {stderr}"
+            )))
+        }
+    };
+    let Action::Start(path) = action else {
+        // Persist the override before unloading the current RunAtLoad job.
+        control("disable")?;
+        return control("bootout");
+    };
+    control("bootout")?;
+    control("enable")?;
+    let mut bootstrap = command("/bin/launchctl");
+    bootstrap.args(["bootstrap", domain]).arg(path);
+    let (mut code, mut stderr) = run(&mut bootstrap)?;
+    // launchd can still be tearing down the previous job after bootout.
+    for _ in 1..LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS {
+        if code != Some(5) {
+            break;
+        }
+        sleep(LAUNCHCTL_BOOTSTRAP_RETRY_DELAY);
+        (code, stderr) = run(&mut bootstrap)?;
     }
-    Err(io::Error::other(format!(
-        "launchctl bootout {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+    if code == Some(0) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "launchctl bootstrap {code:?}: {stderr}"
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn stop(id: &str) -> io::Result<()> {
+    change_state(&domain(), id, Action::Stop, run, thread::sleep)
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn start(id: &str) -> io::Result<()> {
     let path = definition(id)?;
     verify_file_no_reparse(&path)?;
-    bootout(id)?;
-    checked(
-        command("/bin/launchctl")
-            .arg("bootstrap")
-            .arg(domain())
-            .arg(path),
-    )
+    change_state(&domain(), id, Action::Start(&path), run, thread::sleep)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(cmd: &Command) -> Vec<String> {
+        assert_eq!(cmd.get_program(), "/bin/launchctl");
+        cmd.get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect()
+    }
 
     #[test]
     fn launch_agent_preserves_arguments_and_mode() {
@@ -132,6 +193,103 @@ mod tests {
                 .contains("--staging")
         );
         assert!(plist("fleet-watch-abc", exe, Path::new("/bad\npath"), false).is_err());
+    }
+
+    #[test]
+    fn stop_disables_then_unloads_even_when_already_disabled() {
+        let mut calls = Vec::new();
+        change_state(
+            "gui/501",
+            "test",
+            Action::Stop,
+            |cmd| {
+                calls.push(args(cmd));
+                Ok(if calls.len() == 1 {
+                    (Some(1), "Service already disabled".into())
+                } else {
+                    (Some(113), String::new())
+                })
+            },
+            |_| panic!("stop must not retry"),
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                ["disable", "gui/501/com.orbis.test"],
+                ["bootout", "gui/501/com.orbis.test"],
+            ]
+        );
+    }
+
+    #[test]
+    fn start_enables_before_bootstrap_and_retries_only_bootstrap() {
+        let mut calls = Vec::new();
+        let mut delays = Vec::new();
+        let path = Path::new("/Launch Agents/test.plist");
+        change_state(
+            "gui/501",
+            "test",
+            Action::Start(path),
+            |cmd| {
+                calls.push(args(cmd));
+                Ok(match calls.len() {
+                    1 => (Some(3), String::new()),
+                    2 => (Some(1), "Service already enabled".into()),
+                    3 => (Some(5), "Input/output error".into()),
+                    _ => (Some(0), String::new()),
+                })
+            },
+            |delay| delays.push(delay),
+        )
+        .unwrap();
+        assert_eq!(calls[0], ["bootout", "gui/501/com.orbis.test"]);
+        assert_eq!(calls[1], ["enable", "gui/501/com.orbis.test"]);
+        assert_eq!(
+            calls[2],
+            ["bootstrap", "gui/501", "/Launch Agents/test.plist"]
+        );
+        assert_eq!(calls[3], calls[2]);
+        assert_eq!(calls.len(), 4);
+        assert_eq!(delays, [LAUNCHCTL_BOOTSTRAP_RETRY_DELAY]);
+    }
+
+    #[test]
+    fn launchctl_failures_are_bounded_and_propagated() {
+        for (verb, code, attempts) in [
+            ("disable", 5, 1),
+            ("bootout", 5, 1),
+            ("enable", 5, 1),
+            ("bootstrap", 13, 1),
+            ("bootstrap", 5, LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS),
+        ] {
+            let mut failed = 0;
+            let mut delays = 0;
+            let action = if verb == "disable" {
+                Action::Stop
+            } else {
+                Action::Start(Path::new("test.plist"))
+            };
+            let err = change_state(
+                "gui/501",
+                "test",
+                action,
+                |cmd| {
+                    if cmd.get_args().next().unwrap() == verb {
+                        failed += 1;
+                        Ok((Some(code), "failure".into()))
+                    } else {
+                        assert_eq!(failed, 0);
+                        Ok((Some(0), String::new()))
+                    }
+                },
+                |_| delays += 1,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(verb));
+            assert_eq!(failed, attempts);
+            assert_eq!(delays, attempts - 1);
+        }
     }
 
     #[test]

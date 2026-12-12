@@ -69,7 +69,7 @@ fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg(any(windows, target_os = "linux"))]
 fn checked(cmd: &mut Command) -> io::Result<()> {
     let output = cmd.output()?;
     if output.status.success() {
@@ -595,7 +595,7 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
         #[cfg(windows)]
         checked(scheduler().args(["/Change", "/TN", &id, "/Disable"]))?;
         #[cfg(target_os = "macos")]
-        launchd::bootout(&id)?;
+        launchd::stop(&id)?;
         #[cfg(target_os = "linux")]
         checked(command("systemctl").args([
             "--user",

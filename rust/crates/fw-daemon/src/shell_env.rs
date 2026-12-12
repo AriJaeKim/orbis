@@ -459,8 +459,11 @@ fn run_bounded_probe(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    // Interactive zsh can open /dev/tty even with null stdin and get stopped
+    // by SIGTTOU if it shares the foreground daemon's controlling terminal.
     #[cfg(target_os = "macos")]
-    let mut child = fw_meters::ChildGuard::spawn_in_tree(&mut cmd).map_err(|_| ProbeError::Failed)?;
+    let mut child = fw_meters::ChildGuard::spawn_in_session(&mut cmd)
+        .map_err(|_| ProbeError::Failed)?;
     #[cfg(target_os = "macos")]
     let stdout = child.child_mut().stdout.take();
     #[cfg(not(target_os = "macos"))]
@@ -658,6 +661,17 @@ mod tests {
             home.join(".nvm/current/bin"), versions.join("v22.1.0/bin"), versions.join("v9.0.0/bin"),
         ]);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_interactive_zsh_probe_has_no_controlling_terminal() {
+        let result = run_bounded_probe(
+            "/bin/zsh",
+            &["-filc", "if ( : </dev/tty ); then exit 1; fi; print -r -- probe-ok"],
+            LOGIN_SHELL_TIMEOUT_MS,
+        );
+        assert!(matches!(result, Ok(out) if out.trim() == "probe-ok"));
     }
 
     #[cfg(target_os = "macos")]
