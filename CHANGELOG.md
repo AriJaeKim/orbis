@@ -6,7 +6,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## 0.2.0
 
-Major feature, security, and cross-platform release for **Orbis** (PRs #29–#149).
+Major feature, security, and cross-platform release for **Orbis** (PRs #29–#151).
 
 ### Added
 
@@ -20,7 +20,7 @@ Major feature, security, and cross-platform release for **Orbis** (PRs #29–#14
 - **Side Chat Drafts, Instant Send & Queue/Steer (#135, #140, #146):** Per-thread Side Chat drafts, receipt-aware Queue/Steer actions, instant send display with inline retry, and collapsible live sub-thread summaries.
 - **Domain/Project RAG Collections, Native Coach SQLite & Economics (#119, #131, #132, #133, #134):** Project- and domain-isolated RAG vector collections with live stats, native Coach SQLite lesson replay/injection, chat context usage in Engineer/Complex modes, and opt-in token/cache economics.
 - **Full macOS Compatibility (#115):** macOS login startup, CLI discovery, and Intel + Apple Silicon release support verified on macOS CI.
-- **Android Companion App & Floating Bubbles (#101, #105, #107, #108, #111, #149):** Native Android message and page bubbles (`BubbleMetadata.Builder(pendingIntent, icon)` with `FLAG_MUTABLE`, `LocusId`, and accurate `BUBBLE_PREFERENCE_SELECTED` gating), per-project/chat notification controls, inline image previews, and native Photo Picker integration.
+- **Android Companion App, Picture-in-Picture & Floating Bubbles (#101, #105, #107, #108, #111, #149, #151):** Native Android Picture-in-Picture (PiP) mode (`supportsPictureInPicture`, Android 12+ auto-enter / API 26–30 `onUserLeaveHint` fallback, Phone Settings PiP toggle + **Enter PiP** button, and compact `html.fw-pip-mode` layout), native Android message and page bubbles (`BubbleMetadata.Builder(pendingIntent, icon)` with `FLAG_MUTABLE`, `LocusId`, and accurate `BUBBLE_PREFERENCE_SELECTED` gating), per-project/chat notification controls, inline image previews, and native Photo Picker integration.
 - **Release Documentation Gate (#137):** Automated `tools/check_release_docs.py` check verifying version parity, changelog notes, design docs, and link integrity before packaging.
 
 ### Fixed
