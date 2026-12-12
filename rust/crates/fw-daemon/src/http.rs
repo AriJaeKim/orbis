@@ -15268,7 +15268,7 @@ mod tests {
     #[test]
     fn wake_router_loopback_accepts_poll_and_serves_persisted_event() {
         let dir = crate::storage::tests::temp_root("fw-wake-http");
-        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 Â· READY â€” fixture\n\n@review\n").unwrap();
+        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 · READY — fixture\n\n@review\n").unwrap();
         let config = crate::wake_router::WakeConfig::from_config(&json!({"daemon_wake_router": {
             "enabled": true, "channels": {"team": "channel.md"}, "subscribers": {"review": {}}
         }}), &dir).unwrap();
