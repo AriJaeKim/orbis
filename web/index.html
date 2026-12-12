@@ -67591,28 +67591,41 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   flex: 1 1 auto;
   min-width: 0;
 }
+.fw-sq-row { flex-wrap: wrap; }
+.fw-sq-seg { flex: none; }
+.fw-sq-btn { padding: 4px 9px; }
+.fw-sq-setting { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.fw-sq-setting-label { font-size: 11px; font-weight: 600; opacity: 0.8; }
+.fw-sq-setting-hint { font-size: 11px; line-height: 1.35; opacity: 0.7; white-space: normal; }
+@media (max-width: 480px) {
+  .fw-sq-hint { flex-basis: 100%; order: 3; }
+}
 </style>
 <script id="fwSteerQueueScript">
 (function () {
   "use strict";
-  // T3-style follow-ups while a turn runs: Enter steers or queues (per toggle), the other action
-  // is one click away, and queued messages drain FIFO per thread when the active turn finishes.
+  // T3-style follow-ups while a turn runs: Enter steers or queues (per Steer | Queue | Auto toggle), the
+  // other action is one click away, and queued messages drain FIFO per thread when the active turn finishes.
   const MODE_KEY = "fw_send_mode_v1";
+  const SEND_MODES = ["steer", "queue", "auto"];
+  // Auto steers short single-line follow-ups and queues longer / multi-line prompts.
+  const AUTO_STEER_MAX_CHARS = 160;
+  const AUTO_HINT = "Auto · steers short follow-ups, queues longer tasks";
   const STORE_KEY = "fw_followup_queue_v1";
   const DEFAULT_THREAD_KEY = "main";
   const MAX_QUEUED_FOLLOWUPS = 16;
   const MAX_TRACKED_PROMPTS = 32;
   const RUN_STATE_POLL_MS = 400;
   const DRAIN_SETTLE_MS = 350;
-  const form = document.getElementById("orchForm");
+  const form = document.getElementById("orchForm") || document.getElementById("orchCompose");
   const draft = document.getElementById("orchDraft");
   const card = form && form.querySelector(".orch-compose-card");
   if (!form || !draft || !card) return;
 
-  let sendMode = "queue";
+  let sendMode = "auto";
   try {
     const saved = localStorage.getItem(MODE_KEY);
-    if (saved === "steer" || saved === "queue") sendMode = saved;
+    if (SEND_MODES.includes(saved)) sendMode = saved;
   } catch (_) {}
 
   // threads: { [threadKey]: { items: [{ id, text, steerId }], paused } }
@@ -67678,6 +67691,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function toast(msg) {
     if (typeof window.showToast === "function") window.showToast(msg);
   }
+  // Effective action for a message sent while a turn runs: "steer" or "queue".
+  function effectiveMode(text) {
+    if (!isRunHere()) return "queue";
+    if (sendMode !== "auto") return sendMode;
+    if (typeof window.__fwOrchSteer !== "function") return "queue";
+    const clean = String(text == null ? draft.value : text).trim();
+    return clean.length <= AUTO_STEER_MAX_CHARS && !clean.includes("\n") ? "steer" : "queue";
+  }
 
   const bar = document.createElement("div");
   bar.className = "fw-sq-bar";
@@ -67700,15 +67721,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   seg.className = "fw-sq-seg";
   seg.setAttribute("role", "group");
   seg.setAttribute("aria-label", "While working, Enter will");
-  const btnQueue = document.createElement("button");
-  btnQueue.type = "button";
-  btnQueue.className = "fw-sq-btn";
-  btnQueue.textContent = "Queue";
-  const btnSteer = document.createElement("button");
-  btnSteer.type = "button";
-  btnSteer.className = "fw-sq-btn";
-  btnSteer.textContent = "Steer";
-  seg.append(btnQueue, btnSteer);
+  const modeButtons = [];
+  function makeModeButton(mode, className) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = className;
+    btn.dataset.fwSendMode = mode;
+    btn.textContent = mode === "steer" ? "Steer" : mode === "queue" ? "Queue" : "Auto";
+    btn.addEventListener("click", () => setMode(mode));
+    modeButtons.push(btn);
+    return btn;
+  }
+  seg.append(...SEND_MODES.map((m) => makeModeButton(m, "fw-sq-btn")));
   const hint = document.createElement("span");
   hint.className = "fw-sq-hint mono";
   const altBtn = document.createElement("button");
@@ -67718,31 +67742,59 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   bar.append(qHead, qList, row);
   form.insertBefore(bar, card);
 
+  // Same control in the composer's tools popover so it can be set before any turn is running.
+  const toolsMenu = document.getElementById("orchToolsMenu");
+  const settingsHint = document.createElement("span");
+  settingsHint.className = "fw-sq-setting-hint";
+  if (toolsMenu) {
+    const setting = document.createElement("div");
+    setting.className = "fw-sq-setting";
+    setting.id = "fwMainConsoleSendMode";
+    const lbl = document.createElement("span");
+    lbl.className = "fw-sq-setting-label";
+    lbl.textContent = "Main Console Send Mode";
+    const group = document.createElement("div");
+    group.className = "fw-ov-pill-group";
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Main Console Send Mode");
+    group.append(...SEND_MODES.map((m) => makeModeButton(m, "fw-sq-setting-btn")));
+    setting.append(lbl, group, settingsHint);
+    toolsMenu.appendChild(setting);
+  }
+
   function render() {
     const key = currentKey();
     const t = store.threads[key] || { items: [], paused: false };
     const running = isRunActive();
     const runHere = isRunHere();
     const hasText = Boolean((draft.value || "").trim());
-    const sig = [key, running, runHere, hasText, sendMode, t.paused, t.items.map((i) => i.id).join(",")].join("|");
+    const effective = effectiveMode();
+    const sig = [key, running, runHere, hasText, sendMode, effective, t.paused, t.items.map((i) => i.id).join(",")].join("|");
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
 
     bar.hidden = !running && !t.items.length;
     row.hidden = !running;
-    btnQueue.classList.toggle("is-active", sendMode === "queue");
-    btnSteer.classList.toggle("is-active", sendMode === "steer");
-    btnQueue.setAttribute("aria-pressed", String(sendMode === "queue"));
-    btnSteer.setAttribute("aria-pressed", String(sendMode === "steer"));
-    btnSteer.disabled = !runHere;
+    modeButtons.forEach((btn) => {
+      const on = btn.dataset.fwSendMode === sendMode;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+    settingsHint.textContent = sendMode === "steer"
+      ? "Steer · Enter steers the running turn"
+      : sendMode === "queue"
+        ? "Queue · Enter queues the message after the turn"
+        : AUTO_HINT;
     if (!runHere) {
       hint.textContent = "Another thread is running · Enter queues here";
+    } else if (sendMode === "auto") {
+      hint.textContent = AUTO_HINT;
     } else {
       hint.textContent = sendMode === "steer"
         ? "Enter steers the running turn"
         : "Enter queues after this turn";
     }
-    const altSteers = runHere && sendMode === "queue";
+    const altSteers = runHere && effective === "queue" && typeof window.__fwOrchSteer === "function";
     altBtn.hidden = !runHere;
     altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
     altBtn.title = altSteers ? "Send this message into the running turn" : "Run this message after the turn finishes";
@@ -67929,12 +67981,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function setMode(next) {
-    sendMode = next === "steer" ? "steer" : "queue";
+    sendMode = SEND_MODES.includes(next) ? next : "auto";
     try { localStorage.setItem(MODE_KEY, sendMode); } catch (_) {}
     refresh();
   }
-  btnQueue.addEventListener("click", () => setMode("queue"));
-  btnSteer.addEventListener("click", () => setMode("steer"));
   qResume.addEventListener("click", () => {
     bucket(currentKey()).paused = false;
     persist();
@@ -67958,9 +68008,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     toast("Queue is full (" + MAX_QUEUED_FOLLOWUPS + ") · message kept in the composer");
   }
   altBtn.addEventListener("click", () => {
+    const steersNow = effectiveMode() === "queue" && isRunHere() && typeof window.__fwOrchSteer === "function";
     const text = takeDraft();
     if (!text) return;
-    if (isRunHere() && sendMode === "queue" && typeof window.__fwOrchSteer === "function") window.__fwOrchSteer(text);
+    if (steersNow) window.__fwOrchSteer(text);
     else queueDraft(text);
     refresh();
   });
@@ -67968,8 +68019,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   form.addEventListener("submit", (ev) => {
     if (bypassSteerQueue || !isRunActive()) return;
     if (!(draft.value || "").trim()) return;
-    // Steer mode on the running thread falls through to the composer's steer handler.
-    if (sendMode === "steer" && isRunHere()) return;
+    // Steering (Steer, or Auto for a short follow-up) falls through to the composer's steer handler.
+    if (isRunHere() && effectiveMode() === "steer") return;
     ev.preventDefault();
     ev.stopImmediatePropagation();
     queueDraft(takeDraft());
@@ -67997,7 +68048,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     Promise.resolve(d.promptId ? sweep(d.promptId, key, d.drainedSteers) : null).finally(scheduleDrain);
   });
 
-  window.__fwSteerQueueMode = () => (isRunHere() ? sendMode : "queue");
+  window.__fwSteerQueueMode = () => effectiveMode();
+  window.__fwSteerQueuePref = () => sendMode;
   window.__fwSteerQueue = { addFollowUp, trackSteer, sweep, currentKey, isRunHere };
 
   // Run state and the active thread change outside this script; re-render and drain on change.
