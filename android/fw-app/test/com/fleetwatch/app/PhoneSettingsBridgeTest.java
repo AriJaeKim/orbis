@@ -17,7 +17,7 @@ public final class PhoneSettingsBridgeTest {
         boolean[] pipSupported = {true};
         boolean[] pipEnabled = {true};
         PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.7",
-                () -> actions.add("settings"), () -> actions.add("server"),
+                () -> actions.add("settings"), () -> actions.add("server"), actions::add,
                 () -> actions.add("reload"), () -> actions.add("update"),
                 () -> enabled[0], value -> enabled[0] = value,
                 () -> voiceAvailable[0], lang -> {
@@ -39,10 +39,14 @@ public final class PhoneSettingsBridgeTest {
         expect("0.1.7", call(bridge, "getAppVersion", ""));
         expect("", call(bridge, "openPhoneSettings", ""));
         expect("", call(bridge, "openServerUrl", ""));
+        for (String bad : List.of("https://a@b", "https://host/path", "http://100.64.0.1", "javascript:bad")) {
+            expect("false", call(bridge, "setServerUrl", bad));
+        }
+        expect("true", call(bridge, "setServerUrl", "https://stage.example"));
         expect("", call(bridge, "reloadPage", ""));
         expect("", call(bridge, "updateApk", ""));
         expect("", call(bridge, "hapticTick", ""));
-        expect(List.of("settings", "server", "reload", "update", "tick"), actions);
+        expect(List.of("settings", "server", "https://stage.example", "reload", "update", "tick"), actions);
         expect("false", call(bridge, "getPageBubblesEnabled", ""));
         expect("", call(bridge, "setPageBubblesEnabled", "true"));
         expect("true", call(bridge, "getPageBubblesEnabled", ""));
@@ -127,6 +131,7 @@ public final class PhoneSettingsBridgeTest {
         String script = PhoneSettingsBridge.script("\"" + PAGE + "\"");
         expect(true, script.contains(PhoneSettingsBridge.PREFIX));
         for (String method : List.of("hapticTick", "getAppVersion", "openPhoneSettings", "openServerUrl",
+                "setServerUrl",
                 "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled",
                 "setMessageBubblesEnabled", "getMessageBubblesEnabled", "testMessageBubble", "floatAsBubble",
                 "isVoiceInputAvailable", "startVoiceInput",
