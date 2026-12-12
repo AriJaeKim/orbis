@@ -29,6 +29,7 @@ function setup(saved = null) {
     assert.ok(i >= 0 && j > i);
     vm.runInContext(html.slice(i, j), ctx);
   }
+  run("function delegatePreview(", "function subsCardPreview");
   run("let t3Snapshot = [];", "let t3Pending;");
   run("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"');
   return ctx;
