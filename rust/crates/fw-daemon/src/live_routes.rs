@@ -1072,6 +1072,17 @@ pub(crate) fn vector_file_stats(path: &Path) -> Option<(u64, Option<SystemTime>)
     Some((size_bytes, latest_mtime))
 }
 
+fn populate_vector_stats(report: &mut RagContentsReport, fw_dir: Option<&Path>) {
+    if report.collections.is_empty() {
+        report.collections = fw_dir.map(scan_vector_collections).unwrap_or_default();
+    }
+    if report.vectors.is_none() {
+        report.vectors = report.collections.iter()
+            .filter_map(|col| col.get("vectors")?.as_u64())
+            .reduce(u64::saturating_add);
+    }
+}
+
 fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
     if fw_dir.as_os_str().is_empty() || has_parent_dir(fw_dir) {
         return Vec::new();
@@ -4322,30 +4333,9 @@ pub(crate) fn respond_live(
     } else {
         effective_fw_dir
     };
-    let vector_collections = vector_fw_dir
-        .map(scan_vector_collections)
-        .unwrap_or_default();
-    let vector_sum: Option<u64> = {
-        let mut total = 0u64;
-        let mut any = false;
-        for col in &vector_collections {
-            if let Some(v) = col.get("vectors").and_then(Value::as_u64) {
-                total = total.saturating_add(v);
-                any = true;
-            }
-        }
-        any.then_some(total)
-    };
-
     let (rag, rag_contents, rag_server) = match rag_report {
         Some(mut report) if report.available => {
-            let effective_vectors = report.vectors.or(vector_sum);
-            if report.collections.is_empty() && !vector_collections.is_empty() {
-                report.collections = vector_collections.clone();
-            }
-            if report.vectors.is_none() {
-                report.vectors = effective_vectors;
-            }
+            populate_vector_stats(&mut report, vector_fw_dir);
             let sources_val = if report.sources.is_empty() && report.total_files.is_none() {
                 Value::Null
             } else {
@@ -4356,8 +4346,8 @@ pub(crate) fn respond_live(
                 "on_disk_bytes": report.size_bytes,
                 "files_indexed": report.total_files,
                 "chunks": report.total_chunks,
-                "vectors": effective_vectors,
-                "vector_collections": vector_collections,
+                "vectors": report.vectors,
+                "vector_collections": report.collections,
                 "sources": sources_val,
                 "languages": report.languages,
                 "updated_at": report.updated_at,
@@ -4719,6 +4709,9 @@ pub(crate) fn respond_rag_contents(
         Some(rag) => rag.contents(refresh),
         None => RagContentsReport::unavailable(),
     };
+    if report.available {
+        populate_vector_stats(&mut report, live.and_then(|s| s.fw_dir.as_deref()));
+    }
     if crate::file_policy::active(&policy) {
         report.files.retain(|file| {
             file["path"]
@@ -7260,6 +7253,19 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
             assert!(cols[0]["updated_at"].is_string());
             assert_eq!(cols[1]["name"], "symbols");
             assert_eq!(cols[1]["vectors"], 3);
+
+            let refresh = crate::http::route_with_toggles_and_live(
+                &http_get("/api/rag/contents?refresh=1", &auth_hdr()),
+                &snap,
+                None,
+                Some(&services),
+                Some(&tok),
+                Utc::now(),
+            );
+            assert_eq!(refresh.status, 200);
+            let contents: Value = serde_json::from_slice(&refresh.body).unwrap();
+            assert_eq!(contents["vectors"], 5);
+            assert_eq!(contents["collections"], body["rag"]["vector_collections"]);
         }
 
         let _ = std::fs::remove_dir_all(&fw_dir);
