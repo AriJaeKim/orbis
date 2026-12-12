@@ -266,7 +266,7 @@ fn build_command_plan_with_effort(
         AgentProvider::Claude => {
             let claude_mode = match request.permission_mode {
                 PermissionMode::ReadOnly => "plan",
-                PermissionMode::Supervised => "default",
+                PermissionMode::Supervised => "manual",
                 PermissionMode::AutoAcceptEdits => "acceptEdits",
                 PermissionMode::Auto => "dontAsk",
                 PermissionMode::FullAccess => "bypassPermissions",
@@ -295,25 +295,22 @@ fn build_command_plan_with_effort(
             if let Some(effort) = effort {
                 effort.append_cli_args("codex", &mut args);
             }
-            match request.permission_mode {
-                PermissionMode::ReadOnly => {
-                    args.push("--sandbox".into());
-                    args.push("read-only".into());
+            // Approval is a global Codex option, before exec. Never grant an
+            // unsandboxed retry for unattended workspace edits.
+            let sandbox = match request.permission_mode {
+                PermissionMode::ReadOnly | PermissionMode::Supervised => {
+                    Some(("read-only", "never"))
                 }
-                PermissionMode::Supervised => {
-                    args.push("--sandbox".into());
-                    args.push("read-only".into());
+                PermissionMode::AutoAcceptEdits | PermissionMode::Auto => {
+                    Some(("workspace-write", "never"))
                 }
-                PermissionMode::AutoAcceptEdits => {
-                    args.push("--sandbox".into());
-                    args.push("workspace-write".into());
-                }
-                PermissionMode::Auto => {
-                    args.push("--full-auto".into());
-                }
-                PermissionMode::FullAccess => {
-                    args.push("--dangerously-bypass-approvals-and-sandbox".into());
-                }
+                PermissionMode::FullAccess => None,
+            };
+            if let Some((sandbox, approval)) = sandbox {
+                args.splice(..0, ["--ask-for-approval".into(), approval.into()]);
+                args.extend(["--sandbox".into(), sandbox.into()]);
+            } else {
+                args.push("--dangerously-bypass-approvals-and-sandbox".into());
             }
             args.push("-".into());
             ("codex".to_owned(), args, Some(request.prompt.clone()))
@@ -2199,7 +2196,7 @@ pub(crate) mod tests {
                     "--model",
                     "claude-opus-4-6",
                     "--permission-mode",
-                    "default",
+                    "manual",
                 ],
             ),
             (
@@ -2207,6 +2204,8 @@ pub(crate) mod tests {
                 "gpt-5.3-codex",
                 "codex",
                 vec![
+                    "--ask-for-approval",
+                    "never",
                     "exec",
                     "--json",
                     "--model",
@@ -2980,7 +2979,7 @@ pub(crate) mod tests {
     fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
         let claude_expected = [
             (PermissionMode::ReadOnly, "plan"),
-            (PermissionMode::Supervised, "default"),
+            (PermissionMode::Supervised, "manual"),
             (PermissionMode::AutoAcceptEdits, "acceptEdits"),
             (PermissionMode::Auto, "dontAsk"),
             (PermissionMode::FullAccess, "bypassPermissions"),
@@ -3007,28 +3006,27 @@ pub(crate) mod tests {
             );
         }
 
-        let codex_expected: &[(PermissionMode, &[&str])] = &[
-            (PermissionMode::ReadOnly, &["--sandbox", "read-only"]),
-            (
-                PermissionMode::Supervised,
-                &["--sandbox", "read-only"],
-            ),
-            (
-                PermissionMode::AutoAcceptEdits,
-                &["--sandbox", "workspace-write"],
-            ),
-            (PermissionMode::Auto, &["--full-auto"]),
-            (
-                PermissionMode::FullAccess,
-                &["--dangerously-bypass-approvals-and-sandbox"],
-            ),
+        let codex_expected = [
+            (PermissionMode::ReadOnly, Some(("never", "read-only"))),
+            (PermissionMode::Supervised, Some(("never", "read-only"))),
+            (PermissionMode::AutoAcceptEdits, Some(("never", "workspace-write"))),
+            (PermissionMode::Auto, Some(("never", "workspace-write"))),
+            (PermissionMode::FullAccess, None),
         ];
-        for &(mode, extra) in codex_expected {
+        for (mode, policy) in codex_expected {
             let mut req = sample_request(AgentProvider::Codex, "gpt-5.3-codex");
             req.permission_mode = mode;
             let plan = build_command_plan(&req).unwrap();
-            let mut expected = vec!["exec", "--json", "--model", "gpt-5.3-codex"];
-            expected.extend_from_slice(extra);
+            let mut expected = Vec::new();
+            if let Some((approval, _)) = policy {
+                expected.extend(["--ask-for-approval", approval]);
+            }
+            expected.extend(["exec", "--json", "--model", "gpt-5.3-codex"]);
+            if let Some((_, sandbox)) = policy {
+                expected.extend(["--sandbox", sandbox]);
+            } else {
+                expected.push("--dangerously-bypass-approvals-and-sandbox");
+            }
             expected.push("-");
             assert_eq!(plan.args, expected);
             assert_eq!(

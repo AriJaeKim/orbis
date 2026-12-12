@@ -65,6 +65,10 @@ const CANCEL_SUFFIX: &str = "/cancel";
 pub const DEFAULT_PARENT_THREAD_ID: &str = "main-console";
 /// Default `provider` for `delegate_task` (daemon-side routing).
 pub const DEFAULT_PROVIDER: &str = "auto";
+/// Exact wire names accepted by the daemon, in increasing permission order.
+const PERMISSION_MODES: &[&str] = &[
+    "read_only", "supervised", "auto_accept_edits", "auto", "full_access",
+];
 /// Default `limit` for `task_list`.
 pub const DEFAULT_LIST_LIMIT: u64 = 20;
 /// Smallest accepted `task_list` `limit`.
@@ -155,6 +159,7 @@ pub enum DelegateRequest {
         parent_thread_id: String,
         prompt: String,
         provider: String,
+        permission_mode: Option<String>,
         model: Option<String>,
         worktree: Option<String>,
         batch: Option<(String, u64)>,
@@ -187,6 +192,7 @@ impl DelegateRequest {
                 parent_thread_id,
                 prompt,
                 provider,
+                permission_mode,
                 model,
                 worktree,
                 batch,
@@ -194,6 +200,9 @@ impl DelegateRequest {
                 let mut body = Map::new();
                 body.insert("parent_thread_id".to_owned(), json!(parent_thread_id));
                 body.insert("provider".to_owned(), json!(provider));
+                if let Some(mode) = permission_mode {
+                    body.insert("permission_mode".to_owned(), json!(mode));
+                }
                 if let Some(model) = model {
                     body.insert("model".to_owned(), json!(model));
                 }
@@ -281,6 +290,11 @@ fn delegate_task_descriptor() -> Value {
                     "maxLength": MAX_PROVIDER_BYTES,
                     "pattern": "^[A-Za-z0-9._-]+$",
                     "description": "Provider (default auto: daemon-side routing)."
+                },
+                "permission_mode": {
+                    "type": "string",
+                    "enum": PERMISSION_MODES,
+                    "description": "Defaults to supervised. Request auto_accept_edits for edits. Parent and policy limits still apply."
                 },
                 "model": {
                     "type": "string",
@@ -526,6 +540,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                     "parent_thread_id",
                     "prompt",
                     "provider",
+                    "permission_mode",
                     "model",
                     "worktree",
                     "batch_group_id",
@@ -568,6 +583,13 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                     }
                 },
             };
+            let permission_mode = match args.get("permission_mode") {
+                None => None,
+                Some(Value::String(mode)) if PERMISSION_MODES.contains(&mode.as_str()) => {
+                    Some(mode.clone())
+                }
+                Some(_) => return Err(BadArguments("invalid permission_mode".into())),
+            };
             let model = optional_text(args, "model", MAX_MODEL_BYTES)?;
             let worktree = optional_text(args, "worktree", MAX_WORKTREE_BYTES)?;
             let batch = match (args.get("batch_group_id"), args.get("batch_size")) {
@@ -592,6 +614,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 parent_thread_id,
                 prompt,
                 provider,
+                permission_mode,
                 model,
                 worktree,
                 batch,
@@ -1109,6 +1132,23 @@ mod tests {
     }
 
     #[test]
+    fn delegate_task_permission_modes_match_daemon_and_reject_invalid_input() {
+        let modes = fw_daemon::runner::PermissionMode::ALL;
+        let schema = delegate_task_descriptor();
+        assert_eq!(schema["inputSchema"]["properties"]["permission_mode"]["enum"], json!(modes));
+        for mode in modes {
+            let input = args(json!({"prompt": "edit", "permission_mode": mode}));
+            let request = parse_request(DELEGATE_TASK, &input).unwrap();
+            let sent: Value = serde_json::from_str(&request.http_parts().2).unwrap();
+            assert_eq!(sent["permission_mode"], json!(mode));
+        }
+        for invalid in [json!("unknown"), json!("AUTO"), json!(" auto"), json!(null), json!(true)] {
+            let input = args(json!({"prompt": "edit", "permission_mode": invalid}));
+            assert!(parse_request(DELEGATE_TASK, &input).is_err());
+        }
+    }
+
+    #[test]
     fn delegate_task_forwards_all_fields() {
         let (dir, server) = mock_daemon(
             "create-full",
@@ -1122,6 +1162,7 @@ mod tests {
                 "prompt": "Fix it",
                 "provider": "codex",
                 "model": "gpt-5.3-codex",
+                "permission_mode": "auto_accept_edits",
                 "worktree": "C:/wt/t1",
                 "batch_group_id": "parallel-fixes",
                 "batch_size": MIN_DELEGATE_BATCH_SIZE
@@ -1137,6 +1178,7 @@ mod tests {
                 "provider": "codex",
                 "model": "gpt-5.3-codex",
                 "prompt": "Fix it",
+                "permission_mode": "auto_accept_edits",
                 "worktree": "C:/wt/t1",
                 "batch_group_id": "parallel-fixes",
                 "batch_size": MIN_DELEGATE_BATCH_SIZE
