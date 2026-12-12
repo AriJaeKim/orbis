@@ -15114,6 +15114,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     transform: translateY(0) scale(1);
   }
 }
+#fwReplySettings summary { cursor: pointer; padding-block: .75rem; }
+#fwReplySettings input { width: 1.25rem; height: 1.25rem; accent-color: var(--accent); }
+#fwReplyOverrides { max-height: 45dvh; overflow: auto; }
+.fw-reply-override { border-top: 1px solid var(--line); padding-block: .5rem; }
+.fw-reply-override > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: .5rem; overflow-wrap: anywhere; }
+.fw-reply-controls { display: flex; flex-wrap: wrap; gap: .5rem; cursor: auto; color: var(--ink); }
+.fw-reply-controls label { display: grid; flex: 1 1 7rem; min-width: 0; gap: .25rem; font-size: .8125rem; }
+.fw-reply-controls select { min-width: 0; width: 100%; min-height: 2.5rem; cursor: pointer; }
+.fw-reply-controls small { color: var(--ink-2); font-size: .75rem; overflow-wrap: anywhere; }
 .fw-thread-actions-dialog {
   position: fixed;
   margin: 0;
@@ -15128,8 +15137,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   color: var(--ink, #f5f7fb);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.24);
   transform-origin: var(--fw-blurb-origin-x, 0%) var(--fw-blurb-origin-y, 0%);
-  overflow: hidden;
+  overflow: auto;
 }
+#fwReplyDialog { margin: auto; inset: 0 !important; width: min(24rem, calc(100vw - 2rem)); }
+#fwReplyDialog .fw-thread-actions-sheet { display: grid; gap: .75rem; padding: 1rem; overflow-wrap: anywhere; }
+#orchReplySettings[hidden] { display: none !important; }
+#orchReplySettings { flex: none; min-width: 2.5rem; min-height: 2.5rem; }
 .fw-thread-actions-dialog[open] {
   animation: fwThreadBlurbPop 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -15828,6 +15841,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <button class="fw-pin-btn" id="fwProjDetArchiveBtn" type="button">Archive</button>
               </div>
             </div>
+
+            <div id="fwProjectReplySettings"></div>
 
             <!-- Project Sub-Section Filter Bar -->
             <div class="fw-proj-pills" id="fwProjDetailSectionPills" role="group" aria-label="Project sections">
@@ -17836,6 +17851,25 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
+          <div class="setting-group" id="fwReplySettings">
+            <div class="setting-group-label">Reply defaults</div>
+            <div class="setting-desc">On this device, chat settings take priority over project settings. Projects use these defaults.</div>
+            <label class="setting-row">
+              <span class="setting-name">Notifications · in-app reply alerts</span>
+              <input type="checkbox" id="fwReplyNotifications">
+            </label>
+            <label class="setting-row">
+              <span class="setting-name">Automatic bubbles</span>
+              <input type="checkbox" id="fwReplyBubbles">
+            </label>
+            <div class="setting-desc">Bubbles use Android notifications and require Message Bubbles in Phone Settings. You can still open a bubble manually when automatic bubbles are off.</div>
+            <details>
+              <summary>Project &amp; Chat Overrides</summary>
+              <div id="fwReplyOverrides"></div>
+            </details>
+          </div>
+          <!-- End reply settings -->
+
           <!-- Wave D + Wave C: App & Connection (Server URL, GitHub Repo Auto-Updater, 1-Button Removal, Reload Page) -->
           <div class="setting-group" id="fwAppConnectionCard">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
@@ -19682,6 +19716,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <span class="orch-subtitle" id="orchStatus" role="status">Workspace · Local Host</span>
         </div>
       </div>
+      <button type="button" class="orch-top-icon-btn" id="orchReplySettings" hidden aria-haspopup="dialog" aria-label="Notifications &amp; Bubbles" title="Notifications &amp; Bubbles">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>
+        </svg>
+      </button>
       <button type="button" class="mini-btn" id="orchMessageBubble" hidden aria-label="Open chat in an Android bubble">Bubble</button>
       <button type="button" class="reply-toggle" id="orchToggleAll" aria-controls="orchStream" hidden>Collapse all</button>
       <div class="orch-top-actions">
@@ -34394,7 +34433,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           try {
             window.dispatchEvent(new CustomEvent("fw:orch-prompt-finished", {
               detail: { promptId, ok: true, provider: provName, model: modName, reply: result.reply, latency_ms: result.latency_ms,
-                threadId: originThreadId || result.thread_id, messageId: result.message_id || result.id || promptId,
+                threadId: originThreadId || result.thread_id, projectId: result.replyProjectId,
+                messageId: result.message_id || result.id || promptId,
                 handled: result.handled, partial: result.partial || result.streaming }
             }));
           } catch (_) {}
@@ -35404,6 +35444,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     const adhocDispatch = Boolean(submitOpts && submitOpts.adhoc);
+    const replyThreadId = adhocDispatch ? null : window.__fwActiveChatThreadId;
+    let routedProject;
     const sendBtn = adhocDispatch ? null : $("composerSendBtn");
     const ac = new AbortController();
     if (!adhocDispatch) activePromptAbort = ac;
@@ -35512,6 +35554,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 : (Number.isFinite(maNum) ? String(Math.max(1, Math.min(256, maNum))) : "unlimited");
               if (pm === "existing" && existingProj.trim()) {
                 extra.project = existingProj.trim();
+                routedProject = extra.project;
                 extra.rag_auto_inject = true;
               } else if (pm === "auto_rag") {
                 extra.rag_auto_inject = true;
@@ -35597,7 +35640,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           outBody.textContent = data.reply || "(empty reply)";
         }
       }
-      showToast("Reply from " + (data.model || data.provider || "local") + " (" + sec + ")");
+      const replyId = replyThreadId || data.thread_id;
+      const replyProjectId = window.fwReplySettings.projectFor(replyId, routedProject ? { project: routedProject } : undefined)
+        || window.fwReplySettings.projectFor(replyId, data);
+      window.fwReplySettings.notify(replyId, replyProjectId, "Reply from " + (data.model || data.provider || "local") + " (" + sec + ")");
 
       if (fromOrbit) {
         const orbRecTxt = $("orbitPromptReceiptText");
@@ -35606,7 +35652,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (typeof pcAppendLog === "function") {
         pcAppendLog("REPLY", "events", (data.model || data.provider) + " (" + sec + "): " + (data.reply || "").slice(0, 240));
       }
-      return Object.assign({}, data, { prompt_id: data.prompt_id || activePromptId });
+      return Object.assign({}, data, { prompt_id: data.prompt_id || activePromptId, replyProjectId });
     } catch (err) {
       if (err && err.name === "AbortError") {
         $("composerOutputMeta").textContent = "Live Prompter · Stopped";
@@ -52168,6 +52214,191 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 })();
 </script>
 
+<script id="fwNotifyBubblePrefs">
+(function () {
+  "use strict";
+  const NOTIFY_BUBBLE_PREFS_KEY = "fw.notifyBubblePrefs.v1";
+  const channels = { notifications: "Notifications", bubbles: "Bubbles" };
+  const choice = value => value === "on" || value === "off" ? value : "default";
+  function normalize(entries) {
+    const result = Object.create(null);
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) return result;
+    for (const [id, entry] of Object.entries(entries)) {
+      const notifications = choice(entry?.notifications);
+      const bubbles = choice(entry?.bubbles);
+      if (id && (notifications !== "default" || bubbles !== "default")) result[id] = { notifications, bubbles };
+    }
+    return result;
+  }
+
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(NOTIFY_BUBBLE_PREFS_KEY)); } catch (_) {}
+  const prefs = {
+    projects: normalize(saved?.projects),
+    chats: normalize(saved?.chats),
+    globalNotifications: saved?.globalNotifications !== false,
+    globalBubbles: saved?.globalBubbles !== false
+  };
+
+  function resolveNotifyBubblePolicy({ threadId, projectId, globalNotifications = prefs.globalNotifications,
+      globalBubbles = prefs.globalBubbles }) {
+    function resolve(channel, fallback) {
+      const chat = threadId && prefs.chats[threadId]?.[channel];
+      const project = projectId && prefs.projects[projectId]?.[channel];
+      if (chat && chat !== "default") return chat === "on";
+      if (project && project !== "default") return project === "on";
+      return fallback === true;
+    }
+    return { notifications: resolve("notifications", globalNotifications), bubbles: resolve("bubbles", globalBubbles) };
+  }
+  window.resolveNotifyBubblePolicy = resolveNotifyBubblePolicy;
+
+  const projects = () => window.FW_PROJECTS_API?.list() || [];
+  const findThread = id => window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id)
+    || window.__fwAllAdhocThreads?.find(t => (t.thread_id || t.id) === id);
+
+  function projectFor(threadId, thread = findThread(threadId)) {
+    const list = projects();
+    const raw = thread?.project_id || thread?.projectId || thread?.project || thread?.workspace;
+    if (raw && list.some(p => p.id === raw)) return raw;
+    const path = String(thread?.cwd || thread?.worktree_path || "");
+    const name = String(raw || path.split(/[\\/]/).filter(Boolean).pop() || "").trim().toLowerCase();
+    if (name) {
+      const matches = list.filter(p => String(p.name).trim().toLowerCase() === name);
+      if (matches.length === 1) return matches[0].id;
+    }
+    if (!threadId) return raw;
+    const linked = list.filter(p => Array.isArray(p.threads) && p.threads.some(t => (t?.thread_id || t?.id || t) === threadId));
+    return linked.length === 1 ? linked[0].id : raw;
+  }
+
+  const overview = document.getElementById("fwReplyOverrides");
+  function save() {
+    try { localStorage.setItem(NOTIFY_BUBBLE_PREFS_KEY, JSON.stringify(prefs)); }
+    catch (_) { window.showToast?.("Reply settings saved for this session only"); }
+    document.querySelectorAll(".fw-reply-controls").forEach(syncControls);
+  }
+
+  function syncControls(group) {
+    const { scope, id, projectId } = group.dataset;
+    const inherited = resolveNotifyBubblePolicy({ projectId });
+    for (const select of group.querySelectorAll("select")) {
+      const channel = select.name;
+      select.value = prefs[scope][id]?.[channel] || "default";
+      if (scope !== "chats") continue;
+      const project = projectId && prefs.projects[projectId]?.[channel];
+      const source = project && project !== "default" ? "Project" : "Global";
+      const hint = select.value === "default" ? "Inherited from " : "Inherit to use ";
+      select.nextElementSibling.textContent = hint + source + " · " + (inherited[channel] ? "On" : "Off");
+    }
+  }
+
+  function controls(scope, id, projectId) {
+    const group = document.createElement("div");
+    group.className = "fw-reply-controls";
+    Object.assign(group.dataset, { scope, id });
+    if (projectId) group.dataset.projectId = projectId;
+    for (const [channel, title] of Object.entries(channels)) {
+      const label = document.createElement("label");
+      label.textContent = title;
+      const select = document.createElement("select");
+      select.name = channel;
+      select.className = "fw-proj-select";
+      for (const text of [scope === "projects" ? "Default" : "Inherit", "On", "Off"]) {
+        const option = document.createElement("option");
+        option.value = text === "Inherit" ? "default" : text.toLowerCase();
+        option.textContent = text;
+        select.append(option);
+      }
+      label.append(select);
+      if (scope === "chats") label.append(document.createElement("small"));
+      group.append(label);
+      select.addEventListener("change", () => {
+        const entry = prefs[scope][id] ||= { notifications: "default", bubbles: "default" };
+        entry[channel] = choice(select.value);
+        if (entry.notifications === "default" && entry.bubbles === "default") delete prefs[scope][id];
+        save();
+        if (!overview.contains(group) || !prefs[scope][id]) renderOverview();
+      });
+    }
+    syncControls(group);
+    return group;
+  }
+
+  function renderOverview() {
+    overview.replaceChildren();
+    for (const scope of ["projects", "chats"]) {
+      for (const id of Object.keys(prefs[scope])) {
+        const chat = scope === "chats";
+        const thread = chat && findThread(id);
+        const name = chat ? thread?.title || thread?.prompt_preview : projects().find(p => p.id === id)?.name;
+        const row = document.createElement("div");
+        row.className = "fw-reply-override";
+        const heading = document.createElement("div");
+        heading.textContent = (chat ? "Chat · " : "Project · ") + (name || id);
+        const reset = document.createElement("button");
+        reset.type = "button";
+        reset.className = "mini-btn";
+        reset.textContent = "Reset";
+        reset.setAttribute("aria-label", "Reset " + heading.textContent);
+        reset.addEventListener("click", () => {
+          delete prefs[scope][id];
+          save();
+          renderOverview();
+        });
+        heading.append(reset);
+        row.append(heading, controls(scope, id, chat && projectFor(id, thread)));
+        overview.append(row);
+      }
+    }
+    if (!overview.childElementCount) overview.textContent = "No overrides";
+  }
+  overview.parentElement.addEventListener("toggle", renderOverview);
+  renderOverview();
+  for (const suffix of ["Notifications", "Bubbles"]) {
+    const toggle = document.getElementById("fwReply" + suffix);
+    toggle.checked = prefs["global" + suffix];
+    toggle.addEventListener("change", () => {
+      prefs["global" + suffix] = toggle.checked;
+      save();
+    });
+  }
+
+  function openChat(id, title, projectId = projectFor(id)) {
+    if (!id) return;
+    const dialog = document.createElement("dialog");
+    dialog.id = "fwReplyDialog";
+    dialog.className = "fw-thread-actions-dialog";
+    dialog.setAttribute("aria-label", "Notifications & Bubbles");
+    const sheet = document.createElement("div");
+    sheet.className = "fw-thread-actions-sheet";
+    const heading = document.createElement("h3");
+    heading.textContent = "Notifications & Bubbles";
+    const context = document.createElement("div");
+    const name = projects().find(p => p.id === projectId)?.name || projectId;
+    context.textContent = (title || id) + (name ? " · " + name : "");
+    const done = document.createElement("button");
+    done.className = "mini-btn";
+    done.type = "button";
+    done.textContent = "Done";
+    done.addEventListener("click", () => dialog.close());
+    sheet.append(heading, context, controls("chats", id, projectId), done);
+    dialog.append(sheet);
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  window.fwReplySettings = {
+    projectFor, openChat,
+    notify(threadId, projectId, message) {
+      if (resolveNotifyBubblePolicy({ threadId, projectId }).notifications) window.showToast?.(message);
+    },
+    mountProject(container, id) { container.replaceChildren(controls("projects", id)); }
+  };
+})();
+</script>
+
 <script id="fwProjectsOverhaulScript">
 (function () {
   const STORAGE_KEY = "fw.projects.v1";
@@ -52260,7 +52491,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const threads = Array.isArray(threadsData && threadsData.threads) ? threadsData.threads : [];
       threads.forEach((t) => {
         if (!t || typeof t !== "object") return;
-        const rawProj = String(t.project || t.workspace || "").trim();
+        const rawProj = String(t.project_id || t.project || t.workspace || "").trim();
         const rawCwd = String(t.cwd || t.worktree_path || "").trim();
         const leaf = rawProj || (rawCwd ? rawCwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
         if (leaf && leaf.length >= 2) {
@@ -52369,6 +52600,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function saveProjects() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(projects)); } catch (_) {}
+    window.dispatchEvent(new Event("fw:projects-updated"));
   }
 
   window.FW_PROJECTS_API = {
@@ -52565,6 +52797,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <span class="tag mono${p.archived ? " amber" : ""}">${esc(statusLabel)}</span>
         </div>
         <div class="fw-proj-goal">${esc(p.goal)}</div>
+        <div data-project-reply-settings></div>
         <div class="fw-proj-meta-row">
           <span class="fw-proj-chip is-orch">Orch: ${esc(formatOrchestratorLabel(p.orchestrator))}</span>
           <span class="fw-proj-chip">Queue: ${(p.queue || []).length}</span>
@@ -52613,7 +52846,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     });
     container.querySelectorAll("[data-open-proj]").forEach((card) => {
-      card.addEventListener("click", () => openProjectDetail(card.getAttribute("data-open-proj")));
+      const settings = card.querySelector("[data-project-reply-settings]");
+      window.fwReplySettings.mountProject(settings, card.dataset.openProj);
+      settings.addEventListener("click", event => event.stopPropagation());
+      card.addEventListener("click", () => openProjectDetail(card.dataset.openProj));
     });
   }
 
@@ -53072,6 +53308,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       prioBadge.textContent = formatPriorityLabel(p.priority);
       prioBadge.classList.toggle("is-p1", Number(p.priority) === 1);
     }
+    window.fwReplySettings.mountProject(byId("fwProjectReplySettings"), p.id);
     if (byId("fwProjDetTitle")) byId("fwProjDetTitle").textContent = p.name;
     if (byId("fwProjDetRepoTag")) byId("fwProjDetRepoTag").textContent = p.repoTag || (p.status || "active").toUpperCase();
     if (byId("fwProjDetPrioSel")) byId("fwProjDetPrioSel").value = String(p.priority || 3);
@@ -53528,7 +53765,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const title = (byId("fwProjThreadTitle")?.value || "").trim();
     if (!p || !title) return;
     p.threads = p.threads || [];
-    p.threads.push({ id: "t-" + Date.now(), title, role: (byId("fwProjThreadRole")?.value || "").trim() || "Worker", status: "waiting" });
+    const threads = [...(window.__fwAllThreads || []), ...(window.__fwAllAdhocThreads || [])];
+    const match = threads.find(t => (t.thread_id || t.id) === title);
+    const byTitle = threads.filter(t => t.title === title);
+    const linked = match || (byTitle.length === 1 ? byTitle[0] : null);
+    p.threads.push({ id: "t-" + Date.now(), thread_id: linked?.thread_id || linked?.id,
+      title, role: (byId("fwProjThreadRole")?.value || "").trim() || "Worker", status: "waiting" });
     byId("fwProjThreadTitle").value = "";
     if (byId("fwProjThreadRole")) byId("fwProjThreadRole").value = "";
     saveProjects();
@@ -53617,7 +53859,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         });
         if (statusEl) statusEl.textContent = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
-        if (typeof showToast === "function") showToast(`Reply from ${data.model || "live"} (${sec})`);
+        window.fwReplySettings.notify(data.thread_id, p.id, `Reply from ${data.model || "live"} (${sec})`);
       } else {
         const rawErr = data && data.error;
         const err = (rawErr && typeof rawErr === "object") ? (rawErr.message || rawErr.code || JSON.stringify(rawErr)) : (rawErr || ("HTTP " + resp.status));
@@ -62531,11 +62773,25 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ["orbis-core", "Orbis Core"],
         ["local-compute", "Local Compute"]
       ].forEach(([v, l]) => { const o = document.createElement("option"); o.value = v; o.textContent = l; existingSel.appendChild(o); });
-      existingSel.value = existingProj;
+      function refreshProjectOptions() {
+        existingSel.querySelectorAll("[data-user-project]").forEach(option => option.remove());
+        for (const project of window.FW_PROJECTS_API?.list() || []) {
+          if (!project.id || project.archived || Array.from(existingSel.options).some(o => o.value === project.id)) continue;
+          const option = document.createElement("option");
+          option.dataset.userProject = "";
+          option.value = project.id;
+          option.textContent = project.name;
+          existingSel.append(option);
+        }
+        existingSel.value = existingProj;
+      }
+      refreshProjectOptions();
+      window.addEventListener("fw:projects-updated", refreshProjectOptions);
       existingSel.addEventListener("click", (ev) => ev.stopPropagation());
       existingSel.addEventListener("change", () => {
         existingProj = existingSel.value;
         try { localStorage.setItem(epKey, existingProj); } catch (_) {}
+        syncAll();
       });
 
       const projGroup = mkGroup("Project", [["create", "Create"], ["existing", "Existing"], ["auto_rag", "Auto (RAG)"], ["none", "No Project"]], () => projMode, (v) => {
@@ -66232,6 +66488,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           (packet.byte_len / 1000).toFixed(1) + " / 64 KB";
         if (typeof window.showToast === "function") window.showToast("Handoff copied · " + usage + (packet.truncated ? " · Shortened" : ""));
       }));
+      button("Notifications & Bubbles", () => {
+        const settings = window.fwReplySettings;
+        settings.openChat(item.id, item.title, settings.projectFor(item.id, item.thread));
+      });
       button("Import Handoff", () => showThreadActionStep(item, "import"));
       button("Copy Thread ID", () => run(async () => {
         try { await navigator.clipboard.writeText(item.id); }
@@ -67004,6 +67264,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const persisted = Boolean(record || (isSearch && t.thread_id && ["message", "delegate"].includes(t.kind)));
       if (tid) renderedThreads.set(tid, {
         id: tid, title, persisted, running: isRunningStatus(st) || runningIds.has(tid),
+        thread: flags,
         pinned: flags.pinned, starred: flags.starred, archived: flags.archived
       });
       const markers = (isMain ? '<span class="tag">Main</span>' : '') + (isSubs ? '<span class="tag">Subs</span>' : '') + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '') + (flags.starred ? '<span class="tag">Starred</span>' : '');
@@ -67387,6 +67648,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     const firstLine = String(promptText || "").trim().split(/\r?\n/)[0].trim().replace(/\s+/g, " ");
     const autoTitle = firstLine.length > 48 ? (firstLine.slice(0, 47).trimEnd() + "\u2026") : (firstLine || "New Chat");
+    const routing = window.__fwPromptRouting;
+    const project_id = routing?.projectMode === "existing" ? routing.existingProject : undefined;
     let createdThread = null;
     try {
       const resp = await fetch("/v1/threads", {
@@ -67394,13 +67657,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(2500) : undefined,
-        body: JSON.stringify({ title: autoTitle, source: "Native" })
+        body: JSON.stringify({ title: autoTitle, source: "Native", project_id })
       });
       if (resp && resp.ok) {
         const data = await resp.json().catch(() => null);
         const t = (data && (data.thread || data)) || null;
         if (t && (t.id || t.thread_id)) {
-          createdThread = Object.assign({ title: autoTitle, status: "running", source: "Native", persisted: true, messages: [] }, t);
+          createdThread = Object.assign({ title: autoTitle, project_id, status: "running", source: "Native", persisted: true, messages: [] }, t);
         }
       }
     } catch (_) {}
@@ -67409,6 +67672,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       createdThread = {
         id: localId,
         thread_id: localId,
+        project_id,
         title: autoTitle,
         status: "running",
         source: "Native",
@@ -87489,6 +87753,7 @@ dialog[open] > .orbis-flow__drawer {
   const status = document.getElementById("fwMessageBubblesStatus");
   const test = document.getElementById("fwTestMessageBubble");
   const pop = document.getElementById("orchMessageBubble");
+  const settings = document.getElementById("orchReplySettings");
   const title = document.getElementById("orchPageTitle");
   const maxTextChars = 1024;
   const maxLabelChars = 80;
@@ -87520,7 +87785,8 @@ dialog[open] > .orbis-flow__drawer {
     window.__fwMessageBubblePoll.active = ready;
     status.textContent = !enabled ? "Off · Show replies in Android notifications and floating chats."
       : ready ? "On · New replies can appear over other apps." : "On · Test Bubble to check Android permissions.";
-    pop.hidden = !ready || !activeThread();
+    settings.hidden = !activeThread();
+    pop.hidden = !ready || settings.hidden;
   }
   toggle.addEventListener("click", () => {
     window.FleetWatchAndroid?.setMessageBubblesEnabled(!enabled);
@@ -87530,24 +87796,35 @@ dialog[open] > .orbis-flow__drawer {
   window.addEventListener("fleetwatchandroidready", sync);
   window.addEventListener("focus", sync);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
-  new MutationObserver(() => { pop.hidden = !enabled || !activeThread() || !canUse(); })
-    .observe(title, { childList: true });
+  settings.addEventListener("click", () => window.fwReplySettings.openChat(activeThread(), title.textContent));
+  new MutationObserver(() => {
+    settings.hidden = !activeThread();
+    pop.hidden = !enabled || settings.hidden || !canUse();
+  }).observe(title, { childList: true });
 
-  function post(threadId, label, sender, text, replyId) {
+  function remember(key) {
+    seen.add(key);
+    if (seen.size > maxReplyKeys) seen.delete(seen.values().next().value);
+  }
+
+  function post(threadId, label, sender, text, replyId, projectId) {
     const manual = replyId == null;
     if (!enabled || !threadId || typeof text !== "string" || !text.trim()) return false;
     const key = JSON.stringify([threadId, replyId]);
-    if ((!manual && seen.has(key)) || !canUse()) return false;
+    if (!manual && seen.has(key)) return false;
+    if (!manual && window.resolveNotifyBubblePolicy?.({ threadId, projectId }).bubbles === false) {
+      // A later poll can contain this same reply after a mute has been lifted.
+      remember(key);
+      return false;
+    }
+    if (!canUse()) return false;
     try {
       const accepted = window.FleetWatchAndroid.notifyMessageBubble(JSON.stringify({
         threadId, title: String(label || threadId).slice(0, maxLabelChars),
         sender: String(sender || "Orbis").slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
         autoExpand: manual || document.hidden, ...(manual ? { manual: true } : {})
       }));
-      if (!manual && accepted) {
-        seen.add(key);
-        if (seen.size > maxReplyKeys) seen.delete(seen.values().next().value);
-      }
+      if (!manual && accepted) remember(key);
       return accepted;
     } catch (_) { return false; }
   }
@@ -87564,7 +87841,8 @@ dialog[open] > .orbis-flow__drawer {
   window.addEventListener("fw:orch-prompt-finished", ({ detail: d }) => {
     if (!enabled || !d?.ok || d.handled || d.partial || !d.threadId || !(d.messageId || d.promptId)) return;
     const thread = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === d.threadId);
-    post(d.threadId, thread?.title, d.model || d.provider, d.reply, d.messageId || d.promptId);
+    const projectId = d.projectId || d.project_id || window.fwReplySettings?.projectFor(d.threadId, d.project ? d : thread);
+    post(d.threadId, thread?.title, d.model || d.provider, d.reply, d.messageId || d.promptId, projectId);
   });
 
   // Observe the existing polls. Establish a baseline before notifying and ignore older snapshots.
@@ -87589,7 +87867,8 @@ dialog[open] > .orbis-flow__drawer {
       for (const m of completed.slice(index + 1)) {
         const completedAtMs = m.finishedAtMs ?? Date.parse(m.created_at);
         if (index < 0 && old !== null && !(completedAtMs >= startedAtMs)) continue;
-        post(id, t.title || t.prompt_preview, m.model || t.model || t.provider, m.content, m.id || m.message_id);
+        post(id, t.title || t.prompt_preview, m.model || t.model || t.provider, m.content, m.id || m.message_id,
+          window.fwReplySettings?.projectFor(id, t));
       }
     }
     cursors.set(adhoc, next);
