@@ -19,7 +19,7 @@ function setup(saved = null) {
     localStorage: { getItem: key => key === "fw.t3Running.v1" ? saved : null },
     window: {}, allSchedules: [], allDelegates: [], streamEl: element(),
     activeFilter: "", activeThreadId: "", isDockedOrch: false,
-    updateFloatingPillCounts() {}, isRunningStatus: status => status === "running",
+    updateFloatingPill() { ctx.renderMainConsoleLiveFeed(); }, isRunningStatus: status => status === "running",
     collectRunningItems: () => [{ thread_id: "existing" }],
     t3Open: thread => { ctx.opened = thread; }
   });

@@ -68802,9 +68802,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const t3Console = t3Option("t3Console");
   const t3Running = t3Option("t3Running", true);
   function refreshT3Views() {
-    if (activeFilter === "running" && !searchInput.value) t3Recent();
-    updateFloatingPillCounts();
-    renderMainConsoleLiveFeed();
+    if (typeof activeFilter !== "undefined" && activeFilter === "running" && (typeof searchInput === "undefined" || !searchInput.value)) t3Recent();
+    if (typeof updateFloatingPill === "function") updateFloatingPill();
+    else if (typeof renderMainConsoleLiveFeed === "function") renderMainConsoleLiveFeed();
   }
   function t3RunningThreads() {
     return t3Running.checked ? t3Snapshot.filter(t => t.openRun || isRunningStatus(t.status)) : [];
@@ -69792,7 +69792,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     const runningItems = collectRunningItems();
     const runningIds = new Set(runningItems.flatMap(it => [it.id, it.thread_id]));
-    for (const thread of t3RunningThreads()) {
+    const t3RunningList = typeof t3RunningThreads === "function" ? t3RunningThreads() : [];
+    for (const thread of t3RunningList) {
       if (!thread.id || runningIds.has(thread.id)) continue;
       runningIds.add(thread.id);
       runningItems.push({
