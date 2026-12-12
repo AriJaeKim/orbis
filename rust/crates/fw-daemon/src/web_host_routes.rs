@@ -6754,7 +6754,7 @@ fn parse_qvalue(raw: &str) -> f64 {
 
 /// Parse `Accept-Encoding` per RFC 9110 and return `true` when `gzip` is accepted
 /// (case-insensitive exact token match, respecting `gzip;q=0` exclusion).
-fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+pub(crate) fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
     let Some(header) = accept_encoding else {
         return false;
     };
@@ -6786,7 +6786,7 @@ fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
     accepted
 }
 
-fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(input)?;
     encoder.finish()
