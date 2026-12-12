@@ -21521,7 +21521,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     BUILTIN_COMPOSER_PROVIDERS.forEach((p) => {
       if (p !== "Codex API Key" && (!enabledMap || enabledMap[p] !== false)) list.push(p);
     });
-    list.push(...apiProfiles.keys(), ...harnessTargets.keys());
+    list.push(...apiProfiles.keys(), ...(window.fwHarnessTargets?.keys() || []));
     if (typeof state !== "undefined" && state && Array.isArray(state.customProviders)) {
       state.customProviders.forEach((cp) => {
         if (cp && typeof cp.name === "string" && cp.name && !list.includes(cp.name)) {
@@ -21533,7 +21533,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function getModelsForProvider(prov) {
-    if (harnessTargets.has(prov)) return [harnessTargets.get(prov)];
+    if (window.fwHarnessTargets?.has(prov)) return [window.fwHarnessTargets.get(prov)];
     if (apiProfiles.has(prov)) return apiProfiles.get(prov).models;
     if (MODEL_CATALOG[prov]) return MODEL_CATALOG[prov];
     const custom = getCustomProviderByName(prov);
@@ -21595,7 +21595,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const active = getActiveComposerProviders();
     for (let i = 0; i < active.length; i++) {
       const prov = active[i];
-      if (prov === "Auto" || harnessTargets.has(prov) || apiProfiles.has(prov)) continue;
+      if (prov === "Auto" || window.fwHarnessTargets?.has(prov) || apiProfiles.has(prov)) continue;
       const list = getModelsForProvider(prov);
       if (list.includes(modelId) && modelId !== "Auto" && modelId !== "Default") return prov;
     }
@@ -35714,7 +35714,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           provider: (() => {
             if (sel.provider === "Auto") return "auto";
             const rawProv = sel.routed ? sel.resolvedFamily : sel.provider;
-            if (harnessTargets.has(rawProv)) return rawProv;
+            if (window.fwHarnessTargets?.has(rawProv)) return rawProv;
             const api = apiProfiles.get(rawProv);
             if (api) return api.id;
             const low = String(rawProv || "").toLowerCase();
@@ -35736,7 +35736,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           })(),
           // resolved_model may be a display label ("Claude Sonnet 5.5"); only send model ids.
           resolved_model: (() => {
-            if (harnessTargets.has(sel.provider)) return "";
+            if (window.fwHarnessTargets?.has(sel.provider)) return "";
             if (apiProfiles.has(sel.provider) && sel.model === "Auto") return "";
             const s = String(sel.resolvedModel || "").trim();
             return /\s/.test(s) ? "" : s;
@@ -35802,7 +35802,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let resp = await fetch("/api/prompt", {
         method: "POST",
         credentials: "same-origin",
-        headers: harnessTargets.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
+        headers: window.fwHarnessTargets?.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
         signal: ac.signal,
         body: promptBody,
       });
@@ -35811,7 +35811,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         resp = await fetch("/api/prompt", {
           method: "POST",
           credentials: "same-origin",
-          headers: harnessTargets.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
+          headers: window.fwHarnessTargets?.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
           signal: ac.signal,
           body: promptBody,
         });
