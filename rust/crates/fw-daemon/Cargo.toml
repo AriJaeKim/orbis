@@ -36,3 +36,8 @@ windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
 fw-hooks = { path = "../fw-hooks" }
+criterion = { version = "=0.5.1", default-features = false }
+
+[[bench]]
+name = "hot_paths"
+harness = false

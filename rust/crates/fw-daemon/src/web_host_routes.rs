@@ -6786,7 +6786,9 @@ pub(crate) fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
     accepted
 }
 
-pub(crate) fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
+/// Exposed for the hot_paths benchmark.
+#[doc(hidden)]
+pub fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(input)?;
     encoder.finish()
