@@ -1895,12 +1895,29 @@ impl DynamicRagStage {
                         || crate::file_policy::visible_hit(&hit.path_or_id, &visibility)
                 });
             }
+            // A filled symbol page needs no synchronous filesystem walk.
+            // Keep the configured personal search for explicit file/log requests.
             if !personal_enabled {
+                return existing;
+            }
+            let implicit_symbols = engine == RagEngineKind::SymbolAst
+                && !query.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                    matches!(word.to_ascii_lowercase().as_str(),
+                        "personal" | "log" | "logs" | "logging" | "crash" | "crashes" | "txt")
+                });
+            if implicit_symbols
+                && matches!(&existing, RagRetrievalOutcome::Hits(hits) if hits.len() >= max_hits)
+            {
                 return existing;
             }
             let remaining = timeout.saturating_sub(retrieval_started.elapsed());
             // Leave time for the worker to return after reaching the scanner's deadline.
-            let scan_budget = remaining / 2;
+            let mut scan_budget = remaining / 2;
+            if implicit_symbols {
+                // Supplement sparse code results without spending the full stage budget.
+                const SYMBOL_SUPPLEMENT_BUDGET: Duration = Duration::from_millis(15);
+                scan_budget = scan_budget.min(SYMBOL_SUPPLEMENT_BUDGET);
+            }
             let Some(personal) =
                 personal_rag::search(&visibility, router.config(), &query, max_hits, scan_budget)
             else {

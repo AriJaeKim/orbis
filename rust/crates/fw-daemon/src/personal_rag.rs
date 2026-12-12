@@ -284,11 +284,12 @@ fn best_line(text: &str, terms: &[String], root: &Path, path: &Path) -> Option<R
     if matches == 0 {
         return None;
     }
+    let relative = path.strip_prefix(root).ok()?.to_str()?;
     Some(RagHitItem {
         source: "personal_files".into(),
-        path_or_id: path.strip_prefix(root).ok()?.to_str()?.to_owned(),
+        path_or_id: relative.to_owned(),
         kind: "document".into(),
-        score: matches as f64,
+        score: matches as f64 * crate::rag_sqlite::path_weight(relative, terms),
         snippet: truncate_utf8_bytes(line.trim(), MAX_SNIPPET_BYTES_PER_HIT).to_owned(),
     })
 }
@@ -304,6 +305,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn personal_log_remains_retrievable_with_intent_sensitive_weight() {
+        let root = Path::new("fixture");
+        let score = |name: &str, intent: &str| {
+            best_line("router", &["router".into(), intent.into()], root, &root.join(name))
+                .unwrap()
+                .score
+        };
+        let normal = score("notes.md", "code");
+        assert!(score("CrashRepoterLog.txt", "code") < normal);
+        assert_eq!(score("CrashRepoterLog.txt", "logs"), normal);
     }
 
     #[test]

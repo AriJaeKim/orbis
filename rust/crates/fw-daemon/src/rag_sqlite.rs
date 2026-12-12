@@ -92,6 +92,13 @@ const DEFAULT_FILE_FALLBACK_TOKENS_EST: u64 = 100;
 const MIN_POSITIVE_SCORE: f64 = 0.01;
 const DEFAULT_HIT_SCORE: f64 = 1.0;
 const EXACT_NAME_SCORE_BONUS: f64 = 1.5;
+const TEST_PATH_WEIGHT: f64 = 0.85;
+const LOG_PATH_WEIGHT: f64 = 0.8;
+// FTS5 floors common-term IDF at 1e-6. Scale before rounding so frequency
+// and document length still distinguish common names.
+const COMMON_TERM_IDF: f64 = 1e-6;
+const COMMON_TERM_SCORE_WEIGHT: f64 = 0.1;
+const SATURATED_FTS_MULTIPLIER: i64 = 2;
 const PREFIX_NAME_SCORE_BONUS: f64 = 0.75;
 const FALLBACK_NAME_OR_PATH_BONUS: f64 = 0.5;
 const SCORE_ROUND_DECIMALS: i32 = 4;
@@ -199,10 +206,13 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
     if !validate_sidecars_no_reparse(path) {
         return None;
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
         .ok()?;
+    conn.pragma_update(None, "trusted_schema", false).ok()?;
     conn.pragma_update(None, "query_only", "ON").ok()?;
     conn.pragma_update(None, "temp_store", "MEMORY").ok()?;
     conn.pragma_update(None, "cache_size", SQLITE_READ_CACHE_SIZE_KIB)
@@ -995,6 +1005,37 @@ fn upsert_hit(
     }
 }
 
+pub(crate) fn path_weight(path: &str, terms: &[String]) -> f64 {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or_default();
+    let asks = |words: &[&str]| {
+        terms.iter().flat_map(|t| t.split(['.', '_', '-', '/', '\\']))
+            .any(|token| words.iter().any(|w| token.eq_ignore_ascii_case(w)))
+    };
+    if (file.ends_with(".log")
+        || (file.ends_with(".txt") && file.split_once("crash").is_some_and(|(_, rest)| rest.contains("log"))))
+        && !asks(&["log", "logs", "logging", "crash", "crashes"])
+        && !terms.iter().any(|t| t.eq_ignore_ascii_case(file))
+    {
+        return LOG_PATH_WEIGHT;
+    }
+    if (parts.any(|dir| dir == "tests")
+        || file.contains("_test.") || file.contains(".test."))
+        && !asks(&["test", "tests", "testing", "pytest", "unittest"])
+    {
+        return TEST_PATH_WEIGHT;
+    }
+    1.0
+}
+
+fn symbol_relevance(rank: Option<f64>) -> f64 {
+    rank.map_or(DEFAULT_HIT_SCORE, |bm| {
+        let relevance = (-bm).max(0.0);
+        relevance.max(COMMON_TERM_SCORE_WEIGHT * (relevance / COMMON_TERM_IDF).ln_1p())
+    })
+}
+
 /// Execute fast read-only term lookups against `db_path` (and optional `docs_path`).
 pub(crate) fn query_terms_native(
     db_path: &Path,
@@ -1034,6 +1075,10 @@ pub(crate) fn query_terms_native(
         all_hits.extend(doc_hits);
     }
 
+    for hit in &mut all_hits {
+        let weight = path_weight(&hit.path, &clean_terms);
+        hit.score = hit.score.map(|score| round_score(score * weight));
+    }
     all_hits.sort_by(|a, b| {
         b.score
             .unwrap_or(0.0)
@@ -1437,18 +1482,27 @@ fn probe_one_db(
                 }
             }
 
-            // 1b. FTS5 MATCH on `symbols_fts` using built-in `ORDER BY rank`.
+            // 1b. FTS5 MATCH with BM25 scoring.
             let mut fts_succeeded = false;
             if tables.contains("symbols_fts") && has_id {
+                // ORDER BY rank scores every match before LIMIT. When indexed
+                // names already fill the page, only rerank a bounded supplement.
+                let saturated = hits.len() >= top_k;
+                let order = if saturated { "" } else { "ORDER BY symbols_fts.rank" };
+                let limit = if saturated {
+                    candidate_limit * SATURATED_FTS_MULTIPLIER
+                } else {
+                    candidate_limit
+                };
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                     LENGTH({sel_sig}) + LENGTH({sel_doc}), \"symbols_fts\".rank, {sel_name} \
+                     LENGTH({sel_sig}) + LENGTH({sel_doc}), bm25(symbols_fts), {sel_name} \
                      FROM \"symbols_fts\" JOIN \"symbols\" s ON s.\"id\" = \"symbols_fts\".rowid \
-                     WHERE \"symbols_fts\" MATCH ? ORDER BY \"symbols_fts\".rank LIMIT ?"
+                     WHERE \"symbols_fts\" MATCH ? {order} LIMIT ?"
                 );
                 let mut run_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
-                    let rows = stmt.query_map((query_expr, candidate_limit), |r| {
+                    let rows = stmt.query_map((query_expr, limit), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1477,12 +1531,11 @@ fn probe_one_db(
                         let tokens_est = MIN_SYMBOL_TOKENS_EST
                             .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                             .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                        let base_score = rank_opt
-                            .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
-                        let name_bonus = if !r_name.is_empty()
-                            && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name))
-                        {
-                            EXACT_NAME_SCORE_BONUS
+                        let base_score = symbol_relevance(rank_opt);
+                        let name_bonus = if has_name && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name)) {
+                            DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS
+                        } else if terms.iter().any(|t| t.len() >= MIN_PREFIX_TERM_LEN && r_name.starts_with(t)) {
+                            DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS
                         } else {
                             0.0
                         };
@@ -1524,7 +1577,7 @@ fn probe_one_db(
                         sym_hits_found = true;
                     }
                 }
-                if !sym_hits_found
+                if (!sym_hits_found || specific_fts_q.is_none())
                     && let Some(ref full_q) = full_fts_q
                     && let Ok(added) = run_fts(full_q)
                 {
@@ -1700,8 +1753,7 @@ fn probe_one_db(
                     } else {
                         r_src
                     };
-                    let score = rank_opt
-                        .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
+                    let score = symbol_relevance(rank_opt);
                     let file_tok = lookup_file_tokens(
                         &conn,
                         has_files,
@@ -2316,6 +2368,78 @@ mod tests {
     }
 
     #[test]
+    fn prefix_ranking_uses_frequency_and_respects_path_intent() {
+        let dir = crate::storage::tests::temp_root("fw-symbol-relevance");
+        let db = dir.join("symbols.sqlite3");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE symbols(id INTEGER PRIMARY KEY, path TEXT, name TEXT);
+             CREATE INDEX names ON symbols(name);
+             CREATE VIRTUAL TABLE symbols_fts USING fts5(name, body);
+             INSERT INTO symbols VALUES
+             (1,'tests/router.rs','router_one'), (2,'src/router.rs','router_two'),
+             (3,'src/worker.rs','router_three'), (4,'CrashRepoterLog.txt','router_four');
+             INSERT INTO symbols_fts(rowid,name,body)
+             SELECT id,name,CASE WHEN id=3 THEN 'router router' ELSE 'other other' END FROM symbols;"
+        ).unwrap();
+        drop(conn);
+        let score = |term: &str, path: &str| {
+            let hits = query_terms_native(&db, None, &["router".into(), term.into()], MAX_QUERY_TOP_K).unwrap();
+            hits.iter().find(|h| h.path == path).unwrap().score.unwrap()
+        };
+        let implementation = score("", "src/router.rs");
+        assert!(score("", "src/worker.rs") > implementation);
+        assert!(score("", "tests/router.rs") < implementation);
+        assert!(score("", "CrashRepoterLog.txt") < implementation);
+        assert_eq!(score("tests", "tests/router.rs"), implementation);
+        assert_eq!(score("logs", "CrashRepoterLog.txt"), implementation);
+        for path in [r"lib\tests\mod.rs", "src/mod_test.go", "lib/mod.test.ts"] {
+            assert_eq!(path_weight(path, &[]), TEST_PATH_WEIGHT);
+            assert_eq!(path_weight(path, &["testing".into()]), 1.0);
+        }
+        assert_eq!(path_weight("debug.LOG", &[]), LOG_PATH_WEIGHT);
+        assert_eq!(path_weight("debug.LOG", &["log".into()]), 1.0);
+        assert_eq!(path_weight("src/contest.rs", &[]), 1.0);
+    }
+
+    #[test]
+    fn broad_symbol_probe_with_personal_roots_stays_responsive() {
+        const ROWS: usize = 35_322; // builder adds three special symbols
+        const RUNS: usize = 5;
+        let dir = crate::storage::tests::temp_root("fw-broad-symbols");
+        let db = dir.join("symbols.sqlite3");
+        build_realistic_symbols_db(&db, ROWS);
+        let backend = Arc::new(LocalRagBackend::new(&db));
+        let retriever = CompositeLocalRagRetriever::new().with_rag_backend(backend.clone());
+        let policy = RagPolicyConfig {
+            pc_indexing_enabled: true,
+            pc_roots: vec![dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let stage = DynamicRagStage::with_static_policy(policy, Some(Arc::new(retriever)));
+        let prompt = "Refactor process_worker_task";
+        let mut probes = Vec::new();
+        let mut stages = Vec::new();
+        for _ in 0..RUNS {
+            let start = Instant::now();
+            let report = backend.probe_symbols_only(&crate::dynamic_rag::extract_query_terms(prompt));
+            probes.push(start.elapsed());
+            assert_eq!(report.hits.len(), crate::live_routes::RAG_PROBE_TOP_K);
+            let start = Instant::now();
+            let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+            stages.push(start.elapsed());
+            assert_eq!(result.decision.engine, RagEngineKind::SymbolAst);
+            assert_eq!(result.trace.rag_status, "ok");
+            assert_eq!(result.trace.rag_hits, report.hits.len().min(result.decision.max_hits));
+        }
+        probes.sort();
+        stages.sort();
+        eprintln!("symbol probes {probes:?}, stages {stages:?}");
+        let budget = Duration::from_secs_f64(WARM_LATENCY_BUDGET_MS / 1000.0);
+        assert!(probes[RUNS / 2] < budget && stages[RUNS / 2] < budget);
+    }
+
+    #[test]
     fn native_sqlite_prober_large_fixture_is_fast_ordered_and_bounded() {
         let dir = crate::storage::tests::temp_root("fw-native-rag-sqlite-bench");
         let db_path = dir.join("symbols.sqlite3");
@@ -2569,6 +2693,8 @@ mod tests {
             .pragma_query_value(None, "cache_size", |r| r.get(0))
             .expect("cache_size");
 
+        let trusted: bool = ro.pragma_query_value(None, "trusted_schema", |r| r.get(0)).unwrap();
+        assert!(!trusted);
         assert_eq!(query_only, 1);
         assert_eq!(temp_store, 2); // SQLite MEMORY temp_store
         assert_eq!(cache_size, SQLITE_READ_CACHE_SIZE_KIB);
