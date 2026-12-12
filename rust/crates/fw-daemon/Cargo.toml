@@ -14,6 +14,7 @@ aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
+zstd = { version = "=0.13.3", default-features = false, features = ["no_asm"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 fw-core = { path = "../fw-core" }
 fw-meters = { path = "../fw-meters" }

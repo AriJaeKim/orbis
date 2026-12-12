@@ -251,8 +251,8 @@ const WEB_UI_CONTENT_TYPE_CSS: &str = "text/css; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_WOFF2: &str = "font/woff2";
 const WEB_UI_CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_ICO: &str = "image/x-icon";
-/// Minimum `index.html` payload size in bytes before `GET /` applies gzip compression.
-pub const MIN_WEB_UI_GZIP_BYTES: usize = 1024;
+/// Minimum size for JSON, HTML and text asset compression.
+pub const MIN_COMPRESS_BYTES: usize = 1024;
 /// Default upper bound for the downloadable Android APK (16 MiB).
 pub const DEFAULT_MAX_APK_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound for the sibling `fleet-watch.json` APK update manifest (64 KiB).
@@ -5192,7 +5192,8 @@ struct CachedWebUiIndex {
     mtime: SystemTime,
     len: u64,
     raw_bytes: Arc<[u8]>,
-    gzip_bytes: Option<Arc<[u8]>>,
+    gzip: OnceLock<Option<(Vec<u8>, String)>>,
+    zstd: OnceLock<Option<(Vec<u8>, String)>>,
     etag: String,
 }
 
@@ -6742,48 +6743,85 @@ pub(crate) fn configured_task_route_with_rule(
     select_task_route(snap, &rule, Some(policy), now).map(|route| Some((route, rule)))
 }
 
-fn parse_qvalue(raw: &str) -> f64 {
-    let Ok(v) = raw.parse::<f64>() else {
-        return 0.0;
-    };
-    if !v.is_finite() || v <= 0.0 || v > 1.0 {
-        return 0.0;
-    }
-    v
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coding {
+    Gzip,
+    Zstd,
 }
 
-/// Parse `Accept-Encoding` per RFC 9110 and return `true` when `gzip` is accepted
-/// (case-insensitive exact token match, respecting `gzip;q=0` exclusion).
-pub(crate) fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
-    let Some(header) = accept_encoding else {
-        return false;
-    };
-    let mut accepted = false;
-    for item in header.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
+impl Coding {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
         }
-        let mut parts = trimmed.split(';');
-        let coding = parts.next().unwrap_or_default().trim();
-        if !coding.eq_ignore_ascii_case("gzip") {
-            continue;
-        }
-        for param in parts {
-            let param = param.trim();
-            if param.is_empty() {
-                continue;
-            }
-            if let Some((key, val)) = param.split_once('=')
-                && key.trim().eq_ignore_ascii_case("q")
-                && parse_qvalue(val.trim()) <= 0.0
-            {
-                return false;
-            }
-        }
-        accepted = true;
     }
-    accepted
+
+    pub(crate) fn compress(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Gzip => gzip_compress(bytes),
+            Self::Zstd => zstd_compress(bytes),
+        }
+    }
+}
+
+// RFC 9110 section 12.4.2: integer thousandths, no exponent or extra digits.
+fn parse_qvalue(param: &str) -> u16 {
+    let Some((key, value)) = param.trim().split_once('=') else {
+        return 0;
+    };
+    if !key.trim().eq_ignore_ascii_case("q") {
+        return 0;
+    }
+    let value = value.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match whole {
+        "1" if fraction.bytes().all(|b| b == b'0') => 1000,
+        "0" => fraction
+            .bytes()
+            .zip([100, 10, 1])
+            .map(|(b, weight)| u16::from(b - b'0') * weight)
+            .sum(),
+        _ => 0,
+    }
+}
+
+pub(crate) fn negotiate(header: Option<&str>, len: usize) -> Option<Coding> {
+    if len < MIN_COMPRESS_BYTES {
+        return None;
+    }
+    let (mut gzip, mut zstd, mut identity, mut wildcard) = (None, None, None, None);
+    for item in header?.split(',') {
+        let mut parts = item.splitn(2, ';');
+        let slot = match parts.next()?.trim() {
+            "*" => &mut wildcard,
+            name if name.eq_ignore_ascii_case("gzip") => &mut gzip,
+            name if name.eq_ignore_ascii_case("zstd") => &mut zstd,
+            name if name.eq_ignore_ascii_case("identity") => &mut identity,
+            _ => continue,
+        };
+        let q = parts.next().map_or(1000, parse_qvalue);
+        // Preserve explicit exclusions even across repeated header fields.
+        *slot = Some(slot.unwrap_or(q).min(q));
+    }
+    let gzip = gzip.or(wildcard).unwrap_or(0);
+    let zstd = zstd.or(wildcard).unwrap_or(0);
+    if gzip.max(zstd) == 0 || identity.unwrap_or(0) > gzip.max(zstd) {
+        None
+    } else if zstd >= gzip {
+        Some(Coding::Zstd)
+    } else {
+        Some(Coding::Gzip)
+    }
+}
+
+/// Exposed for the hot_paths benchmark.
+#[doc(hidden)]
+pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::bulk::compress(input, 3)
 }
 
 /// Exposed for the hot_paths benchmark.
@@ -6896,11 +6934,6 @@ fn load_or_cache_web_ui_index(
     }
 
     let tag = etag(&raw);
-    let gzip_bytes = if raw.len() >= MIN_WEB_UI_GZIP_BYTES {
-        gzip_compress(&raw).ok().map(Arc::<[u8]>::from)
-    } else {
-        None
-    };
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
     let cache_mtime = file_meta.modified().ok().or(disk_mtime);
     let entry = Arc::new(CachedWebUiIndex {
@@ -6908,7 +6941,8 @@ fn load_or_cache_web_ui_index(
         mtime: cache_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
         len: actual_len,
         raw_bytes,
-        gzip_bytes,
+        gzip: OnceLock::new(),
+        zstd: OnceLock::new(),
         etag: tag,
     });
     let mut guard = cfg
@@ -6985,13 +7019,27 @@ fn serve_web_ui_index_response(
     } else {
         WEB_UI_INDEX_CACHE_CONTROL
     };
-    if if_none_match.is_some_and(|h| none_match(h, &cached.etag)) {
+    let variant = negotiate(accept_encoding, cached.raw_bytes.len()).and_then(|coding| {
+        let slot = match coding {
+            Coding::Gzip => &cached.gzip,
+            Coding::Zstd => &cached.zstd,
+        };
+        slot.get_or_init(|| {
+            let bytes = coding.compress(&cached.raw_bytes).ok()?;
+            let tag = etag(&bytes);
+            Some((bytes, tag))
+        })
+        .as_ref()
+        .map(|(bytes, tag)| (bytes.as_slice(), tag, Some(coding)))
+    });
+    let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
+    if if_none_match.is_some_and(|h| none_match(h, tag)) {
         let mut headers = vec![
             ("Cache-Control", cache_control.into()),
             ("X-Content-Type-Options", "nosniff".into()),
             ("Connection", "close".into()),
             ("Vary", "Accept-Encoding".into()),
-            ("ETag", cached.etag.clone()),
+            ("ETag", tag.clone()),
         ];
         if let Some(tok) = token {
             headers.push((
@@ -7008,24 +7056,18 @@ fn serve_web_ui_index_response(
             body: Vec::new(),
         };
     }
-    let (body, compressed) = if accepts_gzip(accept_encoding)
-        && let Some(gz) = cached.gzip_bytes.as_ref()
-    {
-        (gz.to_vec(), true)
-    } else {
-        (cached.raw_bytes.to_vec(), false)
-    };
+    let body = bytes.to_vec();
     let mut headers = vec![
         ("Cache-Control", cache_control.into()),
         ("X-Content-Type-Options", "nosniff".into()),
         ("Connection", "close".into()),
         ("Content-Type", WEB_UI_CONTENT_TYPE_HTML.into()),
         ("Vary", "Accept-Encoding".into()),
-        ("ETag", cached.etag.clone()),
+        ("ETag", tag.clone()),
         ("Content-Length", body.len().to_string()),
     ];
-    if compressed {
-        headers.push(("Content-Encoding", "gzip".into()));
+    if let Some(coding) = coding {
+        headers.push(("Content-Encoding", coding.name().into()));
     }
     if let Some(tok) = token {
         headers.push((
@@ -7056,12 +7098,11 @@ pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>)
 /// Handle `GET /` (or `HEAD /`) with optional daemon [`BearerToken`], `Accept-Encoding`,
 /// and `If-None-Match` conditional revalidation.
 ///
-/// Uses an mtime+size-keyed in-memory cache of raw + pre-compressed gzip bytes and SHA-256 `ETag`.
+/// Uses an mtime+size-keyed in-memory cache of raw bytes and lazily encoded variants with individual ETags.
 /// Returns `304 Not Modified` with an empty body when `if_none_match` matches the current `ETag`.
 /// When `token` is configured, attaches `Set-Cookie: fw_session=<token>; HttpOnly; SameSite=Strict; Path=/`
 /// and `Cache-Control: private, no-cache` so same-origin browser requests authenticate cleanly and
-/// revalidate via `ETag` / `304 Not Modified` without shared proxy caching. When `accept_encoding` allows `gzip` and the payload is at least
-/// [`MIN_WEB_UI_GZIP_BYTES`] bytes, returns pre-compressed gzip bytes with `Content-Encoding: gzip`,
+/// revalidate via `ETag` / `304 Not Modified` without shared proxy caching. Eligible responses include
 /// `Vary: Accept-Encoding`, and updated `Content-Length`.
 pub(crate) fn respond_web_ui_index_with_token(
     query: Option<&str>,
@@ -7129,7 +7170,7 @@ pub(crate) fn is_spa_fallback_path(path: &str) -> bool {
 }
 
 /// Map an asset filename extension to an allowlisted MIME type and whether gzip
-/// compression is beneficial for payloads at or above [`MIN_WEB_UI_GZIP_BYTES`].
+/// compression is beneficial for payloads at or above [`MIN_COMPRESS_BYTES`].
 fn web_ui_asset_mime_type(path: &Path) -> Option<(&'static str, bool)> {
     let ext = path.extension()?.to_str()?;
     match ext.to_ascii_lowercase().as_str() {
@@ -7271,7 +7312,15 @@ pub(crate) fn respond_web_ui_asset_conditional(
     {
         return error(400, "web_ui_asset_mime_mismatch");
     }
-    let tag = etag(&raw);
+    let (body, coding) = if compressible
+        && let Some(coding) = negotiate(accept_encoding, raw.len())
+        && let Ok(bytes) = coding.compress(&raw)
+    {
+        (bytes, Some(coding))
+    } else {
+        (raw, None)
+    };
+    let tag = etag(&body);
     let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
     let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
     if crate::http_guards::not_modified(&tag, modified, if_none_match, if_modified_since, chrono::Utc::now()) {
@@ -7293,15 +7342,6 @@ pub(crate) fn respond_web_ui_asset_conditional(
             body: Vec::new(),
         };
     }
-    let (body, compressed) = if compressible
-        && raw.len() >= MIN_WEB_UI_GZIP_BYTES
-        && accepts_gzip(accept_encoding)
-        && let Ok(gz) = gzip_compress(&raw)
-    {
-        (gz, true)
-    } else {
-        (raw, false)
-    };
     let mut headers = vec![
         ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
         ("X-Content-Type-Options", "nosniff".into()),
@@ -7316,8 +7356,8 @@ pub(crate) fn respond_web_ui_asset_conditional(
     if compressible {
         headers.push(("Vary", "Accept-Encoding".into()));
     }
-    if compressed {
-        headers.push(("Content-Encoding", "gzip".into()));
+    if let Some(coding) = coding {
+        headers.push(("Content-Encoding", coding.name().into()));
     }
     Response {
         status: 200,
@@ -10974,12 +11014,40 @@ mod tests {
     }
 
     #[test]
+    fn negotiated_coding_respects_weights_and_exclusions() {
+        use Coding::{Gzip, Zstd};
+        for (header, expected) in [
+            ("", None),
+            ("gzip", Some(Gzip)),
+            ("gzip, ZSTD", Some(Zstd)),
+            ("zstd;q=0, gzip", Some(Gzip)),
+            ("zstd;q=0.999, gzip;Q=1.000", Some(Gzip)),
+            ("gzip;q=0.1, zstd;q=0.100", Some(Zstd)),
+            ("identity, zstd;q=0.9", None),
+            ("*;q=0", None),
+            ("*;q=0, zstd;q=0.001", Some(Zstd)),
+            ("zstd;q=0, *", Some(Gzip)),
+            ("*, gzip;q=0, zstd;q=0", None),
+            ("zstd, zstd;q=0, gzip", Some(Gzip)),
+            ("zstd;q=1.001, gzip;q=0.0001", None),
+            ("zstd;q=NaN, gzip;q=1e0", None),
+            ("zstd;q=1;q=0", None),
+        ] {
+            assert_eq!(
+                negotiate(Some(header), MIN_COMPRESS_BYTES),
+                expected,
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
     fn get_root_compresses_large_index_html_when_accept_encoding_includes_gzip() {
         let dir = temp_dir("index-gzip-ok");
         let index_path = dir.join("index.html");
         let section = "<section class=\"panel\"><h2>Fleet Watch Status</h2><p>Provider pacing and quota telemetry.</p></section>\n";
         let html = format!("<!doctype html><html><body>{}</body></html>", section.repeat(32));
-        assert!(html.len() >= MIN_WEB_UI_GZIP_BYTES);
+        assert!(html.len() >= MIN_COMPRESS_BYTES);
         fs::write(&index_path, &html).unwrap();
 
         let (status, providers) = (json!({}), json!({}));
@@ -11052,7 +11120,7 @@ mod tests {
         let html = "<!doctype html><html><body>".to_owned()
             + &"<span>Fleet Watch</span>".repeat(80)
             + "</body></html>";
-        assert!(html.len() >= MIN_WEB_UI_GZIP_BYTES);
+        assert!(html.len() >= MIN_COMPRESS_BYTES);
         fs::write(&index_path, &html).unwrap();
 
         let (status, providers) = (json!({}), json!({}));
@@ -11096,7 +11164,7 @@ mod tests {
         }
 
         // Below 1024 bytes threshold: uncompressed even when client accepts gzip.
-        let small_html = "a".repeat(MIN_WEB_UI_GZIP_BYTES - 1);
+        let small_html = "a".repeat(MIN_COMPRESS_BYTES - 1);
         fs::write(&index_path, &small_html).unwrap();
         let resp_small = route_with_web_host(
             &http_get("/", "Accept-Encoding: gzip, deflate, br\r\n"),
@@ -11111,7 +11179,7 @@ mod tests {
         assert_eq!(resp_small.body, small_html.as_bytes());
 
         // Exactly 1024 bytes threshold: compressed when client accepts gzip.
-        let exact_html = "a".repeat(MIN_WEB_UI_GZIP_BYTES);
+        let exact_html = "a".repeat(MIN_COMPRESS_BYTES);
         fs::write(&index_path, &exact_html).unwrap();
         let resp_exact = route_with_web_host(
             &http_get("/", "Accept-Encoding: gzip\r\n"),
@@ -11140,7 +11208,7 @@ mod tests {
             "<!doctype html><html><body>{}</body></html>",
             section.repeat(32)
         );
-        assert!(html.len() >= MIN_WEB_UI_GZIP_BYTES);
+        assert!(html.len() >= MIN_COMPRESS_BYTES);
         fs::write(&index_path, &html).unwrap();
 
         let (status, providers) = (json!({}), json!({}));
@@ -11149,7 +11217,7 @@ mod tests {
             providers: &providers,
         };
         let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
-        let expected_etag = crate::http::etag(html.as_bytes());
+        let expected_etag = etag(&gzip_compress(html.as_bytes()).unwrap());
 
         // First request populates cache (0 hits, 1 miss).
         let resp1 = route_with_web_host(
@@ -11183,7 +11251,7 @@ mod tests {
         let resp3 = route_with_web_host(&http_get("/", ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp3.status, 200);
         assert_eq!(resp3.header("Content-Encoding"), None);
-        assert_eq!(resp3.header("ETag"), Some(expected_etag.as_str()));
+        assert_eq!(resp3.header("ETag"), Some(etag(html.as_bytes()).as_str()));
         assert_eq!(resp3.body, html.as_bytes());
         assert_eq!(cfg.index_cache_stats(), (2, 1));
 
@@ -11237,6 +11305,34 @@ mod tests {
             assert_eq!(resp.header("Vary"), Some("Accept-Encoding"));
             assert_eq!(resp.header("Content-Encoding"), None);
         }
+
+        let request = |encoding: &str, validator: &str| {
+            let headers = format!("Accept-Encoding: {encoding}\r\nIf-None-Match: {validator}\r\n");
+            route_with_web_host(&http_get("/", &headers), &snap, &cfg, None, fixed_now())
+        };
+        let z = request("gzip, zstd", &tag);
+        assert_eq!(z.status, 200);
+        assert_eq!(z.header("Content-Encoding"), Some("zstd"));
+        assert_eq!(
+            z.header("Content-Length").unwrap(),
+            z.body.len().to_string()
+        );
+        assert_eq!(
+            zstd::bulk::decompress(&z.body, html.len()).unwrap(),
+            html.as_bytes()
+        );
+        let ztag = z.header("ETag").unwrap();
+        assert_eq!(ztag, etag(&z.body));
+        let hit = request("zstd", ztag);
+        assert_eq!(hit.status, 304);
+        assert!(hit.body.is_empty());
+        assert_eq!(hit.header("Vary"), Some("Accept-Encoding"));
+        assert_eq!(hit.header("ETag"), Some(ztag));
+        assert_eq!(request("gzip", ztag).status, 200);
+        let plain = request("identity", ztag);
+        assert_eq!(plain.status, 200);
+        let tag = plain.header("ETag").unwrap().to_owned();
+        assert_eq!(tag, etag(html.as_bytes()));
 
         // With a configured BearerToken, 304 preserves Cache-Control: private, no-cache and refreshes Set-Cookie.
         let authed_304 = route_with_web_host(
@@ -11358,7 +11454,7 @@ mod tests {
         assert_eq!(resp_v2.header("Content-Encoding"), Some("gzip"));
         let etag_v2 = resp_v2.header("ETag").expect("v2 ETag").to_owned();
         assert_ne!(etag_v2, etag_v1);
-        assert_eq!(etag_v2, crate::http::etag(html_v2.as_bytes()));
+        assert_eq!(etag_v2, etag(&resp_v2.body));
         assert_eq!(cfg.index_cache_stats(), (0, 2));
 
         let mut decoder = flate2::read::GzDecoder::new(resp_v2.body.as_slice());
@@ -11368,7 +11464,10 @@ mod tests {
 
         // Subsequent request with the new v2 ETag hits cache and returns 304.
         let resp_v2_304 = route_with_web_host(
-            &http_get("/", &format!("If-None-Match: {etag_v2}\r\n")),
+            &http_get(
+                "/",
+                &format!("Accept-Encoding: gzip\r\nIf-None-Match: {etag_v2}\r\n"),
+            ),
             &snap,
             &cfg,
             None,
@@ -17368,8 +17467,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         fs::create_dir_all(&fonts).unwrap();
 
         let large_js = format!("console.log('{}');\n", "fleet-watch-bundle".repeat(80));
-        assert!(large_js.len() >= MIN_WEB_UI_GZIP_BYTES);
-        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        assert!(large_js.len() >= MIN_COMPRESS_BYTES);
+        let png_bytes = &b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".repeat(100)[..];
         let woff2_bytes = b"wOF2\x00\x01\x00\x00";
         let ico_bytes = b"\x00\x00\x01\x00\x01\x00";
 
@@ -17464,8 +17563,31 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(gz_js.header("Vary"), Some("Accept-Encoding"));
         assert!(gz_js.body.len() < large_js.len());
 
+        let asset = |validator: &str| {
+            let headers = format!("Accept-Encoding: zstd\r\nIf-None-Match: {validator}\r\n");
+            route_with_web_host(
+                &http_get("/assets/index-Ab12Cd34.js", &headers),
+                &snap,
+                &cfg,
+                None,
+                fixed_now(),
+            )
+        };
+        let js = asset(gz_js.header("ETag").unwrap());
+        assert_eq!(js.status, 200);
+        assert_eq!(js.header("Content-Encoding"), Some("zstd"));
+        assert_eq!(
+            js.header("Content-Length").unwrap(),
+            js.body.len().to_string()
+        );
+        assert_eq!(
+            zstd::bulk::decompress(&js.body, large_js.len()).unwrap(),
+            large_js.as_bytes()
+        );
+        assert_eq!(asset(js.header("ETag").unwrap()).status, 304);
+
         let raw_png = route_with_web_host(
-            &http_get("/assets/hero-9876.png", "Accept-Encoding: gzip\r\n"),
+            &http_get("/assets/hero-9876.png", "Accept-Encoding: gzip, zstd\r\n"),
             &snap,
             &cfg,
             None,
