@@ -21729,6 +21729,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return parsed;
   };
 
+  const autoDefaults = window.FW_COMPOSER_DEFAULTS = Object.freeze({
+    "Auto": "Bonsai 2.5 27B (Local)",
+    "Claude": "Claude Sonnet 5.5",
+    "Codex": "GPT-6.2 Sol",
+    "Codex API Key": "CLI default",
+    "Antigravity": "Gemini 4 Neon",
+    "Bonsai (Local)": "Bonsai 2.5 27B (Local)",
+    "OpenCode": "Default",
+    "Kiro": "Default",
+    "Ollama": "Default"
+  });
+
   function resolveComposerSelection() {
     const comp = $("composerEnv") ? $("composerEnv").value : composerComputerSelection;
     // Default / Vibe Coders use Auto unless the user explicitly picked a target via #fwModelSheet or NL routing.
@@ -21740,17 +21752,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // Auto = first connected provider (subscription / API key / local LLM), or the user's saved per-task choice.
     const routedAny = routing ? routing.pick("chat") : null;
     const routed = routedAny && (prov === "Auto" || routedAny.family === prov) ? routedAny : null;
-    const autoDefaults = {
-      "Auto": "Bonsai 2.5 27B (Local)",
-      "Claude": "Claude Sonnet 5.5",
-      "Codex": "GPT-6.2 Sol",
-      "Codex API Key": "CLI default",
-      "Antigravity": "Gemini 4 Neon",
-      "Bonsai (Local)": "Bonsai 2.5 27B (Local)",
-      "OpenCode": "Default",
-      "Kiro": "Default",
-      "Ollama": "Default"
-    };
     const resolvedModel = mod === "Auto" ? ((routed && routed.model) || apiProfiles.get(prov)?.defaultModel || autoDefaults[prov] || getModelsForProvider(prov)[0] || "Claude Sonnet 5.5") : mod;
     const resolvedFamily = prov === "Auto" ? (routed ? routed.family : findFamilyForModel(resolvedModel)) : prov;
     const resolvedEffort = eff === "Auto" ? (routedAny ? routedAny.effort : "Medium") : eff;
@@ -58954,22 +58955,25 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <style id="fwModelSheetAndMobileFixCss">
 /* ═══ T3-STYLE MODEL & EFFORT PICKER SHEET (#fwModelSheet) ═══ */
 #fwModelSheet {
+  --ms-target: 44px;
+  box-sizing: border-box;
   position: fixed;
   inset: 0;
   z-index: 2147483640;
   width: 100%;
-  height: 100%;
+  height: 100dvh;
   max-width: none;
   max-height: none;
   margin: 0;
-  border: 0;
-  background: var(--backdrop, rgba(4, 5, 7, 0.72));
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: var(--backdrop, rgba(4, 5, 7, 0.72)) !important;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   display: none;
   align-items: flex-end;
   justify-content: center;
-  padding: 0;
+  padding: max(env(safe-area-inset-top), 1rem) env(safe-area-inset-right) 0 env(safe-area-inset-left);
   color: var(--ink, #EDEFF2);
 }
 #fwModelSheet::backdrop {
@@ -58982,84 +58986,103 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 @media (min-width: 640px) {
   #fwModelSheet {
     align-items: center;
-    padding: 20px;
+    padding: max(1.5rem, env(safe-area-inset-top)) max(1.5rem, env(safe-area-inset-right))
+      max(1.5rem, env(safe-area-inset-bottom)) max(1.5rem, env(safe-area-inset-left));
   }
+  .fw-ms-panel { max-height: 60rem; }
 }
 .fw-ms-panel {
-  width: 100%;
-  max-width: 560px;
-  max-height: min(88dvh, 720px);
-  background: var(--bg-shell, #0E0F12);
-  border: 1px solid var(--line-strong, rgba(255,255,255,0.14));
-  border-radius: 18px 18px 0 0;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62);
+  width: min(100%, 44rem);
+  height: 100%;
+  font-size: max(1rem, 16px);
+  background: var(--bg-shell);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--gem-shadow-lg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  color: var(--ink, #EDEFF2);
-}
-@media (min-width: 640px) {
-  .fw-ms-panel {
-    border-radius: 16px;
-  }
+  color: var(--ink);
 }
 .fw-ms-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 13px 16px 10px;
-  border-bottom: 1px solid var(--line, rgba(255,255,255,0.08));
+  flex: none;
+  gap: .375rem;
+  padding: .5rem;
 }
-.fw-ms-title {
-  font-size: 14.5px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  color: var(--ink);
-  margin: 0;
-}
-.fw-ms-close {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  line-height: 1;
+.fw-ms-close, .fw-ms-done, .fw-ms-filter, .fw-ms-star {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-width: var(--ms-target);
+  min-height: var(--ms-target);
+  background: transparent;
+  border: 0;
+  border-radius: .875rem;
   color: var(--ink-2);
-  border: 1px solid var(--line);
-  background: var(--bg-raised);
+  font-size: 1.5em;
+  cursor: pointer;
 }
-.fw-ms-close:hover { color: var(--ink); background: var(--bg-hover); }
-.fw-ms-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-card);
+.fw-ms-close:hover, .fw-ms-filter:hover, .fw-ms-star:hover, .fw-ms-row:hover {
+  background: var(--bg-hover);
+}
+#fwModelSheet :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .fw-ms-search {
-  width: 100%;
-  height: 34px;
-  padding: 0 11px;
-  border-radius: 9px;
+  flex: 1;
+  min-width: 0;
+  height: var(--ms-target);
+  padding: 0 .75rem;
+  border-radius: 2rem;
   border: 1px solid var(--line-strong);
   background: var(--bg-well);
   color: var(--ink);
-  font-size: 12.5px;
+  font-size: inherit;
 }
-.fw-ms-search::placeholder { color: var(--ink-3); }
-.fw-ms-providers {
+.fw-ms-search::placeholder { color: var(--ink-2); }
+.fw-ms-filter {
+  position: relative;
   display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  justify-content: center;
+  gap: .375rem;
+  padding: 0 .5rem;
+  font-size: .875rem;
+}
+.fw-ms-filter.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.fw-ms-filter span {
+  max-width: 9em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fw-ms-filter select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.fw-ms-filter:focus-within { outline: 2px solid var(--accent); }
+@media (max-width: 32rem) {
+  .fw-ms-filter span { display: none; }
+  .fw-ms-head { gap: 0; padding-inline: .25rem; }
+}
+.fw-ms-done {
+  padding-inline: .625rem;
+  font-size: .9375em;
+  font-weight: 650;
+  color: var(--gem-accent-ink);
+  background: var(--gem-accent);
 }
 .fw-ms-pill {
   height: 28px;
-  padding: 0 11px;
+  padding: 0 .625rem;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   background: var(--bg-raised);
@@ -59075,106 +59098,100 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 .fw-ms-pill.is-active {
   background: var(--accent-soft);
   border-color: var(--accent-line);
-  color: var(--accent);
+  color: var(--ink);
 }
 .fw-ms-list {
-  flex: 1 1 auto;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 10px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  overscroll-behavior: contain;
+  padding: .5rem;
+  background: color-mix(in srgb, var(--bg-shell) 72%, transparent);
 }
+.fw-ms-list summary {
+  padding: .75rem .5rem;
+  min-height: var(--ms-target);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  font-size: .875em;
+  font-weight: 650;
+  color: var(--ink-2);
+}
+/* Global details rules style dashboard cards. Keep the picker a continuous list. */
+#fwModelSheet details {
+  border: 0 !important;
+  border-top: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+.fw-ms-note { margin: .25rem .75rem 1rem; color: var(--ink-2); font-size: .875rem; }
+.fw-ms-row {
+  display: flex;
+  align-items: center;
+  border-radius: .875rem;
+}
+.fw-ms-row.is-selected { background: var(--accent-soft); }
 .fw-ms-card {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: .625rem;
   text-align: left;
-  padding: 10px 12px;
-  border-radius: 11px;
-  border: 1px solid var(--line);
-  background: var(--bg-card);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  transition: border-color 120ms ease, background 120ms ease;
-}
-.fw-ms-card:hover { background: var(--bg-hover); border-color: var(--line-strong); }
-.fw-ms-card.is-selected {
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-}
-.fw-ms-card-left {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-.fw-ms-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.fw-ms-card-info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.fw-ms-card-name {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: inherit;
+  background: none;
   color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  border: 0;
+  border-radius: inherit;
+  padding: .625rem .5rem;
+  min-height: var(--ms-target);
+  cursor: pointer;
 }
-.fw-ms-card-sub {
-  font-size: 11px;
-  color: var(--ink-3);
-  font-family: var(--font-mono);
+.fw-ms-radio {
+  flex: none;
+  width: 1.125rem;
+  aspect-ratio: 1;
+  border: 2px solid var(--ink-2);
+  border-radius: 50%;
 }
-.fw-ms-card-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+.is-selected .fw-ms-radio {
+  border-color: var(--accent);
+  background: var(--accent) content-box;
+  padding: .1875rem;
 }
-.fw-ms-star {
-  color: var(--amber, #E89B3C);
-  font-size: 12px;
-}
-.fw-ms-badge {
-  font-size: 10px;
-  font-weight: 600;
-  font-family: var(--font-mono);
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--ok-line);
-  background: var(--ok-soft);
-  color: var(--ok);
-  white-space: nowrap;
-}
-.fw-ms-badge.is-warn {
-  border-color: var(--amber-line);
-  background: var(--amber-soft);
-  color: var(--amber);
-}
-.fw-ms-badge.is-local {
-  border-color: rgba(74, 222, 128, 0.35);
-  background: rgba(74, 222, 128, 0.12);
-  color: #4ade80;
-}
-.fw-ms-check {
-  width: 18px;
-  text-align: center;
-  font-size: 13px;
+.fw-ms-monogram {
+  flex: none;
+  width: 2rem;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  background: var(--bg-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: .625rem;
+  font-size: .8125rem;
   font-weight: 700;
-  color: var(--accent);
 }
+.fw-ms-info { min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
+.fw-ms-name { font-size: .9375em; font-weight: 600; }
+.fw-ms-sub { display: block; color: var(--ink-2); font-size: .8125em; }
+.fw-ms-default {
+  display: inline-block;
+  margin-inline-start: .5rem;
+  padding: .0625rem .375rem;
+  border-radius: .5rem;
+  border: 1px solid var(--line-strong);
+  color: var(--ink-2);
+  font-size: .75em;
+  font-weight: 500;
+}
+.fw-ms-star[aria-pressed="true"] { color: var(--accent); }
 .fw-ms-footer {
-  padding: 11px 16px max(12px, env(safe-area-inset-bottom, 12px));
+  max-height: 40%;
+  flex: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: .75rem 1rem max(.75rem, env(safe-area-inset-bottom));
   border-top: 1px solid var(--line);
   background: var(--bg-card);
   display: flex;
@@ -59191,20 +59208,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--ink-3);
+  color: var(--ink-2);
 }
 .fw-ms-pill-row {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-}
-.fw-ms-foot-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-top: 4px;
 }
 .fw-ms-summary {
   font-size: 11.5px;
@@ -59214,16 +59224,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.fw-ms-done {
-  height: 34px;
-  padding: 0 18px;
-  border-radius: 9px;
-  background: var(--accent);
-  color: #fff;
-  font-size: 12.5px;
-  font-weight: 700;
-  flex-shrink: 0;
 }
 .fw-ms-done:hover { filter: brightness(1.08); }
 
@@ -59364,24 +59364,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 }
 </style>
 
-<dialog id="fwModelSheet" aria-labelledby="fwModelSheetTitle">
+<dialog id="fwModelSheet" aria-label="Choose model and effort">
   <div class="fw-ms-panel">
     <div class="fw-ms-handle" aria-hidden="true"></div>
     <div class="fw-ms-head">
-      <h2 class="fw-ms-title" id="fwModelSheetTitle">Choose Model &amp; Effort</h2>
       <button class="fw-ms-close" id="fwMsCloseBtn" type="button" aria-label="Close model picker">&times;</button>
+      <input class="fw-ms-search" id="fwMsSearch" type="search" placeholder="Find a model" autocomplete="off" aria-label="Find a model">
+      <label class="fw-ms-filter">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 6h18M6 12h12M10 18h4"/>
+        </svg>
+        <span id="fwMsFilterLabel" aria-hidden="true">All</span>
+        <select id="fwMsProviders" aria-label="Filter by provider"></select>
+      </label>
+      <button class="fw-ms-done" id="fwMsDoneBtn" type="button">Done</button>
     </div>
-    <div class="fw-ms-controls">
-      <input class="fw-ms-search" id="fwMsSearch" type="search" placeholder="Search models (e.g. Gemini, Sol, Opus, Bonsai)…" autocomplete="off" aria-label="Search models">
-      <div class="fw-ms-providers" id="fwMsProviders" role="tablist" aria-label="Filter by provider">
-        <button class="fw-ms-pill is-active" type="button" data-ms-prov="Auto">Auto</button>
-        <button class="fw-ms-pill" type="button" data-ms-prov="Gemini">Gemini</button>
-        <button class="fw-ms-pill" type="button" data-ms-prov="Codex">Codex</button>
-        <button class="fw-ms-pill" type="button" data-ms-prov="Claude">Claude</button>
-        <button class="fw-ms-pill" type="button" data-ms-prov="Bonsai">Bonsai</button>
-      </div>
-    </div>
-    <div class="fw-ms-list" id="fwMsList" role="listbox" aria-label="Available models"></div>
+    <div class="fw-ms-list" id="fwMsList" role="group" aria-label="Available models"></div>
     <div class="fw-ms-footer">
       <div class="fw-ms-row-group">
         <span class="fw-ms-row-label">Reasoning Effort</span>
@@ -59395,10 +59393,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <button class="fw-ms-pill" type="button" data-ms-access="Full Access">Full Access</button>
         </div>
       </div>
-      <div class="fw-ms-foot-bar">
-        <span class="fw-ms-summary" id="fwMsSummary">Auto · Effort: Auto</span>
-        <button class="fw-ms-done" id="fwMsDoneBtn" type="button">Done</button>
-      </div>
+      <span class="fw-ms-summary" id="fwMsSummary" aria-live="polite"></span>
     </div>
   </div>
 </dialog>
@@ -59417,20 +59412,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const accessRow = document.getElementById("fwMsAccessRow");
   const summaryEl = document.getElementById("fwMsSummary");
 
-  const PROV_COLORS = {
-    Auto: "#60a5fa",
-    Gemini: "#a78bfa",
-    Antigravity: "#a78bfa",
-    Codex: "#34d399",
-    Claude: "#f59e0b",
-    Bonsai: "#4ade80",
-    "Bonsai (Local)": "#4ade80",
-    Local: "#ec4899",
-    Colab: "#f472b6",
-    Ollama: "#38bdf8"
-  };
+  const ORBIS_FAVORITE_MODELS_KEY = "fw.favoriteModels.v1";
+  const autoModel = { id: "Auto", provider: "Auto", label: "Auto (Smart Route)" };
+  const favorites = new Set();
+  try {
+    const saved = JSON.parse(localStorage.getItem(ORBIS_FAVORITE_MODELS_KEY));
+    if (Array.isArray(saved)) saved.forEach(key => {
+      if (typeof key === "string") favorites.add(key);
+    });
+  } catch (_) { /* Storage may be unavailable or corrupt. */ }
 
-  let activeFilter = "Auto";
+  function modelKey(model) {
+    const profile = window.fwCodexApiProfiles?.get(model.provider);
+    return JSON.stringify([profile?.id || model.provider, model.id]);
+  }
+
+  let catalog = [];
   let selProvider = "Auto";
   let selModel = "Auto";
   let selEffort = "Auto";
@@ -59518,7 +59515,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       });
     } catch (_) {}
-    return base.filter((m) => m && m.id && isProviderGroupEnabled(m.provider_group || m.provider));
+    return base.filter((m) => m && typeof m.id === "string" && m.id && typeof m.provider === "string"
+      && m.provider && isProviderGroupEnabled(m.provider_group || m.provider));
   }
 
   function fmtEff(raw) {
@@ -59559,11 +59557,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function findCatalogItem(prov, modelId) {
-    const cat = getCatalog();
-    return cat.find((m) =>
+    return catalog.find((m) =>
       m.id === modelId &&
       (m.provider === prov || (prov === "Gemini" && m.provider === "Antigravity"))
-    ) || cat.find((m) => m.id === modelId) || null;
+    ) || null;
   }
 
   function readFromDom() {
@@ -59648,6 +59645,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         selEffort = eff;
         syncToDom();
         renderEfforts();
+        effortRow.querySelector(".is-active")?.focus();
         renderSummary();
       });
       effortRow.appendChild(b);
@@ -59672,147 +59670,169 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     summaryEl.textContent = label + " · Effort: " + selEffort;
   }
 
-  function renderList() {
-    if (!listEl) return;
-    listEl.replaceChildren();
-    const q = (searchEl ? searchEl.value : "").trim().toLowerCase();
-    const cat = getCatalog();
-
-    // Auto (Smart Route) card when filter is Auto and query matches
-    if (activeFilter === "Auto" && (!q || "auto smart route".includes(q))) {
-      const isSel = selProvider === "Auto";
-      const card = document.createElement("button");
-      card.type = "button";
-      card.className = "fw-ms-card" + (isSel ? " is-selected" : "");
-      card.setAttribute("role", "option");
-      card.setAttribute("aria-selected", String(isSel));
-      card.dataset.msModelId = "Auto";
-      card.innerHTML =
-        '<div class="fw-ms-card-left">' +
-          '<span class="fw-ms-dot" style="background:' + PROV_COLORS.Auto + ';"></span>' +
-          '<div class="fw-ms-card-info">' +
-            '<span class="fw-ms-card-name">Auto (Smart Route)</span>' +
-            '<span class="fw-ms-card-sub">auto · quota-aware routing</span>' +
-          '</div>' +
-        '</div>' +
-        '<div class="fw-ms-card-right">' +
-          '<span class="fw-ms-badge">Live</span>' +
-          '<span class="fw-ms-check">' + (isSel ? "✓" : "") + '</span>' +
-        '</div>';
-      card.addEventListener("click", () => {
-        selProvider = "Auto";
-        selModel = "Auto";
-        selEffort = "Auto";
-        syncToDom();
-        renderAll();
-      });
-      listEl.appendChild(card);
-    }
-
-    const filtered = cat.filter((m) => {
-      if (activeFilter !== "Auto" && m.provider_group !== activeFilter) return false;
-      if (!q) return true;
-      return (
-        String(m.label || "").toLowerCase().includes(q) ||
-        String(m.id || "").toLowerCase().includes(q) ||
-        String(m.provider_group || "").toLowerCase().includes(q)
-      );
-    });
-
-    if (!filtered.length && listEl.childElementCount === 0) {
-      const empty = document.createElement("div");
-      empty.className = "live-empty-note";
-      empty.textContent = "No models match \"" + q + "\".";
-      listEl.appendChild(empty);
-      return;
-    }
-
-    filtered.forEach((m) => {
-      const isSel = (selProvider === m.provider || (selProvider === "Gemini" && m.provider === "Antigravity")) && selModel === m.id;
-      const st = getLiveStatusForGroup(m.provider_group, m.badge);
-      const card = document.createElement("button");
-      card.type = "button";
-      card.className = "fw-ms-card" + (isSel ? " is-selected" : "");
-      card.setAttribute("role", "option");
-      card.setAttribute("aria-selected", String(isSel));
-      card.dataset.msModelId = m.id;
-      card.dataset.msProvider = m.provider;
-      const dotColor = PROV_COLORS[m.provider_group] || PROV_COLORS[m.provider] || "#60a5fa";
-
-      const left = document.createElement("div");
-      left.className = "fw-ms-card-left";
-      const dot = document.createElement("span");
-      dot.className = "fw-ms-dot";
-      dot.style.background = dotColor;
-      const info = document.createElement("div");
-      info.className = "fw-ms-card-info";
-      const nameEl = document.createElement("span");
-      nameEl.className = "fw-ms-card-name";
-      nameEl.textContent = m.label;
-      const subEl = document.createElement("span");
-      subEl.className = "fw-ms-card-sub";
-      subEl.textContent = m.provider_group + " · " + m.id;
-      info.append(nameEl, subEl);
-      left.append(dot, info);
-
-      const right = document.createElement("div");
-      right.className = "fw-ms-card-right";
-      if (m.favorite) {
-        const star = document.createElement("span");
-        star.className = "fw-ms-star";
-        star.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
-        star.setAttribute("aria-label", "Favorite");
-        right.appendChild(star);
-      }
-      const badge = document.createElement("span");
-      badge.className = "fw-ms-badge" + (st.cls ? " " + st.cls : "");
-      badge.textContent = st.text;
-      const chk = document.createElement("span");
-      chk.className = "fw-ms-check";
-      chk.textContent = isSel ? "✓" : "";
-      right.append(badge, chk);
-
-      card.append(left, right);
-      card.addEventListener("click", () => {
-        selProvider = m.provider;
-        selModel = m.id;
-        selEffort = fmtEff(m.default_effort || (m.efforts && m.efforts[0]) || "auto");
-        syncToDom();
-        renderAll();
-      });
-      listEl.appendChild(card);
-    });
-  }
+  const groupOf = m => m.provider_group || m.provider;
+  const groupLabel = group => group === "Gemini" ? "Gemini / Antigravity" : group;
+  const defaults = new Map();
+  let visibleModels = [];
 
   function renderProviders() {
-    if (!provBar) return;
-    const cat = getCatalog();
-    const groups = ["Auto"];
-    cat.forEach((m) => {
-      const g = m.provider_group || m.provider;
-      if (g && !groups.includes(g)) groups.push(g);
+    const previous = provBar.value;
+    const groups = new Set(["Auto", ...catalog.map(groupOf)]);
+    provBar.replaceChildren(new Option("All", ""));
+    for (const group of groups) provBar.add(new Option(groupLabel(group), group));
+    provBar.value = groups.has(previous) ? previous : "";
+  }
+
+  function updateSelection() {
+    for (const card of listEl.querySelectorAll(".fw-ms-card")) {
+      const { msProvider, msModelId } = card.dataset;
+      const selected = msModelId === selModel && (msProvider === selProvider ||
+        (selProvider === "Gemini" && msProvider === "Antigravity"));
+      card.setAttribute("aria-pressed", String(selected));
+      card.parentElement.classList.toggle("is-selected", selected);
+    }
+  }
+
+  function setStar(star, on) {
+    star.setAttribute("aria-pressed", String(on));
+    star.textContent = on ? "★" : "☆";
+  }
+
+  const monograms = new Map([
+    ["Auto", "A"], ["Antigravity", "AG"], ["Codex", "CX"], ["Claude", "CL"],
+    ["Local", "L"], ["Bonsai (Local)", "B"]
+  ]);
+
+  function createRow(model) {
+    const { id, provider, label = id } = model;
+    const key = modelKey(model);
+    const row = document.createElement("div");
+    row.className = "fw-ms-row";
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "fw-ms-card";
+    card.dataset.msModelId = id;
+    card.dataset.msProvider = provider;
+    card.innerHTML = '<span class="fw-ms-radio" aria-hidden="true"></span>' +
+      '<span class="fw-ms-monogram" aria-hidden="true"></span>' +
+      '<span class="fw-ms-info"><span class="fw-ms-name"></span><span class="fw-ms-sub"></span></span>';
+    card.querySelector(".fw-ms-monogram").textContent = window.fwCodexApiProfiles?.has(provider)
+      ? "API" : monograms.get(provider) || provider.slice(0, 2).toUpperCase();
+    const name = card.querySelector(".fw-ms-name");
+    name.textContent = label;
+    if (defaults.get(provider) === id) {
+      const badge = document.createElement("span");
+      badge.className = "fw-ms-default";
+      badge.textContent = "Default";
+      name.append(badge);
+    }
+    const status = getLiveStatusForGroup(groupOf(model), model.badge);
+    card.querySelector(".fw-ms-sub").textContent = model === autoModel ? "Quota-aware routing"
+      : provider + (status.cls ? " · " + status.text : "");
+    card.addEventListener("click", () => {
+      if (model === autoModel || provider !== selProvider || id !== selModel) {
+        selProvider = provider;
+        selModel = id;
+        selEffort = fmtEff(model.default_effort || model.efforts?.[0] || "auto");
+      }
+      renderEfforts();
+      syncToDom();
+      updateSelection();
+      renderSummary();
     });
-    if (!groups.includes(activeFilter)) activeFilter = "Auto";
-    provBar.replaceChildren();
-    groups.forEach((g) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "fw-ms-pill" + (g === activeFilter ? " is-active" : "");
-      btn.setAttribute("role", "tab");
-      btn.setAttribute("data-ms-prov", g);
-      btn.setAttribute("aria-selected", String(g === activeFilter));
-      btn.textContent = g;
-      btn.addEventListener("click", () => {
-        activeFilter = g;
-        renderProviders();
-        renderList();
-      });
-      provBar.appendChild(btn);
+
+    const star = document.createElement("button");
+    star.className = "fw-ms-star";
+    star.type = "button";
+    star.dataset.favoriteKey = key;
+    star.setAttribute("aria-label", "Favorite " + label);
+    star.title = provider;
+    star.addEventListener("click", () => {
+      if (favorites.has(key)) favorites.delete(key);
+      else favorites.add(key);
+      try {
+        localStorage.setItem(ORBIS_FAVORITE_MODELS_KEY, JSON.stringify([...favorites]));
+      } catch (_) { /* Keep working in memory for this session. */ }
+      const inFavorites = star.closest("#fwMsFavorites");
+      renderFavorites();
+      if (inFavorites) listEl.querySelector("#fwMsFavorites summary").focus();
     });
+    row.append(card, star);
+    return row;
+  }
+
+  function createGroup(title) {
+    const section = document.createElement("details");
+    section.open = true;
+    const summary = document.createElement("summary");
+    summary.textContent = title;
+    section.append(summary);
+    listEl.append(section);
+    return section;
+  }
+
+  function note(message) {
+    const el = document.createElement("p");
+    el.className = "fw-ms-note";
+    el.textContent = message;
+    return el;
+  }
+
+  function renderFavorites() {
+    const section = document.getElementById("fwMsFavorites");
+    if (!section) return;
+    const pinned = visibleModels.filter(m => favorites.has(modelKey(m)));
+    section.replaceChildren(section.firstElementChild, ...pinned.map(createRow));
+    if (!pinned.length) section.append(note(favorites.size
+      ? "No favorites match this view." : "Star a model to keep it here."));
+    for (const star of listEl.querySelectorAll(".fw-ms-star")) {
+      setStar(star, favorites.has(star.dataset.favoriteKey));
+    }
+    updateSelection();
+  }
+
+  function renderList() {
+    const filter = provBar.value;
+    const label = document.getElementById("fwMsFilterLabel");
+    label.textContent = provBar.selectedOptions[0].text;
+    provBar.parentElement.classList.toggle("is-active", Boolean(filter));
+    provBar.parentElement.title = "Filter by provider · " + label.textContent;
+    const q = searchEl.value.trim().toLowerCase();
+    listEl.replaceChildren();
+    listEl.scrollTop = 0;
+    visibleModels = [autoModel, ...catalog].filter(m =>
+      (!filter || groupOf(m) === filter) &&
+      (!q || [m.label, m.id, m.provider, groupLabel(groupOf(m))].some(
+        value => String(value || "").toLowerCase().includes(q))));
+    if (!visibleModels.length) {
+      listEl.append(note("No models match your search."));
+      return;
+    }
+    if (visibleModels.includes(autoModel)) listEl.append(createRow(autoModel));
+    createGroup("★ Favorites").id = "fwMsFavorites";
+    const groups = new Map();
+    for (const model of visibleModels) {
+      if (model === autoModel) continue;
+      const group = groupOf(model);
+      if (!groups.has(group)) groups.set(group, createGroup(groupLabel(group)));
+      groups.get(group).append(createRow(model));
+    }
+    renderFavorites();
   }
 
   function renderAll() {
+    catalog = getCatalog();
     renderProviders();
+    // Resolve badges before filtering, using the same defaults as composer dispatch.
+    defaults.clear();
+    for (const m of catalog) {
+      const preferred = window.fwCodexApiProfiles?.get(m.provider)?.defaultModel
+        || window.FW_COMPOSER_DEFAULTS?.[m.provider];
+      const matches = preferred && (m.label === preferred || m.id === preferred);
+      if (!defaults.has(m.provider) || matches || m.is_default) {
+        defaults.set(m.provider, m.id);
+      }
+    }
     renderList();
     renderEfforts();
     renderAccess();
@@ -59839,7 +59859,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       msCloseTimer = null;
     }
     readFromDom();
-    activeFilter = "Auto";
+    provBar.value = "";
     if (searchEl) searchEl.value = "";
     renderAll();
     sheet.classList.remove("is-closing", "is-dragging");
@@ -59900,15 +59920,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   window.fwOpenModelSheet = openModelSheet;
   window.fwCloseModelSheet = closeModelSheet;
   window.__fwRefreshModelSheet = () => {
-    if (sheet.classList.contains("is-open")) renderAll();
+    if (sheet.classList.contains("is-open")) {
+      readFromDom();
+      renderAll();
+    }
   };
 
   // 1:1 finger-following vertical drag on open Auto sheet + swipe-up from bottom composer/Auto bar
   (function wireModelSheetGestures() {
     if (!msPanel) return;
     const msList = document.getElementById("fwMsList");
-    const msHead = msPanel.querySelector(".fw-ms-head");
-    const msHandle = msPanel.querySelector(".fw-ms-handle");
     const COMPOSER_UP_SEL = "#orchCompose, #promptComposer, .orch-compose-card, .orch-floating-bar, #orchTargetBtn, #composerTargetPill, #orbitModelSheetBtn, #orbitAutoPill, .orbit-prompter-controls";
 
     // A. Drag down while open to follow finger 1:1 & dismiss/snap
@@ -59916,8 +59937,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     msPanel.addEventListener("touchstart", (e) => {
       if (!sheet.classList.contains("is-open") || !e.touches || e.touches.length !== 1) return;
       const t = e.target;
-      if (t && t.closest && t.closest(".fw-ms-close")) return;
-      if (t && t.closest && t.closest("input, textarea, select") && !(msHandle && msHandle.contains(t))) return;
+      if (t && t.closest && t.closest(".fw-ms-head, .fw-ms-footer")) return;
       const inList = !!(msList && t && msList.contains(t));
       if (inList && msList.scrollTop > 0) return;
       downTrack = {
@@ -60059,7 +60079,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             msCloseTimer = null;
           }
           readFromDom();
-          activeFilter = "Auto";
+          provBar.value = "";
           if (searchEl) searchEl.value = "";
           renderAll();
           sheet.classList.remove("is-closing");
@@ -60194,28 +60214,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }, true);
 
   closeBtn?.addEventListener("click", closeModelSheet);
-  doneBtn?.addEventListener("click", () => {
-    syncToDom();
-    syncOrchTargetFromSheet();
-    closeModelSheet();
-  });
+  doneBtn?.addEventListener("click", closeModelSheet);
   sheet.addEventListener("click", (e) => {
     if (e.target === sheet) closeModelSheet();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && sheet.classList.contains("is-open")) {
+      e.preventDefault();
       closeModelSheet();
-      document.getElementById("composerTargetPill")?.focus();
     }
   });
   searchEl?.addEventListener("input", renderList);
-  provBar?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-ms-prov]");
-    if (!btn) return;
-    activeFilter = btn.getAttribute("data-ms-prov") || "Auto";
-    renderProviders();
-    renderList();
-  });
+  provBar.addEventListener("change", renderList);
   accessRow?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-ms-access]");
     if (!btn) return;
