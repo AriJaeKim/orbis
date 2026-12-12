@@ -1,0 +1,58 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const source = html.match(/\(function initFleetCoachLoopCard\(\)[\s\S]*?\}\)\(\);/)[0];
+
+function card(fetch) {
+  const elements = {};
+  let poll;
+  const document = {
+    getElementById(id) {
+      return elements[id] ??= {
+        addEventListener(name, fn) { this[name] = fn; },
+        replaceChildren() {}, appendChild() {},
+      };
+    },
+    createElement() { return {}; },
+  };
+  vm.runInNewContext(source, {
+    fetch, document, window: {}, AbortController, clearTimeout,
+    setTimeout(fn) { poll ??= fn; }, fwVisibleInterval() {},
+  });
+  return { elements, poll };
+}
+
+const live = (tick_state, last_outcome) => ({ ok: true, json: async () => ({
+  coach_loop: { enabled: true, closed_loop: true, tick_state, last_outcome,
+    active_count: 0, approved_count: 0, pending_l2_count: 0 },
+}) });
+
+test("off, stale and legacy configuration never advertise automatic activity", async () => {
+  for (const [state, outcome, badge] of [
+    ["active", "off", "TICKER OFF"], ["stale", "success", "STALE"],
+    [undefined, "success", "IDLE"], ["manual", "success", "MANUAL REFRESH"],
+  ]) {
+    const { elements, poll } = card(async () => live(state, outcome));
+    await poll();
+    assert.equal(elements.fwCoachModeTag.textContent, badge);
+    assert.doesNotMatch(elements.fwCoachSummary.textContent, /\bactive\b/i);
+  }
+});
+
+test("manual tick posts no lesson decision and refreshes without the live cache", async () => {
+  const calls = [];
+  const { elements } = card(async (path, opts) => {
+    calls.push(path);
+    if (opts.method === "POST") {
+      assert.equal(opts.body, "{}");
+      return { ok: true, json: async () => ({ outcome: "success", pending_l2_count: 0 }) };
+    }
+    return live("manual", "success");
+  });
+  await elements.fwCoachRunTick.click();
+  assert.deepEqual(calls, ["/api/coach/tick", "/api/live?refresh=1"]);
+  assert.equal(elements.fwCoachRunTick.disabled, false);
+  assert.match(elements.fwCoachTickResult.textContent, /Refreshed/);
+  assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
+});
