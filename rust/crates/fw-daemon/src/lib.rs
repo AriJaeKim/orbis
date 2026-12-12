@@ -59,6 +59,7 @@ pub mod pr_watch;
 pub mod queued_run_order;
 pub mod preview_routes;
 pub mod provider_eval;
+mod custom_harnesses;
 pub mod provider_ingest;
 mod rag_collections;
 pub mod rag_sqlite;

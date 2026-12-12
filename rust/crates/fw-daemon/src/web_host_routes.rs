@@ -327,7 +327,7 @@ pub const MAX_CLI_HISTORY_MESSAGE_CHARS: usize = 4_000;
 /// Windows `CreateProcessW`'s 32 KiB command-line limit.
 const MAX_CLI_ARGV_PROMPT_BYTES: usize = 28 * 1024;
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Maximum length of a `thread_id` accepted by `GET /api/thread-output`.
 pub const MAX_THREAD_ID_LEN: usize = 128;
 /// Maximum number of messages returned by `GET /api/thread-output`.
@@ -5257,6 +5257,8 @@ pub struct WebHostConfig {
     pub prompt_executor: Option<Arc<dyn PromptExecutor>>,
     pub thread_output_reader: Option<Arc<dyn ThreadOutputReader>>,
     pub prompt_history_path: Option<PathBuf>,
+    /// Set only on a request authenticated with the private bearer.
+    pub(crate) harness_dir: Option<PathBuf>,
     pub prompt_trace_store: Arc<PromptTraceStore>,
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
@@ -5489,6 +5491,7 @@ impl WebHostConfig {
             prompt_executor: None,
             thread_output_reader: None,
             prompt_history_path: None,
+            harness_dir: None,
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
@@ -8868,7 +8871,15 @@ fn respond_api_prompt_inner(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
 
-    let executor_opt = config.and_then(|cfg| cfg.prompt_executor.as_deref());
+    // Explicit targets only. Never add local commands to Auto or schedule candidates.
+    let harness = match crate::custom_harnesses::lookup(
+        config.and_then(|cfg| cfg.harness_dir.as_deref()), raw_provider.as_deref(),
+    ) {
+        Ok(harness) => harness,
+        Err(response) => return response,
+    };
+    let executor_opt = harness.as_ref().map(|h| h as &dyn PromptExecutor)
+        .or_else(|| config.and_then(|cfg| cfg.prompt_executor.as_deref()));
     let local_auto_fallback = executor_opt.is_some_and(PromptExecutor::supports_local_auto_fallback);
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
     let has_image = req.attachments.iter().any(is_image_attachment);
@@ -9069,7 +9080,7 @@ fn respond_api_prompt_inner(
             let id = config
                 .and_then(|cfg| cfg.t3_quota.codex_api_id(explicit))
                 .unwrap_or(explicit);
-            if !valid_provider_name(id) {
+            if harness.is_none() && !valid_provider_name(id) {
                 return error(400, "invalid_provider");
             }
             (id.to_owned(), requested_model.clone())

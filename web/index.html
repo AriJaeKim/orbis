@@ -18511,6 +18511,33 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="tag ok mono" id="settingsProvidersCountTag">8/8 built-in</span>
             </div>
             <div class="setting-desc">Toggle built-in providers or add custom providers &amp; models. Synced live to Composer &amp; Orbis Prompter (Auto stays first).</div>
+            <section id="customHarnessPanel" style="display:grid;gap:10px;margin:16px 0">
+              <div class="setting-row">
+                <div class="setting-group-label">Custom Harnesses</div>
+                <button type="button" class="mini-btn is-accent" id="harnessAdd" disabled>+ Add Harness</button>
+              </div>
+              <div class="setting-desc">Only add commands you trust. They run locally with your permissions. Arguments are saved in plain text. Keep secrets out of them.</div>
+              <div class="setting-row">
+                <input id="harnessBearer" type="password" autocomplete="off" aria-label="Private daemon bearer" placeholder="Private daemon bearer">
+                <button class="mini-btn" type="button" id="harnessConnect">Connect for this tab</button>
+              </div>
+              <div id="harnessStatus" class="setting-desc" role="status"></div>
+              <div id="harnessList"></div>
+              <form id="harnessForm" hidden>
+                <div style="display:grid;gap:8px">
+                  <label>ID <input name="slug" required placeholder="my-aider" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64"></label>
+                  <label>Display name <input name="titleText" required></label>
+                  <label>Executable <input name="program" required placeholder="PATH name or absolute path"></label>
+                  <label>Arguments, one per line <textarea name="argv" rows="4" placeholder="--model&#10;{model}"></textarea></label>
+                  <label>Default model <input name="modelId" placeholder="Optional"></label>
+                  <label>Prompt delivery <select name="delivery"><option value="stdin">Standard input</option><option value="arg">Argument (include {prompt} once, visible to other processes)</option></select></label>
+                  <label><input name="active" type="checkbox" checked> Enabled</label>
+                  <label><input name="tools" type="checkbox"> Supports tools</label>
+                  <div><button class="mini-btn is-accent" type="submit">Save Harness</button>
+                  <button class="mini-btn" type="button" id="harnessCancel">Cancel</button></div>
+                </div>
+              </form>
+            </section>
             <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
             <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Custom providers"></div>
             <form class="custom-prov-form" id="settingsAddCustomProviderForm" novalidate>
@@ -21365,6 +21392,114 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   // Only explicit picks may spend API credit. Never infer API billing from a GPT model id.
+  const harnessTargets = new Map();
+  window.fwHarnessTargets = harnessTargets;
+  let harnessBearer = "";
+  function harnessHeaders() {
+    return { "Content-Type": "application/json", Authorization: "Bearer " + harnessBearer };
+  }
+  function setupHarnesses() {
+    const form = $("harnessForm");
+    if (!form) return;
+    const fields = form.elements;
+    const status = $("harnessStatus");
+    const list = $("harnessList");
+    const add = $("harnessAdd");
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+      $("harnessBearer").disabled = $("harnessConnect").disabled = true;
+      status.textContent = "Open Orbis on loopback to manage local commands.";
+      return;
+    }
+    function edit(h) {
+      fields.slug.readOnly = !!h;
+      fields.slug.value = h?.id || "";
+      fields.titleText.value = h?.name || "";
+      fields.program.value = h?.command || "";
+      fields.argv.value = (h?.args || []).join("\n");
+      fields.delivery.value = h?.prompt_mode || "stdin";
+      fields.modelId.value = h?.default_model || "";
+      fields.active.checked = h?.enabled ?? true;
+      fields.tools.checked = !!h?.supports_tools;
+      form.hidden = false;
+      (h ? fields.titleText : fields.slug).focus();
+    }
+    let registered = new Set();
+    function render(rows) {
+      registered = new Set(rows.map(row => row.harness.id));
+      harnessTargets.clear();
+      list.replaceChildren();
+      for (const {harness: h, installed} of rows) {
+        const key = "harness:" + h.id;
+        if (h.enabled) harnessTargets.set(key, h.default_model || "Default");
+        const row = document.createElement("div");
+        row.className = "setting-row";
+        row.style.flexWrap = "wrap";
+        const label = document.createElement("span");
+        label.textContent = h.name + " (" + h.id + ") " + (installed ? "Installed" : "Not found");
+        row.append(label);
+        function button(text, action) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "mini-btn";
+          b.textContent = text;
+          b.onclick = action;
+          row.append(b);
+        }
+        button("Edit", () => edit(h));
+        button(h.enabled ? "Disable" : "Enable", () => request("POST", {...h, enabled: !h.enabled}));
+        button("Test", () => request("GET", null, h.id));
+        button("Delete", () => {
+          if (confirm("Delete harness " + h.id + "?")) request("DELETE", null, h.id);
+        });
+        list.append(row);
+      }
+      syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, {skipSave:true});
+      window.__fwRefreshModelSheet?.();
+    }
+    async function request(method, value, id) {
+      const panel = $("customHarnessPanel");
+      panel.inert = true;
+      try {
+        const suffix = method === "DELETE" ? "?id=" + encodeURIComponent(id) : "";
+        const res = await fetch("/v1/harnesses" + suffix, {
+          method, headers: harnessHeaders(), cache: "no-store", redirect: "error",
+          body: value ? JSON.stringify(value) : undefined
+        });
+        if (!res.ok) throw new Error(res.status === 401 ? "Check your private daemon bearer." : "Harness request failed (" + res.status + "). Check the ID, executable and arguments.");
+        const {harnesses} = await res.json();
+        render(harnesses);
+        add.disabled = false;
+        if (method !== "GET") form.hidden = true;
+        status.textContent = method === "GET" && id
+          ? id + (harnesses.find(row => row.harness.id === id)?.installed ? " found." : " not found.")
+          : "Connected. Test checks executable presence only.";
+      } catch (e) { status.textContent = e.message; }
+      finally { panel.inert = false; }
+    }
+    $("harnessConnect").onclick = () => {
+      harnessBearer = $("harnessBearer").value.trim();
+      $("harnessBearer").value = "";
+      add.disabled = true;
+      form.hidden = true;
+      render([]);
+      request("GET");
+    };
+    add.onclick = () => edit(null);
+    $("harnessCancel").onclick = () => { form.hidden = true; };
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (!fields.slug.readOnly && registered.has(fields.slug.value)) {
+        status.textContent = "ID already exists. Use Edit to change that harness.";
+        return;
+      }
+      request("POST", {
+        id: fields.slug.value, name: fields.titleText.value.trim(), command: fields.program.value.trim(),
+        args: fields.argv.value ? fields.argv.value.split("\n") : [], prompt_mode: fields.delivery.value,
+        default_model: fields.modelId.value.trim() || null, enabled: fields.active.checked, supports_tools: fields.tools.checked
+      });
+    };
+  }
+
   const apiProfiles = new Map();
   window.fwCodexApiProfiles = apiProfiles;
   window.fwSetCodexApiProfiles = (profiles) => {
@@ -21386,7 +21521,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     BUILTIN_COMPOSER_PROVIDERS.forEach((p) => {
       if (p !== "Codex API Key" && (!enabledMap || enabledMap[p] !== false)) list.push(p);
     });
-    list.push(...apiProfiles.keys());
+    list.push(...apiProfiles.keys(), ...harnessTargets.keys());
     if (typeof state !== "undefined" && state && Array.isArray(state.customProviders)) {
       state.customProviders.forEach((cp) => {
         if (cp && typeof cp.name === "string" && cp.name && !list.includes(cp.name)) {
@@ -21398,6 +21533,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function getModelsForProvider(prov) {
+    if (harnessTargets.has(prov)) return [harnessTargets.get(prov)];
     if (apiProfiles.has(prov)) return apiProfiles.get(prov).models;
     if (MODEL_CATALOG[prov]) return MODEL_CATALOG[prov];
     const custom = getCustomProviderByName(prov);
@@ -21459,7 +21595,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const active = getActiveComposerProviders();
     for (let i = 0; i < active.length; i++) {
       const prov = active[i];
-      if (prov === "Auto" || apiProfiles.has(prov)) continue;
+      if (prov === "Auto" || harnessTargets.has(prov) || apiProfiles.has(prov)) continue;
       const list = getModelsForProvider(prov);
       if (list.includes(modelId) && modelId !== "Auto" && modelId !== "Default") return prov;
     }
@@ -22600,6 +22736,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
      HELPERS & TOAST
      ────────────────────────────────────────────────────────── */
   const $ = (id) => document.getElementById(id);
+  setupHarnesses();
   let toastTimer = null;
 
   function showToast(msg) {
@@ -35577,6 +35714,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           provider: (() => {
             if (sel.provider === "Auto") return "auto";
             const rawProv = sel.routed ? sel.resolvedFamily : sel.provider;
+            if (harnessTargets.has(rawProv)) return rawProv;
             const api = apiProfiles.get(rawProv);
             if (api) return api.id;
             const low = String(rawProv || "").toLowerCase();
@@ -35598,6 +35736,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           })(),
           // resolved_model may be a display label ("Claude Sonnet 5.5"); only send model ids.
           resolved_model: (() => {
+            if (harnessTargets.has(sel.provider)) return "";
             if (apiProfiles.has(sel.provider) && sel.model === "Auto") return "";
             const s = String(sel.resolvedModel || "").trim();
             return /\s/.test(s) ? "" : s;
@@ -35663,7 +35802,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let resp = await fetch("/api/prompt", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: harnessTargets.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
         signal: ac.signal,
         body: promptBody,
       });
@@ -35672,7 +35811,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         resp = await fetch("/api/prompt", {
           method: "POST",
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
+          headers: harnessTargets.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
           signal: ac.signal,
           body: promptBody,
         });
@@ -59616,6 +59755,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function getCatalog() {
     const base = (window.FW_T3_MODEL_CATALOG || []).filter((m) =>
       !/^(codex api key|codex_api|codex_2)/i.test(m.provider || ""));
+    for (const [provider, id] of window.fwHarnessTargets || []) {
+      base.push({id, label:id, provider, provider_group:provider, efforts:["auto"], badge:"CLI"});
+    }
     for (const [name, profile] of window.fwCodexApiProfiles || []) {
       for (const id of profile.models) {
         if (id === "Auto") continue;
