@@ -14,6 +14,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cmp::Ordering,
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
@@ -520,25 +521,86 @@ fn upsert(
 }
 
 #[derive(Serialize)]
-struct Hit {
-    key: Key,
+struct Hit<'a> {
+    key: &'a Key,
     digest: String,
     score: f32,
 }
 
-fn search(
+/// Bounded best-first accumulator shared by every batch of every shard. It never holds more
+/// than `limit` hits, and a candidate that cannot enter the list costs no allocation.
+/// Ranking: score descending, then collection key, then digest ascending.
+struct TopK<'a> {
+    limit: usize,
+    hits: Vec<Hit<'a>>,
+}
+
+impl<'a> TopK<'a> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            hits: Vec::with_capacity(limit),
+        }
+    }
+
+    /// `Less` when the candidate ranks strictly ahead of `held`, `Greater` when behind it.
+    fn rank(held: &Hit<'_>, key: &Key, digest: &str, score: f32) -> Ordering {
+        held.score
+            .total_cmp(&score)
+            .then_with(|| key.cmp(held.key))
+            .then_with(|| digest.cmp(held.digest.as_str()))
+    }
+
+    fn offer(&mut self, key: &'a Key, digest: &str, score: f32) {
+        let full = self.hits.len() == self.limit;
+        if full
+            && self
+                .hits
+                .last()
+                .is_none_or(|worst| Self::rank(worst, key, digest, score) != Ordering::Less)
+        {
+            return;
+        }
+        // Equal candidates queue behind the ones already held, as a stable sort would.
+        let position = self
+            .hits
+            .partition_point(|held| Self::rank(held, key, digest, score) != Ordering::Less);
+        // A full list recycles the evicted hit's digest buffer.
+        let mut owned = match full.then(|| self.hits.pop()).flatten() {
+            Some(evicted) => evicted.digest,
+            None => String::new(),
+        };
+        owned.clear();
+        owned.push_str(digest);
+        self.hits.insert(
+            position,
+            Hit {
+                key,
+                digest: owned,
+                score,
+            },
+        );
+    }
+}
+
+fn search<'a>(
     root: &Path,
-    entries: &[Entry],
+    entries: &'a [Entry],
     scope: &str,
     vector: &[f32],
     top_k: usize,
-) -> Result<Vec<Hit>> {
+) -> Result<Vec<Hit<'a>>> {
     if !valid_key(scope) || !(1..=MAX_QUERY_TOP_K).contains(&top_k) {
         return Err("invalid_query");
     }
     let query = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let mut best = Vec::new();
+    let mut best = TopK::new(top_k);
+    // Scratch buffers live for the whole search; every batch clears and refills them.
+    let mut index = QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
+    let mut digests = String::new();
+    let mut digest_ends: Vec<usize> = Vec::with_capacity(SEARCH_BATCH);
+    let mut floats: Vec<f32> = Vec::new();
     for entry in entries.iter().filter(|e| e.enabled) {
         for path in entry.key.parts(root)? {
             if Instant::now() >= deadline {
@@ -566,10 +628,10 @@ fn search(
                 .query(params![MAX_KEY_BYTES as i64, width as i64, scope])
                 .map_err(|_| UNAVAILABLE)?;
             loop {
-                let mut index =
-                    QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
-                let mut ids = Vec::new();
-                while ids.len() < SEARCH_BATCH {
+                index.clear();
+                digests.clear();
+                digest_ends.clear();
+                while digest_ends.len() < SEARCH_BATCH {
                     let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? else {
                         break;
                     };
@@ -594,41 +656,31 @@ fn search(
                             .push_encoded(bytes, row.get(2).map_err(|_| "invalid_index")?)
                             .map_err(|_| "invalid_index")?;
                     } else {
-                        let values: Vec<_> = bytes
-                            .as_chunks::<{ size_of::<f32>() }>()
-                            .0
-                            .iter()
-                            .map(|&b| f32::from_ne_bytes(b))
-                            .collect();
-                        index.push(&values).map_err(|_| "invalid_index")?;
+                        floats.clear();
+                        floats.extend(
+                            bytes
+                                .as_chunks::<{ size_of::<f32>() }>()
+                                .0
+                                .iter()
+                                .map(|&b| f32::from_ne_bytes(b)),
+                        );
+                        index.push(&floats).map_err(|_| "invalid_index")?;
                     }
-                    ids.push(digest.to_owned());
+                    digests.push_str(digest);
+                    digest_ends.push(digests.len());
                 }
-                best.extend(
-                    index
-                        .search(&query, top_k)
-                        .map_err(|_| UNAVAILABLE)?
-                        .into_iter()
-                        .map(|hit| Hit {
-                            key: entry.key.clone(),
-                            digest: ids[hit.row].clone(),
-                            score: hit.score,
-                        }),
-                );
-                best.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.key.cmp(&b.key))
-                        .then_with(|| a.digest.cmp(&b.digest))
-                });
-                best.truncate(top_k);
-                if ids.len() < SEARCH_BATCH {
+                for hit in index.search(&query, top_k).map_err(|_| UNAVAILABLE)? {
+                    let end = digest_ends[hit.row];
+                    let start = hit.row.checked_sub(1).map_or(0, |prev| digest_ends[prev]);
+                    best.offer(&entry.key, &digests[start..end], hit.score);
+                }
+                if digest_ends.len() < SEARCH_BATCH {
                     break;
                 }
             }
         }
     }
-    Ok(best)
+    Ok(best.hits)
 }
 
 /// One compact-shard match, still keyed by the chunk digest the indexer wrote.
@@ -1201,5 +1253,239 @@ mod tests {
             assert!(run(&root,json!({"action":"upsert","key":{"domain":domain},"scope":"model","digest":"new","vector":[1,0]}),false).is_err());
             assert_eq!(fs::read(path).unwrap(), before);
         }
+    }
+
+    /// Exhaustive single-pass ranking over every row, in `(key, digest)` order so the index's
+    /// lower-row-first tie rule equals the production tie-break.
+    fn reference_top_k(
+        rows: &mut [(Key, String, Vec<f32>)],
+        query: &[f32],
+        top_k: usize,
+    ) -> Vec<(String, f32)> {
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut index = QuantizedIndex::new(query.len()).unwrap();
+        for (_, _, vector) in rows.iter() {
+            index.push(vector).unwrap();
+        }
+        let query = QuantizedVector::quantize(query).unwrap();
+        index
+            .search(&query, top_k)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (rows[hit.row].1.clone(), hit.score))
+            .collect()
+    }
+
+    fn shard_hits(
+        root: &Path,
+        project: Option<&str>,
+        cross_project: bool,
+        query: &[f32],
+        top_k: usize,
+    ) -> Vec<(String, f32)> {
+        search_sharded(root, project, cross_project, "model", query, top_k)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.digest, hit.score))
+            .collect()
+    }
+
+    fn test_key(project: Option<&str>, domain: &str) -> Key {
+        serde_json::from_value(json!({"project_id":project,"domain":domain})).unwrap()
+    }
+
+    const TIE_FIXTURE_ROWS_PER_KEY: usize = 12;
+    // Small enough that every key spreads over several physical partitions.
+    const TIE_FIXTURE_PARTITION_CAP: usize = 3;
+    // Large enough that fixture shards never split into extra partitions.
+    const UNSPLIT_PARTITION_CAP: usize = 50;
+
+    #[test]
+    fn multi_shard_top_k_matches_exhaustive_ranking_with_cross_shard_ties() {
+        let root = temp_root("shard-top-k");
+        let tie_vectors: [[f32; 2]; 5] = [[1., 0.], [2., 0.], [1., 1.], [0., 1.], [-1., 0.]];
+        let mut rows: Vec<(Key, String, Vec<f32>)> = Vec::new();
+        let populated = [
+            test_key(None, "symbols"),
+            test_key(Some("orbis"), "symbols"),
+            test_key(Some("orbis"), "docs"),
+            test_key(Some("alpha"), "symbols"),
+        ];
+        for key in &populated {
+            for n in 0..TIE_FIXTURE_ROWS_PER_KEY {
+                let digest = format!("d{n:02}");
+                let vector = tie_vectors[n % tie_vectors.len()];
+                upsert(
+                    &root,
+                    key,
+                    "model",
+                    &digest,
+                    Some("org/demo"),
+                    &vector,
+                    TIE_FIXTURE_PARTITION_CAP,
+                )
+                .unwrap();
+                rows.push((key.clone(), digest, vector.to_vec()));
+            }
+        }
+        // Equal scores in different shards: the lower key wins even with the larger digest.
+        for (key, digest) in [
+            (test_key(None, "symbols"), "zz-global"),
+            (test_key(Some("orbis"), "symbols"), "aa-orbis"),
+        ] {
+            upsert(
+                &root,
+                &key,
+                "model",
+                digest,
+                Some("org/demo"),
+                &[1., 0.],
+                UNSPLIT_PARTITION_CAP,
+            )
+            .unwrap();
+            rows.push((key, digest.to_owned(), vec![1., 0.]));
+        }
+        // A shard holding rows for another scope only, and shards with no file at all
+        // (orbis threads, lessons), contribute nothing.
+        upsert(
+            &root,
+            &test_key(Some("orbis"), "threads"),
+            "other-scope",
+            "stranger",
+            Some("org/demo"),
+            &[1., 0.],
+            UNSPLIT_PARTITION_CAP,
+        )
+        .unwrap();
+        let query = [1., 0.];
+        for top_k in [
+            1,
+            2,
+            TIE_FIXTURE_ROWS_PER_KEY,
+            MAX_QUERY_TOP_K,
+            MAX_QUERY_TOP_K.min(rows.len()),
+        ] {
+            let all = reference_top_k(&mut rows.clone(), &query, top_k);
+            assert_eq!(shard_hits(&root, None, true, &query, top_k), all);
+            let mut orbis: Vec<_> = rows
+                .iter()
+                .filter(|r| r.0.project_id.as_deref() == Some("orbis"))
+                .cloned()
+                .collect();
+            let want = reference_top_k(&mut orbis, &query, top_k);
+            assert_eq!(shard_hits(&root, Some("orbis"), false, &query, top_k), want);
+        }
+        let ranked = shard_hits(&root, None, true, &query, MAX_QUERY_TOP_K);
+        let position = |digest: &str| ranked.iter().position(|hit| hit.0 == digest).unwrap();
+        assert_eq!(
+            ranked[position("zz-global")].1,
+            ranked[position("aa-orbis")].1
+        );
+        assert!(position("zz-global") < position("aa-orbis"));
+        // Fewer matches than top_k returns them all and never pads.
+        let narrow = shard_hits(&root, Some("orbis"), false, &[-1., 0.], MAX_QUERY_TOP_K);
+        assert!(narrow.len() < MAX_QUERY_TOP_K);
+        assert_eq!(narrow.len(), 2 * TIE_FIXTURE_ROWS_PER_KEY + 1);
+        // An all-empty selection still reports no shards instead of an empty list.
+        assert_eq!(
+            search_sharded(&root, Some("missing"), false, "model", &query, 3).err(),
+            Some(ShardSearchError::NoShards)
+        );
+    }
+
+    const LATENCY_DIMENSIONS: usize = 384;
+    const LATENCY_SHARDS: usize = 4;
+    // Two full batches plus a partial third batch per shard.
+    const LATENCY_ROWS_PER_SHARD: usize = 2 * SEARCH_BATCH + 421;
+    const LATENCY_RUNS: usize = 15;
+    const LATENCY_CODE_SPAN: u64 = 255;
+    const LATENCY_CODE_OFFSET: i64 = 127;
+    const LATENCY_STEP_SCALE: f32 = 0.01;
+
+    #[test]
+    fn multi_shard_latency_fixture_matches_exhaustive_ranking() {
+        let root = temp_root("shard-latency");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_code = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Stays inside -127..=127: -128 is not a valid persisted code.
+            ((state % LATENCY_CODE_SPAN) as i64 - LATENCY_CODE_OFFSET) as i8
+        };
+        // (key, digest, codes, step) for every stored row, seed rows included.
+        let mut stored: Vec<(Key, String, Vec<i8>, f32)> = Vec::new();
+        let seed = QuantizedVector::quantize(&[1.; LATENCY_DIMENSIONS]).unwrap();
+        for domain in ["symbols", "docs", "threads", "lessons"]
+            .into_iter()
+            .take(LATENCY_SHARDS)
+        {
+            let key = test_key(Some("orbis"), domain);
+            // The production upsert creates the shard schema and its first row.
+            upsert(
+                &root,
+                &key,
+                "model",
+                "seed",
+                Some("org/demo"),
+                &[1.; LATENCY_DIMENSIONS],
+                UNSPLIT_PARTITION_CAP,
+            )
+            .unwrap();
+            stored.push((
+                key.clone(),
+                "seed".into(),
+                seed.codes().to_vec(),
+                seed.scale(),
+            ));
+            let mut conn = Connection::open(key.path(&root).unwrap()).unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare("INSERT INTO vectors(scope,digest,vec,scale) VALUES('model',?,?,?)")
+                    .unwrap();
+                for n in 0..LATENCY_ROWS_PER_SHARD {
+                    let codes: Vec<i8> = (0..LATENCY_DIMENSIONS).map(|_| next_code()).collect();
+                    let digest = format!("r{n:06}");
+                    let bytes: Vec<u8> = codes.iter().map(|&c| c as u8).collect();
+                    insert
+                        .execute(params![digest, bytes, LATENCY_STEP_SCALE])
+                        .unwrap();
+                    stored.push((key.clone(), digest, codes, LATENCY_STEP_SCALE));
+                }
+            }
+            tx.commit().unwrap();
+        }
+        // The exhaustive reference ranks in the production (key, digest) order.
+        stored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut exhaustive = QuantizedIndex::new(LATENCY_DIMENSIONS).unwrap();
+        for (_, _, codes, step) in &stored {
+            let bytes: Vec<u8> = codes.iter().map(|&c| c as u8).collect();
+            exhaustive.push_encoded(&bytes, *step).unwrap();
+        }
+        let query: Vec<f32> = (0..LATENCY_DIMENSIONS)
+            .map(|i| ((i * 7 % 13) as f32) - 6.)
+            .collect();
+        let want: Vec<(String, f32)> = exhaustive
+            .search(&QuantizedVector::quantize(&query).unwrap(), MAX_QUERY_TOP_K)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (stored[hit.row].1.clone(), hit.score))
+            .collect();
+        let mut timings = Vec::with_capacity(LATENCY_RUNS);
+        for _ in 0..LATENCY_RUNS {
+            let started = Instant::now();
+            let got = shard_hits(&root, Some("orbis"), false, &query, MAX_QUERY_TOP_K);
+            timings.push(started.elapsed());
+            assert_eq!(got, want);
+        }
+        timings.sort();
+        eprintln!(
+            "search_sharded latency, {LATENCY_SHARDS} shards x {} rows x {LATENCY_DIMENSIONS} dims, top_k {MAX_QUERY_TOP_K}: min {:?}, median {:?}, max {:?}",
+            LATENCY_ROWS_PER_SHARD + 1,
+            timings[0],
+            timings[LATENCY_RUNS / 2],
+            timings[LATENCY_RUNS - 1],
+        );
     }
 }

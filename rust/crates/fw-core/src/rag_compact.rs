@@ -384,6 +384,12 @@ impl QuantizedIndex {
         self.scales.is_empty()
     }
 
+    /// Drops every row but keeps the allocated capacity, so a batched scan can reuse one buffer.
+    pub fn clear(&mut self) {
+        self.scales.clear();
+        self.codes.clear();
+    }
+
     /// Quantizes and appends one vector, returning its row. The index is unchanged on error.
     pub fn push(&mut self, values: &[f32]) -> Result<usize, RagCompactError> {
         if values.len() != self.dimensions {
@@ -1076,6 +1082,21 @@ mod tests {
             correlation >= MIN_COSINE_AGREEMENT,
             "correlation {correlation}"
         );
+    }
+
+    #[test]
+    fn clear_empties_rows_keeps_dimensions_and_allows_reuse() {
+        let mut index = QuantizedIndex::new(2).unwrap();
+        index.push(&[1.0, 0.0]).unwrap();
+        index.push(&[0.0, 1.0]).unwrap();
+        index.clear();
+        assert!(index.is_empty());
+        assert_eq!(index.dimensions(), 2);
+        assert_eq!(index.push(&[0.0, 1.0]).unwrap(), 0);
+        let query = QuantizedVector::quantize(&[0.0, 1.0]).unwrap();
+        let hits = index.search(&query, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].row, 0);
     }
 
     #[test]
