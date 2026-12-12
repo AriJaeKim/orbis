@@ -11826,8 +11826,21 @@
   .dfh-panel {
     display: block;
   }
-  [data-mode="default"] .dfh-panel {
-    display: none !important;
+  #dfhT3 {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  #dfhT3 .dfh-col-head { flex-wrap: wrap; }
+  #dfhT3 ul { margin: 6px 0 0; padding: 0; list-style: none; max-height: 12rem; overflow: auto; }
+  #dfhT3 li + li { margin-top: 5px; }
+  #t3Refresh { min-height: 44px; min-width: 44px; }
+  @media (max-width: 780px) {
+    #dfhT3 { grid-template-columns: minmax(0, 1fr); }
   }
   .dfh-grid {
     display: grid;
@@ -16663,10 +16676,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     <!-- ═══ TAB 4: MONITOR (Usage, Devices, Queues & Live Telemetry) ═══ -->
     <section class="tab-panel" id="tab-monitor" aria-label="Monitor">
-      <div class="simple-status-card">
-        <b>T3 Code</b> <span id="t3Bridge" role="status">Checking bridge...</span>
-        <button type="button" class="mini-btn" id="t3Refresh">Refresh</button>
-      </div>
       <!-- SIMPLE MONITOR -->
       <div class="simple-only simple-shell">
         <!-- (a) 1-sentence plain-English status -->
@@ -16732,6 +16741,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="live-empty-note">Loading live open PRs…</div>
               </div>
             </div>
+            <section class="dfh-col" id="dfhT3" aria-label="T3 Code">
+              <div>
+                <div class="dfh-col-head">
+                  <span>T3 Code</span>
+                  <button type="button" class="mini-btn" id="t3Refresh" aria-label="Refresh T3 Code">Refresh</button>
+                </div>
+                <span id="t3Bridge" role="status">Checking bridge...</span>
+              </div>
+              <div>
+                <b>Active threads &amp; subagents</b>
+                <ul id="t3Activity"></ul>
+              </div>
+              <div>
+                <b>Projects</b>
+                <ul id="t3ProjectList"></ul>
+              </div>
+            </section>
           </div>
         </div>
 
@@ -67959,18 +67985,49 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!response.ok) throw new Error(data.error?.code || data.error || "T3 unavailable");
     return data;
   }
+  function t3List(id, labels, empty) {
+    document.getElementById(id).replaceChildren(...(labels.length ? labels : [empty]).map(label => {
+      const item = document.createElement("li");
+      item.textContent = label;
+      return item;
+    }));
+  }
+  let t3Pending;
   async function t3Monitor() {
-    try {
-      const data = await t3Request(T3_ROOT);
-      const bridge = data.bridge;
-      t3Status.textContent = [
-        bridge?.up ? "Online" : bridge ? "Offline" : "Unknown",
-        "Port " + (bridge?.port ?? "?"), (bridge?.latency_ms ?? "?") + " ms",
-        (data.t3_projects?.length ?? "?") + " projects", (data.t3_leases?.length ?? "?") + " leases",
-        (data.thread_count ?? "?") + " threads"
-      ].join(" | ");
-      return data;
-    } catch (_) { t3Status.textContent = "Status unavailable"; }
+    if (t3Pending) return t3Pending;
+    t3Pending = Promise.all([
+      t3Request(T3_ROOT).catch(() => null),
+      t3Request(T3_THREADS + "?offset=0").catch(() => null)
+    ]).then(([data, page]) => {
+      const bridge = data?.bridge;
+      const state = bridge?.up === true ? "Online" : bridge?.up === false ? "Offline" : "Unknown";
+      t3Status.textContent = ["Bridge " + state, bridge?.port != null && "Port " + bridge.port,
+        bridge?.latency_ms != null && bridge.latency_ms + " ms"].filter(Boolean).join(" · ");
+      const projects = data?.t3_projects;
+      t3List("t3ProjectList", Array.isArray(projects) ? projects.map(p => p?.title || p?.id || "Unknown") : ["Unknown"], "No projects");
+
+      // Open runs cover all pages. Recent threads supply titles and live subagent counts.
+      const leases = data?.t3_leases;
+      const active = new Set(Array.isArray(leases) ? leases.map(l => l?.thread_id).filter(Boolean) : []);
+      const rows = [];
+      if (Array.isArray(page?.threads)) {
+        for (const thread of page.threads) {
+          if (!thread?.id) continue;
+          const count = thread.subagents_count;
+          const running = active.delete(thread.id) || ["running", "active"].includes(thread.status);
+          if (!running && !(count > 0)) continue;
+          rows.push([thread.title || thread.id, thread.project, running && "Active",
+            (Number.isInteger(count) && count >= 0 ? count : "?") + (count === 1 ? " subagent" : " subagents")
+          ].filter(Boolean).join(" · "));
+        }
+      }
+      for (const id of active) rows.push(id + " · Open run · ? subagents");
+      if (!Array.isArray(leases)) rows.push("Open runs unknown");
+      if (!Array.isArray(page?.threads)) rows.push("Thread details and subagents unknown");
+      else if (page.next_offset != null) rows.push("Subagent counts cover recent threads only");
+      t3List("t3Activity", rows, "No active threads or subagents");
+    }).finally(() => { t3Pending = null; });
+    return t3Pending;
   }
   document.getElementById("t3Refresh").onclick = t3Monitor;
   t3Monitor();
@@ -68086,7 +68143,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     log.textContent = "Send the portable conversation history for " + (titleEl.textContent || source) + " to this T3 project.";
-    const status = await t3Monitor();
+    const status = await t3Request(T3_ROOT).catch(() => null);
     if (!status?.t3_projects?.length) { note.textContent = "No available T3 projects"; return; }
     for (const project of status.t3_projects) field.add(new Option(project.title + " / " + project.root, project.id));
     send.disabled = false;
