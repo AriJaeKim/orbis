@@ -1,6 +1,6 @@
 //! `fleet-watch pace [--json] [--skill-dir DIR] [--now ISO]`
 //!
-//! Pure advisory pacing calculation over `<skill-dir>/daemon/balance_input.json`.
+//! Pure advisory pacing calculation over daemon balance input, falling back to saved live meters only when absent.
 //! Implements `usage_pacing_policy.pacing` + `usage_balance_reminder.pace_reading`
 //! with strictly commercial-neutral provider labels and fail-closed validation.
 
@@ -13,7 +13,10 @@ use serde_json::{json, Map, Value};
 
 use crate::json_strict::{self, finite_f64};
 use crate::path_safety::{self, ReadErrorKind};
-use crate::status::neutral_provider_display_name;
+use crate::status::{self, neutral_provider_display_name};
+
+const FIVE_HOUR_MIN: f64 = 300.0;
+const WEEK_MIN: f64 = 10_080.0;
 
 pub const PACE_SCHEMA_VERSION: u32 = 1;
 const MAX_BALANCE_BYTES: usize = 64 * 1024;
@@ -240,6 +243,7 @@ fn evaluate_candidate_row(
     now: f64,
     max_age: f64,
     burning: bool,
+    live: bool,
 ) -> (Value, String, bool) {
     let display = neutral_provider_display_name(provider);
     let burn_suffix = if burning { " | BURN" } else { "" };
@@ -335,18 +339,26 @@ fn evaluate_candidate_row(
                 break;
             };
             let used = obj.get("usage_percent").and_then(finite_f64);
-            let upper = obj.get("usage_upper_pct").and_then(finite_f64);
-            let cost = obj.get("task_cost_upper_pct").and_then(finite_f64);
+            // Live observations have no task estimate. Never relax balance-file validation.
+            let upper = if live {
+                used
+            } else {
+                obj.get("usage_upper_pct").and_then(finite_f64)
+            };
+            let cost_ok = live
+                || obj
+                    .get("task_cost_upper_pct")
+                    .and_then(finite_f64)
+                    .is_some_and(|cost| cost > 0.0 && cost <= 100.0);
             let mins = obj.get("window_minutes").and_then(finite_f64);
             let fixed = obj.get("window_is_fixed").and_then(Value::as_bool) == Some(true);
             let reset_at = res.reset_at;
             let prov_ok = obj.get("provider").and_then(Value::as_str) == Some(provider);
-            let (Some(u), Some(up), Some(c), Some(m), Some(r)) = (used, upper, cost, mins, reset_at)
-            else {
+            let (Some(u), Some(up), Some(m), Some(r)) = (used, upper, mins, reset_at) else {
                 all_ok = false;
                 break;
             };
-            if !(prov_ok && fixed && 0.0 <= u && u <= up && up <= 100.0 && 0.0 < c && c <= 100.0 && m > 0.0) {
+            if !(prov_ok && fixed && 0.0 <= u && u <= up && up <= 100.0 && cost_ok && m > 0.0) {
                 all_ok = false;
                 break;
             }
@@ -396,7 +408,7 @@ fn evaluate_candidate_row(
             main = *w;
         }
     }
-    let (used, upper, _mins, even, reset_at, reset_in) = main;
+    let (used, upper, mins, even, reset_at, reset_in) = main;
     let reset_dt = match Utc.timestamp_opt(reset_at.trunc() as i64, 0).single() {
         Some(dt) => dt,
         None => {
@@ -444,8 +456,9 @@ fn evaluate_candidate_row(
         format!("{used_fmt}%")
     };
     let age_val = age_s.unwrap_or(0.0);
+    let label = if mins == FIVE_HOUR_MIN { "5h" } else { "wk" };
     let line = format!(
-        "{display}: wk {used_text} | even {}% | gap {:+.1} | {state}, band {} | reset {reset_text} ({}) | age {}{burn_suffix}",
+        "{display}: {label} {used_text} | even {}% | gap {:+.1} | {state}, band {} | reset {reset_text} ({}) | age {}{burn_suffix}",
         fmt_one_decimal_trimmed(even),
         gap,
         fmt_one_decimal_trimmed(threshold),
@@ -490,6 +503,60 @@ fn fail_closed_pace(error_code: &str, now_iso: &str) -> PaceOutcome {
     }
 }
 
+fn live_candidates(doc: &Map<String, Value>, now: f64) -> Vec<Value> {
+    let Some(meters) = doc.get("meters").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    for (source, provider) in [
+        ("claude", "anthropic"),
+        ("gemini", "gemini"),
+        ("codex", "openai"),
+    ] {
+        let Some(entry) = meters.get(source).and_then(Value::as_object) else {
+            continue;
+        };
+        if !status::meter_fresh(entry, doc, source, now) {
+            continue;
+        }
+        let Some(seen) = entry
+            .get("as_of")
+            .and_then(|v| status::epoch_from_value(v, false))
+        else {
+            continue;
+        };
+        let mut readings = Vec::new();
+        for (slot, minutes) in [("five_hour", FIVE_HOUR_MIN), ("seven_day", WEEK_MIN)] {
+            let window = if source == "claude" {
+                entry.get(slot).and_then(Value::as_object)
+            } else {
+                status::codex_window(entry, minutes)
+            };
+            let Some(window) = window else { continue };
+            let (Some(used), Some(reset)) = (
+                status::window_value(window, now),
+                status::window_reset(window),
+            ) else {
+                continue;
+            };
+            if reset - seen > minutes * 60.0 + FUTURE_SLACK_S {
+                continue;
+            }
+            readings.push(json!({
+                "provider": provider, "account": "local", "meter": source, "window": slot,
+                "usage_state": "known", "freshness": "fresh", "observed_at": seen,
+                "usage_percent": used, "reset_at": reset, "window_minutes": minutes,
+                "window_is_fixed": true
+            }));
+        }
+        if !readings.is_empty() {
+            candidates
+                .push(json!({"provider": provider, "scope_complete": true, "meters": readings}));
+        }
+    }
+    candidates
+}
+
 pub fn run_pace(skill_dir: &Path, now_fixed: DateTime<FixedOffset>) -> PaceOutcome {
     let now_iso = now_fixed.to_rfc3339();
     let now_utc = now_fixed.with_timezone(&Utc);
@@ -509,7 +576,15 @@ pub fn run_pace(skill_dir: &Path, now_fixed: DateTime<FixedOffset>) -> PaceOutco
     };
 
     let balance_path = safe_root.join("daemon").join("balance_input.json");
-    let raw = match path_safety::read_bytes_safe(&balance_path, Some(&safe_root), MAX_BALANCE_BYTES) {
+    let balance = path_safety::read_bytes_safe(&balance_path, Some(&safe_root), MAX_BALANCE_BYTES);
+    let live = matches!(balance, Err(ReadErrorKind::Missing));
+    let input = if live {
+        let path = safe_root.join("daemon/status.json");
+        path_safety::read_bytes_safe(&path, Some(&safe_root), status::MAX_SOURCE_BYTES)
+    } else {
+        balance
+    };
+    let raw = match input {
         Ok(b) => b,
         Err(ReadErrorKind::Missing) => return fail_closed_pace("pace_input_missing", &now_iso),
         Err(ReadErrorKind::UnsafePath) => return fail_closed_pace("pace_input_unsafe_path", &now_iso),
@@ -517,42 +592,49 @@ pub fn run_pace(skill_dir: &Path, now_fixed: DateTime<FixedOffset>) -> PaceOutco
         Err(_) => return fail_closed_pace("pace_input_unreadable", &now_iso),
     };
 
-    let doc = match json_strict::parse_object_strict(&raw) {
+    let mut doc = match json_strict::parse_object_strict(&raw) {
         Ok(m) => m,
         Err(_) => return fail_closed_pace("pace_input_malformed", &now_iso),
     };
 
-    let Some(written_at) = doc.get("written_at").and_then(finite_f64) else {
-        return fail_closed_pace("pace_input_malformed", &now_iso);
+    let (candidates, max_age) = if live {
+        (live_candidates(&doc, now_epoch), DEFAULT_AGE_S)
+    } else {
+        let Some(written_at) = doc.get("written_at").and_then(finite_f64) else {
+            return fail_closed_pace("pace_input_malformed", &now_iso);
+        };
+        if written_at < 0.0 {
+            return fail_closed_pace("pace_input_malformed", &now_iso);
+        }
+        if written_at > now_epoch + FUTURE_SLACK_S {
+            return fail_closed_pace("pace_input_future_dated", &now_iso);
+        }
+
+        let max_age = doc
+            .get("max_age_seconds")
+            .and_then(finite_f64)
+            .filter(|v| *v > 0.0)
+            .map(|v| v.min(MAX_AGE_CAP_S))
+            .unwrap_or(DEFAULT_AGE_S);
+
+        let candidates = match doc.remove("candidates") {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        (candidates, max_age)
     };
-    if written_at < 0.0 {
-        return fail_closed_pace("pace_input_malformed", &now_iso);
-    }
-    if written_at > now_epoch + FUTURE_SLACK_S {
-        return fail_closed_pace("pace_input_future_dated", &now_iso);
-    }
-
-    let max_age = doc
-        .get("max_age_seconds")
-        .and_then(finite_f64)
-        .filter(|v| *v > 0.0)
-        .map(|v| v.min(MAX_AGE_CAP_S))
-        .unwrap_or(DEFAULT_AGE_S);
-
     let burning = read_burn_providers(&safe_root);
 
     // Map provider -> Option<&Map>: duplicate provider entries mark that provider conflicting (None).
     let mut by_provider: BTreeMap<String, Option<&Map<String, Value>>> = BTreeMap::new();
-    if let Some(Value::Array(cands)) = doc.get("candidates") {
-        for item in cands {
-            if let Some(obj) = item.as_object() {
-                if let Some(prov) = obj.get("provider").and_then(Value::as_str) {
-                    let key = prov.to_ascii_lowercase();
-                    by_provider
-                        .entry(key)
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some(obj));
-                }
+    for item in &candidates {
+        if let Some(obj) = item.as_object() {
+            if let Some(prov) = obj.get("provider").and_then(Value::as_str) {
+                let key = prov.to_ascii_lowercase();
+                by_provider
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(obj));
             }
         }
     }
@@ -581,12 +663,16 @@ pub fn run_pace(skill_dir: &Path, now_fixed: DateTime<FixedOffset>) -> PaceOutco
             now_epoch,
             max_age,
             burning.contains(prov),
+            live,
         );
         any_known = any_known || known;
         rows.push(row);
         lines.push(line);
     }
 
+    if live && !any_known {
+        return fail_closed_pace("pace_no_usable_meters", &now_iso);
+    }
     let text_output = lines.join("\n");
     let json_output = json!({
         "schema_version": PACE_SCHEMA_VERSION,

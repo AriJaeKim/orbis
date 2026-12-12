@@ -28,7 +28,7 @@
     "toast": "true to show desktop notifications from the background daemon on threshold events, false to turn them off.",
     "ntfy_server": "ntfy server the daemon posts phone notifications to.",
     "ntfy_topic": "Your private ntfy topic name (pick a long random one; anyone who knows it can read it). null turns phone pushes off.",
-    "meters": "Live meters the daemon reads into status.json: 'claude' (the file the status line saves, see docs/METERS.md) and 'codex' (a 'codex app-server' call, at most once per interval_s). [] turns them off.",
+    "meters": "Live meters the daemon reads into status.json: 'claude' (the file the status line saves, see docs/METERS.md), 'gemini' (Antigravity quota via agy or the language server), and 'codex' (a 'codex app-server' call, at most once per interval_s). [] turns them off.",
     "limits_only": "Native Rust daemon only. Set true to keep live meter readings and skip the pace-ledger worker and transcript-derived token estimates. Defaults to false.",
     "meter_max_age_min": "Minutes after which a live meter reading counts as stale: it is still shown, but never alerts.",
     "meter_poll": "Off by default. true keeps the Claude meter fresh when no status line writes it (the VS Code extension never runs one): once claude_meter.json is meter_poll_min minutes old, the daemon asks a headless 'claude -p' for its get_usage numbers. It sends two control requests and never a prompt, so it uses no usage. Only the JSON value true turns it on; a missing key, false or anything else leaves it off. Needs 'claude' in meters.",

@@ -200,6 +200,36 @@ fn assert_no_private_paths(stdout: &str, fx: &Fixture) {
 }
 
 #[test]
+fn gemini_only_readiness_and_missing_cli_hint() {
+    let fx = Fixture::healthy();
+    let path = fx.skill().join("daemon/status.json");
+    fs::write(
+        &path,
+        json!({"updated_at": FRESH, "snapshot_at": FRESH,
+        "meters": {"gemini": {"ok": true, "as_of": FRESH}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (code, doc, stdout) = fx.json(&[], Some(&secret_value()));
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(doc["outcome"], "ready");
+    fs::write(
+        path,
+        json!({"updated_at": FRESH,
+        "gemini_meter": {"reason": "cli_unavailable"}})
+        .to_string(),
+    )
+    .unwrap();
+    let (_, doc, _) = fx.json(&[], Some(&secret_value()));
+    let daemon = check(&doc, "daemon");
+    assert_eq!(daemon["state"], "blocked");
+    assert!(daemon["fix"]["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("AGY_BIN"));
+}
+
+#[test]
 fn healthy_fixture_is_ready() {
     let fx = Fixture::healthy();
     let secret = secret_value();

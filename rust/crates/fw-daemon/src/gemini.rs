@@ -49,8 +49,12 @@ fn existing_file(path: PathBuf) -> Option<PathBuf> {
 }
 
 /// The agy binary: `$AGY_BIN` when set (and nothing else then), otherwise the
-/// Windows install under `%LOCALAPPDATA%` (`gemini_meter.cli_path`).
-fn cli_path_from(agy_bin: Option<OsString>, local_app_data: Option<OsString>) -> Option<PathBuf> {
+/// Windows install under `%LOCALAPPDATA%`, then absolute PATH directories.
+fn cli_path_from(
+    agy_bin: Option<OsString>,
+    local_app_data: Option<OsString>,
+    path: Option<OsString>,
+) -> Option<PathBuf> {
     if let Some(explicit) = agy_bin {
         let text = explicit.to_string_lossy();
         let trimmed = text.trim();
@@ -61,14 +65,15 @@ fn cli_path_from(agy_bin: Option<OsString>, local_app_data: Option<OsString>) ->
     if !cfg!(windows) {
         return None;
     }
-    let local = local_app_data.filter(|v| !v.is_empty())?;
-    existing_file(PathBuf::from(local).join("agy").join("bin").join("agy.exe"))
+    local_app_data
+        .and_then(|local| existing_file(PathBuf::from(local).join("agy/bin/agy.exe")))
+        .or_else(|| env::split_paths(&path?).find_map(|dir| existing_file(dir.join("agy.exe"))))
 }
 
 #[cfg(target_os = "macos")]
 fn macos_cli_path(explicit: Option<OsString>, path: Option<OsString>) -> Option<PathBuf> {
     if explicit.is_some() {
-        return cli_path_from(explicit, None);
+        return cli_path_from(explicit, None, None);
     }
     let crate::web_host_routes::ResolvedCliTarget::Direct(exe) =
         crate::web_host_routes::resolve_cli_target("agy", path.as_deref())?;
@@ -79,7 +84,11 @@ pub(crate) fn cli_path() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     return macos_cli_path(env::var_os("AGY_BIN"), env::var_os("PATH"));
     #[cfg(not(target_os = "macos"))]
-    cli_path_from(env::var_os("AGY_BIN"), env::var_os("LOCALAPPDATA"))
+    cli_path_from(
+        env::var_os("AGY_BIN"),
+        env::var_os("LOCALAPPDATA"),
+        env::var_os("PATH"),
+    )
 }
 
 /// Where the Python collector keeps what it learned about each agy binary.
@@ -1801,23 +1810,34 @@ mod tests {
         let (dir, exe) = binary("fw-gemini-paths");
         let os = |p: &Path| Some(p.as_os_str().to_owned());
         // AGY_BIN, when set, is the only candidate.
-        assert_eq!(cli_path_from(os(&exe), None), Some(exe.clone()));
-        assert_eq!(cli_path_from(os(&dir.join("absent.exe")), os(&dir)), None);
-        assert_eq!(cli_path_from(Some(OsString::from("  ")), os(&dir)), None);
+        assert_eq!(cli_path_from(os(&exe), None, None), Some(exe.clone()));
         assert_eq!(
-            cli_path_from(Some(OsString::from("agy.exe")), os(&dir)),
+            cli_path_from(os(&dir.join("absent.exe")), os(&dir), os(&dir)),
+            None
+        );
+        assert_eq!(
+            cli_path_from(Some(OsString::from("  ")), os(&dir), None),
+            None
+        );
+        assert_eq!(
+            cli_path_from(Some(OsString::from("agy.exe")), os(&dir), None),
             None
         );
         let installed = dir.join("agy").join("bin");
         fs::create_dir_all(&installed).unwrap();
         fs::write(installed.join("agy.exe"), b"x").unwrap();
-        let found = cli_path_from(None, os(&dir));
+        let found = cli_path_from(None, os(&dir), os(&dir));
         if cfg!(windows) {
             assert_eq!(found, Some(installed.join("agy.exe")));
+            let path = env::join_paths([Path::new("."), &dir]).unwrap();
+            assert_eq!(
+                cli_path_from(None, os(&dir.join("missing")), Some(path)),
+                Some(exe.clone())
+            );
         } else {
             assert_eq!(found, None);
         }
-        assert_eq!(cli_path_from(None, None), None);
+        assert_eq!(cli_path_from(None, None, None), None);
 
         let text = |s: &str| Some(OsString::from(s));
         let tail = Path::new("claude-usage-watch").join("gemini_cli_state.json");
