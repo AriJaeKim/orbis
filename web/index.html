@@ -55333,6 +55333,54 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   <div class="fw-ti-body" id="fwTiBody"></div>
 </dialog>
 
+<script id="fwSubThreadStatus">
+function classifySubStatus(item) {
+  const label = String(item?.status || item?.state || "").trim().toLowerCase() || "unknown";
+  switch (label.replace(/[ -]/g, "_")) {
+    case "running": case "working": case "starting": case "active": case "in_progress":
+      return { bucket: "in_progress", label, tone: "accent" };
+    case "queued": case "waiting": case "pending": case "todo": case "to_do": case "idle":
+      return { bucket: "waiting", label, tone: "amber" };
+    case "failed": case "error": case "errored":
+      return { bucket: "done", label, tone: "danger" };
+    case "cancelled": case "canceled":
+      return { bucket: "done", label, tone: "muted" };
+    case "done": case "completed": case "finished": case "succeeded": case "success":
+      return { bucket: "done", label, tone: "ok" };
+    default:
+      return { bucket: "unknown", label, tone: "muted" };
+  }
+}
+
+function subThreadToggle(items, content, key) {
+  const counts = { in_progress: 0, waiting: 0, done: 0, unknown: 0 };
+  for (const item of items) counts[classifySubStatus(item).bucket]++;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "fw-subagents-toggle";
+  const summary = document.createElement("span");
+  summary.textContent = "Sub-Threads · " + counts.in_progress + " in progress · " + counts.waiting + " to do"
+    + (counts.unknown ? " · " + counts.unknown + " unknown" : "") + " · " + items.length + " total";
+  const arrow = document.createElement("span");
+  arrow.className = "fw-subagents-chevron";
+  arrow.setAttribute("aria-hidden", "true");
+  button.append(summary, arrow);
+  function update(collapsed) {
+    button.setAttribute("aria-expanded", String(!collapsed));
+    content.hidden = collapsed;
+    content.closest(".fw-subagents-card")?.classList.toggle("is-minimized", collapsed);
+    arrow.textContent = collapsed ? "▸" : "▾";
+  }
+  let initial = false;
+  try { initial = localStorage.getItem(key) === "1"; } catch (_) {}
+  update(initial);
+  button.addEventListener("click", () => {
+    update(!content.hidden);
+    try { localStorage.setItem(key, content.hidden ? "1" : "0"); } catch (_) {}
+  });
+  return button;
+}
+</script>
 <script id="fwThreadInspectorScript">
 (function () {
   const dlg = document.getElementById("fwThreadInspectorDialog");
@@ -55597,7 +55645,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const left = document.createElement("div");
     left.className = "fw-ti-node-left";
     const led = document.createElement("span");
-    led.className = "led " + statusTone(sub.status);
+    led.className = "led " + classifySubStatus(sub).tone;
     const title = document.createElement("span");
     title.className = "fw-ti-node-title";
     title.textContent = sub.title || sub.thread_id;
@@ -55618,8 +55666,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     pTag.className = "tag mono";
     pTag.textContent = sub.model || sub.provider || "worker";
     const sTag = document.createElement("span");
-    sTag.className = "tag mono " + (statusTone(sub.status) === "muted" ? "" : statusTone(sub.status));
-    sTag.textContent = sub.status || "done";
+    sTag.className = "tag mono " + classifySubStatus(sub).tone;
+    sTag.textContent = classifySubStatus(sub).label;
     right.append(pTag, sTag);
 
     row.append(left, right);
@@ -55957,54 +56005,27 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     const kids = Array.isArray(th.children) ? th.children : [];
     if (kids.length) {
-      const SUB_MIN_KEY = "fw_subagents_minimized_v1";
-      let isMin = false;
-      try { isMin = localStorage.getItem(SUB_MIN_KEY) === "1"; } catch (_) {}
-
       const subCard = document.createElement("div");
-      subCard.className = "fw-ti-node fw-subagents-card" + (isMin ? " is-minimized" : "");
+      subCard.className = "fw-ti-node fw-subagents-card";
       subCard.style.marginTop = "8px";
-
-      const subBar = document.createElement("button");
-      subBar.type = "button";
-      subBar.className = "fw-subagents-toggle";
-      subBar.setAttribute("aria-expanded", String(!isMin));
-      const subBarLeft = document.createElement("span");
-      subBarLeft.className = "fw-subagents-toggle-left";
-      const subLed = document.createElement("span");
-      subLed.className = "led " + (kids.some((k) => String(k.status || "").toLowerCase() === "running") ? "ok" : "accent");
-      const subLbl = document.createElement("span");
-      subLbl.textContent = "Subagents (" + kids.length + ")";
-      subBarLeft.append(subLed, subLbl);
-      const subChevron = document.createElement("span");
-      subChevron.className = "fw-subagents-chevron mono";
-      subChevron.textContent = isMin ? "Expand ▸" : "Minimize ▾";
-      subBar.append(subBarLeft, subChevron);
-
       const subListWrap = document.createElement("div");
       subListWrap.className = "fw-subagents-list";
-      subListWrap.hidden = isMin;
-      kids.slice(0, 12).forEach((k) => {
+      const subBar = subThreadToggle(kids, subListWrap, "fw_subagents_minimized_v1");
+      kids.forEach((k) => {
         const row = document.createElement("button");
         row.type = "button";
         row.className = "fw-ti-sub-row";
-        row.innerHTML = '<span class="fw-ti-node-left"><span class="led ' + statusTone(k.status) + '"></span><span class="fw-ti-node-title"></span></span><span class="tag mono"></span>';
+        row.innerHTML = '<span class="fw-ti-node-left"><span class="led ' + classifySubStatus(k).tone + '"></span><span class="fw-ti-node-title"></span></span><span class="tag mono"></span>';
         row.querySelector(".fw-ti-node-title").textContent = k.title || k.thread_id || "Subagent";
-        row.querySelector(".tag").textContent = k.model || k.status || "done";
+        const info = classifySubStatus(k);
+        row.querySelector(".tag").classList.add(info.tone);
+        row.querySelector(".tag").textContent = [k.model, info.label].filter(Boolean).join(" · ");
         row.addEventListener("click", () => openThreadInFullChatById(k.thread_id || k.subagent_id, k));
         subListWrap.appendChild(row);
       });
 
-      subBar.addEventListener("click", () => {
-        isMin = !isMin;
-        try { localStorage.setItem(SUB_MIN_KEY, isMin ? "1" : "0"); } catch (_) {}
-        subCard.classList.toggle("is-minimized", isMin);
-        subListWrap.hidden = isMin;
-        subBar.setAttribute("aria-expanded", String(!isMin));
-        subChevron.textContent = isMin ? "Expand ▸" : "Minimize ▾";
-      });
-
       subCard.append(subBar, subListWrap);
+      subCard.classList.toggle("is-minimized", subListWrap.hidden);
       stream.appendChild(subCard);
     }
     stream.scrollTop = stream.scrollHeight;
@@ -56220,13 +56241,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
 
       if (th.children && th.children.length) {
-        const lbl = document.createElement("div");
-        lbl.className = "fw-ti-section-label";
-        lbl.textContent = "Subagents (" + th.children.length + ")";
         const subList = document.createElement("div");
         subList.className = "fw-ti-sub-list";
         th.children.forEach((k) => subList.appendChild(renderSubNode(k, 1)));
-        body.append(lbl, subList);
+        body.append(subThreadToggle(th.children, subList, "fw_subagents_minimized_v1"), subList);
       }
     } catch (e) {
       if (request !== detailLoadSequence || !dlg.open) return;
@@ -56389,7 +56407,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   if (orchFloatPill) orchFloatPill.addEventListener("click", () => openInspectorOverOrch(null));
 
   async function refreshOrchSubagentStrip() {
-    if (!orchSubStrip) return;
     try {
       const [res, delRes, adhocRes] = await Promise.all([
         fetch("/api/threads?limit=20", { credentials: "same-origin", cache: "no-store" }).catch(() => null),
@@ -56420,7 +56437,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const s = String(raw || "").trim().toLowerCase();
         if (s === "running" || s === "working" || s === "starting" || s === "active" || s === "in_progress") return "running";
         if (s === "failed" || s === "error" || s === "errored") return "failed";
-        return s || "completed";
+        return s || "unknown";
       };
       const pushSub = (item) => {
         if (!item || typeof item !== "object") return;
@@ -56458,7 +56475,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           subagent_id: aid,
           title: a.title || a.prompt_preview || aid,
           role: "Ad-Hoc",
-          status: normSubStatus(a.status || a.state || "running"),
+          status: normSubStatus(a.status || a.state),
           provider: a.provider || "",
           model: a.model || "",
           summary: a.reply || a.error || a.prompt_preview || "",
@@ -56479,6 +56496,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       orchThreadsLastActive = running.length;
       orchThreadsLastCount = running.length + recentFinished.length;
       window.__fwOrchSubagents = {
+        loaded: Array.isArray(delData?.delegates ?? delData?.items ?? delData),
         subs: allSubs,
         runningCount: running.length,
         recentFinishedCount: recentFinished.length,
@@ -56529,6 +56547,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
       const featured = running.concat(allSubs.filter((s) => s.status !== "running")).slice(0, 3);
+      if (!orchSubStrip) return;
       orchSubStrip.replaceChildren();
       featured.forEach((sub) => {
         const card = document.createElement("button");
@@ -65567,7 +65586,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   width: auto !important;
   background: color-mix(in srgb, var(--bg-card) 82%, transparent) !important;
 }
+.fw-subagents-toggle + [hidden] { display: none !important; }
 .fw-subagents-toggle {
+  min-height: 44px;
+  flex-shrink: 0;
+  white-space: normal;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -68144,9 +68167,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!isSearch && !viewingArchive && activeFilter !== "scheduled") {
       const hasSubs = filtered.some((item) => String(item.thread_id || item.id || "") === "subs-console");
       if (!hasSubs) {
-        const subSnap = window.__fwOrchSubagents;
-        const subList = (subSnap && Array.isArray(subSnap.subs) ? subSnap.subs : []).concat(allDelegates || []);
-        const activeSubs = subList.filter((s) => s && isRunningStatus(normStatus(s))).length;
+        const activeSubs = collectSubagentEntries().filter(s => classifySubStatus(s).bucket === "in_progress").length;
         filtered.push({
           id: "subs-console",
           thread_id: "subs-console",
@@ -68387,31 +68408,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     targetStream.scrollTop = targetStream.scrollHeight;
   }
 
-    function classifySubStatus(s) {
-      const st = normStatus(s);
-      if (st === "running" || st === "working" || st === "starting" || st === "active" || st === "in_progress") {
-        return { bucket: "in_progress", label: st || "running", tone: "accent" };
-      }
-      if (st === "waiting" || st === "pending" || st === "idle" || st === "queued") {
-        return { bucket: "waiting", label: st || "waiting", tone: "amber" };
-      }
-      if (isFailedStatus(st)) {
-        return { bucket: "done", label: st || "failed", tone: "danger" };
-      }
-      return { bucket: "done", label: st || "completed", tone: "ok" };
-    }
-
     function collectSubagentEntries() {
-      const subSnap = window.__fwOrchSubagents;
-      const rawSubs = (subSnap && Array.isArray(subSnap.subs) ? subSnap.subs : []).concat(allDelegates || []);
-      const seenSub = new Set();
-      return rawSubs.filter((s) => {
-        if (!s || typeof s !== "object") return false;
-        const k = String(s.thread_id || s.id || s.delegate_id || s.subagent_id || s.title || "");
-        if (!k || seenSub.has(k)) return false;
-        seenSub.add(k);
-        return true;
-      });
+      const byId = new Map();
+      const snapshot = window.__fwOrchSubagents?.subs;
+      for (const item of [...(Array.isArray(snapshot) ? snapshot : []), ...allDelegates]) {
+        if (!item || typeof item !== "object") continue;
+        const id = String(item.thread_id || item.id || item.delegate_id || item.subagent_id || "");
+        const previous = byId.get(id);
+        if (previous && Date.parse(previous.updated_at) > Date.parse(item.updated_at)) continue;
+        byId.set(id || item, previous ? { ...previous, ...item, status: item.status || item.state || previous.status } : item);
+      }
+      return Array.from(byId.values());
     }
 
     function findSubagentById(tid) {
@@ -68478,25 +68485,33 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     function renderSubsConsoleStream(targetStream) {
       if (!targetStream) return;
+      const restoreFocus = targetStream.querySelector(".fw-subagents-toggle") === document.activeElement;
       targetStream.innerHTML = "";
       const subsList = collectSubagentEntries();
       if (!subsList.length) {
-        targetStream.innerHTML = '<div class="live-empty-note" style="padding:16px;">No active or recent subagents yet.</div>';
+        targetStream.textContent = delegatesLoadedOnce || window.__fwOrchSubagents?.loaded
+          ? "No sub-threads yet." : "Sub-thread counts unavailable.";
         if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
         return;
       }
-      const groups = { in_progress: [], waiting: [], done: [] };
-      subsList.slice(0, 60).forEach((s) => {
+      const content = document.createElement("div");
+      const toggle = subThreadToggle(subsList, content, "fw_subthreads_console_collapsed_v1");
+      targetStream.append(toggle, content);
+      if (restoreFocus) toggle.focus({ preventScroll: true });
+      const groups = { in_progress: [], waiting: [], done: [], unknown: [] };
+      subsList.forEach((s) => {
         const info = classifySubStatus(s);
         groups[info.bucket].push({ item: s, info });
       });
       const sections = [
         { key: "in_progress", title: "In Progress", led: "accent", empty: "No subagents in progress." },
-        { key: "waiting", title: "Waiting", led: "amber", empty: "No subagents waiting." },
-        { key: "done", title: "Done", led: "ok", empty: "No completed subagents yet." }
+        { key: "waiting", title: "To Do", led: "amber", empty: "No subagents to do." },
+        { key: "done", title: "Done", led: "ok", empty: "No completed subagents yet." },
+        { key: "unknown", title: "Unknown", led: "muted" }
       ];
       sections.forEach((sec) => {
         const entries = groups[sec.key];
+        if (!entries.length && sec.key === "unknown") return;
         const secEl = document.createElement("section");
         secEl.className = "fw-subs-section";
         secEl.setAttribute("data-subs-group", sec.key);
@@ -68577,7 +68592,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           });
         }
         secEl.appendChild(listWrap);
-        targetStream.appendChild(secEl);
+        content.appendChild(secEl);
       });
       if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
     }
@@ -69444,7 +69459,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     try {
       const load = () => Promise.all([
         fetchActiveThreads().catch(() => null),
-        fetch("/v1/delegates", fetchInit).catch(() => null),
+        fetch("/v1/delegates?limit=500", fetchInit).catch(() => null),
         fetchArchivedThreads()
       ]);
       let responses = await load();
@@ -69470,12 +69485,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         window.__fwMessageBubblePoll?.(serverThreads);
         window.chatContext?.refresh(serverThreads.find(t => String(t.thread_id || t.id) === activeThreadId));
       }
-      if (delData) {
+      if (Array.isArray(delData?.delegates ?? delData?.items ?? delData)) {
         allDelegates = Array.isArray(delData.delegates)
           ? delData.delegates
           : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : []));
         window.__fwAllDelegates = allDelegates;
         delegatesLoadedOnce = true;
+        window.__fwRefreshSubsConsole?.();
       }
       const uiSnap = typeof window.__fwCapturePollUiState === "function" ? window.__fwCapturePollUiState() : null;
       try {
@@ -69621,6 +69637,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
   }
 
+  function isOpenWorker(item) {
+    const { bucket } = classifySubStatus(item);
+    return bucket === "in_progress" || bucket === "waiting";
+  }
+
   function collectWorkersAndSubagents() {
     const out = [];
     const seen = new Set();
@@ -69652,18 +69673,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     });
 
     // 2. Delegates & live subagents (/v1/delegates + window.__fwOrchSubagents.subs)
-    const subSources = [];
-    const subSnap = window.__fwOrchSubagents;
-    if (subSnap && Array.isArray(subSnap.subs)) subSources.push(...subSnap.subs);
-    if (Array.isArray(allDelegates)) subSources.push(...allDelegates);
-    subSources.forEach((d) => {
-      if (!d || typeof d !== "object") return;
+    collectSubagentEntries().forEach((d) => {
       const sid = String(d.thread_id || d.subagent_id || d.delegate_id || d.id || "");
       if (!sid) return;
       const key = "sub:" + sid;
       if (seen.has(key)) return;
       seen.add(key);
-      const st = normStatus(d) || "completed";
+      const st = classifySubStatus(d).label;
       const rawSubTitle = String(d.title || d.role || d.name || sid);
       const compactSubTitle = (typeof window.__fwCompactThreadLabel === "function")
         ? window.__fwCompactThreadLabel(rawSubTitle, sid)
@@ -69789,8 +69805,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
 
     out.sort((a, b) => {
-      const ar = (isRunningStatus(a.status) || a.status === "queued") ? 0 : 1;
-      const br = (isRunningStatus(b.status) || b.status === "queued") ? 0 : 1;
+      const ar = isOpenWorker(a) ? 0 : 1;
+      const br = isOpenWorker(b) ? 0 : 1;
       if (ar !== br) return ar - br;
       return String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""));
     });
@@ -69806,7 +69822,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     sbWorkerDetail.hidden = false;
     const provMeta = [item.provider, item.model].filter(Boolean).join(" · ");
-    const stTone = isRunningStatus(item.status) ? "accent" : (isFailedStatus(item.status) ? "danger" : (item.status === "queued" ? "amber" : "ok"));
+    const stTone = classifySubStatus(item).tone;
     sbWorkerDetail.innerHTML =
       '<div class="fw-sb-wd-head">' +
         '<div class="fw-sb-wd-title-wrap">' +
@@ -69860,7 +69876,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function renderWorkersTab() {
     const allItems = collectWorkersAndSubagents();
-    const runningCount = allItems.filter((it) => isRunningStatus(it.status) || it.status === "queued").length;
+    const runningCount = allItems.filter(isOpenWorker).length;
     if (sbWorkersBadge) {
       sbWorkersBadge.textContent = runningCount > 0 ? String(runningCount) : String(allItems.length);
       sbWorkersBadge.classList.toggle("is-live", runningCount > 0);
@@ -69868,9 +69884,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!sbWorkersList) return;
     let filtered = allItems;
     if (activeWorkerFilter === "running") {
-      filtered = allItems.filter((it) => isRunningStatus(it.status) || it.status === "queued");
+      filtered = allItems.filter(isOpenWorker);
     } else if (activeWorkerFilter === "recent") {
-      filtered = allItems.filter((it) => !isRunningStatus(it.status) && it.status !== "queued");
+      filtered = allItems.filter((it) => classifySubStatus(it).bucket === "done");
     }
 
     if (!filtered.length) {
@@ -69882,8 +69898,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
 
-    sbWorkersList.innerHTML = filtered.slice(0, 60).map((it) => {
-      const led = isRunningStatus(it.status) ? "accent" : (isFailedStatus(it.status) ? "danger" : (it.status === "queued" ? "warn" : "ok"));
+    sbWorkersList.innerHTML = filtered.map((it) => {
+      const led = classifySubStatus(it).tone;
       const prov = [it.provider, it.model].filter(Boolean).join(" · ");
       const isSel = it.key === selectedWorkerKey;
       return (
