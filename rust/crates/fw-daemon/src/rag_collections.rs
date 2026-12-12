@@ -269,15 +269,18 @@ impl Catalog {
 fn stats(root: &Path, entry: Entry, deadline: Instant) -> Value {
     let file = entry.key.path(root).ok().and_then(|path| {
         let (size, modified) = vector_file_stats(&path)?;
-        let count = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
-            .then(|| rag_sqlite::count_vector_collection_rows(&path))
-            .flatten();
-        Some((size, modified.and_then(system_time_to_rfc3339), count))
+        let stats = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
+            .then(|| rag_sqlite::vector_stats(&path))
+            .flatten()
+            .unwrap_or_default();
+        Some((size, modified.and_then(system_time_to_rfc3339), stats))
     });
     let slot = entry.key.domain.slot();
     json!({"capability_slot":slot, "default_engine":slot.default_active_engine(),
         "name":entry.name, "enabled":entry.enabled, "project_id":entry.key.project_id,
-        "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2),
+        "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2.rows),
+        "model":file.as_ref().and_then(|f| f.2.model.as_deref()),
+        "dimensions":file.as_ref().and_then(|f| f.2.dimensions),
         "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)})
 }
 
@@ -291,6 +294,7 @@ enum Request {
         key: Key,
         scope: String,
         digest: String,
+        model: Option<String>,
         vector: Vec<f32>,
         #[serde(default)]
         include_personal: bool,
@@ -310,7 +314,17 @@ fn valid_key(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= MAX_KEY_BYTES && !value.chars().any(char::is_control)
 }
 
-fn upsert(root: &Path, key: &Key, scope: &str, digest: &str, vector: &[f32]) -> Result<()> {
+fn upsert(
+    root: &Path,
+    key: &Key,
+    scope: &str,
+    digest: &str,
+    model: Option<&str>,
+    vector: &[f32],
+) -> Result<()> {
+    if model.is_some_and(|m| !valid_key(m)) {
+        return Err("invalid_model");
+    }
     if !valid_key(scope) || !valid_key(digest) || QuantizedVector::quantize(vector).is_err() {
         return Err("invalid_vector");
     }
@@ -329,6 +343,18 @@ fn upsert(root: &Path, key: &Key, scope: &str, digest: &str, vector: &[f32]) -> 
         if dimensions != vector.len() as i64 {
             return Err("dimension_mismatch");
         }
+        // Older managed shards contain only dimensions. Never label their
+        // existing rows with the model from a single new embedding.
+        if let Some(model) = model {
+            let stored: String = conn
+                .query_row("SELECT model FROM collection_info", [], |r| r.get(0))
+                .map_err(|_| "model_unverified")?;
+            if model != stored {
+                return Err("model_mismatch");
+            }
+        }
+    } else if model.is_none() {
+        return Err("model_required");
     }
     let sql = || -> rusqlite::Result<()> {
         let mut conn = Connection::open(&path)?;
@@ -347,11 +373,11 @@ fn upsert(root: &Path, key: &Key, scope: &str, digest: &str, vector: &[f32]) -> 
             tx.execute_batch(
                 "CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL,
                 vec BLOB NOT NULL, PRIMARY KEY(scope,digest));
-                CREATE TABLE collection_info(dimensions INTEGER NOT NULL);",
+                CREATE TABLE collection_info(dimensions INTEGER NOT NULL, model TEXT NOT NULL);",
             )?;
             tx.execute(
-                "INSERT INTO collection_info VALUES (?)",
-                [vector.len() as i64],
+                "INSERT INTO collection_info VALUES (?,?)",
+                params![vector.len() as i64, model],
             )?;
         }
         let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
@@ -478,6 +504,7 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             key,
             scope,
             digest,
+            model,
             vector,
             include_personal,
         }) => {
@@ -500,7 +527,7 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
                     return Err("catalog_full");
                 }
             }
-            upsert(root, &key, &scope, &digest, &vector)?;
+            upsert(root, &key, &scope, &digest, model.as_deref(), &vector)?;
             Ok(json!({"ok":true}))
         }
         Some(Request::Search {
@@ -574,7 +601,7 @@ mod tests {
     fn put(root: &Path, key: &Value, digest: &str, vector: [f32; 2]) {
         run(
             root,
-            json!({"action":"upsert","key":key,"scope":"model","digest":digest,
+            json!({"action":"upsert","key":key,"scope":"model","model":"org/demo","digest":digest,
             "vector":vector,"include_personal":true}),
             true,
         )
@@ -710,6 +737,22 @@ mod tests {
         assert_eq!(run(&root, q.clone(), false).unwrap()["hits"], json!([]));
         configure(&root, &key, "Renamed", true);
         assert_eq!(run(&root, q, false).unwrap()["hits"][0]["score"], 0.0);
+    }
+
+    #[test]
+    fn persists_producer_metadata_and_rejects_mixed_models() {
+        let root = temp_root("vector-meta");
+        let key = json!({"domain":"docs"});
+        let mut req =
+            json!({"action":"upsert","key":key,"scope":"opaque","digest":"one","vector":[1,0]});
+        assert_eq!(run(&root, req.clone(), false), Err("model_required"));
+        req["model"] = json!("org/a");
+        run(&root, req.clone(), false).unwrap();
+        let stats = rag_sqlite::vector_stats(&root.join("docs.vectors.sqlite3")).unwrap();
+        assert_eq!(stats.model.as_deref(), Some("org/a"));
+        assert_eq!(stats.dimensions, Some(2));
+        req["model"] = json!("org/b");
+        assert_eq!(run(&root, req, false), Err("model_mismatch"));
     }
 
     #[test]

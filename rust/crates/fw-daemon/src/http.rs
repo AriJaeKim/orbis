@@ -969,6 +969,7 @@ enum Resource<'a> {
     RagThreadsSearch,
     RagEngine,
     RagCollections,
+    RagRebuild,
     RagPolicy,
     Cores,
     Grants,
@@ -1078,6 +1079,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         crate::thread_rag::RAG_THREADS_SEARCH_PATH
         | crate::thread_rag::LEGACY_RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
+        "/v1/rag/rebuild" | "/api/rag/rebuild" => Some(Resource::RagRebuild),
         "/v1/rag/collections" | "/api/rag/collections" => Some(Resource::RagCollections),
         RAG_ENGINE_PATH | LEGACY_RAG_ENGINE_PATH => Some(Resource::RagEngine),
         DYNAMIC_RAG_POLICY_PATH | LEGACY_DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
@@ -1448,6 +1450,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagCollections
+        | Resource::RagRebuild
         | Resource::Worktrees => "GET, HEAD, POST",
         Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
@@ -1610,6 +1613,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagCollections
+        | Resource::RagRebuild
         | Resource::Worktrees => {
             matches!(method, "GET" | "HEAD" | "POST")
         }
@@ -1793,6 +1797,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
+        Resource::RagRebuild => crate::rag_rebuild::MAX_BODY_BYTES,
         Resource::RagCollections => crate::rag_collections::MAX_BODY_BYTES,
         Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
         Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
@@ -2402,6 +2407,7 @@ fn representation(
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagCollections
+        | Resource::RagRebuild
         | Resource::FileSession
         | Resource::FilePolicy
         | Resource::FileCheck
@@ -2875,6 +2881,7 @@ fn preflight_head<'a>(
                 | Resource::RagThreadsSearch
                 | Resource::RagEngine
                 | Resource::RagCollections
+                | Resource::RagRebuild
                 | Resource::RagPolicy
                 | Resource::Cores
                 | Resource::Grants
@@ -6362,6 +6369,9 @@ fn respond_preflighted(
                 now,
             )
         };
+    }
+    if res == Resource::RagRebuild {
+        return crate::rag_rebuild::respond(head, live_services);
     }
     if res == Resource::RagCollections {
         return crate::rag_collections::respond(

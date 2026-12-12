@@ -50157,6 +50157,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const STYLE_ID = "fw-rag-visual-styles";
   const CFG = Object.freeze({
     contentsUrl: "/api/rag/contents",
+    rebuildUrl: "/api/rag/rebuild",
+    msPerSecond: 1000,
+    rebuildPollMs: 1000,
+    rebuildWaitMs: 75000,
     probeUrl: "/api/rag/probe?q=",
     contentsTtlMs: 30000,
     contentsTimeoutMs: 10000,
@@ -50391,7 +50395,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ".frc-cols { display: flex; flex-direction: column; gap: 4px; }",
       ".frc-col { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 40px; padding: 4px 10px; border-radius: 10px; background: var(--frv-glass); border: 1px solid var(--frv-line); font-size: 12px; }",
       ".frc-col b { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }",
-      ".frc-col span { color: var(--frv-mut); font-variant-numeric: tabular-nums; }",
+      ".frc-col span { overflow-wrap: anywhere; color: var(--frv-mut); font-variant-numeric: tabular-nums; }",
       ".frc-tools { display: flex; gap: 8px; flex-wrap: wrap; }",
       ".frc-tools .frc-input { flex: 2 1 200px; }",
       ".frc-tools .frc-select { flex: 1 1 140px; }",
@@ -50817,7 +50821,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const badge = el("span", "frc-badge", "Loading");
     const refresh = el("button", "frc-btn", "Refresh");
     refresh.type = "button";
-    head.append(badge, refresh);
+    const rebuild = el("button", "frc-btn", "Rebuild Index");
+    rebuild.type = "button";
+    rebuild.title = "Rebuild full-text search from stored symbols";
+    head.append(badge, refresh, rebuild);
+    const progress = el("div", "frc-status");
+    progress.setAttribute("role", "status");
     const status = el("div", "frc-status");
     status.setAttribute("role", "status");
     const sub = el("p", "frc-sub", "Reading the local index…");
@@ -50843,7 +50852,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const more = el("button", "frc-btn", "Show more");
     more.type = "button";
     more.hidden = true;
-    root.append(head, status, sub, kpis, srcH, srcs, colH, cols, filesH, tools, count, list, more);
+    root.append(head, status, progress, sub, kpis, srcH, srcs, colH, cols, filesH, tools, count, list, more);
     host.replaceChildren(root);
 
     function kpi(k, v, s) {
@@ -50916,7 +50925,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       arr.forEach((c) => {
         const row = el("div", "frc-col");
         const bytes = isNum(c.size_bytes) ? c.size_bytes : (isNum(c.on_disk_bytes) ? c.on_disk_bytes : null);
-        row.append(el("b", "", c.name || "?"), el("span", "", fmtInt(c.vectors) + " vectors"), el("span", "", c.model ? baseName(c.model) : "model Unknown"), el("span", "", isNum(c.dimensions) ? c.dimensions + "-d" : "dims Unknown"), el("span", "", fmtBytes(bytes)), el("span", "", "updated " + fmtAge(c.updated_at)));
+        row.append(el("b", "", c.name || "?"), el("span", "", fmtInt(c.vectors) + " vectors"), el("span", "", c.model || "model Unknown"), el("span", "", isNum(c.dimensions) ? c.dimensions + "-d" : "dims Unknown"), el("span", "", fmtBytes(bytes)), el("span", "", "updated " + fmtAge(c.updated_at)));
         cols.append(row);
       });
     }
@@ -50957,7 +50966,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const result = contents.error
         ? contents.error + (data ? " · Showing cached data" : " · Try again")
         : (data && data.available ? "Status refreshed" : "Index unavailable");
-      status.textContent = result + " · No index rebuild · Last checked " + new Date(contents.checkedAt).toLocaleTimeString();
+      status.textContent = result + (rebuild.disabled ? "" : " · No index rebuild") + " · Last checked " + new Date(contents.checkedAt).toLocaleTimeString();
       renderTop(); renderSelect(); renderSources(); renderCollections(); renderFiles();
     }
     search.addEventListener("input", () => { shown = CFG.fleetPageSize; renderFiles(); });
@@ -50973,6 +50982,52 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } finally {
         refresh.disabled = false;
         refresh.textContent = "Refresh";
+      }
+    });
+    async function requestRebuild(method) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), CFG.contentsTimeoutMs);
+      try {
+        const options = { method, cache: "no-store", signal: controller.signal };
+        if (method === "POST") {
+          options.headers = { "Content-Type": "application/json" };
+          options.body = "{}";
+        }
+        const response = await fetch(CFG.rebuildUrl, options);
+        const job = await response.json();
+        if (!response.ok) throw new Error(job.error || "HTTP " + response.status);
+        return job;
+      } finally { clearTimeout(timeout); }
+    }
+    rebuild.addEventListener("click", async () => {
+      rebuild.disabled = true;
+      status.textContent = "";
+      progress.textContent = "Starting search index rebuild...";
+      const started = Date.now();
+      try {
+        let job = await requestRebuild("POST");
+        const id = job.id;
+        while (job.state === "running") {
+          const elapsed = Date.now() - started;
+          if (elapsed >= CFG.rebuildWaitMs) throw new Error("Timed out waiting for status");
+          progress.textContent = "Rebuilding search from stored symbols... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
+          await new Promise(resolve => setTimeout(resolve, CFG.rebuildPollMs));
+          job = await requestRebuild("GET");
+          if (job.id !== id) throw new Error("Rebuild status changed");
+        }
+        if (job.state === "failed") {
+          progress.textContent = "Rebuild failed - " + (job.error || "Unknown error");
+          return;
+        }
+        if (job.state !== "complete" || !isNum(job.symbols)) throw new Error("Invalid rebuild status");
+        if (contents.promise) await contents.promise;
+        const latest = await getContents(true);
+        if (!loaded) apply(latest);
+        progress.textContent = "Search index rebuilt - " + fmtInt(job.symbols) + " stored symbols";
+      } catch (error) {
+        progress.textContent = "Rebuild unconfirmed - " + error.message;
+      } finally {
+        rebuild.disabled = false;
       }
     });
     contents.subs.add((d) => { if (loaded) apply(d); });

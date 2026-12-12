@@ -90,6 +90,13 @@ collections. A blank custom ID selects a project's built-in collection.
 Custom IDs create additional collections within a domain. Editing the display
 name or disabling retrieval leaves the file and its rows intact.
 
+The Rag Server card's **Rebuild Index** action sends an authenticated
+`POST /v1/rag/rebuild` with `{}`. Concurrent requests share one job.
+`GET /v1/rag/rebuild` reports its state, symbol count or failure reason.
+The daemon recreates full-text search from the active SQLite symbol inventory
+in a transaction with a 60-second query budget. Source scans and embedding
+generation remain separate producer tasks. **Refresh** only reads status.
+
 Authenticated clients can list collections at `GET /v1/rag/collections` (also
 `/api/rag/collections`). Missing files have null counts, bytes and timestamps.
 An unreadable or over-budget count is also null. A measured empty table reports
@@ -105,7 +112,7 @@ digests in project docs and threads.
 ```
 
 ```json
-{"action":"upsert","key":{"project_id":"demo","domain":"docs","id":"adr"},"scope":"model-v1","digest":"doc-1","vector":[1,0]}
+{"action":"upsert","key":{"project_id":"demo","domain":"docs","id":"adr"},"scope":"model-v1","model":"demo/model","digest":"doc-1","vector":[1,0]}
 ```
 
 ```json
@@ -120,7 +127,7 @@ digests in project docs and threads.
   letter or digit. Dots, underscores and hyphens are allowed. Consecutive dots,
   trailing dots and Windows device names are rejected.
 - Indexers supply finite embeddings and choose an exact scope identifying a
-  compatible model and revision. Use the same dimensions throughout a file.
+  compatible model and revision. Supply the embedding model ID in `model` when creating a shard. Existing model IDs cannot be changed by upserts. Use the same dimensions throughout a file.
   A producer can write a built-in work collection directly. Configure custom
   or personal collections before writing. Search accepts 1?32 results.
 - Files live under `index/vectors/projects/<project_id>/<domain>.vectors.sqlite3`.
