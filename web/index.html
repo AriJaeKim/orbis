@@ -19091,12 +19091,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="setting-name">Primary Fallback &amp; Drafts</div>
                 <div class="setting-desc">Used for quick commands &amp; local routing</div>
               </div>
-              <select class="tool-select" id="settingsDefaultModel" aria-label="Default Text-Gen Model" style="width:158px;">
-                <option value="Bonsai 27B Local">Bonsai 27B Local</option>
-                <option value="Claude Sonnet 5.5" selected>Claude Sonnet 5.5</option>
-                <option value="GPT-6.2 Sol">GPT-6.2 Sol</option>
-                <option value="Gemini 4 Neon">Gemini 4 Neon</option>
-              </select>
+              <div style="width:180px;max-width:52%">
+                <select class="tool-select" id="settingsDefaultModel" aria-label="Default Text-Gen Model" style="width:100%"></select>
+                <form id="settingsCustomModelForm" hidden>
+                  <input class="tool-select" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256" style="width:100%">
+                  <button type="submit" class="tool-btn">Save model</button>
+                </form>
+              </div>
             </div>
           </div>
 
@@ -21935,12 +21936,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (lowFam.includes("codex")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultra"];
     return ["Auto", "Low", "Medium", "High", "XHigh"];
   };
-  function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}) {
-    const aliases = new Map(Object.entries({
+  const modelAliases = new Map(Object.entries({
       claudeAgent: "Claude", claude: "Claude", codex: "Codex", antigravity: "Antigravity",
       gemini: "Antigravity", Gemini: "Antigravity", bonsai: "Bonsai (Local)",
       qwen4: "Local", ollama: "Ollama", codex_api: "Codex API Key"
-    }));
+  }));
+
+  function collectModelRows(data, registry, capabilities, custom, instanceIds, includeUnavailable = false) {
+    const aliases = modelAliases;
     const rows = new Map();
     const enabled = new Set();
     const names = new Map();
@@ -21952,8 +21955,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let family = aliases.get(key) || names.get(key) || key;
       if (!aliases.has(key) && (BUILTIN_COMPOSER_PROVIDERS.includes(family)
           || (instanceIds.has(family) && instanceIds.get(family) !== key))) family += " (" + key + ")";
-      const id = (typeof model === "string" ? model : model?.id || model?.slug)?.trim?.();
-      if (!family || !id || id === "Auto" || /gemini-4-carbon/i.test(id) || Object.hasOwn(Object.prototype, family)) return;
+      const raw = typeof model === "string" ? model : model?.id || model?.slug;
+      const id = typeof raw === "string" ? raw.trim() : "";
+      if (!family || !id || id === "Auto" || (!includeUnavailable && /gemini-4-carbon/i.test(id)) || Object.hasOwn(Object.prototype, family)) return;
       if (!aliases.has(key)) instanceIds.set(family, key);
       if (!rows.has(family)) rows.set(family, new Map());
       const models = rows.get(family);
@@ -21990,6 +21994,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     for (const p of capabilities.profiles || []) {
       if (enabled.has(p.provider)) add(p.provider, p.model);
     }
+    return rows;
+  }
+
+  let fallbackSources;
+  function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}) {
+    const rows = collectModelRows(data, registry, capabilities, custom, instanceIds);
+    fallbackSources = {data, registry, capabilities, custom};
+    refreshFallbackCatalog();
     const catalog = window.FW_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
     for (const [family, models] of rows) {
       catalog.push(...models.values());
@@ -22355,6 +22367,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         list.append(row);
       }
       syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, {skipSave:true});
+      renderFallbackModels();
       window.__fwRefreshModelSheet?.();
     }
     async function request(method, value, id) {
@@ -23578,7 +23591,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     },
     licensed: false,
     ribbonDismissed: false,
-    defaultModel: "Claude Sonnet 5.5",
+    defaultModel: "claude-sonnet-5-5",
     voiceListening: false,
     attachments: [],
     ragEnabled: true,
@@ -23672,7 +23685,109 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     complex: "Complex (Pro Mode) — Full telemetry, pace/burn math, custom Core, hooks, and encryption-at-rest"
   };
 
+  // The native harness rejects Carbon even if a provider advertises it.
+  function unavailableFallback(id) {
+    return /gemini[-_]4[-_]carbon/i.test(id);
+  }
+
+  let fallbackCatalog = DEFAULT_T3_MODEL_CATALOG;
+  function refreshFallbackCatalog(custom) {
+    if (!fallbackSources) fallbackSources = {data: {}, registry: {}, capabilities: {}, custom: {}};
+    if (custom) fallbackSources.custom = {providers: custom};
+    const {data, registry, capabilities} = fallbackSources;
+    const rows = collectModelRows(data, registry, capabilities, fallbackSources.custom, new Map(), true);
+    fallbackCatalog = DEFAULT_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
+    for (const models of rows.values()) fallbackCatalog.push(...models.values());
+    renderFallbackModels();
+  }
+  window.__fwRefreshFallbackCatalog = refreshFallbackCatalog;
+
+  let fallbackSignature;
+  function renderFallbackModels(live = window.liveData, force = false) {
+    const select = $("settingsDefaultModel");
+    const form = $("settingsCustomModelForm");
+    if (!select || !form || !form.hidden || (!force && document.activeElement === select)) return;
+    const groups = new Map();
+    function add(provider, id, label) {
+      if (typeof provider !== "string" || typeof id !== "string" || !id.trim() || id === "Auto") return;
+      const group = provider === "colab" ? "Colab" : provider === "Antigravity" ? "Antigravity / Gemini"
+        : ["Local", "Bonsai (Local)"].includes(provider) ? "Local LLM" : provider;
+      if (!groups.has(group)) groups.set(group, new Map());
+      const models = groups.get(group);
+      const display = Object.hasOwn(MODEL_DISPLAY_LABELS, id) ? MODEL_DISPLAY_LABELS[id] : id;
+      if (!models.has(id)) models.set(id, typeof label === "string" && label && label !== id ? label : display);
+    }
+    for (const m of fallbackCatalog) add(m.provider, m.id, m.label);
+    for (const [name, profile] of apiProfiles) for (const id of profile.models) add(name, id);
+    for (const [name, id] of window.fwHarnessTargets || []) add(name, id);
+    for (const cp of state.customProviders) for (const id of cp.models) add(cp.name, id);
+    for (const [name, p] of Object.entries(live?.providers || {})) {
+      if (p?.enabled === false || !Array.isArray(p?.models)) continue;
+      const family = modelAliases.get(name) || (name === "colab" ? "Colab" : p.display_name || name);
+      for (const m of p.models) add(family, typeof m === "string" ? m : m?.id, m?.label);
+    }
+    const saved = state.defaultModel;
+    if (saved !== "Auto" && ![...groups.values()].some(models => models.has(saved))) add("Saved", saved);
+    const signature = JSON.stringify([...groups].map(([name, models]) => [name, [...models]]));
+    if (signature !== fallbackSignature) {
+      const options = document.createDocumentFragment();
+      function option(parent, id, label) {
+        const item = document.createElement("option");
+        item.value = id;
+        item.disabled = unavailableFallback(id);
+        item.textContent = label + (item.disabled ? " (unavailable)" : "");
+        parent.append(item);
+      }
+      option(options, "Auto", "Auto (Best Available)");
+      for (const [name, models] of groups) {
+        const group = document.createElement("optgroup");
+        group.label = name;
+        for (const [id, label] of models) option(group, id, label);
+        options.append(group);
+      }
+      option(options, "", "Custom model...");
+      select.replaceChildren(options);
+      fallbackSignature = signature;
+    }
+    if (select.value !== saved) select.value = saved;
+  }
+
+  function setFallbackModel(id) {
+    state.defaultModel = id;
+    $("settingsCustomModelForm").hidden = true;
+    renderFallbackModels(window.liveData, true);
+    saveCustomization();
+    showToast("Default model set to " + id);
+  }
+
+  function wireFallbackModels() {
+    const select = $("settingsDefaultModel");
+    const form = $("settingsCustomModelForm");
+    const input = $("settingsCustomModelId");
+    select.addEventListener("blur", () => renderFallbackModels());
+    select.addEventListener("change", () => {
+      if (select.value) return setFallbackModel(select.value);
+      form.hidden = false;
+      input.focus();
+    });
+    input.addEventListener("input", () => input.setCustomValidity(""));
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const id = input.value.trim();
+      if (!id || id.length > 256 || /[\u0000-\u001f\u007f<>]/.test(id) || unavailableFallback(id)) {
+        input.setCustomValidity("Enter an available model ID of up to 256 characters.");
+        input.reportValidity();
+        return;
+      }
+      setFallbackModel(id);
+      input.value = "";
+      select.focus();
+    });
+    renderFallbackModels();
+  }
+
   function renderProvidersModelsSettings() {
+    renderFallbackModels();
     const builtinHost = $("settingsBuiltinProvidersList");
     const customHost = $("settingsCustomProvidersList");
     const countTag = $("settingsProvidersCountTag");
@@ -25915,6 +26030,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function saveCustomization() {
     try {
       const payload = {
+        defaultModel: state.defaultModel,
         overviewBlocks: state.overviewBlocks,
         providers: state.providers.map((p) => ({
           id: p.id,
@@ -25948,6 +26064,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
+        if (typeof parsed.defaultModel === "string" && parsed.defaultModel.trim()) state.defaultModel = parsed.defaultModel;
         if (parsed.overviewBlocks && typeof parsed.overviewBlocks === "object") {
           OVERVIEW_BLOCK_DEFS.forEach((def) => {
             if (typeof parsed.overviewBlocks[def.key] === "boolean") {
@@ -28826,8 +28943,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       changes.push("Build tempo -> Safe");
     }
     if (low.includes("bonsai") || low.includes("local-first")) {
-      state.defaultModel = "Bonsai 2.5 27B (Local)";
-      if ($("settingsDefaultModel")) $("settingsDefaultModel").value = "Bonsai 27B Local";
+      setFallbackModel("bonsai-2.5-27b");
       syncComposerModelCascade("Bonsai (Local)", "Bonsai 2.5 27B (Local)");
       changes.push("Default model -> Bonsai 2.5 27B (Local)");
     }
@@ -37449,29 +37565,25 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (targetMode === "vibe") {
       state.simpleTempo = onboardingDraft.vibeAutoApprove ? "fast" : "safe";
       state.askClarifyByMode.vibe = !!onboardingDraft.vibeClarify;
+      let fallback = "claude-sonnet-5-5";
       const provChoice = onboardingDraft.vibeProvider || "Auto";
       if (provChoice === "Claude") {
         syncComposerModelCascade("Claude", "Auto", "Auto");
-        state.defaultModel = "Claude Sonnet 5.5";
       } else if (provChoice === "Codex") {
         syncComposerModelCascade("Codex", "Auto", "Auto");
-        state.defaultModel = "GPT-6.2 Sol";
+        fallback = "gpt-6.2-sol";
       } else if (provChoice === "Gemini") {
         syncComposerModelCascade("Antigravity", "Auto", "Auto");
-        state.defaultModel = "Gemini 4 Neon";
+        fallback = "gemini-4-neon";
       } else if (provChoice === "Local Bonsai") {
         syncComposerModelCascade("Bonsai (Local)", "Bonsai 2.5 27B (Local)", "Auto");
-        state.defaultModel = "Bonsai 2.5 27B (Local)";
+        fallback = "bonsai-2.5-27b";
         const bonsai = state.providers.find((p) => p.id === "bonsai");
         if (bonsai) bonsai.enabledOnOverview = true;
       } else {
         syncComposerModelCascade("Auto", "Auto", "Auto");
-        state.defaultModel = "Claude Sonnet 5.5";
       }
-      if ($("settingsDefaultModel")) {
-        $("settingsDefaultModel").value = state.defaultModel;
-      }
-      saveCustomization();
+      setFallbackModel(fallback);
       applyMode("vibe", { skipOnboardingSync: true });
       renderOverviewProviders();
       renderCustomizeModal();
@@ -39587,11 +39699,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     }
 
-    $("settingsDefaultModel").addEventListener("change", (e) => {
-      state.defaultModel = e.target.value;
-      renderOverviewStatus();
-      showToast("Default model set to " + state.defaultModel);
-    });
+    wireFallbackModels();
 
     function runSettingsCustom(cmd) {
       const res = applyCustomCommand(cmd);
@@ -42087,6 +42195,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function hydrateFromLive(data, opts) {
     hydrateDelegatePreference(data?.toggles);
+    renderFallbackModels(data);
     const forceRender = !!(opts && opts.force);
     if (!forceRender && shouldSkipBackgroundHydrate()) {
       liveData = data;
@@ -77059,6 +77168,7 @@ function openServerOrigin(raw) {
     if (res.ok && res.data) {
       const items = Array.isArray(res.data) ? res.data : (Array.isArray(res.data.providers) ? res.data.providers : []);
       waveACustomProviders = items.slice();
+      window.__fwRefreshFallbackCatalog?.(items);
       if (waCountTag) waCountTag.textContent = items.length + " custom";
       renderCustomProvidersList(items);
       if (typeof populateLoopProviderSelect === "function" && loopEditDlg && loopEditDlg.open && loopEditProvider) {
