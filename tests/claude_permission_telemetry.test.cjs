@@ -52,9 +52,10 @@ test("composer Claude permission mode persists in localStorage and is sent only 
   assert.equal(api.set("plan"), false);
   assert.equal(store[PERM_KEY], "dontAsk");
 
-  // An explicit Default is sent so it can override a daemon-side default.
+  // Default never sends the field, so a newer page stays compatible with an older daemon.
   assert.equal(api.set("default"), true);
-  assert.deepEqual(J(api.promptFields()), { permission_mode: "default" });
+  assert.equal(store[PERM_KEY], "default");
+  assert.deepEqual(J(api.promptFields()), {});
 
   // Reload restores the saved choice; a tampered stored value fails closed to unset.
   assert.equal(api.set("bypassPermissions"), true);
@@ -134,4 +135,57 @@ test("live trace ingestion and the finished reply footer both apply the executed
   assert.match(footer, /meta\.provider \|\| meta\.model/);
   // Each new working bubble starts from an unresolved route.
   assert.match(html, /if \(existing\) return;\s*fwResolvedRoute = null;/);
+});
+
+function fakeResponse(status, body) {
+  return { status, ok: status >= 200 && status < 300,
+    clone() { return this; }, json: async () => body };
+}
+
+test("an older daemon's 400 invalid_request retries once without permission_mode and shows a hint", async () => {
+  const store = {};
+  const { selects, api } = permContext(store);
+  api.set("acceptEdits");
+  const body = JSON.stringify({ prompt: "hi", ...api.promptFields(), mode: "default" });
+  assert.match(body, /"permission_mode":"acceptEdits"/);
+
+  const sent = [];
+  const hints = [];
+  const post = async (b) => {
+    sent.push(b);
+    return "permission_mode" in JSON.parse(b)
+      ? fakeResponse(400, { ok: false, error: { code: "invalid_request" } })
+      : fakeResponse(200, { ok: true });
+  };
+  const resp = await api.postWithFallback(post, body, (h) => hints.push(h));
+  assert.equal(resp.status, 200);
+  assert.equal(sent.length, 2);
+  assert.ok(!("permission_mode" in JSON.parse(sent[1])));
+  assert.deepEqual(JSON.parse(sent[1]), { prompt: "hi", mode: "default" });
+  assert.deepEqual(hints, ["Daemon doesn't support Claude permission modes yet"]);
+  assert.equal(selects[0].hint.textContent, "Daemon doesn't support Claude permission modes yet");
+  // Later prompts in the session stop sending the unsupported field.
+  assert.deepEqual(J(api.promptFields()), {});
+  assert.equal(api.isUnsupported(), true);
+  // The saved choice is untouched.
+  assert.equal(store[PERM_KEY], "acceptEdits");
+});
+
+test("permission_mode fallback never retries unrelated failures or bodies without the field", async () => {
+  const { api } = permContext({});
+  const withMode = JSON.stringify({ prompt: "hi", permission_mode: "dontAsk" });
+  for (const [status, error] of [[400, { code: "invalid_permission_mode" }], [403, { code: "runtime_mode_ceiling" }],
+    [503, { code: "managed_policy_unavailable" }], [400, "invalid_request-ish"]]) {
+    let calls = 0;
+    const resp = await api.postWithFallback(async () => { calls++; return fakeResponse(status, { ok: false, error }); }, withMode);
+    assert.equal(resp.status, status);
+    assert.equal(calls, 1, `${status} ${JSON.stringify(error)}`);
+  }
+  let calls = 0;
+  const resp = await api.postWithFallback(async () => { calls++; return fakeResponse(400, { error: { code: "invalid_request" } }); },
+    JSON.stringify({ prompt: "hi" }));
+  assert.equal(resp.status, 400);
+  assert.equal(calls, 1);
+  assert.equal(api.isUnsupported(), false);
+  assert.match(html, /postWithFallback\(postBody, promptBody/);
 });

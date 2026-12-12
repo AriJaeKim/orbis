@@ -34016,7 +34016,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         bypassPermissions: "Runs every tool without asking. Use only in a workspace you trust."
       });
       const isMode = (v) => typeof v === "string" && Object.prototype.hasOwnProperty.call(MODES, v);
-      // Unset (never chosen) is distinct from an explicit "default", so a daemon-side default still applies.
+      const UNSUPPORTED_HINT = "Daemon doesn't support Claude permission modes yet";
+      // Set for the page session once an older daemon rejected `permission_mode`; never persisted.
+      let unsupported = false;
+      // "default" is the CLI's own behaviour and is never sent, so older daemons keep working.
       const stored = () => {
         try { const v = localStorage.getItem(STORAGE_KEY); return isMode(v) ? v : ""; } catch (_) { return ""; }
       };
@@ -34029,13 +34032,35 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           api.sync();
           return true;
         },
-        promptFields() { const m = stored(); return m ? { permission_mode: m } : {}; },
+        promptFields() { const m = stored(); return m && m !== "default" && !unsupported ? { permission_mode: m } : {}; },
+        isUnsupported() { return unsupported; },
+        markUnsupported() { unsupported = true; api.sync(); },
+        // POST `body`; if an older daemon answers 400 invalid_request to a body carrying
+        // `permission_mode`, retry once without it and show an inline hint.
+        async postWithFallback(post, body, onFallback) {
+          const resp = await post(body);
+          if (resp.status !== 400) return resp;
+          let parsed = null;
+          try { parsed = JSON.parse(body); } catch (_) { return resp; }
+          if (!parsed || typeof parsed !== "object" || !("permission_mode" in parsed)) return resp;
+          let code = "";
+          try {
+            const data = await resp.clone().json();
+            const err = data && data.error;
+            code = err && typeof err === "object" ? err.code : err;
+          } catch (_) { return resp; }
+          if (code !== "invalid_request") return resp;
+          delete parsed.permission_mode;
+          api.markUnsupported();
+          if (typeof onFallback === "function") onFallback(UNSUPPORTED_HINT);
+          return post(JSON.stringify(parsed));
+        },
         sync() {
           const mode = api.get();
           document.querySelectorAll("select[data-claude-perm]").forEach((sel) => {
             sel.value = mode;
             const hint = sel.parentElement && sel.parentElement.querySelector("[data-claude-perm-hint]");
-            if (hint) hint.textContent = MODES[mode];
+            if (hint) hint.textContent = unsupported ? UNSUPPORTED_HINT : MODES[mode];
           });
         },
         bind() {
@@ -36978,13 +37003,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         });
-      const post = () => fetch("/api/prompt", {
+      const postBody = (body) => fetch("/api/prompt", {
         method: "POST",
         credentials: "same-origin",
         headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
         signal: ac.signal,
-        body: promptBody,
+        body,
       });
+      // Older daemons reject unknown `permission_mode` with 400 invalid_request: retry without it.
+      const post = () => window.fwClaudePermissionMode
+        ? window.fwClaudePermissionMode.postWithFallback(postBody, promptBody, (hint) => showToast(hint))
+        : postBody(promptBody);
       const { resp, data } = await sendThreadPrompt(async () => {
         const response = await post();
         if (response.status !== 401) return response;

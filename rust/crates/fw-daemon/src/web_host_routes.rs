@@ -73,6 +73,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
+    managed_policy::{PolicyPlatform, RuntimeMode, managed_policy_path, read_managed_policy_file},
     redact::scrub_for_export,
     secrets,
 };
@@ -320,8 +321,11 @@ pub const MAX_CLI_PROMPT_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 /// Environment variable overriding the default working directory for spawned CLI prompt runners.
 pub const CLI_WORKSPACE_DIR_ENV: &str = "FW_WORKSPACE_DIR";
-/// Optional daemon-wide default for native `claude -p` turns (`FW_CLAUDE_PERMISSION_MODE`).
-/// Unset or not an exact allow-list value means no `--permission-mode` flag (fail closed).
+/// Optional daemon-wide default for native `claude -p` turns served by synchronous
+/// `/api/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It does not apply to ad-hoc, backlog or
+/// delegated runs, which never receive a `--permission-mode` flag from this path.
+/// Unset or not an exact allow-list value means no `--permission-mode` flag (fail closed), and a
+/// default above the managed policy's `limits.max_runtime_mode` is dropped (also no flag).
 pub const CLAUDE_PERMISSION_MODE_ENV: &str = "FW_CLAUDE_PERMISSION_MODE";
 /// Error code returned with HTTP 400 for a `permission_mode` outside the allow-list.
 const INVALID_PERMISSION_MODE_ERROR: &str = "invalid_permission_mode";
@@ -371,6 +375,49 @@ fn resolve_claude_permission_mode(
     Ok(env_default
         .and_then(|raw| ClaudePermissionMode::parse(raw).ok())
         .flatten())
+}
+
+/// The runtime mode a Claude CLI permission mode grants; `None` (CLI default) is the narrowest.
+fn claude_permission_runtime_mode(mode: Option<ClaudePermissionMode>) -> RuntimeMode {
+    match mode {
+        None => RuntimeMode::ApprovalRequired,
+        Some(ClaudePermissionMode::AcceptEdits) => RuntimeMode::AutoAcceptEdits,
+        Some(ClaudePermissionMode::DontAsk) => RuntimeMode::Auto,
+        Some(ClaudePermissionMode::BypassPermissions) => RuntimeMode::FullAccess,
+    }
+}
+
+/// How the managed policy's `limits.max_runtime_mode` ceiling treats a resolved Claude mode.
+#[derive(Debug, PartialEq, Eq)]
+enum ClaudeModeCeiling {
+    Allowed(Option<ClaudePermissionMode>),
+    /// An explicit request mode above the ceiling.
+    Refused,
+    /// The managed policy cannot be read (fail closed).
+    PolicyUnavailable,
+}
+
+/// Apply the administrator's `limits.max_runtime_mode` ceiling to the resolved mode. A mode from
+/// the daemon-wide env default is dropped to `None` (no flag); an explicit request is refused.
+fn enforce_claude_mode_ceiling(
+    mode: Option<ClaudePermissionMode>,
+    explicit: bool,
+    policy_path: &Path,
+) -> ClaudeModeCeiling {
+    if mode.is_none() {
+        return ClaudeModeCeiling::Allowed(None);
+    }
+    let ceiling = match read_managed_policy_file(policy_path) {
+        Ok(policy) => policy.and_then(|p| p.limits.max_runtime_mode),
+        Err(_) => return ClaudeModeCeiling::PolicyUnavailable,
+    };
+    if !claude_permission_runtime_mode(mode).is_above(ceiling) {
+        ClaudeModeCeiling::Allowed(mode)
+    } else if explicit {
+        ClaudeModeCeiling::Refused
+    } else {
+        ClaudeModeCeiling::Allowed(None)
+    }
 }
 
 fn push_claude_permission_mode(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
@@ -5464,6 +5511,9 @@ pub struct WebHostConfig {
     pub(crate) task_routing_toggles: Option<ToggleStore>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
+    /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
+    /// modes; injectable for tests.
+    managed_policy_path: PathBuf,
 }
 
 const PROMPT_RUNNING: u8 = 0;
@@ -5698,7 +5748,15 @@ impl WebHostConfig {
             task_routing_toggles: None,
             local_llm: Arc::default(),
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
+            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
         }
+    }
+
+    /// Read the managed policy ceiling from `path` instead of the platform default.
+    #[must_use]
+    pub fn with_managed_policy_path(mut self, path: PathBuf) -> Self {
+        self.managed_policy_path = path;
+        self
     }
 
     #[cfg(test)]
@@ -8889,6 +8947,16 @@ fn respond_api_prompt_inner(
     }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
+    // Validate the explicit request mode before any branch so ad-hoc and backlog sends cannot
+    // smuggle an invalid value. Ad-hoc runs have no permission-mode plumbing, so a non-default
+    // mode there is refused instead of silently ignored.
+    match resolve_claude_permission_mode(req.permission_mode.as_deref(), None) {
+        Err(()) => return error(400, INVALID_PERMISSION_MODE_ERROR),
+        Ok(Some(_)) if wants_adhoc => {
+            return error(400, "permission_mode_unsupported_for_ad_hoc");
+        }
+        Ok(_) => {}
+    }
     if wants_adhoc && wants_backlog {
         return error(400, "invalid_request");
     }
@@ -9172,6 +9240,26 @@ fn respond_api_prompt_inner(
         Ok(mode) => mode,
         Err(()) => return error(400, INVALID_PERMISSION_MODE_ERROR),
     };
+    let explicit_permission_mode = req
+        .permission_mode
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty());
+    let default_policy_path;
+    let policy_path = match config {
+        Some(cfg) => cfg.managed_policy_path.as_path(),
+        None => {
+            default_policy_path = managed_policy_path(PolicyPlatform::current());
+            default_policy_path.as_path()
+        }
+    };
+    let permission_mode =
+        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, policy_path) {
+            ClaudeModeCeiling::Allowed(mode) => mode,
+            ClaudeModeCeiling::Refused => return error(403, "runtime_mode_ceiling"),
+            ClaudeModeCeiling::PolicyUnavailable => {
+                return error(503, "managed_policy_unavailable");
+            }
+        };
 
     let raw_provider = req
         .provider
@@ -11995,12 +12083,158 @@ pub(crate) mod tests {
         assert!(!args.iter().any(|a| a == "--permission-mode"));
     }
 
+    fn unique_temp_policy_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-claude-mode-ceiling-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("policy.json")
+    }
+
+    fn write_ceiling_policy(path: &Path, ceiling: &str) {
+        fs::write(
+            path,
+            format!(
+                r#"{{"schema_version":1,"organization":"Example","limits":{{"max_runtime_mode":"{ceiling}"}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn claude_permission_modes_map_to_runtime_modes_and_env_default_is_clamped() {
+        use ClaudePermissionMode::{AcceptEdits, BypassPermissions, DontAsk};
+        assert_eq!(claude_permission_runtime_mode(None), RuntimeMode::ApprovalRequired);
+        assert_eq!(claude_permission_runtime_mode(Some(AcceptEdits)), RuntimeMode::AutoAcceptEdits);
+        assert_eq!(claude_permission_runtime_mode(Some(DontAsk)), RuntimeMode::Auto);
+        assert_eq!(claude_permission_runtime_mode(Some(BypassPermissions)), RuntimeMode::FullAccess);
+
+        let path = unique_temp_policy_path("clamp");
+        // No policy file: nothing is clamped.
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(BypassPermissions), true, &path),
+            ClaudeModeCeiling::Allowed(Some(BypassPermissions))
+        );
+        write_ceiling_policy(&path, "auto-accept-edits");
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
+            ClaudeModeCeiling::Allowed(Some(AcceptEdits))
+        );
+        // An env default above the ceiling is dropped (no flag); an explicit one is refused.
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(DontAsk), false, &path),
+            ClaudeModeCeiling::Allowed(None)
+        );
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(DontAsk), true, &path),
+            ClaudeModeCeiling::Refused
+        );
+        // No mode needs no policy read, even when the policy is unreadable.
+        fs::write(&path, "{bad policy").unwrap();
+        assert_eq!(enforce_claude_mode_ceiling(None, false, &path), ClaudeModeCeiling::Allowed(None));
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
+            ClaudeModeCeiling::PolicyUnavailable
+        );
+    }
+
+    #[test]
+    fn post_api_prompt_enforces_managed_policy_runtime_mode_ceiling_on_permission_mode() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let policy = unique_temp_policy_path("route");
+        write_ceiling_policy(&policy, "approval-required");
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy.clone())
+            .with_prompt_executor(executor.clone());
+        let post = |mode: Option<&str>| {
+            let mut body = json!({
+                "prompt": "test", "provider": "claude", "model": "claude-sonnet-5-5"
+            });
+            if let Some(mode) = mode {
+                body["permission_mode"] = json!(mode);
+            }
+            let body = serde_json::to_vec(&body).unwrap();
+            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+        };
+
+        for mode in ["bypassPermissions", "dontAsk", "acceptEdits"] {
+            let resp = post(Some(mode));
+            assert_eq!(resp.status, 403, "{mode}");
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "runtime_mode_ceiling", "{mode}");
+        }
+        // Refused requests never reach the executor.
+        assert!(executor.recorded.lock().unwrap().is_empty());
+
+        // The CLI default stays allowed under the tightest ceiling.
+        for mode in [None, Some("default")] {
+            assert_eq!(post(mode).status, 200);
+            assert_eq!(executor.recorded.lock().unwrap().last().unwrap().permission_mode, None);
+        }
+
+        // A mode at the ceiling is allowed.
+        write_ceiling_policy(&policy, "auto-accept-edits");
+        assert_eq!(post(Some("acceptEdits")).status, 200);
+        assert_eq!(
+            executor.recorded.lock().unwrap().last().unwrap().permission_mode,
+            Some(ClaudePermissionMode::AcceptEdits)
+        );
+        assert_eq!(post(Some("bypassPermissions")).status, 403);
+
+        // An unreadable policy fails closed with 503 and never reaches the executor.
+        let before = executor.recorded.lock().unwrap().len();
+        fs::write(&policy, "{bad policy").unwrap();
+        let resp = post(Some("acceptEdits"));
+        assert_eq!(resp.status, 503);
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "managed_policy_unavailable");
+        assert_eq!(post(None).status, 200, "no mode needs no policy");
+        assert_eq!(executor.recorded.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn post_api_prompt_validates_permission_mode_before_ad_hoc_and_backlog_branches() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(unique_temp_policy_path("adhoc"))
+            .with_prompt_executor(executor.clone());
+        let post = |extra: Value| {
+            let mut body = json!({ "prompt": "test", "provider": "claude" });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let body = serde_json::to_vec(&body).unwrap();
+            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+        };
+        for flag in ["ad_hoc", "save_to_backlog"] {
+            let resp = post(json!({ flag: true, "permission_mode": "plan" }));
+            assert_eq!(resp.status, 400, "{flag}");
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode", "{flag}");
+        }
+        let resp = post(json!({ "ad_hoc": true, "permission_mode": "bypassPermissions" }));
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            parse_json_body(&resp)["error"]["code"],
+            "permission_mode_unsupported_for_ad_hoc"
+        );
+        assert!(executor.recorded.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn post_api_prompt_validates_and_forwards_permission_mode() {
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot { status: &status, providers: &providers };
         let executor = Arc::new(StubPromptExecutor::new("ok"));
-        let cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(unique_temp_policy_path("none"))
+            .with_prompt_executor(executor.clone());
         let post = |mode: Value| {
             let body = serde_json::to_vec(&json!({
                 "prompt": "test", "provider": "claude", "model": "claude-sonnet-5-5",
