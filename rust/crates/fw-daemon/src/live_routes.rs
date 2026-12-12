@@ -407,6 +407,12 @@ pub struct RagContentsReport {
     pub available: bool,
     pub index_path: Option<String>,
     pub size_bytes: Option<u64>,
+    /// Main `symbols.sqlite3` bytes (lstat; `None` if missing or a symlink, never `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_bytes: Option<u64>,
+    /// `-wal` sidecar bytes (lstat; `None` if missing or a symlink, never `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_bytes: Option<u64>,
     pub total_files: Option<u64>,
     pub total_chunks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,6 +435,8 @@ impl RagContentsReport {
             available: false,
             index_path: None,
             size_bytes: None,
+            db_bytes: None,
+            wal_bytes: None,
             total_files: None,
             total_chunks: None,
             vectors: None,
@@ -916,10 +924,13 @@ impl RagBackend for LocalRagBackend {
                 Some("sqlite-file-meta".to_owned()),
             ),
         };
+        let (db_bytes, wal_bytes) = crate::rag_sqlite::sqlite_db_and_wal_bytes(path);
         RagContentsReport {
             available: true,
             index_path: path.file_name().map(|n| n.to_string_lossy().into_owned()),
             size_bytes: Some(size_bytes),
+            db_bytes,
+            wal_bytes,
             total_files,
             total_chunks,
             vectors,
@@ -5001,6 +5012,8 @@ mod tests {
                 available: true,
                 index_path: Some("symbols.sqlite3".to_owned()),
                 size_bytes: Some(1024),
+                db_bytes: None,
+                wal_bytes: None,
                 total_files: Some(12),
                 total_chunks: Some(140),
                 vectors: Some(90),
@@ -5289,6 +5302,11 @@ mod tests {
         let report = backend.contents(false);
         assert!(report.available);
         assert_eq!(report.size_bytes, Some(17));
+        assert_eq!(report.db_bytes, Some(17));
+        assert_eq!(report.wal_bytes, None, "missing -wal is unknown, not 0");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["db_bytes"], 17);
+        assert!(json.get("wal_bytes").is_none());
         assert_eq!(report.index_path.as_deref(), Some("symbols.sqlite3"));
         assert!(!backend.probe(&["foo".to_owned()]).available);
         let _ = std::fs::remove_dir_all(&dir);
@@ -7443,6 +7461,8 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
                     available: true,
                     index_path: Some("symbols.sqlite3".into()),
                     size_bytes: Some(128),
+                    db_bytes: None,
+                    wal_bytes: None,
                     total_files: Some(10),
                     total_chunks: Some(50),
                     vectors: None,
