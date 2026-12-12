@@ -505,15 +505,14 @@ fn assemble_thread_messages(
                     explicit_model: None,
                 },
                 |_| None,
-            ) {
-                if let Some(CompactionSummary::Fallback(text)) = result.summary {
-                    eligible = eligible
-                        .into_iter()
-                        .zip(result.turns)
-                        .filter_map(|(msg, turn)| (!turn.is_empty()).then_some(msg))
-                        .collect();
-                    summary = Some(ChatMessage::assistant(text));
-                }
+            ) && let Some(CompactionSummary::Fallback(text)) = result.summary
+            {
+                eligible = eligible
+                    .into_iter()
+                    .zip(result.turns)
+                    .filter_map(|(msg, turn)| (!turn.is_empty()).then_some(msg))
+                    .collect();
+                summary = Some(ChatMessage::assistant(text));
             }
         }
         ContextAction::None => {}
