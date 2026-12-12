@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Person;
 import android.content.Intent;
+import android.content.LocusId;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.graphics.drawable.Icon;
@@ -56,8 +57,8 @@ final class MessageBubbles {
         }
     }
 
-    private static Person bot(String name) {
-        return new Person.Builder().setName(name).setBot(true).build();
+    private static Person senderPerson(String name) {
+        return new Person.Builder().setName(name).setKey(name).setImportant(true).build();
     }
 
     static boolean post(Activity activity, String entry, BubbleMessage message) {
@@ -69,28 +70,34 @@ final class MessageBubbles {
                     .setAction(Intent.ACTION_VIEW).setIdentifier(id)
                     .putExtra(PageBubbles.EXTRA_PAGE, BubblePage.CHATS.id)
                     .putExtra(EXTRA_THREAD_ID, message.threadId);
+            Icon icon = Icon.createWithResource(activity, R.mipmap.ic_launcher);
+            LocusId locusId = new LocusId(id);
             ShortcutManager shortcuts = activity.getSystemService(ShortcutManager.class);
             if (!shortcuts.isRateLimitingActive()) {
                 shortcuts.pushDynamicShortcut(new ShortcutInfo.Builder(activity, id)
                         .setShortLabel(message.title)
-                        .setIcon(Icon.createWithResource(activity, R.mipmap.ic_launcher))
+                        .setIcon(icon)
                         .setIntent(target)
-                        .setPerson(bot(message.sender))
+                        .setPerson(senderPerson(message.sender))
+                        .setLocusId(locusId)
                         .setCategories(Collections.singleton(ShortcutInfo.SHORTCUT_CATEGORY_CONVERSATION))
                         .setLongLived(true)
                         .build());
             } else if (shortcuts.getDynamicShortcuts().stream().noneMatch(s -> id.equals(s.getId()))) {
                 return false;
             }
-            PendingIntent content = PendingIntent.getActivity(activity, NOTIFICATION_ID, target,
+            int requestCode = id.hashCode();
+            PendingIntent content = PendingIntent.getActivity(activity, requestCode, target,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            PendingIntent bubbleIntent = PendingIntent.getActivity(activity, requestCode, target,
+                    PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             Notification.MessagingStyle style = new Notification.MessagingStyle(new Person.Builder()
                     .setName("You").build()).setConversationTitle(message.title).setGroupConversation(false);
             history.add(id, message);
             for (BubbleMessage recent : history.recent(id)) {
-                style.addMessage(recent.text, recent.timestampMs, bot(recent.sender));
+                style.addMessage(recent.text, recent.timestampMs, senderPerson(recent.sender));
             }
-            Notification.BubbleMetadata bubble = new Notification.BubbleMetadata.Builder(id)
+            Notification.BubbleMetadata bubble = new Notification.BubbleMetadata.Builder(bubbleIntent, icon)
                     .setDesiredHeight(HEIGHT_DP)
                     .setAutoExpandBubble(message.autoExpand)
                     .setSuppressNotification(activity.hasWindowFocus())
@@ -101,6 +108,7 @@ final class MessageBubbles {
                     .setCategory(Notification.CATEGORY_MESSAGE)
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setShortcutId(id)
+                    .setLocusId(locusId)
                     .setContentIntent(content)
                     .setOnlyAlertOnce(message.manual)
                     .setBubbleMetadata(bubble)
