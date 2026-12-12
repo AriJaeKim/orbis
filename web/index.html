@@ -73957,9 +73957,18 @@ details.new-advanced-menu > summary:hover {
   let savedRatio = null;
   let suppressClickUntil = 0;
 
-  function clampOrbPos(x, y) {
-    const vw = window.innerWidth || 390;
-    const vh = window.innerHeight || 844;
+  // Pointer coordinates are viewport pixels, but zoom scales the nav's CSS offsets.
+  function orbViewport() {
+    const zoom = Number(getComputedStyle(nav).getPropertyValue("--fw-menu-scale"));
+    const scale = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+    return {
+      scale,
+      vw: (window.innerWidth || 390) / scale,
+      vh: (window.innerHeight || 844) / scale,
+    };
+  }
+
+  function clampOrbPos(x, y, { vw, vh } = orbViewport()) {
     const maxX = Math.max(ORB_MARGIN, vw - ORB_SIZE - ORB_MARGIN);
     const maxY = Math.max(ORB_MARGIN + 44, vh - ORB_SIZE - ORB_MARGIN);
     return {
@@ -73968,8 +73977,8 @@ details.new-advanced-menu > summary:hover {
     };
   }
 
-  function applyOrbPos(x, y) {
-    const clamped = clampOrbPos(x, y);
+  function applyOrbPos(x, y, viewport) {
+    const clamped = clampOrbPos(x, y, viewport);
     nav.style.setProperty("--fw-orb-x", clamped.x + "px");
     nav.style.setProperty("--fw-orb-y", clamped.y + "px");
     nav.classList.add("has-custom-pos");
@@ -73986,9 +73995,6 @@ details.new-advanced-menu > summary:hover {
           rx: Math.min(1, Math.max(0, parsed.rx)),
           ry: Math.min(1, Math.max(0, parsed.ry)),
         };
-        const vw = window.innerWidth || 390;
-        const vh = window.innerHeight || 844;
-        applyOrbPos(savedRatio.rx * (vw - ORB_SIZE), savedRatio.ry * (vh - ORB_SIZE));
       }
     } catch (_) {
       // ignore storage errors
@@ -73996,9 +74002,8 @@ details.new-advanced-menu > summary:hover {
   }
 
   function saveOrbPos(x, y) {
-    const vw = Math.max(1, (window.innerWidth || 390) - ORB_SIZE);
-    const vh = Math.max(1, (window.innerHeight || 844) - ORB_SIZE);
-    savedRatio = { rx: x / vw, ry: y / vh };
+    const { vw, vh } = orbViewport();
+    savedRatio = { rx: x / Math.max(1, vw - ORB_SIZE), ry: y / Math.max(1, vh - ORB_SIZE) };
     try {
       localStorage.setItem(ORB_POS_KEY, JSON.stringify(savedRatio));
     } catch (_) {
@@ -74031,10 +74036,18 @@ details.new-advanced-menu > summary:hover {
     ];
   }
 
+  const MOTION_WATCHDOG_MS = PINCH_MS + GLIDE_MS + 150;
   let pillMotion = null;
+  let pillWatchdog;
+  function armPillWatchdog() {
+    clearTimeout(pillWatchdog);
+    pillWatchdog = setTimeout(finishPillMotion, MOTION_WATCHDOG_MS);
+  }
+
   function finishPillMotion() {
-    if (!pillMotion) return;
-    const animations = pillMotion;
+    clearTimeout(pillWatchdog);
+    if (!pillMotion && !nav.classList.contains("is-pill-morphing")) return;
+    const animations = pillMotion || [];
     pillMotion = null;
     for (const animation of animations) animation.cancel();
     nav.classList.remove("is-pill-morphing");
@@ -74052,6 +74065,7 @@ details.new-advanced-menu > summary:hover {
       window.CSS?.supports("translate", "1%") && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (animate && pillMotion) {
       nav.inert = !open;
+      armPillWatchdog();
       for (const animation of pillMotion) animation.reverse();
       return;
     }
@@ -74069,6 +74083,7 @@ details.new-advanced-menu > summary:hover {
     const timing = { duration: PINCH_MS + GLIDE_MS, direction: open ? "reverse" : "normal", fill: "both" };
     const motion = nav.animate(pillFrames(pill, bubble), timing);
     pillMotion = [motion];
+    armPillWatchdog();
     for (const child of nav.children) {
       const frames = child === orbBtn
         ? [{ opacity: 0, visibility: "hidden", scale: "1" },
@@ -74081,7 +74096,6 @@ details.new-advanced-menu > summary:hover {
       if (pillMotion?.[0] === motion) finishPillMotion();
     };
   }
-  window.addEventListener("resize", finishPillMotion);
 
   // Smooth pointer-driven dragging on mobile so the user can move the Orbit bubble anywhere
   let dragState = null;
@@ -74112,7 +74126,8 @@ details.new-advanced-menu > summary:hover {
       try { nav.setPointerCapture(ev.pointerId); } catch (_) {}
     }
     ev.preventDefault();
-    const pos = applyOrbPos(dragState.origX + dx, dragState.origY + dy);
+    const viewport = orbViewport();
+    const pos = applyOrbPos((dragState.origX + dx) / viewport.scale, (dragState.origY + dy) / viewport.scale, viewport);
     dragState.lastX = pos.x;
     dragState.lastY = pos.y;
   }
@@ -74202,9 +74217,8 @@ details.new-advanced-menu > summary:hover {
       }
     }
     if (savedRatio && window.innerWidth <= 1023) {
-      const vw = window.innerWidth || 390;
-      const vh = window.innerHeight || 844;
-      applyOrbPos(savedRatio.rx * (vw - ORB_SIZE), savedRatio.ry * (vh - ORB_SIZE));
+      const viewport = orbViewport();
+      applyOrbPos(savedRatio.rx * (viewport.vw - ORB_SIZE), savedRatio.ry * (viewport.vh - ORB_SIZE), viewport);
     }
   }
   loadSavedOrbPos();
@@ -74213,8 +74227,40 @@ details.new-advanced-menu > summary:hover {
     const ro = new ResizeObserver(syncComposerHeight);
     ro.observe(compose);
   }
-  window.addEventListener("resize", syncComposerHeight, { passive: true });
-  window.addEventListener("orientationchange", syncComposerHeight, { passive: true });
+
+  function clearStaleComposerFocus() {
+    if (document.activeElement?.id !== "orchDraft") document.body.classList.remove("fw-composer-focused");
+  }
+  function recoverNav() {
+    clearStaleComposerFocus();
+    finishPillMotion();
+    if (window.innerWidth <= 1023) nav.classList.remove("is-scroll-hidden");
+  }
+  for (const event of ["resize", "orientationchange", "pageshow", "fw-ui-scale-change"]) {
+    window.addEventListener(event, () => {
+      recoverNav();
+      syncComposerHeight();
+    });
+  }
+  window.addEventListener("fw-tab-change", recoverNav);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) recoverNav();
+    else clearStaleComposerFocus();
+  });
+  document.addEventListener("pointerdown", (ev) => {
+    if (ev.target?.closest?.("#orchDraft, #orchCompose")) return;
+    clearStaleComposerFocus();
+    // The default pointer action can move focus after this capture listener.
+    if (document.activeElement?.id === "orchDraft") setTimeout(clearStaleComposerFocus, 0);
+  }, true);
+
+  // Swipe and button dismissal both remove is-open from the Chats sidebar.
+  const sidebar = document.getElementById("fwChatsSidebar");
+  if (sidebar && typeof MutationObserver === "function") {
+    new MutationObserver(() => {
+      if (window.innerWidth <= 1023 && !sidebar.classList.contains("is-open")) recoverNav();
+    }).observe(sidebar, { attributes: true, attributeFilter: ["class"] });
+  }
 
   // Hide orb cleanly while typing in composer; collapse expanded pill on focus
   document.addEventListener("focusin", (ev) => {
@@ -74226,7 +74272,7 @@ details.new-advanced-menu > summary:hover {
   });
   document.addEventListener("focusout", (ev) => {
     if (ev.target && ev.target.id === "orchDraft") {
-      setTimeout(() => document.body.classList.remove("fw-composer-focused"), 120);
+      setTimeout(clearStaleComposerFocus, 120);
     }
   });
 })();
