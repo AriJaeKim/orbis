@@ -3694,7 +3694,7 @@
     overflow: visible;
   }
 
-  .bottom-tab, .bottom-settings {
+  .bottom-tab, .bottom-orb-action {
     position: relative;
     height: 58px;
     display: flex;
@@ -3709,8 +3709,8 @@
     transition: color var(--t-fast);
   }
 
-  .bottom-settings { display: none; }
-  .bottom-tab:hover, .bottom-settings:hover { color: var(--ink-2); }
+  .bottom-orb-action { display: none; }
+  .bottom-tab:hover, .bottom-orb-action:hover { color: var(--ink-2); }
   .bottom-tab.is-active { color: var(--ink); }
   .bottom-tab.is-active::before {
     content: "";
@@ -17703,9 +17703,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       </span>
       <span class="bottom-tab-orbit-label">Orbis</span>
     </button>
-    <button class="bottom-settings" type="button" aria-label="Settings" aria-haspopup="dialog" aria-controls="settingsBackdrop">
-      <span>Settings</span>
-    </button>
     <button class="bottom-tab" type="button" data-tab="monitor">
       <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
         <path d="M2.5 10.5h3.1l1.8-5 2.7 7.5 1.8-4.5h3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -17720,6 +17717,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <circle cx="5.2" cy="12.9" r="0.9" fill="currentColor"/>
       </svg>
       <span>Fleet</span>
+    </button>
+    <button class="bottom-orb-action bottom-mode" type="button" aria-haspopup="dialog">
+      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 5h3m4 0h7M2 13h7m4 0h3"/>
+        <circle cx="7" cy="5" r="2"/><circle cx="11" cy="13" r="2"/>
+      </svg>
+      <span>Mode</span>
+    </button>
+    <button class="bottom-orb-action bottom-settings" type="button" aria-label="Settings" aria-haspopup="dialog" aria-controls="settingsBackdrop">
+      <span>Settings</span>
+    </button>
+    <button class="bottom-orb-action bottom-new-chat" type="button">
+      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 2.5h10a2 2 0 0 1 2 2V11a2 2 0 0 1-2 2H8l-4 3v-3a2 2 0 0 1-2-2V4.5a2 2 0 0 1 2-2Z"/>
+        <path d="M9 5.5V10M6.75 7.75h4.5"/>
+      </svg>
+      <span>New Chat</span>
     </button>
   </nav>
 
@@ -66959,6 +66973,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (ta) ta.focus();
   }
   if (newBtn) newBtn.addEventListener("click", resetToNewChat);
+  window.fwStartNewChat = () => {
+    if (!document.getElementById("tab-overview")?.classList.contains("is-active")) {
+      window.switchTab("chats");
+    }
+    newBtn?.click();
+  };
   if (clearBtn) clearBtn.addEventListener("click", resetToNewChat);
 
   let allSchedules = [];
@@ -69354,7 +69374,7 @@ body.fw-bottom-nav-hidden .app-main {
     max-height: calc(100dvh - 70px);
   }
 }
-.bottom-tab, .bottom-settings {
+.bottom-tab, .bottom-orb-action {
   color: var(--ink-3) !important;
   font-weight: 500 !important;
   font-size: 10.5px !important;
@@ -69363,7 +69383,7 @@ body.fw-bottom-nav-hidden .app-main {
 .bottom-tab::before {
   display: none !important;
 }
-.bottom-tab svg, .bottom-settings svg {
+.bottom-tab svg, .bottom-orb-action svg {
   padding: 4px 14px;
   border-radius: 999px;
   box-sizing: content-box;
@@ -69772,7 +69792,7 @@ details.new-advanced-menu > summary:hover {
     pointer-events: none !important;
     transform: scale(0.84) !important;
   }
-  .bottom-nav:not(.is-pill-open) :is(.bottom-tab, .bottom-settings) {
+  .bottom-nav:not(.is-pill-open) :is(.bottom-tab, .bottom-orb-action) {
     display: none !important;
   }
   .bottom-nav:not(.is-pill-open) #fwNavOrbToggle {
@@ -69816,22 +69836,17 @@ details.new-advanced-menu > summary:hover {
   .bottom-nav.is-pill-open .bottom-tab-orbit {
     grid-area: 1 / 3;
   }
-  .bottom-nav.is-pill-open .bottom-settings {
-    grid-area: 2 / 3;
-  }
-  .bottom-nav.is-pill-open .bottom-settings svg {
+  .bottom-nav.is-pill-open .bottom-mode { grid-area: 2 / 2; }
+  .bottom-nav.is-pill-open .bottom-settings { grid-area: 2 / 3; }
+  .bottom-nav.is-pill-open .bottom-new-chat { grid-area: 2 / 4; }
+  .bottom-nav.is-pill-open .bottom-orb-action svg {
     width: 17px;
     height: 17px;
-  }
-  @media (max-width: 410px) {
-    .bottom-nav.is-pill-open {
-      grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
-    }
   }
   .bottom-nav.is-pill-open #fwNavOrbToggle {
     display: none !important;
   }
-  .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-settings) {
+  .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) {
     display: flex !important;
     min-width: 0;
     padding: 4px 2px !important;
@@ -69861,8 +69876,31 @@ details.new-advanced-menu > summary:hover {
     padding: 0;
     margin-left: 2px;
   }
+  @media (max-width: 410px) {
+    /* Give the close button the spare cell under Fleet, keeping both rows intact. */
+    .bottom-nav.is-pill-open {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      padding-inline: 4px !important;
+    }
+    .bottom-nav.is-pill-open #fwNavPillClose {
+      grid-area: 2 / 5;
+      justify-self: center;
+      margin-left: 0;
+    }
+    .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) svg {
+      padding-inline: 8px;
+    }
+  }
+  @media (max-width: 320px) {
+    /* Leave room for the longest labels even at 130% menu scale. */
+    .bottom-nav.is-pill-open {
+      left: 4px !important;
+      right: 4px !important;
+      column-gap: 0 !important;
+    }
+  }
   @media (prefers-reduced-motion: reduce) {
-    .bottom-nav, .bottom-nav.is-pill-open, .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-settings) {
+    .bottom-nav, .bottom-nav.is-pill-open, .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) {
       transition: none !important;
       animation: none !important;
     }
@@ -71011,8 +71049,8 @@ details.new-advanced-menu > summary:hover {
     const orb = document.createElement("button");
     orb.type = "button";
     orb.id = "fwNavOrbToggle";
-    orb.title = "Open navigation (Chats, Project, Orbis, Monitor, Fleet, Settings)";
-    orb.setAttribute("aria-label", "Open navigation tabs");
+    orb.title = "Open navigation (Chats, Project, Orbis, Monitor, Fleet) and actions (Mode, Settings, New Chat)";
+    orb.setAttribute("aria-label", "Open navigation and actions");
     orb.setAttribute("aria-expanded", "false");
     orb.innerHTML =
       '<svg width="22" height="22" viewBox="0 0 22 22" fill="none" aria-hidden="true">' +
@@ -71093,7 +71131,9 @@ details.new-advanced-menu > summary:hover {
     }
   }
 
+  const mode = nav.querySelector(".bottom-mode");
   function setPillOpen(open) {
+    if (open) mode.setAttribute("aria-label", "Mode, currently " + document.getElementById("headerModeLabel").textContent);
     nav.classList.toggle("is-pill-open", !!open);
     document.body.classList.toggle("fw-nav-pill-open", !!open);
     if (orbBtn) orbBtn.setAttribute("aria-expanded", open ? "true" : "false");
@@ -71174,14 +71214,22 @@ details.new-advanced-menu > summary:hover {
     if (Date.now() < suppressClickUntil) return;
     setPillOpen(true);
   });
-  // Keep this action out of tab selection and Android PageBubbles.
+  // Actions bypass tab clicks so Android PageBubbles sees only page selections.
   const settings = nav.querySelector(".bottom-settings");
   const trigger = document.getElementById("openSettingsBtn");
   const gear = trigger.querySelector("svg");
   if (gear) settings.prepend(gear.cloneNode(true));
+  mode.addEventListener("click", () => {
+    setPillOpen(false);
+    window.fwOpenModePicker();
+  });
   settings.addEventListener("click", () => {
     setPillOpen(false);
     trigger.click();
+  });
+  nav.querySelector(".bottom-new-chat").addEventListener("click", () => {
+    setPillOpen(false);
+    window.fwStartNewChat();
   });
   closeBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
@@ -71565,7 +71613,7 @@ html, body {
       { label: "Go to Orbis", kbd: "g o", run: () => window.switchTab && window.switchTab("constellation") },
       { label: "Go to Monitor (Usage, Devices, Queues)", kbd: "g m", run: () => window.switchTab && window.switchTab("monitor") },
       { label: "Go to Fleet", kbd: "g f", run: () => window.switchTab && window.switchTab("fleet") },
-      { label: "Start New Chat", kbd: "New +", run: () => { window.switchTab && window.switchTab("chats"); document.getElementById("chatsNewThreadBtn")?.click(); } },
+      { label: "Start New Chat", kbd: "New +", run: () => window.fwStartNewChat() },
       { label: "Toggle Threads Sidebar", kbd: "Ctrl+B", run: () => shell && setDesktopSidebarCollapsed(!shell.classList.contains("is-sidebar-collapsed")) },
       { label: "Open Workers / Subagents", kbd: "Workers", run: () => { if (typeof window.__fwOpenSidebarWorkersTab === "function") window.__fwOpenSidebarWorkersTab(); else if (typeof window.__fwOpenSubagentInspector === "function") window.__fwOpenSubagentInspector(null); } },
       { label: "Switch Experience Mode", kbd: "Mode", run: () => { if (typeof window.fwOpenModePicker === "function") window.fwOpenModePicker(); } },
