@@ -75,7 +75,7 @@ pub(crate) fn validate_paths(roots: &[String], excluded: &[String]) -> Result<()
     Ok(())
 }
 
-fn valid_path(value: &str) -> bool {
+pub(crate) fn valid_path(value: &str) -> bool {
     let path = Path::new(value);
     path.is_absolute()
         && !value.chars().any(char::is_control)
@@ -116,7 +116,7 @@ fn path_key(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
+pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
     #[cfg(unix)]
     if [
         "/etc", "/proc", "/sys", "/dev", "/run", "/System", "/Library",
@@ -144,7 +144,7 @@ fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
     })
 }
 
-fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
+pub(crate) fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
     let mut keys = Vec::new();
     for value in paths {
         let path = Path::new(value);

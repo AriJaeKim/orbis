@@ -2151,7 +2151,43 @@ fn probe_one_db(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) const SYMBOL_SCHEMA: &str = "
+            CREATE TABLE repos(name TEXT PRIMARY KEY, root TEXT NOT NULL);
+            CREATE TABLE files(
+                repo TEXT NOT NULL,
+                file TEXT NOT NULL,
+                language TEXT NOT NULL,
+                sha TEXT NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                is_test INTEGER NOT NULL,
+                parse_error TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(repo, file)
+            );
+            CREATE TABLE symbols(
+                id INTEGER PRIMARY KEY,
+                repo TEXT NOT NULL,
+                file TEXT NOT NULL,
+                name TEXT NOT NULL,
+                qualname TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                signature TEXT NOT NULL,
+                decorators TEXT NOT NULL DEFAULT '',
+                doc_summary TEXT NOT NULL DEFAULT '',
+                is_private INTEGER NOT NULL,
+                is_test INTEGER NOT NULL,
+                in_degree INTEGER NOT NULL DEFAULT 0,
+                sha TEXT NOT NULL,
+                name_words TEXT NOT NULL,
+                alias_words TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX symbols_file ON symbols(repo, file);
+            CREATE INDEX symbols_name ON symbols(repo, name);
+            CREATE VIRTUAL TABLE symbols_fts USING fts5(name, signature, doc_summary, path);
+    ";
     use super::*;
 
     #[test]
@@ -2210,42 +2246,9 @@ mod tests {
             "
             PRAGMA journal_mode = OFF;
             PRAGMA synchronous = OFF;
-            CREATE TABLE repos(name TEXT PRIMARY KEY, root TEXT NOT NULL);
-            CREATE TABLE files(
-                repo TEXT NOT NULL,
-                file TEXT NOT NULL,
-                language TEXT NOT NULL,
-                sha TEXT NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                size INTEGER NOT NULL,
-                is_test INTEGER NOT NULL,
-                parse_error TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY(repo, file)
-            );
-            CREATE TABLE symbols(
-                id INTEGER PRIMARY KEY,
-                repo TEXT NOT NULL,
-                file TEXT NOT NULL,
-                name TEXT NOT NULL,
-                qualname TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                start_line INTEGER NOT NULL,
-                end_line INTEGER NOT NULL,
-                signature TEXT NOT NULL,
-                decorators TEXT NOT NULL DEFAULT '',
-                doc_summary TEXT NOT NULL DEFAULT '',
-                is_private INTEGER NOT NULL,
-                is_test INTEGER NOT NULL,
-                in_degree INTEGER NOT NULL DEFAULT 0,
-                sha TEXT NOT NULL,
-                name_words TEXT NOT NULL,
-                alias_words TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX symbols_file ON symbols(repo, file);
-            CREATE INDEX symbols_name ON symbols(repo, name);
-            CREATE VIRTUAL TABLE symbols_fts USING fts5(name, signature, doc_summary, path);
             ",
-        )
+        ).unwrap();
+        conn.execute_batch(SYMBOL_SCHEMA)
         .expect("init schema");
 
         conn.execute(

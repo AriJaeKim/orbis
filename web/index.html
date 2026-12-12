@@ -50300,6 +50300,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const STYLE_ID = "fw-rag-visual-styles";
   const CFG = Object.freeze({
     contentsUrl: "/api/rag/contents",
+    syncUrl: "/api/rag/sync",
     rebuildUrl: "/api/rag/rebuild",
     msPerSecond: 1000,
     rebuildPollMs: 1000,
@@ -50967,7 +50968,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const rebuild = el("button", "frc-btn", "Rebuild Index");
     rebuild.type = "button";
     rebuild.title = "Rebuild full-text search from stored symbols";
-    head.append(badge, refresh, rebuild);
+    const sync = el("button", "frc-btn", "Sync Files");
+    sync.type = "button";
+    sync.title = "Index changed source files in registered repositories";
+    head.append(badge, refresh, sync, rebuild);
     const progress = el("div", "frc-status");
     progress.setAttribute("role", "status");
     const status = el("div", "frc-status");
@@ -51127,7 +51131,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         refresh.textContent = "Refresh";
       }
     });
-    async function requestRebuild(method) {
+    async function requestJob(url, method) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), CFG.contentsTimeoutMs);
       try {
@@ -51136,43 +51140,50 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           options.headers = { "Content-Type": "application/json" };
           options.body = "{}";
         }
-        const response = await fetch(CFG.rebuildUrl, options);
+        const response = await fetch(url, options);
         const job = await response.json();
         if (!response.ok) throw new Error(job.error || "HTTP " + response.status);
         return job;
       } finally { clearTimeout(timeout); }
     }
-    rebuild.addEventListener("click", async () => {
+    async function runJob(syncing) {
+      const url = syncing ? CFG.syncUrl : CFG.rebuildUrl;
+      const label = syncing ? "Sync" : "Rebuild";
+      sync.disabled = true;
       rebuild.disabled = true;
       status.textContent = "";
-      progress.textContent = "Starting search index rebuild...";
+      progress.textContent = syncing ? "Scanning source files..." : "Starting search index rebuild...";
       const started = Date.now();
       try {
-        let job = await requestRebuild("POST");
+        let job = await requestJob(url, "POST");
         const id = job.id;
         while (job.state === "running") {
           const elapsed = Date.now() - started;
           if (elapsed >= CFG.rebuildWaitMs) throw new Error("Timed out waiting for status");
-          progress.textContent = "Rebuilding search from stored symbols... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
+          progress.textContent = syncing ? fmtInt(job.files_scanned || 0) + " files scanned" : "Rebuilding search from stored symbols... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
           await new Promise(resolve => setTimeout(resolve, CFG.rebuildPollMs));
-          job = await requestRebuild("GET");
-          if (job.id !== id) throw new Error("Rebuild status changed");
+          job = await requestJob(url, "GET");
+          if (job.id !== id) throw new Error(label + " status changed");
         }
         if (job.state === "failed") {
-          progress.textContent = "Rebuild failed - " + (job.error || "Unknown error");
+          progress.textContent = label + " failed - " + (job.error || "Unknown error");
           return;
         }
-        if (job.state !== "complete" || !isNum(job.symbols)) throw new Error("Invalid rebuild status");
+        if (job.state !== "complete" || !(syncing ? [job.files_updated, job.files_skipped_unchanged, job.symbols_indexed].every(isNum) : isNum(job.symbols))) throw new Error("Invalid job status");
         if (contents.promise) await contents.promise;
         const latest = await getContents(true);
         if (!loaded) apply(latest);
-        progress.textContent = "Search index rebuilt - " + fmtInt(job.symbols) + " stored symbols";
+        progress.textContent = syncing
+          ? "Synced " + fmtInt(job.files_updated) + " files, " + fmtInt(job.files_skipped_unchanged) + " unchanged, " + fmtInt(job.symbols_indexed) + " symbols indexed"
+          : "Search index rebuilt - " + fmtInt(job.symbols) + " stored symbols";
       } catch (error) {
-        progress.textContent = "Rebuild unconfirmed - " + error.message;
+        progress.textContent = label + " unconfirmed - " + error.message;
       } finally {
-        rebuild.disabled = false;
+        sync.disabled = rebuild.disabled = false;
       }
-    });
+    }
+    rebuild.addEventListener("click", () => runJob(false));
+    sync.addEventListener("click", () => runJob(true));
     contents.subs.add((d) => { if (loaded) apply(d); });
     liveRagSubs.add(() => { renderTop(); renderCollections(); });
     renderTop();

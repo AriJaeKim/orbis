@@ -61,3 +61,26 @@ test("rebuild failure reports the reason and preserves stale status", async () =
   assert.ok(byText("Rebuild failed - index_busy_or_unwritable"));
   assert.ok(byText("Stale"));
 });
+
+test("Sync Files polls once per job and refreshes after commit", async () => {
+  const { requests, byText } = setup({ id: 1, state: "complete", files_updated: 2,
+    files_skipped_unchanged: 4, symbols_indexed: 10 });
+  const sync = byText("Sync Files");
+  const rebuild = byText("Rebuild Index");
+  const done = sync.click();
+  assert.ok(sync.disabled && rebuild.disabled);
+  await done;
+  assert.deepEqual(requests, [["POST", "/api/rag/sync"], ["GET", "/api/rag/sync"],
+    ["GET", "/api/rag/contents?refresh=1"]]);
+  assert.ok(byText("Synced 2 files, 4 unchanged, 10 symbols indexed"));
+  assert.ok(!sync.disabled && !rebuild.disabled);
+});
+
+test("failed sync leaves the last committed contents visible", async () => {
+  const { card, requests, byText } = setup({ id: 1, state: "failed", error: "sync_timeout" });
+  await card.load();
+  await byText("Sync Files").click();
+  assert.ok(byText("Sync failed - sync_timeout"));
+  assert.ok(byText("Stale"));
+  assert.equal(requests.length, 3);
+});

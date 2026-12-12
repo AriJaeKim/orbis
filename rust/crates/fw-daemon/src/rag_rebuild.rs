@@ -75,10 +75,32 @@ pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response 
 }
 
 fn rebuild(path: &Path) -> Result<usize, &'static str> {
+    let deadline = Instant::now() + REBUILD_TIMEOUT;
+    write_index(path, deadline, "rebuild_timeout", |tx| {
+        // Keep the same rowids and token fields used by the symbol producer.
+        tx.execute("DELETE FROM symbols_fts", [])?;
+        let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
+        SELECT id,name_words || ' ' || alias_words,signature || ' ' || decorators,doc_summary,file FROM symbols", [])?;
+        if rows == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')",
+            [],
+        )?;
+        Ok(rows)
+    })
+}
+
+pub(crate) fn write_index<T>(
+    path: &Path,
+    deadline: Instant,
+    timeout: &'static str,
+    update: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, &'static str> {
     if !validate_sidecars_no_reparse(path) {
         return Err("unsafe_sidecar");
     }
-    let deadline = Instant::now() + REBUILD_TIMEOUT;
     let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -95,7 +117,7 @@ fn rebuild(path: &Path) -> Result<usize, &'static str> {
     .map_err(|_| "index_setup_failed")?;
     let fail = |_: rusqlite::Error| {
         if Instant::now() >= deadline {
-            "rebuild_timeout"
+            timeout
         } else {
             "index_write_failed"
         }
@@ -115,18 +137,13 @@ fn rebuild(path: &Path) -> Result<usize, &'static str> {
     if !supported {
         return Err("unsupported_symbol_index");
     }
-    // Keep the same rowids and token fields used by the symbol producer.
-    tx.execute("DELETE FROM symbols_fts", []).map_err(fail)?;
-    let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
-        SELECT id,name_words || ' ' || alias_words,signature || ' ' || decorators,doc_summary,file FROM symbols", []).map_err(fail)?;
-    if rows == 0 {
-        return Err("empty_symbol_inventory");
+    let result = update(&tx).map_err(|err| match err {
+        rusqlite::Error::QueryReturnedNoRows => "empty_symbol_inventory",
+        other => fail(other),
+    })?;
+    if Instant::now() >= deadline {
+        return Err(timeout);
     }
-    tx.execute(
-        "INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')",
-        [],
-    )
-    .map_err(fail)?;
     tx.commit().map_err(fail)?;
-    Ok(rows)
+    Ok(result)
 }
