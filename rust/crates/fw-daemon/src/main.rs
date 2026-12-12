@@ -59,6 +59,7 @@ fn health(binary: &Path, version: &str) -> io::Result<()> {
     Ok(())
 }
 /// Most processes a console can list when it was created just for this process.
+#[cfg(windows)]
 const SOLE_CONSOLE_OWNER: u32 = 1;
 /// Scheduled and detached runs (`--background-run`) must never leave a console window on screen.
 ///
