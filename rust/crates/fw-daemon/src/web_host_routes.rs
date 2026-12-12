@@ -240,7 +240,9 @@ pub const MAX_WEB_UI_ASSET_PATH_LEN: usize = 256;
 /// `Cache-Control` header sent for unauthenticated `index.html` responses.
 pub const WEB_UI_INDEX_CACHE_CONTROL: &str = "no-cache";
 /// `Cache-Control` header sent for credentialed (`Set-Cookie`) `index.html` responses.
-pub const WEB_UI_INDEX_AUTH_CACHE_CONTROL: &str = "no-store";
+/// `private, no-cache` forbids shared/proxy caching while allowing private browser
+/// conditional revalidation (`ETag` / `If-None-Match` -> `304 Not Modified`) on reload.
+pub const WEB_UI_INDEX_AUTH_CACHE_CONTROL: &str = "private, no-cache";
 /// `Cache-Control` header sent for immutable hashed Vite `/assets/*` files.
 pub const WEB_UI_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const WEB_UI_CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
@@ -7055,8 +7057,8 @@ pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>)
 /// Uses an mtime+size-keyed in-memory cache of raw + pre-compressed gzip bytes and SHA-256 `ETag`.
 /// Returns `304 Not Modified` with an empty body when `if_none_match` matches the current `ETag`.
 /// When `token` is configured, attaches `Set-Cookie: fw_session=<token>; HttpOnly; SameSite=Strict; Path=/`
-/// and `Cache-Control: no-store` so same-origin browser requests authenticate cleanly without caching
-/// the credentialed response. When `accept_encoding` allows `gzip` and the payload is at least
+/// and `Cache-Control: private, no-cache` so same-origin browser requests authenticate cleanly and
+/// revalidate via `ETag` / `304 Not Modified` without shared proxy caching. When `accept_encoding` allows `gzip` and the payload is at least
 /// [`MIN_WEB_UI_GZIP_BYTES`] bytes, returns pre-compressed gzip bytes with `Content-Encoding: gzip`,
 /// `Vary: Accept-Encoding`, and updated `Content-Length`.
 pub(crate) fn respond_web_ui_index_with_token(
@@ -7077,7 +7079,7 @@ pub(crate) fn respond_web_ui_index_with_token(
 
 /// Handle SPA client-side fallback routes (e.g. `GET /settings`, `GET /threads/abc`)
 /// when `ui_dir` is configured, serving `index.html` with `Cache-Control: no-cache`
-/// (or `no-store` when setting the session cookie).
+/// (or `private, no-cache` when setting the session cookie).
 pub(crate) fn respond_web_ui_spa_fallback_with_token(
     config: Option<&WebHostConfig>,
     token: Option<&BearerToken>,
@@ -10913,7 +10915,7 @@ mod tests {
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
 
         // GET / stays accessible without a bearer token so browsers can load the UI shell,
-        // and sets the HttpOnly SameSite=Strict session cookie + Cache-Control: no-store
+        // and sets the HttpOnly SameSite=Strict session cookie + Cache-Control: private, no-cache
         // when a daemon BearerToken is configured.
         let resp = route_with_web_host(&http_get("/", ""), &snap, &cfg, Some(&token), fixed_now());
         assert_eq!(resp.status, 200);
@@ -10921,7 +10923,10 @@ mod tests {
             resp.header("Content-Type"),
             Some("text/html; charset=utf-8")
         );
-        assert_eq!(resp.header("Cache-Control"), Some("no-store"));
+        assert_eq!(
+            resp.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
         assert_eq!(
             resp.header("Set-Cookie"),
             Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
@@ -11231,7 +11236,7 @@ mod tests {
             assert_eq!(resp.header("Content-Encoding"), None);
         }
 
-        // With a configured BearerToken, 304 preserves Cache-Control: no-store and refreshes Set-Cookie.
+        // With a configured BearerToken, 304 preserves Cache-Control: private, no-cache and refreshes Set-Cookie.
         let authed_304 = route_with_web_host(
             &http_get("/", &format!("If-None-Match: {tag}\r\n")),
             &snap,
@@ -11241,9 +11246,44 @@ mod tests {
         );
         assert_eq!(authed_304.status, 304);
         assert!(authed_304.body.is_empty());
-        assert_eq!(authed_304.header("Cache-Control"), Some("no-store"));
+        assert_eq!(
+            authed_304.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
         assert_eq!(
             authed_304.header("Set-Cookie"),
+            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
+        );
+
+        // HEAD / with configured BearerToken returns 200 empty body + Set-Cookie + ETag + private, no-cache,
+        // and HEAD / with matching If-None-Match returns 304 empty body + Set-Cookie.
+        let head_req = b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let head_200 = route_with_web_host(head_req, &snap, &cfg, Some(&token), fixed_now());
+        assert_eq!(head_200.status, 200);
+        assert!(head_200.body.is_empty());
+        assert_eq!(
+            head_200.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
+        assert_eq!(head_200.header("ETag"), Some(tag.as_str()));
+        assert_eq!(
+            head_200.header("Set-Cookie"),
+            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
+        );
+
+        let head_304_req = format!(
+            "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {tag}\r\n\r\n"
+        );
+        let head_304 =
+            route_with_web_host(head_304_req.as_bytes(), &snap, &cfg, Some(&token), fixed_now());
+        assert_eq!(head_304.status, 304);
+        assert!(head_304.body.is_empty());
+        assert_eq!(
+            head_304.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
+        assert_eq!(
+            head_304.header("Set-Cookie"),
             Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
         );
 
@@ -11764,11 +11804,11 @@ mod tests {
             providers: &providers,
         };
 
-        // 1. GET / over TCP without auth -> 200 text/html + Set-Cookie + no-store
+        // 1. GET / over TCP without auth -> 200 text/html + Set-Cookie + private, no-cache
         let raw_root = send_loopback_request(&server, &snap, &http_get("/", ""));
         assert!(raw_root.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_root.contains("Content-Type: text/html; charset=utf-8\r\n"));
-        assert!(raw_root.contains("Cache-Control: no-store\r\n"));
+        assert!(raw_root.contains("Cache-Control: private, no-cache\r\n"));
         assert!(raw_root.contains(
             "Set-Cookie: fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/\r\n"
         ));
@@ -13122,10 +13162,10 @@ mod tests {
             providers: &providers,
         };
 
-        // 1. GET / sets Set-Cookie with HttpOnly; SameSite=Strict; Path=/ and Cache-Control: no-store.
+        // 1. GET / sets Set-Cookie with HttpOnly; SameSite=Strict; Path=/ and Cache-Control: private, no-cache.
         let raw_root = send_loopback_request(&server, &snap, &http_get("/", ""));
         assert!(raw_root.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw_root}");
-        assert!(raw_root.contains("Cache-Control: no-store\r\n"));
+        assert!(raw_root.contains("Cache-Control: private, no-cache\r\n"));
         let expected_set_cookie =
             format!("Set-Cookie: fw_session={token_raw}; HttpOnly; SameSite=Strict; Path=/\r\n");
         assert!(

@@ -21460,7 +21460,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       body: JSON.stringify(Object.assign({ prompt }, extra || {}, requestFields(route)))
     });
     if (resp.status === 401) {
-      await fetch("/", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
+      await fetch("/", { method: "HEAD", credentials: "same-origin", cache: "no-store" }).catch(() => null);
       resp = await fetch(CFG.promptUrl, {
         method: "POST",
         credentials: "same-origin",
@@ -34678,21 +34678,32 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } catch (_) {}
 
       let tracePollInFlight = false;
+      const WORK_ACTIVITY_LIVE_INTERVAL_MS = 10000;
+      let lastWorkLivePollMs = 0;
       async function pollLiveWorkActivity() {
         if (tracePollInFlight || window.FW_DEMO) return;
         tracePollInFlight = true;
         try {
           const activeTid = window.__fwActiveChatThreadId || chatPromptId || "";
           const statusUrl = "/api/status" + (activeTid ? "?prompt=" + encodeURIComponent(activeTid) : "");
+          const isSlowLink = typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
+          const nowMs = Date.now();
+          const shouldPollLive = !isSlowLink && (nowMs - lastWorkLivePollMs >= WORK_ACTIVITY_LIVE_INTERVAL_MS);
+          if (shouldPollLive) lastWorkLivePollMs = nowMs;
           const [statusRes, liveRes] = await Promise.all([
             fetch(statusUrl, { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null),
-            fetch("/api/live", { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null)
+            shouldPollLive
+              ? fetch("/api/live", { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null)
+              : Promise.resolve(null)
           ]);
           const statusData = statusRes && statusRes.ok ? await statusRes.json().catch(() => null) : null;
           const liveDataSnap = liveRes && liveRes.ok ? await liveRes.json().catch(() => null) : null;
 
           if (statusData && activeTid && activeTid === window.__fwActiveChatThreadId) window.chatContext?.update(promptId, statusData);
-          if (statusData) window.__fwLastOrchStatus = statusData;
+          if (statusData) {
+            window.__fwLastOrchStatus = statusData;
+            if (typeof window.__fwMarkLiveHeartbeat === "function") window.__fwMarkLiveHeartbeat();
+          }
           if (typeof window.__fwPollPendingSecrets === "function") {
             try { window.__fwPollPendingSecrets(); } catch (_) {}
           }
@@ -35099,7 +35110,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const statusUrl = "/api/status" + (chatPromptId ? "?prompt=" + encodeURIComponent(chatPromptId) : "");
         let res = await fetch(statusUrl, {cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000)});
         if (res.status === 401) {
-          await fetch("/", {cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000)}).catch(() => null);
+          await fetch("/", {method: "HEAD", cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000)}).catch(() => null);
           res = await fetch(statusUrl, {cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000)});
         }
         if (!res.ok) throw Error("status unavailable");
@@ -36705,7 +36716,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         body: promptBody,
       });
       if (resp.status === 401) {
-        await fetch("/", { credentials: "same-origin", cache: "no-store", signal: ac.signal }).catch(() => null);
+        await fetch("/", { method: "HEAD", credentials: "same-origin", cache: "no-store", signal: ac.signal }).catch(() => null);
         resp = await fetch("/api/prompt", {
           method: "POST",
           credentials: "same-origin",
@@ -39897,7 +39908,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   window.__fwRestorePollUiState = restorePollUiState;
 
   const LIVE_POLL_VISIBLE_MS = 5000;
+  const LIVE_POLL_SLOW_VISIBLE_MS = 15000;
+  const LIVE_POLL_INFLIGHT_PROMPT_MS = 15000;
   const LIVE_POLL_HIDDEN_MS = 15000;
+  const LIVE_POLL_ERROR_BASE_MS = 6000;
+  const LIVE_POLL_ERROR_MAX_MS = 30000;
+  const LIVE_POLL_ERROR_BACKOFF_EXP_CAP = 3;
+  const LIVE_FETCH_SLOW_THRESHOLD_MS = 2500;
+  const LIVE_OFFLINE_FAILURE_THRESHOLD = 2;
+  const LIVE_SLOW_DOWNLINK_MBPS = 2;
   const LIVE_POLL_MS = LIVE_POLL_VISIBLE_MS;
   const LIVE_HEADER_TICK_MS = 1000;
   const TAILSCALE_STATUS_POLL_MS = 15000;
@@ -39920,9 +39939,30 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const LIVE_SNAPSHOT_CACHE_KEY = "fw_live_snapshot_cache_v1";
   let liveData = null;
   let liveLastOkMs = 0;
+  let liveLastFetchOkMs = 0;
   let liveInFlight = false;
   let liveFetchErr = null;
   let liveUsingCachedSnapshot = false;
+  let liveConsecutiveErrors = 0;
+  let liveLastDurationMs = 0;
+
+  function isSlowNetworkConnection() {
+    if (liveLastDurationMs >= LIVE_FETCH_SLOW_THRESHOLD_MS) return true;
+    const conn = (typeof navigator !== "undefined" && (navigator.connection || navigator.mozConnection || navigator.webkitConnection)) || null;
+    if (!conn) return false;
+    if (conn.saveData === true) return true;
+    const eff = String(conn.effectiveType || "").toLowerCase();
+    if (eff === "slow-2g" || eff === "2g" || eff === "3g") return true;
+    if (String(conn.type || "").toLowerCase() === "cellular" && typeof conn.downlink === "number" && conn.downlink > 0 && conn.downlink < LIVE_SLOW_DOWNLINK_MBPS) {
+      return true;
+    }
+    return false;
+  }
+  window.__fwIsSlowConnection = isSlowNetworkConnection;
+  window.__fwMarkLiveHeartbeat = () => {
+    liveLastOkMs = Date.now();
+    liveConsecutiveErrors = 0;
+  };
   let liveCachedSavedAtMs = 0;
   let liveLiveSyncedOnce = false;
 
@@ -42148,8 +42188,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   async function fetchLive(force) {
     if (liveInFlight) return;
+    if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning() && isSlowNetworkConnection() && (Date.now() - liveLastFetchOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS)) {
+      return;
+    }
     liveInFlight = true;
     const reqEpoch = window.__fwLivePollEpoch;
+    const fetchStartedAt = Date.now();
     const btn = $("liveRefreshBtn");
     if (btn) btn.classList.add("is-loading");
     try {
@@ -42157,6 +42201,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const res = await fetch(url, { cache: "no-store", credentials: "same-origin" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      liveLastDurationMs = Date.now() - fetchStartedAt;
+      liveLastFetchOkMs = Date.now();
+      liveConsecutiveErrors = 0;
       window.__fwTailscaleOffline = false;
       if (isPollResponseStale(reqEpoch, !!force)) {
         liveLastOkMs = Date.now();
@@ -42197,12 +42244,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       if (force) showToast("Live telemetry refreshed (" + fmtClockShort(data.generated_at) + ")");
     } catch (err) {
+      liveLastDurationMs = Date.now() - fetchStartedAt;
+      liveConsecutiveErrors += 1;
       liveFetchErr = String(err && err.message ? err.message : err);
-      window.__fwTailscaleOffline = true;
+      const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const markedOffline = browserOffline || liveConsecutiveErrors >= LIVE_OFFLINE_FAILURE_THRESHOLD;
+      if (markedOffline) {
+        window.__fwTailscaleOffline = true;
+      }
       updateLiveHeaderStatus();
-      try {
-        window.dispatchEvent(new CustomEvent("fw:live-disconnected", { detail: { error: liveFetchErr } }));
-      } catch (_) {}
+      if (markedOffline) {
+        try {
+          window.dispatchEvent(new CustomEvent("fw:live-disconnected", { detail: { error: liveFetchErr } }));
+        } catch (_) {}
+      }
       if (force) showToast("Reconnecting to Tailscale (" + liveFetchErr + ")");
     } finally {
       liveInFlight = false;
@@ -43258,8 +43313,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         livePollTimerId = 0;
       }
       let nextDelayMs = document.hidden ? LIVE_POLL_HIDDEN_MS : LIVE_POLL_VISIBLE_MS;
-      if (!document.hidden && (liveFetchErr || liveUsingCachedSnapshot)) {
-        nextDelayMs = Math.min(nextDelayMs, 5000);
+      if (!document.hidden) {
+        if (liveConsecutiveErrors > 0) {
+          const exp = Math.min(liveConsecutiveErrors - 1, LIVE_POLL_ERROR_BACKOFF_EXP_CAP);
+          nextDelayMs = Math.min(LIVE_POLL_ERROR_MAX_MS, LIVE_POLL_ERROR_BASE_MS * Math.pow(2, exp));
+        } else if (typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()) {
+          nextDelayMs = Math.max(nextDelayMs, LIVE_POLL_INFLIGHT_PROMPT_MS);
+        } else if (isSlowNetworkConnection()) {
+          nextDelayMs = Math.max(nextDelayMs, LIVE_POLL_SLOW_VISIBLE_MS);
+        }
       }
       livePollTimerId = window.setTimeout(async () => {
         livePollTimerId = 0;
@@ -53391,7 +53453,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const fetchWithAuthRetry = async (url) => {
       let res = await fetch(url, fetchInit).catch(() => null);
       if (res && res.status === 401) {
-        await fetch("/", fetchInit).catch(() => null);
+        await fetch("/", Object.assign({ method: "HEAD" }, fetchInit)).catch(() => null);
         res = await fetch(url, fetchInit).catch(() => null);
       }
       return res && res.ok ? res.json().catch(() => null) : null;
@@ -56753,7 +56815,7 @@ function subThreadToggle(items, content, key) {
         fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
       ]);
       if (res.status === 401 || (delRes && delRes.status === 401)) {
-        await fetch("/", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
+        await fetch("/", { method: "HEAD", credentials: "same-origin", cache: "no-store" }).catch(() => null);
         [res, delRes] = await Promise.all([
           fetch("/api/threads?limit=40", { credentials: "same-origin", cache: "no-store" }),
           fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
@@ -69467,28 +69529,48 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const createBody = { title: autoTitle, provider: threadProvider, model: threadModel };
     if (project_id) createBody.project_id = project_id;
     let createdThread = null;
-    try {
-      const resp = await fetch("/v1/threads", {
+    const isSlowLink = typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
+    const requestThreadCreate = (clientId) => {
+      const payload = clientId ? Object.assign({ id: clientId }, createBody) : createBody;
+      return fetch("/v1/threads", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(THREAD_CREATE_TIMEOUT_MS) : undefined,
-        body: JSON.stringify(createBody)
+        body: JSON.stringify(payload)
       });
-      if (resp && resp.ok) {
-        const data = await resp.json().catch(() => null);
-        const t = (data && (data.thread || data)) || null;
-        if (t && (t.id || t.thread_id)) {
-          createdThread = Object.assign({ title: autoTitle, project_id, status: "running", source: "Native", persisted: true, messages: [] }, t);
+    };
+    let slowLocalId = "";
+    if (pendingRow && isSlowLink) {
+      // On slow/cellular links, pre-generate the thread id so POST /api/prompt fires immediately
+      // and background POST /v1/threads persists under the exact same id (no orphan duplicate).
+      slowLocalId = "thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+      requestThreadCreate(slowLocalId)
+        .then((resp) => {
+          if (resp && resp.ok) {
+            const existing = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === slowLocalId);
+            if (existing) existing.persisted = true;
+          }
+        })
+        .catch(() => null);
+    } else {
+      try {
+        const resp = await requestThreadCreate();
+        if (resp && resp.ok) {
+          const data = await resp.json().catch(() => null);
+          const t = (data && (data.thread || data)) || null;
+          if (t && (t.id || t.thread_id)) {
+            createdThread = Object.assign({ title: autoTitle, project_id, status: "running", source: "Native", persisted: true, messages: [] }, t);
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
     if (pendingRow && (!pendingRow.isConnected || String(activeThreadId || window.__fwActiveChatThreadId || "") !== cur)) {
       throw new Error("Chat changed before sending");
     }
-    if (!createdThread && pendingRow) throw new Error("Could not create thread");
+    if (!createdThread && pendingRow && !isSlowLink) throw new Error("Could not create thread");
     if (!createdThread) {
-      const localId = "thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+      const localId = slowLocalId || ("thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6));
       createdThread = {
         id: localId,
         thread_id: localId,
@@ -70298,7 +70380,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       ]);
       let responses = await load();
       if (responses.some((response) => response && response.status === 401)) {
-        await fetch("/", fetchInit).catch(() => null);
+        await fetch("/", Object.assign({ method: "HEAD" }, fetchInit)).catch(() => null);
         responses = await load();
       }
       const [data, delData, archivedData] = await Promise.all(responses.map((response) =>
@@ -88871,9 +88953,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     flushOfflineQueue();
   });
 
+  const HEALTH_PROBE_TIMEOUT_MS = 4000;
   window.addEventListener("online", () => {
     if (offlineQueue.length === 0) return;
-    fetch("/api/live", { cache: "no-store" })
+    const probeInit = { cache: "no-store", credentials: "same-origin" };
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      probeInit.signal = AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS);
+    }
+    fetch("/v1/health", probeInit)
       .then((res) => {
         if (res && res.ok) {
           window.__fwTailscaleOffline = false;
@@ -90307,7 +90394,7 @@ html.fw-pip-mode body { font-size: 13px; }
     var refreshPromise = null;
     function refreshSessionCookie() {
       if (!refreshPromise) {
-        refreshPromise = origFetch("/", { credentials: "same-origin", cache: "no-store" })
+        refreshPromise = origFetch("/", { method: "HEAD", credentials: "same-origin", cache: "no-store" })
           .catch(function () {})
           .finally(function () { refreshPromise = null; });
       }
@@ -94118,7 +94205,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   async function fetchCurrentEtag() {
     const headers = initialEtag ? { "If-None-Match": initialEtag } : {};
     const resp = await fetch("/", {
-      method: "GET",
+      method: "HEAD",
       cache: "no-store",
       credentials: "same-origin",
       headers
@@ -94353,7 +94440,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
           body: JSON.stringify({ value: secretVal })
         });
         if (resp && resp.status === 401) {
-          await fetch("/", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
+          await fetch("/", { method: "HEAD", credentials: "same-origin", cache: "no-store" }).catch(() => null);
           resp = await fetch("/v1/secrets/" + encodeURIComponent(reqId) + "/submit", {
             method: "POST",
             credentials: "same-origin",
@@ -94411,7 +94498,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
         credentials: "same-origin"
       }).catch(() => null);
       if (resp && resp.status === 401) {
-        await fetch("/", { cache: "no-store", credentials: "same-origin" }).catch(() => null);
+        await fetch("/", { method: "HEAD", cache: "no-store", credentials: "same-origin" }).catch(() => null);
         resp = await fetch("/v1/secrets/pending", {
           cache: "no-store",
           credentials: "same-origin"
