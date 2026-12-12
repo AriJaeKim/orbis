@@ -8,11 +8,13 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Person;
 import android.content.Intent;
+import android.content.LocusId;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.provider.Settings;
+import java.util.Collections;
 
 /** Called on the UI thread and only on Android 11 or later. */
 final class PageBubbles {
@@ -56,12 +58,15 @@ final class PageBubbles {
             if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0) return false;
             all = manager.areBubblesAllowed();
         }
-        if (shortcutId != null || all) return all || channel.canBubble();
+        if (all) return parent.canBubble();
+        if (shortcutId != null) {
+            return channel.getConversationId() != null && channel.canBubble();
+        }
         for (NotificationChannel selected : manager.getNotificationChannels()) {
             if (channelId.equals(selected.getParentChannelId()) && selected.canBubble()
                     && selected.getImportance() != NotificationManager.IMPORTANCE_NONE) return true;
         }
-        return parent.canBubble();
+        return false;
     }
 
     static boolean handle(Activity activity, boolean probe, String key) {
@@ -74,21 +79,28 @@ final class PageBubbles {
             Intent target = new Intent(activity, PageBubbleActivity.class)
                     .setAction(Intent.ACTION_VIEW).setIdentifier(id)
                     .putExtra(EXTRA_PAGE, page.id);
-            Person assistant = new Person.Builder().setName("Fleet Watch").setBot(true).build();
+            Icon icon = Icon.createWithResource(activity, R.mipmap.ic_launcher);
+            LocusId locusId = new LocusId(id);
+            Person assistant = new Person.Builder().setName("Orbis").setKey("orbis").setImportant(true).build();
             ShortcutInfo shortcut = new ShortcutInfo.Builder(activity, id)
                     .setShortLabel(page.title)
-                    .setIcon(Icon.createWithResource(activity, R.mipmap.ic_launcher))
+                    .setIcon(icon)
                     .setIntent(target)
                     .setPerson(assistant)
+                    .setLocusId(locusId)
+                    .setCategories(Collections.singleton(ShortcutInfo.SHORTCUT_CATEGORY_CONVERSATION))
                     .setLongLived(true)
                     .build();
             ShortcutManager shortcuts = activity.getSystemService(ShortcutManager.class);
             if (shortcuts.isRateLimitingActive()) return false;
             shortcuts.pushDynamicShortcut(shortcut);
 
-            PendingIntent content = PendingIntent.getActivity(activity, NOTIFICATION_ID, target,
+            int requestCode = id.hashCode();
+            PendingIntent content = PendingIntent.getActivity(activity, requestCode, target,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            Notification.BubbleMetadata bubble = new Notification.BubbleMetadata.Builder(id)
+            PendingIntent bubbleIntent = PendingIntent.getActivity(activity, requestCode, target,
+                    PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification.BubbleMetadata bubble = new Notification.BubbleMetadata.Builder(bubbleIntent, icon)
                     .setDesiredHeight(HEIGHT_DP)
                     .setAutoExpandBubble(true)
                     .build();
@@ -98,7 +110,9 @@ final class PageBubbles {
             Notification notification = new Notification.Builder(activity, CHANNEL_ID)
                     .setStyle(style)
                     .setSmallIcon(R.drawable.ic_page_notification)
+                    .setCategory(Notification.CATEGORY_MESSAGE)
                     .setShortcutId(id)
+                    .setLocusId(locusId)
                     .setContentIntent(content)
                     .setOnlyAlertOnce(true)
                     .setBubbleMetadata(bubble)

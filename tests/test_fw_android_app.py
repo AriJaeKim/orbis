@@ -545,11 +545,18 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIsNotNone(root.find(f"uses-permission[@{ns}name='android.permission.POST_NOTIFICATIONS']"))
         notifications = VERIFIER.with_name("PageBubbles.java").read_text(encoding="utf-8")
         for call in ["new ShortcutInfo.Builder(activity, id)", ".setLongLived(true)", ".setShortcutId(id)",
-                     "new Notification.BubbleMetadata.Builder(id)", "new Notification.MessagingStyle(",
-                     ".setBubbleMetadata(bubble)", ".setDesiredHeight(HEIGHT_DP)", "manager.areBubblesEnabled()",
-                     "manager.areNotificationsEnabled()", "channel.canBubble()", "getBubblePreference()"]:
+                     "new Notification.BubbleMetadata.Builder(bubbleIntent, icon)", "PendingIntent.FLAG_MUTABLE",
+                     ".setLocusId(locusId)", "ShortcutInfo.SHORTCUT_CATEGORY_CONVERSATION",
+                     "new Notification.MessagingStyle(", ".setBubbleMetadata(bubble)", ".setDesiredHeight(HEIGHT_DP)",
+                     "manager.areBubblesEnabled()", "manager.areNotificationsEnabled()",
+                     "channel.getConversationId() != null && channel.canBubble()", "getBubblePreference()"]:
             self.assertIn(call, notifications)
         self.assertLess(notifications.index("pushDynamicShortcut(shortcut)"), notifications.index(".notify("))
+        messages = VERIFIER.with_name("MessageBubbles.java").read_text(encoding="utf-8")
+        for call in ["new Notification.BubbleMetadata.Builder(bubbleIntent, icon)", "PendingIntent.FLAG_MUTABLE",
+                     ".setLocusId(locusId)", "ShortcutInfo.SHORTCUT_CATEGORY_CONVERSATION",
+                     "new Notification.MessagingStyle(", ".setShortcutId(id)", ".setBubbleMetadata(bubble)"]:
+            self.assertIn(call, messages)
         bubble = VERIFIER.with_name("PageBubbleActivity.java").read_text(encoding="utf-8")
         self.assertIn("BubblePage.find(getIntent().getStringExtra(PageBubbles.EXTRA_PAGE))", bubble)
         self.assertIn("BubblePage.isDocument(server, url)", bubble)
