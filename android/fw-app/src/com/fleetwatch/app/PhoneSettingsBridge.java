@@ -13,6 +13,14 @@ final class PhoneSettingsBridge {
     static final String METHOD_IS_VOICE_INPUT_AVAILABLE = "isVoiceInputAvailable";
     static final String METHOD_START_VOICE_INPUT = "startVoiceInput";
 
+    interface MessageSettings {
+        boolean enabled();
+        void setEnabled(boolean enabled);
+        boolean available();
+        boolean post(String json);
+        boolean test();
+    }
+
     interface BubbleSetting {
         void set(boolean enabled);
     }
@@ -21,6 +29,7 @@ final class PhoneSettingsBridge {
         boolean start(String languageTag);
     }
 
+    private final MessageSettings messages;
     private final String version;
     private final Runnable hapticTick;
     private final Runnable settings;
@@ -35,7 +44,8 @@ final class PhoneSettingsBridge {
     PhoneSettingsBridge(String version, Runnable settings, Runnable serverUrl, Runnable reload,
                         Runnable update, java.util.function.BooleanSupplier bubbles, BubbleSetting setBubbles,
                         java.util.function.BooleanSupplier voiceAvailable, VoiceStarter startVoice,
-                        Runnable hapticTick) {
+                        Runnable hapticTick, MessageSettings messages) {
+        this.messages = messages;
         this.hapticTick = hapticTick;
         this.version = version;
         this.settings = settings;
@@ -66,6 +76,16 @@ final class PhoneSettingsBridge {
                 if (!"true".equals(value) && !"false".equals(value)) return null;
                 setBubbles.set(Boolean.parseBoolean(value));
                 break;
+            case PREFIX + "getMessageBubblesEnabled": return Boolean.toString(messages.enabled());
+            case PREFIX + "setMessageBubblesEnabled":
+                if (!"true".equals(value) && !"false".equals(value)) return null;
+                messages.setEnabled(Boolean.parseBoolean(value));
+                break;
+            case PREFIX + "canUseMessageBubbles":
+                return Boolean.toString(messages.enabled() && messages.available());
+            case PREFIX + "notifyMessageBubble":
+                return Boolean.toString(messages.enabled() && messages.post(value));
+            case PREFIX + "testMessageBubble": return Boolean.toString(messages.test());
             case PREFIX + METHOD_IS_VOICE_INPUT_AVAILABLE:
                 return Boolean.toString(voiceAvailable != null && voiceAvailable.getAsBoolean());
             case PREFIX + METHOD_START_VOICE_INPUT:
@@ -79,7 +99,8 @@ final class PhoneSettingsBridge {
     static String script(String quotedEntryUrl) {
         return String.join("\n",
                 "((entry) => {",
-                "  if (location.origin !== new URL(entry).origin || window.FleetWatchPhone) return;",
+                "  if (window !== window.top || location.origin !== new URL(entry).origin) return;",
+                "  if (window.FleetWatchPhone) return;",
                 "  const prompt = window.prompt.bind(window);",
                 "  const call = (method, value = '') => prompt('" + PREFIX + "' + method, value);",
                 "  Object.defineProperty(window, 'FleetWatchPhone', { value: Object.freeze({",
@@ -95,6 +116,11 @@ final class PhoneSettingsBridge {
                 "      if (typeof enabled === 'boolean') call('" + METHOD_SET_PAGE_BUBBLES_ENABLED
                         + "', String(enabled));",
                 "    },",
+                "    getMessageBubblesEnabled: () => call('getMessageBubblesEnabled') === 'true',",
+                "    setMessageBubblesEnabled: enabled => {",
+                "      if (typeof enabled === 'boolean') call('setMessageBubblesEnabled', String(enabled));",
+                "    },",
+                "    testMessageBubble: () => call('testMessageBubble') === 'true',",
                 "    " + METHOD_IS_VOICE_INPUT_AVAILABLE + ": () => call('"
                         + METHOD_IS_VOICE_INPUT_AVAILABLE + "') === 'true',",
                 "    " + METHOD_START_VOICE_INPUT + ": (lang) => call('"

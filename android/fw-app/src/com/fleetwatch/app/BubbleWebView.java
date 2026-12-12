@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 final class BubbleWebView {
     private BubbleWebView() {}
 
-    static void attach(WebView view, String server, BubblePage page) {
+    static void attach(WebView view, String server, BubblePage page, String threadId) {
         String entry = BubblePage.entryUrl(server);
         if (entry == null || !BubblePage.isDocument(server, view.getUrl())) return;
         StringBuilder script = new StringBuilder();
@@ -21,9 +21,17 @@ final class BubbleWebView {
         } catch (IOException unavailable) {
             return;
         }
+        org.json.JSONArray replies = new org.json.JSONArray();
+        if (threadId != null) {
+            for (BubbleMessage m : MessageBubbles.recent(entry, threadId)) {
+                replies.put(new org.json.JSONArray().put(m.sender).put(m.text));
+            }
+        }
         script.append('(').append(JSONObject.quote(entry)).append(',')
                 .append(JSONObject.quote(page == null ? "" : page.id)).append(',')
-                .append(JSONObject.quote(page == null ? "" : page.title)).append(')');
+                .append(JSONObject.quote(page == null ? "" : page.title)).append(',')
+                .append(JSONObject.quote(threadId == null ? "" : threadId)).append(',')
+                .append(replies).append(')');
         view.evaluateJavascript(script.toString(), null);
     }
 }

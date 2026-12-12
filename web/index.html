@@ -17789,6 +17789,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <button class="hw-toggle" id="fwPhoneBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Page Bubbles"></button>
             </div>
+            <div class="setting-row" id="fwMessageBubblesRow" hidden>
+              <div>
+                <div class="setting-name">Message Bubbles</div>
+                <div class="setting-desc" id="fwMessageBubblesStatus" role="status"></div>
+              </div>
+              <button class="mini-btn" id="fwTestMessageBubble" type="button">Test Bubble</button>
+              <button class="hw-toggle" id="fwMessageBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Message Bubbles"></button>
+            </div>
           </div>
 
           <!-- Wave D + Wave C: App & Connection (Server URL, GitHub Repo Auto-Updater, 1-Button Removal, Reload Page) -->
@@ -19637,6 +19645,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <span class="orch-subtitle" id="orchStatus" role="status">Workspace · Local Host</span>
         </div>
       </div>
+      <button type="button" class="mini-btn" id="orchMessageBubble" hidden aria-label="Open chat in an Android bubble">Bubble</button>
       <button type="button" class="reply-toggle" id="orchToggleAll" aria-controls="orchStream" hidden>Collapse all</button>
       <div class="orch-top-actions">
         <button type="button" class="mini-btn orch-devices-btn" id="orchDevicesBtn" aria-label="Open Devices monitor" title="Monitor Devices">
@@ -34349,7 +34358,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           setStatus("Ready (" + sec + ")", "ok", modName || "bonsai", "live");
           try {
             window.dispatchEvent(new CustomEvent("fw:orch-prompt-finished", {
-              detail: { promptId, ok: true, provider: provName, model: modName, reply: result.reply, latency_ms: result.latency_ms }
+              detail: { promptId, ok: true, provider: provName, model: modName, reply: result.reply, latency_ms: result.latency_ms,
+                threadId: originThreadId || result.thread_id, messageId: result.message_id || result.id || promptId,
+                handled: result.handled, partial: result.partial || result.streaming }
             }));
           } catch (_) {}
           return result;
@@ -54877,6 +54888,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const bInfo = document.createElement("span");
     bInfo.className = "mono";
     bInfo.style.cssText = "font-size:11px;color:var(--ink-3);";
+    banner.dataset.inspectedThread = th.thread_id || th.id || "";
     bInfo.textContent = "Loaded thread · " + [th.status || "completed", th.provider || "", th.model || ""].filter(Boolean).join(" · ");
     const bInspect = document.createElement("button");
     bInspect.type = "button";
@@ -55396,7 +55408,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const adhocList = adhocData && Array.isArray(adhocData.threads)
         ? adhocData.threads
         : (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
-      if (adhocData && Array.isArray(adhocData.threads)) window.__fwAllAdhocThreads = adhocList;
+      if (adhocData && Array.isArray(adhocData.threads)) {
+        window.__fwAllAdhocThreads = adhocList;
+        window.__fwMessageBubblePoll?.(adhocList, true);
+      }
 
       const allSubs = [];
       const seenSubKeys = new Set();
@@ -67690,8 +67705,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     renderMainConsoleLiveFeed();
   }
 
-  async function loadThread(tid) {
+  async function loadThread(tid, bubbleReplies) {
     if (!tid) return;
+    // Live prompts may only exist in the original WebView. Use its bounded preview if the server has no transcript.
+    if (Array.isArray(bubbleReplies) && bubbleReplies.length && !localThreadsCache.has(tid)) {
+      localThreadsCache.set(tid, bubbleReplies.map(([model, content]) => ({ role: "assistant", model, content })));
+    }
     const prevTid = activeThreadId;
     if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) {
       setDrawerOpen(false);
@@ -68150,6 +68169,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         const localUnsynced = (allThreads || []).filter((t) => t && t.persisted === false && !isMainConsoleThread(t) && !serverIds.has(String(t.thread_id || t.id || "")));
         allThreads = withMainConsole(localUnsynced.concat(serverThreads));
         window.__fwAllThreads = allThreads;
+        window.__fwMessageBubblePoll?.(serverThreads);
       }
       if (delData) {
         allDelegates = Array.isArray(delData.delegates)
@@ -68598,6 +68618,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (data && Array.isArray(data.threads)) {
         allAdhocThreads = data.threads;
         window.__fwAllAdhocThreads = allAdhocThreads;
+        window.__fwMessageBubblePoll?.(allAdhocThreads, true);
       }
     } catch (_) {}
     renderWorkersTab();
@@ -68644,9 +68665,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   fetchThreads();
   fetchAdhocWorkers();
   window.setInterval(() => {
-    if (!document.hidden) {
+    const bubblePoll = window.__fwMessageBubblePoll?.active;
+    if (!document.hidden || bubblePoll) {
       fetchThreads();
-      if (activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
+      if ((document.hidden && bubblePoll) || activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
         fetchAdhocWorkers();
       }
     }
@@ -87383,6 +87405,127 @@ dialog[open] > .orbis-flow__drawer {
 #fwPhoneSettingsGroup .setting-row > .hw-toggle { flex-shrink: 0; }
 #fwPhoneSettingsGroup.is-browser-only #fwPhoneBubblesRow .hw-toggle { opacity: 0.45; pointer-events: none; }
 </style>
+<style>
+#fwMessageBubblesRow[hidden], #orchMessageBubble[hidden] { display: none !important; }
+#fwMessageBubblesRow { flex-wrap: wrap; }
+#fwMessageBubblesRow > div { flex: 1 1 12rem; }
+</style>
+<script id="fwMessageBubbles">
+(function initMessageBubbles() {
+  "use strict";
+  const row = document.getElementById("fwMessageBubblesRow");
+  const toggle = document.getElementById("fwMessageBubblesToggle");
+  const status = document.getElementById("fwMessageBubblesStatus");
+  const test = document.getElementById("fwTestMessageBubble");
+  const pop = document.getElementById("orchMessageBubble");
+  const title = document.getElementById("orchPageTitle");
+  const maxTextChars = 1024;
+  const maxLabelChars = 80;
+  const maxReplyKeys = 512;
+  function activeThread() {
+    return document.querySelector("#orchStream > [data-inspected-thread]")?.dataset.inspectedThread
+      || window.__fwActiveChatThreadId;
+  }
+  const seen = new Set();
+  const cursors = new Map();
+  let startedAtMs = Date.now();
+  let enabled = false;
+  function canUse() {
+    try { return window.FleetWatchAndroid?.canUseMessageBubbles?.() === true; }
+    catch (_) { return false; }
+  }
+  function sync() {
+    const bridge = window.FleetWatchAndroid;
+    row.hidden = typeof bridge?.getMessageBubblesEnabled !== "function";
+    const wasEnabled = enabled;
+    enabled = !row.hidden && bridge.getMessageBubblesEnabled() === true;
+    if (enabled !== wasEnabled) {
+      cursors.clear();
+      startedAtMs = Date.now();
+    }
+    toggle.setAttribute("aria-checked", String(enabled));
+    test.disabled = !enabled;
+    const ready = enabled && canUse();
+    window.__fwMessageBubblePoll.active = ready;
+    status.textContent = !enabled ? "Off · Show replies in Android notifications and floating chats."
+      : ready ? "On · New replies can appear over other apps." : "On · Test Bubble to check Android permissions.";
+    pop.hidden = !ready || !activeThread();
+  }
+  toggle.addEventListener("click", () => {
+    window.FleetWatchAndroid?.setMessageBubblesEnabled(!enabled);
+    sync();
+  });
+  test.addEventListener("click", () => { window.FleetWatchAndroid?.testMessageBubble(); sync(); });
+  window.addEventListener("fleetwatchandroidready", sync);
+  window.addEventListener("focus", sync);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
+  new MutationObserver(() => { pop.hidden = !enabled || !activeThread() || !canUse(); })
+    .observe(title, { childList: true });
+
+  function post(threadId, label, sender, text, replyId) {
+    const manual = replyId == null;
+    if (!enabled || !threadId || typeof text !== "string" || !text.trim()) return false;
+    const key = JSON.stringify([threadId, replyId]);
+    if ((!manual && seen.has(key)) || !canUse()) return false;
+    try {
+      const accepted = window.FleetWatchAndroid.notifyMessageBubble(JSON.stringify({
+        threadId, title: String(label || threadId).slice(0, maxLabelChars),
+        sender: String(sender || "Orbis").slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
+        autoExpand: manual || document.hidden, ...(manual ? { manual: true } : {})
+      }));
+      if (!manual && accepted) {
+        seen.add(key);
+        if (seen.size > maxReplyKeys) seen.delete(seen.values().next().value);
+      }
+      return accepted;
+    } catch (_) { return false; }
+  }
+  pop.addEventListener("click", () => {
+    const tid = activeThread();
+    const last = Array.from(document.querySelectorAll('#orchStream .orch-entry[data-kind="assistant"]'))
+      .reverse().find(el => el.dataset.streaming !== "true" && (!el.dataset.replyThread || el.dataset.replyThread === tid));
+    const text = last?.dataset.rawMessage || title.textContent;
+    if (!post(tid, title.textContent, last?.querySelector("strong")?.textContent, text, null)) {
+      window.showToast?.("Check Message Bubbles in Phone Settings");
+    }
+  });
+
+  window.addEventListener("fw:orch-prompt-finished", ({ detail: d }) => {
+    if (!enabled || !d?.ok || d.handled || d.partial || !d.threadId || !(d.messageId || d.promptId)) return;
+    const thread = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === d.threadId);
+    post(d.threadId, thread?.title, d.model || d.provider, d.reply, d.messageId || d.promptId);
+  });
+
+  // Observe the existing polls. Establish a baseline before notifying and ignore older snapshots.
+  window.__fwMessageBubblePoll = (threads, adhoc = false) => {
+    if (!enabled) return;
+    const previous = cursors.get(adhoc);
+    const next = new Map();
+    for (const t of threads) {
+      const id = t?.thread_id || t?.id;
+      if (!id || t.archived) continue;
+      const messages = adhoc ? [{ id, role: "assistant", content: t.reply, status: t.status,
+        created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
+      const old = previous?.get(id);
+      const completed = messages.filter(m => m?.role === "assistant" && !m.partial && !m.streaming
+        && !/^(error|cancelled|canceled|aborted|interrupted)$/i.test(m.finish_reason || "")
+        && (!m.status || /^(completed|finished|done|success|ok)$/i.test(m.status))
+        && (m.id || m.message_id) && m.content);
+      const last = completed.at(-1);
+      next.set(id, last ? (last.id || last.message_id) : null);
+      if (!last || !previous || next.get(id) === old) continue;
+      const index = old ? completed.findIndex(m => (m.id || m.message_id) === old) : -1;
+      for (const m of completed.slice(index + 1)) {
+        const completedAtMs = m.finishedAtMs ?? Date.parse(m.created_at);
+        if (index < 0 && old !== null && !(completedAtMs >= startedAtMs)) continue;
+        post(id, t.title || t.prompt_preview, m.model || t.model || t.provider, m.content, m.id || m.message_id);
+      }
+    }
+    cursors.set(adhoc, next);
+  };
+  sync();
+})();
+</script>
 <script id="fwPhoneSettings20261210">
 (function initFwPhoneSettings() {
   "use strict";

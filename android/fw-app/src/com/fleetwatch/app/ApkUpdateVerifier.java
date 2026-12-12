@@ -369,12 +369,18 @@ public final class ApkUpdateVerifier {
         return new String(out);
     }
 
-    private static final class JsonParser {
+    static final class JsonParser {
+        private boolean flat;
         private final String s;
         private int pos;
 
         JsonParser(String s) {
             this.s = s;
+        }
+
+        Map<String, Object> parseFlatObject() {
+            flat = true;
+            return parseObject();
         }
 
         Map<String, Object> parseObject() {
@@ -393,6 +399,7 @@ public final class ApkUpdateVerifier {
                 throw new SecurityException("Unexpected end of manifest JSON");
             }
             char c = s.charAt(pos);
+            if (flat && (c == '{' || c == '[')) throw new SecurityException("Expected scalar value");
             if (c == '{') {
                 return readObject();
             }

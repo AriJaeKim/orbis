@@ -69,7 +69,7 @@ import java.nio.charset.StandardCharsets;
 public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
-    private static final String APP_VERSION = "0.1.7";
+    private static final String APP_VERSION = "0.1.8";
     private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
     private static final int CARD_BG_COLOR = 0xFF151D2B;
@@ -105,6 +105,8 @@ public final class MainActivity extends Activity {
     private static final int SETTINGS_ITEM_RELOAD_PAGE = 1;
     private static final int SETTINGS_ITEM_UPDATE_APK = 2;
     private static final int SETTINGS_ITEM_BUBBLES = 3;
+    private static final int SETTINGS_ITEM_MESSAGES = 4;
+    private static final int SETTINGS_ITEM_TEST_MESSAGE = 5;
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
     private volatile boolean updating = false;
 
@@ -340,7 +342,7 @@ public final class MainActivity extends Activity {
                             org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && page.attachBubbles) {
-                    BubbleWebView.attach(v, server, null);
+                    BubbleWebView.attach(v, server, null, null);
                 }
                 if (page.clearOverlay) {
                     webView.setVisibility(View.VISIBLE);
@@ -400,7 +402,11 @@ public final class MainActivity extends Activity {
                 "Reload Page",
                 "Update APK"
         ));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) items.add("Page bubbles");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            items.add("Page bubbles");
+            items.add("Message bubbles");
+            items.add("Test message bubble");
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Orbis v" + APP_VERSION + " — Settings")
                 .setItems(items.toArray(new String[0]), (dialog, which) -> {
@@ -411,7 +417,11 @@ public final class MainActivity extends Activity {
                     } else if (which == SETTINGS_ITEM_UPDATE_APK) {
                         triggerApkUpdate();
                     } else if (which == SETTINGS_ITEM_BUBBLES) {
-                        configurePageBubbles();
+                        configureBubbles(false);
+                    } else if (which == SETTINGS_ITEM_MESSAGES) {
+                        configureBubbles(true);
+                    } else if (which == SETTINGS_ITEM_TEST_MESSAGE) {
+                        testMessageBubble();
                     }
                 })
                 .setNegativeButton(R.string.action_cancel, null)
@@ -422,7 +432,46 @@ public final class MainActivity extends Activity {
             this::showSettingsDialog, this::showUrlDialog, this::reloadPage, this::triggerApkUpdate,
             this::getPageBubblesEnabled, this::setPageBubblesEnabled,
             this::isVoiceInputAvailable, this::startVoiceInput,
-            () -> webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK));
+            () -> webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK),
+            new PhoneSettingsBridge.MessageSettings() {
+                public boolean enabled() { return messageBubblesEnabled(MainActivity.this); }
+                public void setEnabled(boolean enabled) { setMessageBubblesEnabled(enabled); }
+                public boolean available() { return MessageBubbles.available(MainActivity.this); }
+                public boolean post(String json) { return postMessageBubble(BubbleMessage.parse(json)); }
+                public boolean test() { return testMessageBubble(); }
+            });
+
+    static boolean messageBubblesEnabled(Context context) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && context.getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(MessageBubbles.PREF_ENABLED, false);
+    }
+
+    private boolean postMessageBubble(BubbleMessage message) {
+        String entry = BubblePage.entryUrl(savedUrl(this));
+        return messageBubblesEnabled(this) && entry != null
+                && (!isCleartextUrl(entry) || hasActiveVpnTransport(this))
+                && MessageBubbles.post(this, entry, message);
+    }
+
+    private boolean testMessageBubble() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
+        if (!messageBubblesEnabled(this)) {
+            configureBubbles(true);
+            return false;
+        }
+        if (postMessageBubble(new BubbleMessage("main-console", "Main Console", "Orbis",
+                "Test message from Orbis", true, false))) return true;
+        Toast.makeText(this, "Check the server connection and Android bubble settings.", Toast.LENGTH_LONG).show();
+        requestBubbleAccess();
+        return false;
+    }
+
+    private void setMessageBubblesEnabled(boolean enabled) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(MessageBubbles.PREF_ENABLED, enabled).apply();
+        if (!enabled) MessageBubbles.clear(this);
+        else if (!MessageBubbles.available(this)) requestBubbleAccess();
+    }
 
     private boolean getPageBubblesEnabled() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
@@ -432,7 +481,10 @@ public final class MainActivity extends Activity {
     private void setPageBubblesEnabled(boolean enabled) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PageBubbles.PREF_ENABLED, enabled).apply();
-        if (!enabled) return;
+        if (enabled) requestBubbleAccess();
+    }
+
+    private void requestBubbleAccess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -442,16 +494,21 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void configurePageBubbles() {
-        boolean enabled = getPageBubblesEnabled();
+    private void configureBubbles(boolean messages) {
+        boolean enabled = messages ? messageBubblesEnabled(this) : getPageBubblesEnabled();
+        PhoneSettingsBridge.BubbleSetting setter = messages
+                ? this::setMessageBubblesEnabled : this::setPageBubblesEnabled;
         AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-                .setTitle("Page bubbles")
-                .setMessage("Open mobile navigation tabs over other apps. In Android settings, "
-                        + "allow all conversations to bubble to use every Fleet Watch page.")
+                .setTitle(messages ? "Message bubbles" : "Page bubbles")
+                .setMessage((messages ? "Show chat replies in Android notifications and floating bubbles."
+                        : "Open mobile navigation tabs over other apps.")
+                        + " Allow all conversations to bubble in Android settings.")
                 .setNegativeButton(R.string.action_cancel, null)
-                .setPositiveButton(enabled ? "Android settings" : "Enable",
-                        (d, which) -> setPageBubblesEnabled(true));
-        if (enabled) dialog.setNeutralButton("Disable", (d, w) -> setPageBubblesEnabled(false));
+                .setPositiveButton(enabled ? "Android settings" : "Enable", (d, which) -> {
+                    if (enabled) requestBubbleAccess();
+                    else setter.set(true);
+                });
+        if (enabled) dialog.setNeutralButton("Disable", (d, w) -> setter.set(false));
         dialog.show();
     }
 
@@ -475,7 +532,7 @@ public final class MainActivity extends Activity {
         if (results[0] == PackageManager.PERMISSION_GRANTED) {
             openBubbleSettings();
         } else {
-            Toast.makeText(this, "Page bubbles need notifications. You can enable them in Android settings.",
+            Toast.makeText(this, "Bubbles need notifications. You can enable them in Android settings.",
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -972,6 +1029,9 @@ public final class MainActivity extends Activity {
                                 "Enter a valid https:// or Tailscale IP Orbis URL",
                                 Toast.LENGTH_LONG).show();
                         return;
+                    }
+                    if (messageBubblesEnabled(this) && !candidate.equals(savedUrl(this))) {
+                        MessageBubbles.clear(this);
                     }
                     getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                             .edit()
