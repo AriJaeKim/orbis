@@ -1231,6 +1231,7 @@ mod tests {
             store
                 .create(
                     CreateScheduleRequest {
+                        core_id: None,
                         name: name.into(),
                         prompt: prompt.into(),
                         cadence: ScheduleCadence::Interval {
@@ -1429,6 +1430,7 @@ mod tests {
         let keep_sched = schedule_store
             .create(
                 CreateScheduleRequest {
+                    core_id: None,
                     name: "Morning pacing digest".into(),
                     prompt: "Summarize provider pacing".into(),
                     cadence: ScheduleCadence::Interval {
@@ -1573,6 +1575,7 @@ mod tests {
         disk_store
             .create(
                 CreateScheduleRequest {
+                    core_id: None,
                     name: "Backup".into(),
                     prompt: "Back up state".into(),
                     cadence: ScheduleCadence::Interval {

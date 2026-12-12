@@ -339,6 +339,8 @@ pub const MAX_THREAD_OUTPUT_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default)]
+    pub core_id: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub provider: Option<String>,
@@ -5257,6 +5259,7 @@ pub struct WebHostConfig {
     pub prompt_executor: Option<Arc<dyn PromptExecutor>>,
     pub thread_output_reader: Option<Arc<dyn ThreadOutputReader>>,
     pub prompt_history_path: Option<PathBuf>,
+    pub(crate) core_dir: Option<PathBuf>,
     /// Set only on a request authenticated with the private bearer.
     pub(crate) harness_dir: Option<PathBuf>,
     pub prompt_trace_store: Arc<PromptTraceStore>,
@@ -5491,6 +5494,7 @@ impl WebHostConfig {
             prompt_executor: None,
             thread_output_reader: None,
             prompt_history_path: None,
+            core_dir: None,
             harness_dir: None,
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
@@ -8646,6 +8650,9 @@ fn respond_api_prompt_inner(
     if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
         return error(413, "payload_too_large");
     }
+    if req.core_id.is_some() && (req.ad_hoc == Some(true) || req.save_to_backlog == Some(true)) {
+        return error(400, "core_requires_direct_dispatch");
+    }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
     if wants_adhoc && wants_backlog {
@@ -8848,6 +8855,22 @@ fn respond_api_prompt_inner(
     } else {
         None
     };
+    let original_prompt = req.core_id.as_ref().map(|_| req.prompt.clone());
+    let mut evidence = false;
+    if let Some(id) = req.core_id.as_deref() {
+        match crate::cores::apply(
+            config.and_then(|c| c.core_dir.as_deref()),
+            id,
+            &mut req.prompt,
+            &mut req.provider,
+            &mut req.model,
+            true,
+        ) {
+            Ok(required) => evidence = required,
+            Err(code) => return error(400, code),
+        }
+        req.resolved_model = None;
+    }
     let history_messages = match validate_and_extract_prompt_history(req.history) {
         Ok(msgs) => msgs,
         Err((status, code)) => return error(status, code),
@@ -9136,8 +9159,8 @@ fn respond_api_prompt_inner(
             Err(response) => return response,
         };
 
-    let raw_prompt = req.prompt;
-    let mut prompt_text = raw_prompt.clone();
+    let raw_prompt = original_prompt.unwrap_or_else(|| req.prompt.clone());
+    let mut prompt_text = req.prompt;
     prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents.as_deref());
     if !saved_paths.is_empty() {
         prompt_text.push_str("\n\nAttached files:\n");
@@ -9337,6 +9360,9 @@ fn respond_api_prompt_inner(
         return error(409, "prompt_interrupted");
     }
     match exec_result {
+        Ok(out) if evidence && !crate::cores::verified(&out.reply) => {
+            error(422, "core_evidence_missing")
+        }
         Ok(out) => {
             if is_forbidden_model(&out.model) {
                 return error(502, "forbidden_model");
@@ -11368,6 +11394,40 @@ mod tests {
         assert_eq!(body["engine"], "fw-daemon-rust");
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["environment"], "production");
+    }
+
+    #[test]
+    fn custom_core_dispatch_uses_saved_rules_and_target() {
+        let root = temp_dir("custom-core");
+        let spec: Value =
+            serde_json::from_str(include_str!("../../../../docs/custom-core.schema.json")).unwrap();
+        let mut core = spec["examples"][0].clone();
+        core["provider"] = json!("codex");
+        core["model"] = json!("gpt-example");
+        core["instructions"] = json!("Explain the invariant.");
+        std::fs::write(root.join("custom-cores.json"), json!([core]).to_string()).unwrap();
+        let empty = json!({});
+        let snap = Snapshot {
+            status: &empty,
+            providers: &empty,
+        };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let mut cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
+        cfg.core_dir = Some(root);
+        let payload = json!({"core_id":"user-review","provider":"claude","prompt":"Review this"});
+        let resp = route_with_web_host(
+            &http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+            &snap,
+            &cfg,
+            None,
+            fixed_now(),
+        );
+        assert_eq!(resp.status, 200);
+        let requests = executor.recorded.lock().unwrap();
+        assert_eq!(requests[0].provider, "codex");
+        assert_eq!(requests[0].model.as_deref(), Some("gpt-example"));
+        assert!(requests[0].prompt.contains("Explain the invariant."));
+        assert!(requests[0].prompt.contains("Review this"));
     }
 
     #[test]
@@ -14342,6 +14402,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let stub = Arc::new(StubPromptExecutor::new("done"));
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&stub) as Arc<dyn PromptExecutor>);
         let run = DueScheduleRun {
+            core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-1".into(),
             name: "audit".into(),
@@ -14490,6 +14551,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .with_toggle_store(store.clone());
 
         let make_run = |provider: Option<&str>, model: Option<&str>| DueScheduleRun {
+            core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-1".into(),
             name: "nightly".into(),
@@ -16083,6 +16145,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
+            core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-fb".into(),
             name: "fallback".into(),
@@ -17884,6 +17947,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         };
 
         let due_run = DueScheduleRun {
+            core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-local-slot".into(),
             name: "local-autopilot".into(),
