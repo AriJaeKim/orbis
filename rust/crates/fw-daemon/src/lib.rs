@@ -8,6 +8,7 @@ mod auto_task_routing;
 pub mod clarify;
 mod claude;
 mod clock;
+mod codex_api;
 pub mod coach_lessons;
 pub mod colab_keepwarm;
 pub mod colab_pacing;

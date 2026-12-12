@@ -20,6 +20,7 @@ export type ProviderConnectTab = (typeof PROVIDER_CONNECT_TABS)[number];
 export const CONNECT_PROVIDER_IDS = [
   "claude",
   "codex",
+  "codex_api",
   "gemini",
   "bonsai",
   "ollama",
@@ -115,7 +116,7 @@ export const CONNECT_PROVIDER_CATALOG: Readonly<Record<ConnectProviderId, Provid
   codex: {
     id: "codex",
     name: "Codex",
-    subtitle: "OpenAI Codex CLI OAuth or env-var API key",
+    subtitle: "OpenAI Codex CLI subscription",
     kind: "cli",
     optIn: false,
     defaultEnabled: true,
@@ -123,6 +124,25 @@ export const CONNECT_PROVIDER_CATALOG: Readonly<Record<ConnectProviderId, Provid
     copyActionLabel: "Copy Sign-In Command",
     defaultAuthMethod: "cli_oauth",
     envVarPlaceholder: "OPENAI_API_KEY",
+    defaultBaseUrl: "",
+    baseUrlPlaceholder: "Provider default endpoint (leave blank)",
+    defaultModel: "gpt-5.3-codex",
+    modelSuggestions: ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5-mini"],
+    defaultReasoningEffort: "high",
+    defaultMaxParallelStreams: 4,
+    defaultPacingOverride: "auto",
+  },
+  codex_api: {
+    id: "codex_api",
+    name: "Codex API Key",
+    subtitle: "Separate API billing through the Codex CLI",
+    kind: "cli",
+    optIn: true,
+    defaultEnabled: false,
+    signInCommand: null,
+    copyActionLabel: null,
+    defaultAuthMethod: "api_key_env",
+    envVarPlaceholder: "CODEX_API_KEY",
     defaultBaseUrl: "",
     baseUrlPlaceholder: "Provider default endpoint (leave blank)",
     defaultModel: "gpt-5.3-codex",
@@ -304,7 +324,7 @@ export function createDefaultProviderConfig(id: ConnectProviderId): ProviderGran
     id,
     enabled: meta.defaultEnabled,
     authMethod: meta.defaultAuthMethod,
-    apiKeyEnv: "",
+    apiKeyEnv: id === "codex_api" ? meta.envVarPlaceholder : "",
     baseUrl: meta.defaultBaseUrl,
     defaultModel: meta.defaultModel,
     reasoningEffort: meta.defaultReasoningEffort,
@@ -380,7 +400,7 @@ export function sanitizeProviderConfig(
   candidate: Partial<ProviderGranularityConfig>,
 ): ProviderGranularityConfig {
   const def = createDefaultProviderConfig(id);
-  const authMethod = CONNECT_AUTH_METHODS.includes(candidate.authMethod as ConnectAuthMethod)
+  const authMethod = id !== "codex_api" && CONNECT_AUTH_METHODS.includes(candidate.authMethod as ConnectAuthMethod)
     ? (candidate.authMethod as ConnectAuthMethod)
     : def.authMethod;
   const rawEnv = typeof candidate.apiKeyEnv === "string" ? candidate.apiKeyEnv : def.apiKeyEnv;
@@ -675,6 +695,7 @@ export function providerConnectPanelReducer(
     }
 
     case "set_auth_method": {
+      if (action.id === "codex_api") return state;
       const current = state.configs[action.id];
       const nextRejections = { ...state.secretRejections };
       const nextFields = { ...state.secretRejectionFields };

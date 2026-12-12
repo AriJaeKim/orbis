@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDefaultProviderConfigs, saveProviderConnectConfigs, PROVIDER_CONNECT_STORAGE_KEY } from "../provider-connect";
 import {
   createInitialLiveChatState,
   LiveChatComposerView,
@@ -85,6 +86,28 @@ describe("mobile composer bar layout", () => {
       expect(select.getAttribute("aria-hidden")).toBeNull();
     }
     expect(getByTestId("lc-composer-actions").contains(picker)).toBe(true);
+  });
+
+  it("shows the configured API profile independently of subscription Codex", () => {
+    const dispatch = vi.fn();
+    const state = createInitialLiveChatState("thread-api");
+    const view = render(<LiveChatComposerView state={state} dispatch={dispatch} />);
+    const picker = within(view.getByTestId("lc-model-picker"));
+    expect(picker.queryByText("Codex API Key")).toBeNull();
+    const configs = createDefaultProviderConfigs();
+    configs.codex_api = { ...configs.codex_api, enabled: true, defaultModel: "my-api-model" };
+    try {
+      expect(saveProviderConnectConfigs(configs)).toBe(true);
+      view.rerender(<LiveChatComposerView state={state} dispatch={dispatch} />);
+      fireEvent.change(picker.getByTitle("Provider"), { target: { value: "codex_api" } });
+      expect(dispatch).toHaveBeenCalledWith({ type: "SET_FAMILY", family: "codex_api" });
+      const selected = liveChatReducer(state, { type: "SET_FAMILY", family: "codex_api" });
+      view.rerender(<LiveChatComposerView state={selected} dispatch={dispatch} />);
+      expect(picker.getByText("my-api-model")).toBeTruthy();
+      expect(picker.getByText("Codex")).toBeTruthy();
+    } finally {
+      localStorage.removeItem(PROVIDER_CONNECT_STORAGE_KEY);
+    }
   });
 
   it("dispatches provider and exact model changes from the mobile picker", () => {

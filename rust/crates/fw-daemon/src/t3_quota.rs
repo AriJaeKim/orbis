@@ -111,6 +111,26 @@ impl T3QuotaConfig {
         }
     }
 
+    // A subscription instance must never opt a prompt into API billing.
+    pub(crate) fn codex_api_instance_id(&self) -> Option<&str> {
+        let id = self.provider_instance_id(fw_core::providers::CODEX_API);
+        let reserved = ["auto", "codex", "claude", "gemini", "antigravity", "bonsai", "ollama"];
+        if reserved.iter().any(|name| name.eq_ignore_ascii_case(id))
+            || PROVIDERS.iter().any(|p| self.provider_instance_id(p).eq_ignore_ascii_case(id))
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    pub(crate) fn codex_api_id<'a>(&self, id: &'a str) -> Option<&'a str> {
+        fw_core::providers::codex_api_id(id).or_else(|| {
+            self.codex_api_instance_id()
+                .filter(|instance| instance.eq_ignore_ascii_case(id))
+                .map(|_| fw_core::providers::CODEX_API)
+        })
+    }
+
     /// Return the configured T3 `providerInstanceId` for a provider, falling back to
     /// the built-in default if not present in the map.
     pub fn provider_instance_id<'a>(&'a self, provider: &str) -> &'a str {
@@ -120,6 +140,7 @@ impl T3QuotaConfig {
         match provider {
             "claude" => DEFAULT_CLAUDE_PROVIDER_INSTANCE_ID,
             "codex" => DEFAULT_CODEX_PROVIDER_INSTANCE_ID,
+            fw_core::providers::CODEX_API => fw_core::providers::CODEX_API_T3,
             "gemini" => DEFAULT_GEMINI_PROVIDER_INSTANCE_ID,
             _ => "",
         }
@@ -135,9 +156,9 @@ fn apply_provider_instance_ids(
     };
     for (raw_key, raw_val) in map {
         let key = raw_key.trim().to_ascii_lowercase();
-        if !PROVIDERS.contains(&key.as_str()) {
+        if key != fw_core::providers::CODEX_API && !PROVIDERS.contains(&key.as_str()) {
             return Err(invalid(
-                "t3_provider_instance_ids keys must be one of claude, codex, gemini",
+                "t3_provider_instance_ids keys must be one of claude, codex, codex_api, gemini",
             ));
         }
         let Some(val) = raw_val.as_str() else {
@@ -574,10 +595,27 @@ mod tests {
     const NOW_ISO: &str = "2026-12-06T20:00:00Z";
 
     #[test]
+    fn codex_api_alias_follows_the_configured_instance_only() {
+        for (instance, old_alias) in [("codex_2", Some("codex_api")), ("api-Work", None)] {
+            let cfg = T3QuotaConfig::from_config(&json!({
+                "t3_provider_instance_ids": {"codex_api": instance}
+            })).unwrap();
+            assert_eq!(cfg.codex_api_id("codex_2"), old_alias);
+            assert_eq!(cfg.codex_api_id(instance), Some("codex_api"));
+            assert_eq!(cfg.codex_api_id("codex"), None);
+        }
+        let cfg = T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex": "codex_2"}
+        })).unwrap();
+        assert_eq!(cfg.codex_api_id("codex_2"), None);
+    }
+
+    #[test]
     fn config_defaults_and_overrides_fail_closed() {
         let cfg = T3QuotaConfig::default();
         assert_eq!(cfg.provider_instance_id("claude"), "claudeAgent");
         assert_eq!(cfg.provider_instance_id("codex"), "codex");
+        assert_eq!(cfg.provider_instance_id("codex_api"), "codex_2");
         assert_eq!(cfg.provider_instance_id("gemini"), "antigravity");
 
         // Partial override keeps built-in defaults for untouched providers.

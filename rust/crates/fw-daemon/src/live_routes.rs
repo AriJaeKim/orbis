@@ -154,7 +154,7 @@ const COLAB_PROFILE_DIRS: &[(&str, &[&str])] = &[
 ];
 
 /// Allowlisted provider identifiers for `/v1/providers/test`.
-pub const ALLOWED_PROVIDERS: &[&str] = &["claude", "codex", "gemini", "bonsai", "ollama"];
+pub const ALLOWED_PROVIDERS: &[&str] = &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
 
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -290,6 +290,25 @@ impl ProviderTestBackend for LocalProviderTester {
             "ollama" => probe_loopback_port("ollama", DEFAULT_OLLAMA_PORT, started),
             "claude" => self.probe_cli("claude", &["claude"], "ANTHROPIC_API_KEY", started),
             "codex" => self.probe_cli("codex", &["codex"], "OPENAI_API_KEY", started),
+            id if fw_core::providers::codex_api_id(id).is_some() => {
+                let view = self.skill_dir.as_deref()
+                    .and_then(|dir| crate::codex_api::views(dir).ok())
+                    .and_then(|mut views| views.remove(id)).unwrap_or_default();
+                let status = view["status"].as_str().unwrap_or("unknown");
+                ProviderTestResult {
+                    ok: status == "connected",
+                    provider: id.into(),
+                    status: status.into(),
+                    latency_ms: elapsed_ms(started),
+                    message: match status {
+                        "connected" => "Codex CLI and API key found locally. No API request was sent.",
+                        "not_installed" => "Install the Codex CLI.",
+                        "offline" => "Enable this API profile first.",
+                        "auth_required" => "Configure an API key for this endpoint.",
+                        _ => "API profile unavailable.",
+                    }.into(),
+                }
+            }
             "gemini" => self.probe_cli("gemini", &["gemini", "agy"], "GEMINI_API_KEY", started),
             other => ProviderTestResult {
                 ok: false,
@@ -4555,6 +4574,7 @@ pub(crate) fn respond_provider_test(
     head: &Head<'_>,
     live: Option<&LiveServices>,
     skill_dir: Option<&Path>,
+    t3_quota: &crate::t3_quota::T3QuotaConfig,
 ) -> Response {
     if head.query.is_some() {
         return error(400, "unexpected_query");
@@ -4567,7 +4587,8 @@ pub(crate) fn respond_provider_test(
         Err(_) => return error(400, "invalid_payload"),
     };
     let provider = req.provider.trim().to_ascii_lowercase();
-    if !ALLOWED_PROVIDERS.contains(&provider.as_str()) {
+    let api_id = t3_quota.codex_api_id(&provider);
+    if !ALLOWED_PROVIDERS.contains(&provider.as_str()) && api_id.is_none() {
         return json_response(
             400,
             &json!({
@@ -4577,6 +4598,7 @@ pub(crate) fn respond_provider_test(
             }),
         );
     }
+    let provider = api_id.unwrap_or(&provider).to_owned();
     let result = match live.and_then(|s| s.provider_tester.as_ref()) {
         Some(tester) => tester.test_provider(&provider),
         None => LocalProviderTester::with_skill_dir(skill_dir.map(Path::to_path_buf))
@@ -4621,6 +4643,7 @@ pub(crate) fn respond_provider_script(
     head: &Head<'_>,
     live: Option<&LiveServices>,
     skill_dir: Option<&Path>,
+    t3_quota: &crate::t3_quota::T3QuotaConfig,
     now: DateTime<Utc>,
 ) -> Response {
     if head.query.is_some() {
@@ -4634,7 +4657,8 @@ pub(crate) fn respond_provider_script(
         Err(_) => return error(400, "invalid_payload"),
     };
     let provider = req.provider.trim().to_ascii_lowercase();
-    if !ALLOWED_PROVIDERS.contains(&provider.as_str()) {
+    let api_id = t3_quota.codex_api_id(&provider);
+    if !ALLOWED_PROVIDERS.contains(&provider.as_str()) && api_id.is_none() {
         return json_response(
             400,
             &json!({
@@ -4644,6 +4668,7 @@ pub(crate) fn respond_provider_script(
             }),
         );
     }
+    let provider = api_id.unwrap_or(&provider).to_owned();
     let result = match live.and_then(|s| s.provider_tester.as_ref()) {
         Some(tester) => tester.test_provider(&provider),
         None => LocalProviderTester::with_skill_dir(skill_dir.map(Path::to_path_buf))

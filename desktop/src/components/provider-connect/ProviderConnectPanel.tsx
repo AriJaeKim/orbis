@@ -344,6 +344,7 @@ export function ProviderConnectPanel({
                     type="button"
                     className="btn"
                     disabled={busy}
+                    aria-label={`Test Connection for ${row.name}`}
                     onClick={() => handleTestConnection(row)}
                   >
                     Test Connection
@@ -360,7 +361,7 @@ export function ProviderConnectPanel({
                       Sign in
                     </button>
                   )}
-                  {row.id === "custom_byok" && (
+                  {(row.id === "custom_byok" || row.id === "codex_api") && (
                     <button
                       type="button"
                       className="btn"
@@ -450,6 +451,7 @@ export function ProviderConnectPanel({
                       <select
                         id={`${fieldBase}-auth`}
                         value={row.config.authMethod}
+                        disabled={row.id === "codex_api"}
                         onChange={(e) =>
                           applyAction({
                             type: "set_auth_method",

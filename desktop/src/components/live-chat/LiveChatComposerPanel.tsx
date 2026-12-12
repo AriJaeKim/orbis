@@ -2,6 +2,7 @@ import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyD
 import { useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import "./live-chat.css";
 import { RagTraceCard } from "../rag-trace";
+import { loadProviderConnectConfigs, validateProviderConfig } from "../provider-connect/providerConnectPanelModel";
 import {
   AUTOMATIC_ORCHESTRATOR_LABEL,
   PUBLIC_BRAND_TITLE,
@@ -135,6 +136,8 @@ export function LiveChatComposerView({
   const lockedAuto = experienceMode !== undefined && isOrchestratorLockedAutomatic(experienceMode);
   const showModelPicker = experienceMode === undefined || isModelPickerVisibleInComposer(experienceMode);
 
+  const api = showModelPicker ? loadProviderConnectConfigs().codex_api : null;
+  const apiEnabled = api?.enabled && validateProviderConfig(api).length === 0;
   const familyModels = MODELS_BY_FAMILY[state.config.family] ?? MODELS_BY_FAMILY.auto;
   const isStreaming = state.streamingRunId !== null;
   const ctxPct = contextUsagePct(state.context.usedTokens, state.context.windowTokens);
@@ -373,7 +376,7 @@ export function LiveChatComposerView({
                     value={state.config.family}
                     onChange={(e) => dispatch({ type: "SET_FAMILY", family: e.target.value as ProviderFamily })}
                   >
-                    {PROVIDER_FAMILIES.map((opt) => (
+                    {PROVIDER_FAMILIES.filter((opt) => opt.value !== "codex_api" || apiEnabled).map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
                       </option>
@@ -390,6 +393,10 @@ export function LiveChatComposerView({
                     value={state.config.model}
                     onChange={(e) => dispatch({ type: "SET_MODEL", model: e.target.value })}
                   >
+                    {state.config.family === "codex_api" && api?.defaultModel &&
+                      !familyModels.some((m) => m.value === api.defaultModel) && (
+                        <option value={api.defaultModel}>{api.defaultModel}</option>
+                      )}
                     {familyModels.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}

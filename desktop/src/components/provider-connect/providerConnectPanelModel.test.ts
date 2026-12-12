@@ -253,11 +253,15 @@ describe("persistence secret hardening", () => {
 });
 
 describe("providerConnectPanelModel & persistence", () => {
-  it("builds all 6 providers with Gemini opt-in OFF by default and Local ports configured", () => {
+  it("builds all 7 providers with Gemini opt-in OFF by default and Local ports configured", () => {
     const configs = createDefaultProviderConfigs();
     const rows = buildProviderConnectPanelModel(configs, {}, { nowMs, platform: "windows" });
 
     expect(rows.map((r) => r.id)).toEqual([...CONNECT_PROVIDER_IDS]);
+    expect(configs.codex_api).toMatchObject({
+      enabled: false, authMethod: "api_key_env", apiKeyEnv: "CODEX_API_KEY",
+    });
+    expect(configs.codex.authMethod).toBe("cli_oauth");
     expect(rows.find((r) => r.id === "gemini")?.config.enabled).toBe(false);
     expect(rows.find((r) => r.id === "gemini")?.optIn).toBe(true);
     expect(rows.find((r) => r.id === "bonsai")?.config.baseUrl).toBe("http://127.0.0.1:8089/v1");
