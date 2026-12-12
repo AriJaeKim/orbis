@@ -36050,10 +36050,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const dispatchKey = _fwViewedTurnKey();
       if (liveDispatchKeys.has(dispatchKey)) return { ok: false, duplicate: true };
       liveDispatchKeys.add(dispatchKey);
+      const release = () => { liveDispatchKeys.delete(dispatchKey); };
       try {
-        return await runLiveOrchPrompt(message, opts);
+        return await runLiveOrchPrompt(message, Object.assign({}, opts, { onDispatched: release }));
       } finally {
-        liveDispatchKeys.delete(dispatchKey);
+        release();
       }
     }
     // Surfaces a detached Ad-Hoc thread in the sidebar without leaving the Main Console, so the
@@ -36169,6 +36170,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       window.__fwOrchRunningThreadId = originThreadId;
       let turnOutcome = null;
       setOrchSendRunning(true, promptId, originThreadId);
+      // Turn is now tracked in __fwWorkingTurns under originThreadId; release the pre-turn
+      // dispatch lock so Main Console (e.g. Stay in Console) is never blocked for the full turn.
+      opts?.onDispatched?.();
       const liveTurn = window.__fwWorkingTurns?.get(_fwTurnKey(originThreadId)) || null;
       // This turn may finish while another thread is on screen; only the origin thread's view is touched then.
       const onOrigin = () => !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
