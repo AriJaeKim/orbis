@@ -64,6 +64,7 @@ function mountFeed(stream: HTMLElement, storage: Pick<Storage, "getItem" | "setI
   const loadThread = vi.fn();
   const renderFeed = new Function("orchStream", "localStorage", "allSchedules", "loadThread", `
     const isDockedOrch = true, activeThreadId = null, allDelegates = [];
+    const t3Outputs = () => [];
     const collectRunningItems = () => [{ title: "In progress" }];
     const isRunningStatus = status => status === "running";
     ${html.slice(start, end)}

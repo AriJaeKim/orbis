@@ -18299,6 +18299,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              ══════════════════════════════════════════════════ -->
         <div class="settings-page" id="settingsPageAppearance" role="tabpanel" aria-labelledby="settingsTabAppearance" data-settings-page-panel="appearance">
 
+          <div class="setting-group" id="t3DisplaySettings">
+            <div class="setting-group-label">T3 Code</div>
+            <label class="setting-row">Output T3 threads to Main Console <input type="checkbox" id="t3Console"></label>
+            <div class="setting-desc">Show recent threads with their latest message preview and status. Select a thread to open it.</div>
+            <label class="setting-row">Show T3 threads under Running <input type="checkbox" id="t3Running"></label>
+          </div>
+
           <!-- Component Design Style (Gallery / Instrument / Glass) -->
           <div class="setting-group" id="settingsDesignThemeGroup">
             <div class="setting-row" style="padding-bottom:2px;">
@@ -68397,6 +68404,35 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return item;
     }));
   }
+  let t3Snapshot = [];
+  function t3Option(id) {
+    const input = document.getElementById(id);
+    const key = "fw." + id + ".v1";
+    try { input.checked = localStorage.getItem(key) === "1"; } catch (_) {}
+    input.onchange = () => {
+      try { localStorage.setItem(key, input.checked ? "1" : "0"); } catch (_) {}
+      refreshT3Views();
+      if (input.checked) t3Monitor();
+    };
+    return input;
+  }
+  const t3Console = t3Option("t3Console");
+  const t3Running = t3Option("t3Running");
+  function refreshT3Views() {
+    if (activeFilter === "running" && !searchInput.value) t3Recent();
+    updateFloatingPill();
+  }
+  function t3RunningThreads() {
+    return t3Running.checked ? t3Snapshot.filter(t => t.openRun || isRunningStatus(t.status)) : [];
+  }
+  function t3Outputs() {
+    if (!t3Console.checked) return [];
+    return t3Snapshot.filter(t => t.preview || t.openRun || (t.status && t.status !== "idle")).map(t => ({
+      kind: "t3", id: t.id, thread: t, title: "T3 · " + (t.title || t.id),
+      status: t.status, meta: [t.status, t.model].filter(Boolean).join(" · "),
+      text: t.preview || "", ts: t.updated_at
+    }));
+  }
   let t3Pending;
   async function t3Monitor() {
     if (t3Pending) return t3Pending;
@@ -68413,24 +68449,36 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
       // Open runs cover all pages. Recent threads supply titles and live subagent counts.
       const leases = data?.t3_leases;
-      const active = new Set(Array.isArray(leases) ? leases.map(l => l?.thread_id).filter(Boolean) : []);
+      const runs = new Map();
+      if (Array.isArray(leases)) {
+        for (const lease of leases) if (lease?.thread_id) runs.set(lease.thread_id, lease.status || "Open run");
+      }
+      const snapshot = new Map();
       const rows = [];
       if (Array.isArray(page?.threads)) {
         for (const thread of page.threads) {
           if (!thread?.id) continue;
           const count = thread.subagents_count;
-          const running = active.delete(thread.id) || ["running", "active"].includes(thread.status);
+          const openRun = runs.has(thread.id);
+          snapshot.set(thread.id, { ...thread, openRun, status: runs.get(thread.id) || thread.status });
+          const running = openRun || isRunningStatus(thread.status);
           if (!running && !(count > 0)) continue;
           rows.push([thread.title || thread.id, thread.project, running && "Active",
             (Number.isInteger(count) && count >= 0 ? count : "?") + (count === 1 ? " subagent" : " subagents")
           ].filter(Boolean).join(" · "));
         }
       }
-      for (const id of active) rows.push(id + " · Open run · ? subagents");
+      for (const [id, status] of runs) {
+        if (snapshot.has(id)) continue;
+        rows.push(id + " · Open run · ? subagents");
+        snapshot.set(id, { id, openRun: true, status });
+      }
+      t3Snapshot = Array.from(snapshot.values());
       if (!Array.isArray(leases)) rows.push("Open runs unknown");
       if (!Array.isArray(page?.threads)) rows.push("Thread details and subagents unknown");
       else if (page.next_offset != null) rows.push("Subagent counts cover recent threads only");
       t3List("t3Activity", rows, "No active threads or subagents");
+      if (t3Console.checked || t3Running.checked) refreshT3Views();
     }).finally(() => { t3Pending = null; });
     return t3Pending;
   }
@@ -68452,12 +68500,19 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
       esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
       esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
-      esc([thread.project, thread.status, thread.model, thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
+      esc([thread.project, thread.status, thread.model || thread.provider, Number.isInteger(thread.subagents_count) && thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
     return row;
   }
   function t3Recent() {
     listEl.querySelectorAll("[data-t3-recent]").forEach(row => row.remove());
-    if (activeFilter !== "all" || searchInput.value || !t3Page.length) return;
+    if (searchInput.value) return;
+    if (activeFilter === "running") {
+      const rows = t3RunningThreads().map(t3Row);
+      rows.forEach(row => { row.dataset.t3Recent = "true"; });
+      listEl.prepend(...rows);
+      return;
+    }
+    if (activeFilter !== "all" || !t3Page.length) return;
     const recent = t3Page.slice(0, T3_RECENT_ROWS).map(t3Row);
     recent.forEach(row => { row.dataset.t3Recent = "true"; });
     const main = listEl.querySelector("[data-chat-tid]");
@@ -68557,7 +68612,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   setInterval(() => {
     if (document.hidden) return;
     if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
-    if (t3Status.offsetParent) t3Monitor();
+    if (t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();
   }, T3_REFRESH_MS);
   t3Load();
 
@@ -69306,7 +69361,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     const runningItems = collectRunningItems();
-    const orchItems = collectOrchestratorOutputItems();
+    const orchItems = collectOrchestratorOutputItems().concat(t3Outputs());
     if (!runningItems.length && !orchItems.length) {
       if (existing) existing.remove();
       lastMainFeedSig = "";
@@ -69420,7 +69475,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         row.append(topLine, bodyLine);
         if (it.id) {
           row.addEventListener("click", () => {
-            if (it.kind === "delegate" && typeof window.__fwOpenSubagentInspector === "function") {
+            if (it.kind === "t3") {
+              t3Open(it.thread);
+            } else if (it.kind === "delegate" && typeof window.__fwOpenSubagentInspector === "function") {
               window.__fwOpenSubagentInspector(it.id);
             } else {
               loadThread(it.id);
@@ -69957,8 +70014,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function updateFloatingPill() {
-    if (!floatPill || !floatText) return;
-    const runningCount = collectRunningItems().filter((it) => it && it.source !== "CORE Gate").length;
+    if (!floatPill || !floatText) return renderMainConsoleLiveFeed();
+    const runningCount = t3RunningThreads().length + collectRunningItems().filter((it) => it && it.source !== "CORE Gate").length;
     const gq = (window.liveData && window.liveData.gate_queue) ? window.liveData.gate_queue : {};
     const qRun = Array.isArray(gq.running) ? gq.running.length : (Number(gq.running) || 0);
     const qQueued = Array.isArray(gq.queued) ? gq.queued.length : (Number(gq.queued) || 0);
