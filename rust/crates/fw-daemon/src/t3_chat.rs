@@ -16,6 +16,8 @@ use std::{
 };
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
+const MAX_TITLE_CHARS: i64 = 160;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const PAGE: usize = 100;
 const RECENT: i64 = 50;
 const MESSAGE_CHARS: i64 = 16_384;
@@ -39,7 +41,7 @@ fn valid(id: &str) -> bool {
 fn open(dir: &Path) -> rusqlite::Result<Connection> {
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(Duration::from_millis(250))?;
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
@@ -54,8 +56,8 @@ fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Re
 pub(crate) fn inventory(live: Option<&LiveServices>) -> Option<Value> {
     let db = open(live?.bridge_userdata.as_deref()?).ok()?;
     let projects=rows(&db,
- "SELECT json_object('id',project_id,'title',title,'root',workspace_root,'source','t3') FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title",
- [],
+ "SELECT json_object('id',project_id,'title',substr(title,1,?1),'root',workspace_root,'source','t3') FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title",
+ [MAX_TITLE_CHARS],
  ).ok()?;
     let leases=rows(&db,
  "SELECT json_object('source','t3','thread_id',r.thread_id,'run_id',r.run_id,'status',r.status,'root',coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root))
@@ -69,13 +71,13 @@ pub(crate) fn inventory(live: Option<&LiveServices>) -> Option<Value> {
 }
 fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     let mut threads=rows(db,
- &format!("SELECT json_object('source','t3','id',t.thread_id,'title',t.title,'project',p.title,'project_id',p.project_id,
+ &format!("SELECT json_object('source','t3','id',t.thread_id,'title',substr(t.title,1,?4),'project',substr(p.title,1,?4),'project_id',p.project_id,
  'status',coalesce((SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),'idle'),
  'model',json_extract(t.payload_json,'$.modelSelection.model'),'updated_at',t.updated_at,
  'subagents_count',(SELECT count(*) FROM orchestration_v2_projection_subagents WHERE thread_id=t.thread_id AND completed_at IS NULL),
  'preview',(SELECT substr(json_extract(payload_json,'$.text'),1,?1) FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id ORDER BY created_at DESC,message_id DESC LIMIT 1))
  {ACTIVE} ORDER BY t.updated_at DESC,t.thread_id LIMIT ?2 OFFSET ?3"),
- params![PREVIEW_CHARS,PAGE as i64+1,offset],
+ params![PREVIEW_CHARS,PAGE as i64+1,offset,MAX_TITLE_CHARS],
  )?;
     let next = (threads.len() > PAGE).then_some(u64::from(offset) + PAGE as u64);
     threads.truncate(PAGE);
@@ -90,8 +92,8 @@ fn detail(db: &Connection, id: &str) -> rusqlite::Result<Value> {
     messages.reverse();
     let agents = rows(
         db,
-        "SELECT json_object('id',subagent_id,'title',json_extract(payload_json,'$.title'),'status',status,'child_thread_id',child_thread_id) FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
-        params![id, PAGE as i64],
+        "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),'status',status,'child_thread_id',child_thread_id) FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
+        params![id, PAGE as i64, MAX_TITLE_CHARS],
     )?;
     Ok(json!({"source":"t3","id":id,"messages":messages,"subagents":agents}))
 }
@@ -334,6 +336,20 @@ mod tests {
         assert_eq!(thread["model"], "model");
         assert_eq!(data(id)["messages"][0]["content"], "hello");
         assert_eq!(data(id)["subagents"][0]["status"], "running");
+        let title = "\u{754c}".repeat(MAX_TITLE_CHARS as usize);
+        let long = format!("{title}x");
+        for sql in [
+            "UPDATE projection_projects SET title=?1",
+            "UPDATE orchestration_v2_projection_threads SET title=?1",
+            "UPDATE orchestration_v2_projection_subagents SET payload_json=json_object('title',?1)",
+        ] {
+            db.execute(sql, [&long]).unwrap();
+        }
+        assert_eq!(inventory(Some(&live)).unwrap()["projects"][0]["title"], title);
+        let row = &data(None)["threads"][0];
+        assert_eq!(row["title"], title);
+        assert_eq!(row["project"], title);
+        assert_eq!(data(id)["subagents"][0]["title"], title);
         // Stand in for the CLI transport. The production client owns T3 authentication.
         let mock = std::thread::spawn(move || {
             for expected in ["send/mcp:launch:1", "start/p"] {

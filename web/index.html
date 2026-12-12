@@ -67318,7 +67318,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       t3Status.textContent = [
         bridge?.up ? "Online" : bridge ? "Offline" : "Unknown",
         "Port " + (bridge?.port ?? "?"), (bridge?.latency_ms ?? "?") + " ms",
-        (data.projects?.length ?? "?") + " projects", (data.t3_leases?.length ?? "?") + " leases",
+        (data.t3_projects?.length ?? "?") + " projects", (data.t3_leases?.length ?? "?") + " leases",
         (data.thread_count ?? "?") + " threads"
       ].join(" | ");
       return data;
@@ -67388,7 +67388,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const dialog = document.createElement("dialog");
     dialog.style.cssText = "width:min(44rem,92vw);background:var(--panel,#17202c);color:inherit;border:1px solid var(--line);border-radius:1rem";
     const title = document.createElement("h3");
-    title.textContent = thread ? "T3 / " + thread.title : "Hand off to T3 Code";
+    title.textContent = thread ? "T3 / " + (thread.title || thread.id) : "Hand off to T3 Code";
     const log = document.createElement("div");
     log.style.cssText = "max-height:50vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere";
     const note = document.createElement("p");
@@ -67439,8 +67439,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     log.textContent = "Send the portable conversation history for " + (titleEl.textContent || source) + " to this T3 project.";
     const status = await t3Monitor();
-    if (!status?.projects?.length) { note.textContent = "No available T3 projects"; return; }
-    for (const project of status.projects) field.add(new Option(project.title + " / " + project.root, project.id));
+    if (!status?.t3_projects?.length) { note.textContent = "No available T3 projects"; return; }
+    for (const project of status.t3_projects) field.add(new Option(project.title + " / " + project.root, project.id));
     send.disabled = false;
   }
   document.getElementById("t3Handoff").onclick = () => t3Open(null);

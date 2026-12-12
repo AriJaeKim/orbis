@@ -10217,7 +10217,7 @@ mod tests {
     }
 
     #[test]
-    fn integration_status_distinguishes_offline_missing_and_live() {
+    fn t3_integration_status_distinguishes_offline_missing_and_live() {
         use crate::live_routes::{LiveServices, LocalServiceStatus, ServiceProbeBackend};
         struct Probe(bool);
         impl ServiceProbeBackend for Probe {
@@ -10235,6 +10235,10 @@ mod tests {
             assert!(!String::from_utf8_lossy(&r.body).contains(TOKEN));
             let b = body(&r);
             assert_eq!(b["bridge"]["up"], up);
+            assert!(b["leases"].is_array());
+            assert_eq!(b.get("projects"), Some(&Value::Null));
+            assert_eq!(b.get("t3_projects"), Some(&Value::Null));
+            assert_eq!(b.get("t3_leases"), Some(&Value::Null));
             assert!(b["usage"].is_null());
             b
         };

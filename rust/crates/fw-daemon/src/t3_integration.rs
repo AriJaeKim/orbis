@@ -241,17 +241,12 @@ pub(crate) fn status(
             .collect::<Vec<_>>()
     });
     let inventory = online.then(|| crate::t3_chat::inventory(live)).flatten().unwrap_or_default();
-    let local_leases = GLOBAL_COORDINATOR.snapshot();
-    let mut leases = local_leases.clone();
-    if let Some(active) = inventory["leases"].as_array() {
-        leases.extend_from_slice(active);
-    }
     json!({
         "bridge":service, "thread_count":inventory["thread_count"],
-        "project_configs":projects, "local_leases":local_leases,"t3_leases":inventory["leases"],
+        "projects":projects, "leases":GLOBAL_COORDINATOR.snapshot(),
         "quota":{"syncConfirmed":null,"freshness":if online && fresh {"fresh"} else {"unknown"},
                  "updatedAt":if online && fresh {snapshot.get("updated_at")} else {None}},
-        "usage":usage,"projects":inventory["projects"],"leases":(inventory["leases"].is_array() || !leases.is_empty()).then_some(leases)
+        "usage":usage, "t3_projects":inventory["projects"], "t3_leases":inventory["leases"]
     })
 }
 
