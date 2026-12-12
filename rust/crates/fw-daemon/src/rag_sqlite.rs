@@ -18,6 +18,7 @@ use fw_core::secrets::redact_string;
 use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::c_int,
     path::{Path, PathBuf},
@@ -548,7 +549,9 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                 // (a) `files.chunk_count` when present (zero extra queries),
                 // (b) prepared indexed point count ONLY for the <=500 returned files, or
                 // (c) bounded GROUP BY ONLY when the unindexed table is small (<=5,000 rows).
-                let per_file_map: Option<HashMap<(String, String), u64>> =
+                // Indexed counts borrow the file rows. GROUP BY yields its own keys.
+                type FileCounts<'a> = HashMap<(Cow<'a, str>, Cow<'a, str>), u64>;
+                let per_file_map: Option<FileCounts<'_>> =
                     if files_has_chunk_count {
                         None
                     } else if let (Some(dtbl), Some(dp)) = (detail_table, detail_path_col) {
@@ -568,7 +571,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                             |r| r.get::<_, i64>(0),
                                         ) && let Ok(u) = u64::try_from(cnt)
                                         {
-                                            map.insert((s_key.clone(), p_key.clone()), u);
+                                            map.insert((s_key.as_str().into(), p_key.as_str().into()), u);
                                         }
                                     }
                                 }
@@ -582,7 +585,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                             cstmt.query_row([p_key.as_str()], |r| r.get::<_, i64>(0))
                                             && let Ok(u) = u64::try_from(cnt)
                                         {
-                                            map.insert((String::new(), p_key.clone()), u);
+                                            map.insert(("".into(), p_key.as_str().into()), u);
                                         }
                                     }
                                 }
@@ -609,7 +612,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                 {
                                     for (s_k, p_k, cnt) in grows.flatten() {
                                         if let Ok(u) = u64::try_from(cnt) {
-                                            map.insert((s_k, p_k), u);
+                                            map.insert((s_k.into(), p_k.into()), u);
                                         }
                                     }
                                 }
@@ -626,7 +629,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                 {
                                     for (p_k, cnt) in grows.flatten() {
                                         if let Ok(u) = u64::try_from(cnt) {
-                                            map.insert((String::new(), p_k), u);
+                                            map.insert(("".into(), p_k.into()), u);
                                         }
                                     }
                                 }
@@ -640,22 +643,22 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                     };
 
                 stats.files = raw_files
-                    .into_iter()
+                    .iter()
                     .map(|(s_key, p_key, lang, cc)| {
-                        let chunks_cnt = if cc >= 0 {
-                            u64::try_from(cc).unwrap_or(0)
+                        let chunks_cnt = if *cc >= 0 {
+                            u64::try_from(*cc).unwrap_or(0)
                         } else if let Some(ref map) = per_file_map {
-                            map.get(&(s_key.clone(), p_key.clone()))
-                                .or_else(|| map.get(&(String::new(), p_key.clone())))
+                            map.get(&(s_key.as_str().into(), p_key.as_str().into()))
+                                .or_else(|| map.get(&("".into(), p_key.as_str().into())))
                                 .copied()
                                 .unwrap_or(0)
                         } else {
                             0
                         };
                         json!({
-                            "path": redact_string(&p_key),
-                            "source": redact_string(&s_key),
-                            "language": redact_string(&lang),
+                            "path": redact_string(p_key),
+                            "source": redact_string(s_key),
+                            "language": redact_string(lang),
                             "chunks": chunks_cnt,
                         })
                     })
@@ -698,7 +701,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                 }
             }
 
-            let per_src_chunks: HashMap<String, u64> = if files_has_chunk_count {
+            let per_src_chunks: HashMap<Cow<'_, str>, u64> = if files_has_chunk_count {
                 HashMap::new()
             } else if let (Some(dtbl), Some(ds)) = (detail_table, detail_src_col) {
                 let indexed_src = has_index_prefix(&detail_indexes, &[ds]);
@@ -711,7 +714,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                 cstmt.query_row([src_name.as_str()], |r| r.get::<_, i64>(0))
                                 && let Ok(u) = u64::try_from(cnt)
                             {
-                                map.insert(src_name.clone(), u);
+                                map.insert(Cow::Borrowed(src_name.as_str()), u);
                             }
                         }
                     }
@@ -728,7 +731,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                     {
                         for (src_name, cnt) in grows.flatten() {
                             if let Ok(u) = u64::try_from(cnt) {
-                                map.insert(src_name, u);
+                                map.insert(Cow::Owned(src_name), u);
                             }
                         }
                     }
@@ -741,11 +744,11 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
             };
 
             stats.sources = file_sources
-                .into_iter()
+                .iter()
                 .map(|(name, fcnt, cc_opt)| {
-                    let chunks_opt = cc_opt.or_else(|| per_src_chunks.get(&name).copied());
+                    let chunks_opt = cc_opt.or_else(|| per_src_chunks.get(name.as_str()).copied());
                     let mut obj = serde_json::Map::new();
-                    obj.insert("name".to_owned(), Value::String(redact_string(&name)));
+                    obj.insert("name".to_owned(), Value::String(redact_string(name)));
                     obj.insert("files".to_owned(), json!(fcnt));
                     if let Some(c) = chunks_opt {
                         obj.insert("chunks".to_owned(), json!(c));
@@ -912,27 +915,34 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
     (chosen_specific, full)
 }
 
+// SQLite row strings are transient. Own each source once and borrow both keys on hits.
+type FileTokenCache = HashMap<String, HashMap<String, Option<u64>>>;
+
 fn lookup_file_tokens(
     conn: &Connection,
     has_files: bool,
     fcols: &[String],
     source: &str,
     path: &str,
-    cache: &mut HashMap<(String, String), Option<u64>>,
+    cache: &mut FileTokenCache,
 ) -> Option<u64> {
     if !has_files || fcols.is_empty() {
         return None;
     }
-    let key = (source.to_owned(), path.to_owned());
-    if let Some(&cached) = cache.get(&key) {
+    let paths = if let Some(paths) = cache.get_mut(source) {
+        paths
+    } else {
+        cache.entry(source.to_owned()).or_default()
+    };
+    if let Some(&cached) = paths.get(path) {
         return cached;
     }
     let Some(pcol) = first_col(fcols, &["file", "path"]) else {
-        cache.insert(key, None);
+        paths.insert(path.to_owned(), None);
         return None;
     };
     if !has_col(fcols, "size") {
-        cache.insert(key, None);
+        paths.insert(path.to_owned(), None);
         return None;
     }
     let scol = first_col(fcols, &["repo", "root", "source"]);
@@ -959,7 +969,7 @@ fn lookup_file_tokens(
         .and_then(|sz| u64::try_from(sz).ok())
         .filter(|&sz| sz > 0)
         .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1));
-    cache.insert(key, tokens);
+    paths.insert(path.to_owned(), tokens);
     tokens
 }
 
@@ -1173,7 +1183,7 @@ fn probe_one_db(
     } else {
         Vec::new()
     };
-    let mut fsize_cache: HashMap<(String, String), Option<u64>> = HashMap::new();
+    let mut fsize_cache: FileTokenCache = HashMap::new();
     let (specific_fts_q, full_fts_q) = build_fts_queries(terms);
     let like_patterns: Vec<String> = terms.iter().map(|t| format!("%{}%", like_escape(t))).collect();
 
@@ -2559,6 +2569,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn same_path_in_two_sources_has_identical_grouped_and_indexed_counts() {
+        let dir = crate::storage::tests::temp_root("fw-rag-source-counts");
+        let path = dir.join("symbols.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE files(repo TEXT, file TEXT, size INTEGER);
+             CREATE TABLE symbols(repo TEXT, file TEXT);
+             INSERT INTO files VALUES ('a', 'same.rs', 400), ('b', 'same.rs', 800);
+             INSERT INTO symbols VALUES ('a', 'same.rs'), ('b', 'same.rs'), ('b', 'same.rs');",
+        )
+        .unwrap();
+        let grouped = NativeSqliteRagProber.probe_sqlite(&path).unwrap();
+        db.execute_batch("CREATE INDEX by_file ON symbols(repo, file)")
+            .unwrap();
+        let indexed = NativeSqliteRagProber.probe_sqlite(&path).unwrap();
+        assert_eq!(indexed.files, grouped.files);
+        assert_eq!(indexed.sources, grouped.sources);
+        for (index, source) in ["a", "b"].iter().enumerate() {
+            assert_eq!(indexed.files[index]["source"], *source);
+            assert_eq!(indexed.files[index]["chunks"], index + 1);
+            assert_eq!(indexed.sources[index]["name"], *source);
+            assert_eq!(indexed.sources[index]["chunks"], index + 1);
+        }
+    }
+
+    #[test]
     fn native_sqlite_prober_large_fixture_is_fast_ordered_and_bounded() {
         let dir = crate::storage::tests::temp_root("fw-native-rag-sqlite-bench");
         let db_path = dir.join("symbols.sqlite3");
@@ -2581,11 +2617,15 @@ pub(crate) mod tests {
         );
 
         // 2. Warm up once, then measure warm probe latency (< 50 ms).
-        let _warmup = backend.probe(&["enforce_token_budget".to_owned()]);
+        let warmup = backend.probe(&["enforce_token_budget".to_owned()]);
 
         let warm_started = Instant::now();
         let report = backend.probe(&["enforce_token_budget".to_owned()]);
         let warm_ms = warm_started.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(
+            serde_json::to_vec(&report.hits).unwrap(),
+            serde_json::to_vec(&warmup.hits).unwrap()
+        );
         assert!(report.available);
         assert!(
             report.hits.len() >= 2,
