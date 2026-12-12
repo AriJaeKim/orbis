@@ -970,6 +970,7 @@ enum Resource<'a> {
     RagEngine,
     RagCollections,
     RagRebuild,
+    RagSync,
     RagPolicy,
     Cores,
     Grants,
@@ -1079,6 +1080,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         crate::thread_rag::RAG_THREADS_SEARCH_PATH
         | crate::thread_rag::LEGACY_RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
+        "/v1/rag/sync" | "/api/rag/sync" => Some(Resource::RagSync),
         "/v1/rag/rebuild" | "/api/rag/rebuild" => Some(Resource::RagRebuild),
         "/v1/rag/collections" | "/api/rag/collections" => Some(Resource::RagCollections),
         RAG_ENGINE_PATH | LEGACY_RAG_ENGINE_PATH => Some(Resource::RagEngine),
@@ -1452,6 +1454,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
+        | Resource::RagSync
         | Resource::Worktrees => "GET, HEAD, POST",
         Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
@@ -1616,6 +1619,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
+        | Resource::RagSync
         | Resource::Worktrees => {
             matches!(method, "GET" | "HEAD" | "POST")
         }
@@ -1800,7 +1804,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
-        Resource::RagRebuild => crate::rag_rebuild::MAX_BODY_BYTES,
+        Resource::RagRebuild | Resource::RagSync => crate::rag_rebuild::MAX_BODY_BYTES,
         Resource::RagCollections => crate::rag_collections::MAX_BODY_BYTES,
         Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
         Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
@@ -2415,6 +2419,7 @@ fn representation(
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
+        | Resource::RagSync
         | Resource::FileSession
         | Resource::FilePolicy
         | Resource::FileCheck
@@ -2890,6 +2895,7 @@ fn preflight_head<'a>(
                 | Resource::RagEngine
                 | Resource::RagCollections
                 | Resource::RagRebuild
+                | Resource::RagSync
                 | Resource::RagPolicy
                 | Resource::Cores
                 | Resource::Grants
@@ -6479,6 +6485,9 @@ fn respond_preflighted(
             )
         };
     }
+    if res == Resource::RagSync {
+        return crate::rag_indexer::respond(head, live_services, rag_policy);
+    }
     if res == Resource::RagRebuild {
         return crate::rag_rebuild::respond(head, live_services);
     }
@@ -9720,6 +9729,55 @@ mod tests {
         }
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
+    }
+
+    #[test]
+    fn rag_sync_requires_auth_and_polls_the_same_job() {
+        use crate::live_routes::{LiveServices, LocalRagBackend};
+        let dir = crate::storage::tests::temp_root("sync-route");
+        let path = dir.join("symbols.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
+        let fixture = crate::rag_indexer::Fixture::new();
+        std::fs::write(fixture.0.join("source.rs"), "fn route_example() {}").unwrap();
+        db.execute("INSERT INTO repos VALUES ('demo', ?)", [fixture.0.to_str().unwrap()]).unwrap();
+        let live = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(path)));
+        let policy = RagPolicyStore::new(&dir);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: &[u8]| route_full(
+            raw,
+            &Snapshot { status: &status(), providers: &providers() },
+            RouteServices {
+                live_services: Some(&live), rag_policy: Some(&policy), ..Default::default()
+            },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+        );
+        let url = "/v1/rag/sync";
+        assert_eq!(send(&get(url, "")).status, 401);
+        assert_eq!(send(&post(url, "", b"{}")).status, 401);
+        assert_eq!(send(&post(url, &hdr, br#"{"root":"other"}"#)).status, 400);
+        assert_eq!(body(&send(&get(url, &hdr)))["state"], "idle");
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = body(&send(&post(url, &hdr, b"{}")));
+        assert_eq!(start["state"], "running");
+        assert_eq!(body(&send(&post("/api/rag/sync", &hdr, b"{}")))["id"], start["id"]);
+        db.execute_batch("ROLLBACK").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let report = body(&send(&get(url, &hdr)));
+            assert_eq!(report["id"], start["id"]);
+            if report["state"] != "running" {
+                assert_eq!(report["state"], "complete", "{report}");
+                assert_eq!(report["files_scanned"], 1);
+                assert_eq!(report["files_updated"], 1);
+                assert_eq!(report["files_skipped_unchanged"], 0);
+                assert_eq!(report["symbols_indexed"], 1);
+                assert_eq!(report["languages"], json!(["rust"]));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
