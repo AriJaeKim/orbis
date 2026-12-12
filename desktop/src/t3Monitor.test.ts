@@ -1,4 +1,4 @@
-﻿// @vitest-environment jsdom
+// @vitest-environment jsdom
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 
 let html: string;
