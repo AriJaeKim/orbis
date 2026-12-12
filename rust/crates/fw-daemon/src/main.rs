@@ -106,6 +106,9 @@ struct CliArgs {
     detached: bool,
     staging: bool,
     port: Option<u16>,
+    shared_state: bool,
+    config: Option<PathBuf>,
+    web_index: Option<PathBuf>,
 }
 
 fn parse_args<I>(args: I) -> io::Result<CliArgs>
@@ -119,6 +122,9 @@ where
     let mut detached = false;
     let mut staging = false;
     let mut port = None;
+    let mut shared_state = false;
+    let mut config = None;
+    let mut web_index = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(|| error("invalid option"))?;
@@ -148,6 +154,9 @@ where
             }
             "--no-task" => detached = true,
             "--staging" if !staging => staging = true,
+            "--shared-state" if !shared_state => shared_state = true,
+            "--config" if config.is_none() => config = Some(next(&mut args)?.into()),
+            "--web-index" if web_index.is_none() => web_index = Some(next(&mut args)?.into()),
             "--json" => {}
             "--run"
             | "--start"
@@ -164,6 +173,9 @@ where
             _ => return Err(error("unknown or duplicate option")),
         }
     }
+    if shared_state && !staging {
+        return Err(error("--shared-state requires --staging"));
+    }
     let action = action.ok_or_else(|| error("specify a daemon action"))?;
     let update_action = matches!(
         action.as_str(),
@@ -173,7 +185,8 @@ where
         || bundle.is_some() && action != "--apply-update"
         || install.is_some() && !update_action
         || staging && update_action
-        || port.is_some() && action != "--run"
+        || (port.is_some() || shared_state || config.is_some() || web_index.is_some())
+            && action != "--run"
     {
         return Err(error("option does not apply to this action"));
     }
@@ -185,6 +198,9 @@ where
         detached,
         staging,
         port,
+        shared_state,
+        config,
+        web_index,
     })
 }
 
@@ -224,7 +240,7 @@ fn execute() -> io::Result<Value> {
         let b = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
         return Ok(json!({"ok":true,"applied":updater::apply(&root,&b,health)?}));
     }
-    let dir = resolve_state_dir_with(cli.dir, cli.staging, default_dir)?;
+    let dir = resolve_state_dir_with(cli.dir, cli.staging && !cli.shared_state, default_dir)?;
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
@@ -234,8 +250,13 @@ fn execute() -> io::Result<Value> {
             if runtime::run_configured(
                 &dir,
                 Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
-                cli.staging,
-                cli.port,
+                runtime::RunOverrides {
+                    staging: cli.staging,
+                    shared_state: cli.shared_state,
+                    port: cli.port,
+                    config: cli.config,
+                    web_index: cli.web_index,
+                },
             )? == runtime::RunOutcome::AlreadyRunning
             {
                 return Ok(json!({"ok":true,"action":"run","already_running":true}));
@@ -332,6 +353,24 @@ mod tests {
             resolve_state_dir_with(cli.dir, cli.staging, || unreachable!("should not use default"))
                 .unwrap();
         assert_eq!(resolved, explicit_path);
+    }
+
+    #[test]
+    fn shared_state_requires_staging_and_a_foreground_run() {
+        let err = parse_args(os_args(&["--run", "--shared-state"])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("requires --staging"));
+        for action in ["--stop", "--status", "--start", "--install-service"] {
+            assert!(parse_args(os_args(&[action, "--staging", "--shared-state"])).is_err());
+        }
+        let cli = parse_args(os_args(&[
+            "--run", "--shared-state", "--staging", "--config", "dev.json",
+            "--web-index", "dev.html", "--port", "39281",
+        ])).unwrap();
+        assert!(cli.shared_state && cli.staging);
+        assert_eq!(cli.config, Some("dev.json".into()));
+        assert_eq!(cli.web_index, Some("dev.html".into()));
+        assert_eq!(cli.port, Some(39281));
     }
 
     #[test]

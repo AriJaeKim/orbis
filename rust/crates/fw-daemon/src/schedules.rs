@@ -940,9 +940,18 @@ impl ScheduleStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
         let path = path.as_ref().to_path_buf();
+        let map = Self::read_records(&path)?;
+        Ok(Self {
+            path: Some(path),
+            items: Mutex::new(map),
+            ..Self::in_memory()
+        })
+    }
+
+    fn read_records(path: &Path) -> Result<BTreeMap<String, ScheduleRecord>, ScheduleError> {
         let mut map = BTreeMap::new();
-        if crate::storage::regular_exists_no_follow(&path)? {
-            let bytes = crate::storage::read(&path, MAX_SCHEDULES_FILE_BYTES)?;
+        if crate::storage::regular_exists_no_follow(path)? {
+            let bytes = crate::storage::read(path, MAX_SCHEDULES_FILE_BYTES)?;
             let raw = String::from_utf8(bytes)
                 .map_err(|e| ScheduleError::Io(format!("corrupt schedules file: {e}")))?;
             let parsed: PersistedSchedules = serde_json::from_str(&raw)
@@ -975,17 +984,17 @@ impl ScheduleStore {
                 map.insert(item.id.clone(), item);
             }
         }
-        Ok(Self {
-            path: Some(path),
-            items: Mutex::new(map),
-            due_hint: crate::due_hint::DueHint::new(),
-            #[cfg(test)]
-            fail_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            persist_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            scan_count: AtomicUsize::new(0),
-        })
+        Ok(map)
+    }
+
+    fn snapshot(&self) -> Result<MutexGuard<'_, BTreeMap<String, ScheduleRecord>>, ScheduleError> {
+        let mut map = self.items.lock()
+            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        // Atomic replacement gives readers a complete document even during edits.
+        if let Some(path) = &self.path {
+            *map = Self::read_records(path)?;
+        }
+        Ok(map)
     }
 
     fn persist_locked(&self, map: &BTreeMap<String, ScheduleRecord>) -> Result<(), ScheduleError> {
@@ -1019,10 +1028,20 @@ impl ScheduleStore {
         &self,
         f: impl FnOnce(&mut BTreeMap<String, ScheduleRecord>) -> Result<(bool, T), ScheduleError>,
     ) -> Result<T, ScheduleError> {
-        let mut map = self
-            .items
-            .lock()
-            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        // Serialize the entire read/modify/replace across primary and staging.
+        let _writer = if let Some(path) = &self.path {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::storage::ensure_dir_no_reparse(parent)?;
+            }
+            Some(fw_core::storage::lock_sidecar(
+                &path.with_extension("json.lock"),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+            )?)
+        } else {
+            None
+        };
+        let mut map = self.snapshot()?;
         let mut staged = map.clone();
         let (changed, result) = f(&mut staged)?;
         if changed {
@@ -1095,10 +1114,7 @@ impl ScheduleStore {
         &self,
         category: Option<ScheduleCategory>,
     ) -> Result<Vec<ScheduleRecord>, ScheduleError> {
-        let map = self
-            .items
-            .lock()
-            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        let map = self.snapshot()?;
         Ok(map
             .values()
             .filter(|r| category.is_none_or(|c| r.category == c))
@@ -1107,10 +1123,7 @@ impl ScheduleStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ScheduleRecord>, ScheduleError> {
-        let map = self
-            .items
-            .lock()
-            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        let map = self.snapshot()?;
         Ok(map.get(id).cloned())
     }
 
@@ -1442,15 +1455,13 @@ impl ScheduleStore {
         now_ms: i64,
         quota_windows: impl FnOnce() -> &'a ScheduleQuotaWindows,
     ) -> Result<Vec<DueScheduleRun>, ScheduleError> {
-        if self.due_hint.is_idle(now_ms) {
+        // An external edit can move a persisted deadline earlier.
+        if self.path.is_none() && self.due_hint.is_idle(now_ms) {
             return Ok(Vec::new());
         }
         let read_version = self.due_hint.version();
         let earliest_due_ms = {
-            let map = self
-                .items
-                .lock()
-                .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+            let map = self.snapshot()?;
             #[cfg(test)]
             self.scan_count.fetch_add(1, Ordering::SeqCst);
             map.values()
@@ -1569,10 +1580,7 @@ impl ScheduleStore {
         after_ms: i64,
     ) -> Result<SchedulePreview, ScheduleError> {
         let cadence = {
-            let map = self
-                .items
-                .lock()
-                .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+            let map = self.snapshot()?;
             map.get(id)
                 .map(|record| record.cadence.clone())
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?
@@ -1596,10 +1604,7 @@ impl ScheduleStore {
         now_ms: i64,
     ) -> Result<SavedSchedulePreview, ScheduleError> {
         let record = {
-            let map = self
-                .items
-                .lock()
-                .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+            let map = self.snapshot()?;
             map.get(schedule_id)
                 .cloned()
                 .ok_or_else(|| ScheduleError::NotFound(schedule_id.to_owned()))?
@@ -2148,7 +2153,7 @@ impl Drop for ScheduleService {
     }
 }
 
-/// How the HTTP layer reaches schedules. Anything but `Ready` answers 503.
+/// Only the primary may expose the scheduler worker and run-now endpoint.
 #[derive(Clone, Default)]
 pub enum ScheduleAccess {
     /// `daemon_schedules.enabled` is not `true` (the default).
@@ -2157,6 +2162,7 @@ pub enum ScheduleAccess {
     /// Enabled, but `schedules.json` could not be read or is corrupt. The file
     /// is left untouched and nothing is scheduled until it is repaired.
     StoreUnavailable,
+    EditOnly(Arc<ScheduleService>),
     Ready(Arc<ScheduleService>),
 }
 
@@ -2188,10 +2194,17 @@ impl ScheduleAccess {
         }
     }
 
+    pub(crate) fn edit_only(state_dir: &Path) -> Self {
+        match Self::open(state_dir) {
+            Self::Ready(service) => Self::EditOnly(service),
+            other => other,
+        }
+    }
+
     pub fn service(&self) -> Option<&Arc<ScheduleService>> {
         match self {
             Self::Ready(service) => Some(service),
-            Self::Disabled | Self::StoreUnavailable => None,
+            Self::Disabled | Self::StoreUnavailable | Self::EditOnly(_) => None,
         }
     }
 }

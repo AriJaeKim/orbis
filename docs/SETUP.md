@@ -38,6 +38,18 @@ fleet-watch doctor --json
 
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
 
+## Share local data between two builds
+
+Use matching builds with shared-state support. Start the primary first. Run the dev build in the foreground against the same daemon directory, for example:
+
+```sh
+fw-daemon --run --staging --shared-state --state-dir "<daemon-dir>" --port 39280 --web-index "<dev-install>/web/index.html"
+```
+
+This grants dev write access to the primary's data. Changes persist after dev exits. The primary owns the heartbeat and scheduled runs. Dev can edit schedules but cannot run them manually. Stop the dev process directly. Service commands and the shared stop marker belong to the primary.
+
+The secondary uses `daemon.staging.lock`, `daemon.staging.log` and its own bearer in `local-api.staging.json`. Its default port is 39280 even if the shared config sets a production port. Use `--config <file>` to select a daemon startup config. Relative paths inside it resolve from the skill directory. For shared staging, `--web-index` takes precedence over `FW_WEB_INDEX_HTML`, then the configured index and normal bundle discovery. Omit `--shared-state` and use the default staging directory for isolated testing.
+
 ## File visibility
 
 Open **Settings > General > File Visibility & Access**. Save changes before using Test Path. The tester reports the saved mode and the matching rule or reason. It does not open the file.
