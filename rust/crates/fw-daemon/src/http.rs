@@ -972,6 +972,7 @@ enum Resource<'a> {
     RagCollections,
     RagRebuild,
     RagSync,
+    RagSyncConfig,
     RagPolicy,
     Cores,
     Grants,
@@ -1083,6 +1084,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         | crate::thread_rag::LEGACY_RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
         "/v1/rag/query" => Some(Resource::RagQuery),
         "/v1/rag/sync" | "/api/rag/sync" => Some(Resource::RagSync),
+        "/v1/rag/sync/config" | "/api/rag/sync/config" => Some(Resource::RagSyncConfig),
         "/v1/rag/rebuild" | "/api/rag/rebuild" => Some(Resource::RagRebuild),
         "/v1/rag/collections" | "/api/rag/collections" => Some(Resource::RagCollections),
         RAG_ENGINE_PATH | LEGACY_RAG_ENGINE_PATH => Some(Resource::RagEngine),
@@ -1490,7 +1492,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery => "POST",
+        | Resource::RagQuery
+        | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
@@ -1659,7 +1662,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery => {
+        | Resource::RagQuery
+        | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
@@ -1820,6 +1824,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
         Resource::RagPolicy => crate::rag_admin::MAX_SOURCE_BODY_BYTES.max(MAX_RAG_POLICY_BODY_BYTES),
         Resource::RagQuery => crate::rag_admin::MAX_QUERY_BODY_BYTES,
+        Resource::RagSyncConfig => crate::rag_indexer::MAX_CONFIG_BODY_BYTES,
         Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
@@ -2427,6 +2432,7 @@ fn representation(
         | Resource::RagContents
         | Resource::RagProbe
         | Resource::RagQuery
+        | Resource::RagSyncConfig
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagCollections
@@ -2904,6 +2910,7 @@ fn preflight_head<'a>(
                 | Resource::RagContents
                 | Resource::RagProbe
                 | Resource::RagQuery
+                | Resource::RagSyncConfig
                 | Resource::RagThreadsSearch
                 | Resource::RagEngine
                 | Resource::RagCollections
@@ -6512,6 +6519,9 @@ fn respond_preflighted(
     if res == Resource::RagSync {
         return crate::rag_indexer::respond(head, live_services, rag_policy);
     }
+    if res == Resource::RagSyncConfig {
+        return crate::rag_indexer::respond_config(head, live_services);
+    }
     if res == Resource::RagRebuild {
         return crate::rag_rebuild::respond(head, live_services);
     }
@@ -9971,6 +9981,112 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn rag_sync_config_requires_auth_validates_and_persists() {
+        use crate::live_routes::{LiveServices, LocalRagBackend};
+        let dir = crate::storage::tests::temp_root("sync-config-route");
+        let path = dir.join("symbols.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
+        let config = dir.join("config.json");
+        let seed = r#"{"daemon_http":{"enabled":true},"daemon_rag_sync":{"interval_secs":600}}"#;
+        std::fs::write(&config, seed).unwrap();
+        let live = LiveServices::new()
+            .with_rag(std::sync::Arc::new(LocalRagBackend::new(path)))
+            .with_skill_dir(&dir);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: &[u8]| route_full(
+            raw,
+            &Snapshot { status: &status(), providers: &providers() },
+            RouteServices { live_services: Some(&live), ..Default::default() },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+        );
+        let url = "/v1/rag/sync/config";
+        let on = br#"{"enabled":true,"interval_secs":900}"#;
+        assert_eq!(send(&post(url, "", on)).status, 401);
+        assert_eq!(send(&get(url, &hdr)).status, 405);
+        // Every rejection leaves config.json and the live cadence untouched.
+        let big = format!(r#"{{"enabled":true,"interval_secs":900,"pad":"{}"}}"#, "x".repeat(512));
+        for (target, bad, status_code, error) in [
+            (format!("{url}?enabled=false"), on.to_vec(), 400, "invalid_request"),
+            (url.to_owned(), b"{}".to_vec(), 400, "invalid_request"),
+            (url.to_owned(), br#"{"enabled":"yes"}"#.to_vec(), 400, "invalid_request"),
+            (url.to_owned(), br#"{"enabled":true,"extra":1}"#.to_vec(), 400, "invalid_request"),
+            (url.to_owned(), br#"{"enabled":true,"enabled":false}"#.to_vec(), 400, "invalid_request"),
+            (url.to_owned(), br#"{"enabled":true,"interval_secs":"90"}"#.to_vec(), 400, "invalid_request"),
+            (url.to_owned(), br#"{"enabled":true,"interval_secs":59}"#.to_vec(), 400, "invalid_interval"),
+            (url.to_owned(), br#"{"enabled":true,"interval_secs":0}"#.to_vec(), 400, "invalid_interval"),
+            (url.to_owned(), br#"{"enabled":true,"interval_secs":86401}"#.to_vec(), 400, "invalid_interval"),
+            (url.to_owned(), big.into_bytes(), 413, ""),
+        ] {
+            let r = send(&post(&target, &hdr, &bad));
+            assert_eq!(r.status, status_code, "{target} {}", String::from_utf8_lossy(&bad));
+            if !error.is_empty() {
+                assert_eq!(code(&r), error);
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        assert_eq!(live.sync.report_interval_secs(), None);
+        // Valid edits answer with the `GET /v1/rag/sync` shape and persist.
+        let default = body(&send(&post(url, &hdr, br#"{"enabled":true}"#)));
+        assert_eq!((&default["auto_sync_enabled"], &default["auto_sync_interval_secs"]), (&json!(true), &json!(300)));
+        assert_eq!(default["state"], "idle");
+        assert!(default["last_auto_sync_skipped_reason"].is_null());
+        let saved: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(saved["daemon_http"], json!({"enabled": true}));
+        assert_eq!(saved["daemon_rag_sync"], json!({"interval_secs": 300, "enabled": true}));
+        let alias = body(&send(&post("/api/rag/sync/config", &hdr, on)));
+        assert_eq!(alias["auto_sync_interval_secs"], 900);
+        assert_eq!(body(&send(&get("/v1/rag/sync", &hdr)))["auto_sync_interval_secs"], 900);
+        for edge in [60, 86_400] {
+            let raw = format!(r#"{{"enabled":true,"interval_secs":{edge}}}"#);
+            assert_eq!(body(&send(&post(url, &hdr, raw.as_bytes())))["auto_sync_interval_secs"], edge);
+        }
+        let off = body(&send(&post(url, &hdr, br#"{"enabled":false,"interval_secs":900}"#)));
+        assert_eq!((&off["auto_sync_enabled"], &off["auto_sync_interval_secs"]), (&json!(false), &json!(null)));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(saved["daemon_rag_sync"], json!({"enabled": false}));
+        // An env override wins over config.json, so edits are refused and nothing is written.
+        live.sync.lock_auto_interval_to_env();
+        let locked = send(&post(url, &hdr, on));
+        assert_eq!((locked.status, code(&locked).as_str()), (409, "auto_sync_env_override"));
+        assert_eq!(body(&send(&get("/v1/rag/sync", &hdr)))["auto_sync_env_override"], true);
+        let after: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(after, saved);
+    }
+
+    #[test]
+    fn rag_sync_config_fails_closed_without_an_index_or_a_readable_config() {
+        use crate::live_routes::{LiveServices, LocalRagBackend};
+        let dir = crate::storage::tests::temp_root("sync-config-closed");
+        let path = dir.join("symbols.sqlite3");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
+            .unwrap();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let run = |live: Option<&LiveServices>| {
+            let r = route_full(
+                &post("/v1/rag/sync/config", &hdr, br#"{"enabled":true}"#),
+                &Snapshot { status: &status(), providers: &providers() },
+                RouteServices { live_services: live, ..Default::default() },
+                Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+            );
+            (r.status, code(&r))
+        };
+        assert_eq!(run(None), (503, "rag_unavailable".to_owned()));
+        assert_eq!(run(Some(&LiveServices::new())), (503, "symbol_index_unavailable".to_owned()));
+        let no_skill = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(path.clone())));
+        assert_eq!(run(Some(&no_skill)), (503, "config_unavailable".to_owned()));
+        let live = LiveServices::new()
+            .with_rag(std::sync::Arc::new(LocalRagBackend::new(path)))
+            .with_skill_dir(&dir);
+        std::fs::write(dir.join("config.json"), "{not json").unwrap();
+        assert_eq!(run(Some(&live)), (500, "config_invalid".to_owned()));
+        assert_eq!(std::fs::read_to_string(dir.join("config.json")).unwrap(), "{not json");
+        assert_eq!(live.sync.report_interval_secs(), None, "a failed save never retunes the worker");
     }
 
     #[test]

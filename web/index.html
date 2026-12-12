@@ -50669,6 +50669,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const CFG = Object.freeze({
     contentsUrl: "/api/rag/contents",
     syncUrl: "/api/rag/sync",
+    syncConfigUrl: "/v1/rag/sync/config",
+    autoSyncChoices: Object.freeze([[0, "Auto-sync: Off"], [60, "Every 1m"], [300, "Every 5m"], [900, "Every 15m"], [3600, "Every 1h"]]),
     rebuildUrl: "/api/rag/rebuild",
     msPerSecond: 1000,
     rebuildPollMs: 1000,
@@ -50924,6 +50926,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ".frc-tools .frc-input { flex: 2 1 200px; }",
       ".frc-tools .frc-select { flex: 1 1 140px; }",
       ".frc-count { font-size: 11.5px; color: var(--frv-mut); }",
+      ".frc-head .frc-autosync { flex: 0 0 auto; }",
+      "@media (pointer: coarse), (max-width: 720px) { .frc-head .frc-autosync { min-height: 44px; } }",
       ".frc-list { display: flex; flex-direction: column; border: 1px solid var(--frv-line); border-radius: 12px; overflow: hidden; max-height: 480px; overflow-y: auto; }",
       ".frc-file { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 12px; border-bottom: 1px solid rgba(148,163,184,.08); }",
       ".frc-file:last-child { border-bottom: 0; }",
@@ -51517,18 +51521,40 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     sync.title = "Index changed source files in registered repositories";
     const autoSync = el("span", "frc-pill");
     autoSync.hidden = true;
-    head.append(badge, refresh, sync, autoSync, rebuild);
+    const cadencePick = el("select", "frc-select frc-autosync");
+    cadencePick.setAttribute("aria-label", "Auto-sync cadence");
+    cadencePick.hidden = true;
+    head.append(badge, refresh, sync, autoSync, cadencePick, rebuild);
 
     let statusRequest = 0;
-    async function refreshAutoSync() {
-      const request = ++statusRequest;
-      const info = await requestRag("/v1/rag/sync", "GET").catch(() => null);
-      if (request !== statusRequest) return;
+    let shownSeconds = 0;
+    let cadenceLocked = false;
+    function cadenceLabel(seconds) {
+      return seconds % 60 === 0 ? seconds / 60 + "m" : seconds + "s";
+    }
+    function renderCadencePick(info) {
+      const seconds = info.auto_sync_enabled && Number.isSafeInteger(info.auto_sync_interval_secs) && info.auto_sync_interval_secs > 0 ? info.auto_sync_interval_secs : 0;
+      const choices = CFG.autoSyncChoices.some(([value]) => value === seconds) ? CFG.autoSyncChoices : [...CFG.autoSyncChoices, [seconds, "Every " + cadenceLabel(seconds)]];
+      cadencePick.replaceChildren(...choices.map(([value, label]) => {
+        const option = el("option", "", label);
+        option.value = String(value);
+        return option;
+      }));
+      cadencePick.value = String(seconds);
+      shownSeconds = seconds;
+      cadenceLocked = info.auto_sync_env_override === true;
+      cadencePick.disabled = cadenceLocked;
+      cadencePick.title = cadenceLocked ? "Auto-sync is set by the daemon's environment and cannot be changed here" : "How often changed source files are indexed in the background";
+      cadencePick.hidden = false;
+    }
+    function renderAutoSync(info) {
       autoSync.hidden = typeof info?.auto_sync_enabled !== "boolean";
+      cadencePick.hidden = autoSync.hidden;
       if (autoSync.hidden) {
         autoSync.textContent = "";
         return;
       }
+      renderCadencePick(info);
       if (!info.auto_sync_enabled) {
         autoSync.textContent = "Auto-sync: off (manual Sync Files)";
         return;
@@ -51536,7 +51562,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const seconds = info.auto_sync_interval_secs;
       let cadence = "on";
       if (Number.isSafeInteger(seconds) && seconds > 0) {
-        cadence = "every " + (seconds % 60 === 0 ? seconds / 60 + "m" : seconds + "s");
+        cadence = "every " + cadenceLabel(seconds);
       }
       let reason = "";
       switch (info.last_auto_sync_skipped_reason) {
@@ -51546,6 +51572,26 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       autoSync.textContent = "Auto-sync: " + cadence + (reason ? " · Last run skipped — " + reason : "");
     }
+    async function refreshAutoSync() {
+      const request = ++statusRequest;
+      const info = await requestRag("/v1/rag/sync", "GET").catch(() => null);
+      if (request === statusRequest) renderAutoSync(info);
+    }
+    cadencePick.addEventListener("change", async () => {
+      const seconds = Number(cadencePick.value);
+      ++statusRequest;
+      cadencePick.disabled = true;
+      progress.textContent = "Saving auto-sync...";
+      try {
+        renderAutoSync(await requestRag(CFG.syncConfigUrl, "POST", seconds > 0 ? { enabled: true, interval_secs: seconds } : { enabled: false }));
+        progress.textContent = seconds > 0 ? "Auto-sync set to every " + cadenceLabel(seconds) : "Auto-sync turned off";
+      } catch (error) {
+        cadencePick.value = String(shownSeconds);
+        progress.textContent = "Auto-sync not changed - " + error.message;
+      } finally {
+        cadencePick.disabled = cadenceLocked;
+      }
+    });
 
     const progress = el("div", "frc-status");
     progress.setAttribute("role", "status");
