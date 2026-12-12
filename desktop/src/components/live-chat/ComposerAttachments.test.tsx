@@ -42,6 +42,7 @@ function setup() {
   const clipboard = { read: vi.fn(), readText: vi.fn() };
   const script = [
     "const state = { attachments: [] }; let activePromptAbort;",
+    "const apiProfiles = new Map();",
     "const resolveComposerSelection = () => ({ provider: 'Auto' });",
     "const showToast = () => {}, openPromptConsoleForSubmission = showToast, getAskClarify = showToast, getDelegationSummary = showToast;",
     between("function formatAttachSize(", "const promptConsoleState ="),

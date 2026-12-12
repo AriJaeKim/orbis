@@ -4574,6 +4574,7 @@ pub(crate) fn respond_provider_test(
     head: &Head<'_>,
     live: Option<&LiveServices>,
     skill_dir: Option<&Path>,
+    t3_quota: &crate::t3_quota::T3QuotaConfig,
 ) -> Response {
     if head.query.is_some() {
         return error(400, "unexpected_query");
@@ -4586,7 +4587,7 @@ pub(crate) fn respond_provider_test(
         Err(_) => return error(400, "invalid_payload"),
     };
     let provider = req.provider.trim().to_ascii_lowercase();
-    let api_id = fw_core::providers::codex_api_id(&provider);
+    let api_id = t3_quota.codex_api_id(&provider);
     if !ALLOWED_PROVIDERS.contains(&provider.as_str()) && api_id.is_none() {
         return json_response(
             400,
@@ -4642,6 +4643,7 @@ pub(crate) fn respond_provider_script(
     head: &Head<'_>,
     live: Option<&LiveServices>,
     skill_dir: Option<&Path>,
+    t3_quota: &crate::t3_quota::T3QuotaConfig,
     now: DateTime<Utc>,
 ) -> Response {
     if head.query.is_some() {
@@ -4655,7 +4657,7 @@ pub(crate) fn respond_provider_script(
         Err(_) => return error(400, "invalid_payload"),
     };
     let provider = req.provider.trim().to_ascii_lowercase();
-    let api_id = fw_core::providers::codex_api_id(&provider);
+    let api_id = t3_quota.codex_api_id(&provider);
     if !ALLOWED_PROVIDERS.contains(&provider.as_str()) && api_id.is_none() {
         return json_response(
             400,

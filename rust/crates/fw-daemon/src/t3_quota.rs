@@ -111,6 +111,26 @@ impl T3QuotaConfig {
         }
     }
 
+    // A subscription instance must never opt a prompt into API billing.
+    pub(crate) fn codex_api_instance_id(&self) -> Option<&str> {
+        let id = self.provider_instance_id(fw_core::providers::CODEX_API);
+        let reserved = ["auto", "codex", "claude", "gemini", "antigravity", "bonsai", "ollama"];
+        if reserved.iter().any(|name| name.eq_ignore_ascii_case(id))
+            || PROVIDERS.iter().any(|p| self.provider_instance_id(p).eq_ignore_ascii_case(id))
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    pub(crate) fn codex_api_id<'a>(&self, id: &'a str) -> Option<&'a str> {
+        fw_core::providers::codex_api_id(id).or_else(|| {
+            self.codex_api_instance_id()
+                .filter(|instance| instance.eq_ignore_ascii_case(id))
+                .map(|_| fw_core::providers::CODEX_API)
+        })
+    }
+
     /// Return the configured T3 `providerInstanceId` for a provider, falling back to
     /// the built-in default if not present in the map.
     pub fn provider_instance_id<'a>(&'a self, provider: &str) -> &'a str {
@@ -573,6 +593,22 @@ mod tests {
     }
 
     const NOW_ISO: &str = "2026-12-06T20:00:00Z";
+
+    #[test]
+    fn codex_api_alias_follows_the_configured_instance_only() {
+        for (instance, old_alias) in [("codex_2", Some("codex_api")), ("api-Work", None)] {
+            let cfg = T3QuotaConfig::from_config(&json!({
+                "t3_provider_instance_ids": {"codex_api": instance}
+            })).unwrap();
+            assert_eq!(cfg.codex_api_id("codex_2"), old_alias);
+            assert_eq!(cfg.codex_api_id(instance), Some("codex_api"));
+            assert_eq!(cfg.codex_api_id("codex"), None);
+        }
+        let cfg = T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex": "codex_2"}
+        })).unwrap();
+        assert_eq!(cfg.codex_api_id("codex_2"), None);
+    }
 
     #[test]
     fn config_defaults_and_overrides_fail_closed() {

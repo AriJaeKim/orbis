@@ -65,21 +65,27 @@ impl Profile {
             validate_provider_base_url(CustomProviderKind::OpenaiCompatible, &self.base_url)
                 .map_err(|_| "invalid_base_url")?;
         validate_api_key_env(&self.api_key_env).map_err(|_| "invalid_api_key_env")?;
-        if !self.api_key_env.ends_with("_API_KEY") {
+        let name = self.api_key_env.as_str();
+        if !matches!(name, DEFAULT_ENV | OPENAI_ENV)
+            && !["CODEX_", "OPENAI_", "ORBIS_CODEX_"].iter().any(|prefix| {
+                name.strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix("_API_KEY"))
+                    .is_some_and(|label| !label.is_empty())
+            })
+        {
             return Err("expected_api_key_variable");
         }
         if let Some(model) = &self.model {
             validate_model_id(model).map_err(|_| "invalid_model")?;
             crate::threads::validate_model(model).map_err(|_| "invalid_model")?;
         }
-        if let Some(key) = &self.saved {
-            if !valid_key(key)
+        if let Some(key) = &self.saved
+            && (!valid_key(key)
                 || self.base_url.contains(key)
                 || self.api_key_env.contains(key)
-                || self.model.as_ref().is_some_and(|m| m.contains(key))
-            {
-                return Err("invalid_api_key");
-            }
+                || self.model.as_ref().is_some_and(|m| m.contains(key)))
+        {
+            return Err("invalid_api_key");
         }
         Ok(())
     }
@@ -145,14 +151,19 @@ impl Profile {
     pub(crate) fn configure(
         &self,
         dir: &Path,
+        id: &str,
         cmd: &mut Command,
     ) -> Result<ResolvedSecret, &'static str> {
         if !self.enabled {
             return Err("codex_api_disabled");
         }
         let key = self.key(&EnvSecretLookup).ok_or("codex_api_key_missing")?;
-        let home = dir.join("codex-api-home");
-        storage::ensure_dir_no_reparse(&home).map_err(|_| "codex_api_home_unavailable")?;
+        // Only canonical, single-component profile IDs may become directory names.
+        if codex_api_id(id) != Some(id) {
+            return Err("invalid_profile");
+        }
+        let home = dir.join("codex-api-home").join(id);
+        ensure_private_home(&home).map_err(|_| "codex_api_home_unavailable")?;
         cmd.env("CODEX_HOME", home)
             .env("OPENAI_BASE_URL", &self.base_url)
             .env(DEFAULT_ENV, key.expose())
@@ -160,6 +171,23 @@ impl Profile {
         Ok(key)
     }
 }
+
+#[cfg(unix)]
+fn ensure_private_home(home: &Path) -> io::Result<()> {
+    use std::fs::{DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    const OWNER_ONLY: u32 = 0o700;
+    storage::verify_dir_no_reparse(home)?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(OWNER_ONLY)
+        .create(home)?;
+    storage::verify_dir_no_reparse(home)?;
+    std::fs::set_permissions(home, Permissions::from_mode(OWNER_ONLY))
+}
+
+#[cfg(not(unix))]
+use storage::ensure_dir_no_reparse as ensure_private_home;
 
 fn load(dir: &Path) -> io::Result<Profiles> {
     let mut profiles: Profiles = match storage::read(&dir.join(STORE), MAX_STORE_BYTES) {
@@ -366,11 +394,73 @@ mod tests {
             assert!(!view.to_string().contains(key.expose()));
             assert_eq!(p.view(CODEX_API, false, &env)["status"], "not_installed");
         }
-        p.api_key_env = "WORK_API_KEY".into();
+        p.api_key_env = "CODEX_WORK_API_KEY".into();
         assert!(p.key(&FakeEnv(OPENAI_ENV)).is_none());
-        assert!(p.key(&FakeEnv("WORK_API_KEY")).is_some());
+        assert!(p.key(&FakeEnv("CODEX_WORK_API_KEY")).is_some());
         p.base_url = "https://example.org/v1".into();
-        assert!(p.key(&FakeEnv("WORK_API_KEY")).is_none());
+        assert!(p.key(&FakeEnv("CODEX_WORK_API_KEY")).is_none());
+    }
+
+    #[test]
+    fn codex_api_rejects_unrelated_environment_keys() {
+        let mut p = Profile {
+            enabled: true,
+            base_url: CODEX_API_URL.into(),
+            api_key_env: String::new(),
+            model: None,
+            saved: None,
+        };
+        for name in [
+            DEFAULT_ENV,
+            OPENAI_ENV,
+            "CODEX_WORK_API_KEY",
+            "OPENAI_TEAM_API_KEY",
+            "ORBIS_CODEX_2_API_KEY",
+        ] {
+            p.api_key_env = name.into();
+            assert_eq!(p.validate(), Ok(()), "{name}");
+        }
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "WORK_API_KEY",
+            "CODEX__API_KEY",
+            "ORBIS_CODEX_API_KEY",
+        ] {
+            p.api_key_env = name.into();
+            assert_eq!(p.validate(), Err("expected_api_key_variable"), "{name}");
+        }
+    }
+
+    #[test]
+    fn codex_api_homes_are_private_and_profile_specific() {
+        let dir = storage::tests::temp_root("codex-api-home");
+        let p = Profile {
+            enabled: true,
+            base_url: CODEX_API_URL.into(),
+            api_key_env: DEFAULT_ENV.into(),
+            model: None,
+            saved: Some("synthetic-profile-value".into()),
+        };
+        for id in [CODEX_API, "codex_api_work"] {
+            let mut cmd = Command::new("codex");
+            let _key = p.configure(&dir, id, &mut cmd).unwrap();
+            let home = dir.join("codex-api-home").join(id);
+            assert!(home.is_dir());
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == "CODEX_HOME" && v == Some(home.as_os_str()))
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            }
+        }
+        assert!(
+            p.configure(&dir, "../other", &mut Command::new("codex"))
+                .is_err()
+        );
     }
 
     #[test]

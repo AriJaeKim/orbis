@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use crate::http::{Response, SCHEMA_VERSION, error, json_response};
+use crate::t3_quota::T3QuotaConfig;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -84,6 +85,7 @@ pub trait ModelCatalogProbe {
 pub struct LocalProbe {
     t3_home: PathBuf,
     codex_home: PathBuf,
+    t3_quota: T3QuotaConfig,
 }
 
 impl LocalProbe {
@@ -93,6 +95,7 @@ impl LocalProbe {
         Self {
             t3_home,
             codex_home,
+            t3_quota: T3QuotaConfig::default(),
         }
     }
 
@@ -102,6 +105,7 @@ impl LocalProbe {
     pub fn from_env() -> Option<Self> {
         let home = std::env::home_dir()?;
         Some(Self {
+            t3_quota: T3QuotaConfig::default(),
             t3_home: std::env::var_os("T3CODE_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".t3")),
@@ -307,11 +311,17 @@ fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
 
 impl ModelCatalogProbe for LocalProbe {
     fn discover(&self, provider: &str, refresh: bool) -> Option<ProviderDiscovery> {
-        let cache_id = if provider == fw_core::providers::CODEX_API {
-            fw_core::providers::CODEX_API_T3
-        } else {
-            provider
+        let cache_id = match provider {
+            fw_core::providers::CODEX_API => self.t3_quota.codex_api_instance_id()?,
+            "codex" => self.t3_quota.provider_instance_id("codex"),
+            "claudeAgent" => self.t3_quota.provider_instance_id("claude"),
+            "antigravity" => self.t3_quota.provider_instance_id("gemini"),
+            _ => provider,
         };
+        // Instance IDs are configuration values, never paths or alternate streams.
+        if cache_id.contains(['/', '\\', ':']) || cache_id.is_empty() {
+            return None;
+        }
         let cached = project_t3(&read_json(
             &self.t3_home.join("caches").join(format!("{cache_id}.json")),
         )?)?;
@@ -395,10 +405,11 @@ pub fn handle_request(probe: &impl ModelCatalogProbe, refresh: bool, body: &[u8]
     )
 }
 
-pub(crate) fn respond(refresh: bool, body: &[u8]) -> Response {
-    let Some(probe) = LocalProbe::from_env() else {
+pub(crate) fn respond(refresh: bool, body: &[u8], t3_quota: &T3QuotaConfig) -> Response {
+    let Some(mut probe) = LocalProbe::from_env() else {
         return error(503, "home_unavailable");
     };
+    probe.t3_quota = t3_quota.clone();
     handle_request(&probe, refresh, body)
 }
 
@@ -642,8 +653,18 @@ mod tests {
                 "models": [{"slug": "api-only", "name": "API model"}]
             })).unwrap(),
         ).unwrap();
-        let probe = LocalProbe::new(root.join("t3"), codex_dir);
+        let mut probe = LocalProbe::new(root.join("t3"), codex_dir);
         let resp = handle_request(&probe, false, b"");
+        probe.t3_quota = T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex_api": "work-API"}
+        })).unwrap();
+        assert!(probe.discover("codex_api", false).is_none());
+        fs::rename(t3_caches.join("codex_2.json"), t3_caches.join("work-API.json")).unwrap();
+        assert!(probe.discover("codex_api", false).is_some());
+        probe.t3_quota = T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex_api": "../caches/work-API"}
+        })).unwrap();
+        assert!(probe.discover("codex_api", false).is_none());
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(resp.status, 200);

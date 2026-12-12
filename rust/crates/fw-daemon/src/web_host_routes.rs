@@ -2858,7 +2858,6 @@ pub(crate) fn build_cli_stdin_command_spec(
     build_cli_stdin_command_spec_for_mode(request, false)
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn build_cli_stdin_command_spec_for_mode(
     request: &ResolvedPromptRequest,
     stream_json: bool,
@@ -3847,7 +3846,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 #[cfg(windows)]
                 ResolvedCliTarget::CmdShim(path) => cmd_shim_command(&path, &args)?,
             };
-            api_key = Some(profile.configure(dir, &mut cmd)
+            api_key = Some(profile.configure(dir, id, &mut cmd)
                 .map_err(|code| PromptError::Unavailable(code.into()))?);
             cmd.stdin(Stdio::piped());
             (cmd, Some(prompt))
@@ -5167,6 +5166,7 @@ pub struct WebHostConfig {
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
+    pub(crate) t3_quota: crate::t3_quota::T3QuotaConfig,
     pub(crate) task_routing_toggles: Option<ToggleStore>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
@@ -5398,6 +5398,7 @@ impl WebHostConfig {
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,
+            t3_quota: Default::default(),
             task_routing_toggles: None,
             local_llm: Arc::default(),
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
@@ -8967,7 +8968,9 @@ fn respond_api_prompt_inner(
             }
         }
         Some(explicit) => {
-            let id = fw_core::providers::codex_api_id(explicit).unwrap_or(explicit);
+            let id = config
+                .and_then(|cfg| cfg.t3_quota.codex_api_id(explicit))
+                .unwrap_or(explicit);
             if !valid_provider_name(id) {
                 return error(400, "invalid_provider");
             }
@@ -11235,6 +11238,23 @@ mod tests {
             assert_eq!(resp.status, 200);
             assert_eq!(parse_json_body(&resp)["provider"], expected);
             assert_eq!(executor.recorded.lock().unwrap().last().unwrap().provider, expected);
+        }
+    }
+
+    #[test]
+    fn prompt_only_bills_the_selected_t3_api_instance() {
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let mut cfg = WebHostConfig::new().with_prompt_executor(executor);
+        cfg.t3_quota = crate::t3_quota::T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex_api": "work-API"}
+        })).unwrap();
+        for (provider, expected) in [("work-API", "codex_api"), ("codex_2", "codex_2")] {
+            let payload = json!({"provider":provider,"prompt":"test","model":"gpt-example"});
+            let resp = route_with_web_host(&http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+                &snap, &cfg, None, fixed_now());
+            assert_eq!(parse_json_body(&resp)["provider"], expected);
         }
     }
 
@@ -13759,6 +13779,8 @@ if not "%OPENAI_API_KEY%"=="synthetic-runner-value" exit /b 1
 if not "%CODEX_API_KEY%"=="%OPENAI_API_KEY%" exit /b 1
 if not "%OPENAI_BASE_URL%"=="https://example.org/v1" exit /b 1
 if not exist "%CODEX_HOME%\." exit /b 1
+set /p received=
+if not "%received%"=="stdin-only" exit /b 1
 echo %* > "%CODEX_HOME%\argv"
 echo {"type":"item.completed","item":{"type":"agent_message","text":"OK %OPENAI_API_KEY%"}}
 "#).unwrap();
@@ -13771,6 +13793,7 @@ set -eu
 test "$OPENAI_API_KEY" = synthetic-runner-value
 test "$CODEX_API_KEY" = "$OPENAI_API_KEY"
 test "$OPENAI_BASE_URL" = https://example.org/v1
+test "$(cat)" = stdin-only
 echo "$*" > "$CODEX_HOME/argv"
 echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"OK $OPENAI_API_KEY\"}}"
 "#).unwrap();
@@ -13790,7 +13813,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(out.model, "test-model");
         assert!(out.reply.starts_with("OK ") && !out.reply.contains(key));
         assert!(!format!("{:?}", traces.snapshot("codex-api-run", None)).contains(key));
-        let args = fs::read_to_string(dir.join("codex-api-home/argv")).unwrap();
+        let args = fs::read_to_string(dir.join("codex-api-home/codex_api/argv")).unwrap();
         assert!(args.contains("forced_login_method=api") && args.contains("test-model"));
         assert!(args.contains("openai_base_url=https://example.org/v1"));
         assert!(!args.contains(key) && !args.contains("stdin-only"));

@@ -601,7 +601,7 @@ pub const CODEX_API_URL: &str = "https://api.openai.com/v1";
 
 pub fn codex_api_id(id: &str) -> Option<&str> {
     match id {
-        CODEX_API | CODEX_API_T3 | "codex api key" => Some(CODEX_API),
+        CODEX_API | "codex api key" => Some(CODEX_API),
         _ if id.starts_with("codex_api_") && id != "codex_api_" && ID.is_match(id) => Some(id),
         _ => None,
     }
@@ -634,7 +634,7 @@ fn codex_api_is_opt_in_and_distinct_from_subscription() {
     assert_eq!(api.display_name.as_deref(), Some("Codex API Key"));
     assert_eq!(api.auth_mode, "api_key");
     assert!(!api.enabled && !api.api_key_present);
-    assert_eq!(codex_api_id("codex_2"), Some(api.id.as_str()));
+    assert_eq!(codex_api_id("codex_2"), None);
     assert_eq!(codex_api_id("codex"), None);
     assert_eq!(codex_api_id("codex_api_team"), Some("codex_api_team"));
 }

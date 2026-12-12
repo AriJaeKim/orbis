@@ -5900,7 +5900,7 @@ fn respond_preflighted(
         return respond_verification(res, head, sessions, worktrees, token);
     }
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
-        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body);
+        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota);
     }
     if res == Resource::DispatchEvaluate {
         return respond_dispatch_evaluate(head, snap, now, host_memory);
@@ -6139,12 +6139,13 @@ fn respond_preflighted(
             .map(|r| r.skill_dir.as_path())
             .or_else(|| live_services.and_then(|s| s.skill_dir.as_deref()));
         return if res == Resource::ProvidersTest {
-            crate::live_routes::respond_provider_test(head, live_services, effective_skill_dir)
+            crate::live_routes::respond_provider_test(head, live_services, effective_skill_dir, t3_quota)
         } else {
             crate::live_routes::respond_provider_script(
                 head,
                 live_services,
                 effective_skill_dir,
+                t3_quota,
                 now,
             )
         };
@@ -6549,8 +6550,9 @@ impl LoopbackServer {
         self.environment = environment;
         self
     }
-    /// Configure custom `t3_provider_instance_ids` for `GET /v1/t3/quota`.
+    /// Configure T3 instances for quota, model discovery and prompt routing.
     pub fn with_t3_quota_config(mut self, t3_quota: T3QuotaConfig) -> Self {
+        self.web_host.t3_quota = t3_quota.clone();
         self.t3_quota = t3_quota;
         self
     }
@@ -6744,7 +6746,8 @@ impl LoopbackServer {
         self
     }
     /// Configure the Stage-1 web host routes (`/`, `/healthz`, `/api/prompt`, `/api/thread-output`).
-    pub fn with_web_host(mut self, web_host: WebHostConfig) -> Self {
+    pub fn with_web_host(mut self, mut web_host: WebHostConfig) -> Self {
+        web_host.t3_quota = self.t3_quota.clone();
         self.web_host = web_host;
         self
     }
@@ -14479,7 +14482,7 @@ mod tests {
         };
         let path = "/v1/providers/codex-api";
         let mut settings = json!({"id":"codex_api", "enabled":true,
-            "base_url":"https://api.openai.com/v1", "api_key_env":"ORBIS_TEST_UNSET_API_KEY",
+            "base_url":"https://api.openai.com/v1", "api_key_env":"ORBIS_CODEX_TEST_UNSET_API_KEY",
             "model":"test-model", "api_key":key});
         assert_eq!(schedule_socket_exchange(&server, &post(path, "", settings.to_string().as_bytes())).0, 401);
         send(post(path, &hdr, settings.to_string().as_bytes()));
@@ -14505,6 +14508,18 @@ mod tests {
         assert_eq!(missing["codex_api"]["api_key_present"], false);
         assert_eq!(missing["codex_api"]["auth_ready"], false);
         assert!(!dir.join("config.json").exists());
+
+        let custom = T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex_api": "work-API"}
+        })).unwrap();
+        let server = server.with_t3_quota_config(custom);
+        for route in ["/api/providers/test", "/api/providers/script"] {
+            let probe = |id| schedule_socket_exchange(&server, &post(
+                route, &hdr, json!({"provider": id}).to_string().as_bytes(),
+            )).0;
+            assert_eq!(probe("codex_2"), 400);
+            assert_eq!(probe("work-API"), 200);
+        }
     }
 
     #[test]
