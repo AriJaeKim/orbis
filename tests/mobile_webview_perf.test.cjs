@@ -70,7 +70,7 @@ test("identical thread polls keep buttons but refresh metadata and recover after
   const render = vm.runInNewContext(section("let lastThreadMarkup =", "function openScheduleAsThread") +
     "renderThreadList", { activeFilter: "archived", pendingThreadPress: null, renderedThreads,
     collectRunningIdSet: () => new Set(), allThreads: [], archivedThreads: [row], listEl,
-    isRunningStatus: () => false, normStatus: () => "done", isScheduledThreadRecord: () => false,
+    isRunningStatus: () => false, isFailedStatus: () => false, normStatus: () => "done", isScheduledThreadRecord: () => false,
     formatThreadSource: () => "test", isMainConsoleThread: () => false, activeThreadId: "",
     THREAD_LIST_LIMIT: 10, esc: String, t3Recent() {}, window: {} });
   render();
