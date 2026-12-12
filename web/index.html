@@ -70776,6 +70776,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   try { orchOutputsCollapsed = localStorage.getItem(ORCH_OUTPUTS_COLLAPSED_KEY) === "1"; } catch (_) {}
 
   let lastMainFeedSig = "";
+  let lastMainFeedStructSig = "";
   function renderMainConsoleLiveFeed() {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
@@ -70809,6 +70810,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       lastMainFeedSig = "";
       return;
     }
+    const runMeta = (it) => [it.model, it.source].filter(Boolean).join(" \u00b7 ");
     const sig = JSON.stringify([
       runningItems.map((it) => [it._t3Thread?.id, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
       orchItems.map((it) => [it.id || "", it.title || "", it.status || "", it.meta || "", it.text || ""])
@@ -70817,7 +70819,32 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (ts.lastChild !== existing) ts.appendChild(existing);
       return;
     }
+    // Only text changed (streaming snippet/output): patch the same nodes so the pulsing dots,
+    // rows and focus are never destroyed and recreated while a turn is working.
+    const structSig = JSON.stringify([
+      runningItems.map((it) => [it._t3Thread?.id, it.id || it.thread_id || "", it.title || ""]),
+      orchItems.map((it) => [it.id || "", it.title || "", it.status || ""])
+    ]);
+    if (existing && structSig === lastMainFeedStructSig) {
+      const setText = (el, value) => { if (el && el.textContent !== value) el.textContent = value; };
+      const runRows = existing.querySelectorAll(".orch-feed-run");
+      const outRows = existing.querySelectorAll(".orch-feed-output");
+      if (runRows.length === runningItems.length && outRows.length === orchItems.length) {
+        runningItems.forEach((it, i) => {
+          setText(runRows[i].querySelector(".orch-feed-run-meta"), runMeta(it));
+          setText(runRows[i].querySelector(".orch-feed-run-snip"), it.snippet ? ("\u2014 " + String(it.snippet)) : "");
+        });
+        orchItems.forEach((it, i) => {
+          setText(outRows[i].querySelector(".orch-feed-meta"), it.meta);
+          setText(outRows[i].querySelector(".orch-feed-body"), it.text);
+        });
+        lastMainFeedSig = sig;
+        if (ts.lastChild !== existing) ts.appendChild(existing);
+        return;
+      }
+    }
     lastMainFeedSig = sig;
+    lastMainFeedStructSig = structSig;
     const box = existing || document.createElement("section");
     box.id = "fwMainConsoleLiveFeed";
     box.setAttribute("aria-label", "Main Orchestrator live activity and output");
@@ -70833,6 +70860,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       runningItems.forEach((it) => {
         const row = document.createElement("button");
         row.type = "button";
+        row.className = "orch-feed-run";
         row.style.cssText = "display:flex;align-items:baseline;gap:8px;width:100%;text-align:left;padding:4px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.35;cursor:pointer;";
         const dot = document.createElement("span");
         dot.className = "fw-gem-dot is-working";
@@ -70844,9 +70872,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         const metaSpan = document.createElement("span");
         metaSpan.className = "mono";
         metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);flex-shrink:0;";
-        metaSpan.textContent = [it.model, it.source].filter(Boolean).join(" · ");
+        metaSpan.className += " orch-feed-run-meta";
+        metaSpan.textContent = runMeta(it);
         const snipSpan = document.createElement("span");
         snipSpan.style.cssText = "color:var(--muted,#9aa4b2);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;";
+        snipSpan.className = "orch-feed-run-snip";
         snipSpan.textContent = it.snippet ? ("— " + String(it.snippet)) : "";
         row.append(dot, titleSpan, metaSpan, snipSpan);
         row.addEventListener("click", () => {
@@ -70910,6 +70940,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         const metaSpan = document.createElement("span");
         metaSpan.className = "mono";
         metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);";
+        metaSpan.className += " orch-feed-meta";
         metaSpan.textContent = it.meta;
         topLine.append(dot, titleSpan, metaSpan);
         const bodyLine = document.createElement("div");
@@ -94640,6 +94671,10 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   pointer-events: none;
   filter: blur(var(--fw-live-blur, 2px));
   overflow: hidden;
+  /* Own compositor layer: the blur and animated children stop repainting with the page. */
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  contain: layout paint;
 }
 
 /* Preset 1: Aurora Drift (GPU-composited multi-blob mesh using live theme variables) */
@@ -94700,7 +94735,13 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
 }
+/* Glass working card over the animated wallpaper: keep it on a stable layer and stop the
+   1s timer text from resizing the row. */
+.fw-working-bubble { transform: translateZ(0); backface-visibility: hidden; }
+.fw-work-timer { font-variant-numeric: tabular-nums; min-width: 5ch; text-align: right; }
 
 /* Preset 3: Wave Mesh (gentle GPU-composited gradient wave layers) */
 .fw-live-bg-waves {
@@ -95078,8 +95119,12 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       width = Math.max(320, (window.innerWidth || 1280) + 56);
       height = Math.max(320, (window.innerHeight || 800) + 56);
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
+      const bitmapW = Math.round(width * dpr);
+      const bitmapH = Math.round(height * dpr);
+      // Assigning width/height clears the bitmap even when the value is unchanged, so only
+      // touch them on a real size change and repaint synchronously in the same task.
+      if (canvas.width !== bitmapW) canvas.width = bitmapW;
+      if (canvas.height !== bitmapH) canvas.height = bitmapH;
       if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       if (!particles.length) seedParticles();
       drawFrame(false);
