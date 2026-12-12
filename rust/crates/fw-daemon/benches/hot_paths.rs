@@ -67,7 +67,7 @@ fn rag(c: &mut Criterion) {
     // Unit vectors make the f32 dot product equal to cosine similarity.
     // Generate deterministic components without a random-number dependency.
     let mut vectors = vec![0.0_f32; (ROW_COUNTS.into_iter().max().unwrap() + 1) * DIM];
-    for (i, row) in vectors.chunks_exact_mut(DIM).enumerate() {
+    for (i, row) in vectors.as_chunks_mut::<DIM>().0.iter_mut().enumerate() {
         for (block, chunk) in row.chunks_mut(Sha256::output_size()).enumerate() {
             let digest = Sha256::digest(format!("{i}/{block}"));
             for (value, byte) in chunk.iter_mut().zip(digest) {
@@ -88,7 +88,9 @@ fn rag(c: &mut Criterion) {
             b.iter(|| {
                 let q = black_box(query);
                 black_box(data)
-                    .chunks_exact(DIM)
+                    .as_chunks::<DIM>()
+                    .0
+                    .iter()
                     .map(|row| row.iter().zip(q).map(|(x, y)| x * y).sum::<f32>())
                     .fold(f32::NEG_INFINITY, f32::max)
             })
@@ -96,7 +98,7 @@ fn rag(c: &mut Criterion) {
 
         // dynamic_rag consumes scores. The production compact index scans i8 codes.
         let mut index = QuantizedIndex::new(DIM).unwrap();
-        for row in data.chunks_exact(DIM) {
+        for row in data.as_chunks::<DIM>().0 {
             index.push(row).unwrap();
         }
         group.throughput(Throughput::Bytes((rows * DIM) as u64));
