@@ -39939,6 +39939,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const LIVE_SNAPSHOT_CACHE_KEY = "fw_live_snapshot_cache_v1";
   let liveData = null;
   let liveLastOkMs = 0;
+  let liveLastFetchOkMs = 0;
   let liveInFlight = false;
   let liveFetchErr = null;
   let liveUsingCachedSnapshot = false;
@@ -42187,7 +42188,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   async function fetchLive(force) {
     if (liveInFlight) return;
-    if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning() && isSlowNetworkConnection() && (Date.now() - liveLastOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS)) {
+    if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning() && isSlowNetworkConnection() && (Date.now() - liveLastFetchOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS)) {
       return;
     }
     liveInFlight = true;
@@ -42201,6 +42202,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       liveLastDurationMs = Date.now() - fetchStartedAt;
+      liveLastFetchOkMs = Date.now();
       liveConsecutiveErrors = 0;
       window.__fwTailscaleOffline = false;
       if (isPollResponseStale(reqEpoch, !!force)) {
