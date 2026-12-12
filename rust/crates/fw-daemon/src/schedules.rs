@@ -987,12 +987,21 @@ impl ScheduleStore {
         Ok(map)
     }
 
-    fn snapshot(&self) -> Result<MutexGuard<'_, BTreeMap<String, ScheduleRecord>>, ScheduleError> {
+    fn snapshot(
+        &self,
+        require_fresh: bool,
+    ) -> Result<MutexGuard<'_, BTreeMap<String, ScheduleRecord>>, ScheduleError> {
         let mut map = self.items.lock()
             .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
         // Atomic replacement gives readers a complete document even during edits.
         if let Some(path) = &self.path {
-            *map = Self::read_records(path)?;
+            match Self::read_records(path) {
+                Ok(records) => *map = records,
+                Err(err) if require_fresh => return Err(err),
+                // Preserve the last committed view on a failed read. Never write or
+                // schedule from that fallback.
+                Err(_) => {}
+            }
         }
         Ok(map)
     }
@@ -1041,7 +1050,7 @@ impl ScheduleStore {
         } else {
             None
         };
-        let mut map = self.snapshot()?;
+        let mut map = self.snapshot(true)?;
         let mut staged = map.clone();
         let (changed, result) = f(&mut staged)?;
         if changed {
@@ -1114,7 +1123,7 @@ impl ScheduleStore {
         &self,
         category: Option<ScheduleCategory>,
     ) -> Result<Vec<ScheduleRecord>, ScheduleError> {
-        let map = self.snapshot()?;
+        let map = self.snapshot(false)?;
         Ok(map
             .values()
             .filter(|r| category.is_none_or(|c| r.category == c))
@@ -1123,7 +1132,7 @@ impl ScheduleStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ScheduleRecord>, ScheduleError> {
-        let map = self.snapshot()?;
+        let map = self.snapshot(false)?;
         Ok(map.get(id).cloned())
     }
 
@@ -1461,7 +1470,7 @@ impl ScheduleStore {
         }
         let read_version = self.due_hint.version();
         let earliest_due_ms = {
-            let map = self.snapshot()?;
+            let map = self.snapshot(true)?;
             #[cfg(test)]
             self.scan_count.fetch_add(1, Ordering::SeqCst);
             map.values()
@@ -1580,7 +1589,7 @@ impl ScheduleStore {
         after_ms: i64,
     ) -> Result<SchedulePreview, ScheduleError> {
         let cadence = {
-            let map = self.snapshot()?;
+            let map = self.snapshot(false)?;
             map.get(id)
                 .map(|record| record.cadence.clone())
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?
@@ -1604,7 +1613,7 @@ impl ScheduleStore {
         now_ms: i64,
     ) -> Result<SavedSchedulePreview, ScheduleError> {
         let record = {
-            let map = self.snapshot()?;
+            let map = self.snapshot(false)?;
             map.get(schedule_id)
                 .cloned()
                 .ok_or_else(|| ScheduleError::NotFound(schedule_id.to_owned()))?
@@ -3001,6 +3010,27 @@ mod tests {
         assert_eq!(next_due.len(), 1);
         assert_eq!(next_due[0].schedule_id, valid_interval.id);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_store_observes_new_due_records_and_never_ticks_from_a_stale_snapshot() {
+        let dir = temp_test_dir("shared-schedules");
+        let path = dir.join("schedules.json");
+        let primary = ScheduleStore::open(&path).unwrap();
+        let editor = ScheduleStore::open(&path).unwrap();
+        assert!(primary.tick_due(1_000_000).unwrap().is_empty());
+        let created = editor
+            .create(sample_req(ScheduleCadence::Interval { interval_secs: 60 }), 1_000_000)
+            .unwrap();
+        assert_eq!(primary.tick_due(1_060_000).unwrap().len(), 1);
+        let committed = editor.get(&created.id).unwrap().unwrap();
+        assert_eq!(committed.run_history.len(), 1);
+        fs::write(&path, b"broken").unwrap();
+        assert!(primary.tick_due(1_120_000).is_err());
+        assert!(editor.pause(&created.id).is_err());
+        assert_eq!(editor.get(&created.id).unwrap(), Some(committed));
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
