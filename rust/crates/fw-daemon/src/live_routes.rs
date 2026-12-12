@@ -487,6 +487,10 @@ pub trait RagBackend: Send + Sync {
     fn contents(&self, force_refresh: bool) -> RagContentsReport;
     fn probe(&self, terms: &[String]) -> RagProbeReport;
 
+    fn symbol_rebuild_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Probe only the primary symbol index (`symbols.sqlite3`) without scanning sibling
     /// documentation stores (`docs.sqlite3`). Defaults to [`RagBackend::probe`].
     fn probe_symbols_only(&self, terms: &[String]) -> RagProbeReport {
@@ -901,6 +905,11 @@ impl LocalRagBackend {
 }
 
 impl RagBackend for LocalRagBackend {
+    fn symbol_rebuild_path(&self) -> Option<&Path> {
+        self.validated_path()
+            .filter(|p| p.ends_with("symbols.sqlite3"))
+    }
+
     fn contents(&self, force_refresh: bool) -> RagContentsReport {
         let Some(path) = self.validated_path() else {
             return RagContentsReport::unavailable();
@@ -1137,10 +1146,12 @@ fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
     candidates
         .into_iter()
         .map(|c| {
-            let vectors = crate::rag_sqlite::count_vector_collection_rows(&c.path);
+            let stats = crate::rag_sqlite::vector_stats(&c.path).unwrap_or_default();
             json!({
                 "name": c.name,
-                "vectors": vectors,
+                "vectors": stats.rows,
+                "model": stats.model,
+                "dimensions": stats.dimensions,
                 "on_disk_bytes": c.on_disk_bytes,
                 "updated_at": c.updated_at,
             })
@@ -4053,6 +4064,7 @@ pub struct LiveServices {
     pub skills_dirs: Vec<PathBuf>,
     pub worktree_roots: Vec<PathBuf>,
     pub collab_md_path: Option<PathBuf>,
+    pub(crate) rebuild: Arc<crate::rag_rebuild::Rebuild>,
     snapshot_cache: Arc<Mutex<LiveSnapshotCacheState>>,
     snapshot_cache_ttl: Duration,
 }
@@ -4076,6 +4088,7 @@ impl Default for LiveServices {
             skills_dirs: Vec::new(),
             worktree_roots: Vec::new(),
             collab_md_path: None,
+            rebuild: Arc::default(),
             snapshot_cache: Arc::new(Mutex::new(LiveSnapshotCacheState::default())),
             snapshot_cache_ttl: LIVE_SNAPSHOT_CACHE_TTL,
         }
@@ -7228,6 +7241,73 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
     }
 
     #[test]
+    fn rag_rebuild_authenticates_and_replaces_only_search_rows() {
+        const URL: &str = "/v1/rag/rebuild";
+        const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+        let root = crate::storage::tests::temp_root("rag-rebuild");
+        let path = root.join("symbols.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE symbols(id INTEGER PRIMARY KEY,name_words,alias_words,signature,decorators,doc_summary,file);
+            INSERT INTO symbols VALUES(42,'needle','alias','fn','attr','summary','example.rs');
+            CREATE VIRTUAL TABLE symbols_fts USING fts5(name,signature,doc_summary,path);
+            INSERT INTO symbols_fts(name) VALUES('obsolete');").unwrap();
+        let services = LiveServices::new().with_rag(Arc::new(LocalRagBackend::new(&path)));
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let token = BearerToken::new(TOKEN).unwrap();
+        let route = |raw: Vec<u8>| {
+            route_with_live_services(&raw, &snap, Some(&services), Some(&token), Utc::now())
+        };
+        assert_eq!(route(http_post(URL, b"{}", "")).status, 401);
+        assert_eq!(
+            route(http_post(URL, br#"{"path":"other"}"#, &auth_hdr())).status,
+            400
+        );
+        let status = || {
+            let resp = route(http_get("/api/rag/rebuild", &auth_hdr()));
+            assert_eq!(resp.status, 200);
+            serde_json::from_slice::<Value>(&resp.body).unwrap()
+        };
+        assert_eq!(status()["state"], "idle");
+        let run = || {
+            let resp = route(http_post(URL, b"{}", &auth_hdr()));
+            assert_eq!(resp.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&resp.body).unwrap()["state"],
+                "running"
+            );
+            let start = Instant::now();
+            loop {
+                let current = status();
+                if current["state"] != "running" {
+                    break current;
+                }
+                assert!(start.elapsed() < TEST_TIMEOUT);
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        };
+        let result = run();
+        assert_eq!(result["state"], "complete", "{result}");
+        assert_eq!(result["symbols"], 1);
+        let hits = || {
+            db.query_row(
+                "SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH 'alias'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(hits(), 42);
+        db.execute("DELETE FROM symbols", []).unwrap();
+        assert_eq!(run()["error"], "empty_symbol_inventory");
+        assert_eq!(hits(), 42, "failed rebuild rolls back");
+    }
+
+    #[test]
     fn rag_collections_authenticates_and_persists_project_settings() {
         let fw_dir = crate::storage::tests::temp_root("fw-vector-route");
         let services = LiveServices::new().with_fw_dir(&fw_dir);
@@ -7280,6 +7360,8 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
         let lessons_vec = fw_dir.join("index").join("vectors").join("lessons.vectors.sqlite3");
         let symbols_vec = fw_dir.join("index").join("vectors").join("symbols.vectors.sqlite3");
         let sql_lessons = r#"
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta VALUES ('model_id','org/test-model'),('dimensions','384');
 CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(scope, digest));
 INSERT INTO vectors VALUES ('a', '1', X'00'), ('a', '2', X'01');
 "#;
@@ -7314,6 +7396,9 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
             assert_eq!(cols.len(), 2);
             assert_eq!(cols[0]["name"], "lessons");
             assert_eq!(cols[0]["vectors"], 2);
+            assert_eq!(cols[0]["model"], "org/test-model");
+            assert_eq!(cols[0]["dimensions"], 384);
+            assert!(cols[1]["model"].is_null() && cols[1]["dimensions"].is_null());
             assert!(cols[0]["on_disk_bytes"].as_u64().unwrap() > 0);
             assert!(cols[0]["updated_at"].is_string());
             assert_eq!(cols[1]["name"], "symbols");

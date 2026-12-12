@@ -33,7 +33,7 @@ pub const SQLITE_STATS_DEADLINE_MS: u64 = 1_500;
 /// Wall-clock interrupt budget when counting rows in a vector collection SQLite file.
 pub const SQLITE_VECTOR_COUNT_DEADLINE_MS: u64 = 250;
 /// SQLite VM instruction interval between deadline checks in `progress_handler`.
-const SQLITE_PROGRESS_VM_STEPS: c_int = 2_000;
+pub(crate) const SQLITE_PROGRESS_VM_STEPS: c_int = 2_000;
 /// Bounded SQLite page cache size in KiB (negative = KiB) for short-lived read-only RAG queries.
 /// Quadruples the 2 MiB default to accelerate FTS5 ranking on large indexes without bloating RSS.
 const SQLITE_READ_CACHE_SIZE_KIB: i64 = -8_000;
@@ -297,19 +297,55 @@ fn query_u64_scalar(conn: &Connection, sql: &str) -> Option<u64> {
         .and_then(|v| u64::try_from(v).ok())
 }
 
-/// Count rows in a vector collection SQLite file (`vectors` or `embeddings` table) in-process.
-#[must_use]
-pub(crate) fn count_vector_collection_rows(db_path: &Path) -> Option<u64> {
+#[derive(Default)]
+pub(crate) struct VectorStats {
+    pub rows: Option<u64>,
+    pub model: Option<String>,
+    pub dimensions: Option<u32>,
+}
+
+/// Share one read-only connection and deadline across count and metadata.
+pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
+    const MAX_MODEL_BYTES: i64 = 256;
     let deadline = Instant::now() + Duration::from_millis(SQLITE_VECTOR_COUNT_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
     let tables = load_table_names(&conn)?;
+    let mut stats = VectorStats::default();
+    if tables.contains("collection_info") {
+        stats.dimensions = conn
+            .query_row("SELECT dimensions FROM collection_info", [], |r| r.get(0))
+            .ok();
+        stats.model = conn
+            .query_row(
+                "SELECT model FROM collection_info WHERE length(CAST(model AS BLOB)) <= ?",
+                [MAX_MODEL_BYTES],
+                |r| r.get(0),
+            )
+            .ok();
+    } else if tables.contains("meta") {
+        let read = |key: &str| {
+            conn.query_row(
+                "SELECT value FROM meta WHERE key=? AND length(CAST(value AS BLOB)) <= ?",
+                rusqlite::params![key, MAX_MODEL_BYTES],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        };
+        stats.model = read("model_id");
+        stats.dimensions = read("dimensions").and_then(|v| v.parse().ok());
+    }
+    stats.dimensions = stats.dimensions.filter(|n| *n > 0);
+    stats.model = stats
+        .model
+        .filter(|v| !v.trim().is_empty() && !v.chars().any(char::is_control))
+        .map(|v| redact_string(v.trim()));
     for table in VECTOR_TABLE_CANDIDATES {
         if tables.contains(table) {
-            let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
-            return query_u64_scalar(&conn, &sql);
+            stats.rows = query_u64_scalar(&conn, &format!("SELECT COUNT(*) FROM {table}"));
+            break;
         }
     }
-    None
+    Some(stats)
 }
 
 /// Inspect SQLite index metadata stats in-process without unbounded full-table `GROUP BY` scans.
@@ -2398,9 +2434,9 @@ mod tests {
         assert_eq!(doc_stats.chunks, Some(2));
         assert_eq!(doc_stats.vectors, Some(1));
 
-        assert_eq!(count_vector_collection_rows(&vec_path), Some(3));
+        assert_eq!(vector_stats(&vec_path).unwrap().rows, Some(3));
         assert_eq!(
-            count_vector_collection_rows(&dir.join("missing.vectors.sqlite3")),
+            vector_stats(&dir.join("missing.vectors.sqlite3")).and_then(|s| s.rows),
             None
         );
 
