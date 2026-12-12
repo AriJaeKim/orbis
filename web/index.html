@@ -19107,6 +19107,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="customize-prov-list" id="settingsOverviewProvidersList"></div>
           </div>
 
+          <div class="setting-group">
+            <div class="setting-group-label">Main Console</div>
+            <div class="setting-row">
+              <div>
+                <label class="setting-name" for="mainConsoleRoute">Main Console Send Routing</label>
+                <div class="setting-desc" id="mainConsoleRouteHelp">Auto routing creates a new thread if no match is found. Side Chat saves a draft note.</div>
+              </div>
+              <select class="tool-select" id="mainConsoleRoute" aria-describedby="mainConsoleRouteHelp" style="max-width:52%">
+                <option value="new_thread">Create new thread</option>
+                <option value="auto_thread">Auto route to thread</option>
+                <option value="auto_side_chat">Auto route to side chat in thread</option>
+              </select>
+            </div>
+          </div>
+
           <!-- Default Text-Gen / Local Model -->
           <div class="setting-group">
             <div class="setting-group-label">Default Text-Gen / Local Model</div>
@@ -35997,8 +36012,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       };
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
-          await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint);
+          const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint);
+          if (target?.routedToSideChat) return { ok: true, handled: true, ...target };
         } catch (err) {
+          if (!userEntry.row.isConnected && !draft.value) {
+            draft.value = promptText;
+            updateGoalClarity();
+            window.showToast?.(err.message);
+          }
           return fail(err.message || "Could not create thread");
         }
       }
@@ -36213,7 +36234,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       if (demo) {
         if (typeof window.__fwEnsureConversationThread === "function") {
-          try { await window.__fwEnsureConversationThread(message); } catch (_) {}
+          try {
+            if ((await window.__fwEnsureConversationThread(message))?.routedToSideChat) {
+              inline.value = draft.value = "";
+              updateGoalClarity();
+              return;
+            }
+          } catch (err) {
+            if (window.__fwMainConsoleRoute && window.__fwMainConsoleRoute.get() !== "new_thread") {
+              window.showToast?.(err.message);
+              return;
+            }
+          }
         }
         addEntry("user", "You", message);
         if (typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
@@ -37048,7 +37080,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       catch (err) { return { ok: false, error: err.message }; }
     }
     if (!project && !(submitOpts && submitOpts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
-      try { await window.__fwEnsureConversationThread(prompt); } catch (_) {}
+      try {
+        const target = await window.__fwEnsureConversationThread(prompt);
+        if (target?.routedToSideChat) {
+          const input = fromOrbit ? $("orbitPromptInput") : ta;
+          if (input?.value.trim() === prompt) input.value = "";
+          updateGoalClarity();
+          return { ok: true, handled: true, ...target };
+        }
+      } catch (err) {
+        if (window.__fwMainConsoleRoute && window.__fwMainConsoleRoute.get() !== "new_thread") {
+          return { ok: false, error: err.message };
+        }
+      }
     }
 
     const isExplicitUiCmd = /^\/(ui|cmd)\b/i.test(prompt);
@@ -67899,6 +67943,69 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   #sideChat textarea { font-size:16px }
 }
 </style>
+<script id="mainConsoleRouteScript">
+(() => {
+  const select = document.getElementById("mainConsoleRoute");
+  const key = "fw.mainConsoleRoute";
+  const modes = ["new_thread", "auto_thread", "auto_side_chat"];
+  let mode = "new_thread";
+  try {
+    const stored = localStorage.getItem(key);
+    if (modes.includes(stored)) mode = stored;
+  } catch {}
+  function set(value) {
+    if (!modes.includes(value)) return false;
+    mode = value;
+    if (select) select.value = mode;
+    try { localStorage.setItem(key, mode); } catch {}
+    return true;
+  }
+  if (select) {
+    select.value = mode;
+    select.onchange = () => set(select.value);
+  }
+
+  const ignored = new Set("the and for with from this that please can you how fix update new thread chat continue work".split(" "));
+  function tokens(text) {
+    const words = String(text || "").normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || [];
+    return new Set(words.filter(word => !ignored.has(word)));
+  }
+  function matchThread(promptText, threads, opts = {}) {
+    const words = tokens(promptText);
+    const now = Date.now();
+    const active = [];
+    let best = null;
+    for (const t of threads) {
+      const id = String(t?.thread_id || t?.id || "");
+      if (!id || /^(main|main-console|subs-console)$|^schedule:/.test(id) ||
+          t.is_main || t.role === "main" || t.archived || t.status === "archived" ||
+          (opts.project_id && t.project_id !== opts.project_id)) continue;
+      const updated = Date.parse(t.updated_at || t.created_at) || 0;
+      const running = t.status === "running" || t.running === true;
+      if (opts.project_id && (running || updated >= now - 86400000)) active.push(t);
+      const title = tokens(t.title);
+      const project = tokens(t.project_id);
+      const recent = tokens(t.last_message?.content || t.last_message || t.preview);
+      let hits = 0, score = 0;
+      for (const word of words) {
+        const weight = title.has(word) ? 3 : project.has(word) ? 2 : recent.has(word) ? 1 : 0;
+        if (weight) hits++;
+        score += weight;
+      }
+      // Require distinct keywords, or an exact single-keyword title.
+      const exactTitle = title.size === 1 && words.size === 1 && title.has([...words][0]);
+      if (hits < 2 && !exactTitle) continue;
+      if (!best || score > best.score || (score === best.score &&
+          (running > best.running || (running === best.running && updated > best.updated)))) {
+        best = { thread: t, score, running, updated };
+      }
+    }
+    return best?.thread || (active.length === 1 ? active[0] : null);
+  }
+  window.__fwMainConsoleRoute = { get: () => mode, set, matchThread };
+})();
+</script>
+
 <script id="sideChatScript">
 (() => {
   const pane = document.getElementById("sideChat");
@@ -68020,15 +68127,25 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (active !== queue.currentKey()) return sync();
     const text = input.value.trim();
     if (!text) return;
-    const note = { text, id: Date.now().toString(36) + Math.random().toString(36).slice(2) };
-    thread(active).notes.push(note);
     thread(active).draft = input.value = "";
-    update(active, note.id, "Draft");
+    const note = addNote(text);
     if (auto.checked) deliver(active, note, "Queue");
     list.scrollTop = list.scrollHeight;
     input.focus();
   };
-  window.__fwSideChat = { sync, update, recover(key, steerId) {
+  function addNote(text) {
+    const note = { text, id: Date.now().toString(36) + Math.random().toString(36).slice(2) };
+    thread(active).notes.push(note);
+    update(active, note.id, "Draft");
+    return note;
+  }
+  window.__fwSideChat = { sync, update, routeNote(threadId, text) {
+    if (threadId !== queue.currentKey() || !text.trim()) return false;
+    open(true);
+    addNote(text);
+    list.scrollTop = list.scrollHeight;
+    return true;
+  }, recover(key, steerId) {
     const note = thread(key).notes.find(n => n.steerId === steerId);
     if (note) update(key, note.id, "Queued");
     return note?.id;
@@ -70508,6 +70625,27 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const autoTitle = firstLine.length > 48 ? (firstLine.slice(0, 47).trimEnd() + "\u2026") : (firstLine || "New Chat");
     const routing = window.__fwPromptRouting;
     const project_id = routing?.projectMode === "existing" ? routing.existingProject : undefined;
+    const route = cur === MAIN_CONSOLE_ID && window.__fwMainConsoleRoute;
+    const mode = route && route.get();
+    if (mode === "auto_thread" || mode === "auto_side_chat") {
+      const match = route.matchThread(promptText, allThreads, { project_id });
+      if (match) {
+        const threadId = String(match.thread_id || match.id);
+        const title = match.title || threadId;
+        // Keep the optimistic row out of the saved Main Console snapshot.
+        pendingRow?.remove();
+        await loadThread(threadId);
+        if (window.__fwActiveChatThreadId !== threadId) throw Error("Thread changed while routing");
+        if (mode === "auto_side_chat") {
+          if (!window.__fwSideChat?.routeNote(threadId, promptText)) throw Error("Side Chat unavailable");
+          window.showToast?.('Routed to Side Chat in "' + title + '"');
+          return { threadId, created: false, routedToSideChat: true };
+        }
+        if (pendingRow) orchStream.append(pendingRow);
+        window.showToast?.('Routed to "' + title + '"');
+        return { threadId, created: false, routed: true };
+      }
+    }
     if (pendingRow) {
       if (orchTitleEl) orchTitleEl.textContent = autoTitle;
       if (cur === MAIN_CONSOLE_ID && orchStream) {

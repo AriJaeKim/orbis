@@ -1,0 +1,148 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+
+function section(start, end) {
+  const i = html.indexOf(start);
+  const j = html.indexOf(end, i);
+  assert.ok(i >= 0 && j > i, start);
+  return html.slice(i, j);
+}
+const script = id => section('<script id="' + id + '">', "</script>").replace(/^[^>]+>/, "");
+const ensure = section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
+const live = section("function isAdhocRoutingActive()", "window.__fwOrchAddEntry =");
+const noop = () => {};
+const topic = { thread_id: "sky", title: "Ocean shaders", project_id: "SkySeas" };
+
+function setup(storage = new Map(), isolated = false) {
+  const calls = [], toasts = [], select = {}, input = {}, auto = {};
+  const element = () => ({ dataset: {}, addEventListener: noop, append: noop, setAttribute: noop, replaceChildren: noop,
+    querySelector: () => null, remove() { this.isConnected = false; }, isConnected: true });
+  const form = { querySelector: key => ({ textarea: input, input: auto })[key] || element() };
+  const pane = { querySelector: key => key === "form" ? form : element() };
+  const elements = { mainConsoleRoute: select, sideChat: pane, sideToggle: element() };
+  const window = { innerWidth: 1280, __fwActiveChatThreadId: "main-console",
+    showToast: msg => toasts.push(msg),
+    __fwSteerQueue: { currentKey: () => window.__fwActiveChatThreadId } };
+  const ctx = vm.createContext({
+    window, $: noop, updateGoalClarity: noop, document: { getElementById: id => elements[id], createElement: element },
+    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
+    MAIN_CONSOLE_ID: "main-console", activeThreadId: "main-console", allThreads: [topic],
+    localThreadsCache: new Map(), titleEl: null, orchTitleEl: null, srcTagEl: null, isDockedOrch: false,
+    orchStream: { ...element(), querySelectorAll: () => [] }, withMainConsole: rows => rows,
+    renderThreadList: noop, renderSideChatsBar: noop, inline: {}, draft: {}, afterSendPaint: noop,
+    addEntry: () => ({ row: element() }), jumpToLatest: noop, setOrchSendRunning: noop, setStatus: noop,
+    loadThread: async id => { calls.push("load " + id); ctx.activeThreadId = window.__fwActiveChatThreadId = id; },
+    fetch: async (url, init) => {
+      calls.push(init.method + " " + url);
+      return { ok: true, json: async () => ({ thread: { id: "fresh" } }) };
+    },
+    submitComposer: async () => {
+      calls.push("prompt " + window.__fwActiveChatThreadId);
+      return { ok: true, aborted: true };
+    }
+  });
+  if (!isolated) vm.runInContext(script("mainConsoleRouteScript") + script("sideChatScript"), ctx);
+  vm.runInContext(ensure + "\nwindow.__fwEnsureConversationThread = ensureConversationThread;\n" + live, ctx);
+  return { ctx, window, route: window.__fwMainConsoleRoute, calls, toasts, select, storage, pane, input, auto };
+}
+
+test("Settings defaults safely, persists each option and rejects unknown values", () => {
+  const { route, select, storage } = setup();
+  assert.equal(route.get(), "new_thread");
+  for (const mode of ["auto_thread", "auto_side_chat", "new_thread"]) {
+    select.value = mode;
+    select.onchange();
+    assert.equal(route.get(), mode);
+    assert.equal(storage.get("fw.mainConsoleRoute"), mode);
+    assert.equal(setup(storage).select.value, mode);
+    assert.equal(route.set("invalid"), false);
+    assert.equal(route.get(), mode);
+  }
+  storage.set("fw.mainConsoleRoute", "bogus");
+  assert.equal(setup(storage).route.get(), "new_thread");
+});
+
+test("keyword evidence beats activity, skips consoles and archives, and respects project scope", () => {
+  const { matchThread } = setup().route;
+  const excluded = ["main", "main-console", "subs-console", "schedule:nightly"].map(id => ({ id, title: "Ocean SkySeas" }));
+  excluded.push({ id: "old", archived: true, title: "Ocean SkySeas" });
+  const other = { id: "other", title: "Ocean", status: "running", project_id: "elsewhere" };
+  assert.equal(matchThread("SKYSEAS: ocean!", [...excluded, other, topic]), topic);
+  assert.equal(matchThread("ocean shaders", [topic, other], { project_id: "elsewhere" }), other);
+  assert.equal(matchThread("please continue", [other, { ...other, id: "two" }], { project_id: "elsewhere" }), null);
+  const recent = { ...topic, updated_at: new Date().toISOString() };
+  assert.equal(matchThread("continue", [recent], { project_id: "SkySeas" }), recent);
+  assert.equal(matchThread("continue", [topic], { project_id: "SkySeas" }), null);
+  assert.equal(matchThread("ocean shaders", [topic, recent]), recent);
+  const message = { id: "msg", last_message: "café renderer" };
+  assert.equal(matchThread("CAFÉ renderer", [message]), message);
+  assert.equal(matchThread("ocean", [topic]), null);
+});
+
+test("default and standalone instantSend extraction create a thread even on exact match", async () => {
+  for (const isolated of [true, false]) {
+    const { ctx, calls } = setup(new Map(), isolated);
+    const result = await ctx.ensureConversationThread("Ocean shaders", { isConnected: true });
+    assert.equal(result.created, true);
+    assert.deepEqual(calls, ["POST /v1/threads"]);
+  }
+});
+
+test("auto_thread loads the match and submits exactly once", async () => {
+  const { ctx, route, calls, toasts } = setup();
+  route.set("auto_thread");
+  await ctx.dispatchLiveOrchPrompt("ocean skyseas");
+  assert.deepEqual(calls, ["load sky", "prompt sky"]);
+  assert.deepEqual(toasts, ['Routed to "Ocean shaders"']);
+});
+
+test("Side Chat opens and saves one unsent note without overwriting the existing draft", async () => {
+  const key = "fw_side_chat_v1:thread:sky";
+  const { ctx, route, calls, toasts, storage, pane, input } = setup(new Map([[key, '{"draft":"unfinished"}']]));
+  route.set("auto_side_chat");
+  const text = "Ocean shaders <script>alert(1)</script>";
+  const result = await ctx.dispatchLiveOrchPrompt(text);
+  assert.equal(result.routedToSideChat, true);
+  assert.deepEqual(calls, ["load sky"]);
+  assert.equal(pane.hidden, false);
+  assert.equal(input.value, "unfinished");
+  const data = JSON.parse(storage.get(key));
+  assert.equal(data.draft, "unfinished");
+  assert.deepEqual(data.notes.map(n => [n.text, n.state]), [[text, "Draft"]]);
+  assert.deepEqual(toasts, ['Routed to Side Chat in "Ocean shaders"']);
+});
+
+test("both automatic modes create and send on no match and leave existing threads alone", async () => {
+  for (const mode of ["auto_thread", "auto_side_chat"]) {
+    const { ctx, route, calls } = setup();
+    route.set(mode);
+    await ctx.dispatchLiveOrchPrompt("unrelated payroll");
+    assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
+    assert.equal((await ctx.ensureConversationThread("Ocean shaders")).threadId, "fresh");
+    assert.equal(calls.length, 2);
+  }
+});
+
+test("a navigation during loading cannot send to the wrong thread", async () => {
+  const { ctx, route, calls } = setup();
+  route.set("auto_thread");
+  ctx.loadThread = async () => { ctx.window.__fwActiveChatThreadId = "elsewhere"; };
+  const result = await ctx.dispatchLiveOrchPrompt("ocean shaders");
+  assert.equal(result.ok, false);
+  assert.equal(ctx.draft.value, "ocean shaders");
+  assert.deepEqual(calls, []);
+});
+
+test("direct composer returns before the prompt API on a Side Chat match", async () => {
+  const { ctx, route, calls } = setup();
+  route.set("auto_side_chat");
+  const input = { value: "Ocean shaders" };
+  ctx.$ = () => input;
+  vm.runInContext(section("async function submitComposer(", "const onboardingDraft ="), ctx);
+  const result = await ctx.submitComposer();
+  assert.equal(result.routedToSideChat, true);
+  assert.equal(input.value, "");
+  assert.deepEqual(calls, ["load sky"]);
+});
