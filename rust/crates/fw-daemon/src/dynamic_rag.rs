@@ -1875,13 +1875,26 @@ impl DynamicRagStage {
         let max_hits = decision.max_hits;
         let metadata_only = decision.metadata_only;
 
+        let policy_dir = match &self.policy {
+            PolicySource::Static(_) => None,
+            PolicySource::Store(store) => Some(store.state_dir().to_owned()),
+        };
         let outcome = run_retriever_with_timeout(timeout, move || {
             let retrieval_started = Instant::now();
-            let existing = retriever.map_or(RagRetrievalOutcome::Unavailable, |retriever| {
+            let Ok(visibility) = crate::file_policy::load(policy_dir.as_deref()) else {
+                return RagRetrievalOutcome::Unavailable;
+            };
+            let mut existing = retriever.map_or(RagRetrievalOutcome::Unavailable, |retriever| {
                 retriever.retrieve(
                     engine, &query, project.as_deref(), max_hits, metadata_only, timeout,
                 )
             });
+            if let RagRetrievalOutcome::Hits(hits) = &mut existing {
+                hits.retain(|hit| {
+                    hit.source == "thread_rag"
+                        || crate::file_policy::visible_hit(&hit.path_or_id, &visibility)
+                });
+            }
             if !personal_enabled {
                 return existing;
             }
@@ -1889,7 +1902,7 @@ impl DynamicRagStage {
             // Leave time for the worker to return after reaching the scanner's deadline.
             let scan_budget = remaining / 2;
             let Some(personal) =
-                personal_rag::search(router.config(), &query, max_hits, scan_budget)
+                personal_rag::search(&visibility, router.config(), &query, max_hits, scan_budget)
             else {
                 return existing;
             };

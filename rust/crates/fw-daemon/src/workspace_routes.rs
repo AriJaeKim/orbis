@@ -455,7 +455,11 @@ fn resolve_safe_path(
     Ok((rname.to_string(), canonical_target, canonical_parts.join("/")))
 }
 
-pub(crate) fn respond_tree(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> Response {
+pub(crate) fn respond_tree(
+    head: &Head<'_>,
+    roots: Option<&WorkspaceRoots>,
+    policy_dir: Option<&Path>,
+) -> Response {
     let Some(roots) = roots else {
         return error(503, "workspace_unavailable");
     };
@@ -477,6 +481,12 @@ pub(crate) fn respond_tree(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> R
             );
         }
     };
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(403, "file_policy_blocked");
+    };
+    if !crate::file_policy::visible_path(&target, &policy) {
+        return error(403, "file_policy_blocked");
+    }
     if !target.is_dir() {
         return json_response(
             404,
@@ -519,6 +529,9 @@ pub(crate) fn respond_tree(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> R
     for item in read_dir.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
         if is_windows_device_name(&name) || roots.is_blocked_segment(&name) {
+            continue;
+        }
+        if !crate::file_policy::visible_path(&item.path(), &policy) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(item.path()) else {
@@ -570,7 +583,11 @@ pub(crate) fn respond_tree(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> R
     )
 }
 
-pub(crate) fn respond_file(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> Response {
+pub(crate) fn respond_file(
+    head: &Head<'_>,
+    roots: Option<&WorkspaceRoots>,
+    policy_dir: Option<&Path>,
+) -> Response {
     let Some(roots) = roots else {
         return error(503, "workspace_unavailable");
     };
@@ -582,6 +599,12 @@ pub(crate) fn respond_file(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> R
         Ok(v) => v,
         Err((status, code)) => return error(status, code),
     };
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(403, "file_policy_blocked");
+    };
+    if !crate::file_policy::visible_path(&target, &policy) {
+        return error(403, "file_policy_blocked");
+    }
     if clean_rel.is_empty() {
         return error(400, "missing_file_path");
     }
@@ -770,7 +793,11 @@ fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub(crate) fn respond_git(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> Response {
+pub(crate) fn respond_git(
+    head: &Head<'_>,
+    roots: Option<&WorkspaceRoots>,
+    policy_dir: Option<&Path>,
+) -> Response {
     let Some(roots) = roots else {
         return error(503, "workspace_unavailable");
     };
@@ -797,6 +824,13 @@ pub(crate) fn respond_git(head: &Head<'_>, roots: Option<&WorkspaceRoots>) -> Re
             }),
         );
     };
+    // Git scans the full tree and can disclose denied names in status output.
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(403, "file_policy_blocked");
+    };
+    if crate::file_policy::active(&policy) {
+        return error(403, "file_policy_blocked");
+    }
     if verify_dir_no_reparse(root_dir).is_err() {
         return error(403, "symlink_blocked");
     }
