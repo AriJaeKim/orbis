@@ -1437,35 +1437,48 @@ fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<RagHitItem> {
     if vectors.is_empty() {
         return lexical;
     }
-    let mut merged = BTreeMap::new();
-    for (list, weight) in [(lexical, BM25_WEIGHT), (vectors, VECTOR_WEIGHT)] {
-        let mut seen = BTreeSet::new();
+    // Move each path into the map and restore it when collecting the winners.
+    // Lists are processed consecutively, so only the last voting list matters.
+    use std::collections::btree_map::Entry;
+    let mut merged: BTreeMap<String, (RagHitItem, Option<usize>)> = BTreeMap::new();
+    for (list_id, (list, weight)) in [(lexical, BM25_WEIGHT), (vectors, VECTOR_WEIGHT)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut rank = 0usize;
         for mut hit in list {
-            let first = seen.insert(hit.path_or_id.clone());
-            let score = if first {
-                weight / (RRF_K + seen.len() as f64)
-            } else {
-                0.0
-            };
-            hit.score = score;
-            merged
-                .entry(hit.path_or_id.clone())
-                .and_modify(|old: &mut RagHitItem| {
-                    old.score += score;
+            let path = std::mem::take(&mut hit.path_or_id);
+            let (old, last_vote) = match merged.entry(path) {
+                Entry::Vacant(entry) => {
+                    hit.score = ZERO_SCORE;
+                    entry.insert((hit, None))
+                }
+                Entry::Occupied(entry) => {
+                    let pair = entry.into_mut();
+                    let old = &mut pair.0;
                     if hit.snippet.trim().len() > old.snippet.trim().len() {
-                        old.snippet.clone_from(&hit.snippet);
+                        old.snippet = hit.snippet;
                     }
                     if old.source.is_empty() {
-                        old.source.clone_from(&hit.source);
+                        old.source = hit.source;
                     }
                     if old.kind.is_empty() {
-                        old.kind.clone_from(&hit.kind);
+                        old.kind = hit.kind;
                     }
-                })
-                .or_insert(hit);
+                    pair
+                }
+            };
+            if *last_vote != Some(list_id) {
+                rank += 1;
+                old.score += weight / (RRF_K + rank as f64);
+                *last_vote = Some(list_id);
+            }
         }
     }
-    let mut hits: Vec<_> = merged.into_values().collect();
+    let mut hits: Vec<_> = merged
+        .into_iter()
+        .map(|(path_or_id, (hit, _))| RagHitItem { path_or_id, ..hit })
+        .collect();
     rank_hits(&mut hits);
     hits
 }
@@ -2355,7 +2368,6 @@ fn format_hits_for_tail(
     let mut out = String::new();
     out.push_str(&format!("engine={}\n", engine.as_str()));
     let mut sources = Vec::new();
-    let mut seen_sources = BTreeSet::new();
     let mut count = 0usize;
 
     for hit in hits.iter().take(max_hits.max(1)) {
@@ -2382,9 +2394,11 @@ fn format_hits_for_tail(
             ));
         }
         count += 1;
-        let provenance = format!("{src}:{loc}");
-        if sources.len() < MAX_TRACE_SOURCES && seen_sources.insert(provenance.clone()) {
-            sources.push(provenance);
+        if sources.len() < MAX_TRACE_SOURCES {
+            let provenance = format!("{src}:{loc}");
+            if !sources.contains(&provenance) {
+                sources.push(provenance);
+            }
         }
     }
     (out, count, sources)
@@ -2582,6 +2596,7 @@ mod tests {
     fn repeated_chunks_vote_once_and_keep_rich_metadata() {
         let mut sparse = candidate("b");
         sparse.kind.clear();
+        sparse.source.clear();
         let mut rich = candidate("b");
         rich.snippet = "the most useful preview".into();
         let hits = fuse(
@@ -2594,6 +2609,7 @@ mod tests {
         assert_eq!(hits[0].score, 1.0 / 61.0 + 1.0 / 62.0);
         assert_eq!(hits[0].score, hits[1].score);
         assert_eq!(hits[1].kind, "file");
+        assert_eq!(hits[1].source, "docs");
         assert_eq!(hits[1].snippet, "the most useful preview");
         assert_eq!(fuse(hits.clone(), vec![]), hits);
     }
