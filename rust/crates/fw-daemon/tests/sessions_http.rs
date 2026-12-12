@@ -616,3 +616,88 @@ fn default_runtime_fails_closed_on_delegates_with_501_and_no_phantom_run() {
     stop.store(true, Ordering::Relaxed);
     daemon.join().unwrap().unwrap();
 }
+
+/// Set ORBIS_PROJECT_VITEST=1 after npm ci in desktop to run both browser paths
+/// against this isolated server. Only the provider executor is synthetic.
+#[test]
+fn projects_browser_loopback() {
+    use fw_daemon::{
+        design_docs::DesignDocStore,
+        http::{BearerToken, LoopbackServer, Snapshot},
+        runner::SessionService,
+        threads::ThreadStore,
+        web_host_routes::{
+            PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest,
+            WebHostConfig,
+        },
+        workspace_routes::WorkspaceRoots,
+    };
+    struct Echo;
+    impl PromptExecutor for Echo {
+        fn execute(
+            &self,
+            req: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            assert_eq!(req.provider, "codex");
+            assert_eq!(req.model.as_deref(), Some("example-model"));
+            assert_eq!(req.effort.as_deref(), Some("high"));
+            assert!(req.project.is_some());
+            Ok(PromptExecutionOutput {
+                provider: req.provider.clone(),
+                model: req.model.clone().unwrap(),
+                reply: "Recorded".into(),
+                latency_ms: None,
+            })
+        }
+    }
+    let root = TempState::new();
+    let mut roots = WorkspaceRoots::new();
+    roots.insert("demo", root.0.clone());
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let token = hex::encode(bytes);
+    let server = LoopbackServer::bind(0, Some(BearerToken::new(&token).unwrap()))
+        .unwrap()
+        .with_design_docs(DesignDocStore::new(&root.0))
+        .with_workspace_roots(roots)
+        .with_web_host(WebHostConfig::new().with_prompt_executor(Arc::new(Echo)));
+    let port = server.local_addr().unwrap().port();
+    let sessions = SessionService::without_runner(ThreadStore::open(&root.0).unwrap());
+    let running = Arc::new(AtomicBool::new(true));
+    let active = running.clone();
+    let worker = thread::spawn(move || {
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({"codex":{"enabled":true,"models":["example-model"]}}),
+        };
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while active.load(Ordering::Acquire) && Instant::now() < deadline {
+            if !server
+                .serve_one_with_sessions(&snap, Some(&sessions))
+                .unwrap()
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let (status, data) = http_exchange(port, "GET", "/api/projects", &auth, b"");
+    assert_eq!(status, 200);
+    assert_eq!(data["roots"], json!(["demo"]));
+    if std::env::var("ORBIS_PROJECT_VITEST").as_deref() == Ok("1") {
+        let result = std::process::Command::new("node")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../desktop"))
+            .args([
+                "node_modules/vitest/vitest.mjs",
+                "run",
+                "src/ProjectCreation.test.ts",
+            ])
+            .env("ORBIS_TEST_PORT", port.to_string())
+            .env("ORBIS_TEST_BEARER", token)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
+    running.store(false, Ordering::Release);
+    worker.join().unwrap();
+}

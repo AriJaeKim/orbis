@@ -204,6 +204,13 @@ impl WorkspaceRoots {
         BLOCKED_DIRS.iter().any(|b| *b == low) || self.protected_dirs.contains(&low)
     }
 
+    pub(crate) fn permits_project(&self, name: &str, policy: &fw_core::file_policy::FilePolicy) -> bool {
+        !name.trim().is_empty()
+            && resolve_safe_path(self, name, "").is_ok_and(|(_, path, _)| {
+                path.is_dir() && crate::file_policy::visible_path(&path, policy)
+            })
+    }
+
     /// Sorted list of configured root names.
     pub fn names(&self) -> Vec<String> {
         self.roots.keys().cloned().collect()

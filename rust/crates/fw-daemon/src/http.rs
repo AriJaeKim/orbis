@@ -21,6 +21,7 @@
 //! on a worker thread so the poll loop remains responsive.
 #![forbid(unsafe_code)]
 
+mod projects;
 use crate::{
     ad_hoc::{
         ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore, LEGACY_ADHOC_THREAD_ITEM_PREFIX,
@@ -945,6 +946,8 @@ enum Resource<'a> {
     PromptTrace,
     PromptSteer,
     ThreadOutput,
+    Projects,
+    Project(&'a str),
     ProjectDesignDoc(&'a str),
     FilePolicy,
     FileCheck,
@@ -1174,6 +1177,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
         HARNESS_PROMPT_PATH => Some(Resource::HarnessPrompt),
         "/v1/context-policy" => Some(Resource::ContextPolicy),
+        "/v1/projects" | "/api/projects" => Some(Resource::Projects),
         "/v1/threads" | "/api/threads" => Some(Resource::Threads),
         "/v1/delegates" => Some(Resource::Delegates),
         "/v1/verify" => Some(Resource::Verify),
@@ -1316,6 +1320,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                     && !id.contains('/')
                 {
                     return Some(Resource::ProjectDesignDoc(id));
+                }
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Some(Resource::Project(rest));
                 }
                 return None;
             }
@@ -1504,6 +1511,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FeatureRequest(_) => "PATCH, DELETE",
         Resource::Review(_) => "GET",
         Resource::Worktree(_) => "DELETE",
+        Resource::Projects => "GET, HEAD, POST",
+        Resource::Project(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
         Resource::WakeStatus => "GET, HEAD",
         Resource::WakePoll | Resource::WakeDelivery => "POST",
@@ -1662,6 +1671,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
         Resource::Worktree(_) => method == "DELETE",
+        Resource::Projects => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::Project(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
@@ -1772,6 +1783,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::CustomScriptRun(_) => MAX_SCRIPT_RUN_BODY_BYTES,
         Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
+        Resource::Projects | Resource::Project(_) => projects::LIMIT,
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
         Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
@@ -2320,6 +2332,8 @@ fn representation(
         | Resource::PromptTrace
         | Resource::PromptSteer
         | Resource::ThreadOutput
+        | Resource::Projects
+        | Resource::Project(_)
         | Resource::ProjectDesignDoc(_)
         | Resource::WorkspaceTree
         | Resource::WorkspaceFile
@@ -2786,6 +2800,8 @@ fn preflight_head<'a>(
                 | Resource::RegressionSummary
                 | Resource::FeatureRequests
                 | Resource::FeatureRequest(_)
+                | Resource::Projects
+                | Resource::Project(_)
                 | Resource::ProjectDesignDoc(_)
                 | Resource::WorkspaceTree
                 | Resource::WorkspaceFile
@@ -6217,6 +6233,12 @@ fn respond_preflighted(
     if res == Resource::UpdaterRestore {
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
+    if matches!(res, Resource::Projects | Resource::Project(_)) {
+        return projects::respond(
+            res, head, design_docs, sessions, workspace_roots,
+            rag_policy.map(RagPolicyStore::state_dir), now,
+        );
+    }
     if let Resource::ProjectDesignDoc(project_id) = res {
         return respond_design_doc(head, project_id, design_docs, now);
     }
@@ -9257,6 +9279,165 @@ mod tests {
         let stub = std::sync::Arc::new(crate::runner::StubAgentRunner::new());
         let svc = SessionService::new(store, stub.clone());
         (root, svc, stub)
+    }
+
+    #[test]
+    fn project_crud_auth_and_persistence() {
+        let (root, svc, _) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send = |method, path, authorization, data: Value| {
+            let docs = DesignDocStore::new(&root);
+            let bytes = if data.is_null() {
+                vec![]
+            } else {
+                serde_json::to_vec(&data).unwrap()
+            };
+            route_full(
+                &json_request(method, path, authorization, &bytes),
+                &Snapshot {
+                    status: &status(),
+                    providers: &providers(),
+                },
+                RouteServices {
+                    sessions: Some(&svc),
+                    design_docs: Some(&docs),
+                    ..Default::default()
+                },
+                Some(&bearer()),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        let list = "/v1/projects";
+        let item = "/api/projects/demo";
+        let row = json!({"id":"demo","name":"Demo","priority":2,"queue":[{"title":"Check"}],
+                "docs":[{"title":"Notes"}],"target":{"provider":"custom","model":"example","effort":"high"},
+                "designDoc":[{"q":"Where?","a":"desktop"}],"milestones":[{"title":"Plan"}]});
+        for (method, path) in [
+            ("GET", list),
+            ("POST", list),
+            ("PATCH", item),
+            ("DELETE", item),
+        ] {
+            assert_eq!(send(method, path, "", Value::Null).status, 401);
+        }
+        for bad in [
+            json!({"id":"../bad","name":"Demo"}),
+            json!({"id":"demo","name":"Demo","queue":[null]}),
+            json!({"id":"demo","name":"Demo","target":{}}),
+        ] {
+            assert_eq!(send("POST", list, &hdr, bad).status, 400);
+        }
+        assert_eq!(
+            send(
+                "POST",
+                list,
+                &hdr,
+                json!({"id":"demo","name":"Demo","workspace":"unknown"})
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            send(
+                "POST",
+                list,
+                &hdr,
+                json!({"id":"demo","name":"Demo","goal":"x".repeat(projects::LIMIT)})
+            )
+            .status,
+            413
+        );
+        let created = send("POST", list, &hdr, row.clone());
+        assert_eq!(created.status, 201, "{:?}", body(&created));
+        assert_eq!(send("POST", list, &hdr, row.clone()).status, 409);
+        let thread = svc
+            .get_thread(body(&created)["project"]["mainThreadId"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(thread.project_id.as_deref(), Some("demo"));
+        assert!(
+            DesignDocStore::new(&root)
+                .get("demo")
+                .unwrap()
+                .content
+                .contains("Answer: desktop")
+        );
+        assert_eq!(
+            send(
+                "PATCH",
+                item,
+                &hdr,
+                json!({"priority":1,"expectedRevision":1})
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            send(
+                "PATCH",
+                item,
+                &hdr,
+                json!({"priority":3,"expectedRevision":1})
+            )
+            .status,
+            409
+        );
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let p = &saved["projects"][0];
+        assert_eq!(p["priority"], 1);
+        assert_eq!(p["docs"][0], row["docs"][0]);
+        assert_eq!(p["timeline"], row["milestones"]);
+        assert!(p.get("designDoc").is_none());
+        for key in ["queue", "target"] {
+            assert_eq!(p[key], row[key]);
+        }
+        assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
+        assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
+    }
+
+    #[test]
+    fn projects_respect_file_visibility() {
+        let (root, svc, _) = session_harness();
+        let mut roots = crate::workspace_routes::WorkspaceRoots::new();
+        roots.insert("demo", root.clone());
+        let docs = DesignDocStore::new(&root);
+        let policy = RagPolicyStore::new(&root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: &[u8]| route_full(
+            raw,
+            &Snapshot { status: &status(), providers: &providers() },
+            RouteServices {
+                sessions: Some(&svc), design_docs: Some(&docs),
+                workspace_roots: Some(&roots), rag_policy: Some(&policy),
+                ..Default::default()
+            },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+        );
+        let list = get("/api/projects", &hdr);
+        assert_eq!(body(&send(&list))["roots"], json!(["demo"]));
+        let rules = json!({"allowed_roots":[],"blocked_paths":[root],"blocked_globs":[]});
+        std::fs::write(root.join("file-policy.json"), rules.to_string()).unwrap();
+        assert_eq!(body(&send(&list))["roots"], json!([]));
+        let data = br#"{"name":"Demo","id":"demo","workspace":"demo"}"#;
+        assert_eq!(send(&post("/api/projects", &hdr, data)).status, 403);
+    }
+
+    #[test]
+    fn projects_reject_redirected_parent() {
+        let fixture = crate::storage::tests::RedirectFixture::new("project-redirect");
+        let docs = DesignDocStore::new(&fixture.link);
+        let response = route_with_design_docs(
+            &get("/api/projects", &auth(&format!("Bearer {TOKEN}"))),
+            &Snapshot {
+                status: &status(),
+                providers: &providers(),
+            },
+            Some(&docs),
+            Some(&bearer()),
+            at(NOW),
+        );
+        assert_eq!(response.status, 500);
+        assert!(!fixture.target.join("projects.json").exists());
     }
 
     fn send_session(svc: Option<&SessionService>, raw: &[u8]) -> Response {

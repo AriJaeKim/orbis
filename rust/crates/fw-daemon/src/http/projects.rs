@@ -1,0 +1,267 @@
+use super::*;
+use crate::{storage, workspace_routes::WorkspaceRoots};
+use serde_json::Value;
+use std::sync::Mutex;
+
+pub(super) const LIMIT: usize = 512 * 1024;
+const STORE_LIMIT: usize = 16 * 1024 * 1024;
+static WRITE: Mutex<()> = Mutex::new(());
+
+fn valid(p: &Value) -> bool {
+    let id = p["id"].as_str().unwrap_or_default();
+    crate::design_docs::validate_project_id(id).is_ok()
+        && crate::threads::validate_project_id(id).is_ok()
+        && p["name"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 320)
+        && p.get("priority")
+            .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 100))
+        && [
+            "docs",
+            "timeline",
+            "queue",
+            "rules",
+            "prompts",
+            "threads",
+            "milestones",
+            "designDoc",
+        ]
+        .iter()
+        .all(|k| {
+            p.get(k)
+                .is_none_or(|a| a.as_array().is_some_and(|v| v.iter().all(Value::is_object)))
+        })
+        && [
+            "designText",
+            "workspace",
+            "goal",
+            "orchestrator",
+            "mode",
+            "status",
+            "repoTag",
+        ]
+        .iter()
+        .all(|k| p.get(k).is_none_or(Value::is_string))
+        && p.get("matchTerms")
+            .is_none_or(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+        && ["archived", "pinnedProject", "pinnedOverview"]
+            .iter()
+            .all(|k| p.get(k).is_none_or(Value::is_boolean))
+        && p.get("target").is_none_or(|t| {
+            t.is_null()
+                || ["provider", "model", "effort"].iter().all(|k| {
+                    t[*k].as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)
+                    })
+                })
+        })
+}
+
+pub(super) fn respond(
+    res: Resource<'_>,
+    head: &Head<'_>,
+    docs: Option<&DesignDocStore>,
+    sessions: Option<&SessionService>,
+    roots: Option<&WorkspaceRoots>,
+    policy_dir: Option<&std::path::Path>,
+    now: DateTime<Utc>,
+) -> Response {
+    let Some(docs) = docs else {
+        return error(503, "projects_unavailable");
+    };
+    let Some(dir) = docs.root().parent() else {
+        return error(503, "projects_unavailable");
+    };
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(403, "file_policy_blocked");
+    };
+    let allowed = |name: &str| roots.is_some_and(|r| r.permits_project(name, &policy));
+    let path = dir.join("projects.json");
+    let Ok(_guard) = WRITE.lock() else {
+        return error(500, "project_lock");
+    };
+    if storage::ensure_dir_no_reparse(dir).is_err() {
+        return error(500, "unsafe_project_store");
+    }
+    let mut rows: Vec<Value> = match storage::regular_exists_no_follow(&path) {
+        Ok(false) => Vec::new(),
+        Ok(true) => match storage::read(&path, STORE_LIMIT)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
+        {
+            Some(v) if v.iter().all(valid) => v,
+            _ => return error(500, "invalid_project_store"),
+        },
+        Err(_) => return error(500, "unsafe_project_store"),
+    };
+    let index = if let Resource::Project(id) = res {
+        let Some(i) = rows.iter().position(|v| v["id"] == id) else {
+            return error(404, "project_not_found");
+        };
+        Some(i)
+    } else {
+        None
+    };
+    if matches!(head.method, "GET" | "HEAD") {
+        return match index {
+            Some(i) => json_response(200, &json!({"project":rows[i]})),
+            None => json_response(
+                200,
+                &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>()}),
+            ),
+        };
+    }
+    let result = if let (Some(i), "DELETE") = (index, head.method) {
+        rows.remove(i);
+        json!({"ok":true})
+    } else {
+        let Ok(Value::Object(mut fields)) = parse_json_body_with_limit(head.body, LIMIT) else {
+            return error(400, "invalid_project");
+        };
+        if fields.contains_key("mainThreadId")
+            || fields.contains_key("revision")
+            || fields.contains_key("ragProjectId")
+        {
+            return error(400, "reserved_project_field");
+        }
+        let mut p = if let Some(i) = index {
+            let mut old = rows[i].clone();
+            if fields.contains_key("id") {
+                return error(400, "immutable_id");
+            }
+            if fields
+                .remove("expectedRevision")
+                .is_some_and(|v| v != old["revision"])
+            {
+                return error(409, "project_changed");
+            }
+            old.as_object_mut().unwrap().extend(fields);
+            old
+        } else {
+            Value::Object(fields)
+        };
+        if !valid(&p) {
+            return error(400, "invalid_project");
+        }
+        let id = p["id"].as_str().unwrap().to_owned();
+        let record = p.as_object_mut().unwrap();
+        if let Some(Value::Array(legacy)) = record.remove("milestones") {
+            record
+                .entry("timeline")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap()
+                .extend(legacy);
+        }
+        if let Some(Value::Array(qa)) = record.remove("designDoc") {
+            let mut text = record
+                .get("designText")
+                .or_else(|| record.get("goal"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            for pair in qa {
+                let (Some(q), Some(a)) = (pair["q"].as_str(), pair["a"].as_str()) else {
+                    return error(400, "invalid_design_answer");
+                };
+                text.push_str(&format!("\n\n{q}\nAnswer: {a}"));
+            }
+            record.insert("designText".into(), json!(text));
+        }
+        for key in ["docs", "timeline", "queue", "rules", "threads", "prompts"] {
+            record.entry(key).or_insert(json!([]));
+        }
+        if index.is_none() {
+            let doc_id = format!("design-{id}");
+            if !p["docs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == doc_id)
+            {
+                let text = p
+                    .get("designText")
+                    .or_else(|| p.get("goal"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                p["docs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":doc_id,"title":"Design Doc","ref":text}));
+            }
+        }
+        if index.is_none() && rows.iter().any(|r| r["id"] == id) {
+            return error(409, "duplicate_project");
+        }
+        if let Some(root) = p["workspace"].as_str().filter(|s| !s.is_empty())
+            && !allowed(root)
+        {
+            return error(403, "workspace_denied");
+        }
+        p["revision"] = json!(p["revision"].as_u64().unwrap_or_default().saturating_add(1));
+        p["ragProjectId"] = json!(id);
+        if let Some(i) = index {
+            rows[i] = p.clone();
+        } else {
+            let Some(svc) = sessions else {
+                return error(503, "threads_unavailable");
+            };
+
+            let content = format!(
+                "# {}\n\n{}",
+                p["name"].as_str().unwrap(),
+                p["designText"]
+                    .as_str()
+                    .or_else(|| p["goal"].as_str())
+                    .unwrap_or_default()
+            );
+            if crate::design_docs::validate_content(&content).is_err() {
+                return error(400, "invalid_design_doc");
+            }
+            let Ok(tid) = crate::threads::canonical_project_thread_id(&id) else {
+                return error(400, "invalid_project_id");
+            };
+            p["mainThreadId"] = json!(tid);
+            if p.to_string().len() > LIMIT
+                || rows
+                    .iter()
+                    .map(|row| row.to_string().len() + 1)
+                    .sum::<usize>()
+                    + p.to_string().len()
+                    + 3
+                    > STORE_LIMIT
+            {
+                return error(413, "project_too_large");
+            }
+            let store = svc.thread_store();
+            let Ok(store) = store.lock() else {
+                return error(500, "thread_lock");
+            };
+            if let Err(e) = store.ensure_project_thread_at(&id, p["name"].as_str(), now) {
+                return map_service_error(e.into());
+            }
+            drop(store);
+            match docs.get(&id) {
+                Ok(d) if d.exists => {}
+                Ok(_)
+                    if docs
+                        .save(&id, &content, None, now.timestamp_millis())
+                        .is_ok() => {}
+                _ => return error(500, "design_doc_failed"),
+            }
+            rows.push(p.clone());
+        }
+        json!({"project":p})
+    };
+    let Ok(bytes) = serde_json::to_vec(&rows) else {
+        return error(500, "project_encoding");
+    };
+    if bytes.len() > STORE_LIMIT || result["project"].to_string().len() > LIMIT {
+        return error(413, "project_too_large");
+    }
+    if storage::atomic(&path, &bytes, None).is_err() {
+        return error(500, "project_write_failed");
+    }
+    json_response(if head.method == "POST" { 201 } else { 200 }, &result)
+}
