@@ -4001,6 +4001,18 @@ enum DelegatePlacement {
     },
 }
 
+fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
+    let mut requirements = required.to_vec();
+    let capability = format!("provider:{provider}");
+    if !requirements.contains(&capability) {
+        requirements.push(capability);
+    }
+    if !crate::workload_balancer::valid_capabilities(&requirements) {
+        return Err(error(400, "invalid_delegate_placement"));
+    }
+    Ok(requirements)
+}
+
 fn place_delegate(
     head: &Head<'_>,
     svc: &SessionService,
@@ -4025,15 +4037,31 @@ fn place_delegate(
         Ok(isolation) => isolation,
         Err(_) => return Err(error(400, "invalid_isolation")),
     };
-    let loopback = match input.provider.as_str() {
+    use crate::workload_balancer::{BalanceDecision, PlacementScope, valid_capabilities};
+    match input.target_node.as_deref() {
+        None if input.required_capabilities.is_empty() => {}
+        Some("auto" | "local") if valid_capabilities(&input.required_capabilities) => {
+            if !balance.authenticated {
+                return Err(error(401, "unauthorized"));
+            }
+            if balance.balancer.is_none() {
+                return Err(error(503, "balance_unavailable"));
+            }
+        }
+        _ => return Err(error(400, "invalid_delegate_placement")),
+    }
+    let mut pinned = None;
+    let text_only = isolation.is_none() && input.worktree.is_none()
+        && input.permission_mode <= crate::runner::PermissionMode::Supervised;
+    let mut preferred_peer = None;
+    let mut prefer = false;
+    let mut loopback = match input.provider.as_str() {
         "local" | "qwen4" => Some("qwen4"),
         "colab" | "qwen4_colab" => Some("colab"),
         _ => None,
     };
     let (provider, model, effort) = if let Some(provider) = loopback {
-        if isolation.is_some() || input.worktree.is_some()
-            || input.permission_mode > crate::runner::PermissionMode::Supervised
-        {
+        if !text_only {
             return Err(error(400, "loopback_delegate_read_only"));
         }
         (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
@@ -4048,7 +4076,10 @@ fn place_delegate(
             return Err(error(400, "invalid_prompt"));
         }
         let rules = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => state.auto_routing_rules,
+            Ok(Some(state)) => {
+                prefer = state.prefer_local_colab_mesh_delegates;
+                state.auto_routing_rules
+            }
             Ok(None) => crate::auto_task_routing::default_rules(),
             Err(_) => return Err(error(503, "auto_routing_unavailable")),
         };
@@ -4082,9 +4113,48 @@ fn place_delegate(
             &[],
             route_policy.is_high_risk,
         );
-        match crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now) {
-            Ok(route) => (route.provider, route.model, Some(route.effort)),
-            Err(code) => return Err(error(503, code)),
+        // Cloud admission supplies the provider capability for peer placement. A
+        // missing cloud route must not prevent an eligible text-only delegate.
+        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now);
+        if prefer && balance.authenticated && batch.is_none()
+            && input.worktree.is_none() && input.repo_path.is_none()
+            && matches!(input.target_node.as_deref(), None | Some("auto"))
+            && let Some(balancer) = balance.balancer
+            && let Ok(route) = &cloud
+        {
+            let requirements = delegate_requirements(&input.required_capabilities, &route.provider)?;
+            let peers = balancer.snapshot(
+                balance.live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
+            )?;
+            if matches!(peers.decision, BalanceDecision::Selected { .. }) {
+                preferred_peer = Some(peers);
+                input.target_node = Some("auto".into());
+            }
+        }
+        if prefer && preferred_peer.is_none() && text_only
+            && let Some(exec) = svc.loopback_executor.as_ref()
+        {
+            // Explicit placement still requires the configured local capabilities.
+            // An unavailable local provider must leave the cloud fallback eligible.
+            let local = match (input.target_node.as_ref(), balance.balancer) {
+                (Some(_), Some(balancer)) => Some(balancer.local_capabilities()?),
+                _ => None,
+            };
+            if let Some((provider, executor, model)) = exec.preferred_text_delegate(&route_policy, |name| {
+                let capability = format!("provider:{name}");
+                local.as_ref().is_none_or(|caps| caps.contains(&capability))
+                    && input.required_capabilities.iter()
+                        .all(|cap| !cap.starts_with("provider:") || cap == &capability)
+            }) {
+                loopback = Some(provider);
+                pinned = Some((executor, model));
+            }
+        }
+        if let Some(provider) = loopback {
+            (provider.to_owned(), "auto".into(), None)
+        } else {
+            let route = cloud.map_err(|code| error(503, code))?;
+            (route.provider, route.model, Some(route.effort))
         }
     } else {
         let Some(model) = input.model.clone() else {
@@ -4092,47 +4162,29 @@ fn place_delegate(
         };
         (input.provider.clone(), model, None)
     };
-    use crate::workload_balancer::{BalanceDecision, valid_capabilities};
-    let target = match input.target_node.as_deref() {
-        None if input.required_capabilities.is_empty() => None,
-        Some("auto" | "local") if valid_capabilities(&input.required_capabilities) => {
-            input.target_node.as_deref()
+    // A retry must not run locally if the previous peer has gone offline.
+    if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
+        && let Some(id) = &input.id
+    {
+        if validate_id(id).is_err() {
+            return Err(error(400, "invalid_id"));
         }
-        _ => return Err(error(400, "invalid_delegate_placement")),
-    };
-    if let Some(target) = target {
-        if !balance.authenticated {
-            return Err(error(401, "unauthorized"));
-        }
-        let Some(balancer) = balance.balancer else {
-            return Err(error(503, "balance_unavailable"));
-        };
-        if let Some(id) = &input.id {
-            if validate_id(id).is_err() {
-                return Err(error(400, "invalid_id"));
-            }
-            balancer.check_remote_claim(id, None, now)?;
-        }
+        balancer.check_remote_claim(id, None, now)?;
+    }
+    if let (Some(target), Some(balancer)) = (input.target_node.as_deref(), balance.balancer) {
         // A batch's completions must reach the same process-local parent inbox.
         let local_only = loopback.is_some() || target == "local"
             || input.worktree.is_some()
             || input.repo_path.is_some()
             || batch.is_some();
-        let mut requirements = input.required_capabilities.clone();
-        let provider_capability = format!("provider:{provider}");
-        if !requirements.contains(&provider_capability) {
-            requirements.push(provider_capability);
-        }
-        if !valid_capabilities(&requirements) {
-            return Err(error(400, "invalid_delegate_placement"));
-        }
-        let placement = balancer.snapshot(
-            balance.live,
-            Some(svc),
-            balance.telemetry,
-            local_only,
-            &requirements,
-        )?;
+        let requirements = delegate_requirements(&input.required_capabilities, &provider)?;
+        let scope = if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
+        let placement = match preferred_peer {
+            Some(placement) => placement,
+            None => balancer.snapshot(
+                balance.live, Some(svc), balance.telemetry, scope, &requirements,
+            )?,
+        };
         match placement.decision {
             BalanceDecision::Saturated { .. } => {
                 return Err(json_response(
@@ -4179,14 +4231,14 @@ fn place_delegate(
             BalanceDecision::Selected { .. } => {}
         }
     }
-    if loopback.is_some() {
+    if let Some(endpoint) = loopback {
         let delegate = svc.create_loopback_delegate(crate::threads::NewDelegate {
             id: input.id,
             parent_thread_id: input.parent_thread_id,
             provider,
             model,
             worktree: None,
-        }, input.prompt, batch, now).map_err(map_service_error)?;
+        }, input.prompt, pinned, batch, now).map_err(map_service_error)?;
         if let Some(balancer) = balance.balancer {
             balancer.record_dispatch("local");
         }
@@ -4194,6 +4246,7 @@ fn place_delegate(
             "schema_version": SCHEMA_VERSION,
             "delegate": delegate,
             "command_plan": null,
+            "routing_reason": if endpoint == "qwen4" { "prefer_local_llm" } else { "prefer_colab" },
             "isolation": {"mode": "none"},
             "target_node": "local",
         }))));
@@ -4234,6 +4287,9 @@ fn place_delegate(
                 "command_plan": command_plan,
                 "isolation": isolation,
             });
+            if prefer {
+                payload["routing_reason"] = json!("cloud_fallback");
+            }
             if input.target_node.is_some() {
                 payload["target_node"] = json!("local");
             }
@@ -6502,6 +6558,11 @@ fn respond_preflighted(
     let (mut value, cache) = representation(res, snap, environment, now);
     if res == Resource::Status {
         value["tls_group"] = json!(head.tls_group);
+        if let Some(store) = toggles && let Ok(state) = store.load() {
+            value["toggles"] = json!({
+                "prefer_local_colab_mesh_delegates": state.prefer_local_colab_mesh_delegates,
+            });
+        }
     }
     if res == Resource::Status
         && let Some(slots) = web_host
@@ -10292,6 +10353,66 @@ mod tests {
         assert_eq!(code(&r), "missing_content_length");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preferred_auto_delegates_try_mesh_then_text_endpoints_then_cloud() {
+        let (root, mut svc, stub) = session_harness();
+        let store = ToggleStore::new(&root);
+        let policy = AutoPolicyStore::new(&root);
+        let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+        let live = balancer.simulated_peer();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let parent = br#"{"id":"thr_pref","title":"Auto","provider":"codex","model":"gpt-6.2-sol"}"#;
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, parent)).status, 201);
+        store.apply_patch(&crate::toggles::TogglePatch {
+            prefer_local_colab_mesh_delegates: Some(true),
+            ..Default::default()
+        }, at(NOW).timestamp_millis()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        svc.subscribe(Arc::new(crate::runner::ChannelSink::new(tx)));
+        for (id, peer, local, colab, mode, expected) in [
+            ("mesh", true, true, true, "supervised", "remote"),
+            ("mesh_write", true, true, true, "auto_accept_edits", "remote"),
+            ("local", false, true, true, "supervised", "qwen4"),
+            ("notebook", false, false, true, "read_only", "colab"),
+            ("offline", false, false, false, "supervised", "codex"),
+            ("write", false, true, true, "auto_accept_edits", "codex"),
+        ] {
+            svc.loopback_executor = Some(crate::web_host_routes::tests::delegate_executor(local, colab));
+            let raw = post("/v1/delegates", &hdr, &serde_json::to_vec(&json!({
+                "id": id, "parent_thread_id": "thr_pref", "provider": "auto",
+                "permission_mode": mode, "prompt": "Say hello",
+            })).unwrap());
+            let result = place_delegate(
+                &parse(&raw).unwrap(), &svc,
+                &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
+                Some(&store), Some(&policy), BalanceContext {
+                    authenticated: true, balancer: Some(&balancer), live: peer.then_some(&live),
+                    telemetry: None,
+                }, at(NOW),
+            ).unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
+            match result {
+                DelegatePlacement::Remote { endpoint, input, .. } => {
+                    assert_eq!(expected, "remote");
+                    assert_eq!(endpoint.name, "first.net.ts.net");
+                    assert_eq!(input.target_node.as_deref(), Some("local"));
+                }
+                DelegatePlacement::Local(response) => {
+                    let data = body(&response);
+                    assert_eq!(data["delegate"]["provider"], expected, "{id}: {data}");
+                    assert_eq!(data["routing_reason"], match expected {
+                        "qwen4" => "prefer_local_llm",
+                        "colab" => "prefer_colab",
+                        _ => "cloud_fallback",
+                    });
+                    if expected == "codex" {
+                        stub.finish_success(id, "done").unwrap();
+                    }
+                    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().run_id, id);
+                }
+            }
+        }
     }
 
     #[test]

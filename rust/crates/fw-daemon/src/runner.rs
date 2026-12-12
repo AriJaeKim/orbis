@@ -1885,6 +1885,7 @@ impl SessionService {
         &self,
         mut input: NewDelegate,
         prompt: String,
+        pinned: Option<(crate::web_host_routes::HarnessPromptExecutor, String)>,
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
@@ -1901,8 +1902,9 @@ impl SessionService {
             return Err(ServiceError::InvalidInput("invalid text-only delegate".into()));
         }
         self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly))?;
-        let (executor, default_model) = self.loopback_executor.as_ref()
-            .and_then(|exec| exec.delegate_endpoint(&input.provider))
+        let (executor, default_model) = pinned.or_else(|| {
+            self.loopback_executor.as_ref().and_then(|exec| exec.delegate_endpoint(&input.provider))
+        })
             .ok_or(ServiceError::Unavailable(unavailable))?;
         let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;

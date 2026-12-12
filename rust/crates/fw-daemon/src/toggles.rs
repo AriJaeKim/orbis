@@ -511,6 +511,8 @@ pub struct ToggleState {
     pub burn_mode_models: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximize_usage: Option<MaximizeUsageSettings>,
+    #[serde(default)]
+    pub prefer_local_colab_mesh_delegates: bool,
     #[serde(default = "default_rules")]
     pub auto_routing_rules: Vec<AutoRoutingRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -538,6 +540,7 @@ impl Default for ToggleState {
             provider_pacing: BTreeMap::new(),
             burn_mode_models: BTreeMap::new(),
             maximize_usage: None,
+            prefer_local_colab_mesh_delegates: false,
             auto_routing_rules: default_rules(),
             default_schedule_provider: None,
             default_schedule_model: None,
@@ -814,6 +817,8 @@ pub struct TogglePatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub auto_routing_rules: Option<Vec<AutoRoutingRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_local_colab_mesh_delegates: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_schedule_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1171,6 +1176,9 @@ impl ToggleStore {
                     }
                 }
             }
+        }
+        if let Some(prefer) = patch.prefer_local_colab_mesh_delegates {
+            next.prefer_local_colab_mesh_delegates = prefer;
         }
         if let Some(rules) = &patch.auto_routing_rules {
             next.auto_routing_rules.clone_from(rules);
@@ -2499,6 +2507,14 @@ mod tests {
         });
         fs::write(store.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
         let initial = parsed_body(&route("GET", TOGGLES_PATH, None));
+        let key = "prefer_local_colab_mesh_delegates";
+        assert_eq!(initial["toggles"][key], false);
+        for (method, enabled) in [("POST", true), ("PATCH", false)] {
+            let saved = route(method, TOGGLES_PATH, Some(json!({(key): enabled})));
+            assert_eq!(saved.status, 200);
+            assert_eq!(parsed_body(&saved)["toggles"][key], enabled);
+            assert_eq!(ToggleStore::new(&root).load().unwrap().prefer_local_colab_mesh_delegates, enabled);
+        }
         let mut rules = initial["toggles"]["auto_routing_rules"].as_array().unwrap().clone();
         assert_eq!(rules.len(), 3);
         assert!(initial["auto_routing_models"]["light"].as_array().unwrap().contains(&json!("gpt-6-luna")));

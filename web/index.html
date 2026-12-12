@@ -4615,6 +4615,22 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
     flex: 1 1 200px;
   }
 
+  #fleetDelegatePreference {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 4px 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  #fleetDelegatePreference .hw-toggle { flex: none; pointer-events: none; }
+  #fleetDelegatePreference .setting-desc { display: block; }
+  .fleet-delegate-strip.is-minimized #fleetDelegatePreference { display: none; }
   .fleet-delegate-controls {
     display: flex;
     align-items: center;
@@ -17381,6 +17397,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
             <button class="fw-min-btn" type="button" data-min-target="fleet-delegate" aria-expanded="true" aria-label="Minimize Auto-Delegate bar" title="Minimize / Expand">&minus;</button>
           </div>
+          <button id="fleetDelegatePreference" type="button" role="switch" aria-checked="false"
+                  aria-labelledby="fleetPreferenceLabel" aria-describedby="fleetPreferenceHelp">
+            <span class="hw-toggle" aria-hidden="true" aria-checked="false"></span>
+            <span>
+              <span class="setting-name" id="fleetPreferenceLabel">Prefer Local LLM, Colab &amp; Other Computers</span>
+              <span class="setting-desc" id="fleetPreferenceHelp">Try connected Tailscale peers, local Qwen and Colab before cloud CLIs.</span>
+            </span>
+          </button>
         </div>
 
         <div class="sub-tabs" role="tablist" aria-label="Fleet sections">
@@ -24836,9 +24860,46 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
+  const delegatePreference = $("fleetDelegatePreference");
+  const delegatePreferenceKey = "prefer_local_colab_mesh_delegates";
+  let delegateRevision = 0;
+
+  function renderDelegatePreference(enabled) {
+    delegatePreference.setAttribute("aria-checked", String(enabled));
+    delegatePreference.querySelector(".hw-toggle").setAttribute("aria-checked", String(enabled));
+  }
+
+  function hydrateDelegatePreference(settings, revision = delegateRevision) {
+    const enabled = settings?.[delegatePreferenceKey];
+    if (typeof enabled !== "boolean" || delegatePreference.disabled || revision !== delegateRevision) return;
+    renderDelegatePreference(enabled);
+  }
+
+  delegatePreference.addEventListener("click", async () => {
+    if (delegatePreference.disabled) return;
+    const enabled = delegatePreference.getAttribute("aria-checked") !== "true";
+    delegateRevision++;
+    delegatePreference.disabled = true;
+    renderDelegatePreference(enabled);
+    try {
+      const response = await fetch("/v1/toggles", {
+        method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [delegatePreferenceKey]: enabled }),
+        signal: window.AbortSignal?.timeout?.(4000)
+      });
+      if (!response.ok || (await response.json()).toggles?.[delegatePreferenceKey] !== enabled) throw Error();
+    } catch {
+      renderDelegatePreference(!enabled);
+      showToast("Could not save the delegate preference. Restored the previous setting.");
+    } finally {
+      delegatePreference.disabled = false;
+    }
+  });
+
   async function hydrateLiveMaximizeUsage() {
     if (!maxUsageLive()) return;
     const revision = maxUsageRevision;
+    const preferenceRevision = delegateRevision;
     try {
       const response = await fetch("/v1/toggles", {
         cache: "no-store",
@@ -24846,7 +24907,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         signal: window.AbortSignal?.timeout?.(4000)
       });
       if (!response.ok) return;
-      const saved = (await response.json()).toggles?.maximize_usage;
+      const settings = (await response.json()).toggles;
+      hydrateDelegatePreference(settings, preferenceRevision);
+      const saved = settings?.maximize_usage;
       if (revision !== maxUsageRevision || typeof saved?.enabled !== "boolean") return;
       state.maximizeUsage.enabled = saved.enabled;
       for (const { key } of MAX_USAGE_LEVERS) {
@@ -42020,6 +42083,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function hydrateFromLive(data, opts) {
+    hydrateDelegatePreference(data?.toggles);
     const forceRender = !!(opts && opts.force);
     if (!forceRender && shouldSkipBackgroundHydrate()) {
       liveData = data;
