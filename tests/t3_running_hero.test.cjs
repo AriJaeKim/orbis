@@ -21,7 +21,7 @@ function setup(saved = null) {
     activeFilter: "", activeThreadId: "", isDockedOrch: false,
     updateFloatingPill() { ctx.renderMainConsoleLiveFeed(); }, isRunningStatus: status => status === "running",
     collectRunningItems: () => [{ thread_id: "existing" }],
-    t3Open: thread => { ctx.opened = thread; }
+    loadThread: (tid, replies, thread) => { ctx.opened = { tid, replies, thread }; }
   });
   function run(start, end) {
     const i = html.indexOf(start);
@@ -54,8 +54,10 @@ test("T3 refresh renders unique running threads and opens the tapped thread", ()
   assert.match(first.children[2].textContent, /model.*T3/);
   assert.match(first.children[3].textContent, /Starting/);
   assert.match(second.children[3].textContent, /running/);
+  existing.click();
+  assert.equal(ctx.opened.tid, "t3:existing");
   first.click();
-  assert.equal(ctx.opened, thread);
+  assert.deepEqual(ctx.opened, { tid: "t3:one", replies: null, thread });
 });
 
 test("delegate previews unwrap string results before truncation and preserve other text", () => {

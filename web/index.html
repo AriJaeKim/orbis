@@ -17172,7 +17172,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <input type="checkbox" role="switch" id="tokEconEnabled">
             Token &amp; Cache Economics
           </label>
-          <div class="timeline-quota-summary-sub" id="tokEconSub">Opt in to inspect real token usage, cache hit rates, and estimated cost savings from your local daemon telemetry.</div>
+          <div class="timeline-quota-summary-sub" id="tokEconSub">Show the local token summary here. This switch only controls the display.</div>
           <button class="mini-btn" type="button" id="tokEconRefresh" hidden>Refresh</button>
           <div role="status" id="tokEconStatus"></div>
           <div id="tokenEconomicsBody"></div>
@@ -24886,20 +24886,32 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
+  // Background hydration can replace liveData before the next provider-card render.
+  // Use the displayed meters for both the quota pill and the pacing decision.
+  function cloudQuota(id) {
+    const meter = state.providers.find(p => p.id === id && !p.custom);
+    if (!meter || meter.unknown || state.maximizeUsage.manualUnknownSim) return null;
+    const pct = id === "claude" ? meter.win5h : meter.win7d;
+    if (Number.isFinite(pct)) return pct;
+    return id === "gemini" && Number.isFinite(meter.win5h) ? meter.win5h : null;
+  }
+
   function getMaximizeProviderStates(data) {
     const mu = state.maximizeUsage;
     const simAllUnknown = !!mu.manualUnknownSim;
     const provs = (data && data.providers) || {};
     const svcs = (data && data.services) || {};
-    const claude = provs.claude || {};
-    const codex = provs.codex || {};
+    const claudeMeter = state.providers.find(p => p.id === "claude");
+    const claude = { ...provs.claude, session_pct: cloudQuota("claude"), weekly_pct: claudeMeter?.win7d };
+    const codex = { ...provs.codex, weekly_pct: cloudQuota("codex") };
     const gemini = provs.gemini || {};
+    const gPct = cloudQuota("gemini");
     const modeOn = !!mu.enabled && MAX_USAGE_LEVERS.some((lv) => !!mu.modules[lv.key]);
 
     // 1. Codex
-    const xUnknown = simAllUnknown || !data || !codex.ok || codex.weekly_pct == null;
+    const xUnknown = codex.weekly_pct == null;
     let codexEntry;
-    if (!data && !simAllUnknown) {
+    if (!data && !simAllUnknown && xUnknown) {
       codexEntry = { id: "codex", name: "Codex", stateLabel: "Loading…", detail: "Reading 7d quota", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Codex loading" };
     } else if (xUnknown) {
       codexEntry = { id: "codex", name: "Codex", stateLabel: "HOLD (Unknown ≠ 0%)", detail: simAllUnknown ? "Simulated unknown" : (codex.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Codex HOLD (Unknown ≠ 0%)" };
@@ -24922,10 +24934,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     // 2. Claude
-    const cLevel = String(claude.level || provs.level || "unknown").toUpperCase();
-    const cUnknown = simAllUnknown || !data || !claude.ok || claude.session_pct == null;
+    const cLevel = claudeMeter?.liveLevel;
+    const cUnknown = claude.session_pct == null;
     let claudeEntry;
-    if (!data && !simAllUnknown) {
+    if (!data && !simAllUnknown && cUnknown) {
       claudeEntry = { id: "claude", name: "Claude", stateLabel: "Loading…", detail: "Reading 5h/7d", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Claude loading" };
     } else if (cUnknown) {
       claudeEntry = { id: "claude", name: "Claude", stateLabel: "HOLD (Unknown ≠ 0%)", detail: simAllUnknown ? "Simulated unknown" : (claude.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Claude HOLD (Unknown ≠ 0%)" };
@@ -24959,9 +24971,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     // 3. Gemini (strictly fail-closed when unknown)
-    const gUnknown = simAllUnknown || !data || !gemini.ok || (gemini.session_pct == null && gemini.weekly_pct == null);
+    const gUnknown = gPct == null;
     let geminiEntry;
-    if (!data && !simAllUnknown) {
+    if (!data && !simAllUnknown && gUnknown) {
       geminiEntry = { id: "gemini", name: "Gemini", stateLabel: "Loading…", detail: "Checking agy_cli", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Gemini loading" };
     } else if (gUnknown) {
       geminiEntry = {
@@ -24976,7 +24988,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         shortSummary: "Gemini HOLD (Unknown ≠ 0%)"
       };
     } else {
-      const gPct = gemini.weekly_pct != null ? gemini.weekly_pct : gemini.session_pct;
       const pctStr = fmtPctOrUnknown(gPct);
       geminiEntry = {
         id: "gemini",
@@ -25086,12 +25097,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const pillEl = $("timelineQuotaSummaryPill");
     if (pillEl) {
       const p1 = state.providers.find((p) => p.id === "claude");
-      const p2 = state.providers.find((p) => p.id === "codex");
-      const p3 = state.providers.find((p) => p.id === "gemini");
-      const p1Pct = p1 && !p1.unknown ? fmtPctOrUnknown(p1.win5h) : "Unknown";
-      const p2Pct = p2 && !p2.unknown ? fmtPctOrUnknown(p2.win7d) : "Unknown";
-      const p3Pct = p3 && !p3.unknown ? fmtPctOrUnknown(p3.win7d) : "Unknown";
-      pillEl.textContent = "Claude " + p1Pct + " · Codex " + p2Pct + " · Gemini " + p3Pct;
+      pillEl.textContent = ["Claude", "Codex", "Gemini"]
+        .map(name => name + " " + fmtPctOrUnknown(cloudQuota(name.toLowerCase()))).join(" · ");
       pillEl.className = "tag mono " + (p1 && p1.liveLevel === "STOP" ? "danger" : (proj.telemetryUnknown ? "amber" : "ok"));
     }
   }
@@ -25164,7 +25171,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function setMaxUsageTelemetryUnknown(isUnknown, silent) {
     state.maximizeUsage.manualUnknownSim = !!isUnknown;
-    state.maximizeUsage.telemetryUnknown = !!isUnknown;
+    state.maximizeUsage.telemetryUnknown = computeMaxUsageProjection().telemetryUnknown;
     renderMaximizeUsage();
     renderOverviewStatus();
     if (!silent) {
@@ -35703,6 +35710,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       let message = draft.value.trim();
+      const t3 = window.__fwCurrentT3?.();
+      if (t3) {
+        if (await window.__fwReplyT3(t3, message) && window.__fwCurrentT3() === t3 && draft.value.trim() === message) {
+          draft.value = inline.value = "";
+          updateGoalClarity();
+        }
+        return;
+      }
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
       const adhocWhileRunning = liveRunning && !demo && isAdhocRoutingActive();
       if ((liveRunning || demoRunning) && !adhocWhileRunning) {
@@ -36540,6 +36555,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (!prompt) {
       showToast("Describe what 'done' looks like first");
       return { ok: false, error: "empty_prompt" };
+    }
+    const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
+    if (t3) {
+      const input = fromOrbit ? $("orbitPromptInput") : ta;
+      const ok = await window.__fwReplyT3(t3, prompt);
+      if (ok && window.__fwCurrentT3() === t3 && input?.value.trim() === prompt) {
+        input.value = "";
+        updateGoalClarity();
+      }
+      return { ok, handled: true };
     }
     if (!(submitOpts && submitOpts.skipNlRoute) && typeof window.__fwHandleNlModelRoute === "function") {
       const routed = window.__fwHandleNlModelRoute(prompt);
@@ -40788,13 +40813,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           id: "qwen4",
           name: "Local Qwen4",
           category: "Local",
-          short: "Port :8096",
-          bar2Label: "Host RAM",
+          short: "Host RAM",
+          bar2Label: "Commit RAM",
           bar1NaText: q4Up ? "UP" : "OFFLINE",
           pace: q4Up ? "Auto" : "Hold",
           win5h: ramPct,
           expected5h: 90,
-          win7d: commitPct != null ? commitPct : ramPct,
+          win7d: commitPct,
           expected7d: 90,
           unknown: ramPct == null,
           liveOnline: q4Up,
@@ -42150,9 +42175,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }));
 
     // Per-provider Unknown ≠ 0% fail-closed: only lock out entire mode if ALL cloud providers are unknown
-    const pAll = (data && data.providers) || {};
-    const allCloudUnknown = !(pAll.claude && pAll.claude.ok) && !(pAll.codex && pAll.codex.ok) && !(pAll.gemini && pAll.gemini.ok);
-    state.maximizeUsage.telemetryUnknown = allCloudUnknown || !!state.maximizeUsage.manualUnknownSim;
+    state.maximizeUsage.telemetryUnknown = computeMaxUsageProjection().telemetryUnknown;
 
     updateLivePrioritizationItems(data);
 
@@ -45119,7 +45142,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const data = await response.json();
         if (controller.signal.aborted) return;
         if (data?.available !== true) {
-          status.textContent = "Telemetry unavailable. Check token_economics.enabled and summary_path in the daemon configuration, then refresh.";
+          status.textContent = "Telemetry unavailable. The display is on, but the daemon has no readable summary. Set token_economics.enabled to true and point token_economics.summary_path to a valid local summary in config.json. Restart the daemon after configuration changes, then refresh.";
           return;
         }
         render(data);
@@ -63800,6 +63823,7 @@ function subThreadToggle(items, content, key) {
   }
 
   form.addEventListener("submit", async (event) => {
+    if (window.__fwCurrentT3?.()) return;
     if (bypassClarifyOnce) {
       bypassClarifyOnce = false;
       return;
@@ -69038,6 +69062,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   fwVisibleInterval(() => {
     if (document.hidden) return;
     if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
+    const chat = currentT3();
+    if (chat) refreshNativeT3(chat);
     if (t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();
   }, T3_REFRESH_MS);
   t3Load();
@@ -69833,15 +69859,21 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     const runningItems = collectRunningItems();
-    const runningIds = new Set(runningItems.flatMap(it => [it.id, it.thread_id]));
+    const runningById = new Map(runningItems.flatMap(it => [[it.id, it], [it.thread_id, it]]));
     const t3RunningList = typeof t3RunningThreads === "function" ? t3RunningThreads() : [];
     for (const thread of t3RunningList) {
-      if (!thread.id || runningIds.has(thread.id)) continue;
-      runningIds.add(thread.id);
-      runningItems.push({
+      if (!thread.id) continue;
+      const existingRun = runningById.get(thread.id);
+      if (existingRun) {
+        existingRun._t3Thread = thread;
+        continue;
+      }
+      const row = {
         id: thread.id, title: thread.title, model: thread.model, source: "T3",
         snippet: thread.preview || thread.status, _t3Thread: thread
-      });
+      };
+      runningById.set(thread.id, row);
+      runningItems.push(row);
     }
     const orchItems = collectOrchestratorOutputItems().concat(t3Outputs());
     if (!runningItems.length && !orchItems.length) {
@@ -69850,7 +69882,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     const sig = JSON.stringify([
-      runningItems.map((it) => [it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
+      runningItems.map((it) => [it._t3Thread?.id, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
       orchItems.map((it) => [it.id || "", it.title || "", it.status || "", it.meta || "", it.text || ""])
     ]);
     if (existing && sig === lastMainFeedSig) {
@@ -69891,7 +69923,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         row.append(dot, titleSpan, metaSpan, snipSpan);
         row.addEventListener("click", () => {
           if (it._t3Thread) {
-            t3Open(it._t3Thread);
+            loadThread("t3:" + it._t3Thread.id, null, it._t3Thread);
           } else if (it._isDelegate && typeof window.__fwOpenSubagentInspector === "function") {
             window.__fwOpenSubagentInspector(it.id || null);
           } else if (it.thread_id || it.id) {
@@ -69996,7 +70028,60 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     renderMainConsoleLiveFeed();
   }
 
-  async function loadThread(tid, bubbleReplies) {
+  let nativeT3 = null;
+  function currentT3() {
+    return nativeT3 && activeThreadId === nativeT3.tid ? nativeT3 : null;
+  }
+
+  async function refreshNativeT3(chat) {
+    if (chat.loading) return;
+    chat.loading = true;
+    try {
+      const data = await t3Request(chat.path);
+      if (currentT3() !== chat) return;
+      if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
+      const snapshot = JSON.stringify(data.messages);
+      if (srcTagEl) srcTagEl.textContent = "T3";
+      if (chat.snapshot === snapshot) return;
+      const stream = isDockedOrch && orchStream ? orchStream : streamEl;
+      const top = stream.scrollTop;
+      const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
+      const messages = data.messages.map(m => ({
+        ...m, model: chat.thread.model || "T3",
+        content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "")
+      }));
+      renderConversation(chat.tid, chat.thread, messages, []);
+      if (!follow) stream.scrollTop = top;
+      chat.snapshot = snapshot;
+    } catch {
+      if (currentT3() !== chat) return;
+      if (!chat.snapshot) (isDockedOrch && orchStream ? orchStream : streamEl).textContent = "T3 conversation unavailable. Retrying…";
+      else if (srcTagEl) srcTagEl.textContent = "T3 · Refresh failed";
+    } finally { chat.loading = false; }
+  }
+
+  window.__fwCurrentT3 = currentT3;
+  window.__fwReplyT3 = async (chat, message) => {
+    if (currentT3() !== chat || chat.sending || !message) return false;
+    if (!chat.snapshot) {
+      window.alert("Wait for the T3 conversation to load before replying.");
+      return false;
+    }
+    chat.sending = true;
+    try {
+      await t3Request(chat.path + "/send", { message });
+      if (currentT3() === chat) {
+        if (srcTagEl) srcTagEl.textContent = "T3 · Sent";
+        refreshNativeT3(chat);
+      }
+      return true;
+    } catch {
+      if (currentT3() === chat) window.alert("Delivery unconfirmed. Check T3 before retrying.");
+      return false;
+    } finally { chat.sending = false; }
+  };
+
+  async function loadThread(tid, bubbleReplies, t3Thread) {
     if (!tid) return;
     // Live prompts may only exist in the original WebView. Use its bounded preview if the server has no transcript.
     if (Array.isArray(bubbleReplies) && bubbleReplies.length && !localThreadsCache.has(tid)) {
@@ -70010,6 +70095,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (tid !== MAIN_CONSOLE_ID && (prevTid === MAIN_CONSOLE_ID || !prevTid)) {
       saveMainConsoleSnapshot();
     }
+    nativeT3 = null;
     activeThreadId = tid;
     window.__fwActiveChatThreadId = tid;
     window.chatContext?.select(allThreads.find(t => String(t.thread_id || t.id) === tid));
@@ -70035,6 +70121,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    if (t3Thread) {
+      const title = t3Thread.title || t3Thread.id;
+      nativeT3 = { tid, thread: { title, source: "T3", model: t3Thread.model },
+        path: T3_THREADS + "/" + encodeURIComponent(t3Thread.id) };
+      if (titleEl) titleEl.textContent = title;
+      if (orchTitleEl) orchTitleEl.textContent = title;
+      if (srcTagEl) srcTagEl.textContent = "T3";
+      tsDirect.textContent = "Loading T3 conversation…";
+      return refreshNativeT3(nativeT3);
+    }
     if (String(tid).startsWith("adhoc_")) {
       try {
         const aResp = await fetch("/api/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store" });
@@ -70095,6 +70191,80 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       const msgs = serverMsgs.length > 0 ? serverMsgs : cachedMsgs;
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
+      renderConversation(tid, thread, msgs, delegates);
+    } catch (e) {
+      if (activeThreadId !== tid) return;
+      if (tid === MAIN_CONSOLE_ID) { restoreMainConsoleView(); return; }
+      const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+      if (localThreadsCache.has(String(tid))) {
+        const localThr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === String(tid));
+        const localMsgs = localThreadsCache.get(String(tid)) || [];
+        if (titleEl) titleEl.textContent = (localThr && localThr.title) || tid;
+        if (orchTitleEl) orchTitleEl.textContent = (localThr && localThr.title) || MAIN_CONSOLE_TITLE;
+        if (srcTagEl) srcTagEl.textContent = "Native";
+        if (ts) {
+          ts.innerHTML = "";
+          localMsgs.forEach((m) => {
+            const kind = m.role === "user" ? "user" : "assistant";
+            const row = document.createElement("article");
+            row.className = "orch-entry";
+            row.dataset.kind = kind;
+            const heading = document.createElement("strong");
+            heading.textContent = kind === "user" ? "You" : (m.model || "Fleet Watch");
+            const body = document.createElement("div");
+            body.className = "fw-md";
+            if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, m.content);
+            else body.textContent = m.content;
+            row.dataset.replyThread = tid;
+            row.dataset.replyId = m.id ?? m.message_id ?? "";
+            row.dataset.rawMessage = m.content;
+            row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
+            const localRag = kind === "assistant" && m.rag_trace && typeof window.fwCreateRagTraceCard === "function"
+              ? window.fwCreateRagTraceCard(m.rag_trace)
+              : null;
+            if (localRag) row.append(heading, localRag, body);
+            else row.append(heading, body);
+            ts.appendChild(row);
+          });
+          ts.scrollTop = ts.scrollHeight;
+        }
+        return;
+      }
+      const subMatch = typeof findSubagentById === "function" ? findSubagentById(tid) : null;
+      if (subMatch && renderSubagentThreadFallback(subMatch, ts)) return;
+      const schedMatch = (allSchedules || []).find((s) => s && (String(s.thread_id || "") === String(tid) || String(s.output_thread_id || "") === String(tid) || String(s.target_thread_id || "") === String(tid) || String(s.id || "") === String(tid)));
+      if (schedMatch) {
+        openScheduleAsThread(String(schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid), "");
+        return;
+      }
+      const knownThr = (allThreads || []).concat(archivedThreads || []).find((t) => t && String(t.thread_id || t.id || "") === String(tid));
+      if (knownThr && ts) {
+        const kTitle = String(knownThr.title || knownThr.name || tid);
+        if (titleEl) titleEl.textContent = kTitle;
+        if (orchTitleEl) orchTitleEl.textContent = kTitle;
+        if (srcTagEl) srcTagEl.textContent = formatThreadSource(knownThr);
+        ts.innerHTML = "";
+        if (knownThr.snippet || knownThr.preview) {
+          const row = document.createElement("article");
+          row.className = "orch-entry";
+          row.dataset.kind = "assistant";
+          const h = document.createElement("strong");
+          h.textContent = kTitle;
+          const b = document.createElement("div");
+          b.className = "fw-md";
+          b.textContent = String(knownThr.snippet || knownThr.preview);
+          row.append(h, b);
+          ts.appendChild(row);
+        } else {
+          ts.innerHTML = '<div class="fw-gemini-empty"><div class="fw-gemini-sub">' + esc(kTitle) + '</div><div class="live-empty-note">Ready for your next message.</div></div>';
+        }
+        return;
+      }
+      if (ts) ts.innerHTML = '<div class="live-empty-note">Could not load thread: ' + esc(e && e.message ? e.message : e) + '</div>';
+    }
+  }
+
+  function renderConversation(tid, thread, msgs, delegates) {
       const loadedIsMain = isMainConsoleThread({ id: tid, role: thread.role });
       if (titleEl) titleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || tid);
       if (orchTitleEl) orchTitleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || MAIN_CONSOLE_TITLE);
@@ -70195,76 +70365,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
       streamEl.querySelectorAll("[data-open-inspector]").forEach((c) => c.addEventListener("click", openInspector));
       streamEl.scrollTop = streamEl.scrollHeight;
-    } catch (e) {
-      if (activeThreadId !== tid) return;
-      if (tid === MAIN_CONSOLE_ID) { restoreMainConsoleView(); return; }
-      const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
-      if (localThreadsCache.has(String(tid))) {
-        const localThr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === String(tid));
-        const localMsgs = localThreadsCache.get(String(tid)) || [];
-        if (titleEl) titleEl.textContent = (localThr && localThr.title) || tid;
-        if (orchTitleEl) orchTitleEl.textContent = (localThr && localThr.title) || MAIN_CONSOLE_TITLE;
-        if (srcTagEl) srcTagEl.textContent = "Native";
-        if (ts) {
-          ts.innerHTML = "";
-          localMsgs.forEach((m) => {
-            const kind = m.role === "user" ? "user" : "assistant";
-            const row = document.createElement("article");
-            row.className = "orch-entry";
-            row.dataset.kind = kind;
-            const heading = document.createElement("strong");
-            heading.textContent = kind === "user" ? "You" : (m.model || "Fleet Watch");
-            const body = document.createElement("div");
-            body.className = "fw-md";
-            if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, m.content);
-            else body.textContent = m.content;
-            row.dataset.replyThread = tid;
-            row.dataset.replyId = m.id ?? m.message_id ?? "";
-            row.dataset.rawMessage = m.content;
-            row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
-            const localRag = kind === "assistant" && m.rag_trace && typeof window.fwCreateRagTraceCard === "function"
-              ? window.fwCreateRagTraceCard(m.rag_trace)
-              : null;
-            if (localRag) row.append(heading, localRag, body);
-            else row.append(heading, body);
-            ts.appendChild(row);
-          });
-          ts.scrollTop = ts.scrollHeight;
-        }
-        return;
-      }
-      const subMatch = typeof findSubagentById === "function" ? findSubagentById(tid) : null;
-      if (subMatch && renderSubagentThreadFallback(subMatch, ts)) return;
-      const schedMatch = (allSchedules || []).find((s) => s && (String(s.thread_id || "") === String(tid) || String(s.output_thread_id || "") === String(tid) || String(s.target_thread_id || "") === String(tid) || String(s.id || "") === String(tid)));
-      if (schedMatch) {
-        openScheduleAsThread(String(schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid), "");
-        return;
-      }
-      const knownThr = (allThreads || []).concat(archivedThreads || []).find((t) => t && String(t.thread_id || t.id || "") === String(tid));
-      if (knownThr && ts) {
-        const kTitle = String(knownThr.title || knownThr.name || tid);
-        if (titleEl) titleEl.textContent = kTitle;
-        if (orchTitleEl) orchTitleEl.textContent = kTitle;
-        if (srcTagEl) srcTagEl.textContent = formatThreadSource(knownThr);
-        ts.innerHTML = "";
-        if (knownThr.snippet || knownThr.preview) {
-          const row = document.createElement("article");
-          row.className = "orch-entry";
-          row.dataset.kind = "assistant";
-          const h = document.createElement("strong");
-          h.textContent = kTitle;
-          const b = document.createElement("div");
-          b.className = "fw-md";
-          b.textContent = String(knownThr.snippet || knownThr.preview);
-          row.append(h, b);
-          ts.appendChild(row);
-        } else {
-          ts.innerHTML = '<div class="fw-gemini-empty"><div class="fw-gemini-sub">' + esc(kTitle) + '</div><div class="live-empty-note">Ready for your next message.</div></div>';
-        }
-        return;
-      }
-      if (ts) ts.innerHTML = '<div class="live-empty-note">Could not load thread: ' + esc(e && e.message ? e.message : e) + '</div>';
-    }
   }
 
   window.__fwLoadChatThread = loadThread;

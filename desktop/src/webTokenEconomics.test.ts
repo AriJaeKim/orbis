@@ -74,6 +74,8 @@ it("keeps measured zero distinct from unknown and retries unavailable telemetry"
   }));
   init(async () => ({ [key]: true }));
   await vi.waitFor(() => expect(document.body.textContent).toContain("Telemetry unavailable"));
+  expect(document.getElementById("tokEconStatus")!.textContent).toContain("no readable summary");
+  expect(values()).toEqual([]);
   refresh().click();
   await vi.waitFor(() => expect(values()).toEqual(["—", "0", "—", "—", "—", "—", "—"]));
 });
