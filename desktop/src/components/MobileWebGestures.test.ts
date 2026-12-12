@@ -37,7 +37,9 @@ function setup(...ids: string[]) {
   for (const id of ids) doc.body.append(page.getElementById(id)!.cloneNode(true));
   const byId = (id: string) => doc.getElementById(id)!;
   const run = (script: string, fetch = vi.fn()) =>
-    new Function("document", "window", "$", "fetch", script)(doc, win, byId, fetch);
+    new Function("document", "window", "$", "fetch", "fwVisibleInterval", "fwStopInterval", script)(
+      doc, win, byId, fetch, vi.fn(), vi.fn(),
+    );
   run(section("(function installPullToRefresh()", "  let projects = loadProjects()"));
   return { doc, win, byId, run };
 }
