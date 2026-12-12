@@ -1,0 +1,153 @@
+﻿// @vitest-environment jsdom
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+
+let html: string;
+beforeAll(async () => {
+  const fsMod = "node:fs";
+  const fs = await import(/* @vite-ignore */ fsMod);
+  html = fs.readFileSync("../web/index.html", "utf8").replace(/\r\n/g, "\n");
+});
+afterEach(() => document.body.replaceChildren());
+
+function section(start: string, end: string) {
+  const i = html.indexOf(start);
+  const j = html.indexOf(end, i);
+  if (i < 0 || j < 0) throw new Error(start);
+  return html.slice(i, j);
+}
+
+function setup(width: number, overview: boolean) {
+  document.body.innerHTML = `
+    <textarea id="composerTextarea"></textarea><button id="composerSendBtn"></button>
+    <div id="composerOutput"><div id="composerOutputBody"></div></div>
+    <div id="composerOutputMeta"></div><input id="composerEnv">
+    <aside id="sidebar" class="is-open"></aside><section id="tab-overview" class="tab-panel">
+    <section id="orchPage" class="is-docked-main">
+      <h2 id="orchPageTitle"></h2><div id="orchStream"></div>
+      <form id="orchCompose"><textarea id="orchDraft"></textarea></form>
+    </section>`;
+  const $ = (id: string) => document.getElementById(id)!;
+  const page = $("orchPage");
+  const panel = $("tab-overview");
+  panel.classList.toggle("is-active", !overview);
+  const stream = $("orchStream");
+  const measure = vi.fn(() => 800);
+  Object.defineProperty(stream, "scrollHeight", { get: measure });
+  const append = vi.spyOn(stream, "append");
+  const frames: FrameRequestCallback[] = [];
+  const win = Object.assign(new EventTarget(), {
+    requestAnimationFrame: (cb: FrameRequestCallback) => frames.push(cb), innerWidth: width, __fwActiveChatThreadId: overview ? "main" : "existing",
+    __fwCloseLeftDrawer: () => $("sidebar").classList.remove("is-open"),
+    fwReplySettings: { projectFor: vi.fn(), notify: vi.fn() },
+    __fwRecordLocalThreadMessage: vi.fn(),
+  });
+  const requests: { url: string; body: Record<string, string>; resolve: (data: object) => void; reject: (e: Error) => void }[] = [];
+  const fetch = (url: string, init: RequestInit) => new Promise((resolve, reject) => {
+    requests.push({ url, body: JSON.parse(String(init.body)), reject,
+      resolve: data => resolve({ ok: true, json: async () => data }) });
+  });
+  // Execute both production event handlers, navigation, stream renderer and requests.
+  new Function("window", "$", "fetch", [
+    `const pageEl = $("orchPage"), stream = $("orchStream"), orchStream = stream, chip = {};
+    const inline = $("composerTextarea"), draft = $("orchDraft"), form = $("orchCompose");
+    const demo = false, demoRunning = false, isDockedOrch = true, MAIN_CONSOLE_ID = "main";
+    const orchTitleEl = $("orchPageTitle"), titleEl = null, srcTagEl = null;
+    let activeThreadId = window.__fwActiveChatThreadId, allThreads = [], activePromptAbort;
+    let activeLivePromptId, latestWorkSnapshot, chatPromptId, liveRunning, hasNew;
+    const state = { attachments: [] }, apiProfiles = new Map(), localThreadsCache = new Map();
+    const ORCH_PAGE = { streamLimit: 100, bottomGap: 20 }, isOrchVisible = () => pageEl.parentElement.classList.contains("is-active");
+    const noop = () => {}, renderOptions = noop, refreshOrchLiveStatus = noop, updateGoalClarity = noop;
+    const showToast = noop, openPromptConsoleForSubmission = noop, getAskClarify = noop;
+    const getDelegationSummary = noop, resolveComposerSelection = () => ({ provider: "Auto" });
+    const setStatus = noop, setOrchSendRunning = noop, createReplyActivityDetails = noop;
+    const withMainConsole = rows => rows, renderThreadList = noop, renderSideChatsBar = noop;
+    const sidebar = $("sidebar"), backdrop = null, orbitEngine = null, liveData = null;
+    const invalidateLiveRenderFingerprints = noop, saveLivePrefs = noop;`,
+    section("window.switchTab = switchTab;", "function updateOrbitLauncherSummary("),
+    section("function setDrawerOpen(open) {", "if (toggleBtn) toggleBtn.addEventListener"),
+    section("function afterSendPaint(work) {", "function setStatus(label, tone"),
+    section("function openPage(sending = false) {", "function closePage()"),
+    section("function isAdhocRoutingActive()", "const STEER_STATE_WAITING"),
+    section('form.addEventListener("submit", async (event) => {\n      event.preventDefault();\n      let message', 'clarify.addEventListener'),
+    section("async function ensureConversationThread(", "window.__fwEnsureConversationThread = ensureConversationThread;"),
+    "window.__fwEnsureConversationThread = ensureConversationThread;",
+    section("async function submitComposer(", "const onboardingDraft ="),
+    section('$("composerSendBtn").addEventListener("click"', '$("composerTextarea").addEventListener("input"'),
+  ].join("\n"))(win, $, fetch);
+  const input = $(overview ? "composerTextarea" : "orchDraft") as HTMLTextAreaElement;
+  input.value = "hello";
+  const start = performance.now();
+  if (overview) $("composerSendBtn").click();
+  else $("orchCompose").dispatchEvent(new Event("submit", { cancelable: true }));
+  return { input, page, stream, win, requests, measure, append, elapsed: performance.now() - start };
+}
+
+for (const width of [390, 1280]) {
+  for (const overview of [true, false]) {
+    for (const retry of [false, true]) {
+      it(`${width}px ${overview ? "Overview" : "Full Chat"} sends immediately, retry=${retry}`, async () => {
+        const { input, page, stream, win, requests } = setup(width, overview);
+        expect(page.parentElement?.classList.contains("is-active")).toBe(true);
+        expect(document.querySelector("#sidebar.is-open") !== null).toBe(width >= 1024);
+        expect(input.value).toBe("");
+        const row = stream.querySelector('[data-kind="user"]')!;
+        expect(row.querySelector(".fw-md")?.textContent).toBe("hello");
+        expect(row.textContent).toContain("Working");
+        expect(stream.scrollTop).toBe(800);
+        input.value = "next draft";
+        if (overview) {
+          expect(requests[0].url).toBe("/v1/threads");
+          requests[0].resolve({ thread: { id: "new" } });
+        }
+        await vi.waitFor(() => expect(requests.at(-1)?.url).toBe("/api/prompt"));
+        const first = requests.at(-1)!;
+        expect(first.body.thread_id).toBe(overview ? "new" : "existing");
+        expect(first.body.prompt).toBe("hello");
+        if (retry) {
+          first.reject(new Error("unavailable"));
+          await vi.waitFor(() => expect(row.textContent).toContain("Send failed"));
+          row.querySelector<HTMLButtonElement>(".orch-send-state button")!.click();
+          expect(row.textContent).toContain("Working");
+          await vi.waitFor(() => expect(requests.at(-1)).not.toBe(first));
+          expect(requests.at(-1)?.body.prompt_id).toBe(first.body.prompt_id);
+        }
+        requests.at(-1)!.resolve({ ok: true, reply: "done", message_id: "reply" });
+        await vi.waitFor(() => expect(row.textContent).toContain("Sent"));
+        expect(stream.querySelectorAll('[data-kind="user"]')).toHaveLength(1);
+        expect(stream.querySelector('[data-kind="user"]')).toBe(row);
+        expect(stream.querySelector('[data-kind="assistant"] .fw-md')?.textContent).toBe("done");
+        expect(win.__fwRecordLocalThreadMessage).toHaveBeenCalledTimes(2);
+        expect(input.value).toBe("next draft");
+      });
+    }
+  }
+}
+
+it("retries thread creation without losing the prompt or sending to the console", async () => {
+  const { stream, requests } = setup(390, true);
+  const row = stream.querySelector('[data-kind="user"]')!;
+  requests[0].reject(new Error("unavailable"));
+  await vi.waitFor(() => expect(row.textContent).toContain("Could not create thread"));
+  row.querySelector<HTMLButtonElement>(".orch-send-state button")!.click();
+  expect(requests[1].url).toBe("/v1/threads");
+  requests[1].resolve({ thread_id: "recovered" });
+  await vi.waitFor(() => expect(requests[2]?.body.thread_id).toBe("recovered"));
+  requests[2].resolve({ ok: true, reply: "done" });
+  await vi.waitFor(() => expect(row.textContent).toContain("Sent"));
+  expect(stream.querySelectorAll('[data-kind="user"]')).toHaveLength(1);
+});
+
+for (const overview of [true, false]) {
+  it(`commits one row before network completion in ${overview ? "Overview" : "Full Chat"}`, () => {
+    const samples = Array.from({ length: 15 }, () => setup(390, overview));
+    const times = samples.map(s => s.elapsed).sort((a, b) => a - b);
+    console.info("Synchronous send median (ms)", times[7], "scroll measurements", samples[0].measure.mock.calls.length);
+    expect(times[7]).toBeLessThan(16);
+    for (const { append, measure, requests } of samples) {
+      expect(append).toHaveBeenCalledTimes(1);
+      expect(measure).toHaveBeenCalledTimes(1);
+      expect(requests.map(r => r.url)).toEqual(overview ? ["/v1/threads"] : []);
+    }
+  });
+}
+
