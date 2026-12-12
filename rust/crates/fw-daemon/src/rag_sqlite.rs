@@ -12,7 +12,7 @@
 
 use crate::{
     live_routes::{MAX_RAG_CONTENT_FILES, RagSqliteProbeRunner, RagSqliteStats, RawRagProbeHit},
-    storage::regular_exists_no_follow,
+    storage::{is_reparse_or_symlink, regular_exists_no_follow},
 };
 use fw_core::secrets::redact_string;
 use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
@@ -201,6 +201,25 @@ pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
         }
     }
     true
+}
+
+/// Byte length of a regular file read with `symlink_metadata`. `None` when the file is missing,
+/// unreadable, not a regular file, or a symlink/reparse point (never followed). Unknown is never
+/// reported as `0`.
+pub(crate) fn regular_file_bytes_no_follow(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && !is_reparse_or_symlink(&meta)).then_some(meta.len())
+}
+
+/// `(db_bytes, wal_bytes)` for a SQLite index: the main file and its `-wal` sidecar, each
+/// independently `None` when unavailable.
+pub(crate) fn sqlite_db_and_wal_bytes(db_path: &Path) -> (Option<u64>, Option<u64>) {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    (
+        regular_file_bytes_no_follow(db_path),
+        regular_file_bytes_no_follow(Path::new(&wal_os)),
+    )
 }
 
 pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Connection> {
