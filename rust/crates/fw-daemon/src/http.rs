@@ -1086,8 +1086,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
         AUTO_CLASSIFY_PATH | LEGACY_AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
         ADHOC_THREADS_PATH | LEGACY_ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
-        CUSTOM_SCRIPTS_PATH => Some(Resource::CustomScripts),
-        CUSTOM_SCRIPTS_CONFIG_PATH => Some(Resource::CustomScriptsConfig),
+        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" => Some(Resource::CustomScripts),
+        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
         PROVIDER_CAPABILITIES_PATH | LEGACY_PROVIDER_CAPABILITIES_PATH => {
             Some(Resource::ProviderCapabilities)
         }
@@ -1304,7 +1304,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
-            if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX) {
+            if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX)
+                .or_else(|| path.strip_prefix("/v1/custom-scripts/")) {
                 if let Some(id) = rest.strip_suffix(CUSTOM_SCRIPTS_RUN_SUFFIX) {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::CustomScriptRun(id));
@@ -15267,7 +15268,7 @@ mod tests {
     #[test]
     fn wake_router_loopback_accepts_poll_and_serves_persisted_event() {
         let dir = crate::storage::tests::temp_root("fw-wake-http");
-        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 · READY — fixture\n\n@review\n").unwrap();
+        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 Â· READY â€” fixture\n\n@review\n").unwrap();
         let config = crate::wake_router::WakeConfig::from_config(&json!({"daemon_wake_router": {
             "enabled": true, "channels": {"team": "channel.md"}, "subscribers": {"review": {}}
         }}), &dir).unwrap();

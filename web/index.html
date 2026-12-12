@@ -18755,6 +18755,38 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <div id="packStatus" class="setting-desc" role="status"></div>
             </section>
+            <section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
+              <div class="setting-group-label">Hook Timers &amp; Custom Scripts</div>
+              <div class="setting-desc">Connect with the private daemon bearer above, then refresh. Only run trusted files. Arguments and settings are stored in plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
+              <div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
+              <div id="scriptRows"></div>
+              <div id="timerRows"></div>
+              <form id="automationEdit" hidden>
+                <div style="display:grid;gap:8px">
+                  <strong id="automationTitle"></strong>
+                  <label>Name <input name="title" required></label>
+                  <label>Description <input name="description"></label>
+                  <label>Executable or script path <input name="path" required></label>
+                  <label>Arguments (JSON array) <input name="args" required value="[]"></label>
+                  <label>Working directory <input name="directory"></label>
+                  <label>Timeout (ms) <input name="timeout" type="number" min="1" placeholder="Daemon default"></label>
+                  <fieldset id="scriptOptions">
+                    <label>Run with <select name="invocation"><option>direct</option><option>python</option><option>node</option><option>deno</option><option>ruby</option></select></label>
+                    <label>Permission <select name="policy"><option value="confirm">Confirm each run within allowlist</option><option value="allowlist">Allowlisted directories</option><option value="unrestricted">Unrestricted directories</option></select></label>
+                    <label><input name="enabled" type="checkbox" checked> Enabled</label>
+                  </fieldset>
+                  <fieldset id="timerOptions">
+                    <label>Schedule <select name="kind"><option value="interval">Every (seconds)</option><option value="once">Once after (seconds)</option><option value="cron">Cron (UTC)</option></select></label>
+                    <label>Seconds or five-field cron <input name="schedule" required></label>
+                    <label>Maximum runs <input name="limit" type="number" min="1" placeholder="Unlimited"></label>
+                    <label>Status <select name="lifecycle"><option>paused</option><option>active</option></select></label>
+                  </fieldset>
+                  <div><button class="mini-btn is-accent" type="submit">Save</button>
+                  <button class="mini-btn" type="button" id="automationCancel">Cancel</button></div>
+                </div>
+              </form>
+              <pre id="automationOutput" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre>
+            </section>
             <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
             <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Custom providers"></div>
             <form class="custom-prov-form" id="settingsAddCustomProviderForm" novalidate>
@@ -22001,6 +22033,157 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     };
   }
+  function setupAutomation() {
+    const panel = $("automationPanel"), form = $("automationEdit"), f = form.elements;
+    const output = $("automationOutput");
+    const scripts = "/v1/custom-scripts", timers = "/v1/hook-timers";
+    let editing;
+    const show = data => { output.textContent = JSON.stringify(data, null, 2); };
+    async function request(path, method = "GET", body) {
+      const response = await fetch(path, {
+        method, headers: harnessHeaders(), cache: "no-store", redirect: "error",
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+      const text = await response.text();
+      if (!response.ok) throw new Error(path + " (" + response.status + ") " + text);
+      return text ? JSON.parse(text) : {};
+    }
+    async function perform(action) {
+      panel.inert = true;
+      output.textContent = "Working...";
+      try { await action(); }
+      catch (error) { output.textContent = error.message; }
+      finally { panel.inert = false; }
+    }
+    function button(parent, label, action) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "mini-btn";
+      b.textContent = label;
+      b.onclick = () => perform(action);
+      parent.append(b);
+    }
+    function edit(base, row = {}) {
+      const timer = base === timers;
+      editing = {base, row};
+      form.reset();
+      $("automationTitle").textContent = (row.id ? "Edit " : "New ") + (timer ? "timer" : "script");
+      $("scriptOptions").hidden = $("scriptOptions").disabled = timer;
+      $("timerOptions").hidden = $("timerOptions").disabled = !timer;
+      const perms = row.permissions || {};
+      f.title.value = row.name || "";
+      f.description.value = row.description || "";
+      f.path.value = row.command || row.path || "";
+      f.args.value = JSON.stringify(row.args || row.default_args || []);
+      f.directory.value = (timer ? row : perms).working_dir || "";
+      f.timeout.required = !!row.id;
+      f.timeout.value = (timer ? row : perms).timeout_ms || "";
+      f.invocation.value = row.invocation || "direct";
+      f.policy.value = perms.policy || "confirm";
+      f.enabled.checked = perms.enabled !== false;
+      const cadence = row.cadence || {};
+      f.kind.value = cadence.kind || "interval";
+      f.schedule.value = cadence.interval_secs ?? cadence.delay_secs ?? cadence.expression ?? "";
+      f.limit.value = row.max_runs || "";
+      f.lifecycle.value = row.status === "active" ? "active" : "paused";
+      form.hidden = false;
+      show(row);
+      f.title.focus();
+    }
+    function render(base, data) {
+      const timer = base === timers;
+      const parent = $(timer ? "timerRows" : "scriptRows");
+      parent.replaceChildren();
+      button(parent, timer ? "+ Timer" : "+ Script", () => edit(base));
+      if (!timer) {
+        const dirs = document.createElement("div");
+        dirs.textContent = "Allowed directories: " + data.allowed_dirs.join(", ");
+        parent.append(dirs);
+        button(parent, "Edit directories", async () => {
+          const value = prompt("Allowed directories (JSON array)", JSON.stringify(data.allowed_dirs));
+          if (value === null) { output.textContent = "Cancelled"; return; }
+          show(await request(base + "/config", "PUT", {allowed_dirs: JSON.parse(value)}));
+          await load(base);
+        });
+      }
+      for (const row of timer ? data.hook_timers : data.scripts) {
+        const path = base + "/" + encodeURIComponent(row.id);
+        const line = document.createElement("div");
+        line.className = "setting-row";
+        line.textContent = row.name + " / " + (timer
+          ? row.status + " / " + (row.last_status || "No runs")
+          : row.permissions.enabled ? row.permissions.policy : "disabled");
+        button(line, "Edit", () => edit(base, row));
+        button(line, "Run", async () => {
+          const body = {};
+          if (!timer && row.permissions.policy === "confirm") {
+            if (!confirm("Run this script?\n" + JSON.stringify(row, null, 2))) {
+              output.textContent = "Cancelled";
+              return;
+            }
+            body.confirmed_revision = row.updated_at_ms;
+          }
+          const response = await request(path + "/run", "POST", body);
+          show(timer ? {message:"Queued. Open Logs to check completion.", response} : response.result);
+        });
+        if (timer) button(line, "Logs", async () => show(await request(path + "/logs")));
+        button(line, "Delete", async () => {
+          if (!confirm("Delete " + row.name + "?")) { output.textContent = "Cancelled"; return; }
+          await request(path, "DELETE");
+          if (editing?.base === base && editing.row.id === row.id) form.hidden = true;
+          output.textContent = "Deleted " + row.name;
+          await load(base);
+        });
+        parent.append(line);
+      }
+    }
+    async function load(base) {
+      const parent = $(base === timers ? "timerRows" : "scriptRows");
+      try { render(base, await request(base)); }
+      catch (error) {
+        parent.textContent = error.message + (base === timers
+          ? " Timers require daemon_hook_timers.enabled in config.json and a daemon restart." : "");
+      }
+    }
+    $("automationRefresh").onclick = () => perform(async () => {
+      form.hidden = true;
+      if (!harnessBearer) throw new Error("Connect with the private daemon bearer above.");
+      await Promise.all([load(scripts), load(timers)]);
+      output.textContent = "";
+    });
+    $("automationCancel").onclick = () => { form.hidden = true; };
+    form.onsubmit = event => {
+      event.preventDefault();
+      return perform(async () => {
+        const {base, row} = editing, timer = base === timers;
+        const args = JSON.parse(f.args.value);
+        if (!Array.isArray(args) || args.some(arg => typeof arg !== "string")) {
+          throw new Error("Arguments must be a JSON array of strings.");
+        }
+        const value = {name:f.title.value, description:f.description.value};
+        const directory = f.directory.value.trim();
+        if (timer) {
+          const kind = f.kind.value, input = f.schedule.value.trim();
+          const cadence = kind === "cron" ? {kind, expression:input}
+            : {kind, [kind === "once" ? "delay_secs" : "interval_secs"]: Number(input)};
+          Object.assign(value, {command:f.path.value, args, cadence, status:f.lifecycle.value,
+            working_dir:directory || (row.id ? "" : undefined),
+            max_runs:f.limit.value ? Number(f.limit.value) : (row.id ? 0 : undefined)});
+        } else {
+          const permissions = {...row.permissions, policy:f.policy.value, enabled:f.enabled.checked,
+            working_dir:directory || null};
+          Object.assign(value, {path:f.path.value, invocation:f.invocation.value, default_args:args, permissions});
+        }
+        const settings = timer ? value : value.permissions;
+        if (f.timeout.value) settings.timeout_ms = Number(f.timeout.value);
+        else delete settings.timeout_ms;
+        const path = row.id ? base + "/" + encodeURIComponent(row.id) : base;
+        show(await request(path, row.id ? (timer ? "PATCH" : "PUT") : "POST", value));
+        form.hidden = true;
+        await load(base);
+      });
+    };
+  }
 
   function setupHarnesses() {
     const form = $("harnessForm");
@@ -23352,6 +23535,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
      ────────────────────────────────────────────────────────── */
   const $ = (id) => document.getElementById(id);
   setupPolymathPacks();
+  setupAutomation();
   setupHarnesses();
   let toastTimer = null;
 
