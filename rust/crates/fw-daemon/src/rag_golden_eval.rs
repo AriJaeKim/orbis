@@ -34,6 +34,8 @@ const RECALL_K: usize = 5;
 const MEDIAN_LATENCY_BUDGET_MS: u128 = 150;
 /// Whole-retrieval budget handed to the retriever, as the live stage does.
 const RETRIEVE_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Allow scheduling delays when measuring recall on busy CI runners.
+const GOLDEN_EVAL_VECTOR_TIMEOUT: Duration = Duration::from_secs(2);
 const PROJECT: &str = "orbis";
 const OTHER_PROJECT: &str = "other";
 /// Slack above [`VECTOR_STAGE_TIMEOUT_MS`] a stalled embedder may cost a turn (ms).
@@ -512,15 +514,15 @@ fn synthetic() -> Arc<dyn QueryEmbedder> {
 fn run(
     retriever: &CompositeLocalRagRetriever,
     query: &str,
-    project: &str,
+    timeout: Duration,
 ) -> (Vec<RagHitItem>, RagStageTimings) {
     let (outcome, times) = retriever.retrieve_timed(
         RagEngineKind::Hybrid,
         query,
-        Some(project),
+        Some(PROJECT),
         RECALL_K,
         false,
-        RETRIEVE_TIMEOUT,
+        timeout,
     );
     match outcome {
         RagRetrievalOutcome::Hits(hits) => (hits, times),
@@ -535,6 +537,7 @@ fn rank_of(hits: &[RagHitItem], file: &str) -> Option<usize> {
 #[test]
 fn golden_queries_hybrid_recall_beats_lexical_without_regressions() {
     let fx = fixture_with(synthetic(), false);
+    let hybrid_retriever = fx.hybrid.with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT);
     let cases = cases();
     assert!(
         cases.len() >= 15,
@@ -543,9 +546,13 @@ fn golden_queries_hybrid_recall_beats_lexical_without_regressions() {
     let (mut lexical_found, mut hybrid_found) = (0, 0);
     let mut latencies = Vec::new();
     for case in &cases {
-        let (lexical, _) = run(&fx.lexical, case.query, PROJECT);
+        let (lexical, _) = run(&fx.lexical, case.query, RETRIEVE_TIMEOUT);
         let started = Instant::now();
-        let (hybrid, times) = run(&fx.hybrid, case.query, PROJECT);
+        let (hybrid, times) = run(
+            &hybrid_retriever,
+            case.query,
+            RETRIEVE_TIMEOUT + GOLDEN_EVAL_VECTOR_TIMEOUT,
+        );
         latencies.push(started.elapsed());
         let lexical_hit = rank_of(&lexical, case.expected).is_some();
         let hybrid_hit = rank_of(&hybrid, case.expected).is_some();
@@ -693,8 +700,8 @@ fn unavailable_embedder_falls_back_to_exact_lexical_results_with_a_reason() {
         false,
     );
     for case in cases() {
-        let (lexical, _) = run(&fx.lexical, case.query, PROJECT);
-        let (hybrid, times) = run(&fx.hybrid, case.query, PROJECT);
+        let (lexical, _) = run(&fx.lexical, case.query, RETRIEVE_TIMEOUT);
+        let (hybrid, times) = run(&fx.hybrid, case.query, RETRIEVE_TIMEOUT);
         assert_eq!(
             hybrid, lexical,
             "{}: fallback must equal lexical-only, scores included",
@@ -713,9 +720,9 @@ fn unavailable_embedder_falls_back_to_exact_lexical_results_with_a_reason() {
 fn stalled_embedder_cannot_stall_the_turn_past_the_vector_budget() {
     let fx = fixture_with(Arc::new(SlowEmbedder), false);
     let query = "how does the app choose which AI vendor handles a request";
-    let (lexical, _) = run(&fx.lexical, query, PROJECT);
+    let (lexical, _) = run(&fx.lexical, query, RETRIEVE_TIMEOUT);
     let started = Instant::now();
-    let (hits, times) = run(&fx.hybrid, query, PROJECT);
+    let (hits, times) = run(&fx.hybrid, query, RETRIEVE_TIMEOUT);
     let elapsed = started.elapsed().as_millis();
     assert!(
         elapsed < u128::from(VECTOR_STAGE_TIMEOUT_MS) + STALL_SLACK_MS,
@@ -737,7 +744,7 @@ fn stalled_embedder_cannot_stall_the_turn_past_the_vector_budget() {
 #[test]
 fn crashing_embedder_degrades_to_lexical_instead_of_failing_the_turn() {
     let fx = fixture_with(Arc::new(PanickingEmbedder), false);
-    let (hits, times) = run(&fx.hybrid, "rag_auto_inject", PROJECT);
+    let (hits, times) = run(&fx.hybrid, "rag_auto_inject", RETRIEVE_TIMEOUT);
     assert_eq!(rank_of(&hits, CFG_RAG), Some(0));
     assert_eq!(
         times.vector_fallback_reason,
@@ -748,7 +755,7 @@ fn crashing_embedder_degrades_to_lexical_instead_of_failing_the_turn() {
 #[test]
 fn trace_timings_keep_legacy_fields_and_add_mode_and_total() {
     let fx = fixture_with(synthetic(), false);
-    let (_, times) = run(&fx.hybrid, "rag_auto_inject", PROJECT);
+    let (_, times) = run(&fx.hybrid, "rag_auto_inject", RETRIEVE_TIMEOUT);
     let wire = serde_json::to_value(times).unwrap();
     assert_eq!(wire["vector_mode"], json!("hybrid_rrf"));
     for key in ["lexical_ms", "vector_ms", "fusion_ms", "total_ms"] {

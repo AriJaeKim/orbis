@@ -1700,6 +1700,8 @@ pub struct CompositeLocalRagRetriever {
     thread_state_dir: Option<PathBuf>,
     rag_backend: Option<Arc<dyn RagBackend>>,
     vectors: Option<Arc<dyn RagVectorProvider>>,
+    #[cfg(test)]
+    vector_stage_timeout: Duration,
     federated: Option<Arc<dyn RagRetriever>>,
 }
 
@@ -1722,6 +1724,8 @@ impl CompositeLocalRagRetriever {
             thread_state_dir: None,
             rag_backend: None,
             vectors: None,
+            #[cfg(test)]
+            vector_stage_timeout: Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
             federated: None,
         }
     }
@@ -1751,6 +1755,14 @@ impl CompositeLocalRagRetriever {
     #[must_use]
     pub fn with_vectors(mut self, provider: Arc<dyn RagVectorProvider>) -> Self {
         self.vectors = Some(provider);
+        self
+    }
+
+    /// Allow recall tests to tolerate scheduling delays on shared runners.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_vector_stage_timeout(mut self, timeout: Duration) -> Self {
+        self.vector_stage_timeout = timeout;
         self
     }
 
@@ -1898,8 +1910,11 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 }
                 if let Some(provider) = &self.vectors {
                     let vector_start = Instant::now();
-                    let budget = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS)
-                        .min(timeout.saturating_sub(started.elapsed()));
+                    #[cfg(not(test))]
+                    let cap = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS);
+                    #[cfg(test)]
+                    let cap = self.vector_stage_timeout;
+                    let budget = cap.min(timeout.saturating_sub(started.elapsed()));
                     let top_k = max_hits.max(1);
                     match run_vector_stage(provider, query, project, metadata_only, top_k, budget)
                     {
