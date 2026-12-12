@@ -595,7 +595,8 @@ impl DelegateRunnerConfig {
 /// Windows reparse points, and regular-file / directory checks). Explicit
 /// `index_html_path` always takes top precedence; when `daemon_web_host` is enabled
 /// without an explicit `index_html_path` or `ui_dir`, bundled `web/index.html` is
-/// auto-discovered relative to the skill directory, executable, or workspace root.
+/// auto-discovered beside the installed executable first, then the skill directory,
+/// remaining executable ancestors, or workspace root.
 pub const BUNDLED_WEB_UI_DIR: &str = "web";
 /// Entry HTML filename for the bundled OSS Orbis web UI (`web/index.html`).
 pub const BUNDLED_WEB_UI_INDEX_FILENAME: &str = "index.html";
@@ -604,6 +605,9 @@ pub const BUNDLED_WEB_UI_INDEX_FILENAME: &str = "index.html";
 /// Cargo workspace binaries at `<repo>/rust/target/<profile>/[deps/]fw-daemon`, and nested
 /// Cargo build-dir test binaries at `<repo>/rust/target/<profile>/build/<crate>/<hash>/out/<bin>`).
 const MAX_BUNDLED_WEB_UI_EXE_ANCESTOR_DEPTH: usize = 8;
+/// Leading exe ancestors (`<install>/bin` and `<install>`) treated as the installed layout and
+/// checked before `skill_dir`.
+const BUNDLED_WEB_UI_INSTALL_ADJACENT_DEPTH: usize = 2;
 /// Maximum ancestor directories walked upward from the current working directory when
 /// auto-discovering a bundled `web/index.html` (covers `<repo>`, `<repo>/rust`,
 /// `<repo>/rust/crates`, and `<repo>/rust/crates/<crate>`).
@@ -620,28 +624,39 @@ fn bundled_web_ui_candidate(root: &Path) -> Option<PathBuf> {
     Some(candidate)
 }
 
-/// Auto-discover a bundled `web/index.html` relative to `skill_dir`, `exe_path` ancestors,
-/// or `cwd` ancestors, validating each candidate fail-closed (regular file, no traversal,
-/// no symlink/reparse point).
+/// Auto-discover a bundled `web/index.html`, validating each candidate fail-closed
+/// (regular file, no traversal, no symlink/reparse point). Precedence:
+///
+/// 1. the installed layout beside the executable (`<exe dir>/web` and
+///    `<exe dir>/../web`, i.e. `<install>/bin/fw-daemon` with `<install>/web/index.html`),
+///    so a staging/dev install serves its own UI rather than one in a shared `skill_dir`;
+/// 2. `skill_dir/web/index.html`;
+/// 3. the remaining `exe_path` ancestors (Cargo workspace binaries and test binaries);
+/// 4. `cwd` ancestors.
 pub fn discover_bundled_web_ui_index_from(
     skill_dir: &Path,
     exe_path: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
+    let exe_ancestor_candidate = |skip: usize, take: usize| {
+        exe_path.and_then(|exe| {
+            exe.ancestors()
+                .skip(1 + skip)
+                .take(take)
+                .find_map(bundled_web_ui_candidate)
+        })
+    };
+    if let Some(found) = exe_ancestor_candidate(0, BUNDLED_WEB_UI_INSTALL_ADJACENT_DEPTH) {
+        return Some(found);
+    }
     if let Some(found) = bundled_web_ui_candidate(skill_dir) {
         return Some(found);
     }
-    if let Some(exe) = exe_path {
-        let mut cursor = exe.parent();
-        for _ in 0..MAX_BUNDLED_WEB_UI_EXE_ANCESTOR_DEPTH {
-            let Some(dir) = cursor else {
-                break;
-            };
-            if let Some(found) = bundled_web_ui_candidate(dir) {
-                return Some(found);
-            }
-            cursor = dir.parent();
-        }
+    if let Some(found) = exe_ancestor_candidate(
+        BUNDLED_WEB_UI_INSTALL_ADJACENT_DEPTH,
+        MAX_BUNDLED_WEB_UI_EXE_ANCESTOR_DEPTH - BUNDLED_WEB_UI_INSTALL_ADJACENT_DEPTH,
+    ) {
+        return Some(found);
     }
     if let Some(working_dir) = cwd {
         let mut cursor = Some(working_dir);
@@ -3697,6 +3712,65 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn web_host_prefers_install_adjacent_web_index_over_shared_skill_dir() {
+        let root = temp_root("web-host-install-adjacent-index");
+        let skill = root.join("skill");
+        let install = root.join("install");
+        let bin_exe = install.join("bin").join("fw-daemon.exe");
+        let flat_exe = install.join("fw-daemon.exe");
+        let install_index = install
+            .join(BUNDLED_WEB_UI_DIR)
+            .join(BUNDLED_WEB_UI_INDEX_FILENAME);
+        let skill_index = skill
+            .join(BUNDLED_WEB_UI_DIR)
+            .join(BUNDLED_WEB_UI_INDEX_FILENAME);
+        let explicit_index = skill.join("custom-live").join("index.html");
+        for index in [&install_index, &skill_index, &explicit_index] {
+            fs::create_dir_all(index.parent().unwrap()).unwrap();
+            fs::write(index, "<!doctype html><title>Orbis</title>").unwrap();
+        }
+        fs::create_dir_all(bin_exe.parent().unwrap()).unwrap();
+        let enabled = json!({ "daemon_web_host": { "enabled": true } });
+        let resolve = |cfg: &Value, exe: &Path| {
+            WebHostRuntimeConfig::from_config_with_env_and_roots(cfg, &skill, None, Some(exe), None)
+                .unwrap()
+        };
+
+        // Both `<install>/web/index.html` and `<skill_dir>/web/index.html` exist: the daemon's
+        // own install wins, for `<install>/bin/fw-daemon` and `<install>/fw-daemon` layouts.
+        for exe in [&bin_exe, &flat_exe] {
+            assert_eq!(
+                resolve(&enabled, exe).index_html_path.as_deref(),
+                Some(install_index.as_path())
+            );
+        }
+
+        // Explicit `index_html_path` still overrides both; explicit `ui_dir` disables discovery.
+        let explicit = resolve(
+            &json!({
+                "daemon_web_host": { "enabled": true, "index_html_path": "custom-live/index.html" }
+            }),
+            &bin_exe,
+        );
+        assert_eq!(
+            explicit.index_html_path.as_deref(),
+            Some(explicit_index.as_path())
+        );
+        let ui_dir = resolve(
+            &json!({ "daemon_web_host": { "enabled": true, "ui_dir": "custom-live" } }),
+            &bin_exe,
+        );
+        assert_eq!(ui_dir.index_html_path, None);
+
+        // Without an install-adjacent UI, `skill_dir` is still used.
+        let bare_exe = root.join("bare").join("bin").join("fw-daemon.exe");
+        assert_eq!(
+            resolve(&enabled, &bare_exe).index_html_path.as_deref(),
+            Some(skill_index.as_path())
+        );
     }
 
     #[test]
