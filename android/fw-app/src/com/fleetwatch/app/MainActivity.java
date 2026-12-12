@@ -75,7 +75,7 @@ public final class MainActivity extends Activity {
     private static final String PREF_PIP_ENABLED = "pip_enabled";
     private static final int PIP_ASPECT_WIDTH = 2;
     private static final int PIP_ASPECT_HEIGHT = 3;
-    private static final String APP_VERSION = "0.1.8";
+    private static final String APP_VERSION = "0.2.0";
     private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
     private static final int CARD_BG_COLOR = 0xFF151D2B;

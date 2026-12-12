@@ -4,7 +4,31 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
-- CI now checks release versions, changelog notes and design documentation before packaging.
+## 0.2.0
+
+Major feature, security, and cross-platform release for **Orbis** (PRs #28–#149).
+
+### Added
+
+- **File Visibility Modes & Path Tester (#126, #147):** Explicit `specific`, `exclusions`, and `full_access` workspace visibility modes with global and per-project exclusions, strict legacy policy decoding, atomic policy saves, confirmed Reset Policy, and a live Path Tester across workspace browsing, Git summaries, and RAG scans.
+- **Post-Quantum Hybrid TLS 1.3 (#143):** Configurable TLS 1.3 hybrid key exchange (`X25519MLKEM768`) on native HTTPS and peer delegation with certificate management and opt-in enforcement.
+- **Custom User Cores (#139):** Daemon-backed custom Core profiles, schema-driven editor (`docs/custom-core-template.md`, `docs/custom-core.schema.json`), and dispatch validation.
+- **Appearance Studio & Ultra Clear Glass (#124, #127, #141, #144, #145):** Theme and glass surface customization across Experience Mode, Settings, Chats, and Visualizer while keeping native controls opaque and readable.
+- **Projects, Priorities & Feeds (#128, #130, #138):** Persistent projects with inline priority editing, full project queues with pillar coverage, and project-routed chat feeds and model selection.
+- **T3 Code Integration & Runtime Discovery (#123, #136, #142):** Local T3 Code thread sync, replies, handoffs, runtime discovery, and unified Devices, Agents & Reviews hub in Monitor.
+- **Searchable Favorites Model Picker & Custom CLI Harnesses (#109, #116, #122, #125):** Provider-grouped composer models with pinned favorites, first-class Codex API Key profiles (DPAPI/0600 store), user-defined CLI harnesses, and an opt-in Model Capability Calibration loop for Auto Mode.
+- **Side Chat Drafts, Instant Send & Queue/Steer (#135, #140, #146):** Per-thread Side Chat drafts, receipt-aware Queue/Steer actions, instant send display with inline retry, and collapsible live sub-thread summaries.
+- **Domain/Project RAG Collections, Native Coach SQLite & Economics (#119, #131, #132, #133, #134):** Project- and domain-isolated RAG vector collections with live stats, native Coach SQLite lesson replay/injection, chat context usage in Engineer/Complex modes, and opt-in token/cache economics.
+- **Full macOS Compatibility (#115):** macOS login startup, CLI discovery, and Intel + Apple Silicon release support verified on macOS CI.
+- **Android Companion App & Floating Bubbles (#101, #105, #107, #108, #111, #149):** Native Android message and page bubbles (`BubbleMetadata.Builder(pendingIntent, icon)` with `FLAG_MUTABLE`, `LocusId`, and accurate `BUBBLE_PREFERENCE_SELECTED` gating), per-project/chat notification controls, inline image previews, and native Photo Picker integration.
+- **Release Documentation Gate (#137):** Automated `tools/check_release_docs.py` check verifying version parity, changelog notes, design docs, and link integrity before packaging.
+
+### Fixed
+
+- **Mobile UX & Navigation (#100, #104, #106, #110, #112, #113, #114, #118, #121):** Prevented sheet-dismiss reloads, moved Settings to the mobile Chats header and floating nav orb, kept Phone Settings last in General and Android-only, fixed Agents contrast, and folded Orchestrator outputs independently.
+- **Scheduled Claude Runs & Local Contention (#97, #98, #99, #102, #103, #120):** Scoped scheduled Claude runs with safe CLI exit diagnostics, per-model credential failover in `fw-meters`, session-frozen curated memory, and Local LLM slot coordination.
+- **TypeScript ES2020 Compatibility (#148):** Replaced `Array.at(-1)` in `desktop/src/instantSend.test.ts` for clean `tsc --noEmit` across CI targets.
+- **Version Alignment:** Bumped `VERSION`, all 6 Rust workspace crates (`fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`), `desktop` (`package.json`, `package-lock.json`, `Cargo.toml`, `tauri.conf.json`), `mobile` (`package.json`, `package-lock.json`, `app.json`), `android/fw-app` (`AndroidManifest.xml`, `MainActivity.java`), and lockfiles to `0.2.0`.
 
 ## 0.1.3
 
