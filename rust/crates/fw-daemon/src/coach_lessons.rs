@@ -95,9 +95,10 @@ try:
     else:
         rows = [
             {"id": int(r[0]), "lesson_id": str(r[1]), "seq": int(r[2]), "kind": str(r[3]), "payload": str(r[4])}
-            for r in con.execute("SELECT id, lesson_id, seq, kind, payload FROM events ORDER BY id ASC LIMIT 10000")
+            for r in con.execute("SELECT id, lesson_id, seq, kind, payload FROM events ORDER BY id ASC LIMIT 10001")
         ]
-        print(json.dumps(rows))
+        # Never hide a later rollback by replaying a truncated prefix.
+        print(json.dumps(rows if len(rows) <= 10000 else None))
 finally:
     con.close()"#;
 const STORE_LOCK_FILE: &str = ".coach-lessons.lock";

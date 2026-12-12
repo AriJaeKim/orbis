@@ -47,3 +47,5 @@ pub mod thread_connectors;
 pub mod turn_meter;
 pub mod usage_merge;
 pub mod usage_pricing;
+
+pub mod coach_sqlite;

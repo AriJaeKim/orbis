@@ -739,6 +739,10 @@ pub fn load_live_lessons(cfg: &LessonInjectConfig) -> Option<Vec<LiveLesson>> {
             }
         }
     }
+    let db = root.join("lessons").join("lessons.sqlite3");
+    if db.try_exists().ok()? {
+        return load_live_lessons_from_path(&db, Some(&root));
+    }
     Some(Vec::new())
 }
 
@@ -791,6 +795,10 @@ pub fn load_live_lessons_from_path(path: &Path, root: Option<&Path>) -> Option<V
     };
     let (raw, _) = read_bytes_bounded(&abs, Some(&effective_root), MAX_STORE_BYTES);
     let bytes = raw?;
+    if fw_core::coach_sqlite::is_database(&abs) {
+        let doc = fw_core::coach_sqlite::read(&abs, MAX_STORE_BYTES).ok()?;
+        return replay_events_to_live(doc["events"].as_array()?);
+    }
     parse_store_bytes(&abs, &bytes)
 }
 
