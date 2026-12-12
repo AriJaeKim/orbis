@@ -389,6 +389,9 @@ fn search(
     let max_rows = MAX_SCAN_ROWS.min(MAX_SCAN_BYTES / width);
     let mut ids = Vec::new();
     for entry in entries.iter().filter(|e| e.enabled) {
+        if Instant::now() >= deadline {
+            return Err("scan_limit");
+        }
         let path = entry.key.path(root)?;
         if !regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
             continue;
@@ -398,10 +401,19 @@ fn search(
         }
         let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
         let mut stmt = conn
-            .prepare("SELECT digest,vec FROM vectors WHERE scope=? ORDER BY digest LIMIT ?")
+            .prepare(
+                "SELECT CASE WHEN length(CAST(digest AS BLOB)) <= ?1 THEN digest END,
+                      CASE WHEN length(vec) = ?2 THEN vec END
+                      FROM vectors WHERE scope=?3 ORDER BY digest LIMIT ?4",
+            )
             .map_err(|_| UNAVAILABLE)?;
         let mut rows = stmt
-            .query(params![scope, (max_rows - ids.len() + 1) as i64])
+            .query(params![
+                MAX_KEY_BYTES as i64,
+                width as i64,
+                scope,
+                (max_rows - ids.len() + 1) as i64
+            ])
             .map_err(|_| UNAVAILABLE)?;
         while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
             if ids.len() >= max_rows || Instant::now() >= deadline {
@@ -421,8 +433,10 @@ fn search(
                 return Err("invalid_index");
             }
             let values: Vec<_> = bytes
-                .chunks_exact(size_of::<f32>())
-                .map(|b| f32::from_ne_bytes(b.try_into().expect("exact float width")))
+                .as_chunks::<{ size_of::<f32>() }>()
+                .0
+                .iter()
+                .map(|&b| f32::from_ne_bytes(b))
                 .collect();
             index.push(&values).map_err(|_| "invalid_index")?;
             ids.push((&entry.key, digest.to_owned()));
@@ -696,6 +710,27 @@ mod tests {
         assert_eq!(run(&root, q.clone(), false).unwrap()["hits"], json!([]));
         configure(&root, &key, "Renamed", true);
         assert_eq!(run(&root, q, false).unwrap()["hits"][0]["score"], 0.0);
+    }
+
+    #[test]
+    fn failed_updates_leave_index_and_policy_intact() {
+        let root = temp_root("collection-reject");
+        let key = json!({"domain":"docs","project_id":"demo"});
+        put(&root, &key, "one", [1., 0.]);
+        let wrong_width = json!({"action":"upsert","key":key,"scope":"model",
+            "digest":"one","vector":[1,0,0]});
+        assert_eq!(run(&root, wrong_width, false), Err("dimension_mismatch"));
+        let q = query(Some("demo"), &["docs"]);
+        assert_eq!(
+            run(&root, q.clone(), false).unwrap()["hits"][0]["digest"],
+            "one"
+        );
+        fs::write(root.join(CATALOG), b"broken").unwrap();
+        assert_eq!(run(&root, q, false), Err(UNAVAILABLE));
+        let update =
+            json!({"action":"configure","collection":{"key":key,"name":"Docs","enabled":true}});
+        assert_eq!(run(&root, update, false), Err(UNAVAILABLE));
+        assert_eq!(fs::read(root.join(CATALOG)).unwrap(), b"broken");
     }
 
     #[test]
