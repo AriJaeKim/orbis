@@ -44,6 +44,12 @@ it.each([1440, 375])("renders live groups and remembers the toggle at %i px", wi
   expect(view.stream.querySelector(".tag.danger")?.textContent).toBe("failed");
   expect(badges("unknown")).toEqual(["unknown"]);
   expect(view.toggle().textContent).toContain("4 in progress · 4 to do");
+  const first = view.stream.querySelector<HTMLElement>(".fw-subs-card")!;
+  first.focus();
+  rows[0].updated_at = "2026-01-03";
+  view.refresh();
+  expect(document.activeElement).toBe(first);
+  expect(view.stream.querySelector(".fw-subs-card")).toBe(first);
   view.toggle().click();
   rows[61].state = "completed";
   view.refresh();
