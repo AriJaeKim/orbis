@@ -36,8 +36,9 @@ If you run more than one AI coding tool, you end up juggling tabs, burning throu
 
 - **Native Rust runtime.** Run the daemon, CLI, hooks, and MCP tools locally. The Tauri desktop app reads live status or saved snapshots.
 - **Usage and pacing.** Track configured provider meters, reset windows, and available headroom. Missing readings stay unknown.
-- **Mobile over Tailscale.** The private web UI brings usage, threads, queues, and devices to your phone. The v0.1.0 mobile release scope includes Main Console, Subs, the First-Glance Agents sheet, long-press thread actions, and T3-style microphone and attachment controls.
+- **Mobile over Tailscale.** The private web UI brings usage, threads, queues, and devices to your phone. Open Main Console, Subs, or the First-Glance Agents sheet, manage threads with long-press actions, and use the composer's microphone and attachment controls.
 - **Task routing and schedules.** Choose a provider or configure task-aligned Auto-mode routing. The release scope includes quota-aware cloud fallback for scheduled tasks, plus optional Colab and local LLM offload.
+- **Search indexed sources.** Use the Live Query Playground to try queries against your RAG index and the Editable Source Manager to choose what to index. Select **Sync Files** for a manual refresh, or opt in to background indexing with the **Auto-sync cadence** control.
 - **Android companion.** The Android release scope includes native Bubbles API support on compatible devices where bubbles are enabled.
 
 ## See Orbis in Action
