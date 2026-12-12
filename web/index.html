@@ -14538,18 +14538,22 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
-  height: 22px;
-  padding: 0 7px;
+  min-width: 56px;
+  min-height: 40px;
+  flex-shrink: 0;
+  padding: 0 6px;
+  cursor: pointer;
   border-radius: 999px;
-  font-size: 11px;
-  font-weight: 800;
-  font-family: var(--mono);
+  font: 800 12px var(--mono);
   background: rgba(96, 165, 250, 0.18);
   color: var(--accent);
   border: 1px solid rgba(96, 165, 250, 0.35);
 }
-.fw-proj-prio.is-p1 {
+.fw-proj-prio:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fw-proj-prio option { background: Canvas; color: CanvasText; }
+.fw-proj-prio.is-urgent { background: var(--accent); color: var(--bg); }
+.fw-proj-prio.is-low { color: var(--ink-3); background: transparent; border-color: currentColor; }
+.fw-proj-prio.is-high {
   background: rgba(245, 158, 11, 0.2);
   color: var(--amber, #f59e0b);
   border-color: rgba(245, 158, 11, 0.45);
@@ -15878,20 +15882,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="fw-proj-detail-top">
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                 <button class="mini-btn" id="fwProjBackBtn" type="button">← All Projects</button>
-                <span class="fw-proj-prio" id="fwProjDetPrioBadge">P1</span>
+                <span id="fwProjDetPrioBadge"></span>
                 <div>
                   <div class="fw-proj-name" id="fwProjDetTitle" style="font-size:17px;">Project</div>
                   <div class="mono" id="fwProjDetRepoTag" style="font-size:11px;color:var(--ink-3);"></div>
                 </div>
               </div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <label class="mono" style="font-size:11px;color:var(--ink-3);">Priority
-                  <select class="fw-proj-select" id="fwProjDetPrioSel" style="padding:4px 7px;font-size:11.5px;margin-left:4px;">
-                    <option value="1">P1</option><option value="2">P2</option><option value="3">P3</option>
-                    <option value="4">P4</option><option value="5">P5</option><option value="6">P6</option>
-                    <option value="7">P7</option><option value="8">P8</option><option value="9">P9</option>
-                  </select>
-                </label>
                 <button class="fw-pin-btn" id="fwProjDetPinProjBtn" type="button"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg><span>Pin Project</span></button>
                 <button class="fw-pin-btn" id="fwProjDetPinOvBtn" type="button"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg><span>Pin Overview</span></button>
                 <button class="fw-pin-btn" id="fwProjDetArchiveBtn" type="button">Archive</button>
@@ -52967,7 +52964,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         id: proj.id || ("proj-" + Date.now()),
         name: String(proj.name || "New Project").slice(0, 80),
         status: proj.status || "active",
-        priority: proj.priority || 1,
+        priority: proj.priority ?? 1,
         pinnedProject: true,
         pinnedOverview: false,
         goal: String(proj.goal || "").slice(0, 600),
@@ -53002,14 +52999,53 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return m === "default" || m === "vibe" || m === "creative";
   }
 
-  function formatPriorityLabel(prio) {
-    const n = Math.max(1, Math.min(9, Number(prio) || 3));
-    if (!isGuidedOrCreativeMode()) return "P" + n;
-    if (n === 1) return "Top";
-    if (n === 2) return "High";
-    if (n === 3) return "Normal";
-    if (n === 4) return "Low";
-    return "Later";
+  const PRIORITY_MIN = 0;
+  const PRIORITY_MAX = 9;
+  const PRIORITY_LABELS = ["Urgent", "High", "Normal", "Low"];
+  const PRIORITY_DEFAULT = PRIORITY_LABELS.indexOf("Normal");
+
+  function projectPriority(p) {
+    const value = Number(p.priority ?? PRIORITY_DEFAULT);
+    return Number.isInteger(value) ? Math.max(PRIORITY_MIN, Math.min(PRIORITY_MAX, value)) : PRIORITY_DEFAULT;
+  }
+
+  function comparePriority(a, b) {
+    return projectPriority(a) - projectPriority(b);
+  }
+
+  function priorityControl(p) {
+    const current = projectPriority(p);
+    const simple = isGuidedOrCreativeMode();
+    const label = n => PRIORITY_LABELS[n] || "Later";
+    const tone = (PRIORITY_LABELS[current] || "Low").toLowerCase();
+    let options = "";
+    for (let n = PRIORITY_MIN; n <= PRIORITY_MAX; n++) {
+      options += `<option value="${n}"${current === n ? " selected" : ""}>P${n}${simple ? " " + label(n) : ""}</option>`;
+    }
+    return `<select class="fw-proj-prio is-${tone}" data-project-priority="${esc(p.id)}"
+      aria-label="Priority for ${esc(p.name)}" title="P${current} ? ${label(current)}">${options}</select>`;
+  }
+
+  function wirePriorities(container) {
+    container.querySelectorAll("[data-project-priority]").forEach(select => {
+      select.addEventListener("click", event => event.stopPropagation());
+      select.addEventListener("keydown", event => event.stopPropagation());
+      select.addEventListener("change", () => {
+        const id = select.dataset.projectPriority;
+        const p = projects.find(item => String(item.id) === id);
+        if (!p || select.selectedIndex < 0) return;
+        const focused = document.activeElement === select;
+        p.priority = Number(select.value);
+        saveProjects();
+        renderOverviewPinned();
+        if (activeProjectId) renderDetailPriority(p);
+        else renderHub();
+        if (focused) {
+          Array.from(container.querySelectorAll("[data-project-priority]"))
+            .find(control => control.dataset.projectPriority === id)?.focus();
+        }
+      });
+    });
   }
 
   function formatOrchestratorLabel(orch) {
@@ -53025,13 +53061,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ? { "1": "Top Priority", "2": "High", "3": "Normal", "4": "Low", "5": "Later" }
         : { "1": "P1 (Top)", "2": "P2 (High)", "3": "P3 (Normal)", "4": "P4 (Low)", "5": "P5 (Later)" };
       Array.from(newPrio.options).forEach((o) => { if (labels[o.value]) o.textContent = labels[o.value]; });
-    }
-    const detPrio = byId("fwProjDetPrioSel");
-    if (detPrio) {
-      Array.from(detPrio.options).forEach((o) => {
-        const v = Number(o.value);
-        o.textContent = simple ? formatPriorityLabel(v) : ("P" + v);
-      });
     }
     const newOrch = byId("fwNewProjOrch");
     const newOrchBadge = byId("fwNewProjOrchAutoBadge");
@@ -53080,19 +53109,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (!grid) return;
     const pinned = projects
       .filter((p) => !p.archived && p.pinnedOverview)
-      .sort((a, b) => (a.priority || 9) - (b.priority || 9));
+      .sort(comparePriority);
     if (count) count.textContent = pinned.length + " pinned";
     if (!pinned.length) {
       grid.innerHTML = '<div class="live-empty-note" style="grid-column:1/-1;">No projects pinned to Quick-Jump yet. Open <strong>Projects Directory</strong> below and click <strong>Overview</strong> on any project.</div>';
       return;
     }
     grid.innerHTML = pinned.map((p) => `
-      <div class="fw-ov-pin-card" data-open-proj="${esc(p.id)}" role="button" tabindex="0">
+      <div class="fw-ov-pin-card" data-open-proj="${esc(p.id)}">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-          <span class="fw-proj-prio ${p.priority === 1 ? "is-p1" : ""}">${esc(formatPriorityLabel(p.priority))}</span>
+          ${priorityControl(p)}
           <span class="fw-proj-chip is-orch">${esc(formatOrchestratorLabel(p.orchestrator))}</span>
         </div>
-        <div class="fw-proj-name" style="font-size:14px;">${esc(p.name)}</div>
+        <button type="button" class="fw-proj-name" style="font-size:14px;text-align:left;background:none;border:0;padding:0;cursor:pointer;">${esc(p.name)}</button>
         <div class="fw-proj-goal">${esc(p.goal)}</div>
         <div class="fw-proj-meta-row" style="margin-top:auto;">
           <span class="fw-proj-chip">Queue: ${(p.queue || []).length}</span>
@@ -53101,6 +53130,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </div>
       </div>
     `).join("");
+    wirePriorities(grid);
     grid.querySelectorAll("[data-open-proj]").forEach((el) => {
       el.addEventListener("click", () => openProjectDetail(el.getAttribute("data-open-proj")));
     });
@@ -53144,7 +53174,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <div class="fw-proj-card${p.archived ? " is-archived" : ""}" data-open-proj="${esc(p.id)}">
         <div class="fw-proj-card-top">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-            <span class="fw-proj-prio ${p.priority === 1 ? "is-p1" : ""}">${esc(formatPriorityLabel(p.priority))}</span>
+            ${priorityControl(p)}
             <div style="min-width:0;">
               <div class="fw-proj-name">${esc(p.name)}</div>
               <div class="mono" style="font-size:10.5px;color:var(--ink-3);">${esc(p.repoTag || p.status)}</div>
@@ -53175,6 +53205,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function wireCardEvents(container) {
     if (!container) return;
+    wirePriorities(container);
     container.querySelectorAll("[data-pin-proj]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -53235,13 +53266,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     list.sort((a, b) => {
       if (activeSort === "name") return a.name.localeCompare(b.name);
-      if (activeSort === "prio") return (a.priority || 9) - (b.priority || 9);
+      if (activeSort === "prio") return comparePriority(a, b);
       const pinDiff = (b.pinnedProject ? 1 : 0) - (a.pinnedProject ? 1 : 0);
       if (pinDiff !== 0) return pinDiff;
-      return (a.priority || 9) - (b.priority || 9);
+      return comparePriority(a, b);
     });
 
-    const pinned = projects.filter((p) => !p.archived && p.pinnedProject).sort((a, b) => (a.priority || 9) - (b.priority || 9));
+    const pinned = projects.filter((p) => !p.archived && p.pinnedProject).sort(comparePriority);
     if (pinnedWrap && pinnedGrid) {
       pinnedWrap.classList.toggle("fw-proj-hidden", !pinned.length || activeFilter === "goal" || activeFilter === "archived");
       if (pinnedCount) pinnedCount.textContent = pinned.length + " pinned";
@@ -53807,19 +53838,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
   }
 
+  function renderDetailPriority(p) {
+    const badge = byId("fwProjDetPrioBadge");
+    if (badge && p.id === activeProjectId) {
+      badge.innerHTML = priorityControl(p);
+      wirePriorities(badge);
+    }
+  }
+
   function renderDetail() {
     const p = projects.find((x) => x.id === activeProjectId);
     if (!p) return;
 
-    const prioBadge = byId("fwProjDetPrioBadge");
-    if (prioBadge) {
-      prioBadge.textContent = formatPriorityLabel(p.priority);
-      prioBadge.classList.toggle("is-p1", Number(p.priority) === 1);
-    }
+    renderDetailPriority(p);
     window.fwReplySettings.mountProject(byId("fwProjectReplySettings"), p.id);
     if (byId("fwProjDetTitle")) byId("fwProjDetTitle").textContent = p.name;
     if (byId("fwProjDetRepoTag")) byId("fwProjDetRepoTag").textContent = p.repoTag || (p.status || "active").toUpperCase();
-    if (byId("fwProjDetPrioSel")) byId("fwProjDetPrioSel").value = String(p.priority || 3);
     if (byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").value = isGuidedOrCreativeMode() ? "Automatic" : (p.orchestrator || "Automatic");
     syncProjectModeControls();
     if (byId("fwProjDetGoalInput")) byId("fwProjDetGoalInput").value = p.goal || "";
@@ -54114,15 +54148,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   const backBtn = byId("fwProjBackBtn");
   if (backBtn) backBtn.addEventListener("click", () => { activeProjectId = null; renderAll(); });
-
-  const prioSel = byId("fwProjDetPrioSel");
-  if (prioSel) prioSel.addEventListener("change", () => {
-    const p = projects.find((x) => x.id === activeProjectId);
-    if (!p) return;
-    p.priority = Number(prioSel.value);
-    saveProjects();
-    renderAll();
-  });
 
   const orchSel = byId("fwProjDetOrchSel");
   if (orchSel) orchSel.addEventListener("change", () => {
