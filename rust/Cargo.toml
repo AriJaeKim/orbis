@@ -4,7 +4,7 @@ members = ["crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-c
 default-members = ["crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false

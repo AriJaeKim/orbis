@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "caseless",
  "chrono",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "fw-core"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "caseless",
  "chrono",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "fw-daemon"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "chrono",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "fw-hooks"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "caseless",
  "chrono",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "fw-mcp"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64",
  "caseless",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "fw-meters"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "libc",
