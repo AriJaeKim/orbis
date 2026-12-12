@@ -33870,6 +33870,30 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const hits = finiteNonNeg(raw.hits ?? raw.rag_hits);
     const latencyMs = finiteNonNeg(raw.latency_ms ?? raw.latencyMs ?? raw.rag_latency_ms);
     const injectedBytes = finiteNonNeg(raw.injected_bytes ?? raw.injectedBytes);
+    const timings = raw.stage_timings;
+    let modeLabel = "";
+    const stages = [];
+    if (timings && typeof timings === "object" && !Array.isArray(timings)) {
+      if (timings.vector_mode === "hybrid_rrf") {
+        modeLabel = "Hybrid RRF";
+      } else if (timings.vector_mode === "lexical_fallback") {
+        const reasons = {
+          no_query_embedding: "no query embedding",
+          embedder_unavailable: "embedder offline",
+          no_collection: "no vector index",
+          search_failed: "vector search failed",
+          stage_timeout: "stage timeout",
+          provider_failed: "provider failed"
+        };
+        const code = timings.vector_fallback_reason;
+        modeLabel = "Lexical fallback";
+        if (typeof code === "string" && Object.hasOwn(reasons, code)) modeLabel += " (" + reasons[code] + ")";
+      }
+      for (const stage of ["lexical", "vector", "fusion", "total"]) {
+        const ms = finiteNonNeg(timings[stage + "_ms"]);
+        if (ms !== null) stages.push(stage + " " + ms + "ms");
+      }
+    }
     const rawSources = Array.isArray(raw.sources)
       ? raw.sources
       : (Array.isArray(raw.rag_sources) ? raw.rag_sources : []);
@@ -33908,6 +33932,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       hits,
       latencyMs,
       injectedBytes,
+      modeLabel,
+      stages,
       sources,
       items,
       retrievedContext
@@ -33983,6 +34009,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       "latency: " + (trace.latencyMs === null ? RAG_TRACE_UI.unknownLabel : (Math.round(trace.latencyMs) + "ms")),
       "injected: " + (trace.injectedBytes === null ? RAG_TRACE_UI.unknownLabel : (Math.trunc(trace.injectedBytes) + " B"))
     ];
+    if (trace.modeLabel) chips.push(trace.modeLabel);
     chips.forEach((label) => {
       const chip = document.createElement("span");
       chip.className = "fw-rag-trace-chip";
@@ -34006,6 +34033,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     metaRow.append(metrics, copyBtn);
     body.appendChild(metaRow);
+    if (trace.stages.length) {
+      const stages = document.createElement("div");
+      stages.className = "fw-rag-trace-metrics";
+      stages.textContent = "Stages: " + trace.stages.join(" · ");
+      body.appendChild(stages);
+    }
 
     if (trace.items.length > 0) {
       const ul = document.createElement("ul");
