@@ -7888,6 +7888,8 @@ mod tests {
         let dir = crate::storage::tests::temp_root("fw-policy");
         let mut roots = crate::workspace_routes::WorkspaceRoots::new();
         roots.insert("demo", dir.clone());
+        let other = crate::storage::tests::temp_root("other-workspace");
+        roots.insert("otherworkspace", other);
         std::fs::write(dir.join("hidden.txt"), "private").unwrap();
         std::fs::write(dir.join("visible.txt"), "public").unwrap();
         let secret = "0123456789abcdef0123456789abcdef";
@@ -7925,7 +7927,7 @@ mod tests {
         };
         let api = "/v1/file-policy";
         let check = "/v1/file-policy/check";
-        let policy = json!({"allowed_roots":[dir],"blocked_paths":[dir.join("hidden.txt")],"blocked_globs":[]});
+        let policy = json!({"mode":"specific","allowed_roots":[dir],"blocked_paths":[dir.join("hidden.txt")],"blocked_globs":[]});
         assert_eq!(call(api, None, false).status, 401);
         assert_eq!(call(api, Some(policy.clone()), false).status, 401);
         assert_eq!(call(check, Some(json!({})), false).status, 401);
@@ -7939,12 +7941,16 @@ mod tests {
             serde_json::from_slice::<Value>(&result.body).unwrap()["allowed"],
             false
         );
+        let decision: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(decision["mode"], "specific");
+        assert_eq!(decision["matched_rule"], json!(dir.join("hidden.txt")));
         let tree = call("/v1/workspace/tree?root=demo", None, true);
         let listing = String::from_utf8(tree.body).unwrap();
         assert!(
             listing.contains("visible.txt") && !listing.contains("hidden.txt"),
             "{listing}"
         );
+        assert!(!listing.contains("otherworkspace"));
         let file = call("/api/workspace/file?root=demo&path=hidden.txt", None, true);
         assert_eq!(file.status, 403);
         assert!(
@@ -7952,12 +7958,27 @@ mod tests {
                 .unwrap()
                 .contains("file_policy_blocked")
         );
+        let mut modes = json!({"mode":"specific","allowed_roots":[],"blocked_paths":["hidden.txt"],"blocked_globs":[]});
+        let hidden = "/api/workspace/file?root=demo&path=hidden.txt";
+        for (mode, expected) in [("specific", 403), ("exclusions", 403), ("full_access", 200)] {
+            modes["mode"] = json!(mode);
+            assert_eq!(call(api, Some(modes.clone()), true).status, 200);
+            assert_eq!(call(hidden, None, true).status, expected);
+            let result = call(check, Some(json!({"path":dir.join("hidden.txt")})), true);
+            let decision: Value = serde_json::from_slice(&result.body).unwrap();
+            assert_eq!(decision["mode"], mode);
+            assert_eq!(decision["allowed"], expected == 200);
+            if mode == "specific" {
+                assert_eq!(decision["reason"], "mode:specific (no allowed folders)");
+                assert_eq!(call("/v1/workspace/tree?root=demo", None, true).status, 403);
+            }
+        }
         let child = dir.join("removed");
         std::fs::create_dir(&child).unwrap();
         let allowed = json!({"allowed_roots":[dir],"blocked_paths":[],"blocked_globs":[]});
         assert_eq!(call(api, Some(allowed), true).status, 200);
         assert_eq!(call("/v1/workspace/git?root=demo", None, true).status, 403);
-        let saved = json!({"allowed_roots":[child],"blocked_paths":[],"blocked_globs":[]});
+        let saved = json!({"mode":"specific","allowed_roots":[child],"blocked_paths":[],"blocked_globs":[]});
         assert_eq!(call(api, Some(saved.clone()), true).status, 200);
         std::fs::remove_dir(&child).unwrap();
         let loaded = crate::file_policy::load(Some(&dir)).unwrap();
@@ -7972,6 +7993,10 @@ mod tests {
             call("/v1/workspace/file?root=demo&path=visible.txt", None, true).status,
             403
         );
+        assert_eq!(call(api, None, true).status, 503);
+        let reset = json!({"mode":"specific","allowed_roots":[],"blocked_paths":[],"blocked_globs":[]});
+        assert_eq!(call(api, Some(reset), true).status, 200);
+        assert_eq!(call(hidden, None, true).status, 403);
     }
 
     fn status() -> Value {

@@ -18198,8 +18198,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="setting-group" id="fileVisibility">
             <div class="setting-group-label">File Visibility &amp; Access</div>
-            <p class="setting-desc">Limit workspace browsing and personal file search. Empty Allowed Folders keeps existing access. Add absolute folder paths to restrict it. Blocks always win. Existing safety rules still apply.</p>
+            <strong id="visibilityActive" role="status">Checking saved access...</strong>
+            <p class="setting-desc">Specific requires an allowed path. An empty list blocks everything. Exclusions apply in both restricted modes. Workspace and system safety checks always apply.</p>
             <fieldset disabled style="border:0;padding:0;min-width:0">
+              <label>Access mode
+                <select id="visibilityMode">
+                  <option value="specific">Specific (Allowlist Only)</option>
+                  <option value="exclusions">Full Access + Exclusions</option>
+                  <option value="full_access">Full Access</option>
+                </select>
+              </label>
+              <p class="setting-desc" id="visibilityHint"></p>
               <div id="visibilityRules"></div>
               <button type="button" class="chip-btn" id="visibilitySave">Save</button>
               <p class="setting-desc">Test Path checks the saved policy only. It does not grant access or open the file.</p>
@@ -18207,6 +18216,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button type="button" class="chip-btn" id="visibilityCheck">Check</button>
             </fieldset>
             <button type="button" class="chip-btn" id="visibilityReload">Reload saved rules</button>
+            <button type="button" class="chip-btn" id="visibilityReset" hidden>Reset Policy</button>
             <div role="status" class="setting-desc" id="visibilityResult"></div>
           </div>
 
@@ -76309,12 +76319,32 @@ html, body {
     const result = card.querySelector("#visibilityResult");
     const reload = card.querySelector("#visibilityReload");
     const path = "/v1/file-policy";
+    const mode = card.querySelector("#visibilityMode");
+    const active = card.querySelector("#visibilityActive");
+    const reset = card.querySelector("#visibilityReset");
+    const hint = card.querySelector("#visibilityHint");
+    function showActive(value) {
+      const full = value === "full_access";
+      active.className = full ? "chip-btn is-err" : "";
+      active.textContent = full ? "WARNING: Full Access active - all visibility rules ignored" :
+        value === "specific" / "Active: Specific (Allowlist Only)" : "Active: Full Access + Exclusions";
+    }
+    function explain() {
+      hint.textContent = mode.value === "full_access" / "Saving Full Access will ignore every rule below." :
+        mode.value === "specific" / "Allowed paths are required. Exclusions take priority." :
+        "Allowed paths are ignored. Only exclusions apply.";
+    }
+    mode.onchange = () => { explain(); result.textContent = "Unsaved changes"; };
     const groups = [
-      ["allowed_roots", "Allowed Folders", "Absolute folder path"],
-      ["blocked_paths", "Blocked Folders / Paths", "Absolute path or folder name"],
-      ["blocked_globs", "Blocked Patterns", "*.env, *.pem or id_rsa* (one per row)"]
+      ["allowed_roots", "Allowed Paths", "Absolute folder or file path"],
+      ["blocked_paths", "Excluded Paths / Folders", "Absolute path or folder name"],
+      ["blocked_globs", "Excluded Patterns", "*.env, *.pem or id_rsa* (one per row)"],
+      ["project_exclusions", "Additional Project Exclusions", "Absolute project folder"]
     ];
     function render(policy) {
+      mode.value = policy.mode;
+      showActive(policy.mode);
+      explain();
       lists.replaceChildren();
       for (const [key, label, hint] of groups) {
         const section = document.createElement("div");
@@ -76335,24 +76365,33 @@ html, body {
           input.name = key;
           input.placeholder = hint;
           input.setAttribute("aria-label", label);
-          input.value = value;
+          const scoped = key === "project_exclusions";
+          input.value = scoped ? value.root : value;
+          line.append(input);
+          if (scoped) {
+            const pattern = document.createElement("input");
+            pattern.placeholder = "Name or pattern, e.g. *.key";
+            pattern.setAttribute("aria-label", "Project exclusion pattern");
+            pattern.value = value.pattern;
+            line.append(pattern);
+          }
           const remove = document.createElement("button");
           remove.type = "button";
           remove.className = "chip-btn";
           remove.textContent = "\u00d7";
           remove.setAttribute("aria-label", "Remove from " + label);
           remove.onclick = () => { line.remove(); result.textContent = "Unsaved changes"; };
-          line.append(input, remove);
+          line.append(remove);
           section.append(line);
           return input;
         }
-        policy[key].forEach(row);
-        add.onclick = () => row("").focus();
+        (policy[key] || []).forEach(row);
+        add.onclick = () => row(key === "project_exclusions" ? { root: "", pattern: "" } : "").focus();
       }
     }
     let bearer;
     async function request(action, data) {
-      fields.disabled = reload.disabled = true;
+      fields.disabled = reload.disabled = reset.disabled = true;
       result.textContent = "Working\u2026";
       if (!action) {
         const session = await apiJsonLive(path + "/session");
@@ -76362,9 +76401,20 @@ html, body {
       const response = bearer && await apiJson(path + action, {
         method: data ? "POST" : "GET", headers, body: JSON.stringify(data)
       });
-      reload.disabled = false;
+      reload.disabled = reset.disabled = false;
       fields.disabled = !data && !response?.ok;
       if (!response?.ok) {
+        if ((!data || action) && response?.status === 503 && response.data?.error?.code === "file_policy_unavailable") {
+          fields.disabled = true;
+          reset.hidden = false;
+          active.textContent = "Policy unavailable - access blocked";
+          result.textContent = "Reload or reset to Specific with no allowed paths. Reset replaces saved rules.";
+          return;
+        }
+        if (!action && data && response?.status !== 400 && response?.status !== 413) {
+          active.textContent = "Save unconfirmed - Full Access may be active. Reload to verify.";
+          fields.disabled = true;
+        }
         result.textContent = response?.status === 400
           ? "Invalid rules. Check paths and remove empty rows."
           : "Policy unavailable. Reload saved rules to try again.";
@@ -76372,10 +76422,11 @@ html, body {
       }
       const policy = response.data;
       if (action) {
-        result.textContent = policy.allowed ? "Allowed" :
-          "Blocked (" + policy.reason.replaceAll("_", " ") + ")" +
-          (policy.matched_rule ? " \u2014 " + policy.matched_rule : "");
+        showActive(policy.mode);
+        result.textContent = (policy.allowed ? "Allowed" : "Blocked") + " / " + policy.mode +
+          " / " + policy.reason + (policy.matched_rule ? " / " + policy.matched_rule : "");
       } else {
+        reset.hidden = true;
         render(policy);
         result.textContent = data ? "Saved" : "Saved rules loaded";
       }
@@ -76383,11 +76434,19 @@ html, body {
     lists.oninput = () => { result.textContent = "Unsaved changes"; };
     reload.onclick = () => request("");
     card.querySelector("#visibilitySave").onclick = () => {
-      const policy = {};
+      if (mode.value === "full_access" &&
+          !window.confirm("Enable Full Access? All allowed paths and exclusions will be ignored.")) return;
+      const policy = { mode: mode.value };
       for (const [key] of groups) {
-        policy[key] = Array.from(lists.querySelectorAll("input[name=" + key + "]"), input => input.value);
+        policy[key] = Array.from(lists.querySelectorAll("input[name=" + key + "]"), input =>
+          key === "project_exclusions" ? { root: input.value, pattern: input.nextElementSibling.value } : input.value);
       }
       request("", policy);
+    };
+    reset.onclick = () => {
+      if (window.confirm("Replace all rules and block every path until you add allowed paths?")) {
+        request("", { mode: "specific", allowed_roots: [], blocked_paths: [], blocked_globs: [] });
+      }
     };
     card.querySelector("#visibilityCheck").onclick = () =>
       request("/check", { path: card.querySelector("#visibilityPath").value });
