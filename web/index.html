@@ -14457,6 +14457,29 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
   text-overflow: ellipsis;
   list-style-position: inside;
 }
+.fw-t3-wake-title {
+  display: inline-block;
+  max-width: calc(100% - 7.5em);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.fw-t3-wake-link {
+  margin-left: 8px;
+  padding: 1px 9px;
+  min-height: 22px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+.fw-t3-wake-link:hover { background: var(--accent-line); color: var(--ink); }
+.fw-t3-wake-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .fw-chat-msg.is-user .fw-chat-bubble {
   background: var(--bg-raised);
   border: 1px solid var(--line-strong);
@@ -70946,13 +70969,42 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (update) summary = "PR #" + update[1] + " update";
     else if (merge) summary = "PR #" + merge[1] + " merged";
     else if (/^Delegated task node:delegated-task:\S+/i.test(text)) {
-      const header = text.split("\n", 1)[0];
-      const status = header.match(/\b(completed|finished|failed|cancelled|canceled|blocked)\b/i);
-      const title = header.match(/"([^"]+)"/)?.[1] || text.match(/^Title:[ \t]*(.+)$/im)?.[1];
+      const header = text.split("\n", 1)[0].replace(/\r$/, "");
+      const paren = header.match(/^Delegated task node:delegated-task:\S+\s+\((.+)\)\s+in child thread\b/i)?.[1];
+      const rawTitle = paren || header.match(/"([^"]+)"/)?.[1] || text.match(/^Title:[ \t]*(.+)$/im)?.[1] || "";
+      let title = rawTitle.replace(/\s+/g, " ").trim();
+      if (/command%3a|node:delegated-task:/i.test(title)) title = "";
+      if (title.length > 72) title = title.slice(0, 71).trimEnd() + "…";
+      const status = header.match(/\[(completed|finished|failed|cancelled|canceled|blocked)\]/i)
+        || (paren ? header.replace(paren, "") : header).match(/\b(completed|finished|failed|cancelled|canceled|blocked)\b/i);
       summary = "Delegate " + (status ? status[1].toLowerCase() : "update");
-      if (title && !/command%3a|node:delegated-task:/i.test(title)) summary += ": " + title.trim();
+      if (title) summary += " \u00b7 " + title;
+      let child = header.match(/\bin child thread\s+(thread:\S+)/i)?.[1] || "";
+      child = child.replace(/[:\]\[),.;]+$/, "");
+      if (!/^thread:[^\s<>"'`]{1,200}$/.test(child)) child = "";
+      if (child) {
+        const link = '<button type="button" class="fw-t3-wake-link" data-t3-thread-id="' + esc(child) +
+          '" data-t3-thread-title="' + esc(title || child) + '">Open thread \u2197</button>';
+        return '<details class="fw-t3-wake"><summary><span class="fw-t3-wake-title">' + esc(summary) +
+          '</span>' + link + '</summary>' + esc(content) + '</details>';
+      }
     } else return "";
     return '<details class="fw-t3-wake"><summary>' + esc(summary) + '</summary>' + esc(content) + '</details>';
+  }
+
+  // One delegated handler per stream: the link opens the child T3 thread without toggling the <details>.
+  function bindT3WakeLinks(el) {
+    if (!el || el.__fwT3WakeBound || typeof el.addEventListener !== "function") return;
+    el.__fwT3WakeBound = true;
+    el.addEventListener("click", (event) => {
+      const link = event.target && event.target.closest && event.target.closest(".fw-t3-wake-link");
+      if (!link) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const id = link.getAttribute("data-t3-thread-id");
+      if (!id) return;
+      loadThread("t3:" + id, null, { id, title: link.getAttribute("data-t3-thread-title") || id, model: "T3" });
+    });
   }
 
   async function refreshNativeT3(chat) {
@@ -71215,6 +71267,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         return;
       }
       if (isDockedOrch && orchStream) {
+        bindT3WakeLinks(orchStream);
         orchStream.innerHTML = "";
         msgs.forEach((m) => {
           const role = String(m.role || "assistant").toLowerCase();
@@ -71297,6 +71350,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           );
         }).join("");
       }
+      bindT3WakeLinks(streamEl);
       streamEl.innerHTML = html;
       if (typeof window.fwRenderRichText === "function") {
         const bubbles = streamEl.querySelectorAll(".fw-chat-msg .fw-chat-bubble");

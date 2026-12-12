@@ -182,7 +182,7 @@ test("native wake summaries hide encoded IDs and preserve escaped details in bot
   const ctx = nativeChat(async () => ({ ok: true, json: async () => ({ messages }) }));
   await ctx.loadThread("t3:events", null, { id: "events" });
   const bodies = ctx.orchStream.children.map(row => row.children.at(-1));
-  assert.match(bodies[0].innerHTML, /^<details class="fw-t3-wake"><summary>Delegate completed: Slice &lt;two&gt;<\/summary>/);
+  assert.match(bodies[0].innerHTML, /^<details class="fw-t3-wake"><summary>Delegate completed · Slice &lt;two&gt;<\/summary>/);
   assert.match(bodies[0].innerHTML, /command%3Amcp%3Aabc.*\n&lt;img onerror=bad&gt;/);
   assert.match(bodies[1].innerHTML, /<summary>PR #175 update<\/summary>/);
   assert.match(bodies[2].innerHTML, /<summary>PR #176 merged<\/summary>/);
@@ -198,4 +198,84 @@ test("native wake summaries hide encoded IDs and preserve escaped details in bot
   assert.deepEqual(rich, [messages.at(-1).content]);
   ctx.renderConversation("other", {}, messages, []);
   assert.doesNotMatch(ctx.streamEl.innerHTML, /<details/);
+});
+
+const CHILD = "thread:delegated-task:abc123";
+const wakeHeader = (title, status = "completed", child = CHILD) =>
+  "Delegated task node:delegated-task:command%3Amcp%3Aabc (" + title + ") in child thread " + child + " [" + status + "]:\nbody";
+const wakeCtx = () => nativeChat(async () => ({ ok: true, json: async () => ({ messages: [] }) }));
+
+test("delegate wake extracts a parenthesized title, nested parens included, and links the child thread", () => {
+  const out = wakeCtx().t3WakeMarkup(wakeHeader("Orbis: Fix bubble (menu-zoom clamp)"));
+  assert.match(out, /<summary><span class="fw-t3-wake-title">Delegate completed \u00b7 Orbis: Fix bubble \(menu-zoom clamp\)<\/span>/);
+  assert.match(out, /<button type="button" class="fw-t3-wake-link" data-t3-thread-id="thread:delegated-task:abc123" data-t3-thread-title="Orbis: Fix bubble \(menu-zoom clamp\)">Open thread \u2197<\/button><\/summary>/);
+  assert.doesNotMatch(out.split("</summary>")[0], /command%3a|node:delegated-task:/i);
+});
+
+test("delegate wake reports each terminal status without reading statuses out of the title", () => {
+  const ctx = wakeCtx();
+  for (const status of ["completed", "failed", "cancelled", "canceled", "blocked", "finished"]) {
+    assert.match(ctx.t3WakeMarkup(wakeHeader("Ship it", status)), new RegExp("Delegate " + status + " \\u00b7 Ship it<"));
+  }
+  assert.match(ctx.t3WakeMarkup(wakeHeader("Retry failed uploads")), /Delegate completed \u00b7 Retry failed uploads</);
+});
+
+test("delegate wake truncates long titles and rejects raw encoded ids", () => {
+  const ctx = wakeCtx();
+  const long = ctx.t3WakeMarkup(wakeHeader("  " + "word ".repeat(30) + "  "));
+  const title = long.match(/<span class="fw-t3-wake-title">Delegate completed \u00b7 ([^<]*)<\/span>/)[1];
+  assert.ok(title.length <= 72 && title.endsWith("\u2026"), title);
+  const raw = ctx.t3WakeMarkup(wakeHeader("command%3Amcp%3Aabc"));
+  assert.match(raw, /<span class="fw-t3-wake-title">Delegate completed<\/span>/);
+  assert.match(raw, /data-t3-thread-title="thread:delegated-task:abc123"/);
+  const none = ctx.t3WakeMarkup("Delegated task node:delegated-task:command%3Amcp%3Aabc completed.");
+  assert.match(none, /^<details class="fw-t3-wake"><summary>Delegate completed<\/summary>/);
+  assert.doesNotMatch(none, /fw-t3-wake-link/);
+});
+
+test("delegate wake escapes hostile titles and thread ids and drops unsafe ids", () => {
+  const ctx = wakeCtx();
+  const out = ctx.t3WakeMarkup(wakeHeader('<img src=x onerror="bad()">', "completed", "thread:a&b=c;d"));
+  assert.doesNotMatch(out, /<img|onerror="/);
+  assert.match(out, /&lt;img src=x onerror=&quot;bad\(\)&quot;&gt;/);
+  assert.match(out, /data-t3-thread-id="thread:a&amp;b=c;d"/);
+  assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", 'thread:x"onmouseover="bad()')), /fw-t3-wake-link/);
+  assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "notathread:1")), /fw-t3-wake-link/);
+  assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "thread:<b>")), /fw-t3-wake-link/);
+});
+
+test("delegate wake link opens the child T3 thread without toggling the details", () => {
+  const ctx = wakeCtx();
+  const handlers = [];
+  const el = { addEventListener: (type, fn) => { if (type === "click") handlers.push(fn); } };
+  ctx.bindT3WakeLinks(el);
+  ctx.bindT3WakeLinks(el);
+  assert.equal(handlers.length, 1);
+  const calls = [];
+  ctx.loadThread = (...args) => calls.push(args);
+  const attrs = { "data-t3-thread-id": CHILD, "data-t3-thread-title": "Fix bubble" };
+  const link = { getAttribute: name => attrs[name] };
+  const event = target => ({ target, prevented: 0, stopped: 0,
+    preventDefault() { this.prevented++; }, stopPropagation() { this.stopped++; } });
+  const click = event({ closest: sel => sel === ".fw-t3-wake-link" ? link : null });
+  handlers[0](click);
+  assert.deepEqual([click.prevented, click.stopped], [1, 1]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["t3:" + CHILD, null, { id: CHILD, title: "Fix bubble", model: "T3" }]]);
+  const other = event({ closest: () => null });
+  handlers[0](other);
+  assert.deepEqual([other.prevented, other.stopped, calls.length], [0, 0, 1]);
+  attrs["data-t3-thread-title"] = "";
+  handlers[0](event({ closest: () => link }));
+  assert.equal(calls[1][2].title, CHILD);
+});
+
+test("delegate wake link renders in the docked stream and binds the stream once", async () => {
+  const messages = [{ role: "user", content: wakeHeader("Fix bubble") }];
+  const ctx = nativeChat(async () => ({ ok: true, json: async () => ({ messages }) }));
+  let binds = 0;
+  ctx.orchStream.addEventListener = () => { binds++; };
+  await ctx.loadThread("t3:events", null, { id: "events" });
+  await ctx.loadThread("t3:events", null, { id: "events" });
+  assert.equal(binds, 1);
+  assert.match(ctx.orchStream.children[0].children.at(-1).innerHTML, /class="fw-t3-wake-link"/);
 });
