@@ -22001,7 +22001,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}) {
     const rows = collectModelRows(data, registry, capabilities, custom, instanceIds);
     fallbackSources = {data, registry, capabilities, custom};
-    refreshFallbackCatalog();
+    if (typeof refreshFallbackCatalog === "function") refreshFallbackCatalog();
     const catalog = window.FW_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
     for (const [family, models] of rows) {
       catalog.push(...models.values());
