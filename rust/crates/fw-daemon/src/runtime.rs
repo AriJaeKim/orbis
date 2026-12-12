@@ -158,8 +158,7 @@ fn load_skill_config(skill_dir: &Path) -> Value {
 
 /// Load the `daemon_worktrees` section; disabled when absent. An enabled section with bad
 /// types fails closed instead of guessing.
-fn load_worktree_config(skill_dir: &Path) -> io::Result<WorktreeConfig> {
-    let config = load_skill_config(skill_dir);
+fn load_worktree_config(config: &Value) -> io::Result<WorktreeConfig> {
     if config.is_null() {
         return Ok(WorktreeConfig::default());
     }
@@ -896,6 +895,8 @@ pub struct Options {
     /// Runtime environment reported by `/v1/health`, `/v1/status`, and `status.json`
     /// (`Production` by default; `Staging` when `--staging` is active).
     pub environment: RuntimeEnvironment,
+    /// Secondary staging process sharing the primary data directory.
+    pub shared_state: bool,
     /// Served sanitized at `/v1/providers` when the HTTP API is enabled.
     pub providers: Value,
     /// Opt-in Phone PWA & attachment delivery server config (disabled by default).
@@ -955,11 +956,47 @@ impl Options {
     /// `FW_TOKEN_ECONOMICS_SUMMARY` can override `token_economics.summary_path` when enabled.
     /// Relative paths are resolved from the skill directory.
     pub fn for_daemon_dir(dir: &Path) -> io::Result<Self> {
-        let Some(skill) = resolve_skill_dir_for_state_dir(dir) else {
-            return Ok(Self::default());
+        Self::for_run(dir, &RunOverrides::default())
+    }
+
+    fn for_run(dir: &Path, args: &RunOverrides) -> io::Result<Self> {
+        if args.shared_state && !args.staging {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--shared-state requires --staging"));
+        }
+        let root = resolve_skill_dir_for_state_dir(dir);
+        let skill = root.as_deref().unwrap_or(Path::new("."));
+        if root.is_none() && args.config.is_none() && args.web_index.is_none() && !args.shared_state {
+            let mut options = Self::default();
+            options.apply_runtime_overrides(args.staging, args.port);
+            return Ok(options);
+        }
+        let mut config = if let Some(path) = &args.config {
+            let limits = fw_core::json::Limits::default();
+            let bytes = read(path, limits.max_bytes)?;
+            let value = fw_core::json::parse_strict(&bytes, limits)
+                .map_err(|e| invalid(format!("--config: {e}")))?;
+            if !value.is_object() {
+                return Err(invalid("--config must contain a JSON object"));
+            }
+            value
+        } else {
+            root.as_deref().map(load_skill_config).unwrap_or_default()
         };
-        let skill = skill.as_path();
-        let config = load_skill_config(skill);
+        // Apply before path validation so an absent production bundle cannot block dev.
+        let env_index = args.shared_state.then(|| std::env::var_os("FW_WEB_INDEX_HTML"))
+            .flatten().map(PathBuf::from);
+        if let Some(path) = args.web_index.as_ref().or(env_index.as_ref()) {
+            if config.is_null() {
+                config = json!({});
+            }
+            let section = config.as_object_mut().ok_or_else(|| invalid("invalid config"))?
+                .entry(WEB_HOST_CONFIG_KEY).or_insert_with(|| json!({}));
+            if !section.is_object() || path.as_os_str().is_empty() {
+                return Err(invalid("invalid web host or index path"));
+            }
+            section["enabled"] = json!(true);
+            section["index_html_path"] = serde_json::to_value(std::path::absolute(path)?)?;
+        }
         let http = HttpConfig::from_config(&config)?;
         let phone_pwa = PhonePwaRuntimeConfig::from_config(&config)?;
         let t3_quota = if http.enabled {
@@ -968,7 +1005,7 @@ impl Options {
             T3QuotaConfig::default()
         };
         let worktrees = if http.enabled {
-            load_worktree_config(skill)?
+            load_worktree_config(&config)?
         } else {
             WorktreeConfig::default()
         };
@@ -987,9 +1024,13 @@ impl Options {
         } else {
             HookTimerConfig::default()
         };
-        let delegate_runner = DelegateRunnerConfig::load(skill)?;
-        let slot_refill = slot_refill_publisher::load_enabled(skill);
-        let harness = HarnessConfig::load(skill)?;
+        let delegate_runner = DelegateRunnerConfig::from_config(&config)?;
+        let slot_refill = if args.config.is_some() {
+            slot_refill_publisher::enabled_in_config(&config)
+        } else {
+            slot_refill_publisher::load_enabled(skill)
+        };
+        let harness = HarnessConfig::from_config(&config)?;
         let web_host = WebHostRuntimeConfig::from_config_with_env(
             &config,
             skill,
@@ -1005,7 +1046,7 @@ impl Options {
         } else {
             Value::Null
         };
-        let endpoint_config = http.enabled.then(|| load_skill_config(skill));
+        let endpoint_config = http.enabled.then_some(&config);
         let endpoint_enabled = |key: &str| {
             endpoint_config
                 .as_ref()
@@ -1043,8 +1084,9 @@ impl Options {
         } else {
             crate::workspace_routes::WorkspaceRoots::new()
         };
-        Ok(Self {
+        let mut options = Self {
             http,
+            shared_state: args.shared_state,
             environment: RuntimeEnvironment::Production,
             providers,
             phone_pwa,
@@ -1081,7 +1123,14 @@ impl Options {
             } else {
                 None
             },
-        })
+        };
+        let port = args.port.or(args.shared_state.then_some(STAGING_DEFAULT_HTTP_PORT));
+        options.apply_runtime_overrides(args.staging, port);
+        if args.shared_state {
+            options.schedules.enabled = false;
+            options.phone_pwa.phone_pwa_enabled = false;
+        }
+        Ok(options)
     }
 
     /// Apply `--staging` and optional explicit `--port` overrides to loaded options.
@@ -1108,18 +1157,25 @@ impl Options {
 }
 
 pub fn run(dir: &Path, interval: Duration) -> io::Result<RunOutcome> {
-    run_configured(dir, interval, false, None)
+    run_configured(dir, interval, RunOverrides::default())
+}
+
+#[derive(Default)]
+pub struct RunOverrides {
+    pub staging: bool,
+    pub shared_state: bool,
+    pub port: Option<u16>,
+    pub config: Option<PathBuf>,
+    pub web_index: Option<PathBuf>,
 }
 
 /// Run the daemon with optional `--staging` mode and explicit `--port` override.
 pub fn run_configured(
     dir: &Path,
     interval: Duration,
-    staging: bool,
-    port_override: Option<u16>,
+    args: RunOverrides,
 ) -> io::Result<RunOutcome> {
-    let mut options = Options::for_daemon_dir(dir)?;
-    options.apply_runtime_overrides(staging, port_override);
+    let options = Options::for_run(dir, &args)?;
     let runner = if options.http.enabled {
         options.delegate_runner.build_runner()?
     } else {
@@ -1130,8 +1186,11 @@ pub fn run_configured(
         interval,
         &SIGNAL,
         || {
-            let mut poll = crate::poll::Poll::new(dir, interval);
-            move || Ok(poll.snapshot())
+            let mut poll = (!options.shared_state).then(|| crate::poll::Poll::new(dir, interval));
+            move || match &mut poll {
+                Some(primary) => Ok(primary.snapshot()),
+                None => Ok(serde_json::from_slice(&read(&dir.join("status.json"), 192 * 1024)?)?),
+            }
         },
         &options,
         runner,
@@ -1306,7 +1365,12 @@ where
     if regular_exists_no_follow(&stopped)? {
         return Ok(RunOutcome::Finished);
     }
-    let Some(_owner) = lock(&dir.join("daemon.lock"))? else {
+    let (lock_name, descriptor, log) = if options.shared_state {
+        ("daemon.staging.lock", "local-api.staging.json", "daemon.staging.log")
+    } else {
+        ("daemon.lock", "local-api.json", "daemon.log")
+    };
+    let Some(_owner) = lock(&dir.join(lock_name))? else {
         return Ok(RunOutcome::AlreadyRunning);
     };
     if regular_exists_no_follow(&stopped)? {
@@ -1320,12 +1384,21 @@ where
     let _ = crate::host::sample_cpu_pct();
     let (api, http, phone_pwa) = Api::bind_with_listeners(
         dir,
+        descriptor,
         options.http.enabled.then_some(options.http.port),
         options
             .phone_pwa
             .phone_pwa_enabled
             .then_some(&options.phone_pwa),
     )?;
+    // Record launches without exposing the bearer or redirecting inherited stderr.
+    if let Ok((mut file, _)) = crate::storage::regular(
+        &dir.join(log),
+        std::fs::OpenOptions::new().create(true).append(true),
+    ) {
+        use std::io::Write;
+        let _ = writeln!(file, "{} started pid={}", Utc::now(), std::process::id());
+    }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
     let harness_service = http.as_ref().and_then(|server| {
@@ -1355,7 +1428,9 @@ where
     // corrupt one keeps the routes at 503 and starts no scheduler thread.
     // When native_harness is enabled, due schedules dispatch through HarnessPromptExecutor;
     // otherwise they fall back to RecordOnlyDispatcher.
-    let schedule_access = if options.schedules.enabled && http.is_some() {
+    let schedule_access = if options.shared_state && http.is_some() {
+        ScheduleAccess::edit_only(dir)
+    } else if options.schedules.enabled && http.is_some() {
         if let Some(ref service) = harness_service {
             ScheduleAccess::open_with_dispatcher(
                 dir,
@@ -1547,11 +1622,13 @@ where
         .transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()
+        .filter(|_| !options.shared_state)
         .map(|service| {
             HookTimerWorker::spawn(Arc::clone(service), options.hook_timers.tick_interval)
         })
         .transpose()?;
     let mut rag_auto_sync_worker = rag_auto_sync_plan
+        .filter(|_| !options.shared_state)
         .map(|(state, path)| {
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
@@ -1563,6 +1640,7 @@ where
         .transpose()?;
     let mut fr_worker = fr_dispatcher
         .as_ref()
+        .filter(|_| !options.shared_state)
         .map(|dispatcher| {
             FeatureRequestDispatcherWorker::spawn(
                 Arc::clone(dispatcher),
@@ -1570,7 +1648,7 @@ where
             )
         })
         .transpose()?;
-    let mut colab_keepwarm = if options.colab_keepwarm.enabled {
+    let mut colab_keepwarm = if !options.shared_state && options.colab_keepwarm.enabled {
         http.as_ref()
             .and_then(|server| server.colab_controller().cloned())
             .map(|controller| {
@@ -1601,7 +1679,10 @@ where
     let mut pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>> = None;
     let sessions = if http.is_some() {
         let store = ThreadStore::open(dir).map_err(|e| invalid(e.to_string()))?;
-        if let Err(error) = store.reconcile_interrupted_runs(Utc::now()) {
+        // A second process starting does not imply that the primary's runs ended.
+        if !options.shared_state
+            && let Err(error) = store.reconcile_interrupted_runs(Utc::now())
+        {
             eprintln!("warning: interrupted run recovery failed: {error}");
         }
         let mut sessions = SessionService::with_optional_runner(store, runner);
@@ -1639,7 +1720,7 @@ where
     };
     let mut poll = start_poll();
     let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);
-    if !options.slot_refill {
+    if !options.shared_state && !options.slot_refill {
         // Feature off: never leave an old observation for the hook to read.
         let _ = slot_refill_publisher::clear(dir);
     }
@@ -1665,7 +1746,10 @@ where
             if bytes.len() > 192 * 1024 {
                 return Err(invalid("oversized heartbeat"));
             }
-            atomic(&path, &bytes, None)?;
+            // Only the primary publishes its PID and heartbeat to the shared file.
+            if !options.shared_state {
+                atomic(&path, &bytes, None)?;
+            }
             if let Some(store) = &mut telemetry {
                 store.record_heartbeat(started.elapsed(), poll_duration, !status["error"].is_null());
             }
@@ -1676,7 +1760,7 @@ where
                         snapshot: status.clone(),
                         updated_at: status["updated_at"].as_str().map(str::to_owned),
                     });
-                if options.usage_limit_recovery && let Some(sessions) = &sessions {
+                if !options.shared_state && options.usage_limit_recovery && let Some(sessions) = &sessions {
                     server.tick_usage_limit_recovery(
                         &Snapshot { status: &status, providers: &options.providers },
                         sessions,
@@ -1688,11 +1772,13 @@ where
             // Advisory data only: a publish failure must not stop the daemon.
             // Run every tick regardless of the startup flag: `tick` re-reads the
             // config, so enabling publishes and disabling clears, both live.
-            let _ = slot_refill_publisher::tick(dir);
+            if !options.shared_state {
+                let _ = slot_refill_publisher::tick(dir);
+            }
             next = Instant::now() + interval;
         }
         api.serve_one(&status)?;
-        if let Some(watcher) = &pr_watcher {
+        if !options.shared_state && let Some(watcher) = &pr_watcher {
             // Bounded and non-blocking: runs `gh` on a worker thread at most once per
             // interval, and only while at least one PR is watched.
             watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
@@ -2465,6 +2551,7 @@ mod tests {
         options: Options,
         exercise: impl FnOnce(u16, &str) -> T,
     ) -> T {
+        let descriptor = if options.shared_state { "local-api.staging.json" } else { "local-api.json" };
         let stop = Arc::new(AtomicBool::new(false));
         let handle = {
             let (dir, stop) = (dir.to_path_buf(), Arc::clone(&stop));
@@ -2480,7 +2567,7 @@ mod tests {
         };
         let deadline = Instant::now() + LIVE_DAEMON_DEADLINE;
         let endpoint = loop {
-            let parsed = std::fs::read(dir.join("local-api.json"))
+            let parsed = std::fs::read(dir.join(descriptor))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .filter(|v| v["http_port"].is_u64() && v["token"].is_string());
@@ -3533,6 +3620,95 @@ mod tests {
         assert!(!prod.http.enabled);
         assert_eq!(prod.http.port, DEFAULT_HTTP_PORT);
         assert_eq!(prod.environment, RuntimeEnvironment::Production);
+    }
+
+    #[test]
+    fn shared_state_serves_separate_bundles_and_shares_edits_without_dispatch() {
+        let root = temp_root("shared-state");
+        let dir = root.join("daemon");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join("prod.html"), "<html>primary</html>").unwrap();
+        fs::write(root.join("dev.html"), "<html>dev</html>").unwrap();
+        let config = json!({
+            "daemon_http": {"enabled": true, "port": 39180},
+            "daemon_web_host": {"enabled": true, "index_html_path": "prod.html"},
+            "daemon_schedules": {"enabled": true}
+        });
+        fs::write(root.join("config.json"), config.to_string()).unwrap();
+        let mut primary = Options::for_daemon_dir(&dir).unwrap();
+        assert!(primary.schedules.enabled);
+        primary.http.port = 0;
+        let mut args = RunOverrides {
+            staging: true,
+            shared_state: true,
+            web_index: Some(root.join("dev.html")),
+            ..RunOverrides::default()
+        };
+        assert_eq!(Options::for_run(&dir, &args).unwrap().http.port, STAGING_DEFAULT_HTTP_PORT);
+        args.port = Some(0);
+        let dev = Options::for_run(&dir, &args).unwrap();
+        assert!(!dev.schedules.enabled);
+        assert_eq!(dev.http.port, 0);
+        with_live_daemon(&dir, primary, |prod, prod_token| {
+            with_live_daemon(&dir, dev, |stage, stage_token| {
+                assert_ne!(prod, stage);
+                assert_ne!(prod_token, stage_token);
+                for name in ["daemon.lock", "daemon.staging.lock"] {
+                    assert!(dir.join(name).is_file());
+                    assert!(lock(&dir.join(name)).unwrap().is_none());
+                }
+                for name in ["daemon.log", "daemon.staging.log"] {
+                    assert!(dir.join(name).is_file());
+                }
+                for (port, token, wrong, env, descriptor) in [
+                    (prod, prod_token, stage_token, "production", "local-api.json"),
+                    (stage, stage_token, prod_token, "staging", "local-api.staging.json"),
+                ] {
+                    let endpoint: Value = serde_json::from_slice(&fs::read(dir.join(descriptor)).unwrap()).unwrap();
+                    assert_eq!(endpoint["token"], token);
+                    assert_eq!(endpoint["http_port"], port);
+                    assert_eq!(raw_http_get(port, "/v1/status", Some(wrong)).0, 401);
+                    for path in ["/v1/status", "/v1/dashboard"] {
+                        let (code, body) = http_exchange(port, "GET", path, Some(token), "");
+                        assert_eq!(code, 200, "{body}");
+                        assert_eq!(body["environment"], env);
+                    }
+                }
+                assert_eq!(raw_http_get(prod, "/", None).2, "<html>primary</html>");
+                assert_eq!(raw_http_get(stage, "/", None).2, "<html>dev</html>");
+                let (code, body) = http_exchange(prod, "POST", "/v1/projects", Some(prod_token),
+                    r#"{"id":"demo","name":"Demo"}"#);
+                assert_eq!(code, 201, "{body}");
+                assert!(dir.join("projects.json").is_file());
+                let (_, body) = http_exchange(stage, "GET", "/v1/projects", Some(stage_token), "");
+                assert_eq!(body["projects"][0]["id"], "demo", "{body}");
+                let (code, body) = http_exchange(stage, "POST", "/v1/schedules", Some(stage_token),
+                    r#"{"name":"Test","prompt":"test","cadence":{"kind":"interval","interval_secs":3600}}"#);
+                assert_eq!(code, 201, "{body}");
+                let id = body["schedule"]["id"].as_str().unwrap();
+                let run = format!("/v1/schedules/{id}/run");
+                assert_eq!(http_exchange(stage, "POST", &run, Some(stage_token), "").0, 503);
+                let (_, list) = http_exchange(prod, "GET", "/v1/schedules", Some(prod_token), "");
+                assert_eq!(list["schedules"][0]["id"], id, "{list}");
+            });
+        });
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn custom_config_controls_web_index_and_port_without_changing_the_state_root() {
+        let root = temp_root("shared-state-config");
+        let path = root.join("alternate.json");
+        fs::write(root.join("ui.html"), "<html>test</html>").unwrap();
+        fs::write(&path, json!({
+            "daemon_http": {"enabled": true, "port": 39500},
+            "daemon_web_host": {"enabled": true, "index_html_path": "ui.html"}
+        }).to_string()).unwrap();
+        let args = RunOverrides { config: Some(path), ..RunOverrides::default() };
+        let options = Options::for_run(&root.join("daemon"), &args).unwrap();
+        assert_eq!(options.http.port, 39500);
+        assert_eq!(options.web_host.index_html_path, Some(root.join("ui.html")));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

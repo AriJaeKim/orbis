@@ -1141,7 +1141,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
-        "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
+        "/v1/dashboard" | "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
         "/v1/ready" => Some(Resource::Ready),
         "/v1/integrations/t3" => Some(Resource::IntegrationStatus),
         "/v1/integrations/t3/quota-source" | "/v1/t3/quota" => Some(Resource::T3Quota),
@@ -3841,7 +3841,10 @@ fn respond_schedules(
         Some(ScheduleAccess::StoreUnavailable) => {
             return error(503, "schedules_store_unavailable");
         }
-        Some(ScheduleAccess::Ready(service)) => service,
+        Some(ScheduleAccess::EditOnly(_)) if matches!(res, Resource::ScheduleRun(_)) => {
+            return error(503, "endpoint_unavailable");
+        }
+        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => service,
     };
     let now_ms = now.timestamp_millis();
     match (res, head.method) {

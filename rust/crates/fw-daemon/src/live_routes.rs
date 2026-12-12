@@ -4053,7 +4053,7 @@ fn build_live_snapshot_fingerprint(
         skill_dir: effective_skill_dir.map(Path::to_path_buf),
         fw_dir: effective_fw_dir.map(Path::to_path_buf),
         lessons_path: effective_lessons_path.map(Path::to_path_buf),
-        has_schedules: matches!(schedules, Some(ScheduleAccess::Ready(_))),
+        has_schedules: matches!(schedules, Some(ScheduleAccess::Ready(_) | ScheduleAccess::EditOnly(_))),
         toggles_stamp,
         team_gate_stamp,
         gate_queue_stamp,
@@ -4514,7 +4514,7 @@ pub(crate) fn respond_live(
         Vec::new()
     };
     let fw_schedules = match schedules {
-        Some(ScheduleAccess::Ready(service)) => match service.store().list() {
+        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => match service.store().list() {
             Ok(items) => {
                 let with_status = |status| items.iter().filter(|s| s.status == status).count();
                 json!({
