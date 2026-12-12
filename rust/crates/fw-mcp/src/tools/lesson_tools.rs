@@ -573,25 +573,22 @@ fn resolve_store_path(
             {
                 return None;
             }
-            // Never overwrite a Python SQLite database with JSON; map `.sqlite3`/`.db` to `.json`.
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.ends_with(".sqlite3") || lower.ends_with(".db") {
-                let stem = Path::new(trimmed)
-                    .file_stem()
-                    .and_then(|st| st.to_str())
-                    .filter(|st| !st.is_empty())
-                    .unwrap_or("coach-lessons");
-                format!("{stem}.json")
-            } else {
-                trimmed.to_owned()
-            }
+            trimmed.to_owned()
         }
         Some(_) => return None,
     };
 
     match coach.get("store_dir") {
         None | Some(Value::Null) => {
-            let path = skill_root.join(DEFAULT_STORE_SUBDIR).join(store_file_raw);
+            let mut path = skill_root.join(DEFAULT_STORE_SUBDIR).join(&store_file_raw);
+            let legacy = skill_root.join("lessons").join("lessons.sqlite3");
+            if store_file_raw.eq_ignore_ascii_case("lessons.sqlite3")
+                || (coach.get("store_file").is_none()
+                    && !path.try_exists().ok()?
+                    && legacy.try_exists().ok()?)
+            {
+                path = legacy;
+            }
             Some((path, Some(skill_root.to_path_buf())))
         }
         Some(Value::String(raw_dir)) => {
@@ -1475,6 +1472,11 @@ fn load_store(cfg: &CoachConfig) -> Result<LessonStore, String> {
             let bytes = read
                 .bytes
                 .ok_or_else(|| "lesson store bytes missing".to_owned())?;
+            if fw_core::coach_sqlite::is_database(&cfg.store_path) {
+                let doc = fw_core::coach_sqlite::read(&cfg.store_path, MAX_STORE_BYTES)
+                    .map_err(|_| "unreadable lesson database".to_owned())?;
+                return parse_store_bytes(doc.to_string().as_bytes());
+            }
             parse_store_bytes(&bytes)
         }
         SourceState::UnsafePath => {
@@ -1988,6 +1990,20 @@ fn save_store_atomic(cfg: &CoachConfig, store: &LessonStore) -> Result<(), Strin
         return Err("lesson store exceeds maximum byte limit".to_owned());
     }
 
+    if fw_core::coach_sqlite::is_database(&cfg.store_path) {
+        return fw_core::coach_sqlite::append(&cfg.store_path, MAX_STORE_BYTES, &doc, |current| {
+            parse_store_bytes(current.to_string().as_bytes()).is_ok_and(|old| {
+                old.generation == store.generation
+                    && old.events.len() <= store.events.len()
+                    && old
+                        .events
+                        .iter()
+                        .zip(&store.events)
+                        .all(|(a, b)| a.to_json() == b.to_json())
+            })
+        })
+        .map_err(|_| "lesson database changed or unavailable".to_owned());
+    }
     let pid = std::process::id();
     let mut created_tmp: Option<(PathBuf, fs::File)> = None;
     for attempt in 0..TEMP_FILE_MAX_ATTEMPTS {

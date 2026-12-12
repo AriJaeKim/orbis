@@ -189,11 +189,21 @@ fn tools_list_gates_lesson_tools_by_config_and_pin() {
 
 #[test]
 fn full_lifecycle_across_all_seven_lesson_tools() {
+    lifecycle(false);
+}
+
+#[test]
+fn sqlite_lifecycle_reaches_daemon_and_prompt_hook() {
+    lifecycle(true);
+}
+
+fn lifecycle(sqlite: bool) {
     let dir = TempDir::new("lifecycle");
-    dir.write(
-        "config.json",
-        &serde_json::to_string(&enabled_config("on", "enforce", true, 20)).unwrap(),
-    );
+    let mut config = enabled_config("on", "enforce", true, 20);
+    if sqlite {
+        config["workflow_rules"]["coach"]["store_file"] = json!("lessons.sqlite3");
+    }
+    dir.write("config.json", &serde_json::to_string(&config).unwrap());
 
     let mut proposer = server_for(&dir, Some("N"));
     let mut verifier = server_for(&dir, Some("TC"));
@@ -338,6 +348,52 @@ fn full_lifecycle_across_all_seven_lesson_tools() {
     assert_eq!(st1["lessons"], 2);
     assert_eq!(st1["states"]["active"], 1);
     assert_eq!(st1["states"]["proposed"], 1);
+    if sqlite {
+        use fw_hooks::lesson_prompt_inject::{evaluate_event, LessonInjectConfig};
+        let path = dir.path.join("lessons/lessons.sqlite3");
+        let snap = fw_daemon::coach_lessons::load_snapshot_from_path(&path, None).unwrap();
+        assert_eq!(snap.active_count, Some(1));
+        assert_eq!(snap.pending_l2_count, Some(0));
+        let mut cfg = LessonInjectConfig {
+            enabled: true,
+            skill_dir: Some(dir.path.clone()),
+            ..Default::default()
+        };
+        let event = json!({"hook_event_name":"UserPromptSubmit","prompt":"cargo clippy warnings"});
+        assert!(evaluate_event(&event, &cfg)
+            .unwrap()
+            .to_string()
+            .contains("L000001"));
+        cfg.enabled = false;
+        assert!(evaluate_event(&event, &cfg).is_none());
+        assert!(!dir.path.join("daemon/coach-lessons.json").exists());
+
+        // Replay historical owner decisions without enabling new L2 approvals.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let append = |id: &str, kind: &str| {
+            assert_eq!(db.execute(
+                "INSERT INTO events(lesson_id,seq,kind,actor,payload,created_at)
+                 SELECT ?1,MAX(seq)+1,?2,'owner','{}',MAX(created_at)+1 FROM events WHERE lesson_id=?1",
+                [id, kind],
+            ).unwrap(), 1);
+        };
+        append("L000001", "rolled_back");
+        cfg.enabled = true;
+        assert!(evaluate_event(&event, &cfg).is_none());
+        append("L000002", "verified");
+        append("L000002", "l2_pending");
+        let snapshot = || fw_daemon::coach_lessons::load_snapshot_from_path(&path, None).unwrap();
+        let pending = snapshot();
+        assert_eq!(pending.active_count, Some(0));
+        assert_eq!(pending.pending_l2_count, Some(1));
+        assert!(fw_hooks::lesson_prompt_inject::load_live_lessons(&cfg).unwrap().is_empty());
+        append("L000002", "approved");
+        let approved = snapshot();
+        assert_eq!(approved.pending_l2_count, Some(0));
+        assert_eq!(approved.approved_count, Some(1));
+        assert_eq!(fw_hooks::lesson_prompt_inject::load_live_lessons(&cfg).unwrap().len(), 1);
+        assert_eq!(db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+    }
 }
 
 #[test]
