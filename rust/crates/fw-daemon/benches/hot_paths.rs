@@ -48,17 +48,31 @@ fn payload(bytes: usize, html: bool) -> String {
     text
 }
 
-fn gzip(c: &mut Criterion) {
-    let mut group = c.benchmark_group("gzip");
-    for (kind, bytes) in [("html", HTML_BYTES)]
-        .into_iter()
-        .chain(LIVE_KIB.map(|n| ("live_json", n * KIB)))
-    {
-        let data = payload(bytes, kind == "html");
-        group.throughput(Throughput::Bytes(bytes as u64));
-        group.bench_function(BenchmarkId::new(kind, bytes), |b| {
-            b.iter(|| gzip_compress(black_box(data.as_bytes())).unwrap())
-        });
+fn compression(c: &mut Criterion) {
+    use fw_daemon::web_host_routes::zstd_compress;
+
+    for (name, compress) in [
+        (
+            "gzip",
+            gzip_compress as fn(&[u8]) -> std::io::Result<Vec<u8>>,
+        ),
+        ("zstd", zstd_compress),
+    ] {
+        let mut group = c.benchmark_group(name);
+        for (kind, bytes) in [("html", HTML_BYTES)]
+            .into_iter()
+            .chain(LIVE_KIB.map(|n| ("live_json", n * KIB)))
+        {
+            let data = payload(bytes, kind == "html");
+            eprintln!(
+                "{name}/{kind}/{bytes}: {} bytes",
+                compress(data.as_bytes()).unwrap().len()
+            );
+            group.throughput(Throughput::Bytes(bytes as u64));
+            group.bench_function(BenchmarkId::new(kind, bytes), |b| {
+                b.iter(|| compress(black_box(data.as_bytes())).unwrap())
+            });
+        }
     }
 }
 
@@ -167,5 +181,5 @@ fn hashing(c: &mut Criterion) {
     }
 }
 
-criterion_group!(hot_paths, gzip, rag, logs, hashing);
+criterion_group!(hot_paths, compression, rag, logs, hashing);
 criterion_main!(hot_paths);
