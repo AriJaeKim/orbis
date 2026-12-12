@@ -1403,6 +1403,17 @@ where
         if let Some(ref backend) = local_rag_backend {
             composite_rag = composite_rag.with_rag_backend(Arc::clone(backend));
         }
+        // No local embedding model ships yet, so the provider reports `embedder_unavailable`
+        // and retrieval stays lexical-only until a `QueryEmbedder` is plugged in here.
+        if let Some(provider) = crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
+            &fw_dir,
+            Arc::new(crate::rag_vector_provider::UnavailableEmbedder),
+            local_rag_backend
+                .as_deref()
+                .and_then(crate::live_routes::RagBackend::symbol_rebuild_path),
+        ) {
+            composite_rag = composite_rag.with_vectors(Arc::new(provider));
+        }
         let dynamic_rag_stage = Arc::new(crate::dynamic_rag::DynamicRagStage::with_policy_store(
             crate::dynamic_rag::RagPolicyStore::new(dir),
             Some(Arc::new(composite_rag)),

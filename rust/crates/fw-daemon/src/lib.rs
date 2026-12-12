@@ -70,6 +70,9 @@ mod rag_collections;
 mod rag_indexer;
 mod rag_rebuild;
 pub mod rag_sqlite;
+pub mod rag_vector_provider;
+#[cfg(test)]
+mod rag_golden_eval;
 pub mod regression;
 pub mod restart_continuation;
 pub mod repo_updater;

@@ -76,6 +76,9 @@ pub const MIN_RAG_INJECT_BYTES: usize = 256;
 pub const RAG_STAGE_TIMEOUT_MS: u64 = 1_500;
 /// Minimum configurable RAG stage timeout (50 ms).
 pub const MIN_RAG_STAGE_TIMEOUT_MS: u64 = 50;
+/// Hard wall-clock budget (ms) for the whole vector stage: query embedding, shard scan and
+/// preview lookup. A slow or offline embedder is abandoned after this and lexical results stand.
+pub const VECTOR_STAGE_TIMEOUT_MS: u64 = 250;
 
 /// Default token budget for desktop / power-user prompts.
 pub const DESKTOP_TOKEN_BUDGET: u32 = 1_500;
@@ -1454,6 +1457,59 @@ fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<RagHitItem> {
 pub trait RagVectorProvider: Send + Sync {
     fn query(&self, text: &str, project: Option<&str>, metadata_only: bool)
     -> Option<CompactQuery>;
+
+    /// Ranked vector hits for `text`, or the honest reason none could be produced.
+    /// Live providers that stream sharded collections override this; the default
+    /// adapts [`RagVectorProvider::query`].
+    fn search(
+        &self,
+        text: &str,
+        project: Option<&str>,
+        metadata_only: bool,
+        top_k: usize,
+    ) -> VectorSearch {
+        match self.query(text, project, metadata_only) {
+            Some(compact) => VectorSearch::Hits(compact.hits(top_k)),
+            None => VectorSearch::Fallback(VectorFallbackReason::NoQueryEmbedding),
+        }
+    }
+}
+
+/// Result of one vector-stage search.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VectorSearch {
+    /// The vector index was searched (the list may be empty).
+    Hits(Vec<RagHitItem>),
+    /// Retrieval stays lexical-only for the stated reason. No semantic score is invented.
+    Fallback(VectorFallbackReason),
+}
+
+/// Whether the vector stage contributed to this retrieval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorMode {
+    /// BM25 and vector lists were fused with reciprocal-rank fusion.
+    HybridRrf,
+    /// Only lexical results are returned; see `vector_fallback_reason`.
+    LexicalFallback,
+}
+
+/// Why a configured vector stage returned no vector list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorFallbackReason {
+    /// The provider had no query embedding for this request.
+    NoQueryEmbedding,
+    /// No local embedder is configured or it reported itself unhealthy.
+    EmbedderUnavailable,
+    /// No vector collection exists for the requested project.
+    NoCollection,
+    /// The shard search or preview lookup failed.
+    SearchFailed,
+    /// The stage exceeded [`VECTOR_STAGE_TIMEOUT_MS`] (or the remaining stage budget).
+    StageTimeout,
+    /// The provider panicked or its worker thread could not start.
+    ProviderFailed,
 }
 
 pub struct CompactQuery {
@@ -1485,12 +1541,21 @@ impl CompactQuery {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RagStageTimings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// SQLite FTS5 BM25 stage (also accepted as `fts_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "fts_ms")]
     pub lexical_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Reciprocal-rank fusion stage (also accepted as `rrf_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "rrf_ms")]
     pub fusion_ms: Option<u64>,
+    /// Wall time of the whole retrieval; recorded only when a vector stage is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_mode: Option<VectorMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_fallback_reason: Option<VectorFallbackReason>,
 }
 
 impl RagStageTimings {
@@ -1612,6 +1677,7 @@ impl fmt::Debug for CompositeLocalRagRetriever {
         f.debug_struct("CompositeLocalRagRetriever")
             .field("thread_state_dir", &self.thread_state_dir)
             .field("has_rag_backend", &self.rag_backend.is_some())
+            .field("has_vectors", &self.vectors.is_some())
             .field("has_federated", &self.federated.is_some())
             .finish()
     }
@@ -1650,6 +1716,7 @@ impl CompositeLocalRagRetriever {
         self
     }
 
+    /// Attach a vector provider for hybrid BM25 + vector reciprocal-rank fusion.
     #[must_use]
     pub fn with_vectors(mut self, provider: Arc<dyn RagVectorProvider>) -> Self {
         self.vectors = Some(provider);
@@ -1800,15 +1867,29 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 }
                 if let Some(provider) = &self.vectors {
                     let vector_start = Instant::now();
-                    if let Some(compact) = provider.query(query, project, metadata_only) {
-                        let vectors = compact.hits(max_hits.max(1));
-                        times.vector_ms = Some(elapsed_ms(vector_start));
-                        if !vectors.is_empty() {
-                            let fusion_start = Instant::now();
-                            hits = fuse(hits, vectors);
-                            times.fusion_ms = Some(elapsed_ms(fusion_start));
+                    let budget = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS)
+                        .min(timeout.saturating_sub(started.elapsed()));
+                    let top_k = max_hits.max(1);
+                    match run_vector_stage(provider, query, project, metadata_only, top_k, budget)
+                    {
+                        VectorSearch::Hits(vectors) => {
+                            times.vector_ms = Some(elapsed_ms(vector_start));
+                            times.vector_mode = Some(VectorMode::HybridRrf);
+                            if !vectors.is_empty() {
+                                let fusion_start = Instant::now();
+                                hits = fuse(hits, vectors);
+                                times.fusion_ms = Some(elapsed_ms(fusion_start));
+                            }
+                        }
+                        VectorSearch::Fallback(reason) => {
+                            if reason == VectorFallbackReason::StageTimeout {
+                                times.vector_ms = Some(elapsed_ms(vector_start));
+                            }
+                            times.vector_mode = Some(VectorMode::LexicalFallback);
+                            times.vector_fallback_reason = Some(reason);
                         }
                     }
+                    times.total_ms = Some(elapsed_ms(started));
                 }
                 if !available && hits.is_empty() {
                     return (RagRetrievalOutcome::Unavailable, times);
@@ -1829,6 +1910,40 @@ impl RagRetriever for CompositeLocalRagRetriever {
             times.lexical_ms = Some(elapsed_ms(started));
         }
         (outcome, times)
+    }
+}
+
+/// Run one vector search on a worker so a slow embedder or shard scan cannot stall the turn.
+fn run_vector_stage(
+    provider: &Arc<dyn RagVectorProvider>,
+    query: &str,
+    project: Option<&str>,
+    metadata_only: bool,
+    top_k: usize,
+    budget: Duration,
+) -> VectorSearch {
+    if budget.is_zero() {
+        return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
+    }
+    let (tx, rx) = mpsc::channel();
+    let provider = Arc::clone(provider);
+    let (query, project) = (query.to_owned(), project.map(str::to_owned));
+    let spawned = thread::Builder::new()
+        .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
+        .spawn(move || {
+            let _ = tx.send(provider.search(&query, project.as_deref(), metadata_only, top_k));
+        });
+    if spawned.is_err() {
+        return VectorSearch::Fallback(VectorFallbackReason::ProviderFailed);
+    }
+    match rx.recv_timeout(budget) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            VectorSearch::Fallback(VectorFallbackReason::StageTimeout)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            VectorSearch::Fallback(VectorFallbackReason::ProviderFailed)
+        }
     }
 }
 
@@ -2546,9 +2661,15 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].score, 99.0);
         assert!(searched.vector_ms.is_some() && searched.fusion_ms.is_none());
+        // No query embedding is an honest, labelled lexical-only run; nothing is faked.
         assert_eq!(
             serde_json::to_value(absent).unwrap(),
-            serde_json::json!({"lexical_ms": absent.lexical_ms.unwrap()})
+            serde_json::json!({
+                "lexical_ms": absent.lexical_ms.unwrap(),
+                "total_ms": absent.total_ms.unwrap(),
+                "vector_mode": "lexical_fallback",
+                "vector_fallback_reason": "no_query_embedding",
+            })
         );
     }
 

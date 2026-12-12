@@ -19228,6 +19228,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 lexical_ms: Some(7),
                 vector_ms: Some(3),
                 fusion_ms: Some(0),
+                total_ms: Some(11),
+                vector_mode: Some(crate::dynamic_rag::VectorMode::HybridRrf),
+                vector_fallback_reason: None,
             },
             rag_status: "ok".to_owned(),
             rag_sources: vec!["docs:docs/guide.md".to_owned()],
@@ -19237,7 +19240,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let mut wire = serde_json::to_value(&payload).unwrap();
         assert_eq!(
             wire["stage_timings"],
-            json!({"lexical_ms":7,"vector_ms":3,"fusion_ms":0})
+            json!({"lexical_ms":7,"vector_ms":3,"fusion_ms":0,"total_ms":11,"vector_mode":"hybrid_rrf"})
         );
         wire.as_object_mut().unwrap().remove("stage_timings");
         let legacy: RagTracePayload = serde_json::from_value(wire.clone()).unwrap();

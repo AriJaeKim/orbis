@@ -631,6 +631,88 @@ fn search(
     Ok(best)
 }
 
+/// One compact-shard match, still keyed by the chunk digest the indexer wrote.
+pub(crate) struct ShardHit {
+    pub(crate) digest: String,
+    pub(crate) score: f32,
+}
+
+/// Why a sharded search produced no list; lets callers report an honest fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShardSearchError {
+    /// No enabled, readable shard exists for the requested scope.
+    NoShards,
+    /// The shard scan hit its deadline.
+    DeadlineExceeded,
+    Failed,
+}
+
+/// Search every enabled non-personal shard of one project (or, with `cross_project`,
+/// of the global scope plus every project) and merge by cosine score. A project
+/// selects physical shards; it is never a post-filter over a shared top-K.
+pub(crate) fn search_sharded(
+    root: &Path,
+    project: Option<&str>,
+    cross_project: bool,
+    scope: &str,
+    vector: &[f32],
+    top_k: usize,
+) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
+    if project.is_some_and(|id| !slug(id)) {
+        return Err(ShardSearchError::NoShards);
+    }
+    let _guard = LOCK.lock().map_err(|_| ShardSearchError::Failed)?;
+    let catalog = Catalog::load(root).map_err(|_| ShardSearchError::NoShards)?;
+    let mut entries = if cross_project {
+        catalog.inventory(root)
+    } else {
+        Ok(catalog.for_project(project))
+    }
+    .map_err(|_| ShardSearchError::NoShards)?;
+    entries.retain(|e| e.enabled && e.key.domain != Domain::Personal);
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    // Missing shard files are the normal "never indexed" case, not a search failure.
+    let populated = entries
+        .iter()
+        .any(|e| e.key.parts(root).is_ok_and(|parts| !parts.is_empty()));
+    if !populated {
+        return Err(ShardSearchError::NoShards);
+    }
+    search(root, &entries, scope, vector, top_k)
+        .map(|hits| {
+            hits.into_iter()
+                .map(|hit| ShardHit {
+                    digest: hit.digest,
+                    score: hit.score,
+                })
+                .collect()
+        })
+        .map_err(|error| match error {
+            "scan_limit" => ShardSearchError::DeadlineExceeded,
+            UNAVAILABLE | INVALID => ShardSearchError::NoShards,
+            _ => ShardSearchError::Failed,
+        })
+}
+
+/// Write one compact vector through the production upsert path (test fixtures only).
+#[cfg(test)]
+pub(crate) fn put_for_test(
+    root: &Path,
+    project: Option<&str>,
+    domain: &str,
+    scope: &str,
+    digest: &str,
+    vector: &[f32],
+) {
+    let key = Key {
+        project_id: project.map(str::to_owned),
+        domain: serde_json::from_value(json!(domain)).unwrap(),
+        id: None,
+    };
+    upsert(root, &key, scope, digest, Some("synthetic/golden"), vector, AUTO_SHARD_VECTOR_CAP)
+        .unwrap();
+}
+
 fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Result<Value> {
     let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
     let mut catalog = Catalog::load(root)?;
