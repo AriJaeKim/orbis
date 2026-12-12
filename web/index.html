@@ -34465,7 +34465,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       liveRunning = !!running;
       const stopping = liveRunning || demoRunning;
       syncRunningComposerButtons();
-      syncOrchWorkingBubble(stopping, promptId);
+      if (running) {
+        afterSendPaint(() => {
+          if (activeLivePromptId === promptId && liveRunning) syncOrchWorkingBubble(true, promptId);
+        });
+      } else {
+        syncOrchWorkingBubble(stopping, promptId);
+      }
     }
 
     function updateSend() {
@@ -34484,6 +34490,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     try { inline.value = sessionStorage.getItem(ORCH_PAGE.draftKey) ?? inline.value; } catch (_) {}
     updateGoalClarity();
 
+    // A microtask would still run before paint. Let the browser present the turn first.
+    function afterSendPaint(work) {
+      window.requestAnimationFrame(() => setTimeout(work, 0));
+    }
+
     function atBottom() {
       return stream.scrollHeight - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap;
     }
@@ -34495,7 +34506,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     function addEntry(kind, label, message, meta) {
-      const follow = isOrchVisible() && atBottom();
+      const follow = !meta?.sending && isOrchVisible() && atBottom();
       const emptyBanner = stream.querySelector(".fw-gemini-empty");
       if (emptyBanner) emptyBanner.remove();
       const row = document.createElement("article");
@@ -34601,7 +34612,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       while (stream.childElementCount > ORCH_PAGE.streamLimit) stream.firstElementChild.remove();
       if (follow) jumpToLatest();
-      else if (isOrchVisible()) {
+      else if (!meta?.sending && isOrchVisible()) {
         hasNew = true;
         chip.hidden = false;
       }
@@ -34746,8 +34757,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
-    function openPage() {
+    function openPage(sending = false) {
       if (pageEl && pageEl.classList.contains("is-docked-main")) {
+        if (sending === true) {
+          if (!isOrchVisible()) window.switchTab?.("chats");
+          afterSendPaint(() => {
+            if (!isOrchVisible()) return;
+            renderOptions();
+            refreshOrchLiveStatus();
+          });
+          return;
+        }
         if (typeof window.switchTab === "function") window.switchTab("chats");
         renderOptions();
         refreshOrchLiveStatus();
@@ -34950,13 +34970,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => finishAdhocDispatch(result, promptText));
       }
-      if (opts?.overview) openPage();
+      if (opts?.overview) openPage(true);
       if (!opts?.existingEntry) {
         inline.value = "";
         draft.value = "";
-        updateGoalClarity();
+        afterSendPaint(() => {
+          if (!inline.value && !draft.value) updateGoalClarity();
+        });
       }
-      const userEntry = opts?.existingEntry || addEntry("user", "You", promptText);
+      const userEntry = opts?.existingEntry || addEntry("user", "You", promptText, { sending: true });
       const receipt = userEntry.row.querySelector(".orch-send-state") || document.createElement("div");
       receipt.className = "orch-send-state";
       receipt.setAttribute("role", "status");
@@ -34978,7 +35000,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       };
       if (!opts?.skipEnsureThread) {
         try {
-          await window.__fwEnsureConversationThread?.(promptText, userEntry.row);
+          await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint);
         } catch (err) {
           return fail(err.message || "Could not create thread");
         }
@@ -34994,7 +35016,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let turnOutcome = null;
       setOrchSendRunning(true, promptId);
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText })).then((result) => {
+      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, afterSendPaint })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
           latestWorkSnapshot = null;
@@ -36021,7 +36043,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       $("composerOutputMeta").textContent = "Live Prompter · Running (" + (sel.resolvedModel || familyVal || "Auto") + ")…";
       $("composerOutputBody").textContent = "Dispatching prompt to local live backend…";
       showToast("Prompt sent…");
-      openPromptConsoleForSubmission({ prompt, env, sel, res, clarifyOn, delSum });
+      const openConsole = () => openPromptConsoleForSubmission({ prompt, env, sel, res, clarifyOn, delSum });
+      if (submitOpts?.afterSendPaint) {
+        submitOpts.afterSendPaint?.(() => {
+          if (window.__fwActivePromptId === activePromptId) openConsole();
+        });
+      } else openConsole();
     }
 
     if (fromOrbit) {
@@ -68501,7 +68528,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (thr && content) thr.snippet = String(content).slice(0, 120);
   };
 
-  async function ensureConversationThread(promptText, pendingRow) {
+  async function ensureConversationThread(promptText, pendingRow, afterPaint) {
     if (pendingRow && window.innerWidth < 1024) setDrawerOpen(false);
     const cur = String(activeThreadId || window.__fwActiveChatThreadId || "");
     if (cur && cur !== MAIN_CONSOLE_ID && cur !== "subs-console") {
@@ -68570,8 +68597,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         orchStream.querySelectorAll(".orch-entry").forEach((el) => el.remove());
       }
     }
-    renderThreadList(allThreads, false);
-    renderSideChatsBar();
+    const refreshLists = () => {
+      renderThreadList(allThreads, false);
+      renderSideChatsBar();
+    };
+    if (afterPaint) afterPaint(refreshLists);
+    else refreshLists();
     return { threadId: newId, title: autoTitle, created: true };
   }
   window.__fwEnsureConversationThread = ensureConversationThread;

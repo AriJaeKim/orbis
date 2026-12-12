@@ -31,9 +31,12 @@ function setup(width: number, overview: boolean) {
   const panel = $("tab-overview");
   panel.classList.toggle("is-active", !overview);
   const stream = $("orchStream");
-  Object.defineProperty(stream, "scrollHeight", { value: 800 });
+  const measure = vi.fn(() => 800);
+  Object.defineProperty(stream, "scrollHeight", { get: measure });
+  const append = vi.spyOn(stream, "append");
+  const frames: FrameRequestCallback[] = [];
   const win = Object.assign(new EventTarget(), {
-    innerWidth: width, __fwActiveChatThreadId: overview ? "main" : "existing",
+    requestAnimationFrame: (cb: FrameRequestCallback) => frames.push(cb), innerWidth: width, __fwActiveChatThreadId: overview ? "main" : "existing",
     __fwCloseLeftDrawer: () => $("sidebar").classList.remove("is-open"),
     fwReplySettings: { projectFor: vi.fn(), notify: vi.fn() },
     __fwRecordLocalThreadMessage: vi.fn(),
@@ -62,8 +65,8 @@ function setup(width: number, overview: boolean) {
     const invalidateLiveRenderFingerprints = noop, saveLivePrefs = noop;`,
     section("window.switchTab = switchTab;", "function updateOrbitLauncherSummary("),
     section("function setDrawerOpen(open) {", "if (toggleBtn) toggleBtn.addEventListener"),
-    section("function atBottom() {", "function setStatus(label, tone"),
-    section("function openPage() {", "function closePage()"),
+    section("function afterSendPaint(work) {", "function setStatus(label, tone"),
+    section("function openPage(sending = false) {", "function closePage()"),
     section("function isAdhocRoutingActive()", "const STEER_STATE_WAITING"),
     section('form.addEventListener("submit", async (event) => {\n      event.preventDefault();\n      let message', 'clarify.addEventListener'),
     section("async function ensureConversationThread(", "window.__fwEnsureConversationThread = ensureConversationThread;"),
@@ -73,9 +76,10 @@ function setup(width: number, overview: boolean) {
   ].join("\n"))(win, $, fetch);
   const input = $(overview ? "composerTextarea" : "orchDraft") as HTMLTextAreaElement;
   input.value = "hello";
+  const start = performance.now();
   if (overview) $("composerSendBtn").click();
   else $("orchCompose").dispatchEvent(new Event("submit", { cancelable: true }));
-  return { input, page, stream, win, requests };
+  return { input, page, stream, win, requests, measure, append, elapsed: performance.now() - start };
 }
 
 for (const width of [390, 1280]) {
@@ -132,4 +136,18 @@ it("retries thread creation without losing the prompt or sending to the console"
   await vi.waitFor(() => expect(row.textContent).toContain("Sent"));
   expect(stream.querySelectorAll('[data-kind="user"]')).toHaveLength(1);
 });
+
+for (const overview of [true, false]) {
+  it(`commits one row before network completion in ${overview ? "Overview" : "Full Chat"}`, () => {
+    const samples = Array.from({ length: 15 }, () => setup(390, overview));
+    const times = samples.map(s => s.elapsed).sort((a, b) => a - b);
+    console.info("Synchronous send median (ms)", times[7], "scroll measurements", samples[0].measure.mock.calls.length);
+    expect(times[7]).toBeLessThan(16);
+    for (const { append, measure, requests } of samples) {
+      expect(append).toHaveBeenCalledTimes(1);
+      expect(measure).toHaveBeenCalledTimes(1);
+      expect(requests.map(r => r.url)).toEqual(overview ? ["/v1/threads"] : []);
+    }
+  });
+}
 
