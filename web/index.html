@@ -35560,7 +35560,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let turnOutcome = null;
       setOrchSendRunning(true, promptId);
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, sideChat: opts?.sideChat, afterSendPaint, project: createdProject })).then((result) => {
+      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
           latestWorkSnapshot = null;
@@ -36548,6 +36548,41 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, { project, skipNlRoute: true, skipEnsureThread: true });
+  const THREAD_BUSY_RETRY_MS = 5000;
+  // Keep the original serialized request (including thread, prompt ID and attachments).
+  // Only a definite rejection before execution is safe to retry automatically.
+  async function sendThreadPrompt(send, receipt, controller) {
+    const { signal } = controller;
+    for (;;) {
+      signal.throwIfAborted();
+      const resp = await send();
+      const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
+      if (resp.status !== 409 || (data.error?.code ?? data.error) !== "thread_prompt_already_running") {
+        return { resp, data };
+      }
+      await new Promise(resolve => {
+        receipt.textContent = "Previous turn still running — queued to send next. ";
+        const resume = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", resume);
+          receipt.textContent = "Working…";
+          resolve();
+        };
+        const timer = setTimeout(resume, THREAD_BUSY_RETRY_MS);
+        signal.addEventListener("abort", resume, { once: true });
+        for (const [label, action] of [["Retry now", resume], ["Cancel", () => controller.abort()]]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "mini-btn";
+          button.textContent = label;
+          button.addEventListener("click", action, { once: true });
+          receipt.append(button);
+        }
+        if (signal.aborted) resume();
+      });
+    }
+  }
+
   async function submitComposer(promptOverride, submitOpts) {
     const activePromptId = (submitOpts && submitOpts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
     const ta = $("composerTextarea");
@@ -36788,24 +36823,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         });
-      let resp = await fetch("/api/prompt", {
+      const post = () => fetch("/api/prompt", {
         method: "POST",
         credentials: "same-origin",
         headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
         signal: ac.signal,
         body: promptBody,
       });
-      if (resp.status === 401) {
+      const { resp, data } = await sendThreadPrompt(async () => {
+        const response = await post();
+        if (response.status !== 401) return response;
         await fetch("/", { method: "HEAD", credentials: "same-origin", cache: "no-store", signal: ac.signal }).catch(() => null);
-        resp = await fetch("/api/prompt", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
-          signal: ac.signal,
-          body: promptBody,
-        });
-      }
-      const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
+        return post();
+      }, submitOpts?.receipt || $("composerOutputBody"), ac);
       if (!resp.ok || !data.ok) {
         const rawErr = data && data.error;
         const errMsg = (rawErr && typeof rawErr === "object")

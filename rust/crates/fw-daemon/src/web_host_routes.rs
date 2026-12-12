@@ -291,6 +291,8 @@ pub const CLI_PROMPT_TIMEOUT_ENV: &str = "FW_CLI_PROMPT_TIMEOUT_SECS";
 /// Bounded inactivity (idle) timeout for interactive cloud CLI prompt execution (`claude`, `codex`, `gemini`, `agy`).
 /// Resets whenever stdout or stderr emits output/traces; active runs may continue up to [`cli_activity_hard_ceiling`].
 pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Interactive agy may stay silent during long reasoning and tool calls.
+const AGY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Extended bounded inactivity timeout for scheduled autopilot cloud CLI prompt runs.
 pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Multiplier mapping an idle timeout to its activity-extended hard safety ceiling.
@@ -3498,6 +3500,7 @@ fn effective_cli_prompt_timeout(default: Duration) -> Duration {
 #[derive(Debug, Clone)]
 pub struct StdCliPromptRunner {
     timeout: Duration,
+    agy_timeout: Duration,
     max_output_bytes: usize,
     path_override: Option<OsString>,
     workspace_dir_override: Option<PathBuf>,
@@ -3517,6 +3520,7 @@ impl StdCliPromptRunner {
     pub fn new() -> Self {
         Self {
             timeout: effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT),
+            agy_timeout: effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
@@ -3537,6 +3541,7 @@ impl StdCliPromptRunner {
     pub fn for_scheduled() -> Self {
         Self {
             timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
+            agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
@@ -3555,6 +3560,7 @@ impl StdCliPromptRunner {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(MIN_CLI_RUNNER_TIMEOUT);
+        self.agy_timeout = self.timeout;
         self
     }
 
@@ -3961,7 +3967,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 .and_then(|_| find_agy_executable(path_var.as_deref(), self.path_override.is_none()));
             if let (Some(exe), Some(home_dir)) = (agy_exe, agy_home) {
                 let (agy_args, agy_model) =
-                    build_agy_command_args_for_mode(request, self.timeout, stream_json)?;
+                    build_agy_command_args_for_mode(request, self.agy_timeout, stream_json)?;
                 program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
@@ -4165,8 +4171,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 emit_stream_line_to_trace(line, pid, store, started, &saw_terminal);
             }
         };
-        let idle_timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
-        let hard_deadline = started + cli_activity_hard_ceiling(self.timeout);
+        let idle_timeout = if is_agy_json { self.agy_timeout } else { self.timeout };
+        let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
+        let hard_deadline = started + cli_activity_hard_ceiling(idle_timeout);
         let timeout_err = |code: &'static str| {
             push_trace(PromptTraceEvent::new(
                 "error",
@@ -4641,7 +4648,24 @@ impl HarnessPromptExecutor {
         self.loopback_candidates(provider, model)
     }
 
-    fn execute_via_loopback(
+    /// Pin a healthy endpoint before accepting a delegate. Never fall back to a CLI,
+    /// another provider, or an API-key target for a text-only task.
+    pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
+        self.loopback_runner.as_ref()?;
+        if provider == COLAB_PROVIDER
+            && self.colab_checker.as_ref().is_some_and(|checker| !checker.is_colab_available())
+        {
+            return None;
+        }
+        let probe = self.health_probe.as_ref()?;
+        let endpoint = self.loopback_endpoints.iter().find(|ep| {
+            ep.provider == provider && is_strict_ipv4_loopback_http_url(&ep.base_url)
+                && probe.is_healthy(&ep.base_url)
+        })?;
+        Some((self.clone().with_loopback_endpoints(vec![endpoint.clone()]), endpoint.model.clone()))
+    }
+
+    pub(crate) fn execute_via_loopback(
         &self,
         request: &ResolvedPromptRequest,
     ) -> Result<PromptExecutionOutput, PromptError> {
@@ -14664,6 +14688,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 4. Scheduled runner and schedule dispatcher wire SCHEDULED_CLI_PROMPT_TIMEOUT.
         let expected_interactive = effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT);
+        assert_eq!(StdCliPromptRunner::new().agy_timeout, effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT));
+        assert_eq!(StdCliPromptRunner::new().with_timeout(MIN_CLI_RUNNER_TIMEOUT).agy_timeout, MIN_CLI_RUNNER_TIMEOUT);
         let expected_scheduled = effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT);
         assert_eq!(StdCliPromptRunner::new().timeout(), expected_interactive);
         assert_eq!(
@@ -16045,6 +16071,116 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         fn is_colab_available(&self) -> bool {
             self.0
         }
+    }
+
+    #[test]
+    fn thread_prompt_guard_releases_on_early_return_timeout_and_unwind() {
+        let cfg = WebHostConfig::new();
+        let id = "thr_guard";
+        let run = |timeout| -> Result<(), PromptError> {
+            let _guard = cfg.begin_thread_prompt(id).unwrap();
+            assert!(cfg.begin_thread_prompt(id).is_none());
+            if timeout {
+                return Err(PromptError::Timeout("cli_timeout".into()));
+            }
+            Err(PromptError::InvalidInput("invalid".into()))
+        };
+        assert!(matches!(run(false), Err(PromptError::InvalidInput(_))));
+        assert!(matches!(run(true), Err(PromptError::Timeout(_))));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cfg.begin_thread_prompt(id).unwrap();
+            panic!("interrupted turn");
+        }));
+        assert!(panic.is_err());
+        assert!(cfg.begin_thread_prompt(id).is_some());
+        assert!(PROMPT_INTERRUPT.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn loopback_delegates_use_only_the_requested_endpoint_and_wake_the_parent() {
+        use crate::runner::{ChannelSink, SessionService, StubAgentRunner};
+        use crate::threads::DelegateState;
+        const WAIT_FOR_COMPLETION: Duration = Duration::from_secs(5);
+        let root = temp_dir("loopback-delegates");
+        let stub = Arc::new(StubAgentRunner::new());
+        let mut sessions = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+        sessions.create_thread(crate::threads::NewThread {
+            id: Some("parent".into()), title: "Parent".into(), provider: "codex".into(),
+            model: "test".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        sessions.subscribe(Arc::new(ChannelSink::new(tx)));
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let post = |svc: &SessionService, provider: &str, mode: &str| {
+            let payload = serde_json::to_vec(&json!({
+                "parent_thread_id": "parent", "provider": provider, "permission_mode": mode,
+                "prompt": "Summarize the supplied text"
+            })).unwrap();
+            let headers = format!("Authorization: Bearer {}\r\n", token.raw_token());
+            crate::http::route_with_sessions(
+                &http_post("/v1/delegates", &payload, &headers),
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                Some(svc), Some(&token), fixed_now(),
+            )
+        };
+        assert_eq!(post(&sessions, "local", "supervised").status, 503);
+        let transport = MockHarnessTransport::ok("summary", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+        let runner = Arc::new(NativeHarnessRunner::new(
+            transport.clone(), Arc::new(crate::native_harness::MapSecretProvider::new()),
+        ));
+        let executor = HarnessPromptExecutor::loopback_only(default_loopback_prompt_endpoints(), runner)
+            .with_health_probe(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
+                StubHealthProbe { healthy_urls: vec![
+                    DEFAULT_QWEN4_ABLITERATED_BASE_URL.into(),
+                    DEFAULT_QWEN4_ABLITERATED_COLAB_T4_BASE_URL.into(),
+                ] },
+            ))));
+        let offline = executor.clone().with_health_probe(Arc::new(
+            CachedLoopbackHealthProbe::with_defaults(Arc::new(StubHealthProbe {
+                healthy_urls: Vec::new(),
+            })),
+        ));
+        sessions.loopback_executor = Some(Arc::new(offline));
+        let unavailable = post(&sessions, "local", "supervised");
+        assert_eq!(unavailable.status, 503);
+        assert_eq!(parse_json_body(&unavailable)["error"]["code"], "qwen4_unavailable");
+        sessions.loopback_executor = Some(Arc::new(
+            executor.clone().with_colab_checker(Arc::new(StubColabChecker(false))),
+        ));
+        assert_eq!(post(&sessions, "colab", "supervised").status, 503);
+        assert_eq!(post(&sessions, "qwen4", "auto_accept_edits").status, 400);
+        assert!(sessions.list_delegates(10).unwrap().is_empty());
+        sessions.loopback_executor = Some(Arc::new(
+            executor.with_colab_checker(Arc::new(StubColabChecker(true))),
+        ));
+        for (alias, provider, model) in [
+            ("local", "qwen4", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
+            ("qwen4", "qwen4", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
+            ("colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
+            ("qwen4_colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
+        ] {
+            let response = post(&sessions, alias, "supervised");
+            let data = parse_json_body(&response);
+            assert_eq!(response.status, 201, "{data}");
+            assert!(data["command_plan"].is_null());
+            assert_eq!(data["delegate"]["provider"], provider);
+            let event = rx.recv_timeout(WAIT_FOR_COMPLETION).unwrap();
+            assert_eq!(event.state, DelegateState::Completed, "{event:?}");
+            let run = sessions.get_delegate(&event.run_id).unwrap();
+            assert_eq!(run.summary.as_deref(), Some("summary"));
+            assert_eq!(run.model, model);
+            let sent = transport.captured_bodies.lock().unwrap();
+            assert!(sent.last().unwrap().contains(model));
+        }
+        // A provider can disappear after the health check. Never turn that into a
+        // successful summary, even if another backend is available.
+        *transport.reply.lock().unwrap() = Err(NativeHarnessError::TransportIo("offline".into()));
+        let response = post(&sessions, "local", "supervised");
+        assert_eq!(response.status, 201);
+        let failed = rx.recv_timeout(WAIT_FOR_COMPLETION).unwrap();
+        assert_eq!(failed.state, DelegateState::Failed);
+        assert_eq!(failed.summary.as_deref(), Some("qwen4_unavailable"));
+        assert!(stub.recorded_runs().is_empty());
     }
 
     #[test]
