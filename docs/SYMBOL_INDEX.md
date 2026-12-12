@@ -81,3 +81,54 @@ and vector candidate limits, `min_cosine`, timeout, text clip and scan caps.
 - **Fail closed.** A missing dependency or model, corrupt or stale manifest or cache, invalid vectors or a timeout
   returns the existing FTS5 (or lexical fallback) result byte for byte. Re-run `embed` after changing the model.
 - Tests: `tests/test_local_embeddings.py` uses a stub provider and runs offline.
+
+
+## Project vector collections in the native daemon
+
+Open **Fleet ? RAG & Stores ? Vector collections** to see shared and project
+collections. A blank custom ID selects a project's built-in collection.
+Custom IDs create additional collections within a domain. Editing the display
+name or disabling retrieval leaves the file and its rows intact.
+
+Authenticated clients can list collections at `GET /v1/rag/collections` (also
+`/api/rag/collections`). Missing files have null counts, bytes and timestamps.
+An unreadable or over-budget count is also null. A measured empty table reports
+zero. `enabled` is the catalog switch. Personal access additionally requires the
+Personal RAG policy and `include_personal: true` on each read or write of vectors.
+
+Send one JSON object per POST to the same endpoint. For example, create a
+custom docs collection, index a vector, then retrieve the nearest matching
+digests in project docs and threads.
+
+```json
+{"action":"configure","collection":{"key":{"project_id":"demo","domain":"docs","id":"adr"},"name":"Decisions","enabled":true}}
+```
+
+```json
+{"action":"upsert","key":{"project_id":"demo","domain":"docs","id":"adr"},"scope":"model-v1","digest":"doc-1","vector":[1,0]}
+```
+
+```json
+{"action":"search","project_id":"demo","domains":["docs","threads"],"scope":"model-v1","vector":[1,0],"top_k":5}
+```
+
+- Domains are `symbols`, `docs`, `threads`, `lessons` and `personal`. Select a
+  nonempty set. Search ranks all enabled collections within that set and
+  project together. Omitting the project selects only shared files. A missing
+  project never falls back to shared files.
+- Use lowercase ASCII project and custom IDs up to 64 bytes, starting with a
+  letter or digit. Dots, underscores and hyphens are allowed. Consecutive dots,
+  trailing dots and Windows device names are rejected.
+- Indexers supply finite embeddings and choose an exact scope identifying a
+  compatible model and revision. Use the same dimensions throughout a file.
+  A producer can write a built-in work collection directly. Configure custom
+  or personal collections before writing. Search accepts 1?32 results.
+- Files live under `index/vectors/projects/<project_id>/<domain>.vectors.sqlite3`.
+  Custom files use `<domain>.<id>.vectors.sqlite3`. Shared files stay directly
+  under `index/vectors`. The catalog stores only settings in `collections.json`.
+  Legacy symbol and lesson files remain readable with their original scope
+  keys. Their producer retains write ownership. Project membership cannot be
+  inferred from legacy hashed scopes, so populate new shards from trusted
+  project sources.
+- These operations exchange embeddings and digests. They do not generate
+  embeddings, copy text from the keyword index, or alter prompt injection.

@@ -1,0 +1,765 @@
+//! Local embedding exchange for indexers and retrieval clients. A project selects
+//! a physical shard, never a post-filter over a shared top-K.
+use crate::{
+    dynamic_rag::{RagEngineKind, RagPolicyStore, validate_label, validate_slug_id},
+    http::{Head, Response, json_response},
+    live_routes::{system_time_to_rfc3339, vector_file_stats},
+    rag_sqlite::{self, MAX_QUERY_TOP_K, SQLITE_BUSY_TIMEOUT_MS, SQLITE_QUERY_DEADLINE_MS},
+    storage::{
+        atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
+    },
+};
+use fw_core::rag_compact::{QuantizedIndex, QuantizedVector};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+pub(crate) const MAX_BODY_BYTES: usize = 128 * 1024;
+const MAX_CATALOG_BYTES: usize = 256 * 1024;
+const MAX_COLLECTIONS: usize = 384;
+const MAX_VECTOR_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SCAN_ROWS: usize = 50_000;
+const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_KEY_BYTES: usize = 128;
+const CATALOG_VERSION: u8 = 1;
+const CATALOG: &str = "collections.json";
+const UNAVAILABLE: &str = "collection_unavailable";
+const INVALID: &str = "invalid_collection";
+static LOCK: Mutex<()> = Mutex::new(());
+type Result<T> = std::result::Result<T, &'static str>;
+
+// Local subset of the RAG migration manifest. A capability is routing
+// metadata only, never the storage key or permission to read a domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CapabilitySlot {
+    CodeAst,
+    DocsSpec,
+    ThreadHistory,
+    Receipts,
+    Custom,
+}
+
+impl CapabilitySlot {
+    /// Default zero-dependency local runtime engine kind for this capability slot.
+    #[must_use]
+    pub const fn default_active_engine(self) -> RagEngineKind {
+        match self {
+            Self::CodeAst => RagEngineKind::SymbolAst,
+            Self::DocsSpec | Self::ThreadHistory => RagEngineKind::DocThread,
+            Self::Receipts | Self::Custom => RagEngineKind::Hybrid,
+        }
+    }
+}
+
+// Preserve the catalog migration's capability-slot aliases on input. Docs
+// and threads share an engine, but must never resolve to the same file.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Domain {
+    #[serde(alias = "code_ast")]
+    Symbols,
+    #[serde(alias = "docs_spec")]
+    Docs,
+    #[serde(alias = "thread_history")]
+    Threads,
+    Lessons,
+    Personal,
+}
+impl Domain {
+    const ALL: [Self; 5] = [
+        Self::Symbols,
+        Self::Docs,
+        Self::Threads,
+        Self::Lessons,
+        Self::Personal,
+    ];
+    fn slot(self) -> CapabilitySlot {
+        match self {
+            Self::Symbols => CapabilitySlot::CodeAst,
+            Self::Docs => CapabilitySlot::DocsSpec,
+            Self::Threads => CapabilitySlot::ThreadHistory,
+            Self::Lessons => CapabilitySlot::Receipts,
+            Self::Personal => CapabilitySlot::Custom,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Symbols => "symbols",
+            Self::Docs => "docs",
+            Self::Threads => "threads",
+            Self::Lessons => "lessons",
+            Self::Personal => "personal",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    project_id: Option<String>,
+    domain: Domain,
+    id: Option<String>,
+}
+
+fn slug(s: &str) -> bool {
+    // Canonical lower case prevents two catalog keys aliasing on Windows.
+    validate_slug_id(s) && !s.ends_with('.') && crate::threads::validate_project_id(s).is_ok()
+}
+
+impl Key {
+    fn validate(&self) -> Result<()> {
+        if self.project_id.as_deref().is_some_and(|p| !slug(p))
+            || self
+                .id
+                .as_deref()
+                .is_some_and(|id| !slug(id) || self.project_id.is_none())
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn path(&self, root: &Path) -> Result<PathBuf> {
+        self.validate()?;
+        let dir = match &self.project_id {
+            Some(project) => root.join("projects").join(project),
+            None => root.to_owned(),
+        };
+        verify_dir_no_reparse(&dir).map_err(|_| UNAVAILABLE)?;
+        let domain = self.domain.name();
+        let stem = self
+            .id
+            .as_ref()
+            .map_or_else(|| domain.to_owned(), |id| format!("{domain}.{id}"));
+        let path = dir.join(format!("{stem}.vectors.sqlite3"));
+        if !rag_sqlite::validate_sidecars_no_reparse(&path)
+            || regular_exists_no_follow(&path).is_err()
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(path)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    key: Key,
+    name: String,
+    enabled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    version: u8,
+    entries: Vec<Entry>,
+}
+impl Catalog {
+    fn load(root: &Path) -> Result<Self> {
+        verify_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
+        let path = root.join(CATALOG);
+        if !regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
+            return Ok(Self {
+                version: CATALOG_VERSION,
+                entries: vec![],
+            });
+        }
+        let bytes = read(&path, MAX_CATALOG_BYTES).map_err(|_| UNAVAILABLE)?;
+        let catalog: Self = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+        let mut keys = BTreeSet::new();
+        if catalog.version != CATALOG_VERSION
+            || catalog.entries.len() > MAX_COLLECTIONS
+            || catalog.entries.iter().any(|e| {
+                e.key.validate().is_err() || !validate_label(&e.name) || !keys.insert(&e.key)
+            })
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(catalog)
+    }
+
+    fn configure(&mut self, root: &Path, entry: Entry) -> Result<()> {
+        entry.key.path(root)?;
+        if !validate_label(&entry.name) {
+            return Err(INVALID);
+        }
+        self.entries.retain(|e| e.key != entry.key);
+        self.entries.push(entry);
+        self.inventory(root)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| UNAVAILABLE)?;
+        if bytes.len() > MAX_CATALOG_BYTES {
+            return Err("catalog_full");
+        }
+        ensure_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
+        atomic(&root.join(CATALOG), &bytes, None).map_err(|_| UNAVAILABLE)
+    }
+
+    fn for_project(&self, project: Option<&str>) -> Vec<Entry> {
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| e.key.project_id.as_deref() == project)
+            .cloned()
+            .collect();
+        for domain in Domain::ALL {
+            if !entries
+                .iter()
+                .any(|e| e.key.id.is_none() && e.key.domain == domain)
+            {
+                entries.push(Entry {
+                    key: Key {
+                        project_id: project.map(str::to_owned),
+                        domain,
+                        id: None,
+                    },
+                    name: domain.name().to_owned(),
+                    enabled: domain != Domain::Personal,
+                });
+            }
+        }
+        entries
+    }
+
+    fn inventory(&self, root: &Path) -> Result<Vec<Entry>> {
+        let mut projects: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.key.project_id.clone())
+            .collect();
+        let dir = root.join("projects");
+        verify_dir_no_reparse(&dir).map_err(|_| UNAVAILABLE)?;
+        match fs::read_dir(dir) {
+            Ok(items) => {
+                for (i, item) in items.enumerate() {
+                    if i >= MAX_COLLECTIONS {
+                        return Err("catalog_full");
+                    }
+                    let item = item.map_err(|_| UNAVAILABLE)?;
+                    if let Some(name) = item.file_name().to_str()
+                        && slug(name)
+                        && item.file_type().is_ok_and(|t| t.is_dir())
+                    {
+                        projects.insert(name.to_owned());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(UNAVAILABLE),
+        }
+        let mut all = self.for_project(None);
+        for project in projects {
+            all.extend(self.for_project(Some(&project)));
+            if all.len() > MAX_COLLECTIONS {
+                return Err("catalog_full");
+            }
+        }
+        Ok(all)
+    }
+}
+
+fn stats(root: &Path, entry: Entry, deadline: Instant) -> Value {
+    let file = entry.key.path(root).ok().and_then(|path| {
+        let (size, modified) = vector_file_stats(&path)?;
+        let count = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
+            .then(|| rag_sqlite::count_vector_collection_rows(&path))
+            .flatten();
+        Some((size, modified.and_then(system_time_to_rfc3339), count))
+    });
+    let slot = entry.key.domain.slot();
+    json!({"capability_slot":slot, "default_engine":slot.default_active_engine(),
+        "name":entry.name, "enabled":entry.enabled, "project_id":entry.key.project_id,
+        "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2),
+        "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)})
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Configure {
+        collection: Entry,
+    },
+    Upsert {
+        key: Key,
+        scope: String,
+        digest: String,
+        vector: Vec<f32>,
+        #[serde(default)]
+        include_personal: bool,
+    },
+    Search {
+        project_id: Option<String>,
+        domains: BTreeSet<Domain>,
+        scope: String,
+        vector: Vec<f32>,
+        top_k: usize,
+        #[serde(default)]
+        include_personal: bool,
+    },
+}
+
+fn valid_key(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= MAX_KEY_BYTES && !value.chars().any(char::is_control)
+}
+
+fn upsert(root: &Path, key: &Key, scope: &str, digest: &str, vector: &[f32]) -> Result<()> {
+    if !valid_key(scope) || !valid_key(digest) || QuantizedVector::quantize(vector).is_err() {
+        return Err("invalid_vector");
+    }
+    let path = key.path(root)?;
+    ensure_dir_no_reparse(path.parent().ok_or(INVALID)?).map_err(|_| UNAVAILABLE)?;
+    let existing = regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)?;
+    if existing && vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 >= MAX_VECTOR_FILE_BYTES {
+        return Err("collection_full");
+    }
+    if existing {
+        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+        let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
+        let dimensions: i64 = conn
+            .query_row("SELECT dimensions FROM collection_info", [], |r| r.get(0))
+            .map_err(|_| "unmanaged_collection")?;
+        if dimensions != vector.len() as i64 {
+            return Err("dimension_mismatch");
+        }
+    }
+    let sql = || -> rusqlite::Result<()> {
+        let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        conn.pragma_update(
+            None,
+            "max_page_count",
+            MAX_VECTOR_FILE_BYTES as i64 / page_size,
+        )?;
+        let tx = conn.transaction()?;
+        // Legacy files are readable but belong to their original indexer. Do not
+        // mix model data or replace legacy rows in an unowned database.
+        if !existing {
+            tx.execute_batch(
+                "CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL,
+                vec BLOB NOT NULL, PRIMARY KEY(scope,digest));
+                CREATE TABLE collection_info(dimensions INTEGER NOT NULL);",
+            )?;
+            tx.execute(
+                "INSERT INTO collection_info VALUES (?)",
+                [vector.len() as i64],
+            )?;
+        }
+        let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        tx.execute(
+            "INSERT INTO vectors(scope,digest,vec) VALUES(?,?,?)
+            ON CONFLICT(scope,digest) DO UPDATE SET vec=excluded.vec",
+            params![scope, digest, bytes],
+        )?;
+        tx.commit()
+    };
+    sql().map_err(|_| UNAVAILABLE)
+}
+
+#[derive(Serialize)]
+struct Hit {
+    key: Key,
+    digest: String,
+    score: f32,
+}
+
+fn search(
+    root: &Path,
+    entries: &[Entry],
+    scope: &str,
+    vector: &[f32],
+    top_k: usize,
+) -> Result<Vec<Hit>> {
+    if !valid_key(scope) || !(1..=MAX_QUERY_TOP_K).contains(&top_k) {
+        return Err("invalid_query");
+    }
+    let query = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
+    let mut index = QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
+    let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+    let width = std::mem::size_of_val(vector);
+    let max_rows = MAX_SCAN_ROWS.min(MAX_SCAN_BYTES / width);
+    let mut ids = Vec::new();
+    for entry in entries.iter().filter(|e| e.enabled) {
+        if Instant::now() >= deadline {
+            return Err("scan_limit");
+        }
+        let path = entry.key.path(root)?;
+        if !regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
+            continue;
+        }
+        if vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 > MAX_VECTOR_FILE_BYTES {
+            return Err("collection_too_large");
+        }
+        let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT CASE WHEN length(CAST(digest AS BLOB)) <= ?1 THEN digest END,
+                      CASE WHEN length(vec) = ?2 THEN vec END
+                      FROM vectors WHERE scope=?3 ORDER BY digest LIMIT ?4",
+            )
+            .map_err(|_| UNAVAILABLE)?;
+        let mut rows = stmt
+            .query(params![
+                MAX_KEY_BYTES as i64,
+                width as i64,
+                scope,
+                (max_rows - ids.len() + 1) as i64
+            ])
+            .map_err(|_| UNAVAILABLE)?;
+        while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
+            if ids.len() >= max_rows || Instant::now() >= deadline {
+                return Err("scan_limit");
+            }
+            let digest = row
+                .get_ref(0)
+                .map_err(|_| UNAVAILABLE)?
+                .as_str()
+                .map_err(|_| UNAVAILABLE)?;
+            let bytes = row
+                .get_ref(1)
+                .map_err(|_| UNAVAILABLE)?
+                .as_blob()
+                .map_err(|_| UNAVAILABLE)?;
+            if !valid_key(digest) || bytes.len() != width {
+                return Err("invalid_index");
+            }
+            let values: Vec<_> = bytes
+                .as_chunks::<{ size_of::<f32>() }>()
+                .0
+                .iter()
+                .map(|&b| f32::from_ne_bytes(b))
+                .collect();
+            index.push(&values).map_err(|_| "invalid_index")?;
+            ids.push((&entry.key, digest.to_owned()));
+        }
+    }
+    let hits = index.search(&query, top_k).map_err(|_| UNAVAILABLE)?;
+    Ok(hits
+        .into_iter()
+        .map(|h| {
+            let (key, digest) = &ids[h.row];
+            Hit {
+                key: (*key).clone(),
+                digest: digest.clone(),
+                score: h.score,
+            }
+        })
+        .collect())
+}
+
+fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Result<Value> {
+    let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
+    let mut catalog = Catalog::load(root)?;
+    match request {
+        None => {
+            let deadline =
+                Instant::now() + Duration::from_millis(rag_sqlite::SQLITE_STATS_DEADLINE_MS);
+            let collections: Vec<_> = catalog
+                .inventory(root)?
+                .into_iter()
+                .map(|entry| stats(root, entry, deadline))
+                .collect();
+            Ok(json!({"collections":collections, "personal_enabled":personal_enabled}))
+        }
+        Some(Request::Configure { collection }) => {
+            catalog.configure(root, collection)?;
+            Ok(json!({"ok":true}))
+        }
+        Some(Request::Upsert {
+            key,
+            scope,
+            digest,
+            vector,
+            include_personal,
+        }) => {
+            key.validate()?;
+            if key.domain == Domain::Personal && !(personal_enabled && include_personal) {
+                return Err("personal_opt_in_required");
+            }
+            let entries = catalog.inventory(root)?;
+            if let Some(entry) = entries.iter().find(|e| e.key == key) {
+                if !entry.enabled {
+                    return Err("collection_disabled_or_unknown");
+                }
+            } else {
+                // A producer may create the first built-in shard for a new
+                // project. Custom and private collections require configuration.
+                if key.id.is_some() || key.domain == Domain::Personal {
+                    return Err("collection_disabled_or_unknown");
+                }
+                if entries.len() + Domain::ALL.len() > MAX_COLLECTIONS {
+                    return Err("catalog_full");
+                }
+            }
+            upsert(root, &key, &scope, &digest, &vector)?;
+            Ok(json!({"ok":true}))
+        }
+        Some(Request::Search {
+            project_id,
+            domains,
+            scope,
+            vector,
+            top_k,
+            include_personal,
+        }) => {
+            if domains.is_empty() || project_id.as_deref().is_some_and(|id| !slug(id)) {
+                return Err(INVALID);
+            }
+            if domains.contains(&Domain::Personal) && !(personal_enabled && include_personal) {
+                return Err("personal_opt_in_required");
+            }
+            let mut entries = catalog.for_project(project_id.as_deref());
+            entries.retain(|e| domains.contains(&e.key.domain));
+            entries.sort_by(|a, b| a.key.cmp(&b.key));
+            Ok(json!({"hits":search(root, &entries, &scope, &vector, top_k)?}))
+        }
+    }
+}
+
+pub(crate) fn respond(
+    head: &Head<'_>,
+    fw_dir: Option<&Path>,
+    policy: Option<&RagPolicyStore>,
+) -> Response {
+    let Some(dir) = fw_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        return json_response(503, &json!({"error":UNAVAILABLE}));
+    };
+    let request = if head.method == "POST" {
+        match serde_json::from_slice(head.body) {
+            Ok(req) => Some(req),
+            Err(_) => return json_response(400, &json!({"error":"invalid_request"})),
+        }
+    } else {
+        None
+    };
+    let personal = policy
+        .and_then(|p| p.load().ok())
+        .is_some_and(|p| p.pc_indexing_enabled);
+    match execute(&dir.join("index/vectors"), request, personal) {
+        Ok(body) => json_response(200, &body),
+        Err(error) => json_response(
+            if error == UNAVAILABLE { 503 } else { 400 },
+            &json!({"error":error}),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::{RedirectGuard, temp_root};
+
+    fn run(root: &Path, body: Value, personal: bool) -> Result<Value> {
+        execute(root, Some(serde_json::from_value(body).unwrap()), personal)
+    }
+
+    fn configure(root: &Path, key: &Value, name: &str, enabled: bool) {
+        run(
+            root,
+            json!({"action":"configure","collection":{"key":key,"name":name,"enabled":enabled}}),
+            false,
+        )
+        .unwrap();
+    }
+
+    fn put(root: &Path, key: &Value, digest: &str, vector: [f32; 2]) {
+        run(
+            root,
+            json!({"action":"upsert","key":key,"scope":"model","digest":digest,
+            "vector":vector,"include_personal":true}),
+            true,
+        )
+        .unwrap();
+    }
+
+    fn query(project: Option<&str>, domains: &[&str]) -> Value {
+        json!({"action":"search","project_id":project,"domains":domains,"scope":"model","vector":[1,0],"top_k":1})
+    }
+
+    #[test]
+    fn resolves_only_canonical_project_and_domain_paths() {
+        let root = temp_root("collection-path");
+        for domain in Domain::ALL {
+            let mut key = Key {
+                project_id: Some("app-1".into()),
+                domain,
+                id: None,
+            };
+            assert_eq!(
+                key.path(&root).unwrap(),
+                root.join("projects/app-1")
+                    .join(format!("{}.vectors.sqlite3", domain.name()))
+            );
+            for invalid in [
+                "",
+                "..",
+                "../a",
+                "a/b",
+                r"a\b",
+                "c:",
+                "A",
+                "nul",
+                "com1.txt",
+                "a.",
+                &"x".repeat(crate::dynamic_rag::MAX_SOURCE_ID_LEN + 1),
+            ] {
+                key.project_id = Some(invalid.into());
+                assert!(key.path(&root).is_err(), "{invalid}");
+                key.project_id = Some("app".into());
+                key.id = Some(invalid.into());
+                assert!(key.path(&root).is_err());
+                key.id = None;
+            }
+        }
+        let _link = RedirectGuard::new(root.join("projects"), &temp_root("collection-outside"));
+        assert!(
+            Key {
+                project_id: Some("app".into()),
+                domain: Domain::Docs,
+                id: None
+            }
+            .path(&root)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn project_and_domain_selection_precedes_cosine_top_k() {
+        let root = temp_root("collection-isolation");
+        for (project, domain, digest, vector) in [
+            ("a", "docs", "a-doc", [0., 1.]),
+            ("b", "docs", "b-doc", [1., 0.]),
+            ("a", "threads", "a-thread", [1., 0.]),
+        ] {
+            let key = json!({"project_id":project,"domain":domain});
+
+            put(&root, &key, digest, vector);
+        }
+        put(&root, &json!({"domain":"docs"}), "global", [1., 0.]);
+        let hits = run(&root, query(Some("a"), &["docs"]), false).unwrap();
+        assert_eq!(hits["hits"][0]["digest"], "a-doc");
+        let both = run(&root, query(Some("a"), &["docs", "threads"]), false).unwrap();
+        assert_eq!(both["hits"][0]["digest"], "a-thread");
+        assert_eq!(both["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            run(&root, query(Some("missing"), &["docs"]), false).unwrap()["hits"],
+            json!([])
+        );
+        let mut invalid = query(Some("a"), &["docs"]);
+        invalid["top_k"] = json!(MAX_QUERY_TOP_K + 1);
+        assert!(run(&root, invalid, false).is_err());
+    }
+
+    #[test]
+    fn personal_requires_domain_policy_and_explicit_request() {
+        let root = temp_root("collection-private");
+        let key = json!({"project_id":"work","domain":"personal","id":"notes"});
+        configure(&root, &key, "Notes", true);
+        put(&root, &key, "private", [1., 0.]);
+        let work = query(Some("work"), &["symbols", "docs", "threads", "lessons"]);
+        assert_eq!(run(&root, work, true).unwrap()["hits"], json!([]));
+        let mut personal = query(Some("work"), &["docs", "personal"]);
+        assert_eq!(
+            run(&root, personal.clone(), true),
+            Err("personal_opt_in_required")
+        );
+        personal["include_personal"] = json!(true);
+        assert_eq!(
+            run(&root, personal.clone(), false),
+            Err("personal_opt_in_required")
+        );
+        assert_eq!(
+            run(&root, personal, true).unwrap()["hits"][0]["digest"],
+            "private"
+        );
+    }
+
+    #[test]
+    fn custom_edits_preserve_rows_and_null_until_indexed() {
+        let root = temp_root("collection-custom");
+        let key = json!({"project_id":"a","domain":"docs_spec","id":"guides"});
+        let lookup = || {
+            execute(&root, None, false).unwrap()["collections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["id"] == "guides")
+                .unwrap()
+                .clone()
+        };
+        configure(&root, &key, "Guides", true);
+        assert_eq!(lookup()["vectors"], Value::Null);
+        put(&root, &key, "guide", [1., 0.]);
+        put(&root, &key, "guide", [0., 1.]);
+        configure(&root, &key, "Renamed", false);
+        let entry = lookup();
+        assert_eq!(entry["name"], "Renamed");
+        assert_eq!(entry["domain"], "docs");
+        assert_eq!(entry["vectors"], 1);
+        assert!(entry["on_disk_bytes"].as_u64().unwrap() > 0 && entry["updated_at"].is_string());
+        let q = query(Some("a"), &["docs"]);
+        assert_eq!(run(&root, q.clone(), false).unwrap()["hits"], json!([]));
+        configure(&root, &key, "Renamed", true);
+        assert_eq!(run(&root, q, false).unwrap()["hits"][0]["score"], 0.0);
+    }
+
+    #[test]
+    fn failed_updates_leave_index_and_policy_intact() {
+        let root = temp_root("collection-reject");
+        let key = json!({"domain":"docs","project_id":"demo"});
+        put(&root, &key, "one", [1., 0.]);
+        let wrong_width = json!({"action":"upsert","key":key,"scope":"model",
+            "digest":"one","vector":[1,0,0]});
+        assert_eq!(run(&root, wrong_width, false), Err("dimension_mismatch"));
+        let q = query(Some("demo"), &["docs"]);
+        assert_eq!(
+            run(&root, q.clone(), false).unwrap()["hits"][0]["digest"],
+            "one"
+        );
+        fs::write(root.join(CATALOG), b"broken").unwrap();
+        assert_eq!(run(&root, q, false), Err(UNAVAILABLE));
+        let update =
+            json!({"action":"configure","collection":{"key":key,"name":"Docs","enabled":true}});
+        assert_eq!(run(&root, update, false), Err(UNAVAILABLE));
+        assert_eq!(fs::read(root.join(CATALOG)).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn legacy_files_are_scope_filtered_read_only_and_never_project_fallbacks() {
+        let root = temp_root("collection-legacy");
+        for domain in ["symbols", "lessons"] {
+            let path = root.join(format!("{domain}.vectors.sqlite3"));
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE vectors(scope TEXT NOT NULL,digest TEXT NOT NULL,vec BLOB NOT NULL,PRIMARY KEY(scope,digest));").unwrap();
+            for (scope, vector) in [("model", [0f32, 1.]), ("outside", [1f32, 0.])] {
+                let bytes: Vec<_> = vector.into_iter().flat_map(f32::to_ne_bytes).collect();
+                conn.execute(
+                    "INSERT INTO vectors VALUES(?,?,?)",
+                    params![scope, scope, bytes],
+                )
+                .unwrap();
+            }
+            drop(conn);
+            let before = fs::read(&path).unwrap();
+            assert_eq!(
+                run(&root, query(None, &[domain]), false).unwrap()["hits"][0]["digest"],
+                "model"
+            );
+            assert_eq!(
+                run(&root, query(Some("app"), &[domain]), false).unwrap()["hits"],
+                json!([])
+            );
+            assert!(run(&root,json!({"action":"upsert","key":{"domain":domain},"scope":"model","digest":"new","vector":[1,0]}),false).is_err());
+            assert_eq!(fs::read(path).unwrap(), before);
+        }
+    }
+}

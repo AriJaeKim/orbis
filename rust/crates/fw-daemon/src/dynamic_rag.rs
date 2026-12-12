@@ -1368,7 +1368,7 @@ fn validate_rag_project_id(id: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn validate_slug_id(id: &str) -> bool {
+pub(crate) fn validate_slug_id(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_SOURCE_ID_LEN || id.contains("..") {
         return false;
     }
@@ -1381,7 +1381,7 @@ fn validate_slug_id(id: &str) -> bool {
     })
 }
 
-fn validate_label(label: &str) -> bool {
+pub(crate) fn validate_label(label: &str) -> bool {
     let trimmed = label.trim();
     !trimmed.is_empty()
         && label.len() <= MAX_SOURCE_LABEL_LEN
