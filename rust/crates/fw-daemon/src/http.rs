@@ -6288,7 +6288,8 @@ fn respond_preflighted(
             },
             _ => None,
         };
-        return crate::t3_chat::respond(crate::t3_chat::deliver, head, id.as_deref(), live_services, |source| {
+        let uploads = web_host.and_then(|cfg| cfg.uploads_dir.as_deref());
+        return crate::t3_chat::respond(crate::t3_chat::deliver, head, id.as_deref(), live_services, uploads, |source| {
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
             svc.get_thread(source).and_then(|thread| {
