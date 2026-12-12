@@ -12,6 +12,18 @@ final class PhoneSettingsBridge {
     static final String METHOD_SET_PAGE_BUBBLES_ENABLED = "setPageBubblesEnabled";
     static final String METHOD_IS_VOICE_INPUT_AVAILABLE = "isVoiceInputAvailable";
     static final String METHOD_START_VOICE_INPUT = "startVoiceInput";
+    static final String METHOD_IS_PIP_SUPPORTED = "isPipSupported";
+    static final String METHOD_GET_PIP_ENABLED = "getPipEnabled";
+    static final String METHOD_SET_PIP_ENABLED = "setPipEnabled";
+    static final String METHOD_ENTER_PIP = "enterPip";
+    static final String PIP_MODE_EVENT = "fleetwatchpipchange";
+
+    interface PipSettings {
+        boolean supported();
+        boolean enabled();
+        void setEnabled(boolean enabled);
+        boolean enter();
+    }
 
     interface MessageSettings {
         boolean enabled();
@@ -30,6 +42,7 @@ final class PhoneSettingsBridge {
     }
 
     private final MessageSettings messages;
+    private final PipSettings pip;
     private final String version;
     private final Runnable hapticTick;
     private final Runnable settings;
@@ -44,8 +57,9 @@ final class PhoneSettingsBridge {
     PhoneSettingsBridge(String version, Runnable settings, Runnable serverUrl, Runnable reload,
                         Runnable update, java.util.function.BooleanSupplier bubbles, BubbleSetting setBubbles,
                         java.util.function.BooleanSupplier voiceAvailable, VoiceStarter startVoice,
-                        Runnable hapticTick, MessageSettings messages) {
+                        Runnable hapticTick, MessageSettings messages, PipSettings pip) {
         this.messages = messages;
+        this.pip = pip;
         this.hapticTick = hapticTick;
         this.version = version;
         this.settings = settings;
@@ -90,6 +104,16 @@ final class PhoneSettingsBridge {
                 return Boolean.toString(voiceAvailable != null && voiceAvailable.getAsBoolean());
             case PREFIX + METHOD_START_VOICE_INPUT:
                 return Boolean.toString(startVoice != null && startVoice.start(MicBridge.sanitizeLanguageTag(value)));
+            case PREFIX + METHOD_IS_PIP_SUPPORTED:
+                return Boolean.toString(pip != null && pip.supported());
+            case PREFIX + METHOD_GET_PIP_ENABLED:
+                return Boolean.toString(pip != null && pip.supported() && pip.enabled());
+            case PREFIX + METHOD_SET_PIP_ENABLED:
+                if (!"true".equals(value) && !"false".equals(value)) return null;
+                if (pip != null && pip.supported()) pip.setEnabled(Boolean.parseBoolean(value));
+                break;
+            case PREFIX + METHOD_ENTER_PIP:
+                return Boolean.toString(pip != null && pip.supported() && pip.enter());
             default: return null;
         }
         return "";
@@ -124,9 +148,26 @@ final class PhoneSettingsBridge {
                 "    " + METHOD_IS_VOICE_INPUT_AVAILABLE + ": () => call('"
                         + METHOD_IS_VOICE_INPUT_AVAILABLE + "') === 'true',",
                 "    " + METHOD_START_VOICE_INPUT + ": (lang) => call('"
-                        + METHOD_START_VOICE_INPUT + "', typeof lang === 'string' ? lang : '') === 'true'",
+                        + METHOD_START_VOICE_INPUT + "', typeof lang === 'string' ? lang : '') === 'true',",
+                "    " + METHOD_IS_PIP_SUPPORTED + ": () => call('" + METHOD_IS_PIP_SUPPORTED + "') === 'true',",
+                "    " + METHOD_GET_PIP_ENABLED + ": () => call('" + METHOD_GET_PIP_ENABLED + "') === 'true',",
+                "    " + METHOD_SET_PIP_ENABLED + ": (enabled) => {",
+                "      if (typeof enabled === 'boolean') call('" + METHOD_SET_PIP_ENABLED + "', String(enabled));",
+                "    },",
+                "    " + METHOD_ENTER_PIP + ": () => call('" + METHOD_ENTER_PIP + "') === 'true'",
                 "  }) });",
                 "  window.dispatchEvent(new Event('fleetwatchphoneready'));",
                 "})(" + quotedEntryUrl + ");");
+    }
+
+    static String pipModeScript(String quotedEntryUrl, boolean inPictureInPicture) {
+        String flag = Boolean.toString(inPictureInPicture);
+        return String.join("\n",
+                "((entry, active) => {",
+                "  if (window !== window.top || location.origin !== new URL(entry).origin) return;",
+                "  if (document.documentElement) document.documentElement.classList.toggle('fw-pip-mode', active);",
+                "  window.dispatchEvent(new CustomEvent('" + PIP_MODE_EVENT
+                        + "', { detail: { inPictureInPicture: active } }));",
+                "})(" + quotedEntryUrl + ", " + flag + ");");
     }
 }

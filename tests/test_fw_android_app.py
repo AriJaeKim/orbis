@@ -571,6 +571,32 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("PageBubbles.PREF_ENABLED, false", main)
         self.assertIn("Build.VERSION.SDK_INT >= Build.VERSION_CODES.R", main)
 
+    def test_picture_in_picture_manifest_and_activity_wiring(self) -> None:
+        ns = "{http://schemas.android.com/apk/res/android}"
+        root = ET.parse(FW_APP / "AndroidManifest.xml").getroot()
+        activity = root.find(f".//activity[@{ns}name='.MainActivity']")
+        self.assertIsNotNone(activity)
+        assert activity is not None
+        self.assertEqual(activity.get(ns + "supportsPictureInPicture"), "true")
+        config_changes = set((activity.get(ns + "configChanges") or "").split("|"))
+        for req in ("orientation", "screenSize", "smallestScreenSize", "screenLayout"):
+            self.assertIn(req, config_changes)
+        main = VERIFIER.with_name("MainActivity.java").read_text(encoding="utf-8")
+        for token in (
+            "PackageManager.FEATURE_PICTURE_IN_PICTURE",
+            "new PictureInPictureParams.Builder()",
+            "setAutoEnterEnabled(",
+            "setSeamlessResizeEnabled(false)",
+            "enterPictureInPictureMode(",
+            "onUserLeaveHint()",
+            "onPictureInPictureModeChanged(",
+            "PhoneSettingsBridge.pipModeScript(",
+        ):
+            self.assertIn(token, main)
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        for token in ("fwPhonePipRow", "fwPhoneEnterPipBtn", "fwPhonePipToggle", "html.fw-pip-mode"):
+            self.assertIn(token, index_html)
+
     def test_manifest_and_activity_security_invariants(self) -> None:
         ns = "{http://schemas.android.com/apk/res/android}"
         root = ET.parse(FW_APP / "AndroidManifest.xml").getroot()

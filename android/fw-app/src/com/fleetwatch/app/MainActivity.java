@@ -3,6 +3,7 @@ package com.fleetwatch.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
+import android.app.PictureInPictureParams;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import android.content.ActivityNotFoundException;
@@ -11,12 +12,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInstaller;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Rational;
 import android.view.HapticFeedbackConstants;
 import android.widget.ScrollView;
 import android.net.ConnectivityManager;
@@ -69,6 +72,9 @@ import java.nio.charset.StandardCharsets;
 public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
+    private static final String PREF_PIP_ENABLED = "pip_enabled";
+    private static final int PIP_ASPECT_WIDTH = 2;
+    private static final int PIP_ASPECT_HEIGHT = 3;
     private static final String APP_VERSION = "0.1.8";
     private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
@@ -101,12 +107,6 @@ public final class MainActivity extends Activity {
     private static final int MAX_REDIRECTS = 2;
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
-    private static final int SETTINGS_ITEM_SERVER_URL = 0;
-    private static final int SETTINGS_ITEM_RELOAD_PAGE = 1;
-    private static final int SETTINGS_ITEM_UPDATE_APK = 2;
-    private static final int SETTINGS_ITEM_BUBBLES = 3;
-    private static final int SETTINGS_ITEM_MESSAGES = 4;
-    private static final int SETTINGS_ITEM_TEST_MESSAGE = 5;
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
     private volatile boolean updating = false;
 
@@ -177,6 +177,7 @@ public final class MainActivity extends Activity {
         root.addView(progress, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(PROGRESS_HEIGHT_DP), Gravity.TOP));
         setContentView(root);
+        updatePictureInPictureParams();
         loadSavedUrl();
     }
 
@@ -340,6 +341,7 @@ public final class MainActivity extends Activity {
                 if (page.injectPhoneSettings) {
                     v.evaluateJavascript(PhoneSettingsBridge.script(
                             org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
+                    dispatchPipModeToWeb(isInPictureInPictureMode());
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && page.attachBubbles) {
                     BubbleWebView.attach(v, server, null, null);
@@ -397,31 +399,39 @@ public final class MainActivity extends Activity {
     }
 
     private void showSettingsDialog() {
-        java.util.List<String> items = new java.util.ArrayList<>(java.util.Arrays.asList(
-                "Server URL",
-                "Reload Page",
-                "Update APK"
-        ));
+        java.util.List<String> items = new java.util.ArrayList<>();
+        java.util.List<Runnable> actions = new java.util.ArrayList<>();
+        items.add("Server URL");
+        actions.add(this::showUrlDialog);
+        items.add("Reload Page");
+        actions.add(this::reloadPage);
+        items.add("Update APK");
+        actions.add(this::triggerApkUpdate);
+        if (isPipSupported()) {
+            items.add("Enter Picture-in-Picture");
+            actions.add(this::enterPipMode);
+            items.add("Picture-in-Picture: " + (isPipEnabled() ? "On" : "Off"));
+            actions.add(() -> {
+                boolean next = !isPipEnabled();
+                setPipEnabled(next);
+                Toast.makeText(this,
+                        next ? "Picture-in-Picture enabled" : "Picture-in-Picture disabled",
+                        Toast.LENGTH_SHORT).show();
+            });
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             items.add("Page bubbles");
+            actions.add(() -> configureBubbles(false));
             items.add("Message bubbles");
+            actions.add(() -> configureBubbles(true));
             items.add("Test message bubble");
+            actions.add(this::testMessageBubble);
         }
         new AlertDialog.Builder(this)
                 .setTitle("Orbis v" + APP_VERSION + " — Settings")
                 .setItems(items.toArray(new String[0]), (dialog, which) -> {
-                    if (which == SETTINGS_ITEM_SERVER_URL) {
-                        showUrlDialog();
-                    } else if (which == SETTINGS_ITEM_RELOAD_PAGE) {
-                        reloadPage();
-                    } else if (which == SETTINGS_ITEM_UPDATE_APK) {
-                        triggerApkUpdate();
-                    } else if (which == SETTINGS_ITEM_BUBBLES) {
-                        configureBubbles(false);
-                    } else if (which == SETTINGS_ITEM_MESSAGES) {
-                        configureBubbles(true);
-                    } else if (which == SETTINGS_ITEM_TEST_MESSAGE) {
-                        testMessageBubble();
+                    if (which >= 0 && which < actions.size()) {
+                        actions.get(which).run();
                     }
                 })
                 .setNegativeButton(R.string.action_cancel, null)
@@ -439,7 +449,85 @@ public final class MainActivity extends Activity {
                 public boolean available() { return MessageBubbles.available(MainActivity.this); }
                 public boolean post(String json) { return postMessageBubble(BubbleMessage.parse(json)); }
                 public boolean test() { return testMessageBubble(); }
+            },
+            new PhoneSettingsBridge.PipSettings() {
+                public boolean supported() { return isPipSupported(); }
+                public boolean enabled() { return isPipEnabled(); }
+                public void setEnabled(boolean enabled) { setPipEnabled(enabled); }
+                public boolean enter() { return enterPipMode(); }
             });
+
+    private boolean isPipSupported() {
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    private boolean isPipEnabled() {
+        return isPipSupported() && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_PIP_ENABLED, true);
+    }
+
+    private void setPipEnabled(boolean enabled) {
+        if (!isPipSupported()) return;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_PIP_ENABLED, enabled).apply();
+        updatePictureInPictureParams();
+    }
+
+    private PictureInPictureParams buildPipParams() {
+        PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
+                .setAspectRatio(new Rational(PIP_ASPECT_WIDTH, PIP_ASPECT_HEIGHT));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(isPipEnabled());
+            builder.setSeamlessResizeEnabled(false);
+        }
+        return builder.build();
+    }
+
+    private void updatePictureInPictureParams() {
+        if (!isPipSupported() || isFinishing() || isDestroyed()) return;
+        try {
+            setPictureInPictureParams(buildPipParams());
+        } catch (IllegalStateException | UnsupportedOperationException ignored) {
+        }
+    }
+
+    private boolean enterPipMode() {
+        if (!isPipSupported() || isFinishing() || isDestroyed() || isInPictureInPictureMode()) {
+            return false;
+        }
+        try {
+            return enterPictureInPictureMode(buildPipParams());
+        } catch (IllegalStateException | UnsupportedOperationException | SecurityException ignored) {
+            return false;
+        }
+    }
+
+    private void dispatchPipModeToWeb(boolean inPictureInPicture) {
+        if (isFinishing() || isDestroyed() || webView == null) return;
+        String server = savedUrl(this);
+        boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+        String currentUrl = webView.getUrl();
+        if (!PhoneSettingsBridge.isAllowed(server, currentUrl, currentUrl, transportAllowed)) return;
+        String entry = BubblePage.entryUrl(server);
+        if (entry == null) return;
+        webView.evaluateJavascript(
+                PhoneSettingsBridge.pipModeScript(org.json.JSONObject.quote(entry), inPictureInPicture), null);
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                && isPipEnabled()
+                && !voiceRecognitionInFlight
+                && pendingFileChooserCallback == null) {
+            enterPipMode();
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        dispatchPipModeToWeb(isInPictureInPictureMode);
+    }
 
     static boolean messageBubblesEnabled(Context context) {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && context.getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -1102,6 +1190,12 @@ public final class MainActivity extends Activity {
                 connectivity = null; // Manual retry remains available if callback registration is denied.
             }
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updatePictureInPictureParams();
     }
 
     @Override

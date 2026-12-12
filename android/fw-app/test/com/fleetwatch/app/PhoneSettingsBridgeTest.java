@@ -14,6 +14,8 @@ public final class PhoneSettingsBridgeTest {
         boolean[] enabled = {false};
         boolean[] messages = {false};
         boolean[] voiceAvailable = {true};
+        boolean[] pipSupported = {true};
+        boolean[] pipEnabled = {true};
         PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.7",
                 () -> actions.add("settings"), () -> actions.add("server"),
                 () -> actions.add("reload"), () -> actions.add("update"),
@@ -27,6 +29,11 @@ public final class PhoneSettingsBridgeTest {
                     public boolean available() { return true; }
                     public boolean post(String json) { return actions.add(json); }
                     public boolean test() { return actions.add("test"); }
+                }, new PhoneSettingsBridge.PipSettings() {
+                    public boolean supported() { return pipSupported[0]; }
+                    public boolean enabled() { return pipEnabled[0]; }
+                    public void setEnabled(boolean enabled) { pipEnabled[0] = enabled; }
+                    public boolean enter() { return actions.add("enterPip"); }
                 });
         expect("0.1.7", call(bridge, "getAppVersion", ""));
         expect("", call(bridge, "openPhoneSettings", ""));
@@ -60,6 +67,21 @@ public final class PhoneSettingsBridgeTest {
         expect("false", call(bridge, "isVoiceInputAvailable", ""));
         expect("false", call(bridge, "startVoiceInput", ""));
         expect(List.of("en-US", "<default>", "<default>"), voiceLangs);
+        expect("true", call(bridge, "isPipSupported", ""));
+        expect("true", call(bridge, "getPipEnabled", ""));
+        expect("", call(bridge, "setPipEnabled", "false"));
+        expect("false", call(bridge, "getPipEnabled", ""));
+        expect(null, call(bridge, "setPipEnabled", "1"));
+        expect("", call(bridge, "setPipEnabled", "true"));
+        expect("true", call(bridge, "getPipEnabled", ""));
+        actions.clear();
+        expect("true", call(bridge, "enterPip", ""));
+        expect(List.of("enterPip"), actions);
+        pipSupported[0] = false;
+        expect("false", call(bridge, "isPipSupported", ""));
+        expect("false", call(bridge, "getPipEnabled", ""));
+        expect("false", call(bridge, "enterPip", ""));
+        pipSupported[0] = true;
         expect(null, call(bridge, "unknown", ""));
         actions.clear();
         voiceLangs.clear();
@@ -79,7 +101,8 @@ public final class PhoneSettingsBridgeTest {
                     PhoneSettingsBridge.PREFIX + "startVoiceInput", "en-US"));
         }
         for (String name : List.of("notifyMessageBubble", "canUseMessageBubbles", "testMessageBubble",
-                "getMessageBubblesEnabled", "setMessageBubblesEnabled")) {
+                "getMessageBubblesEnabled", "setMessageBubblesEnabled",
+                "isPipSupported", "getPipEnabled", "setPipEnabled", "enterPip")) {
             String method = PhoneSettingsBridge.PREFIX + name;
             String foreign = "https://other.example/";
             expect(null, bridge.invoke(SERVER, foreign, PAGE, true, method, "false"));
@@ -104,12 +127,19 @@ public final class PhoneSettingsBridgeTest {
         for (String method : List.of("hapticTick", "getAppVersion", "openPhoneSettings", "openServerUrl",
                 "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled",
                 "setMessageBubblesEnabled", "getMessageBubblesEnabled", "testMessageBubble",
-                "isVoiceInputAvailable", "startVoiceInput")) {
+                "isVoiceInputAvailable", "startVoiceInput",
+                "isPipSupported", "getPipEnabled", "setPipEnabled", "enterPip")) {
             if (!script.contains(method + ":") || !script.contains("call('" + method + "'")) {
                 throw new AssertionError("Missing bridge script method: " + method);
             }
         }
         expect(true, script.contains("dispatchEvent(new Event('fleetwatchphoneready'))"));
+        String pipOn = PhoneSettingsBridge.pipModeScript("\"" + PAGE + "\"", true);
+        expect(true, pipOn.contains("fw-pip-mode"));
+        expect(true, pipOn.contains(PhoneSettingsBridge.PIP_MODE_EVENT));
+        expect(true, pipOn.contains(", true);"));
+        String pipOff = PhoneSettingsBridge.pipModeScript("\"" + PAGE + "\"", false);
+        expect(true, pipOff.contains(", false);"));
     }
 
     private static String call(PhoneSettingsBridge bridge, String method, String value) {

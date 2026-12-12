@@ -18267,6 +18267,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <button class="mini-btn" id="fwPhoneAndroidSettingsBtn" type="button">Open Android Settings</button>
             </div>
+            <div class="setting-row" id="fwPhonePipRow" hidden>
+              <div>
+                <div class="setting-name">Picture-in-Picture</div>
+                <div class="setting-desc" id="fwPhonePipDesc">Keep Orbis in a floating mini window when you switch apps.</div>
+              </div>
+              <button class="mini-btn" id="fwPhoneEnterPipBtn" type="button">Enter PiP</button>
+              <button class="hw-toggle" id="fwPhonePipToggle" type="button" role="switch" aria-checked="false" aria-label="Picture-in-Picture"></button>
+            </div>
             <div class="setting-row" id="fwPhoneBubblesRow">
               <div>
                 <div class="setting-name">Page Bubbles</div>
@@ -89470,9 +89478,17 @@ dialog[open] > .orbis-flow__drawer {
 }
 
 /* (7) Phone Settings */
-#fwPhoneSettingsGroup[hidden] { display: none !important; }
+#fwPhoneSettingsGroup[hidden], #fwPhonePipRow[hidden] { display: none !important; }
+#fwPhonePipRow { flex-wrap: wrap; gap: 8px; }
+#fwPhonePipRow > div { flex: 1 1 12rem; }
 #fwPhoneSettingsGroup .setting-row > .mini-btn,
 #fwPhoneSettingsGroup .setting-row > .hw-toggle { flex-shrink: 0; }
+/* Compact Android Picture-in-Picture layout */
+html.fw-pip-mode .nav-orb-fab,
+html.fw-pip-mode .mobile-nav-orb,
+html.fw-pip-mode .toast,
+html.fw-pip-mode #settingsBackdrop { display: none !important; }
+html.fw-pip-mode body { font-size: 13px; }
 </style>
 <style>
 #fwMessageBubblesRow[hidden], #orchMessageBubble[hidden] { display: none !important; }
@@ -89675,11 +89691,27 @@ dialog[open] > .orbis-flow__drawer {
     var envTag = document.getElementById("fwPhoneEnvTag");
     var desc = document.getElementById("fwPhoneBubblesDesc");
     var toggle = document.getElementById("fwPhoneBubblesToggle");
+    var pipRow = document.getElementById("fwPhonePipRow");
+    var pipDesc = document.getElementById("fwPhonePipDesc");
+    var pipToggle = document.getElementById("fwPhonePipToggle");
+    var pipEnterBtn = document.getElementById("fwPhoneEnterPipBtn");
 
     function syncBridgeState() {
       var b = bridge();
       group.hidden = !b && !window.FleetWatchAndroid;
       if (envTag) { envTag.textContent = group.hidden ? "Browser" : "Android app"; envTag.classList.toggle("ok", !group.hidden); }
+      if (pipRow) {
+        var pipSup = call("isPipSupported");
+        var supported = pipSup.ok && (pipSup.value === true || pipSup.value === "true");
+        pipRow.hidden = !supported;
+        if (pipToggle) {
+          var pipEn = supported ? call("getPipEnabled") : { ok: false };
+          if (pipEn.ok) pipToggle.setAttribute("aria-checked", (pipEn.value === true || pipEn.value === "true") ? "true" : "false");
+          pipToggle.disabled = !supported;
+        }
+        if (pipEnterBtn) pipEnterBtn.disabled = !supported;
+        if (pipDesc) pipDesc.textContent = supported ? "Keep Orbis in a floating mini window when you switch apps." : "Android app only";
+      }
       if (!toggle) return;
       var r = call("getPageBubblesEnabled");
       if (r.ok) toggle.setAttribute("aria-checked", (r.value === true || r.value === "true") ? "true" : "false");
@@ -89724,6 +89756,19 @@ dialog[open] > .orbis-flow__drawer {
     var androidBtn = document.getElementById("fwPhoneAndroidSettingsBtn");
     if (androidBtn) androidBtn.addEventListener("click", function () {
       if (!call("openPhoneSettings").ok) toast("Android Settings is available in the Android app only");
+    });
+    if (pipEnterBtn) pipEnterBtn.addEventListener("click", function () {
+      var r = call("enterPip");
+      if (!r.ok || r.value !== true) toast("Picture-in-Picture is unavailable right now");
+    });
+    if (pipToggle) pipToggle.addEventListener("click", function () {
+      syncBridgeState();
+      if (pipToggle.disabled) { toast("Picture-in-Picture is available in the Android app only"); return; }
+      var next = pipToggle.getAttribute("aria-checked") !== "true";
+      var r = call("setPipEnabled", next);
+      if (r.ok) { pipToggle.setAttribute("aria-checked", next ? "true" : "false"); }
+      else toast("Picture-in-Picture is available in the Android app only");
+      syncBridgeState();
     });
     if (toggle) toggle.addEventListener("click", function () {
       syncBridgeState();

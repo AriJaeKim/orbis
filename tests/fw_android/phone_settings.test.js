@@ -42,6 +42,7 @@ reload.dispatch("click");
 assert.deepEqual(calls, ["browser reload"]);
 
 let enabled = true;
+let pipEnabled = true;
 window.FleetWatchPhone = {
     reloadPage: () => calls.push("reload"),
     openServerUrl: () => calls.push("server"),
@@ -52,6 +53,17 @@ window.FleetWatchPhone = {
         assert.equal(typeof value, "boolean");
         enabled = value;
         calls.push(value);
+    },
+    isPipSupported: () => true,
+    getPipEnabled: () => pipEnabled,
+    setPipEnabled: value => {
+        assert.equal(typeof value, "boolean");
+        pipEnabled = value;
+        calls.push("pip:" + value);
+    },
+    enterPip: () => {
+        calls.push("enterPip");
+        return true;
     },
 };
 window.dispatch("fleetwatchphoneready");
@@ -69,22 +81,49 @@ assert.deepEqual(calls, ["browser reload", "reload", "server", "update", "settin
 const index = fs.readFileSync(path.join(__dirname, "../../web/index.html"), "utf8");
 const card = index.split('id="fwPhoneSettingsGroup"')[1].split('id="fwPhoneBubblesRow"')[0];
 assert.match(card, /<button[^>]*id="fwPhoneAndroidSettingsBtn"[^>]*>Open Android Settings<\/button>/);
+assert.match(card, /id="fwPhonePipRow"/);
+assert.match(card, /<button[^>]*id="fwPhoneEnterPipBtn"[^>]*>Enter PiP<\/button>/);
+assert.match(card, /id="fwPhonePipToggle"/);
 const android = eventTarget();
+const pipEnter = eventTarget({ disabled: true });
+const pipAttrs = { "aria-checked": "false" };
+const pipToggle = eventTarget({
+    disabled: true,
+    getAttribute: k => pipAttrs[k],
+    setAttribute: (k, v) => { pipAttrs[k] = v; },
+});
+const pipRow = { hidden: true };
+const pipDesc = { textContent: "" };
 const notices = [];
 const app = eventTarget({ showToast: message => notices.push(message) });
 const elements = {
     fwPhoneSettingsGroup: { classList: { toggle() {} } },
     fwPhoneAndroidSettingsBtn: android,
+    fwPhonePipRow: pipRow,
+    fwPhonePipDesc: pipDesc,
+    fwPhoneEnterPipBtn: pipEnter,
+    fwPhonePipToggle: pipToggle,
 };
 vm.runInNewContext(index.match(/<script id="fwPhoneSettings20261210">([\s\S]*?)<\/script>/)[1], {
     window: app,
     document: { getElementById: id => elements[id] },
     setTimeout() {},
 });
+assert.equal(pipRow.hidden, true);
+assert.equal(pipToggle.disabled, true);
 android.dispatch("click");
 assert.deepEqual(notices, ["Android Settings is available in the Android app only"]);
 app.FleetWatchPhone = window.FleetWatchPhone;
 app.dispatch("fleetwatchphoneready");
+assert.equal(pipRow.hidden, false);
+assert.equal(pipToggle.disabled, false);
+assert.equal(pipAttrs["aria-checked"], "true");
 android.dispatch("click");
 assert.equal(calls.at(-1), "settings");
 assert.equal(notices.length, 1);
+pipToggle.dispatch("click");
+assert.equal(pipEnabled, false);
+assert.equal(pipAttrs["aria-checked"], "false");
+assert.equal(calls.at(-1), "pip:false");
+pipEnter.dispatch("click");
+assert.equal(calls.at(-1), "enterPip");
