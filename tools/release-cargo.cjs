@@ -13,7 +13,7 @@ if (command !== "build" || !args.includes("--release") || !args.includes("--lock
 // Rustc uses the last matching prefix, so put more specific paths last.
 const home = homedir();
 const paths = [
-  [home, "/home/builder"],
+  [home, "/user-home"],
   [resolve(process.env.CARGO_HOME || resolve(home, ".cargo")), "/cargo"],
   [resolve(__dirname, ".."), "/orbis"],
 ];
