@@ -1,7 +1,7 @@
 //! Run with cargo bench -p fw-daemon --bench hot_paths -- --quick.
 //! All fixtures are synthetic. Only processing, not construction, is timed.
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use fw_core::rag_compact::{QuantizedIndex, QuantizedVector};
+use fw_core::rag_compact::{QuantizedIndex, QuantizedVector, cosine_f32};
 use fw_daemon::{wake_router::body_mentions, web_host_routes::gzip_compress};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write, hint::black_box};
@@ -92,6 +92,19 @@ fn rag(c: &mut Criterion) {
                     .0
                     .iter()
                     .map(|row| row.iter().zip(q).map(|(x, y)| x * y).sum::<f32>())
+                    .fold(f32::NEG_INFINITY, f32::max)
+            })
+        });
+
+        // Keep the normalized scalar dot above as a baseline for the full cosine.
+        group.bench_function(BenchmarkId::new("f32_cosine_top1", rows), |b| {
+            b.iter(|| {
+                let q = black_box(query);
+                black_box(data)
+                    .as_chunks::<DIM>()
+                    .0
+                    .iter()
+                    .map(|row| cosine_f32(row, q).unwrap())
                     .fold(f32::NEG_INFINITY, f32::max)
             })
         });

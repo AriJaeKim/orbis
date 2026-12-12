@@ -1,6 +1,6 @@
 //! Compact RAG embedding storage for small-memory (wearable / smart-glasses) targets.
 //!
-//! Three pure-`std` building blocks, with no I/O and no new dependencies:
+//! Storage and runtime-dispatched scoring with no I/O:
 //!
 //! * **Symmetric scalar int8 quantization.** Each `f32` component becomes one `i8` level in
 //!   `[-QUANT_MAX, QUANT_MAX]` plus one shared `f32` step size per vector, so a `d`-dimensional
@@ -16,6 +16,7 @@
 //! against anything is defined as `0.0` rather than `NaN`.
 #![forbid(unsafe_code)]
 
+use pulp::{Arch, Simd, WithSimd};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fmt;
@@ -35,8 +36,6 @@ const QUANT_COMPONENT_BYTES: u64 = size_of::<i8>() as u64;
 /// Bytes of per-vector quantization metadata (the step size).
 const SCALE_BYTES: u64 = size_of::<f32>() as u64;
 const QUANT_MAX_F32: f32 = QUANT_MAX as f32;
-/// Components per block in the dot product and squared norm loop.
-const DOT_BLOCK_COMPONENTS: usize = 16;
 
 // A dot product of two maximum-length vectors of extreme levels must fit the `i32` accumulators
 // used by the scoring loops. Raising `MAX_DIMENSIONS` past that point fails the build here.
@@ -122,31 +121,152 @@ fn dequantize_codes(codes: &[i8], scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Returns `(a . b, b . b)` in one pass. Callers guarantee equal lengths within
-/// [`MAX_DIMENSIONS`], which the build-time assertion above proves cannot overflow `i32`.
-fn dot_and_norm_sq(a: &[i8], b: &[i8]) -> (i32, i32) {
-    let (a_blocks, a_tail) = a.as_chunks::<DOT_BLOCK_COMPONENTS>();
-    let (b_blocks, b_tail) = b.as_chunks::<DOT_BLOCK_COMPONENTS>();
-    let (mut dot, mut norm_sq) = (0, 0);
-    for (a_block, b_block) in a_blocks.iter().zip(b_blocks) {
-        // Keep the fixed-width block unrolled even in the size-optimized release profile.
-        macro_rules! accumulate {
-            ($($component:literal),+) => {
-                $(
-                    let y = i32::from(b_block[$component]);
-                    dot += i32::from(a_block[$component]) * y;
-                    norm_sq += y * y;
-                )+
-            };
-        }
-        accumulate!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+/// Runtime backend selected by pulp for local embedding scores.
+pub fn simd_backend() -> &'static str {
+    match Arch::new() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Arch::V4(_) => "avx512",
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Arch::V3(_) => "avx2",
+        #[cfg(target_arch = "aarch64")]
+        Arch::Neon(_) => "neon",
+        _ => "scalar",
     }
-    for (&x, &y) in a_tail.iter().zip(b_tail) {
+}
+
+struct FloatProducts<'a>(&'a [f32], &'a [f32]);
+
+impl WithSimd for FloatProducts<'_> {
+    type Output = (f32, f32, f32);
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+        let (xs, xt) = S::as_simd_f32s(self.0);
+        let (ys, yt) = S::as_simd_f32s(self.1);
+        let zero = simd.splat_f32s(0.0);
+        let (mut xy, mut xx, mut yy) = (zero, zero, zero);
+        for (&x, &y) in xs.iter().zip(ys) {
+            xy = simd.mul_add_f32s(x, y, xy);
+            xx = simd.mul_add_f32s(x, x, xx);
+            yy = simd.mul_add_f32s(y, y, yy);
+        }
+        let (mut xy, mut xx, mut yy) = (
+            simd.reduce_sum_f32s(xy),
+            simd.reduce_sum_f32s(xx),
+            simd.reduce_sum_f32s(yy),
+        );
+        for (&x, &y) in xt.iter().zip(yt) {
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+        }
+        (xy, xx, yy)
+    }
+}
+
+/// Cosine of two finite, equal-width embeddings, with zero for a zero norm.
+pub fn cosine_f32(a: &[f32], b: &[f32]) -> Result<f32, RagCompactError> {
+    check_dimensions(a.len())?;
+    if a.len() != b.len() {
+        return Err(RagCompactError::DimensionMismatch {
+            expected: a.len(),
+            actual: b.len(),
+        });
+    }
+    let (xy, xx, yy) = Arch::new().dispatch(FloatProducts(a, b));
+    // Non-finite components propagate to a norm. Recompute extreme finite inputs
+    // in f64 too, so overflow or underflow cannot change their direction.
+    let (xy, xx, yy) = if xx.is_normal() && yy.is_normal() && xy.is_finite() {
+        (f64::from(xy), f64::from(xx), f64::from(yy))
+    } else {
+        let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
+        for (index, (&x, &y)) in a.iter().zip(b).enumerate() {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(RagCompactError::NonFinite { index });
+            }
+            let (x, y) = (f64::from(x), f64::from(y));
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+        }
+        (xy, xx, yy)
+    };
+    Ok(if xy == 0.0 {
+        0.0
+    } else {
+        (xy / (xx * yy).sqrt()).clamp(-1.0, 1.0) as f32
+    })
+}
+
+fn scalar_products(a: &[i8], b: &[i8]) -> (i32, i32) {
+    let (mut dot, mut norm) = (0, 0);
+    for (&x, &y) in a.iter().zip(b) {
         let y = i32::from(y);
         dot += i32::from(x) * y;
-        norm_sq += y * y;
+        norm += y * y;
     }
-    (dot, norm_sq)
+    (dot, norm)
+}
+
+/// Returns (a . b, b . b). Equal lengths and MAX_DIMENSIONS bound every partial sum.
+/// Widen signed bytes before multiplying and sum adjacent products in i32.
+fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    macro_rules! x86_products {
+        ($simd:ident, $width:literal, $extend:ident, $madd:ident) => {
+            $simd.vectorize(|| {
+                let (xs, xt) = a.as_chunks::<$width>();
+                let (ys, yt) = b.as_chunks::<$width>();
+                let mut dot = $simd.splat_i32s(0);
+                let mut norm = dot;
+                for (&x, &y) in xs.iter().zip(ys) {
+                    let x = $simd.$extend(pulp::cast(x));
+                    let y = $simd.$extend(pulp::cast(y));
+                    dot = $simd.add_i32s(dot, $simd.$madd(x, y));
+                    norm = $simd.add_i32s(norm, $simd.$madd(y, y));
+                }
+                let sum = |v| {
+                    pulp::cast::<_, [i32; $width / 2]>(v)
+                        .into_iter()
+                        .sum::<i32>()
+                };
+                let (d, n) = scalar_products(xt, yt);
+                (sum(dot) + d, sum(norm) + n)
+            })
+        };
+    }
+    match arch {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Arch::V4(s) => x86_products!(
+            s,
+            32,
+            convert_i8x32_to_i16x32,
+            multiply_wrapping_add_adjacent_i16x32
+        ),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Arch::V3(s) => x86_products!(
+            s,
+            16,
+            convert_i8x16_to_i16x16,
+            multiply_wrapping_add_adjacent_i16x16
+        ),
+        #[cfg(target_arch = "aarch64")]
+        Arch::Neon(s) => s.vectorize(|| {
+            let (xs, xt) = a.as_chunks::<8>();
+            let (ys, yt) = b.as_chunks::<8>();
+            let neon = s.neon;
+            let mut dot = neon.vdupq_n_s32(0);
+            let mut norm = dot;
+            for (&x, &y) in xs.iter().zip(ys) {
+                let y = pulp::cast(y);
+                dot = neon.vpadalq_s16(dot, neon.vmull_s8(pulp::cast(x), y));
+                norm = neon.vpadalq_s16(norm, neon.vmull_s8(y, y));
+            }
+            let (d, n) = scalar_products(xt, yt);
+            (neon.vaddvq_s32(dot) + d, neon.vaddvq_s32(norm) + n)
+        }),
+        _ => scalar_products(a, b),
+    }
 }
 
 fn cosine_from_parts(dot: i32, norm_sq_a: i32, norm_sq_b: i32) -> f32 {
@@ -213,8 +333,9 @@ impl QuantizedVector {
                 actual: other.dimensions(),
             });
         }
-        let (dot, other_norm_sq) = dot_and_norm_sq(&self.codes, &other.codes);
-        let (self_norm_sq, _) = dot_and_norm_sq(&self.codes, &self.codes);
+        let arch = Arch::new();
+        let (dot, other_norm_sq) = dot_and_norm_sq(arch, &self.codes, &other.codes);
+        let (self_norm_sq, _) = dot_and_norm_sq(arch, &self.codes, &self.codes);
         Ok(cosine_from_parts(dot, self_norm_sq, other_norm_sq))
     }
 }
@@ -321,13 +442,14 @@ impl QuantizedIndex {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let (query_norm_sq, _) = dot_and_norm_sq(&query.codes, &query.codes);
+        let arch = Arch::new();
+        let (query_norm_sq, _) = dot_and_norm_sq(arch, &query.codes, &query.codes);
         if query_norm_sq == 0 {
             return Ok(zero_score_hits(0..limit));
         }
         let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
         for (row, codes) in self.codes.chunks_exact(self.dimensions).enumerate() {
-            let (dot, row_norm_sq) = dot_and_norm_sq(&query.codes, codes);
+            let (dot, row_norm_sq) = dot_and_norm_sq(arch, &query.codes, codes);
             let full = hits.len() == limit;
             if full && dot < 0 && hits.last().is_some_and(|worst| worst.score >= 0.0) {
                 continue;
@@ -385,7 +507,8 @@ impl QuantizedIndex {
             return Ok(Vec::new());
         }
 
-        let (query_norm_sq, _) = dot_and_norm_sq(&query.codes, &query.codes);
+        let arch = Arch::new();
+        let (query_norm_sq, _) = dot_and_norm_sq(arch, &query.codes, &query.codes);
         let candidate_limit = limit
             .saturating_mul(oversample_factor.max(1))
             .min(self.len());
@@ -408,7 +531,7 @@ impl QuantizedIndex {
 
         for row in candidate_rows {
             let codes = &self.codes[row * self.dimensions..(row + 1) * self.dimensions];
-            let (dot, row_norm_sq) = dot_and_norm_sq(&query.codes, codes);
+            let (dot, row_norm_sq) = dot_and_norm_sq(arch, &query.codes, codes);
             let full = hits.len() == limit;
             if full && dot < 0 && hits.last().is_some_and(|worst| worst.score >= 0.0) {
                 continue;
@@ -709,7 +832,7 @@ mod tests {
     /// Width of a common small sentence-embedding model.
     const TEST_DIMENSIONS: usize = 384;
     const SMALL_EMBEDDING_DIMENSIONS: usize = 256;
-    const UNALIGNED_EMBEDDING_DIMENSIONS: usize = BITS_PER_WORD + DOT_BLOCK_COMPONENTS + 1;
+    const UNALIGNED_EMBEDDING_DIMENSIONS: usize = BITS_PER_WORD + 16 + 1;
     const PACKING_TEST_ROW_COUNT: usize = 32;
     const SEARCH_TEST_ROW_COUNT: usize = MAX_TOP_K + 2;
     const MIN_BYTE_REDUCTION: f64 = 3.5;
@@ -735,6 +858,72 @@ mod tests {
 
         fn vector(&mut self, dimensions: usize) -> Vec<f32> {
             normalized((0..dimensions).map(|_| self.component()).collect())
+        }
+    }
+
+    #[test]
+    fn dispatched_products_match_scalar_on_unaligned_inputs() {
+        let mut rng = TestRng(0x5eed);
+        for n in (1..=65).chain([384, 768, 1536, MAX_DIMENSIONS]) {
+            let a = rng.vector(n + 1);
+            let b = rng.vector(n + 2);
+            let (a, b) = (&a[1..], &b[2..]);
+            let opposite: Vec<_> = a.iter().map(|x| -x).collect();
+            for y in [b, a, &opposite] {
+                let score = cosine_f32(a, y).unwrap();
+                assert!(
+                    (f64::from(score) - exact_cosine(a, y)).abs() <= 1e-5,
+                    "width {n}"
+                );
+                let scalar = FloatProducts(a, y).with_simd(pulp::Scalar::new());
+                let simd = Arch::new().dispatch(FloatProducts(a, y));
+                assert!((scalar.0 - simd.0).abs() <= 1e-5, "dot width {n}");
+            }
+            assert_eq!(cosine_f32(a, &vec![0.; n]), Ok(0.));
+            let x: Vec<_> = (0..n + 1).map(|_| (rng.unit() * 127.) as i8).collect();
+            let y: Vec<_> = (0..n + 2).map(|_| (rng.unit() * 127.) as i8).collect();
+            let (x, y) = (&x[1..], &y[2..]);
+            for row in [y, x, &vec![0; n], &vec![-127; n]] {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if let Some(v3) = pulp::x86::V3::try_new() {
+                    assert_eq!(
+                        dot_and_norm_sq(Arch::V3(v3), x, row),
+                        scalar_products(x, row)
+                    );
+                }
+                assert_eq!(
+                    dot_and_norm_sq(Arch::new(), x, row),
+                    scalar_products(x, row),
+                    "width {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scoring_rejects_invalid_inputs_and_preserves_extreme_directions() {
+        assert_eq!(dot_and_norm_sq(Arch::new(), &[], &[]), (0, 0));
+        assert_eq!(cosine_f32(&[], &[]), Err(RagCompactError::EmptyVector));
+        assert_eq!(
+            cosine_f32(&[1.], &[]),
+            Err(RagCompactError::DimensionMismatch {
+                expected: 1,
+                actual: 0
+            })
+        );
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for index in [0, 15, 384] {
+                let a = [1.; 385];
+                let mut b = a;
+                b[index] = value;
+                let err = RagCompactError::NonFinite { index };
+                assert_eq!(cosine_f32(&a, &b), Err(err));
+                assert_eq!(cosine_f32(&b, &a), Err(err));
+                assert_eq!(QuantizedVector::quantize(&b).unwrap_err(), err);
+            }
+        }
+        for x in [f32::MAX, f32::from_bits(1)] {
+            assert_eq!(cosine_f32(&[x; 384], &[-x; 384]), Ok(-1.));
         }
     }
 
