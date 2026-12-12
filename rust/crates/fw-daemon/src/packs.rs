@@ -267,7 +267,7 @@ mod tests {
     use serde_json::Value;
     #[test]
     fn packs_crud_and_portability() {
-        let store = CustomProviderStore::new(&temp_root("packs-crud"));
+        let store = CustomProviderStore::new(temp_root("packs-crud"));
         let call = |method: &str, id: Option<&str>, body: &Value, status| {
             use crate::http::{BearerToken, Snapshot, route_with_custom_providers};
             let secret = "0123456789abcdef0123456789abcdef";
@@ -325,7 +325,7 @@ mod tests {
     }
     #[test]
     fn packs_reject_bad_imports() {
-        let store = CustomProviderStore::new(&temp_root("packs-invalid"));
+        let store = CustomProviderStore::new(temp_root("packs-invalid"));
         let mut pack = json!(starters()[0]);
         pack["id"] = json!("custom");
         pack["built_in"] = json!(false);
