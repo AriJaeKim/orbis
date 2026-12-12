@@ -1,8 +1,8 @@
 # Orbis UI design guide
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/ui-design-guide.md)
+> Historical implementation notes. For the native binaries and current setup, see [Orbis setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/ui-design-guide.md)
 
-> **Canonical Source of Truth (RAG-Indexed):** Query this document via Fleet Watch RAG (`doc_index.py` / `/v1/rag/probe`) **before** creating any new UI element, adding a control, or relocating a widget. Every page, section, DOM ID, CSS token, component primitive, and Rust `fw-daemon` API binding is cataloged below.
+> **Canonical Source of Truth (RAG-Indexed):** Query this document via Orbis RAG (`doc_index.py` / `/v1/rag/probe`) **before** creating any new UI element, adding a control, or relocating a widget. Every page, section, DOM ID, CSS token, component primitive, and Rust `fw-daemon` API binding is cataloged below.
 
 ## Mobile release workflows
 
@@ -146,7 +146,7 @@ Organized into **6 clean, anchored sections** (each toggleable/collapsible):
 1. **System Status & Guidance:** Relocated `#simpleStatusCard`, `#proGuidanceCard`, `#proKpiCard`, and `#simpleTempoCard` / `#newGuidedCard` (live status headline, KPI strip, Safe/Fast tempo rocker).
 2. **Providers & Compute:** Relocated `#overviewProvidersSlotSimple` / `#overviewProvidersSlotPro` (Claude, Codex, Gemini, **Colab (CLB)** with live CU balance + **▶ Start Colab / ■ Stop Colab** + GPU tier `T4`/`L4`/`A100`, Local Qwen4/Ollama), pace mode selectors, and Maximize Usage / Token Economics (`/v1/token-economics`).
 3. **Devices, Agents & Reviews:** Relocated `#defaultFleetHubPanel` (connected devices, Tailscale status `/v1/tailscale/status`, active agents, pending reviews) + existing Fleet device cards.
-4. **24/7 Autopilot Loops & Custom Schedules:** Integral Fleet Watch recurring loops (toggleable & editable in place) separated cleanly from custom user-created scheduled prompts (`/v1/schedules`).
+4. **24/7 Autopilot Loops & Custom Schedules:** Integral Orbis recurring loops (toggleable & editable in place) separated cleanly from custom user-created scheduled prompts (`/v1/schedules`).
 5. **Thread & Service Connectors:** Agnostic opt-in connector switches (`t3-code`, `claude-code`, `codex`, `antigravity`, `custom-jsonl`, plus messaging/work-tracker connectors) — all `enabled: false`, `read_only: true`, `redact_on_ingest: true` by default.
 6. **Safety & Guardrails *(Absorbed from `Safety` Tab)*:**
    - **Simple / Default (`data-mode="default"|"vibe"`):** The 3 plain-English hardware switches (`#simpleSafeFiles` `protectFiles`, `#simpleSafeDeploy` `confirmLive`, `#simpleSafeSecrets` `redactSecrets`) inside a dedicated **Safety & Guardrails** card in `Fleet`.
@@ -211,9 +211,9 @@ All UI elements bind strictly to Rust `fw-daemon` routes (cookie `fw_session` on
 
 ## 8. Continuous Design Improvement Loop
 
-This design guide is a **living, versioned specification** designed to improve continuously as Fleet Watch evolves:
+This design guide is a **living, versioned specification** designed to improve continuously as Orbis evolves:
 
-1. **Research Ingestion:** Every UI/UX/accessibility/performance finding from Fleet Watch's recurring Online Research & Competitor Efficiency loops (`online-research-log.md`, `competitor-efficiency-log.md`, and `desktop-gui-refinement-queue.md`) that passes payoff-vs-effort review is distilled into a concrete, measurable rule in this guide (never vague prose).
+1. **Research Ingestion:** Every UI/UX/accessibility/performance finding from Orbis's recurring Online Research & Competitor Efficiency loops (`online-research-log.md`, `competitor-efficiency-log.md`, and `desktop-gui-refinement-queue.md`) that passes payoff-vs-effort review is distilled into a concrete, measurable rule in this guide (never vague prose).
 2. **Measurable Quality Rubrics:** Each revision is evaluated against objective gates:
    - **Data Integrity:** Zero `Unknown -> 0%` coercions; 100% real `/v1/*` bindings; zero unredacted secrets.
    - **Visual Discipline:** Zero AI-slop violations (no decorative gradients, no orphan floating buttons, no repetitive card grids for tabular data, `tabular-nums` on all metrics, strict `4/8px` grid).

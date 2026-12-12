@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 PREVIEW_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "preview-builds.yml"
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
-EXPECTED_JOBS = ("linux", "windows", "macos", "android-apk", "ios-ipa", "publish-release")
+EXPECTED_JOBS = ("docs", "linux", "windows", "macos", "android-apk", "ios-ipa", "publish-release")
 EXPECTED_PREVIEW_JOBS = (
     "android-apk-preview",
     "ios-ipa-preview",
@@ -45,6 +45,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
             jobs = doc.get("jobs", {})
             self.assertEqual(set(jobs.keys()), set(EXPECTED_JOBS))
+            for build in jobs["publish-release"]["needs"]:
+                self.assertEqual(jobs[build]["needs"], "docs")
             self.assertEqual(jobs["linux"]["runs-on"], "ubuntu-latest")
             self.assertEqual(jobs["windows"]["runs-on"], "windows-latest")
             self.assertEqual(jobs["macos"]["runs-on"], "macos-latest")

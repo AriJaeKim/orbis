@@ -1,6 +1,6 @@
 # Device view integration: proposal for review
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/DEVICE_VIEW_INTEGRATION_DESIGN.md)
+> Historical implementation notes. For the native binaries and current setup, see [Orbis setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/DEVICE_VIEW_INTEGRATION_DESIGN.md)
 
 **Status: design proposal.** Nothing in this document is wired into the app. The proposal assumes a Settings mount, a local desktop pairing authority and read-only scope; implementation, wiring and live reads each need separate review. All 20 runtime scenarios below are not_run, and each names the isolated fixture inputs needed to reproduce it.
 

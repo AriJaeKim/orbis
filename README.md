@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/v0.1.0-native%20Rust-orange?logo=rust" alt="v0.1.0 native Rust"><br>
+  <img src="https://img.shields.io/badge/v0.1.3-native%20Rust-orange?logo=rust" alt="v0.1.3 native Rust"><br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://github.com/sponsors/AriJaeKim"><img src="https://img.shields.io/badge/Sponsor-AriJaeKim-ea4aaa?logo=githubsponsors" alt="Support / Donate on GitHub Sponsors"></a>
 </p>
