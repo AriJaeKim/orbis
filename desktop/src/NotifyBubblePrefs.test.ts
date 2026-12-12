@@ -225,6 +225,7 @@ it("uses the original composer route for alerts even if another chat becomes act
   const source = html.slice(html.indexOf("async function submitComposer("), html.indexOf("const onboardingDraft ="));
   const send = new Function("window", "document", "$", "fetch", `
     const state = { attachments: [] };
+    const apiProfiles = new Map();
     let activePromptAbort;
     const resolveComposerSelection = () => ({ provider: "Auto" });
     const showToast = window.showToast, openPromptConsoleForSubmission = () => {};
