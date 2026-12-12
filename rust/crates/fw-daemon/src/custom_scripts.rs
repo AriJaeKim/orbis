@@ -1713,11 +1713,13 @@ mod tests {
         ));
         req.permissions.policy = RunPolicy::Unrestricted;
         let record = store.create(req, test_now()).unwrap();
-        let mut edit = UpdateCustomScriptRequest::default();
-        edit.permissions = Some(ScriptPermissions {
-            policy: RunPolicy::Confirm,
+        let mut edit = UpdateCustomScriptRequest {
+            permissions: Some(ScriptPermissions {
+                policy: RunPolicy::Confirm,
+                ..Default::default()
+            }),
             ..Default::default()
-        });
+        };
         assert!(store.update(&record.id, edit.clone(), test_now()).is_err());
         edit.path = Some(
             write_script(store.default_scripts_dir(), "inside.py", "print(1)")
