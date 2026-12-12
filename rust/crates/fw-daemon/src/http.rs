@@ -845,6 +845,7 @@ const DESIGN_DOC_SUFFIX: &str = "/design-doc";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Resource<'a> {
     Health,
+    Capabilities,
     WakeStatus,
     WakePoll,
     WakeDelivery,
@@ -1105,6 +1106,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             Some(Resource::ImportService)
         }
         crate::export_import_routes::DIAGNOSTICS_EXPORT_PATH => Some(Resource::DiagnosticsExport),
+        "/v1/capabilities" => Some(Resource::Capabilities),
         "/v1/health" => Some(Resource::Health),
         "/v1/cutover/readiness" => Some(Resource::CutoverReadiness),
         "/v1/cutover/safe-console-check" => Some(Resource::SafeConsoleCheck),
@@ -1391,6 +1393,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
+        | Resource::Capabilities
         | Resource::Status
         | Resource::Pacing
         | Resource::Providers
@@ -1552,6 +1555,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
+        | Resource::Capabilities
         | Resource::Status
         | Resource::Pacing
         | Resource::Providers
@@ -2234,6 +2238,10 @@ fn representation(
     now: DateTime<Utc>,
 ) -> (Value, &'static str) {
     match res {
+        Resource::Capabilities => (
+            json!({"schema_version": SCHEMA_VERSION, "environment": environment.as_str()}),
+            "no-store",
+        ),
         Resource::Health => (
             json!({
                 "schema_version": SCHEMA_VERSION,
@@ -8140,6 +8148,16 @@ mod tests {
             let health = route_with_environment(&get("/v1/health", ""), &snap, Some(&token), env, now);
             assert_eq!(health.status, 200);
             assert_eq!(body(&health)["environment"], expected);
+
+            let capabilities = route_with_environment(
+                &get("/v1/capabilities", &auth(&format!("Bearer {TOKEN}"))),
+                &snap,
+                Some(&token),
+                env,
+                now,
+            );
+            assert_eq!(capabilities.status, 200);
+            assert_eq!(body(&capabilities)["environment"], expected);
 
             let status = route_with_environment(
                 &get("/v1/status", &auth(&format!("Bearer {TOKEN}"))),
