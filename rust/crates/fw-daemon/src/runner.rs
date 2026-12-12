@@ -268,7 +268,7 @@ fn build_command_plan_with_effort(
                 PermissionMode::ReadOnly => "plan",
                 PermissionMode::Supervised => "manual",
                 PermissionMode::AutoAcceptEdits => "acceptEdits",
-                PermissionMode::Auto => "auto",
+                PermissionMode::Auto => "dontAsk",
                 PermissionMode::FullAccess => "bypassPermissions",
             };
             let mut args = vec![
@@ -298,8 +298,9 @@ fn build_command_plan_with_effort(
             // Approval is a global Codex option, before exec. Never grant an
             // unsandboxed retry for unattended workspace edits.
             let sandbox = match request.permission_mode {
-                PermissionMode::ReadOnly => Some(("read-only", "never")),
-                PermissionMode::Supervised => Some(("read-only", "on-request")),
+                PermissionMode::ReadOnly | PermissionMode::Supervised => {
+                    Some(("read-only", "never"))
+                }
                 PermissionMode::AutoAcceptEdits | PermissionMode::Auto => {
                     Some(("workspace-write", "never"))
                 }
@@ -2204,7 +2205,7 @@ pub(crate) mod tests {
                 "codex",
                 vec![
                     "--ask-for-approval",
-                    "on-request",
+                    "never",
                     "exec",
                     "--json",
                     "--model",
@@ -2980,7 +2981,7 @@ pub(crate) mod tests {
             (PermissionMode::ReadOnly, "plan"),
             (PermissionMode::Supervised, "manual"),
             (PermissionMode::AutoAcceptEdits, "acceptEdits"),
-            (PermissionMode::Auto, "auto"),
+            (PermissionMode::Auto, "dontAsk"),
             (PermissionMode::FullAccess, "bypassPermissions"),
         ];
         for (mode, flag) in claude_expected {
@@ -3007,7 +3008,7 @@ pub(crate) mod tests {
 
         let codex_expected = [
             (PermissionMode::ReadOnly, Some(("never", "read-only"))),
-            (PermissionMode::Supervised, Some(("on-request", "read-only"))),
+            (PermissionMode::Supervised, Some(("never", "read-only"))),
             (PermissionMode::AutoAcceptEdits, Some(("never", "workspace-write"))),
             (PermissionMode::Auto, Some(("never", "workspace-write"))),
             (PermissionMode::FullAccess, None),
