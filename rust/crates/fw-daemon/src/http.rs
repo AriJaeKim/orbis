@@ -2270,7 +2270,11 @@ fn representation(
 ) -> (Value, &'static str) {
     match res {
         Resource::Capabilities => (
-            json!({"schema_version": SCHEMA_VERSION, "environment": environment.as_str()}),
+            json!({
+                "schema_version": SCHEMA_VERSION,
+                "environment": environment.as_str(),
+                "simd_backend": fw_core::rag_compact::simd_backend(),
+            }),
             "no-store",
         ),
         Resource::Health => (
@@ -8176,6 +8180,10 @@ mod tests {
             );
             assert_eq!(capabilities.status, 200);
             assert_eq!(body(&capabilities)["environment"], expected);
+            assert_eq!(
+                body(&capabilities)["simd_backend"],
+                fw_core::rag_compact::simd_backend()
+            );
 
             let status = route_with_environment(
                 &get("/v1/status", &auth(&format!("Bearer {TOKEN}"))),
