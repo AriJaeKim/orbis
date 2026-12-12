@@ -38,6 +38,16 @@ fleet-watch doctor --json
 
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
 
+## File visibility
+
+Open **Settings > General > File Visibility & Access**. Save changes before using Test Path. The tester reports the saved mode and the matching rule or reason. It does not open the file.
+
+- **Specific (Allowlist Only)** permits listed absolute files and folder trees. An empty list blocks all paths. Include a workspace root to browse it.
+- **Full Access + Exclusions** ignores the allowlist. Both restricted modes deny excluded absolute paths, component names and patterns such as `*.env`. A star matches within one component. Additional project exclusions apply a name or pattern below a specified absolute project folder and can only narrow access.
+- **Full Access** requires confirmation in Settings and bypasses all saved visibility rules. It leaves workspace boundaries, native file checks and indexing consent in place. Git summaries are unavailable while visibility restrictions apply because they can reveal excluded names.
+
+The daemon saves `file-policy.json` atomically. Older policies with allowed roots use Specific. Other valid legacy policies use Full Access + Exclusions. If a damaged policy blocks access, reload or choose **Reset Policy** to replace it with an empty Specific policy. Re-add allowed paths before resuming work.
+
 ## macOS setup
 
 For command-line installs, add `export PATH="$HOME/.fleet-watch/bin:$PATH"` to `~/.zshrc` or `~/.bash_profile`. The daemon checks Homebrew under `/opt/homebrew` and `/usr/local` after the login PATH. Local LLM checks the configured binary and bundled tools before the Homebrew llama.cpp formula. Ollama uses its existing local HTTP endpoint.

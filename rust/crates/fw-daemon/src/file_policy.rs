@@ -125,7 +125,12 @@ pub(crate) fn active(p: &FilePolicy) -> bool {
 }
 
 pub(crate) fn visible_path(path: &Path, policy: &FilePolicy) -> bool {
-    !active(policy) || evaluate(path, policy).allowed
+    // Unrestricted, relative index identifiers are not filesystem paths.
+    // Absolute paths still need the same safety checks as the path tester.
+    if !active(policy) && !path.is_absolute() {
+        return !path.components().any(|c| c == Component::ParentDir);
+    }
+    evaluate(path, policy).allowed
 }
 
 // Previously indexed results can have relative or redacted paths. Under a
@@ -440,6 +445,7 @@ mod tests {
             };
             assert!(!evaluate(&f.link.join("note"), &policy).allowed);
             assert!(!evaluate(&f.link, &policy).allowed);
+            assert!(!visible_path(&f.link.join("note"), &policy));
         }
     }
 }

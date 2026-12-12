@@ -9485,6 +9485,12 @@ mod tests {
         assert_eq!(body(&send(&list))["roots"], json!([]));
         let data = br#"{"name":"Demo","id":"demo","workspace":"demo"}"#;
         assert_eq!(send(&post("/api/projects", &hdr, data)).status, 403);
+        for (mode, expected) in [("specific", json!([])), ("exclusions", json!([])), ("full_access", json!(["demo"]))] {
+            let mut saved = rules.clone();
+            saved["mode"] = json!(mode);
+            std::fs::write(root.join("file-policy.json"), saved.to_string()).unwrap();
+            assert_eq!(body(&send(&list))["roots"], expected);
+        }
     }
 
     #[test]

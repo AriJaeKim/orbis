@@ -358,11 +358,17 @@ mod tests {
         let disabled = DynamicRagStage::with_static_policy(policy.clone(), None);
         assert_eq!(disabled.execute(&input, prompt).prompt, prompt);
         policy.pc_indexing_enabled = true;
-        let deny = fw_core::file_policy::FilePolicy {
+        let mut deny = fw_core::file_policy::FilePolicy {
             blocked_globs: vec!["*".into()],
             ..Default::default()
         };
         assert!(search(&deny, &policy, prompt, 5, Duration::from_secs(1)).is_none());
+        deny.mode = fw_core::file_policy::Mode::Specific;
+        deny.blocked_globs.clear();
+        assert!(search(&deny, &policy, prompt, 5, Duration::from_secs(1)).is_none());
+        deny.mode = fw_core::file_policy::Mode::FullAccess;
+        deny.blocked_globs.push("*".into());
+        assert!(search(&deny, &policy, prompt, 5, Duration::from_secs(1)).is_some());
         let enabled = DynamicRagStage::with_static_policy(policy, None);
         let result = enabled.execute(&input, prompt);
         assert_eq!(result.trace.rag_status, "ok");

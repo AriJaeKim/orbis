@@ -76327,11 +76327,11 @@ html, body {
       const full = value === "full_access";
       active.className = full ? "chip-btn is-err" : "";
       active.textContent = full ? "WARNING: Full Access active - all visibility rules ignored" :
-        value === "specific" / "Active: Specific (Allowlist Only)" : "Active: Full Access + Exclusions";
+        value === "specific" ? "Active: Specific (Allowlist Only)" : "Active: Full Access + Exclusions";
     }
     function explain() {
-      hint.textContent = mode.value === "full_access" / "Saving Full Access will ignore every rule below." :
-        mode.value === "specific" / "Allowed paths are required. Exclusions take priority." :
+      hint.textContent = mode.value === "full_access" ? "Saving Full Access will ignore every rule below." :
+        mode.value === "specific" ? "Allowed paths are required. Exclusions take priority." :
         "Allowed paths are ignored. Only exclusions apply.";
     }
     mode.onchange = () => { explain(); result.textContent = "Unsaved changes"; };
