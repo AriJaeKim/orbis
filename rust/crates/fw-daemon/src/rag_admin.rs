@@ -1,0 +1,152 @@
+//! Authenticated local RAG search and source policy editing.
+#![forbid(unsafe_code)]
+
+use std::{path::Path, time::Instant};
+
+use fw_core::json::{Limits, parse_strict};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
+
+use crate::{
+    dynamic_rag::{RagPolicyError, RagPolicyStore, extract_query_terms, validate_rag_project_id},
+    http::{Head, Response, error, json_response},
+    live_routes::{LiveServices, default_home_dir, scrub_rag_probe_field},
+};
+
+const MAX_QUERY_CHARS: usize = 512;
+const DEFAULT_HIT_LIMIT: usize = 8;
+const MAX_HIT_LIMIT: usize = 20;
+const MAX_HIT_FIELD_CHARS: usize = 512;
+// Read beyond the displayed excerpt so redaction can see context at its boundary.
+pub(crate) const MAX_INDEX_EXCERPT_CHARS: usize = 1_024;
+pub(crate) const MAX_QUERY_BODY_BYTES: usize = 8 * 1024;
+// Two source lists at their character caps, including escaped Unicode and JSON framing.
+pub(crate) const MAX_SOURCE_BODY_BYTES: usize = 640 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryRequest {
+    query: String,
+    project_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    DEFAULT_HIT_LIMIT
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceUpdate {
+    pc_roots: Vec<String>,
+    excluded_paths: Vec<String>,
+}
+
+fn request<T: DeserializeOwned>(head: &Head<'_>, max_bytes: usize) -> Result<T, Response> {
+    if head.query.is_some() {
+        return Err(error(400, "unknown_query_parameter"));
+    }
+    if head.body.len() > max_bytes {
+        return Err(error(413, "payload_too_large"));
+    }
+    let value = parse_strict(
+        head.body,
+        Limits {
+            max_bytes,
+            ..Limits::default()
+        },
+    )
+    .map_err(|_| error(400, "invalid_json"))?;
+    serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
+}
+
+pub(crate) fn respond_query(
+    head: &Head<'_>,
+    services: Option<&LiveServices>,
+    policy_dir: Option<&Path>,
+) -> Response {
+    let started = Instant::now();
+    let input: QueryRequest = match request(head, MAX_QUERY_BODY_BYTES) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let query = input.query.trim();
+    if query.is_empty() || input.query.chars().count() > MAX_QUERY_CHARS {
+        return error(400, "invalid_query");
+    }
+    if !(1..=MAX_HIT_LIMIT).contains(&input.limit) {
+        return error(400, "invalid_limit");
+    }
+    let project_id = input.project_id.as_deref();
+    if project_id.is_some_and(|id| !validate_rag_project_id(id)) {
+        return error(400, "invalid_project_id");
+    }
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(503, "rag_query_unavailable");
+    };
+    let terms = extract_query_terms(query);
+    let Some(raw) = services
+        .and_then(|live| live.rag.as_deref())
+        .and_then(|backend| backend.search_local(&terms, project_id, input.limit))
+    else {
+        return error(503, "rag_query_unavailable");
+    };
+
+    let home = default_home_dir();
+    let home = home.as_ref().map(|path| path.to_string_lossy());
+    let clean = |field: &str| {
+        scrub_rag_probe_field(field.trim(), home.as_deref())
+            .chars()
+            .take(MAX_HIT_FIELD_CHARS)
+            .collect::<String>()
+    };
+    let hits: Vec<_> = raw
+        .into_iter()
+        .filter(|hit| {
+            crate::file_policy::visible_hit(&hit.path, &policy)
+                && !crate::personal_rag::blocked(Path::new(&hit.path), &[])
+        })
+        .take(input.limit)
+        .map(|hit| {
+            json!({
+                "source": clean(&hit.source),
+                "path": clean(&hit.path),
+                "symbol": clean(&hit.symbol),
+                "kind": clean(&hit.kind),
+                "score": hit.score.filter(|score| score.is_finite()),
+                "snippet": clean(&hit.snippet),
+            })
+        })
+        .collect();
+    json_response(
+        200,
+        &json!({
+            "ok": true,
+            "query": clean(query),
+            "engine": "sqlite",
+            "total_ms": started.elapsed().as_millis(),
+            "hit_count": hits.len(),
+            "hits": hits,
+        }),
+    )
+}
+
+pub(crate) fn respond_source_update(
+    head: &Head<'_>,
+    store: Option<&RagPolicyStore>,
+    now_ms: i64,
+) -> Response {
+    let update: SourceUpdate = match request(head, MAX_SOURCE_BODY_BYTES) {
+        Ok(update) => update,
+        Err(response) => return response,
+    };
+    let Some(store) = store else {
+        return error(503, "rag_policy_unavailable");
+    };
+    match store.replace_sources(update.pc_roots, update.excluded_paths, now_ms) {
+        Ok(policy) => json_response(200, &json!({ "ok": true, "policy": policy })),
+        Err(RagPolicyError::InvalidInput(code)) => error(400, code),
+        Err(RagPolicyError::StoreUnavailable) => error(503, "rag_policy_unavailable"),
+    }
+}

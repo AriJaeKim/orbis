@@ -1005,6 +1005,12 @@ fn hit_fingerprint(hit: &RawRagProbeHit) -> blake3::Hash {
         hash.update(&(field.len() as u64).to_le_bytes());
         hash.update(field.as_bytes());
     }
+    if !hit.snippet.is_empty() || !hit.symbol.is_empty() {
+        for field in [&hit.symbol, &hit.snippet] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+    }
     hash.update(&hit.lines.to_le_bytes());
     hash.finalize()
 }
@@ -1068,6 +1074,17 @@ pub(crate) fn query_terms_native(
     terms: &[String],
     top_k: usize,
 ) -> Option<Vec<RawRagProbeHit>> {
+    query_scoped_terms(db_path, docs_path, terms, top_k, None, false)
+}
+
+pub(crate) fn query_scoped_terms(
+    db_path: &Path,
+    docs_path: Option<&Path>,
+    terms: &[String],
+    top_k: usize,
+    project_id: Option<&str>,
+    excerpts: bool,
+) -> Option<Vec<RawRagProbeHit>> {
     let bounded_top_k = top_k.clamp(MIN_QUERY_TOP_K, MAX_QUERY_TOP_K);
     let clean_terms: Vec<String> = terms
         .iter()
@@ -1086,6 +1103,8 @@ pub(crate) fn query_terms_native(
         bounded_top_k,
         DEFAULT_SYMBOLS_SOURCE,
         DEFAULT_SYMBOLS_KIND,
+        project_id,
+        excerpts,
     )?;
 
     if let Some(dp) = docs_path
@@ -1095,6 +1114,8 @@ pub(crate) fn query_terms_native(
             bounded_top_k,
             DEFAULT_DOCS_SOURCE,
             DEFAULT_DOCS_KIND,
+            project_id,
+            excerpts,
         )
     {
         all_hits.extend(doc_hits);
@@ -1116,12 +1137,32 @@ pub(crate) fn query_terms_native(
     Some(all_hits)
 }
 
+// Column expressions come from known schema names. Escape the scope as a SQL
+// string literal so adding a scope cannot change the shape of a search.
+fn project_predicate(source: Option<&str>, table: &str, project_id: Option<&str>) -> String {
+    match (source, project_id) {
+        (_, None) => "1".to_owned(),
+        (None, Some(_)) => "0".to_owned(),
+        (Some(source), Some(id)) => format!("{table}\"{source}\" COLLATE BINARY = '{}'", id.replace('\'', "''")),
+    }
+}
+
+fn excerpt(expr: &str, include: bool) -> String {
+    if include {
+        format!("SUBSTR({expr}, 1, {})", crate::rag_admin::MAX_INDEX_EXCERPT_CHARS)
+    } else {
+        "''".to_owned()
+    }
+}
+
 fn probe_one_db(
     db_path: &Path,
     terms: &[String],
     top_k: usize,
     default_source: &str,
     default_kind: &str,
+    project_id: Option<&str>,
+    excerpts: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
@@ -1145,6 +1186,8 @@ fn probe_one_db(
         if let Some(pcol) = first_col(&scols, &["file", "path"]) {
             let scol = first_col(&scols, &["repo", "root", "source"]);
             let kcol = first_col(&scols, &["kind"]);
+            let scope = project_predicate(scol, "", project_id);
+            let joined_scope = project_predicate(scol, "s.", project_id);
             let has_span = has_col(&scols, "start_line") && has_col(&scols, "end_line");
             let has_id = has_col(&scols, "id");
             let has_name = has_col(&scols, "name");
@@ -1183,6 +1226,8 @@ fn probe_one_db(
                 "''"
             };
 
+            let snippet = excerpt(&format!("COALESCE(NULLIF({sel_doc}, ''), {sel_sig})"), excerpts);
+            let display_name = excerpt(sel_name, excerpts);
             let candidate_limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             let mut sym_hits_found = false;
 
@@ -1194,7 +1239,9 @@ fn probe_one_db(
                 let has_name_idx = has_index_prefix(&sym_indexes, &["name"]);
 
                 if has_repo_name_idx || has_name_idx {
-                    let repos = if has_repo_name_idx {
+                    let repos = if has_repo_name_idx && let Some(id) = project_id {
+                        vec![id.to_owned()]
+                    } else if has_repo_name_idx {
                         scol.map(|sc| load_repo_scopes(&conn, &tables, &fcols, sc))
                             .unwrap_or_default()
                     } else {
@@ -1204,14 +1251,14 @@ fn probe_one_db(
                     let exact_sql = if has_repo_name_idx && let Some(sc) = scol {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? AND {joined_scope} LIMIT ?"
                         ))
                     } else if has_name_idx {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"name\" = ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"name\" = ? AND {joined_scope} LIMIT ?"
                         ))
                     } else {
                         None
@@ -1220,14 +1267,14 @@ fn probe_one_db(
                     let prefix_sql = if has_repo_name_idx && let Some(sc) = scol {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" >= ? AND s.\"name\" < ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" >= ? AND s.\"name\" < ? AND {joined_scope} LIMIT ?"
                         ))
                     } else if has_name_idx {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"name\" >= ? AND s.\"name\" < ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"name\" >= ? AND s.\"name\" < ? AND {joined_scope} LIMIT ?"
                         ))
                     } else {
                         None
@@ -1252,10 +1299,12 @@ fn probe_one_db(
                                                 r.get::<_, i64>(3)?,
                                                 r.get::<_, i64>(4)?,
                                                 r.get::<_, i64>(5)?,
+                                                r.get::<_, String>(6)?,
+                                                r.get::<_, String>(7)?,
                                             ))
                                         },
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in
+                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
                                             rows.flatten()
                                         {
                                             if r_path.is_empty() {
@@ -1283,6 +1332,8 @@ fn probe_one_db(
                                                 &mut hits,
                                                 &mut seen,
                                                 RawRagProbeHit {
+                                                    symbol: r_name,
+                                                    snippet: r_snippet,
                                                     path: r_path,
                                                     source: src,
                                                     kind: if r_kind.is_empty() {
@@ -1311,10 +1362,12 @@ fn probe_one_db(
                                         r.get::<_, i64>(3)?,
                                         r.get::<_, i64>(4)?,
                                         r.get::<_, i64>(5)?,
+                                        r.get::<_, String>(6)?,
+                                        r.get::<_, String>(7)?,
                                     ))
                                 })
                             {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in rows.flatten()
+                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
                                 {
                                     if r_path.is_empty() {
                                         continue;
@@ -1341,6 +1394,8 @@ fn probe_one_db(
                                         &mut hits,
                                         &mut seen,
                                         RawRagProbeHit {
+                                            symbol: r_name,
+                                            snippet: r_snippet,
                                             path: r_path,
                                             source: src,
                                             kind: if r_kind.is_empty() {
@@ -1394,10 +1449,12 @@ fn probe_one_db(
                                                 r.get::<_, i64>(3)?,
                                                 r.get::<_, i64>(4)?,
                                                 r.get::<_, i64>(5)?,
+                                                r.get::<_, String>(6)?,
+                                                r.get::<_, String>(7)?,
                                             ))
                                         },
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in
+                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
                                             rows.flatten()
                                         {
                                             if r_path.is_empty() {
@@ -1425,6 +1482,8 @@ fn probe_one_db(
                                                 &mut hits,
                                                 &mut seen,
                                                 RawRagProbeHit {
+                                                    symbol: r_name,
+                                                    snippet: r_snippet,
                                                     path: r_path,
                                                     source: src,
                                                     kind: if r_kind.is_empty() {
@@ -1454,10 +1513,12 @@ fn probe_one_db(
                                         r.get::<_, i64>(3)?,
                                         r.get::<_, i64>(4)?,
                                         r.get::<_, i64>(5)?,
+                                        r.get::<_, String>(6)?,
+                                        r.get::<_, String>(7)?,
                                     ))
                                 },
                             ) {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in rows.flatten()
+                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
                                 {
                                     if r_path.is_empty() {
                                         continue;
@@ -1484,6 +1545,8 @@ fn probe_one_db(
                                         &mut hits,
                                         &mut seen,
                                         RawRagProbeHit {
+                                            symbol: r_name,
+                                            snippet: r_snippet,
                                             path: r_path,
                                             source: src,
                                             kind: if r_kind.is_empty() {
@@ -1521,9 +1584,9 @@ fn probe_one_db(
                 };
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                     LENGTH({sel_sig}) + LENGTH({sel_doc}), bm25(symbols_fts), {sel_name} \
+                     LENGTH({sel_sig}) + LENGTH({sel_doc}), bm25(symbols_fts), {sel_name}, {snippet} \
                      FROM \"symbols_fts\" JOIN \"symbols\" s ON s.\"id\" = \"symbols_fts\".rowid \
-                     WHERE \"symbols_fts\" MATCH ? {order} LIMIT ?"
+                     WHERE \"symbols_fts\" MATCH ? AND {joined_scope} {order} LIMIT ?"
                 );
                 let mut run_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
@@ -1537,11 +1600,12 @@ fn probe_one_db(
                             r.get::<_, i64>(5)?,
                             r.get::<_, Option<f64>>(6)?,
                             r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
                         ))
                     })?;
                     let mut added = 0usize;
                     for row_res in rows {
-                        let (r_src, r_path, r_kind, r_sl, r_el, meta_len, rank_opt, r_name) =
+                        let (r_src, r_path, r_kind, r_sl, r_el, meta_len, rank_opt, r_name, r_snippet) =
                             row_res?;
                         if r_path.is_empty() {
                             continue;
@@ -1576,6 +1640,8 @@ fn probe_one_db(
                             &mut hits,
                             &mut seen,
                             RawRagProbeHit {
+                                symbol: r_name,
+                                snippet: r_snippet,
                                 path: r_path,
                                 source: src,
                                 kind: if r_kind.is_empty() {
@@ -1652,8 +1718,8 @@ fn probe_one_db(
                         .join(" + ");
                     let sql = format!(
                         "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                         LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, ({score_expr}) AS term_hits \
-                         FROM (SELECT * FROM \"symbols\" LIMIT ?) s \
+                         LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, ({score_expr}) AS term_hits, {snippet} \
+                         FROM (SELECT * FROM \"symbols\" WHERE {scope} LIMIT ?) s \
                          WHERE {where_expr} ORDER BY term_hits DESC, s.\"{pcol}\" ASC LIMIT ?"
                     );
                     let mut params: Vec<SqlValue> = Vec::with_capacity(like_patterns.len() * 2 + 2);
@@ -1679,10 +1745,11 @@ fn probe_one_db(
                                 r.get::<_, i64>(5)?,
                                 r.get::<_, String>(6)?,
                                 r.get::<_, i64>(7)?,
+                                r.get::<_, String>(8)?,
                             ))
                         })
                     {
-                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, thits) in
+                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, thits, r_snippet) in
                             rows.flatten()
                         {
                             if r_path.is_empty() {
@@ -1721,6 +1788,8 @@ fn probe_one_db(
                                 &mut hits,
                                 &mut seen,
                                 RawRagProbeHit {
+                                    symbol: r_name,
+                                    snippet: r_snippet,
                                     path: r_path,
                                     source: src,
                                     kind: if r_kind.is_empty() {
@@ -1746,6 +1815,9 @@ fn probe_one_db(
         if let Some(pcol) = first_col(&ftscols, &["path", "file"]) {
             let scol = first_col(&ftscols, &["repo", "root", "source"]);
             let kcol = first_col(&ftscols, &["kind"]);
+            let scope = project_predicate(scol, "", project_id);
+            let display_name = excerpt(if has_col(&ftscols, "name") { "COALESCE(name, '')" } else { "''" }, excerpts);
+            let snippet = excerpt(if has_col(&ftscols, "doc_summary") { "COALESCE(doc_summary, '')" } else { "''" }, excerpts);
             let sel_src = scol.map_or_else(
                 || format!("'{default_source}'"),
                 |c| format!("COALESCE(\"{c}\", '')"),
@@ -1755,8 +1827,8 @@ fn probe_one_db(
                 |c| format!("COALESCE(\"{c}\", '{default_kind}')"),
             );
             let sql = format!(
-                "SELECT {sel_src}, COALESCE(\"{pcol}\", ''), {sel_kind}, \"symbols_fts\".rank \
-                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ? ORDER BY \"symbols_fts\".rank LIMIT ?"
+                "SELECT {sel_src}, COALESCE(\"{pcol}\", ''), {sel_kind}, \"symbols_fts\".rank, {display_name}, {snippet} \
+                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ? AND {scope} ORDER BY \"symbols_fts\".rank LIMIT ?"
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             if let Ok(mut stmt) = conn.prepare(&sql)
@@ -1766,10 +1838,12 @@ fn probe_one_db(
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<f64>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 })
             {
-                for (r_src, r_path, r_kind, rank_opt) in rows.flatten() {
+                for (r_src, r_path, r_kind, rank_opt, symbol, snippet) in rows.flatten() {
                     if r_path.is_empty() {
                         continue;
                     }
@@ -1798,6 +1872,8 @@ fn probe_one_db(
                             } else {
                                 r_kind
                             },
+                            symbol,
+                            snippet,
                             lines: MIN_HIT_LINES,
                             score: Some(round_score(score)),
                             tokens_est: FTS_ONLY_DEFAULT_TOKENS_EST,
@@ -1839,6 +1915,10 @@ fn probe_one_db(
                 "0"
             };
             let sel_tok = tcol.map_or_else(|| "0".to_owned(), |c| format!("COALESCE(c.\"{c}\", 0)"));
+            let scope = project_predicate(scol, "", project_id);
+            let joined_scope = project_predicate(scol, "c.", project_id);
+            let chunk_text = bcol.map_or_else(|| "''".to_owned(), |col| format!("COALESCE(c.\"{col}\", '')"));
+            let snippet = excerpt(&chunk_text, excerpts);
             let sel_blen = bcol.map_or_else(
                 || "0".to_owned(),
                 |c| format!("LENGTH(COALESCE(c.\"{c}\", ''))"),
@@ -1851,9 +1931,9 @@ fn probe_one_db(
             if tables.contains("chunks_fts") && has_id {
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(c.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                     {sel_tok}, {sel_blen}, \"chunks_fts\".rank \
+                     {sel_tok}, {sel_blen}, \"chunks_fts\".rank, {snippet} \
                      FROM \"chunks_fts\" JOIN \"chunks\" c ON c.\"id\" = \"chunks_fts\".rowid \
-                     WHERE \"chunks_fts\" MATCH ? ORDER BY \"chunks_fts\".rank LIMIT ?"
+                     WHERE \"chunks_fts\" MATCH ? AND {joined_scope} ORDER BY \"chunks_fts\".rank LIMIT ?"
                 );
                 let mut run_chunks_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
@@ -1867,11 +1947,12 @@ fn probe_one_db(
                             r.get::<_, i64>(5)?,
                             r.get::<_, i64>(6)?,
                             r.get::<_, Option<f64>>(7)?,
+                            r.get::<_, String>(8)?,
                         ))
                     })?;
                     let mut added = 0usize;
                     for row_res in rows {
-                        let (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, rank_opt) = row_res?;
+                        let (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, rank_opt, r_snippet) = row_res?;
                         if r_path.is_empty() {
                             continue;
                         }
@@ -1904,6 +1985,8 @@ fn probe_one_db(
                             &mut hits,
                             &mut seen,
                             RawRagProbeHit {
+                                symbol: String::new(),
+                                snippet: r_snippet,
                                 path: r_path,
                                 source: src,
                                 kind: if r_kind.is_empty() {
@@ -1967,8 +2050,8 @@ fn probe_one_db(
                         .join(" + ");
                     let sql = format!(
                         "SELECT {sel_src}, COALESCE(c.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                         {sel_tok}, {sel_blen}, ({score_expr}) AS term_hits \
-                         FROM (SELECT * FROM \"chunks\" LIMIT ?) c \
+                         {sel_tok}, {sel_blen}, ({score_expr}) AS term_hits, {snippet} \
+                         FROM (SELECT * FROM \"chunks\" WHERE {scope} LIMIT ?) c \
                          WHERE {where_expr} ORDER BY term_hits DESC, c.\"{pcol}\" ASC LIMIT ?"
                     );
                     let mut params: Vec<SqlValue> = Vec::with_capacity(like_patterns.len() * 2 + 2);
@@ -1994,10 +2077,11 @@ fn probe_one_db(
                                 r.get::<_, i64>(5)?,
                                 r.get::<_, i64>(6)?,
                                 r.get::<_, i64>(7)?,
+                                r.get::<_, String>(8)?,
                             ))
                         })
                     {
-                        for (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, thits) in
+                        for (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, thits, r_snippet) in
                             rows.flatten()
                         {
                             if r_path.is_empty() {
@@ -2030,6 +2114,8 @@ fn probe_one_db(
                                 &mut hits,
                                 &mut seen,
                                 RawRagProbeHit {
+                                    symbol: String::new(),
+                                    snippet: r_snippet,
                                     path: r_path,
                                     source: src,
                                     kind: if r_kind.is_empty() {
@@ -2056,6 +2142,7 @@ fn probe_one_db(
         && let Some(pcol) = first_col(&fcols, &["file", "path"])
     {
         let scol = first_col(&fcols, &["repo", "root", "source"]);
+        let scope = project_predicate(scol, "", project_id);
         let sel_src = scol.map_or_else(
             || format!("'{default_source}'"),
             |c| format!("COALESCE(f.\"{c}\", '')"),
@@ -2084,7 +2171,7 @@ fn probe_one_db(
             .join(" + ");
         let sql = format!(
             "SELECT {sel_src}, COALESCE(f.\"{pcol}\", ''), {sel_size}, ({score_expr}) AS term_hits \
-             FROM (SELECT * FROM \"files\" LIMIT ?) f \
+             FROM (SELECT * FROM \"files\" WHERE {scope} LIMIT ?) f \
              WHERE {where_expr} ORDER BY term_hits DESC, f.\"{pcol}\" ASC LIMIT ?"
         );
         let mut params: Vec<SqlValue> = Vec::with_capacity(like_patterns.len() * 2 + 2);
@@ -2134,6 +2221,8 @@ fn probe_one_db(
                     &mut hits,
                     &mut seen,
                     RawRagProbeHit {
+                        symbol: String::new(),
+                        snippet: String::new(),
                         path: r_path,
                         source: src,
                         kind: DEFAULT_FILE_KIND.to_owned(),
@@ -2193,6 +2282,8 @@ pub(crate) mod tests {
     #[test]
     fn hit_fingerprints_preserve_field_boundaries_and_merge_metadata() {
         let hit = RawRagProbeHit {
+            symbol: String::new(),
+            snippet: String::new(),
             source: "ab".into(),
             path: "c".into(),
             kind: "chunk".into(),

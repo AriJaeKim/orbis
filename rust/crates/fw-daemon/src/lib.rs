@@ -45,6 +45,7 @@ pub mod launcher_watch;
 mod ledger;
 mod license;
 pub mod live_routes;
+mod rag_admin;
 pub mod live_stream_coalescer;
 mod local_llm;
 mod mcp_manager;

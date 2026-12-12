@@ -487,6 +487,13 @@ pub trait RagBackend: Send + Sync {
     fn contents(&self, force_refresh: bool) -> RagContentsReport;
     fn probe(&self, terms: &[String]) -> RagProbeReport;
 
+    /// Query indexed text without a cache update, provider call, or index write.
+    fn search_local(&self, _terms: &[String], _project_id: Option<&str>, _limit: usize)
+        -> Option<Vec<RawRagProbeHit>>
+    {
+        None
+    }
+
     fn symbol_rebuild_path(&self) -> Option<&Path> {
         None
     }
@@ -535,6 +542,10 @@ pub trait RagSqliteProbeRunner: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RawRagProbeHit {
     pub path: String,
+    #[serde(default)]
+    pub symbol: String,
+    #[serde(default)]
+    pub snippet: String,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -588,7 +599,7 @@ fn validate_sqlite_sidecars_no_reparse(db_path: &Path) -> bool {
     true
 }
 
-fn scrub_rag_probe_field(raw: &str, home: Option<&str>) -> String {
+pub(crate) fn scrub_rag_probe_field(raw: &str, home: Option<&str>) -> String {
     let scrubbed = scrub_for_export(raw, home);
     redact_string(&scrubbed)
 }
@@ -696,6 +707,36 @@ impl LocalRagBackend {
         }
         guard.stats.clone()
     }
+    fn search_paths(&self, include_docs: bool) -> Option<(&Path, Option<PathBuf>)> {
+        let path = self.validated_path()?;
+        if !validate_sqlite_sidecars_no_reparse(path) {
+            return None;
+        }
+        let docs_path = if !include_docs || path.file_name() == Some(OsStr::new("docs.sqlite3")) {
+            None
+        } else {
+            match path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|parent| parent.join("docs.sqlite3"))
+                .filter(|p| p != path)
+            {
+                Some(dp) => match regular_exists_no_follow(&dp) {
+                    Ok(true) => {
+                        if !validate_sqlite_sidecars_no_reparse(&dp) {
+                            return None;
+                        }
+                        Some(dp)
+                    }
+                    Ok(false) => None,
+                    Err(_) => return None,
+                },
+                None => None,
+            }
+        };
+        Some((path, docs_path))
+    }
+
     fn probe_with_docs(&self, terms: &[String], include_docs: bool) -> RagProbeReport {
         let started = Instant::now();
         let bounded_terms: Vec<String> = terms
@@ -711,33 +752,8 @@ impl LocalRagBackend {
         let Some(prober) = self.prober.as_deref() else {
             return RagProbeReport::unavailable(terms.to_vec());
         };
-        let Some(path) = self.validated_path() else {
+        let Some((path, docs_path)) = self.search_paths(include_docs) else {
             return RagProbeReport::unavailable(terms.to_vec());
-        };
-        if !validate_sqlite_sidecars_no_reparse(path) {
-            return RagProbeReport::unavailable(terms.to_vec());
-        }
-        let docs_path = if !include_docs || path.file_name() == Some(OsStr::new("docs.sqlite3")) {
-            None
-        } else {
-            match path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|parent| parent.join("docs.sqlite3"))
-                .filter(|p| p != path)
-            {
-                Some(dp) => match regular_exists_no_follow(&dp) {
-                    Ok(true) => {
-                        if !validate_sqlite_sidecars_no_reparse(&dp) {
-                            return RagProbeReport::unavailable(terms.to_vec());
-                        }
-                        Some(dp)
-                    }
-                    Ok(false) => None,
-                    Err(_) => return RagProbeReport::unavailable(terms.to_vec()),
-                },
-                None => None,
-            }
         };
         let Some(raw_hits) =
             prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K)
@@ -843,6 +859,13 @@ impl LocalRagBackend {
 }
 
 impl RagBackend for LocalRagBackend {
+    fn search_local(&self, terms: &[String], project_id: Option<&str>, limit: usize)
+        -> Option<Vec<RawRagProbeHit>>
+    {
+        let (path, docs_path) = self.search_paths(true)?;
+        crate::rag_sqlite::query_scoped_terms(path, docs_path.as_deref(), terms, limit, project_id, true)
+    }
+
     fn symbol_rebuild_path(&self) -> Option<&Path> {
         self.validated_path()
             .filter(|p| p.ends_with("symbols.sqlite3"))
@@ -940,7 +963,7 @@ fn has_parent_dir(path: &Path) -> bool {
         .any(|c| matches!(c, Component::ParentDir))
 }
 
-fn default_home_dir() -> Option<PathBuf> {
+pub(crate) fn default_home_dir() -> Option<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home))
