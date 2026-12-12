@@ -11851,6 +11851,7 @@
     font-weight: 700;
     color: var(--ink);
   }
+  #dfhDevicesToggle[hidden] { display: none !important; }
   .dfh-list {
     display: flex;
     flex-direction: column;
@@ -16582,6 +16583,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <div class="dfh-list" id="dfhDevicesList">
                 <div class="live-empty-note">Loading live tailnet devices…</div>
               </div>
+              <button type="button" class="mini-btn" id="dfhDevicesToggle" aria-controls="dfhDevicesList" aria-expanded="false" hidden>Show all devices</button>
             </div>
 
             <div class="dfh-col">
@@ -17356,18 +17358,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <div class="fleet-subpanel" id="fleet-coach">
           <div class="panel" id="fwFleetCoachPanel">
             <div class="panel-head" style="margin-bottom:8px;">
-              <div class="panel-title"><span class="led ok" id="fwCoachLed"></span><span>Coach Loop</span><span class="tag ok mono" id="fwCoachModeTag">CLOSED-LOOP · ON</span></div>
-              <span class="tag mono" id="fwCoachLessonsTag">Lessons Active</span>
+              <div class="panel-title"><span class="led" id="fwCoachLed"></span><span>Coach Loop</span><span class="tag mono" id="fwCoachModeTag" role="status">Loading…</span></div>
+              <span class="tag mono" id="fwCoachLessonsTag">Lessons (—)</span>
             </div>
-            <p class="section-sub" id="fwCoachSummary" style="margin-top:0;">Closed-loop tick &amp; refresh active with local BGE-small lessons and safety gates (#1263 eval gate, #1264 secret redactor, #1319 crash recovery). L2 promotions require founder sign-off.</p>
+            <p class="section-sub" id="fwCoachSummary" style="margin-top:0;">Checking Coach Loop status…</p>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px;" id="fwCoachGatesRow">
               <span class="tag ok mono">eval_gate (#1263)</span>
               <span class="tag ok mono">secret_redactor (#1264)</span>
               <span class="tag ok mono">crash_recovery (#1319)</span>
             </div>
-            <div class="fw-ti-section-label" id="fwCoachPendingHdr">Pending L2 Approvals (0)</div>
+            <div class="fw-ti-section-label" id="fwCoachPendingHdr">Pending L2 Approvals (—)</div>
             <div id="fwCoachPendingList" class="stack" style="gap:6px;margin-bottom:12px;"></div>
-            <div class="fw-ti-section-label" id="fwCoachLessonsHdr">Active Lessons (0)</div>
+            <div class="fw-ti-section-label" id="fwCoachLessonsHdr">Active Lessons (—)</div>
             <div id="fwCoachLessonsList" class="stack" style="gap:6px;"></div>
           </div>
         </div>
@@ -41698,6 +41700,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   let activeTipTrigger = null;
 
+  const DEFAULT_VISIBLE_DEVICES = 4;
   function renderDefaultFleetHubLive(data) {
     if (!data || typeof data !== "object") return;
     const fleetNodes = (data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : [];
@@ -41783,6 +41786,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // Render Connected Devices column
     const devList = $("dfhDevicesList");
     if (devList) {
+      const toggle = $("dfhDevicesToggle");
+      toggle.hidden = fleetNodes.length <= DEFAULT_VISIBLE_DEVICES;
+      if (toggle.hidden) toggle.setAttribute("aria-expanded", "false");
       if (fleetNodes.length === 0) {
         devList.innerHTML = '<div class="live-empty-note">No tailnet devices reported.</div>';
       } else {
@@ -41792,7 +41798,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return (b.online ? 1 : 0) - (a.online ? 1 : 0);
         });
         const hw = data.hardware || {};
-        devList.innerHTML = sortedNodes.slice(0, 4).map((n) => {
+        const deviceRow = (n) => {
           const name = (n.host || "Host") + (n.is_self ? " (Local)" : "");
           const sub = n.is_self
             ? ("Primary · RAM " + fmtPctOrUnknown(hw.ram && hw.ram.used_pct) + " · CPU " + fmtPctOrUnknown(hw.cpu_pct))
@@ -41806,7 +41812,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             '</div>' +
             '<span class="tag ' + cls + ' mono">' + escapeHtml(badge) + '</span>' +
           '</div>';
-        }).join("");
+        };
+        function showDevices(expanded) {
+          const visible = expanded ? sortedNodes : sortedNodes.slice(0, DEFAULT_VISIBLE_DEVICES);
+          devList.innerHTML = visible.map(deviceRow).join("");
+          toggle.setAttribute("aria-expanded", String(expanded));
+          toggle.textContent = expanded ? "Show fewer devices" : "Show all " + sortedNodes.length + " devices";
+        }
+        toggle.onclick = () => showDevices(toggle.getAttribute("aria-expanded") !== "true");
+        showDevices(toggle.getAttribute("aria-expanded") === "true");
       }
     }
 
@@ -49264,6 +49278,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     contentsUrl: "/api/rag/contents",
     probeUrl: "/api/rag/probe?q=",
     contentsTtlMs: 30000,
+    contentsTimeoutMs: 10000,
     maxQueryChars: 80,
     maxClusters: 8,
     maxDots: 320,
@@ -49323,7 +49338,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const trunc = (s, n) => { const t = String(s || ""); return t.length > n ? t.slice(0, n - 1) + "…" : t; };
 
   /* ── Shared contents fetch (one in flight, short TTL) ── */
-  const contents = { at: 0, data: null, promise: null, subs: new Set() };
+  const contents = { at: 0, checkedAt: 0, error: "", data: null, promise: null, subs: new Set() };
   let liveRag = (window.__fwLastLiveRag && typeof window.__fwLastLiveRag === "object") ? window.__fwLastLiveRag : null;
   const liveRagSubs = new Set();
   function setLiveRag(next) {
@@ -49355,18 +49370,26 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function getContents(force) {
     if (!force && contents.data && Date.now() - contents.at < CFG.contentsTtlMs) return Promise.resolve(contents.data);
     if (contents.promise) return contents.promise;
-    contents.promise = fetch(CFG.contentsUrl + (force ? "?refresh=1" : ""), { cache: "no-store" })
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CFG.contentsTimeoutMs);
+    contents.promise = fetch(CFG.contentsUrl + (force ? "?refresh=1" : ""), { cache: "no-store", signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null)
       .then((d) => {
+        if (!d || typeof d.available !== "boolean") throw new Error("Invalid RAG status");
+        contents.data = d;
+        contents.at = Date.now();
+        contents.error = "";
+      })
+      .catch(() => {
+        contents.error = controller.signal.aborted ? "Status check timed out" : "Status check failed";
+      })
+      .finally(() => {
+        clearTimeout(timer);
         contents.promise = null;
-        if (d && typeof d === "object") {
-          contents.data = d;
-          contents.at = Date.now();
-          contents.subs.forEach((fn) => { try { fn(d); } catch (err) { console.warn("[FW] rag contents sub failed", err); } });
-        }
-        return contents.data;
-      });
+        contents.checkedAt = Date.now();
+        contents.subs.forEach((fn) => { try { fn(contents.data); } catch (err) { console.warn("[FW] rag contents sub failed", err); } });
+      })
+      .then(() => contents.data);
     return contents.promise;
   }
   function probe(query) {
@@ -49914,6 +49937,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const refresh = el("button", "frc-btn", "Refresh");
     refresh.type = "button";
     head.append(badge, refresh);
+    const status = el("div", "frc-status");
+    status.setAttribute("role", "status");
     const sub = el("p", "frc-sub", "Reading the local index…");
     const kpis = el("div", "frc-kpis");
     const srcH = el("h4", "frc-h", "Sources");
@@ -49937,7 +49962,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const more = el("button", "frc-btn", "Show more");
     more.type = "button";
     more.hidden = true;
-    root.append(head, sub, kpis, srcH, srcs, colH, cols, filesH, tools, count, list, more);
+    root.append(head, status, sub, kpis, srcH, srcs, colH, cols, filesH, tools, count, list, more);
     host.replaceChildren(root);
 
     function kpi(k, v, s) {
@@ -49959,7 +49984,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const updatedAt = src.updated_at || (lr && (lr.updated_at || lr.corpus_updated_at)) || "";
       const ageH = (Date.now() - Date.parse(updatedAt)) / 3600000;
       const isAvail = data ? !!src.available : (lr && (lr.status === "online" || lr.status === "idle"));
-      if (!isAvail) { badge.dataset.tone = "bad"; badge.textContent = "Unavailable"; }
+      if (contents.error && data) { badge.dataset.tone = "amb"; badge.textContent = "Cached"; }
+      else if (!isAvail) { badge.dataset.tone = "bad"; badge.textContent = "Unavailable"; }
       else if (isFinite(ageH) && ageH <= CFG.staleHours) { badge.dataset.tone = "ok"; badge.textContent = "Healthy"; }
       else { badge.dataset.tone = "amb"; badge.textContent = "Stale"; }
       sub.textContent = [src.index_path || (lr && lr.directory) || "index", src.backend || (lr && lr.backend) || null, "updated " + fmtAge(updatedAt)].filter(Boolean).join(" · ");
@@ -50047,12 +50073,27 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     function apply(d) {
       loaded = true;
       data = d || null;
+      const result = contents.error
+        ? contents.error + (data ? " · Showing cached data" : " · Try again")
+        : (data && data.available ? "Status refreshed" : "Index unavailable");
+      status.textContent = result + " · No index rebuild · Last checked " + new Date(contents.checkedAt).toLocaleTimeString();
       renderTop(); renderSelect(); renderSources(); renderCollections(); renderFiles();
     }
     search.addEventListener("input", () => { shown = CFG.fleetPageSize; renderFiles(); });
     select.addEventListener("change", () => { srcFilter = select.value; shown = CFG.fleetPageSize; renderSources(); renderFiles(); });
     more.addEventListener("click", () => { shown += CFG.fleetPageSize; renderFiles(); });
-    refresh.addEventListener("click", () => { refresh.disabled = true; getContents(true).then((d) => { refresh.disabled = false; apply(d); }); });
+    refresh.addEventListener("click", async () => {
+      refresh.disabled = true;
+      refresh.textContent = "Refreshing…";
+      status.textContent = "Checking index status…";
+      try {
+        const result = await getContents(true);
+        if (!loaded) apply(result);
+      } finally {
+        refresh.disabled = false;
+        refresh.textContent = "Refresh";
+      }
+    });
     contents.subs.add((d) => { if (loaded) apply(d); });
     liveRagSubs.add(() => { renderTop(); renderCollections(); });
     renderTop();
@@ -54633,6 +54674,27 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   #fwThreadInspectorDialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
   #fwThreadInspectorDialog[open] { display: flex; flex-direction: column; }
+  #fwThreadInspectorDialog :is(.fw-ti-head, .fw-ti-filters, #fwTiRagBar) {
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+  #fwThreadInspectorDialog .fw-ti-actions { margin-inline-start: auto; }
+  #fwThreadInspectorDialog .fw-ti-body { min-height: 0; }
+  #fwThreadInspectorDialog .fw-agent-list { flex-shrink: 0; }
+  :root[data-theme="light"] .fw-agent-list {
+    color: var(--ink);
+    --fw-text-secondary: var(--ink-2);
+    --fw-surface-2: var(--bg-raised);
+    --fw-surface-hover: var(--bg-raised);
+    --fw-border-hairline: 1px solid var(--line);
+  }
+  :root[data-theme="light"] .fw-agent-status { color: var(--ink-2); }
+  :root[data-theme="light"] #fwTiSearchInput {
+    background: var(--bg-card) !important;
+    border-color: var(--line-strong) !important;
+    color: var(--ink) !important;
+  }
+  :root[data-theme="light"] #fwTiSearchInput::placeholder { color: var(--ink-2); opacity: 1; }
   .fw-ti-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 12px 14px; border-bottom: 1px solid var(--line);
@@ -54748,7 +54810,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <button class="fw-ti-chip" type="button" data-ti-filter="completed">Completed</button>
       <button class="fw-ti-chip" type="button" data-ti-filter="scheduled">Scheduled</button>
     </div>
-    <span class="mono" id="fwTiMeta" style="font-size:11px;color:var(--ink-3);">Loading…</span>
+    <span class="mono" id="fwTiMeta" style="font-size:11px;color:var(--ink-2);">Loading…</span>
   </div>
   <div id="fwTiRagBar" style="display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid rgba(255,255,255,0.06);">
     <input id="fwTiSearchInput" type="search" placeholder="Search all threads &amp; conversations (RAG)…" autocomplete="off" aria-label="Search all threads and conversations" style="flex:1;min-width:0;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);color:var(--ink-1,#f8fafc);font-size:12px;outline:none;" />
@@ -56069,7 +56131,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   (function initFleetCoachLoopCard() {
     const COACH_POLL_INITIAL_DELAY_MS = 700;
     const COACH_POLL_INTERVAL_MS = 15000;
-    const isFiniteNum = (v) => typeof v === "number" && isFinite(v);
+    const COACH_TIMEOUT_MS = 10000;
+    const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
+    const tag = document.getElementById("fwCoachModeTag");
+    const led = document.getElementById("fwCoachLed");
+    let hasCounts = false;
+    function reconnecting() {
+      if (led) led.className = "led amber";
+      if (tag) {
+        tag.className = "tag mono amber";
+        tag.textContent = hasCounts ? "Stale / Reconnecting" : "Reconnecting…";
+      }
+    }
     function makeEmptyNote(text) {
       const note = document.createElement("div");
       note.className = "live-empty-note";
@@ -56077,14 +56150,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return note;
     }
     async function pollCoach() {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), COACH_TIMEOUT_MS);
       try {
-        const r = await fetch("/api/live", { cache: "no-store" });
-        if (!r.ok) return;
+        const r = await fetch("/api/live", { cache: "no-store", signal: controller.signal });
+        if (!r.ok) return reconnecting();
         const d = await r.json();
-        window.__fwLastCoachLoop = d && d.coach_loop ? d.coach_loop : null;
         const cl = d && d.coach_loop;
-        if (!cl) return;
-        const tag = document.getElementById("fwCoachModeTag");
+        if (!cl) return reconnecting();
+        window.__fwLastCoachLoop = cl;
+        // An unavailable lesson store also sends empty arrays. Only the counts are authoritative.
+        if (cl.lessons_available === false || ![cl.active_count, cl.approved_count, cl.pending_l2_count].every(isCount)) {
+          return reconnecting();
+        }
+        hasCounts = true;
+        if (led) led.className = cl.enabled ? "led ok" : "led amber";
         const ltag = document.getElementById("fwCoachLessonsTag");
         const sum = document.getElementById("fwCoachSummary");
         const pendHdr = document.getElementById("fwCoachPendingHdr");
@@ -56093,9 +56173,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const lesList = document.getElementById("fwCoachLessonsList");
         const pend = Array.isArray(cl.pending_l2) ? cl.pending_l2 : [];
         const les = Array.isArray(cl.lessons) ? cl.lessons : [];
-        const pendCount = isFiniteNum(cl.pending_l2_count) ? cl.pending_l2_count : pend.length;
-        const l3Count = isFiniteNum(cl.active_count) ? cl.active_count : les.length;
-        const l2Count = isFiniteNum(cl.approved_count) ? cl.approved_count : 0;
+        const { pending_l2_count: pendCount, active_count: l3Count, approved_count: l2Count } = cl;
         const liveCount = l3Count + l2Count;
         const liveText = l2Count > 0 ? (liveCount + " live (" + l3Count + " L3 + " + l2Count + " L2)") : String(liveCount);
         const outcomeText = typeof cl.last_outcome === "string"
@@ -56111,7 +56189,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (pendList) {
           pendList.replaceChildren();
           if (!pend.length) {
-            pendList.appendChild(makeEmptyNote(pendCount > 0 ? (pendCount + " pending L2 lessons awaiting approval.") : "0 pending L2 lessons awaiting approval."));
+            pendList.appendChild(makeEmptyNote(pendCount + " pending L2 lessons awaiting approval."));
           } else {
             pend.forEach((it) => {
               const row = document.createElement("div");
@@ -56138,7 +56216,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (lesList) {
           lesList.replaceChildren();
           if (!les.length) {
-            lesList.appendChild(makeEmptyNote("No distilled lesson files yet — Coach Loop will populate lessons as runs complete."));
+            lesList.appendChild(makeEmptyNote(liveCount ? "Lesson details unavailable." : "No distilled lesson files yet — Coach Loop will populate lessons as runs complete."));
           } else {
             const openLessonDetail = (it) => {
               let dlg = document.getElementById("fwCoachLessonDialog");
@@ -56209,7 +56287,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             });
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        reconnecting();
+      } finally {
+        clearTimeout(timer);
+      }
     }
     setTimeout(pollCoach, COACH_POLL_INITIAL_DELAY_MS);
     setInterval(() => {
@@ -92517,6 +92599,15 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 :root[data-fw-surface="transparent"]:not([data-theme="light"]) body .settings-sheet,
 :root[data-fw-surface="ultra_clear"]:not([data-theme="light"]) body .settings-sheet {
   background: color-mix(in srgb, var(--bg-shell, #18191b) 86%, transparent) !important;
+}
+
+:root[data-theme="light"] body :is(#fwThreadInspectorDialog, #fwRightDrawer) {
+  --ink-3: var(--ink-2);
+  color: var(--ink) !important;
+}
+:root[data-theme="light"]:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"], [data-fw-surface="clear"])
+  body :is(#fwThreadInspectorDialog, #fwRightDrawer) {
+  background: color-mix(in srgb, var(--bg-shell, #f8fafd) 96%, transparent) !important;
 }
 
 /* Keep sheet/drawer headers cleanly transparent inside already-blurred drawers */
