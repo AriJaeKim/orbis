@@ -882,6 +882,9 @@ enum Resource<'a> {
     CodexApiSettings,
     ProviderPacingMode,
     ProviderAuth,
+    Packs,
+    Pack(&'a str),
+    PackExport(&'a str),
     CustomHarnesses,
     CustomProviders,
     CustomProvider(&'a str),
@@ -1114,6 +1117,16 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/providers/codex-api" | "/api/providers/codex-api" => Some(Resource::CodexApiSettings),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
         "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
+        "/v1/packs" => Some(Resource::Packs),
+        _ if path.starts_with("/v1/packs/") => {
+            let rest = path.strip_prefix("/v1/packs/")?;
+            let (id, export) = rest.strip_suffix("/export").map_or((rest, false), |id| (id, true));
+            crate::packs::valid_id(id).then_some(if export {
+                Resource::PackExport(id)
+            } else {
+                Resource::Pack(id)
+            })
+        }
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
@@ -1440,6 +1453,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::CustomScript(_) => "GET, HEAD, PUT, PATCH, DELETE",
         Resource::CustomScriptRun(_) => "POST",
         Resource::Cores => "GET, POST, PATCH, DELETE",
+        Resource::Packs => "GET, POST",
+        Resource::Pack(_) => "PUT, DELETE",
+        Resource::PackExport(_) => "POST",
         Resource::CustomHarnesses => "GET, POST, DELETE",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
@@ -1600,6 +1616,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
         Resource::CustomScriptRun(_) => method == "POST",
         Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
+        Resource::Packs => matches!(method, "GET" | "POST"),
+        Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
+        Resource::PackExport(_) => method == "POST",
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
@@ -1763,6 +1782,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         }
         Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
+        Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
@@ -2269,6 +2289,7 @@ fn representation(
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
         | Resource::CustomHarnesses
+        | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
         | Resource::ProviderIngest
@@ -2719,6 +2740,7 @@ fn preflight_head<'a>(
     if matches!(
         res,
         Resource::CustomHarnesses
+            | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::WakeStatus
             | Resource::WakePoll
             | Resource::WakeDelivery
@@ -2790,6 +2812,7 @@ fn preflight_head<'a>(
                 | Resource::CodexApiSettings
                 | Resource::ProviderPacingMode
                 | Resource::CustomHarnesses
+                | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
                 | Resource::ProviderIngest
@@ -6044,6 +6067,13 @@ fn respond_preflighted(
             now,
         );
     }
+    if let Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) = res {
+        let id = match res {
+            Resource::Pack(id) | Resource::PackExport(id) => Some(id),
+            _ => None,
+        };
+        return crate::packs::respond(custom_providers, head.method, id, head.body);
+    }
     if res == Resource::CustomHarnesses {
         return crate::custom_harnesses::respond(custom_providers, head.method, head.query, head.body);
     }
@@ -8016,6 +8046,11 @@ mod tests {
     fn mcp_manager_requires_bearer_and_checks_route_methods() {
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
         for (method, path, expected) in [
+            ("GET", "/v1/packs", Resource::Packs),
+            ("POST", "/v1/packs", Resource::Packs),
+            ("PUT", "/v1/packs/music", Resource::Pack("music")),
+            ("DELETE", "/v1/packs/music", Resource::Pack("music")),
+            ("POST", "/v1/packs/music/export", Resource::PackExport("music")),
             ("GET", "/v1/harnesses", Resource::CustomHarnesses),
             ("POST", "/api/harnesses", Resource::CustomHarnesses),
             ("DELETE", "/v1/harnesses?id=example", Resource::CustomHarnesses),
