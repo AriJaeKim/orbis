@@ -68,8 +68,14 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
+    // CookieManager.flush blocks on disk. Serialize lifecycle writes without
+    // retaining an Activity or delaying the foreground/bubble transition.
+    private static final Executor COOKIE_WRITES = Executors.newSingleThreadExecutor();
+
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
@@ -1258,7 +1264,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         lastBackMs = -1;
-        CookieManager.getInstance().flush();
+        COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
         super.onPause();
     }
 
@@ -1269,7 +1275,7 @@ public final class MainActivity extends Activity {
             networkCallback = null;
             connectivity = null;
         }
-        CookieManager.getInstance().flush();
+        COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
         super.onStop();
     }
 

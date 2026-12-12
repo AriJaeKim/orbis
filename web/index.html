@@ -46215,9 +46215,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
       return best;
     }
+    function blockCardDragScroll(ev) {
+      if (ev.cancelable) ev.preventDefault();
+    }
     function endDrag(commit) {
       if (!drag) return;
       const d = drag;
+      document.removeEventListener("touchmove", blockCardDragScroll);
       drag = null;
       clearMarks();
       d.card.classList.remove("fwx-lifted");
@@ -46251,6 +46255,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         hold = null;
         h.card.classList.remove("fwx-holding");
         drag = { card: h.card, container: h.container, x: h.x, y: h.y, pointerId: h.pointerId, drop: null };
+        document.addEventListener("touchmove", blockCardDragScroll, { passive: false });
         h.card.classList.add("fwx-lifted");
         document.body.classList.add("fwx-grid-dragging");
         try { h.card.setPointerCapture(h.pointerId); } catch (_) {}
@@ -46274,7 +46279,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     window.addEventListener("blur",abortLayout);
     window.addEventListener("pointercancel",abortLayout);
     window.addEventListener("keydown", (ev) => { if (ev.key === "Escape") abortLayout(); });
-    document.addEventListener("touchmove", (ev) => { if (drag) ev.preventDefault(); }, { passive: false });
     document.addEventListener("contextmenu", (ev) => { if (drag || hold) ev.preventDefault(); });
     gridReady = true;
   }
@@ -58101,7 +58105,7 @@ function subsCardPreview(item) {
         cuInput.value = String(curCu);
         cuInput.setAttribute("aria-label", "Colab CU per day limit");
         cuInput.style.cssText = "width:82px;padding:6px 8px;border-radius:9px;border:1px solid var(--line-strong);background:var(--bg-card);color:var(--ink);font:600 14px/1.2 var(--font-mono);text-align:right;touch-action:manipulation;";
-        ["touchstart", "pointerdown", "mousedown"].forEach((ev) => cuInput.addEventListener(ev, (e) => e.stopPropagation()));
+        ["touchstart", "pointerdown", "mousedown"].forEach((ev) => cuInput.addEventListener(ev, (e) => e.stopPropagation(), { passive: true }));
         const cuSaveBtn = document.createElement("button");
         cuSaveBtn.type = "button";
         cuSaveBtn.className = "mini-btn";
@@ -61348,6 +61352,7 @@ function subsCardPreview(item) {
     // B. Swipe UP from bottom composer / Auto bar area to pull Auto sheet up 1:1
     let upTrack = null;
     function resetUpTrack() {
+      document.removeEventListener("touchmove", onComposerMove, true);
       upTrack = null;
     }
 
@@ -61380,6 +61385,7 @@ function subsCardPreview(item) {
         resetUpTrack();
         return;
       }
+      document.addEventListener("touchmove", onComposerMove, { capture: true, passive: false });
       upTrack = {
         sx: e.touches[0].clientX,
         sy: e.touches[0].clientY,
@@ -61391,7 +61397,7 @@ function subsCardPreview(item) {
       };
     }, { capture: true, passive: true });
 
-    document.addEventListener("touchmove", (e) => {
+    function onComposerMove(e) {
       if (!upTrack || upTrack.cancelled || !e.touches || e.touches.length !== 1) return;
       if (window.__fwSwipeAxisLock === "h" || window.__fwOrbDragging) {
         if (!upTrack.dragging) { upTrack.cancelled = true; return; }
@@ -61437,12 +61443,12 @@ function subsCardPreview(item) {
       const prog = Math.max(0, Math.min(1, up / upTrack.panelH));
       msPanel.style.transform = "translateY(" + ty + "px)";
       sheet.style.opacity = String(Math.max(0.1, prog));
-    }, { capture: true, passive: false });
+    }
 
     function endUpDrag() {
       if (!upTrack) return;
       const st = upTrack;
-      upTrack = null;
+      resetUpTrack();
       if (!st.dragging) return;
       msSuppressClickUntil = Date.now() + 280;
       const elapsed = Math.max(1, Date.now() - st.startTime);
@@ -69155,6 +69161,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }, T3_REFRESH_MS);
   t3Load();
 
+  let lastThreadMarkup = "";
   function renderThreadList(items, isSearch) {
     if (activeFilter === "t3") return;
     if (pendingThreadPress) return;
@@ -69266,7 +69273,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         + (window.__fwShowOlderEphemeralThreads ? 'Hide older ephemeral threads' : ('Show ' + hiddenEphemeralCount + ' older ephemeral'))
         + '</button>')
       : '';
-    listEl.innerHTML = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
+    const markup = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
       const isMain = isMainConsoleThread(t) || isMainConsoleThread(record);
@@ -69297,6 +69304,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       );
     }).join("") + olderToggleHtml;
 
+    // Preserve focus and handlers on identical polls. Empty and T3 views
+    // replace these buttons independently. Recent T3 rows refresh separately.
+    if (!isSearch && markup === lastThreadMarkup && listEl.querySelector("[data-chat-tid]")) {
+      t3Recent();
+      return;
+    }
+    listEl.innerHTML = markup;
+    lastThreadMarkup = markup;
     if (!isSearch) t3Recent();
     const toggleOlderBtn = listEl.querySelector("#fwToggleOlderThreadsBtn");
     if (toggleOlderBtn) {
@@ -69518,9 +69533,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     function renderSubsConsoleStream(targetStream) {
       if (!targetStream) return;
-      const restoreFocus = targetStream.querySelector(".fw-subagents-toggle") === document.activeElement;
+      const previous = targetStream.firstElementChild;
+      const restoreFocus = previous && previous === document.activeElement;
       const focusedGroup = targetStream.querySelector(".fw-subs-section-head:focus")?.parentElement.dataset.subsGroup;
-      targetStream.innerHTML = "";
       const subsList = collectSubagentEntries();
       if (!subsList.length) {
         targetStream.textContent = delegatesLoadedOnce || window.__fwOrchSubagents?.loaded
@@ -69528,15 +69543,24 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
         return;
       }
+      // Compare just the rendered fields. Poll timestamps and unbounded
+      // transcripts should neither invalidate nor inflate this snapshot.
+      const rows = subsList.map(s => ({
+        info: classifySubStatus(s),
+        targetTid: String(s.thread_id || s.id || s.delegate_id || s.subagent_id || ""),
+        title: String(s.title || s.role || s.name || s.id || "Subagent"),
+        meta: [s.provider, s.model, s.reasoning_effort || s.effort].filter(Boolean).join(" · ") || "Subagent",
+        preview: subsCardPreview(s)
+      }));
+      const snapshot = JSON.stringify(rows);
+      if (subsSnapshots.get(previous) === snapshot) return;
       const content = document.createElement("div");
       const toggle = subThreadToggle(subsList, content, "fw_subthreads_console_collapsed_v1");
-      targetStream.append(toggle, content);
+      targetStream.replaceChildren(toggle, content);
+      subsSnapshots.set(toggle, snapshot);
       if (restoreFocus) toggle.focus({ preventScroll: true });
       const groups = { in_progress: [], waiting: [], done: [], unknown: [] };
-      subsList.forEach((s) => {
-        const info = classifySubStatus(s);
-        groups[info.bucket].push({ item: s, info });
-      });
+      rows.forEach(row => groups[row.info.bucket].push(row));
       const sections = [
         { key: "in_progress", title: "In Progress", led: "accent", empty: "No subagents in progress." },
         { key: "waiting", title: "To Do", led: "amber", empty: "No subagents to do." },
@@ -69577,20 +69601,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           emptyNote.textContent = sec.empty;
           listWrap.appendChild(emptyNote);
         } else {
-          entries.forEach(({ item: s, info }) => {
+          entries.forEach(({ targetTid, title, meta, preview, info }) => {
             const card = document.createElement("article");
             card.className = "orch-entry fw-subs-card";
             card.dataset.kind = "assistant";
             card.setAttribute("role", "button");
             card.tabIndex = 0;
-            const targetTid = String(s.thread_id || s.id || s.delegate_id || s.subagent_id || "");
             if (targetTid) card.setAttribute("data-sub-tid", targetTid);
-            const meta = [s.provider, s.model, s.reasoning_effort || s.effort].filter(Boolean).join(" · ") || "Subagent";
 
             const topRow = document.createElement("div");
             topRow.className = "fw-subs-card-head";
             const head = document.createElement("strong");
-            head.textContent = String(s.title || s.role || s.name || s.id || "Subagent");
+            head.textContent = title;
             const badge = document.createElement("span");
             badge.className = "tag mono " + info.tone;
             badge.textContent = info.label;
@@ -69602,7 +69624,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
             const body = document.createElement("div");
             body.className = "fw-md fw-subs-card-body";
-            body.textContent = subsCardPreview(s);
+            body.textContent = preview;
 
             const openHint = document.createElement("div");
             openHint.className = "fw-subs-card-foot mono";
@@ -69613,8 +69635,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
               if (targetTid) {
                 loadThread(targetTid);
               } else {
-                const sid = String(s.id || s.delegate_id || "");
-                if (typeof window.__fwOpenSubagentInspector === "function") window.__fwOpenSubagentInspector(sid || null);
+                if (typeof window.__fwOpenSubagentInspector === "function") window.__fwOpenSubagentInspector(null);
               }
             };
             card.addEventListener("click", openSubThread);
@@ -69633,6 +69654,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
       if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
     }
+    const subsSnapshots = new WeakMap();
     window.__fwRefreshSubsConsole = () => {
       if (activeThreadId !== "subs-console") return;
       const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
@@ -72786,7 +72808,9 @@ details.new-advanced-menu > summary:hover {
     }
   }
 
+  let gesturePrefs;
   function resetSwipeState() {
+    window.removeEventListener("touchmove", onDrawerMove, true);
     clearLeftDragStyles();
     clearRightDragStyles();
     if (backdrop && sidebar && !sidebar.classList.contains("is-open")) {
@@ -72841,15 +72865,17 @@ details.new-advanced-menu > summary:hover {
     axisLock = null;
     dragMode = null;
     window.__fwSwipeAxisLock = null;
+    gesturePrefs = prefs;
+    window.addEventListener("touchmove", onDrawerMove, { capture: true, passive: false });
   }, { capture: true, passive: true });
 
-  window.addEventListener("touchmove", (ev) => {
+  function onDrawerMove(ev) {
     if (window.__fwOrbDragging || document.querySelector(".bottom-nav.is-dragging")) {
       resetSwipeState();
       return;
     }
     if (!tracking || sx == null || sy == null || !ev.touches || ev.touches.length !== 1) return;
-    const prefs = loadSwipePrefs();
+    const prefs = gesturePrefs;
     const sens = SWIPE_SENS_PRESETS[prefs.sensitivity] || SWIPE_SENS_PRESETS.low;
     const zoneFrac = SWIPE_ZONE_PRESETS[prefs.zone] || 1.0;
     const dx = ev.touches[0].clientX - sx;
@@ -72862,7 +72888,10 @@ details.new-advanced-menu > summary:hover {
       if (adx < sens.lockPx && ady < sens.lockPx) return;
       axisLock = adx >= ady * sens.angleRatio ? "h" : "v";
       window.__fwSwipeAxisLock = axisLock;
-      if (axisLock === "v") return;
+      if (axisLock === "v") {
+        window.removeEventListener("touchmove", onDrawerMove, true);
+        return;
+      }
 
       const inboxOpen = !!(inboxBd && inboxBd.classList.contains("is-open"));
       const threadsOpen = !!(sidebar && sidebar.classList.contains("is-open"));
@@ -72941,15 +72970,16 @@ details.new-advanced-menu > summary:hover {
       sidebar.style.transform = "translateX(" + clamped + "px)";
       if (backdrop) backdrop.style.opacity = String(progress);
     }
-  }, { capture: true, passive: false });
+  }
 
   function finishSwipeGesture() {
+    window.removeEventListener("touchmove", onDrawerMove, true);
     if (!tracking || !dragMode) {
       resetSwipeState();
       return;
     }
     suppressDrawerHandleClickUntil = Date.now() + 260;
-    const prefs = loadSwipePrefs();
+    const prefs = gesturePrefs;
     const sens = SWIPE_SENS_PRESETS[prefs.sensitivity] || SWIPE_SENS_PRESETS.low;
     const elapsed = Math.max(1, Date.now() - startTime);
     const velocity = Math.abs(lastDx) / elapsed;
@@ -93662,6 +93692,9 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
 }
 
 /* Motion pause state + reduced-motion respect */
+#fwLiveBgLayer.is-scrolling .fw-live-bg-stage,
+#fwLiveBgLayer.is-scrolling .fw-live-aurora-blob,
+#fwLiveBgLayer.is-scrolling .fw-live-wave,
 #fwLiveBgLayer.is-paused .fw-live-aurora-blob,
 #fwLiveBgLayer.is-paused .fw-live-wave {
   animation-play-state: paused !important;
@@ -93934,9 +93967,12 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   }
 
   /* ── Ambient Particles Engine (<= 45 particles, 30fps cap, pause on hidden) ── */
+  const coarsePointer = window.matchMedia?.("(pointer: coarse)")?.matches;
   const particleEngine = (function createParticleEngine() {
     const MAX_COUNT = 42;
-    const FRAME_MS = 1000 / 30;
+    const DESKTOP_FPS = 30;
+    const MOBILE_FPS = 15;
+    const FRAME_MS = 1000 / (coarsePointer ? MOBILE_FPS : DESKTOP_FPS);
     let canvas = null;
     let ctx = null;
     let particles = [];
@@ -93990,7 +94026,8 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       ctx.clearRect(0, 0, width, height);
       const count = particles.length;
       if (advance) {
-        const speed = Number(document.documentElement.style.getPropertyValue("--studio-speed")) || 1;
+        const speed = (Number(document.documentElement.style.getPropertyValue("--studio-speed")) || 1)
+          * (coarsePointer ? DESKTOP_FPS / MOBILE_FPS : 1);
         for (let i = 0; i < count; i++) {
           const p = particles[i];
           p.x += p.vx * speed;
@@ -94089,6 +94126,25 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
     };
   })();
 
+  // Capture nested scrollers and momentum without intercepting touch input.
+  const SCROLL_IDLE_MS = 160;
+  let scrollIdleTimer = 0;
+  function resumeAmbientMotion() {
+    scrollIdleTimer = 0;
+    layer.classList.remove("is-scrolling");
+    if (state.preset === "particles") syncMediaPlayback();
+  }
+  if (coarsePointer) {
+    document.addEventListener("scroll", () => {
+      if (state.preset === "off" || state.preset === "custom") return;
+      if (!scrollIdleTimer) {
+        layer.classList.add("is-scrolling");
+        particleEngine.stop();
+      } else window.clearTimeout(scrollIdleTimer);
+      scrollIdleTimer = window.setTimeout(resumeAmbientMotion, SCROLL_IDLE_MS);
+    }, { capture: true, passive: true });
+  }
+
   function syncMediaPlayback() {
     const paused = isEffectivelyPaused() || Boolean(document.hidden);
     const vid = layer.querySelector("video.fw-live-bg-media");
@@ -94103,7 +94159,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       }
     }
     if (state.preset === "particles") {
-      if (paused) particleEngine.stop();
+      if (paused || scrollIdleTimer) particleEngine.stop();
       else particleEngine.start();
     } else {
       particleEngine.stop();
@@ -95197,6 +95253,22 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 /* Important declarations in a named layer take precedence over the older
    unlayered theme and layout overrides, including ID-specific drawer fills.
    Keep the scrims outside the glass so live backgrounds remain visible. */
+@layer mobile-cards {
+  /* Keep glass on the surrounding chrome. Reuse measured heights after
+     first paint to stabilize the scroll range as rows leave the viewport. */
+  @media (pointer: coarse) {
+    .fw-chats-thread-item { --estimated-row-height: 5rem; }
+    .fw-subs-card { --estimated-row-height: 12rem; }
+    .fw-proj-card { --estimated-row-height: 18rem; }
+    :root body :is(.fw-chats-thread-item, .fw-subs-card, .fw-proj-card) {
+      contain: layout style;
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto var(--estimated-row-height);
+      -webkit-backdrop-filter: none !important;
+      backdrop-filter: none !important;
+    }
+  }
+}
 @layer ultra-clear {
   :root[data-fw-surface="ultra_clear"] body :where(
     .panel, .card, .fw-card, .fwm-card,
