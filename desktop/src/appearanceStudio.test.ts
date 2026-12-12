@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
 import { beforeEach, expect, test, vi } from "vitest";
 
-const html = readFileSync("../web/index.html", "utf8");
+const fsMod = "node:fs";
+const fs = await import(/* @vite-ignore */ fsMod);
+const html = fs.readFileSync("../web/index.html", "utf8");
 const part = (start: string, end: string) => {
   const i = html.indexOf(start);
   const j = html.indexOf(end, i + start.length);

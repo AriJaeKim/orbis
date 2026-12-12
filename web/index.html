@@ -45990,7 +45990,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }).join("");
     list.querySelectorAll('[data-fwx-seg="pacing"]').forEach((group, index) => {
       const auto = group.querySelector('[data-value="auto"]');
-      group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
+      if (typeof providerHelp === "function") group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
     });
   }
   function saveAdv(id, patch, card) {
@@ -46021,7 +46021,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const advPane = shell.querySelector("#fwxPaneAdv");
     while (page.firstChild) advPane.appendChild(page.firstChild);
     page.appendChild(shell);
-    shell.prepend(providerHelp("Auto Mode", "routing"));
+    if (typeof providerHelp === "function") shell.prepend(providerHelp("Auto Mode", "routing"));
 
     function setSub(which) {
       const quickOn = which !== "advanced";
@@ -79785,7 +79785,7 @@ dialog[open] {
       el("div", { class: "setting-desc" }, ["Loading live policy from /api/auto/policy..."])
     ]);
     panel.append(headerRow, desc, body);
-    headerRow.firstElementChild.append(providerHelp("Auto routing", "policy"));
+    if (typeof providerHelp === "function") headerRow.firstElementChild.append(providerHelp("Auto routing", "policy"));
     anchor.insertAdjacentElement("afterend", panel);
     loadAndRenderPolicy();
   }
@@ -91508,6 +91508,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
 }
 :root[data-studio-surface]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) :is(.panel,.card,.setting-group,.fw-working-bubble,.orch-msg) {
   background-color:color-mix(in srgb,var(--studio-card,var(--bg-card)) var(--studio-opacity),transparent)!important;
+  -webkit-backdrop-filter:blur(var(--studio-blur))!important;
   backdrop-filter:blur(var(--studio-blur))!important;
 }
 :root[data-fw-surface="paper"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,#e7be84)}
