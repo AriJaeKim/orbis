@@ -35971,7 +35971,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (typeof window.__fwRegisterAdhocThread === "function") {
           window.__fwRegisterAdhocThread(ahThread, false);
         }
-        if (!liveRunning()) setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
+        if (!(typeof liveRunning === "function" ? liveRunning() : liveRunning)) setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
         return result;
       }
       const errMsg = (result && result.error) || "request failed";
@@ -36220,8 +36220,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return;
       }
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
-      const adhocWhileRunning = liveRunning() && !demo && isAdhocRoutingActive();
-      if ((liveRunning() || demoRunning) && !adhocWhileRunning) {
+      const isLiveRunningHere = typeof liveRunning === "function" ? liveRunning() : Boolean(liveRunning);
+      const adhocWhileRunning = isLiveRunningHere && !demo && isAdhocRoutingActive();
+      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning) {
         if (!message) return;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
