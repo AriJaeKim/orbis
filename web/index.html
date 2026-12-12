@@ -37202,9 +37202,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     });
     $("fleetOpenDelegateSettings").addEventListener("click", () => {
-      openExclusiveDrawer($("settingsBackdrop"), closeSettings);
-      const grp = $("settingsDelegationGroup");
-      if (grp && grp.scrollIntoView) grp.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      openSettings("engine");
+      const group = $("settingsDelegationGroup");
+      if (!group) return;
+      group.querySelector(".fw-sg-chevron-btn[aria-expanded='false']")?.click();
+      window.requestAnimationFrame(() => {
+        group.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        group.classList.add("is-orbit-highlight");
+        window.setTimeout(() => group.classList.remove("is-orbit-highlight"), 1800);
+      });
     });
 
     // Maximize Token Mode controls (Overview + Timeline + Settings)
@@ -52722,11 +52728,39 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return (window.scrollY || (scroller && scroller.scrollTop) || 0) <= 0;
     }
 
-    window.addEventListener("touchstart", (ev) => {
-      if (refreshing || ev.touches.length !== 1 || !isAtTop()) {
-        pulling = false;
-        return;
+    // Shared with the version watcher. Some sheets use hidden instead of is-open.
+    window.__fwHasOpenOverlay = () => !!document.querySelector(
+      "dialog[open], [role='dialog'].is-open, #settingsBackdrop.is-open, .settings-backdrop.is-open, " +
+      ".sheet-backdrop.is-open, #fwModelSheet.is-open, .fw-chats-sidebar.is-open, .inbox-backdrop.is-open, " +
+      ".fw-mode-picker-backdrop:not([hidden]), .fw-cmd-backdrop:not([hidden]), .fw4-overlay, " +
+      ".orch-delegate-sheet:not([hidden]), #orchPage.has-side-drawer"
+    );
+
+    function ownsScroll(target) {
+      if (target?.closest?.("dialog, [role='dialog'], .settings-backdrop, .sheet-backdrop, .settings-sheet, " +
+          ".fw-chats-sidebar, .inbox-drawer, .orch-t3-drawer, .orch-delegate-sheet, .bottom-nav")) return true;
+      for (let el = target; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        if (el.scrollTop > 0) return true;
       }
+      return false;
+    }
+
+    function gestureClaimed(ev) {
+      return ev.defaultPrevented || window.__fwSwipeAxisLock === "h" || window.__fwOrbDragging;
+    }
+
+    function cancelPull() {
+      pulling = false;
+      deltaY = 0;
+      pill.style.opacity = "0";
+      pill.style.transform = "translateX(-50%)";
+    }
+
+    window.addEventListener("touchstart", (ev) => {
+      if (refreshing) return;
+      if (pulling) cancelPull();
+      if (ev.touches.length !== 1 || gestureClaimed(ev) || !isAtTop() ||
+          ownsScroll(ev.target) || window.__fwHasOpenOverlay()) return;
       // Both headers can wrap on phones. Keep the entire animation below their controls.
       const bottoms = Array.from(document.querySelectorAll(".app-header, #orchPage .orch-top"),
         (header) => header.getBoundingClientRect().bottom);
@@ -52737,35 +52771,28 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }, { passive: true });
 
     window.addEventListener("touchmove", (ev) => {
-      if (!pulling || refreshing || ev.touches.length !== 1) return;
+      if (!pulling) return;
+      if (ev.touches.length !== 1 || gestureClaimed(ev) || !isAtTop()) return cancelPull();
       const dy = ev.touches[0].clientY - startY;
-      if (dy <= 0 || !isAtTop()) {
-        deltaY = 0;
-        pill.style.opacity = "0";
-        pill.style.transform = "translateX(-50%)";
-        return;
-      }
+      if (dy < 0) return cancelPull();
       deltaY = Math.min(PULL_MAX_PX, dy * 0.55);
       pill.style.opacity = String(Math.min(1, deltaY / PULL_THRESHOLD_PX));
       pill.style.transform = "translate(-50%," + Math.round(deltaY / 4) + "px)";
       pill.textContent = deltaY >= PULL_THRESHOLD_PX ? "Release to refresh" : "Pull to refresh";
     }, { passive: true });
 
-    window.addEventListener("touchend", () => {
+    window.addEventListener("touchcancel", cancelPull, { passive: true });
+    window.addEventListener("touchend", (ev) => {
       if (!pulling) return;
+      if (deltaY < PULL_THRESHOLD_PX || gestureClaimed(ev) || !isAtTop() ||
+          window.__fwHasOpenOverlay()) return cancelPull();
       pulling = false;
-      if (deltaY >= PULL_THRESHOLD_PX && !refreshing) {
-        refreshing = true;
-        pill.style.opacity = "1";
-        pill.style.transform = "translate(-50%,8px)";
-        pill.textContent = "Refreshing…";
-        window.location.reload();
-        setTimeout(() => { refreshing = false; }, PULL_RESET_MS);
-      } else {
-        pill.style.opacity = "0";
-        pill.style.transform = "translateX(-50%)";
-      }
-      deltaY = 0;
+      refreshing = true;
+      pill.style.opacity = "1";
+      pill.style.transform = "translate(-50%,8px)";
+      pill.textContent = "Refreshing…";
+      window.location.reload();
+      setTimeout(() => { refreshing = false; }, PULL_RESET_MS);
     }, { passive: true });
   })();
 
@@ -70890,8 +70917,9 @@ details.new-advanced-menu > summary:hover {
       resetSwipeState();
       return;
     }
-    // Ignore interactive text inputs/sliders and floating nav orb
-    if (tgt && tgt.closest && tgt.closest("input, textarea, select, [contenteditable='true'], [role='slider'], .bottom-nav:not(.is-pill-open), #fwNavOrbToggle, #fwNavPillClose")) {
+    // A drag on a switch or its label belongs to the control, even in the anywhere zone.
+    if (tgt?.closest?.("button, input, textarea, select, label, a, [contenteditable='true'], " +
+        "[role='button'], [role='switch'], [role='checkbox'], [role='slider'], .hw-toggle, .bottom-nav")) {
       resetSwipeState();
       return;
     }
@@ -91933,6 +91961,17 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
 <script id="fwAutoReloadWatcher">
 (() => {
   const UI_VERSION_POLL_INTERVAL_MS = 15000;
+  const AUTO_RELOAD_TOUCH_COOLDOWN_MS = 5000;
+  let touching = false;
+  let lastTouchAt = -Infinity;
+  function trackTouch(ev) {
+    touching = ev.touches.length > 0;
+    lastTouchAt = Date.now();
+  }
+  for (const type of ["touchstart", "touchend", "touchcancel"]) {
+    window.addEventListener(type, trackTouch, { capture: true, passive: true });
+  }
+
   let initialEtag = "";
   let reloadPending = false;
 
@@ -91951,7 +91990,8 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   }
 
   function isSafeToAutoReload() {
-    if (document.hidden) return false;
+    if (document.hidden || touching || Date.now() - lastTouchAt < AUTO_RELOAD_TOUCH_COOLDOWN_MS) return false;
+    if (window.__fwHasOpenOverlay()) return false;
     if (typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()) return false;
     const draftEl = document.getElementById("orchDraft");
     if (draftEl && String(draftEl.value || "").trim().length > 0) return false;
@@ -92693,12 +92733,15 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   let nextBodyId = 0;
   let replies = [];
 
+  function hasExpandedReply() {
+    return replies.some(({ button, body }) =>
+      !button.disabled && !body.hidden && !body.closest("#fwOrchOutputs[hidden]"));
+  }
+
   function syncToolbar() {
-    const ready = replies.filter(reply => !reply.button.disabled);
     toolbar.hidden = !replies.length;
-    toolbar.disabled = !ready.length;
-    toolbar.textContent = ready.length && ready.every(reply => reply.body.hidden)
-      ? "Expand all" : "Collapse all";
+    toolbar.disabled = !replies.some(reply => !reply.button.disabled);
+    toolbar.textContent = !toolbar.disabled && !hasExpandedReply() ? "Expand all" : "Collapse all";
   }
 
   function createControl(row, body, index) {
@@ -92774,19 +92817,23 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     syncToolbar();
   }
   toolbar.addEventListener("click", () => {
-    const hide = replies.some(reply => !reply.button.disabled && !reply.body.hidden);
+    const hide = hasExpandedReply();
+    if (!hide && stream.querySelector("#fwOrchOutputs[hidden]")) {
+      // Let the card update its stored preference and accessibility state.
+      stream.querySelector('button[aria-controls="fwOrchOutputs"]')?.click();
+    }
     replies.forEach(reply => reply.setCollapsed(hide));
     syncToolbar();
   });
   new MutationObserver(records => {
-    const changes = records.filter(record => record.type === "attributes");
+    const changes = records.filter(record => record.attributeName === "data-streaming");
     for (const record of changes) controls.get(record.target)?.render();
     const rowsChanged = records.some(record =>
       record.target === stream || record.target.id === "fwMainConsoleLiveFeed"
     );
     if (rowsChanged) syncRows();
-    else if (changes.length) syncToolbar();
-  }).observe(stream, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-streaming"] });
+    else if (changes.length || records.some(record => record.target.id === "fwOrchOutputs")) syncToolbar();
+  }).observe(stream, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-streaming", "hidden"] });
   syncRows();
 })();
 </script>

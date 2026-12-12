@@ -181,6 +181,23 @@ it("runs the web console disclosure script against replaced rows and streaming u
     expect(restored.hidden).toBe(false);
     restored.click();
     expect(loadThread).toHaveBeenCalledWith("schedule:first");
+
+    stream.replaceChildren(feed);
+    await Promise.resolve();
+    expect(header.textContent).toBe("Collapse all");
+    within(feed).getByLabelText("Collapse Orchestrator Outputs").click();
+    await Promise.resolve();
+    expect(header.textContent).toBe("Expand all");
+    header.click();
+    expect(within(feed).getByLabelText("Collapse Orchestrator Outputs").getAttribute("aria-expanded")).toBe("true");
+    expect(restored.closest("[hidden]")).toBeNull();
+    expect(header.textContent).toBe("Collapse all");
+    header.click();
+    expect(restored.hidden).toBe(true);
+    within(feed).getByLabelText("Collapse Orchestrator Outputs").click();
+    header.click();
+    expect(restored.closest("[hidden]")).toBeNull();
+    expect(loadThread).toHaveBeenCalledTimes(1);
   } finally {
     host.remove();
   }
