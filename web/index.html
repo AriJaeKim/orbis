@@ -15858,14 +15858,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                     <option value="goal">Goal</option>
                     <option value="paused">Paused</option>
                   </select>
-                  <select class="fw-proj-select" id="fwNewProjOrch" aria-label="Orchestrator" style="min-height:40px;font-size:13.5px;padding:8px 10px;">
-                    <option value="Automatic" selected>Automatic</option>
-                    <option value="Claude">Claude</option>
-                    <option value="Codex">Codex</option>
-                    <option value="Gemini">Gemini</option>
-                    <option value="Local LLM">Local LLM</option>
-                  </select>
-                  <span class="fw-proj-chip is-orch" id="fwNewProjOrchAutoBadge" hidden style="min-height:40px;display:inline-flex;align-items:center;padding:0 12px;font-size:13px;">Orchestrator: Automatic</span>
+                  <button class="mini-btn" type="button" id="fwNewProjOrch">Orchestrator · Match prompt</button>
+                  <select class="fw-proj-select" id="fwNewProjWorkspace" aria-label="Workspace"><option value="">No workspace</option></select>
                 </div>
                 <input class="fw-proj-input" id="fwNewProjGoal" type="text" placeholder="Goal: what is this project trying to achieve?" style="min-height:40px;font-size:14px;padding:8px 12px;" />
                 <div class="fw-proj-inline-form" style="justify-content:flex-end;">
@@ -15984,15 +15978,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span class="mono" style="font-size:11.5px;color:var(--ink-3);">Project Orchestrator:</span>
-                  <select class="fw-proj-select" id="fwProjDetOrchSel" style="padding:5px 9px;font-size:12px;">
-                    <option value="Automatic">Automatic</option>
-                    <option value="Claude">Claude</option>
-                    <option value="Codex">Codex</option>
-                    <option value="Gemini">Gemini</option>
-                    <option value="Local LLM">Local LLM</option>
-                    <option value="Custom Orchestrator">Custom Orchestrator</option>
-                  </select>
-                  <span class="fw-proj-chip is-orch" id="fwProjDetOrchAutoBadge" hidden>Automatic</span>
+                  <button class="mini-btn" type="button" id="fwProjDetOrchSel">Automatic</button>
+                  <button class="mini-btn" type="button" id="fwProjContinue">Continue in Chat</button>
                 </div>
                 <label class="mono" style="font-size:11px;color:var(--ink-3);">Goal (what this project is trying to achieve)</label>
                 <textarea class="fw-proj-textarea" id="fwProjDetGoalInput" placeholder="Describe the project's end goal..."></textarea>
@@ -35042,7 +35029,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           promptText = routed.trailingPrompt;
         }
       }
-      const adhocSend = isAdhocRoutingActive();
+      let createdProject = opts?.project;
+      if (!createdProject && window.__fwPromptRouting?.projectMode === "create") {
+        try { createdProject = await window.FW_PROJECT_CREATE?.preparePrompt?.(promptText); }
+        catch (err) { return { ok: false, error: err.message }; }
+      }
+      const adhocSend = !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       if (adhocSend) {
@@ -35076,12 +35068,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         retry.textContent = "Retry";
         retry.addEventListener("click", () => {
           if (liveDispatchInFlight || !stream.contains(userEntry.row)) return;
-          dispatchLiveOrchPrompt(promptText, { existingEntry: userEntry, skipNlRoute: true, promptId });
+          dispatchLiveOrchPrompt(promptText, { existingEntry: userEntry, skipNlRoute: true, promptId, project: createdProject });
         });
         receipt.append(retry);
         return { ok: false, error: reason };
       };
-      if (!opts?.skipEnsureThread) {
+      if (!createdProject && !opts?.skipEnsureThread) {
         try {
           await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint);
         } catch (err) {
@@ -35099,7 +35091,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let turnOutcome = null;
       setOrchSendRunning(true, promptId);
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, afterSendPaint })).then((result) => {
+      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, afterSendPaint, project: createdProject })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
           latestWorkSnapshot = null;
@@ -36078,6 +36070,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return false;
   }
 
+  window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, { project, skipNlRoute: true, skipEnsureThread: true });
   async function submitComposer(promptOverride, submitOpts) {
     const activePromptId = (submitOpts && submitOpts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
     const ta = $("composerTextarea");
@@ -36101,7 +36094,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (!fromOrbit && !submitOpts?.skipEnsureThread && !/^\/(ui|cmd)\b/i.test(prompt) && window.__fwOrchDispatchPrompt) {
       return window.__fwOrchDispatchPrompt?.(prompt, { overview: true, skipNlRoute: true, promptId: activePromptId });
     }
-    if (!(submitOpts && submitOpts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
+    let project = submitOpts?.project;
+    if (!submitOpts?.skipEnsureThread) {
+      try { project = await window.FW_PROJECT_CREATE?.preparePrompt?.(prompt); }
+      catch (err) { return { ok: false, error: err.message }; }
+    }
+    if (!project && !(submitOpts && submitOpts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
       try { await window.__fwEnsureConversationThread(prompt); } catch (_) {}
     }
 
@@ -36111,7 +36109,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       : { handled: false, changes: [] };
     const out = $("composerOutput");
     const env = $("composerEnv").value;
-    const sel = resolveComposerSelection();
+    if (!submitOpts?.adhoc) {
+      project ??= window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId);
+    }
+    const sel = project?.target ? { ...project.target, resolvedModel: project.target.model }
+      : project?.mainThreadId ? { provider: "Auto", model: "Auto", effort: "Auto" } : resolveComposerSelection();
     const clarifyOn = getAskClarify();
     const delSum = getDelegationSummary();
     const familyVal = $("composerFamily") ? $("composerFamily").value : "Auto";
@@ -36152,7 +36154,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     const adhocDispatch = Boolean(submitOpts && submitOpts.adhoc);
-    const replyThreadId = adhocDispatch ? null : window.__fwActiveChatThreadId;
+    const replyThreadId = adhocDispatch ? null : project?.mainThreadId || window.__fwActiveChatThreadId;
     let routedProject;
     const sendBtn = adhocDispatch ? null : $("composerSendBtn");
     const ac = new AbortController();
@@ -36294,6 +36296,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               return extra;
             } catch (_) { return {}; }
           })()),
+          ...(project?.mainThreadId ? { project: project.ragProjectId || project.id, thread_id: project.mainThreadId,
+            record_in_thread: true, rag_auto_inject: true, ad_hoc: false } : {}),
           attachments: attachmentsPayload,
         });
       let resp = await fetch("/api/prompt", {
@@ -36361,7 +36365,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
       const replyId = replyThreadId || data.thread_id;
-      const replyProjectId = window.fwReplySettings.projectFor(replyId, routedProject ? { project: routedProject } : undefined)
+      const replyProjectId = project?.id || window.fwReplySettings.projectFor(replyId, routedProject ? { project: routedProject } : undefined)
         || window.fwReplySettings.projectFor(replyId, data);
       window.fwReplySettings.notify(replyId, replyProjectId, "Reply from " + (data.model || data.provider || "local") + " (" + sec + ")");
 
@@ -53057,11 +53061,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       projectsHydrationInFlight = false;
     }
   }
-  setTimeout(hydrateProjectsFromDaemonWorkspaces, 300);
+  if (!window.location?.protocol?.startsWith("http") || window.FW_DEMO) setTimeout(hydrateProjectsFromDaemonWorkspaces, 300);
   window.addEventListener("fw-tab-change", (ev) => {
     const tab = ev && ev.detail && ev.detail.tab;
     if (tab === "project" || tab === "projects" || tab === "overview") {
-      hydrateProjectsFromDaemonWorkspaces();
+      if (connected) syncProjects(); else hydrateProjectsFromDaemonWorkspaces();
     }
   });
 
@@ -53163,43 +53167,190 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   })();
 
   let projects = loadProjects();
+
+  function targetLabel(t) {
+    return t ? [t.provider, t.model, t.effort].join(" · ") : "Automatic";
+  }
+
+  function projectRecord(raw) {
+    const { designDoc, milestones, ...p } = raw;
+    delete p.pendingSync;
+    if (!p.id || (window.location?.protocol?.startsWith("http") && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(p.id))) {
+      if (p.id) p.legacyId = p.id;
+      p.id = "proj-" + crypto.randomUUID();
+    }
+    p.name ||= "New Project";
+    p.matchTerms ||= [p.name, p.workspace].filter(Boolean).map(v => v.toLowerCase());
+    p.status ||= "active";
+    p.priority ??= 3;
+    p.pinnedProject ??= true;
+    p.pinnedOverview ??= false;
+    p.goal ||= "";
+    p.workspace ||= "";
+    p.repoTag ||= p.workspace;
+    p.timeline = [...(p.timeline || []), ...(milestones || [])];
+    p.docs ??= [];
+    p.queue ??= [];
+    p.rules ??= [];
+    p.prompts ??= [];
+    p.threads ??= [];
+    const parts = String(p.orchestrator || "").split(" · ");
+    if (!("target" in p)) p.target = parts[1] ? { provider: parts[0], model: parts[1], effort: parts[2] || "Auto" } : null;
+    p.orchestrator = p.target ? targetLabel(p.target) : p.orchestrator || "Automatic";
+    p.designText ??= [p.goal, ...(designDoc || []).map(pair => pair.q + "\nAnswer: " + pair.a)].join("\n\n");
+    if (!p.revision && !p.docs.some(d => d.id === "design-" + p.id)) {
+      p.docs.unshift({ id: "design-" + p.id, title: "Design Doc", ref: p.designText });
+    }
+    return p;
+  }
+
+  const cachedProjects = projects;
+  projects = cachedProjects.map(projectRecord);
   let activeProjectId = null;
   let activeFilter = "all";
   let activeSort = "pinned_prio";
   let activeDetailSection = "all";
 
-  function saveProjects() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(projects)); } catch (_) {}
+  const connected = window.location?.protocol?.startsWith("http") && !window.FW_DEMO;
+  let pending = Promise.resolve();
+  let roots = [];
+  const dirty = new Set(cachedProjects.filter(p => p.pendingSync).map(p => p.id));
+  const snapshots = new Map(projects.map(p => [p.id, JSON.stringify(p)]));
+  function cacheProjects() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(projects.map(p => dirty.has(p.id) ? { ...p, pendingSync: true } : p)));
+    } catch (_) {}
     window.dispatchEvent(new Event("fw:projects-updated"));
   }
 
+  async function requestProject(method, id, data) {
+    const resp = await fetch("/v1/projects" + (id ? "/" + encodeURIComponent(id) : ""), {
+      method, credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(data)
+    });
+    if (resp.status === 409) {
+      const conflict = new Error("Project changed on another device. Your pending edits are kept on this device.");
+      conflict.conflict = true;
+      throw conflict;
+    }
+    if (!resp.ok) throw new Error("Project sync failed (" + resp.status + ")");
+    return resp.json();
+  }
+
+  function serialize(job) {
+    const result = pending.then(job);
+    pending = result.catch(err => window.showToast?.(err.message));
+    return result;
+  }
+
+  async function persist(p) {
+    const { id, revision, mainThreadId, ragProjectId, ...data } = p;
+    const before = JSON.stringify(p);
+    const { project } = revision
+      ? await requestProject("PATCH", id, { ...data, expectedRevision: revision })
+      : await requestProject("POST", "", { id, ...data });
+    if (JSON.stringify(p) === before) dirty.delete(id);
+    Object.assign(p, { revision: project.revision, mainThreadId: project.mainThreadId, ragProjectId: project.ragProjectId });
+    snapshots.set(id, JSON.stringify(p));
+    cacheProjects();
+    return p;
+  }
+
+  function saveProjects() {
+    for (const p of connected ? projects : []) {
+      const value = JSON.stringify(p);
+      if (snapshots.get(p.id) === value) continue;
+      snapshots.set(p.id, value);
+      dirty.add(p.id);
+      serialize(async () => {
+        if (!dirty.has(p.id)) return;
+        try { await persist(p); }
+        catch (err) {
+          if (!err.conflict) throw err;
+          syncProjects();
+        }
+      });
+    }
+    cacheProjects();
+  }
+
+  function populateRoots() {
+    for (const id of ["fwNewProjWorkspace", "orchProjectWorkspace"]) {
+      const select = byId(id);
+      if (!select) continue;
+      const current = select.value;
+      select.replaceChildren();
+      for (const name of ["", ...roots]) {
+        const option = document.createElement("option");
+        option.value = name;
+        option.textContent = name || "No workspace";
+        select.append(option);
+      }
+      select.value = roots.includes(current) ? current : "";
+    }
+  }
+
+  function syncProjects() {
+    if (!connected) return Promise.resolve();
+    return serialize(async () => {
+      const data = await requestProject("GET");
+      if (!Array.isArray(data.projects)) throw new Error("Invalid project response");
+      roots = data.roots || [];
+      populateRoots();
+      const remote = new Map(data.projects.map(p => [p.id, projectRecord(p)]));
+      for (const local of [...projects]) {
+        const existing = remote.get(local.id);
+        if (dirty.has(local.id) && local.revision && existing?.revision !== local.revision) {
+          // Preserve unsent work separately instead of overwriting newer queue or doc edits.
+          const { revision, mainThreadId, ragProjectId, ...copy } = local;
+          copy.id = "proj-" + crypto.randomUUID();
+          copy.name += " (conflict copy)";
+          await persist(copy);
+          dirty.delete(local.id);
+          remote.set(copy.id, copy);
+          window.showToast?.("Conflicting edits saved as a separate project.");
+        } else if (dirty.has(local.id) || !local.revision) {
+          if (!local.revision && existing) {
+            // Preserve an independent legacy copy if two browsers reused an ID.
+            if (["name","priority","goal","docs","queue","timeline","rules","threads","prompts","target","workspace"].every(k => JSON.stringify(local[k]) === JSON.stringify(existing[k]))) continue;
+            local.id = "proj-" + crypto.randomUUID();
+          }
+          await persist(local);
+          remote.set(local.id, local);
+        }
+      }
+      projects = [...remote.values()].map(p => {
+        const current = projects.find(x => x.id === p.id);
+        return current ? Object.assign(current, p) : p;
+      });
+      if (!remote.has(activeProjectId)) activeProjectId = null;
+      for (const p of projects) snapshots.set(p.id, JSON.stringify(p));
+      cacheProjects();
+      renderAll();
+    });
+  }
+
+  async function addProject(raw) {
+    const p = projectRecord(raw);
+    return serialize(async () => {
+      if (connected) await persist(p);
+      projects.unshift(p);
+      cacheProjects();
+      renderAll();
+      return p;
+    });
+  }
+
   window.FW_PROJECTS_API = {
-    list: () => projects.slice(),
-    addProject: (proj) => {
-      if (!proj || typeof proj !== "object") return null;
-      const item = {
-        id: proj.id || ("proj-" + Date.now()),
-        name: String(proj.name || "New Project").slice(0, 80),
-        status: proj.status || "active",
-        priority: proj.priority ?? 1,
-        pinnedProject: true,
-        pinnedOverview: false,
-        goal: String(proj.goal || "").slice(0, 600),
-        orchestrator: String(proj.orchestrator || "Auto"),
-        mode: String(proj.mode || "default"),
-        designDoc: Array.isArray(proj.designDoc) ? proj.designDoc : [],
-        milestones: Array.isArray(proj.milestones) ? proj.milestones : [],
-        rules: Array.isArray(proj.rules) ? proj.rules : [],
-        threads: Array.isArray(proj.threads) ? proj.threads : [],
-        prompts: Array.isArray(proj.prompts) ? proj.prompts : []
-      };
-      projects.unshift(item);
-      saveProjects();
-      if (typeof renderAll === "function") renderAll();
-      return item;
-    },
-    open: (id) => openProjectDetail(id)
+    list: () => projects.slice(), addProject, sync: syncProjects, populateRoots, targetLabel,
+    forThread: id => id && projects.find(p => p.mainThreadId === id),
+    open: id => openProjectDetail(id)
   };
+  if (connected) {
+    syncProjects();
+    window.addEventListener("focus", syncProjects);
+    window.addEventListener("online", syncProjects);
+  }
 
   function esc(str) {
     return String(str == null ? "" : str)
@@ -53266,7 +53417,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function formatOrchestratorLabel(orch) {
-    if (isGuidedOrCreativeMode()) return "Automatic";
     return String(orch || "Automatic");
   }
 
@@ -53278,28 +53428,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ? { "1": "Top Priority", "2": "High", "3": "Normal", "4": "Low", "5": "Later" }
         : { "1": "P1 (Top)", "2": "P2 (High)", "3": "P3 (Normal)", "4": "P4 (Low)", "5": "P5 (Later)" };
       Array.from(newPrio.options).forEach((o) => { if (labels[o.value]) o.textContent = labels[o.value]; });
-    }
-    const newOrch = byId("fwNewProjOrch");
-    const newOrchBadge = byId("fwNewProjOrchAutoBadge");
-    if (newOrch) {
-      if (simple) newOrch.value = "Automatic";
-      newOrch.hidden = simple;
-      newOrch.style.display = simple ? "none" : "";
-    }
-    if (newOrchBadge) {
-      newOrchBadge.hidden = !simple;
-      newOrchBadge.style.display = simple ? "inline-flex" : "none";
-    }
-    const detOrch = byId("fwProjDetOrchSel");
-    const detOrchBadge = byId("fwProjDetOrchAutoBadge");
-    if (detOrch) {
-      if (simple) detOrch.value = "Automatic";
-      detOrch.hidden = simple;
-      detOrch.style.display = simple ? "none" : "";
-    }
-    if (detOrchBadge) {
-      detOrchBadge.hidden = !simple;
-      detOrchBadge.style.display = simple ? "inline-flex" : "none";
     }
   }
 
@@ -53357,26 +53485,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const PROJ_STAR_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
   const PROJ_ARCHIVE_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="5" rx="2"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>';
 
-  function syncProjectArchiveApi(proj) {
-    if (!proj || typeof window === "undefined") return;
-    try {
-      if (window.location && String(window.location.protocol || "").startsWith("http") && !window.FW_DEMO) {
-        fetch("/v1/projects/" + encodeURIComponent(proj.id), {
-          method: "PATCH",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ archived: !!proj.archived })
-        }).catch(() => {});
-      }
-    } catch (_) {}
-  }
-
   function toggleProjectArchived(projId) {
     const p = projects.find((x) => x.id === projId);
     if (!p) return;
     p.archived = !p.archived;
     saveProjects();
-    syncProjectArchiveApi(p);
     renderAll();
     if (typeof window.showToast === "function") {
       window.showToast((p.archived ? "Archived " : "Restored ") + (p.name || "project"));
@@ -54071,7 +54184,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     window.fwReplySettings.mountProject(byId("fwProjectReplySettings"), p.id);
     if (byId("fwProjDetTitle")) byId("fwProjDetTitle").textContent = p.name;
     if (byId("fwProjDetRepoTag")) byId("fwProjDetRepoTag").textContent = p.repoTag || (p.status || "active").toUpperCase();
-    if (byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").value = isGuidedOrCreativeMode() ? "Automatic" : (p.orchestrator || "Automatic");
+    if (byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = p.orchestrator;
+    if (byId("fwProjContinue")) byId("fwProjContinue").disabled = !p.mainThreadId;
     syncProjectModeControls();
     if (byId("fwProjDetGoalInput")) byId("fwProjDetGoalInput").value = p.goal || "";
 
@@ -54192,16 +54306,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     // Threads
     const thList = byId("fwProjThreadsList");
-    if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = (p.threads || []).length + " threads";
+    const associated = p.mainThreadId
+      ? [{ id: p.mainThreadId, title: p.name, role: "Orchestrator", status: "linked" }, ...p.threads.filter(t => t.id !== p.mainThreadId)]
+      : p.threads;
+    if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = associated.length + " threads";
     if (thList) {
-      thList.innerHTML = (p.threads || []).length
-        ? p.threads.map((t) => `
+      thList.innerHTML = associated.length
+        ? associated.map((t) => `
           <div class="fw-proj-row">
             <div class="fw-proj-row-main">
               <div class="fw-proj-row-title">${esc(t.title)}</div>
               <div class="fw-proj-row-sub mono">${esc(t.role || "Thread")} · ${esc((t.status || "waiting").toUpperCase())}</div>
             </div>
-            <button class="mini-btn" type="button" data-th-del="${esc(t.id)}" aria-label="Unlink thread">×</button>
+            <button class="mini-btn" type="button" data-th-del="${esc(t.id)}" aria-label="Unlink thread" ${t.id === p.mainThreadId ? "hidden disabled" : ""}>×</button>
           </div>
         `).join("")
         : '<div class="live-empty-note">No associated threads yet.</div>';
@@ -54321,30 +54438,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   if (newCancel && newForm) newCancel.addEventListener("click", () => newForm.classList.add("fw-proj-hidden"));
   const newSave = byId("fwNewProjSaveBtn");
   if (newSave) {
-    newSave.addEventListener("click", () => {
+    newSave.addEventListener("click", async () => {
       const name = (byId("fwNewProjName")?.value || "").trim();
-      if (!name) return;
-      const chosenOrch = isGuidedOrCreativeMode() ? "Automatic" : (byId("fwNewProjOrch")?.value || "Automatic");
-      const proj = {
-        id: "proj-" + Date.now(),
-        name,
-        priority: Number(byId("fwNewProjPrio")?.value || 3),
-        status: byId("fwNewProjStatus")?.value || "active",
-        repoTag: "Custom Project",
-        matchTerms: [name.toLowerCase()],
-        pinnedProject: true,
-        pinnedOverview: false,
-        orchestrator: chosenOrch,
-        goal: (byId("fwNewProjGoal")?.value || "").trim() || "Define goal and milestones.",
-        queue: [],
-        timeline: [],
-        docs: [],
-        rules: [],
-        threads: [{ id: "t-" + Date.now(), title: chosenOrch + " Lead", role: "Orchestrator", status: "working" }],
-        prompts: []
-      };
-      projects.unshift(proj);
-      saveProjects();
+      if (!name || newSave.disabled) return;
+      newSave.disabled = true;
+      let proj;
+      try {
+        const target = manualTarget === undefined ? window.FW_PROJECT_CREATE?.defaultTarget?.() : manualTarget;
+        proj = await addProject({
+          name, target: target || null, workspace: byId("fwNewProjWorkspace")?.value || "",
+          priority: Number(byId("fwNewProjPrio")?.value || 3),
+          status: byId("fwNewProjStatus")?.value || "active",
+          goal: (byId("fwNewProjGoal")?.value || "").trim()
+        });
+      } catch (_) { return; } finally { newSave.disabled = false; }
       if (byId("fwNewProjName")) byId("fwNewProjName").value = "";
       if (byId("fwNewProjGoal")) byId("fwNewProjGoal").value = "";
       if (newForm) newForm.classList.add("fw-proj-hidden");
@@ -54366,13 +54473,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const backBtn = byId("fwProjBackBtn");
   if (backBtn) backBtn.addEventListener("click", () => { activeProjectId = null; renderAll(); });
 
-  const orchSel = byId("fwProjDetOrchSel");
-  if (orchSel) orchSel.addEventListener("change", () => {
-    const p = projects.find((x) => x.id === activeProjectId);
+  let manualTarget;
+  window.addEventListener("fw:project-default", () => { manualTarget = undefined; });
+  byId("fwNewProjOrch")?.addEventListener("click", () => {
+    window.fwPickProjectModel(manualTarget === undefined ? window.FW_PROJECT_CREATE?.defaultTarget?.() : manualTarget, target => {
+      manualTarget = target;
+      byId("fwNewProjOrch").textContent = targetLabel(target);
+    });
+  });
+  byId("fwProjDetOrchSel")?.addEventListener("click", () => {
+    const p = projects.find(x => x.id === activeProjectId);
     if (!p) return;
-    p.orchestrator = orchSel.value;
-    saveProjects();
-    renderAll();
+    window.fwPickProjectModel(p.target, target => {
+      p.target = target;
+      p.orchestrator = targetLabel(target);
+      saveProjects();
+      renderAll();
+    });
+  });
+  byId("fwProjContinue")?.addEventListener("click", () => {
+    const p = projects.find(x => x.id === activeProjectId);
+    if (!p?.mainThreadId) return;
+    byId("orchOpen")?.click();
+    window.__fwLoadChatThread?.(p.mainThreadId);
   });
 
   const pinProjDet = byId("fwProjDetPinProjBtn");
@@ -54504,45 +54627,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     saveProjects();
     renderDetail();
     try {
-      const orchStr = String(p.orchestrator || "").toLowerCase();
-      let orchProvider = "auto";
-      let orchModel = "";
-      if (orchStr.includes("opus") || orchStr.includes("claude")) { orchProvider = "claude"; orchModel = "claude-opus-5-5"; }
-      else if (orchStr.includes("codex") || orchStr.includes("gpt") || orchStr.includes("astra") || orchStr.includes("sol")) { orchProvider = "codex"; orchModel = "gpt-6.2-astra"; }
-      else if (orchStr.includes("bonsai")) { orchProvider = "bonsai"; orchModel = "bonsai-2.5-27b"; }
-      else if (orchStr.includes("neon") || orchStr.includes("hydrogen") || orchStr.includes("gemini") || orchStr.includes("agy")) { orchProvider = "gemini"; orchModel = "gemini-4-neon"; }
-      else if (window.FW_AI_ROUTING) {
-        const fwRoute = window.FW_AI_ROUTING.pick("chat");
-        const rf = fwRoute ? window.FW_AI_ROUTING.requestFields(fwRoute) : {};
-        if (rf.provider && rf.provider !== "auto") orchProvider = rf.provider;
-        if (rf.model) orchModel = rf.model;
-      }
-      const projHistory = Array.isArray(p.prompts)
-        ? p.prompts.slice(0, -1).slice(-10).map((it) => {
-            const raw = String(it && it.text || "").trim();
-            const isAsst = raw.startsWith("↳ ");
-            return { role: isAsst ? "assistant" : "user", content: (isAsst ? raw.slice(2) : raw).slice(0, 1400) };
-          }).filter((it) => it.content)
-        : [];
-      const normProv = (() => {
-        const low = String(orchProvider || "auto").toLowerCase();
-        if (low === "local" || low.includes("qwen4")) return "qwen4";
-        if (low.includes("colab")) return "colab";
-        if (low.includes("bonsai")) return "bonsai";
-        if (low.includes("antigravity") || low.includes("gemini")) return "gemini";
-        if (low.includes("claude")) return "claude";
-        if (low.includes("codex")) return "codex";
-        return low || "auto";
-      })();
-      const normModel = (orchModel && !/\s/.test(String(orchModel))) ? String(orchModel) : "";
-      const projPromptBody = JSON.stringify({ ...window.userCores?.selection?.("project"), prompt: text, history: projHistory, provider: normProv, model: normModel });
-      let resp = await window.sendProjectPrompt(projPromptBody);
-      if (resp.status === 401) {
-        await fetch("/", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
-        resp = await window.sendProjectPrompt(projPromptBody);
-      }
-      const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
-      if (resp.ok && data.ok && data.reply) {
+      if (!p.mainThreadId) throw new Error("Project thread unavailable");
+      const data = await window.fwSubmitProjectPrompt(p, text);
+      if (data?.ok && data.reply) {
         const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
         p.prompts.push({
           text: "↳ " + data.reply,
@@ -54550,10 +54637,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         });
         if (statusEl) statusEl.textContent = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
-        window.fwReplySettings.notify(data.thread_id, p.id, `Reply from ${data.model || "live"} (${sec})`);
       } else {
         const rawErr = data && data.error;
-        const err = (rawErr && typeof rawErr === "object") ? (rawErr.message || rawErr.code || JSON.stringify(rawErr)) : (rawErr || ("HTTP " + resp.status));
+        const err = (rawErr && typeof rawErr === "object") ? (rawErr.message || rawErr.code || JSON.stringify(rawErr)) : (rawErr || "Prompt failed");
         if (statusEl) statusEl.textContent = "Error: " + err;
         if (typeof showToast === "function") showToast(`Prompt failed: ${err}`);
       }
@@ -60191,7 +60277,18 @@ function subThreadToggle(items, content, key) {
     selAccess = acc;
   }
 
+  let projectPicker = null;
+  window.fwPickProjectModel = (current, onChange) => {
+    projectPicker = { current, onChange };
+    openModelSheet();
+  };
   function syncToDom() {
+    if (projectPicker) {
+      const target = selProvider === "Auto" ? null : { provider: selProvider, model: selModel, effort: selEffort };
+      projectPicker.current = target;
+      projectPicker.onChange(target);
+      return;
+    }
     window.__fwExplicitComposerTarget = !(selProvider === "Auto" && (!selModel || selModel === "Auto"));
     const famEl = document.getElementById("composerFamily");
     const modEl = document.getElementById("composerModel");
@@ -60476,6 +60573,11 @@ function subThreadToggle(items, content, key) {
       msCloseTimer = null;
     }
     readFromDom();
+    if (projectPicker) {
+      selProvider = projectPicker.current?.provider || "Auto";
+      selModel = projectPicker.current?.model || "Auto";
+      selEffort = projectPicker.current?.effort || "Auto";
+    }
     provBar.value = "";
     if (searchEl) searchEl.value = "";
     renderAll();
@@ -60508,6 +60610,7 @@ function subThreadToggle(items, content, key) {
   }
 
   function closeModelSheet() {
+    projectPicker = null;
     if (msCloseTimer) {
       window.clearTimeout(msCloseTimer);
       msCloseTimer = null;
@@ -60538,7 +60641,7 @@ function subThreadToggle(items, content, key) {
   window.fwCloseModelSheet = closeModelSheet;
   window.__fwRefreshModelSheet = () => {
     if (sheet.classList.contains("is-open")) {
-      readFromDom();
+      if (!projectPicker) readFromDom();
       renderAll();
     }
   };
@@ -63349,7 +63452,7 @@ function subThreadToggle(items, content, key) {
     getDefaultOrchestrator: () => defaultProjOrch,
     setDefaultOrchestrator: setDefaultOrch,
     buildModeDesignQuestions,
-    createFromPrompt
+    createFromPrompt, defaultTarget, preparePrompt
   };
 
   // Mode-tailored Design Document questions
@@ -63396,14 +63499,20 @@ function subThreadToggle(items, content, key) {
     ];
   }
 
-  function resolveProjectOrchestrator() {
-    if (defaultProjOrch && defaultProjOrch !== "prompt_default") return defaultProjOrch;
-    const fam = document.getElementById("composerFamily")?.value || "Auto";
-    const mod = document.getElementById("composerModel")?.value || "";
-    return [fam, mod && mod !== "Auto" ? mod : ""].filter(Boolean).join(" · ") || "Auto";
+  function defaultTarget() {
+    if (defaultProjOrch === "prompt_default") {
+      const provider = document.getElementById("composerFamily")?.value;
+      const model = document.getElementById("composerModel")?.value;
+      return provider && provider !== "Auto" && model && model !== "Auto"
+        ? { provider, model, effort: document.getElementById("composerEffort")?.value || "Auto" } : null;
+    }
+    try { return JSON.parse(defaultProjOrch); } catch (_) {
+      const [provider, model] = defaultProjOrch.split(" · ");
+      return model ? { provider, model, effort: "Auto" } : null;
+    }
   }
 
-  function createFromPrompt(promptText, clarifications) {
+  async function createFromPrompt(promptText, clarifications) {
     if (!projectCreateOn) return null;
     const mode = getCurrentMode();
     const allowMs = modeAllowsMilestones(mode);
@@ -63412,7 +63521,7 @@ function subThreadToggle(items, content, key) {
 
     const firstLine = cleanPrompt.split(/\r?\n/)[0].trim();
     const title = firstLine.length > 48 ? firstLine.slice(0, 47) + "…" : firstLine;
-    const orch = resolveProjectOrchestrator();
+    const target = defaultTarget();
     const baseQs = buildModeDesignQuestions(mode);
     const qaList = Array.isArray(clarifications) && clarifications.length
       ? clarifications
@@ -63424,10 +63533,11 @@ function subThreadToggle(items, content, key) {
       { id: "ms-3", title: "Verification & Ship", status: "pending" }
     ] : [];
 
-    const created = window.FW_PROJECTS_API?.addProject?.({
+    const created = await window.FW_PROJECTS_API?.addProject?.({
       name: title,
       goal: cleanPrompt,
-      orchestrator: orch,
+      priority: 1,
+      target, workspace: document.getElementById("orchProjectWorkspace")?.value || "",
       mode,
       designDoc: qaList,
       milestones
@@ -63443,7 +63553,7 @@ function subThreadToggle(items, content, key) {
         strong.textContent = "Project created: " + created.name;
         const meta = document.createElement("div");
         meta.className = "fw-pc-created-meta";
-        meta.textContent = "Orchestrator: " + created.orchestrator + " · Design Qs: " + created.designDoc.length + (allowMs ? (" · Milestones: " + created.milestones.length) : " · Guided mode (Milestones hidden)");
+        meta.textContent = "Orchestrator: " + created.orchestrator + " · Design Qs: " + qaList.length + (allowMs ? (" · Milestones: " + created.timeline.length) : " · Guided mode (Milestones hidden)");
         left.append(strong, meta);
         const openBtn = document.createElement("button");
         openBtn.type = "button";
@@ -63487,9 +63597,7 @@ function subThreadToggle(items, content, key) {
       const ahKey = "fw_orch_adhoc_mode_v1";
       const epKey = "fw_orch_existing_project_v1";
       let projMode = localStorage.getItem(pmKey) || "auto_rag";
-      if (projMode !== "create" && projectCreateOn) {
-        setProjectCreate(false);
-      }
+      if (projectCreateOn !== (projMode === "create")) setProjectCreate(projMode === "create");
       let adhocMode = localStorage.getItem(ahKey) || "auto";
       let existingProj = localStorage.getItem(epKey) || "fleet-watch";
       const pmWrap = document.createElement("div");
@@ -63614,10 +63722,25 @@ function subThreadToggle(items, content, key) {
         delAgentsGroup.hidden = delMode === "off";
         adhocGroup.hidden = false;
         existingSel.hidden = projMode !== "existing";
+        workspace.hidden = projMode !== "create";
         window.__fwPromptRouting = { projectMode: projMode, existingProject: existingProj, adhocMode: adhocMode, delegateMode: delMode, maxAgents: delAgents };
       }
-      pmWrap.append(delGroup, delAgentsGroup, projGroup, existingSel, adhocGroup);
+      const workspace = document.createElement("select");
+      workspace.id = "orchProjectWorkspace";
+      workspace.setAttribute("aria-label", "Project workspace");
+      workspace.addEventListener("click", ev => ev.stopPropagation());
+      window.addEventListener("fw:project-created", ev => {
+        projMode = "existing";
+        existingProj = ev.detail.id;
+        setProjectCreate(false);
+        localStorage.setItem(pmKey, projMode);
+        localStorage.setItem(epKey, existingProj);
+        refreshProjectOptions();
+        syncAll();
+      });
+      pmWrap.append(delGroup, delAgentsGroup, projGroup, existingSel, workspace, adhocGroup);
       quickBar.appendChild(pmWrap);
+      window.FW_PROJECTS_API?.populateRoots?.();
       syncAll();
     }
   }
@@ -63788,23 +63911,26 @@ function subThreadToggle(items, content, key) {
     const desc = document.createElement("div");
     desc.className = "setting-desc";
     desc.textContent = "Provider/model assigned to newly created projects (defaults to the provider/model used in your prompt).";
-    const sel = document.createElement("select");
+    const sel = document.createElement("button");
+    sel.type = "button";
     sel.id = "fwDefaultProjOrchSelect";
-    sel.className = "fw-clarify-depth-sel";
-    sel.style.cssText = "width:100%;min-height:40px;margin-top:8px;border-radius:9px;";
-    [
-      ["prompt_default", "Match Prompt Provider / Model (Default)"],
-      ["Gemini · gemini-4-neon", "Gemini · gemini-4-neon"],
-      ["Claude · claude-opus-5-5", "Claude · claude-opus-5-5"],
-      ["Codex · gpt-6.2-sol", "Codex · gpt-6.2-sol"],
-      ["Bonsai (Local) · bonsai-2.5-27b", "Bonsai (Local) · bonsai-2.5-27b"]
-    ].forEach(([val, lbl]) => {
-      const o = document.createElement("option");
-      o.value = val;
-      o.textContent = lbl;
-      sel.appendChild(o);
-    });
-    sel.value = defaultProjOrch;
+    sel.className = "mini-btn";
+    const updateDefault = () => {
+      sel.textContent = defaultProjOrch === "prompt_default" ? "Match prompt" : window.FW_PROJECTS_API.targetLabel(defaultTarget());
+      const manual = document.getElementById("fwNewProjOrch");
+      window.dispatchEvent(new Event("fw:project-default"));
+      if (manual) manual.textContent = "Orchestrator · " + sel.textContent;
+    };
+    sel.addEventListener("click", () => window.fwPickProjectModel(defaultTarget(), target => {
+      setDefaultOrch(JSON.stringify(target));
+      updateDefault();
+    }));
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "mini-btn";
+    reset.textContent = "Use prompt settings";
+    reset.onclick = () => { setDefaultOrch("prompt_default"); updateDefault(); };
+    updateDefault();
     // Mount "Thinking & Working Animation" & "Surface Transparency" as crash-free segmented buttons in Settings -> Appearance
     const appPage = document.getElementById("settingsPageAppearance") || genPage;
     if (!document.getElementById("fwThinkingAnimCard")) {
@@ -63952,37 +64078,28 @@ function subThreadToggle(items, content, key) {
       sCard.append(sTitle, sDesc, sSeg, fine);
       appPage.appendChild(sCard);
     }
-    sel.addEventListener("change", () => setDefaultOrch(sel.value));
-    card.append(title, desc, sel);
+    card.append(title, desc, sel, reset);
     genPage.insertBefore(card, genPage.querySelector(":scope > #fwPhoneSettingsGroup"));
   }
 
-  // 3. Hook Main Chat final prompt submission to create project card when Project Create is ON
-  const form = document.getElementById("orchCompose");
-  const draft = document.getElementById("orchDraft");
-  if (form && draft) {
-    form.addEventListener("submit", () => {
-      const activeProjMode = (window.__fwPromptRouting && window.__fwPromptRouting.projectMode) || "";
-      if (activeProjMode !== "create" || !projectCreateOn) return;
-      const text = draft.value.trim();
-      if (!text) return;
-      if (typeof window.__fwParseNlModelRoute === "function") {
-        const nl = window.__fwParseNlModelRoute(text);
-        if (nl && nl.matched && !nl.trailingPrompt) return;
-      }
-      // Extract Clarifications block if folded in by Clarify
-      const parts = text.split(/\n\nClarifications:\n/);
-      const origGoal = parts[0].trim();
-      const qa = [];
-      if (parts[1]) {
-        const blocks = parts[1].split(/\n(?=\d+\.\s)/);
-        blocks.forEach((b) => {
-          const m = b.match(/^\d+\.\s*(.+)\nAnswer:\s*(.+)$/s);
-          if (m) qa.push({ q: m[1].trim(), a: m[2].trim() });
-        });
-      }
-      setTimeout(() => createFromPrompt(origGoal, qa), 40);
-    });
+  async function preparePrompt(text) {
+    if (window.__fwPromptRouting?.projectMode !== "create" || !projectCreateOn) return null;
+    // Extract Clarifications block if folded in by Clarify
+    const parts = text.split(/\n\nClarifications:\n/);
+    const origGoal = parts[0].trim();
+    const qa = [];
+    if (parts[1]) {
+      const blocks = parts[1].split(/\n(?=\d+\.\s)/);
+      blocks.forEach((b) => {
+        const m = b.match(/^\d+\.\s*(.+)\nAnswer:\s*(.+)$/s);
+        if (m) qa.push({ q: m[1].trim(), a: m[2].trim() });
+      });
+    }
+    const project = await createFromPrompt(origGoal, qa);
+    if (!project?.mainThreadId) throw new Error("Project thread unavailable");
+    window.dispatchEvent(new CustomEvent("fw:project-created", { detail: project }));
+    await window.__fwLoadChatThread?.(project.mainThreadId);
+    return project;
   }
 })();
 </script>

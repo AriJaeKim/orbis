@@ -58,7 +58,7 @@ test("generate, save, edit, restore and delete a palette through the theme engin
 });
 
 test("working indicator and per-surface controls survive remount", () => {
-  const mount = () => run(part('const appPage = document.getElementById("settingsPageAppearance")', 'sel.addEventListener("change", () => setDefaultOrch'));
+  const mount = () => run(part('const appPage = document.getElementById("settingsPageAppearance")', 'card.append(title, desc, sel, reset)'));
   mount();
   get("fwThinkingAnimSeg").querySelector<HTMLElement>('[data-anim="bar"]')!.click();
   get("fwSurfaceStyleSeg").querySelector<HTMLElement>('[data-surf="liquid"]')!.click();

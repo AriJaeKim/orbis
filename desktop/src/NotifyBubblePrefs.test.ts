@@ -173,7 +173,7 @@ it("keeps global defaults, reply alerts and manual pop-out independent", () => {
   expect(notifyMessageBubble).toHaveBeenCalledTimes(1);
 });
 
-it("edits a newly created project and associates a linked chat by its real ID", () => {
+it("edits a newly created project and associates a linked chat by its real ID", async () => {
   const { app, document, run, ui } = mount();
   Object.assign(app, { __fwAllThreads: [{ id: "chat-id", title: "A live chat" }] });
   document.body.insertAdjacentHTML("beforeend", `
@@ -184,6 +184,7 @@ it("edits a newly created project and associates a linked chat by its real ID", 
     <button id="fwProjBackBtn"></button>`);
   run("fwProjectsOverhaulScript");
   document.getElementById("fwNewProjSaveBtn")!.click();
+  await vi.waitFor(() => expect(document.querySelector("#fwProjectReplySettings select")).not.toBeNull());
   choose(document.getElementById("fwProjectReplySettings")!, "notifications", "off");
   document.getElementById("fwProjThreadAddBtn")!.click();
   document.getElementById("fwProjBackBtn")!.click();

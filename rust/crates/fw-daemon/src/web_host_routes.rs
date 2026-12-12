@@ -8847,8 +8847,12 @@ fn respond_api_prompt_inner(
             return error(409, "recovery_superseded");
         }
         req.history = Some(recent_thread_history(&thread));
-        req.provider = Some(thread.provider);
-        req.model = Some(thread.model);
+        // Project feeds carry a role and a placeholder model. Use the selected
+        // project target, subject to the normal prompt validation below.
+        if thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
+            req.provider = Some(thread.provider);
+            req.model = Some(thread.model);
+        }
         req.resolved_model = None;
         req.project = thread.project_id;
         Some((store, id))
@@ -16347,6 +16351,51 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             assert!(out.contains(&format!("cloud ran on {pin}")), "{out}");
             assert_eq!(exec.recorded.lock().unwrap().as_slice(), [pin]);
         }
+    }
+
+    #[test]
+    fn project_feed_records_turn_with_selected_model() {
+        let root = temp_dir("project-feed");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let feed = store
+            .lock()
+            .unwrap()
+            .ensure_project_thread("demo", None)
+            .unwrap();
+        let exec = Arc::new(ModelRecordingExecutor {
+            calls: Mutex::new(vec![]),
+            missing: vec![],
+        });
+        let config = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &providers,
+        };
+        let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
+                "provider":"claude","model":"claude-sonnet-4-5","effort":"high"});
+        let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_eq!(
+            exec.calls.lock().unwrap().as_slice(),
+            &[("claude".into(), Some("claude-sonnet-4-5".into()))]
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&feed.id)
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
     }
 
     struct ModelRecordingExecutor {
