@@ -460,6 +460,7 @@ pub struct AutoRoutePolicy {
     pub allowed_providers: Vec<String>,
     pub max_concurrent_local_requests: usize,
     pub capability_scores: BTreeMap<(String, String), f64>,
+    pub(crate) calibration: crate::calibration::Rankings,
     pub(crate) task_routing_applied: bool,
 }
 
@@ -477,12 +478,36 @@ impl Default for AutoRoutePolicy {
             ],
             max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
             capability_scores: BTreeMap::new(),
+            calibration: Default::default(),
             task_routing_applied: false,
         }
     }
 }
 
 impl AutoRoutePolicy {
+    /// Both web and ad hoc Auto Mode use the same policy and snapshot at request time.
+    pub(crate) fn from_stores(
+        policy_store: Option<&crate::auto_policy::AutoPolicyStore>,
+        eval_store: Option<&crate::provider_eval::ProviderEvalStore>,
+        prompt: &str,
+        touched_paths: &[String],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        let Ok(policy) = policy_store.map(|s| s.load()).transpose() else {
+            return Self::fail_safe_cloud("auto_policy_unavailable");
+        };
+        let policy = policy.unwrap_or_default();
+        let profiles = eval_store.and_then(|s| s.load_profiles().ok());
+        let mut route =
+            Self::from_policy_and_prompt(&policy, prompt, touched_paths, profiles.as_ref());
+        if policy.auto_adjust_capabilities
+            && let Some(store) = eval_store
+        {
+            route.calibration = crate::calibration::Rankings::load(store.state_dir(), now);
+        }
+        route
+    }
+
     /// Build routing constraints from an [`AutoPolicy`], prompt + touched paths,
     /// and an optional [`ProviderCapabilitiesFile`].
     #[must_use]
@@ -521,6 +546,7 @@ impl AutoRoutePolicy {
             max_concurrent_local_requests: policy.resource_guards.max_concurrent_local_requests
                 as usize,
             capability_scores,
+            calibration: Default::default(),
             task_routing_applied: false,
         }
     }
@@ -536,6 +562,7 @@ impl AutoRoutePolicy {
             allowed_providers: vec!["cloud".to_owned()],
             max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
             capability_scores: BTreeMap::new(),
+            calibration: Default::default(),
             task_routing_applied: false,
         }
     }
@@ -621,6 +648,14 @@ impl AutoRoutePolicy {
             })
             .collect();
         scored.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        for peers in scored.chunk_by_mut(|a, b| a.1 == b.1) {
+            self.calibration.break_tie(peers, |(item, _)| {
+                (
+                    provider_of(item).to_owned(),
+                    model_override.unwrap_or_else(|| model_of(item)).to_owned(),
+                )
+            });
+        }
         scored.into_iter().map(|(item, _)| item).collect()
     }
 }

@@ -201,6 +201,7 @@ pub enum ScheduleStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleCategory {
     Autopilot,
+    ModelCalibration,
     #[default]
     Custom,
 }
@@ -388,6 +389,7 @@ impl ScheduleRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DueScheduleRun {
+    pub category: ScheduleCategory,
     pub schedule_id: String,
     pub name: String,
     pub prompt: String,
@@ -1272,6 +1274,7 @@ impl ScheduleStore {
                 summary: None,
             });
             let run = DueScheduleRun {
+                category: record.category,
                 schedule_id: record.id.clone(),
                 name: record.name.clone(),
                 prompt: record.prompt.clone(),
@@ -1500,6 +1503,7 @@ impl ScheduleStore {
                 });
                 changed = true;
                 due.push(DueScheduleRun {
+                    category: record.category,
                     schedule_id: record.id.clone(),
                     name: record.name.clone(),
                     prompt: record.prompt.clone(),
@@ -1741,6 +1745,7 @@ impl ScheduleService {
                         break 'outer;
                     }
                     recovered.push_back(DueScheduleRun {
+                        category: record.category,
                         schedule_id: record.id.clone(),
                         name: record.name.clone(),
                         prompt: record.prompt.clone(),
@@ -2011,6 +2016,11 @@ impl ScheduleService {
                         Some(entry.provider.clone())
                     };
                     due.push(DueScheduleRun {
+                        category: if entry.id == crate::modular_choices::CALIBRATION_ID {
+                            ScheduleCategory::ModelCalibration
+                        } else {
+                            ScheduleCategory::Autopilot
+                        },
                         schedule_id,
                         name: entry.name.clone(),
                         prompt: format!(
@@ -4689,6 +4699,70 @@ mod tests {
                 .map(|r| r.schedule_id)
                 .collect()
         }
+    }
+
+    #[test]
+    fn calibration_catalog_opt_in_dispatch_edits_and_manual_one_shot() {
+        use crate::modular_choices::{CALIBRATION_ID, LoopToggleRequest, ModularChoicesStore};
+        let dir = crate::storage::tests::temp_root("calibration-schedule");
+        let choices = ModularChoicesStore::new(&dir);
+        let dispatcher = Arc::new(CaptureRunsDispatcher::default());
+        let service = ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(Arc::clone(&dispatcher)),
+        )
+        .with_modular_choices(choices.clone());
+        let hour_ms = chrono::TimeDelta::hours(1).num_milliseconds();
+        let first = 4 * hour_ms;
+        service.tick(0);
+        assert_eq!(service.tick(first).succeeded, 0);
+        let mut edit = LoopToggleRequest {
+            id: CALIBRATION_ID.into(),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        choices.toggle_loop(&edit, first).unwrap();
+        service.tick(first);
+        let next = first + chrono::TimeDelta::days(3).num_milliseconds();
+        assert_eq!(service.tick(next - 1).succeeded, 0);
+        assert_eq!(service.tick(next).succeeded, 1);
+        let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+        assert_eq!(run.schedule_id, format!("loop:{CALIBRATION_ID}"));
+        assert_eq!(run.category, ScheduleCategory::ModelCalibration);
+        assert_eq!(run.provider, None);
+        assert!(run.prompt.contains("/v1/models/catalog"));
+        edit.cadence = Some(Some("0 * * * *".into()));
+        edit.prompt = Some("Review new model results".into());
+        choices.toggle_loop(&edit, next).unwrap();
+        service.tick(next);
+        assert_eq!(service.tick(next + hour_ms).succeeded, 1);
+        assert!(
+            dispatcher
+                .runs
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .prompt
+                .contains("Review new model results")
+        );
+        edit.enabled = Some(false);
+        choices.toggle_loop(&edit, next + hour_ms).unwrap();
+
+        let request = serde_json::from_value(serde_json::json!({
+            "name":"Measure now", "prompt":"Read outcomes", "status":"paused",
+            "category":"model_calibration", "provider":"auto", "max_iterations":1,
+            "cadence":{"kind":"cron","expression":"0 4 */3 * *"}
+        }))
+        .unwrap();
+        let manual = service.store().create(request, next + hour_ms).unwrap();
+        let record = service.request_run(&manual.id, next + hour_ms).unwrap();
+        assert_eq!(record.status, ScheduleStatus::Completed);
+        assert_eq!(service.tick(next + 2 * hour_ms).succeeded, 1);
+        let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+        assert_eq!(run.category, ScheduleCategory::ModelCalibration);
+        assert_eq!(run.prompt, "Read outcomes");
+        assert_eq!(service.tick(next + 3 * hour_ms).succeeded, 0);
     }
 
     #[test]

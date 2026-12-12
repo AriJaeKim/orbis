@@ -3,6 +3,7 @@ mod api;
 pub mod ad_hoc;
 pub mod auto_policy;
 pub mod auto_router;
+mod calibration;
 pub mod attachments_routes;
 mod auto_task_routing;
 pub mod clarify;
