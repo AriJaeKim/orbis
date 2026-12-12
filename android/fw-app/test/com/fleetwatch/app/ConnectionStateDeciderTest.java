@@ -112,8 +112,10 @@ public final class ConnectionStateDeciderTest {
             ConnectionStateDecider.PageFinish page = state.onPageFinished(id, SERVER, SERVER, url, url, true);
             equal(true, page.injectPhoneSettings);
             equal(true, page.attachBubbles);
-            equal(false, page.clearOverlay);
+            equal(true, page.clearOverlay);
         }
+        equal(false, state.onPageFinished(id, SERVER, SERVER, SERVER, SERVER + "/new", true).clearOverlay);
+        equal(false, state.onPageFinished(id, SERVER, SERVER, SERVER, SERVER, false).clearOverlay);
         String foreign = "https://other.example.com/";
         ConnectionStateDecider.PageFinish blocked = state.onPageFinished(id, SERVER, SERVER, foreign, foreign, true);
         equal(false, blocked.injectPhoneSettings);

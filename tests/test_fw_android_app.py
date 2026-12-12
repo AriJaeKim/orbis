@@ -143,6 +143,8 @@ class FwAndroidVerifierTests(unittest.TestCase):
                 str(VERIFIER.with_name("BubblePage.java")),
                 str(VERIFIER.with_name("BubbleMessage.java")),
                 str(VERIFIER.with_name("ConnectionStateDecider.java")),
+                str(VERIFIER.with_name("ServerHistory.java")),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "ServerHistoryTest.java"),
                 str(VERIFIER.with_name("MicBridge.java")),
                 str(VERIFIER.with_name("PhoneSettingsBridge.java")),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "BubblePageTest.java"),
@@ -171,6 +173,9 @@ class FwAndroidVerifierTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_server_history(self) -> None:
+        subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.ServerHistoryTest"], check=True)
 
     def test_sha256_match(self) -> None:
         self.run_scenario("sha256-match")
