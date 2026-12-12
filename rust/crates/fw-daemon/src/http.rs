@@ -336,6 +336,7 @@ fn schedules_list_query(query: Option<&str>) -> Result<SchedulesListQuery, &'sta
             "category" => {
                 let parsed = match value {
                     "autopilot" => ScheduleCategory::Autopilot,
+                    "model_calibration" => ScheduleCategory::ModelCalibration,
                     "custom" => ScheduleCategory::Custom,
                     _ => return Err("invalid_category"),
                 };

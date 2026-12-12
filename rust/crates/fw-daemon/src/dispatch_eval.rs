@@ -1079,10 +1079,21 @@ pub fn evaluate_at(
     host_memory: Option<MemorySnapshot>,
     now: DateTime<Utc>,
 ) -> DispatchDecision {
-    let (effective_risk, _) = resolve_risk(req);
-    let scope = req.effective_scope();
-    let tier = select_tier(req.task_kind, effective_risk, scope);
-    evaluate_for_tier(req, status, providers, host_memory, now, tier, |_| true)
+    evaluate_for_tier(
+        req,
+        status,
+        providers,
+        host_memory,
+        now,
+        TierSelection::default(),
+        |_| true,
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct TierSelection<'a> {
+    pub tier: Option<ModelTier>,
+    pub calibration: Option<&'a crate::calibration::Rankings>,
 }
 
 pub(crate) fn evaluate_for_tier(
@@ -1091,10 +1102,13 @@ pub(crate) fn evaluate_for_tier(
     providers: &Value,
     host_memory: Option<MemorySnapshot>,
     now: DateTime<Utc>,
-    tier: ModelTier,
+    selection: TierSelection<'_>,
     allows_provider: impl Fn(ProviderKind) -> bool,
 ) -> DispatchDecision {
     let (effective_risk, escalated_risk) = resolve_risk(req);
+    let tier = selection
+        .tier
+        .unwrap_or_else(|| select_tier(req.task_kind, effective_risk, req.effective_scope()));
     let ram = resolve_host_memory(status, host_memory);
     let ram_critical = ram.is_some_and(|m| m.pressure == MemoryPressure::Critical);
     let snapshot_demo = is_demo_object(status);
@@ -1260,16 +1274,23 @@ pub(crate) fn evaluate_for_tier(
     let menu_ids: std::collections::BTreeSet<&str> = menu.iter().map(|c| c.id.as_str()).collect();
     ranked.retain(|(id, _)| menu_ids.contains(id.as_str()));
 
-    ranked.sort_by_key(|(_, c)| {
+    let priority = |c: &RankedChoice| {
         (
             !c.auto_burn,
             c.is_metered,
             c.effective_util_bps,
             c.session_bps,
             c.weekly_bps,
-            c.tiebreak,
         )
-    });
+    };
+    ranked.sort_by_key(|(_, c)| (priority(c), c.tiebreak));
+    if let Some(calibration) = selection.calibration {
+        for peers in ranked.chunk_by_mut(|a, b| priority(&a.1) == priority(&b.1)) {
+            calibration.break_tie(peers, |(_, c)| {
+                (c.provider.as_str().to_owned(), c.model.to_owned())
+            });
+        }
+    }
 
     if let Some((_, primary)) = ranked.first() {
         let fallback = ranked.get(1).map(|(_, fb)| FallbackRoute {

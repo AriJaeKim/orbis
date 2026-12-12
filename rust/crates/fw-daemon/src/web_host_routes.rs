@@ -18,7 +18,7 @@
 use std::sync::mpsc;
 use crate::{
     auto_policy::{
-        AutoPolicy, AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN,
+        AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN,
     },
     auto_router::{
         AutoRoutePolicy, AutoRouteTier, COLAB_PROVIDER, CachedLoopbackHealthProbe,
@@ -32,7 +32,7 @@ use crate::{
     },
     dispatch_eval::{
         DispatchEvalRequest, EffortLevel, FORBIDDEN_MODELS, ProviderKind, RiskLevel, ScopeSize, TaskKind,
-        evaluate_at, evaluate_for_tier,
+        TierSelection, evaluate_at, evaluate_for_tier,
     },
     dynamic_rag::{
         DeviceTier, DynamicRagStage, RAG_TAIL_MARKER_BEGIN, RAG_TAIL_MARKER_END,
@@ -5946,6 +5946,10 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     }
 
     fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
+        let calibration = run.category == crate::schedules::ScheduleCategory::ModelCalibration;
+        if calibration {
+            crate::calibration::check_memory(crate::host::sample_memory())?;
+        }
         let explicit_provider = run
             .provider
             .as_deref()
@@ -5959,7 +5963,10 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let toggle_defaults = if explicit_provider.is_none() || explicit_model.is_none() {
+        // Calibration must never inherit a toolless default from unrelated schedules.
+        let toggle_defaults = if !calibration
+            && (explicit_provider.is_none() || explicit_model.is_none())
+        {
             self.toggles.as_ref().and_then(|store| store.load().ok())
         } else {
             None
@@ -5983,7 +5990,11 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 .map(str::to_owned)
         });
         let req = ResolvedPromptRequest {
-            prompt: run.prompt.clone(),
+            prompt: if calibration {
+                format!("{}\n{}", run.prompt, crate::calibration::OUTPUT_CONTRACT)
+            } else {
+                run.prompt.clone()
+            },
             provider,
             model,
             effort: run.reasoning_effort.clone(),
@@ -5993,8 +6004,16 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             prompt_id: None,
         };
         let is_auto = req.provider == "auto";
-        let is_orchestrator =
-            crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
+        if calibration
+            && !is_auto
+            && !SCHEDULE_TOOL_CAPABLE_PROVIDERS
+                .iter()
+                .any(|&kind| provider_aliases(kind).contains(&req.provider.as_str()))
+        {
+            return Err(NO_TOOL_CAPABLE_PROVIDER.into());
+        }
+        let is_orchestrator = !calibration
+            && crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
         if !is_auto
             && !is_orchestrator
             && let Some((status, providers)) = self.cloud_snapshot.as_ref().and_then(|f| f())
@@ -6016,6 +6035,13 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             self.executor.execute(&req)
         };
         match result {
+            Ok(out) if calibration => {
+                let store = self
+                    .toggles
+                    .as_ref()
+                    .ok_or("calibration_store_unavailable")?;
+                crate::calibration::record(store.state_dir(), &out.reply, (self.now_fn)())
+            }
             Ok(out) => Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply)),
             Err(err) => Err(err.to_string()),
         }
@@ -6442,7 +6468,18 @@ pub(crate) fn select_auto_provider_for_policy(
         author_provider: None,
         touched_paths: None,
     };
-    let decision = evaluate_at(&eval_req, status, &overlay, None, now);
+    let decision = evaluate_for_tier(
+        &eval_req,
+        status,
+        &overlay,
+        None,
+        now,
+        TierSelection {
+            tier: None,
+            calibration: policy.map(|p| &p.calibration),
+        },
+        |_| true,
+    );
     if !decision.allowed {
         return Err("no_eligible_provider");
     }
@@ -6556,7 +6593,10 @@ pub(crate) fn select_task_route_from_providers(
         &overlay,
         None,
         now,
-        rule.tier.model_tier(),
+        TierSelection {
+            tier: Some(rule.tier.model_tier()),
+            calibration: policy.map(|p| &p.calibration),
+        },
         |provider| {
             matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
                 && pinned.is_none_or(|wanted| wanted == provider)
@@ -8799,24 +8839,13 @@ fn respond_api_prompt_inner(
     };
 
     let mut auto_route_policy = if is_auto {
-        let capability_file = provider_eval.and_then(|store| store.load_profiles().ok());
-        let mut policy = match auto_policy {
-            Some(store) => match store.load() {
-                Ok(policy) => AutoRoutePolicy::from_policy_and_prompt(
-                    &policy,
-                    &req.prompt,
-                    &req.touched_paths,
-                    capability_file.as_ref(),
-                ),
-                Err(_) => AutoRoutePolicy::fail_safe_cloud("auto_policy_unavailable"),
-            },
-            None => AutoRoutePolicy::from_policy_and_prompt(
-                &AutoPolicy::default(),
-                &req.prompt,
-                &req.touched_paths,
-                capability_file.as_ref(),
-            ),
-        };
+        let mut policy = AutoRoutePolicy::from_stores(
+            auto_policy,
+            provider_eval,
+            &req.prompt,
+            &req.touched_paths,
+            now,
+        );
         apply_pacing_holds_to_policy(
             &mut policy,
             snap.status,
@@ -14193,6 +14222,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let stub = Arc::new(StubPromptExecutor::new("done"));
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&stub) as Arc<dyn PromptExecutor>);
         let run = DueScheduleRun {
+            category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-1".into(),
             name: "audit".into(),
             prompt: "Run audit".into(),
@@ -14340,6 +14370,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .with_toggle_store(store.clone());
 
         let make_run = |provider: Option<&str>, model: Option<&str>| DueScheduleRun {
+            category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-1".into(),
             name: "nightly".into(),
             prompt: "Run nightly check".into(),
@@ -15869,6 +15900,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
+            category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-fb".into(),
             name: "fallback".into(),
             prompt: "Inspect repo and summarise".into(),
@@ -16474,6 +16506,61 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
+    fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
+        let dir = crate::storage::tests::temp_root("calibration-routing");
+        let eval = ProviderEvalStore::new(&dir);
+        let policies = AutoPolicyStore::new(&dir);
+        let now = fixed_now();
+        let policy = || {
+            AutoRoutePolicy::from_stores(Some(&policies), Some(&eval), "implementation", &[], now)
+        };
+        let mut rule = crate::auto_task_routing::default_rules()
+            .into_iter()
+            .find(|r| r.tier == TaskTier::Standard)
+            .unwrap();
+        let choose = |rule: &AutoRoutingRule, claude_usage, providers: Value| {
+            let status = quota_status_with_meters(
+                claude_usage,
+                claude_usage,
+                20.0,
+                20.0,
+                80.0,
+                80.0,
+                json!({}),
+            );
+            select_task_route_from_providers(&status, &providers, rule, Some(&policy()), false, now)
+                .unwrap()
+                .provider
+        };
+        assert_eq!(choose(&rule, 20.0, json!({})), "codex");
+        let mut report = json!({"stall_count":0, "models":[
+            {"provider":"claude","model":"claude-sonnet-5-5","samples":10,"passed":9,"tool_calling":true},
+            {"provider":"codex","model":"gpt-6.2-sol","samples":10,"passed":null,"tool_calling":true}
+        ]});
+        crate::calibration::record(&dir, &report.to_string(), now).unwrap();
+        assert_eq!(choose(&rule, 20.0, json!({})), "codex");
+        report["models"][1]["passed"] = json!(6);
+        crate::calibration::record(&dir, &report.to_string(), now).unwrap();
+        assert_eq!(choose(&rule, 20.0, json!({})), "claude");
+        assert_eq!(choose(&rule, 21.0, json!({})), "codex");
+        assert_eq!(
+            choose(&rule, 20.0, json!({"claude":{"enabled":false}})),
+            "codex"
+        );
+        rule.model = "gpt-6.2-sol".into();
+        assert_eq!(choose(&rule, 20.0, json!({})), "codex");
+        rule.model = "auto".into();
+        let mut disabled = policies.load().unwrap();
+        disabled.auto_adjust_capabilities = false;
+        fs::write(
+            policies.policy_path(),
+            serde_json::to_vec(&disabled).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(choose(&rule, 20.0, json!({})), "codex");
+    }
+
+    #[test]
     fn web_auto_prompt_applies_saved_tier_and_effort_but_honors_explicit_model() {
         let dir = crate::storage::tests::temp_root("prompt-task-routing");
         let store = ToggleStore::new(&dir);
@@ -16905,6 +16992,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             allowed_providers: vec!["gemini".into()],
             max_concurrent_local_requests: 1,
             capability_scores: BTreeMap::new(),
+            calibration: Default::default(),
             task_routing_applied: false,
         };
         let (picked, _) = select_auto_provider_for_policy(
@@ -17613,6 +17701,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         };
 
         let due_run = DueScheduleRun {
+            category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-local-slot".into(),
             name: "local-autopilot".into(),
             prompt: "Run scheduled local turn".into(),

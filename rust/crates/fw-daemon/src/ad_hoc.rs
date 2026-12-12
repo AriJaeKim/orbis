@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    auto_policy::{AutoPolicy, AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN},
+    auto_policy::{AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN},
     auto_router::{AutoRoutePolicy, AutoRouteTier},
     dispatch_eval::{FORBIDDEN_MODELS, RiskLevel},
     dynamic_rag::{DeviceTier, DynamicRagStage, RagRouteInput},
@@ -684,24 +684,13 @@ impl AdHocStore {
             .and_then(|cfg| cfg.task_routing_toggles.as_ref())
             .and_then(|store| store.load().ok());
         let mut auto_route_policy = if is_auto {
-            let capability_file = provider_eval.and_then(|store| store.load_profiles().ok());
-            let mut policy = match auto_policy {
-                Some(store) => match store.load() {
-                    Ok(policy) => AutoRoutePolicy::from_policy_and_prompt(
-                        &policy,
-                        &prompt,
-                        &req.touched_paths,
-                        capability_file.as_ref(),
-                    ),
-                    Err(_) => AutoRoutePolicy::fail_safe_cloud("auto_policy_unavailable"),
-                },
-                None => AutoRoutePolicy::from_policy_and_prompt(
-                    &AutoPolicy::default(),
-                    &prompt,
-                    &req.touched_paths,
-                    capability_file.as_ref(),
-                ),
-            };
+            let mut policy = AutoRoutePolicy::from_stores(
+                auto_policy,
+                provider_eval,
+                &prompt,
+                &req.touched_paths,
+                now,
+            );
             apply_pacing_holds_to_policy(
                 &mut policy,
                 snap.status,
