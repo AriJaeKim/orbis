@@ -14665,6 +14665,9 @@
   align-items: center;
   gap: 6px;
 }
+#fwQueueFilters [data-status] { border-radius: 100vw; }
+#fwQueueCoverage .warn { border: 1px dashed currentColor; font-weight: bold; }
+#fwProjQueueList .fw-proj-row { flex-wrap: wrap; }
 .fw-proj-list {
   display: flex;
   flex-direction: column;
@@ -15931,16 +15934,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="fw-proj-sec-head">
                   <div class="fw-proj-sec-title"><span class="led accent"></span><span>Project Queue</span><span class="tag mono" id="fwProjQueueCount">0 items</span></div>
                 </div>
+                <details>
+                  <summary>Holistic Coverage Summary <span id="fwQueueCoverage" class="fw-proj-inline-form"></span></summary>
+                  <p class="fw-proj-row-sub">Counts include every status. Gaps mark pillars without tasks. General tasks are uncategorized.</p>
+                </details>
+                <details>
+                  <summary>Live Linked Activity</summary>
+                  <div id="fwQueueActivity" class="fw-proj-list"></div>
+                </details>
+                <div id="fwQueueFilters" class="fw-proj-inline-form"></div>
                 <div class="fw-proj-list" id="fwProjQueueList"></div>
-                <div class="fw-proj-inline-form">
-                  <input class="fw-proj-input" id="fwProjQueueInput" type="text" placeholder="Add task or PR to this project's queue..." />
-                  <select class="fw-proj-select" id="fwProjQueueStatusSel">
-                    <option value="queued">Queued</option>
-                    <option value="in_progress">In Progress</option>
-                    <option value="needs_review">Needs Review</option>
-                  </select>
-                  <button class="mini-btn is-accent" id="fwProjQueueAddBtn" type="button">+ Add to Queue</button>
-                </div>
+                <form class="fw-proj-inline-form" id="fwQueueCreate"></form>
               </div>
 
               <!-- 4. PROJECT TIMELINE -->
@@ -53283,7 +53287,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     const corePt = projectOrbit3D(0, 0, 0, projOrbitState.yaw, projOrbitState.pitch, cx, cy);
     const threads = (p.threads || []).slice(0, 10);
-    const queue = (p.queue || []).slice(0, 10);
+    const queue = p.queue || [];
     const nodes = [];
 
     nodes.push({
@@ -53533,7 +53537,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const cap = byId("fwProjVizCaption");
     const hud = byId("fwProjOrbisHud");
     const threads = p.threads || [];
-    const queue = (p.queue || []).slice(0, 10);
+    const queue = p.queue || [];
     projOrbitState.project = p;
     wireProjOrbitInteractions();
     if (hud) {
@@ -53544,6 +53548,158 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     if (projOrbitState.raf) cancelAnimationFrame(projOrbitState.raf);
     projOrbitState.raf = requestAnimationFrame(drawProjOrbitFrame);
+  }
+
+  const queueStatuses = { queued: "To-Do", in_progress: "In Progress", needs_review: "Needs Review", done: "Done" };
+  const pillars = { architecture: "Architecture", ux: "UX", integrations: "Integrations",
+    reliability: "Reliability & Failure Modes", maintenance: "Maintenance" };
+  const categories = { general: "General", ...pillars };
+  const priorities = { high: "High", normal: "Normal", low: "Low" };
+  const priorityOrder = Object.keys(priorities);
+  const categoryOf = item => Object.hasOwn(categories, item.category) ? item.category : "general";
+  const priorityOf = item => Object.hasOwn(priorities, item.priority) ? item.priority : "normal";
+  const statusOf = item => Object.hasOwn(queueStatuses, item.status) ? item.status : "queued";
+  let queueProject, statusFilter, pillarFilter, editingItem, liveQueueData;
+
+  function renderLinkedActivity(p) {
+    const target = byId("fwQueueActivity");
+    if (!target) return;
+    const data = liveQueueData;
+    const terms = (Array.isArray(p.matchTerms) ? p.matchTerms : [])
+      .map(term => String(term || "").trim().toLowerCase()).filter(Boolean);
+    function matches(row) {
+      if (row.project_id) return row.project_id === p.id;
+      const text = [row.title, row.name, row.repo, row.headRefName, row.cwd].join(" ").toLowerCase();
+      return terms.some(term => text.includes(term));
+    }
+    function group(label, source, active) {
+      const rows = Array.isArray(source) ? source : source?.items ?? source?.schedules;
+      if (!Array.isArray(rows) || source.ok === false) return `<div>${label} &middot; unavailable</div>`;
+      const linked = rows.filter(row => row && active(row) && matches(row));
+      return `<div>${label} &middot; ${linked.length}${linked.map(row =>
+        `<div class="fw-proj-row-title">${esc(row.title || row.name || row.thread_id || row.id || (row.number ? "#" + row.number : "Untitled"))}</div>`
+      ).join("")}</div>`;
+    }
+    const threads = [data?.threads ?? window.__fwAllThreads, window.__fwAllAdhocThreads].filter(Array.isArray);
+    target.innerHTML = data ? [
+      group("Active threads", threads.length ? threads.flat() : null,
+        t => ["running", "working", "active", "starting"].includes(String(t.status || t.state).toLowerCase())),
+      group("Schedules", data.fw_schedules ?? data.schedules, s => s.enabled ?? s.active ?? (s.status === "active")),
+      group("Open PRs", data.open_prs, pr => !pr.state || String(pr.state).toLowerCase() === "open")
+    ].join("") : "Live activity unavailable";
+  }
+  function refreshQueueActivity(event) {
+    liveQueueData = event.type === "fw:live-connected" ? event.detail : null;
+    if (activeProjectId && queueProject?.id === activeProjectId) renderLinkedActivity(queueProject);
+  }
+  window.addEventListener("fw:live-connected", refreshQueueActivity);
+  window.addEventListener("fw:live-disconnected", refreshQueueActivity);
+
+  function queueSelect(name, options, selected) {
+    return `<select class="fw-proj-select" aria-label="${name}" name="${name}">${Object.entries(options)
+      .map(([key, label]) => `<option value="${key}" ${selected === key ? "selected" : ""}>${label}</option>`).join("")}</select>`;
+  }
+
+  function queueEditor(form, p, item) {
+    const current = item || {};
+    form.innerHTML = `
+      <input class="fw-proj-input" required name="title" aria-label="Queue title" placeholder="Task or PR" value="${esc(current.title)}">
+      ${queueSelect("category", categories, categoryOf(current))}
+      ${queueSelect("priority", priorities, priorityOf(current))}
+      ${queueSelect("status", queueStatuses, statusOf(current))}
+      <button class="mini-btn is-accent" type="submit">${item ? "Save" : "+ Add Queue Item"}</button>
+      ${item ? '<button class="mini-btn" type="button">Cancel</button>' : ""}`;
+    if (item) form.querySelector('[type="button"]').onclick = () => {
+      editingItem = null;
+      renderQueue(p);
+    };
+    form.onsubmit = event => {
+      event.preventDefault();
+      const values = Object.fromEntries(new FormData(form));
+      values.title = values.title.trim();
+      if (!values.title) return;
+      if (item) Object.assign(item, values);
+      else {
+        (p.queue ??= []).unshift({ id: "q-" + Date.now(), ...values });
+        form.reset();
+        statusFilter = pillarFilter = "all";
+      }
+      editingItem = null;
+      saveProjects();
+      renderAll();
+    };
+  }
+
+  function renderQueue(p) {
+    const list = byId("fwProjQueueList");
+    if (!list) return;
+    if (queueProject !== p) {
+      queueProject = p;
+      statusFilter = pillarFilter = "all";
+      editingItem = null;
+      queueEditor(byId("fwQueueCreate"), p);
+    }
+    const items = p.queue || [];
+    byId("fwQueueCoverage").innerHTML = Object.entries(pillars).map(([key, label]) => {
+      const count = items.filter(item => categoryOf(item) === key).length;
+      return `<span class="tag mono ${count ? "" : "warn"}">${key === "reliability" ? "Reliability" : label} &middot; ${count}${count ? "" : " &middot; Gap"}</span>`;
+    }).join("");
+    renderLinkedActivity(p);
+    const filters = byId("fwQueueFilters");
+    filters.innerHTML = Object.entries({ all: "All", ...queueStatuses }).map(([key, label]) =>
+      `<button type="button" class="mini-btn ${statusFilter === key ? "is-accent" : ""}" aria-pressed="${statusFilter === key}" data-status="${key}">${label}</button>`
+    ).join("") + queueSelect("pillar", { all: "All pillars", ...categories }, pillarFilter);
+    filters.querySelectorAll("button").forEach(button => button.onclick = () => {
+      statusFilter = button.dataset.status;
+      renderQueue(p);
+    });
+    filters.querySelector("select").onchange = event => {
+      pillarFilter = event.target.value;
+      renderQueue(p);
+    };
+    const visible = items.filter(item => (statusFilter === "all" || statusOf(item) === statusFilter)
+      && (pillarFilter === "all" || categoryOf(item) === pillarFilter))
+      .sort((a, b) => priorityOrder.indexOf(priorityOf(a)) - priorityOrder.indexOf(priorityOf(b)));
+    byId("fwProjQueueCount").textContent = `${visible.length} of ${items.length} items`;
+    list.replaceChildren();
+    if (!visible.length) list.textContent = items.length ? "No matches. Try another filter." : "Queue is empty. Add a task below.";
+    visible.forEach(item => {
+      if (item === editingItem) {
+        const form = document.createElement("form");
+        form.className = "fw-proj-inline-form";
+        queueEditor(form, p, item);
+        list.append(form);
+        form.querySelector("input").focus();
+        return;
+      }
+      const row = document.createElement("div");
+      row.className = "fw-proj-row";
+      const status = statusOf(item);
+      row.innerHTML = `
+        <div class="fw-proj-row-main">
+          <div class="fw-proj-row-title">${esc(item.title)}</div>
+          <div class="fw-proj-row-sub">${queueStatuses[status]} &middot; ${priorities[priorityOf(item)]} priority</div>
+          <span class="fw-proj-chip">${categories[categoryOf(item)]}</span>
+        </div>
+        <div class="fw-proj-inline-form">
+          <button class="mini-btn" type="button" data-edit>Edit</button>
+          <button class="mini-btn" type="button" data-cycle>${status === "done" ? "Reopen" : "Advance"}</button>
+          <button class="mini-btn" type="button" data-delete>Delete</button>
+        </div>`;
+      row.querySelector("[data-edit]").onclick = () => { editingItem = item; renderQueue(p); };
+      row.querySelector("[data-cycle]").onclick = () => {
+        const order = Object.keys(queueStatuses);
+        item.status = order[(order.indexOf(status) + 1) % order.length];
+        saveProjects();
+        renderAll();
+      };
+      row.querySelector("[data-delete]").onclick = () => {
+        p.queue = items.filter(other => other !== item);
+        saveProjects();
+        renderAll();
+      };
+      list.append(row);
+    });
   }
 
   function renderDetail() {
@@ -53588,44 +53744,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       btn.classList.toggle("is-active", btn.getAttribute("data-proj-sec") === activeDetailSection);
     });
 
-    // Queue
-    const qList = byId("fwProjQueueList");
-    if (byId("fwProjQueueCount")) byId("fwProjQueueCount").textContent = (p.queue || []).length + " items";
-    if (qList) {
-      qList.innerHTML = (p.queue || []).length
-        ? p.queue.map((item) => `
-          <div class="fw-proj-row">
-            <div class="fw-proj-row-main">
-              <div class="fw-proj-row-title" style="${item.status === "done" ? "text-decoration:line-through;opacity:0.6;" : ""}">${esc(item.title)}</div>
-              <div class="fw-proj-row-sub mono">${esc((item.status || "queued").replace("_", " ").toUpperCase())}</div>
-            </div>
-            <div style="display:flex;gap:5px;">
-              <button class="mini-btn" type="button" data-q-cycle="${esc(item.id)}">${item.status === "done" ? "Reopen" : "Advance"}</button>
-              <button class="mini-btn" type="button" data-q-del="${esc(item.id)}" aria-label="Remove">×</button>
-            </div>
-          </div>
-        `).join("")
-        : '<div class="live-empty-note">Queue is empty. Add a task below.</div>';
-      qList.querySelectorAll("[data-q-cycle]").forEach((b) => {
-        b.addEventListener("click", () => {
-          const it = p.queue.find((x) => x.id === b.getAttribute("data-q-cycle"));
-          if (!it) return;
-          const order = ["queued", "in_progress", "needs_review", "done"];
-          it.status = order[(order.indexOf(it.status) + 1) % order.length];
-          saveProjects();
-          renderDetail();
-          renderOverviewPinned();
-        });
-      });
-      qList.querySelectorAll("[data-q-del]").forEach((b) => {
-        b.addEventListener("click", () => {
-          p.queue = p.queue.filter((x) => x.id !== b.getAttribute("data-q-del"));
-          saveProjects();
-          renderDetail();
-          renderOverviewPinned();
-        });
-      });
-    }
+    renderQueue(p);
 
     // Timeline
     const tList = byId("fwProjTimelineList");
@@ -53954,18 +54073,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   if (openOrbisBtn) openOrbisBtn.addEventListener("click", () => {
     const orbTab = document.querySelector('.nav-tab[data-tab="constellation"]') || document.querySelector('.bottom-tab[data-tab="constellation"]');
     if (orbTab) orbTab.click();
-  });
-
-  const qAddBtn = byId("fwProjQueueAddBtn");
-  if (qAddBtn) qAddBtn.addEventListener("click", () => {
-    const p = projects.find((x) => x.id === activeProjectId);
-    const title = (byId("fwProjQueueInput")?.value || "").trim();
-    if (!p || !title) return;
-    p.queue = p.queue || [];
-    p.queue.unshift({ id: "q-" + Date.now(), title, status: byId("fwProjQueueStatusSel")?.value || "queued" });
-    byId("fwProjQueueInput").value = "";
-    saveProjects();
-    renderAll();
   });
 
   const mAddBtn = byId("fwProjMileAddBtn");
