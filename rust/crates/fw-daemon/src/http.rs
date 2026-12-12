@@ -941,6 +941,9 @@ enum Resource<'a> {
     PromptSteer,
     ThreadOutput,
     ProjectDesignDoc(&'a str),
+    FilePolicy,
+    FileCheck,
+    FileSession,
     WorkspaceTree,
     WorkspaceFile,
     WorkspaceGit,
@@ -1026,6 +1029,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         V1_PROMPT_TRACE_PATH | API_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
         V1_PROMPT_STEER_PATH | API_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
         API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
+        "/v1/file-policy" | "/api/file-policy" => Some(Resource::FilePolicy),
+        "/v1/file-policy/check" | "/api/file-policy/check" => Some(Resource::FileCheck),
+        "/v1/file-policy/session" => Some(Resource::FileSession),
         crate::workspace_routes::WORKSPACE_TREE_PATH
         | crate::workspace_routes::LEGACY_WORKSPACE_TREE_PATH => Some(Resource::WorkspaceTree),
         crate::workspace_routes::WORKSPACE_FILE_PATH
@@ -1425,7 +1431,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::McpServers => "POST",
         Resource::McpServer(_) => "DELETE",
         Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
-        Resource::CodexApiSettings | Resource::ProviderPacingMode => "POST",
+        Resource::FilePolicy => "GET, POST",
+        Resource::FileSession => "GET",
+        Resource::FileCheck | Resource::CodexApiSettings | Resource::ProviderPacingMode => "POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
         }
@@ -1575,7 +1583,11 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::McpServers => method == "POST",
         Resource::McpServer(_) => method == "DELETE",
         Resource::DispatchLedger => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
-        Resource::CodexApiSettings | Resource::ProviderPacingMode => method == "POST",
+        Resource::FilePolicy => matches!(method, "GET" | "POST"),
+        Resource::FileSession => method == "GET",
+        Resource::FileCheck | Resource::CodexApiSettings | Resource::ProviderPacingMode => {
+            method == "POST"
+        }
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
             matches!(method, "GET" | "HEAD" | "PUT")
         }
@@ -1721,6 +1733,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
         Resource::RagCollections => crate::rag_collections::MAX_BODY_BYTES,
         Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
+        Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
         Resource::RagPolicy => MAX_RAG_POLICY_BODY_BYTES,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
@@ -2291,6 +2304,9 @@ fn representation(
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagCollections
+        | Resource::FileSession
+        | Resource::FilePolicy
+        | Resource::FileCheck
         | Resource::RagPolicy
         | Resource::Grants
         | Resource::LoopsCatalog
@@ -2618,6 +2634,13 @@ fn authorized(head: &Head<'_>, token: &BearerToken, cookie_auth_enabled: bool) -
 
 const LOCAL_LLM_BEARER_HEADER: &str = "X-Orbis-Local-LLM-Bearer";
 
+fn file_session(token: &BearerToken) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"orbis.file-policy.browser.v1\0");
+    digest.update(token.raw_token().as_bytes());
+    hex::encode(digest.finalize())
+}
+
 fn local_llm_browser_bearer(token: &BearerToken) -> String {
     // Domain-separated, with the daemon secret last. The derived credential
     // is valid only for these mutations and only with the existing web session.
@@ -2662,7 +2685,21 @@ fn preflight_head<'a>(
     }
     // Authentication precedes method and body handling so an unauthenticated
     // client cannot force body buffering or probe protected routes.
-    if let Resource::LocalLlm(action) = res {
+    if matches!(
+        res,
+        Resource::FilePolicy | Resource::FileCheck | Resource::FileSession
+    ) {
+        if !token.is_some_and(|t| {
+            t.authorizes(head.authorization)
+                || (web_host_cookie_auth
+                    && t.authorizes_cookie(head.cookie)
+                    && (res == Resource::FileSession
+                        || BearerToken::new(&file_session(t))
+                            .is_ok_and(|b| b.authorizes(head.authorization))))
+        }) {
+            return Err(error(401, "unauthorized"));
+        }
+    } else if let Resource::LocalLlm(action) = res {
         let valid = token.is_some_and(|token| {
             if action == crate::local_llm::Action::Status {
                 return authorized(head, token, web_host_cookie_auth);
@@ -6113,14 +6150,24 @@ fn respond_preflighted(
     if let Resource::ProjectDesignDoc(project_id) = res {
         return respond_design_doc(head, project_id, design_docs, now);
     }
+    if res == Resource::FileSession {
+        return match token {
+            Some(t) => json_response(200, &json!({"bearer":file_session(t)})),
+            None => error(401, "unauthorized"),
+        };
+    }
+    let policy_dir = rag_policy.map(RagPolicyStore::state_dir);
+    if matches!(res, Resource::FilePolicy | Resource::FileCheck) {
+        return crate::file_policy::respond(head, policy_dir, res == Resource::FileCheck);
+    }
     if res == Resource::WorkspaceTree {
-        return crate::workspace_routes::respond_tree(head, workspace_roots);
+        return crate::workspace_routes::respond_tree(head, workspace_roots, policy_dir);
     }
     if res == Resource::WorkspaceFile {
-        return crate::workspace_routes::respond_file(head, workspace_roots);
+        return crate::workspace_routes::respond_file(head, workspace_roots, policy_dir);
     }
     if res == Resource::WorkspaceGit {
-        return crate::workspace_routes::respond_git(head, workspace_roots);
+        return crate::workspace_routes::respond_git(head, workspace_roots, policy_dir);
     }
     if res == Resource::Live {
         let effective_skill_dir = rw
@@ -6168,7 +6215,7 @@ fn respond_preflighted(
         return crate::live_routes::respond_rag_contents(head, live_services);
     }
     if res == Resource::RagProbe {
-        return crate::live_routes::respond_rag_probe(head, live_services);
+        return crate::live_routes::respond_rag_probe(head, live_services, policy_dir);
     }
     if res == Resource::RagThreadsSearch {
         return crate::thread_rag::respond_thread_rag_search(head, sessions);
@@ -7698,6 +7745,82 @@ impl Drop for LoopbackServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_policy_http_persistence_and_workspace_enforcement() {
+        let dir = crate::storage::tests::temp_root("fw-policy");
+        let mut roots = crate::workspace_routes::WorkspaceRoots::new();
+        roots.insert("demo", dir.clone());
+        std::fs::write(dir.join("hidden.txt"), "private").unwrap();
+        std::fs::write(dir.join("visible.txt"), "public").unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(secret).unwrap();
+        let empty = json!({});
+        let snap = Snapshot {
+            status: &empty,
+            providers: &empty,
+        };
+        let call = |path: &str, body: Option<Value>, auth: bool| {
+            let store = RagPolicyStore::new(&dir);
+            let method = if body.is_some() { "POST" } else { "GET" };
+            let data = body.map(|v| v.to_string()).unwrap_or_default();
+            let header = if auth {
+                format!("Authorization: Bearer {secret}\r\n")
+            } else {
+                String::new()
+            };
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+                data.len()
+            );
+            route_full(
+                raw.as_bytes(),
+                &snap,
+                RouteServices {
+                    workspace_roots: Some(&roots),
+                    rag_policy: Some(&store),
+                    ..Default::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                Utc::now(),
+            )
+        };
+        let api = "/v1/file-policy";
+        let check = "/v1/file-policy/check";
+        let policy = json!({"allowed_roots":[dir],"blocked_paths":[dir.join("hidden.txt")],"blocked_globs":[]});
+        assert_eq!(call(api, None, false).status, 401);
+        assert_eq!(call(api, Some(policy.clone()), false).status, 401);
+        assert_eq!(call(check, Some(json!({})), false).status, 401);
+        assert_eq!(call(api, None, true).status, 200);
+        assert_eq!(call(api, Some(policy.clone()), true).status, 200);
+        assert_eq!(call(api, Some(json!({"extra":true})), true).status, 400);
+        let get = call("/api/file-policy", None, true);
+        assert_eq!(serde_json::from_slice::<Value>(&get.body).unwrap(), policy);
+        let result = call(check, Some(json!({"path":dir.join("hidden.txt")})), true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.body).unwrap()["allowed"],
+            false
+        );
+        let tree = call("/v1/workspace/tree?root=demo", None, true);
+        let listing = String::from_utf8(tree.body).unwrap();
+        assert!(
+            listing.contains("visible.txt") && !listing.contains("hidden.txt"),
+            "{listing}"
+        );
+        let file = call("/api/workspace/file?root=demo&path=hidden.txt", None, true);
+        assert_eq!(file.status, 403);
+        assert!(
+            String::from_utf8(file.body)
+                .unwrap()
+                .contains("file_policy_blocked")
+        );
+        std::fs::write(dir.join("file-policy.json"), "broken").unwrap();
+        assert_eq!(
+            call("/v1/workspace/file?root=demo&path=visible.txt", None, true).status,
+            403
+        );
+    }
 
     fn status() -> Value {
         json!({

@@ -180,6 +180,7 @@ fn text_file(path: &Path, remaining_bytes: &mut usize) -> Option<String> {
 }
 
 pub(crate) fn search(
+    visibility: &fw_core::file_policy::FilePolicy,
     policy: &RagPolicyConfig,
     query: &str,
     max_hits: usize,
@@ -199,7 +200,8 @@ pub(crate) fn search(
         if start.elapsed() >= timeout {
             break;
         }
-        if !blocked(path, &excluded)
+        if crate::file_policy::evaluate(path, visibility).allowed
+            && !blocked(path, &excluded)
             && verify_dir_no_reparse(path).is_ok()
             && let Ok(root) = path.canonicalize()
             && !blocked(&root, &excluded)
@@ -230,7 +232,8 @@ pub(crate) fn search(
             remaining_entries -= 1;
             let Ok(entry) = entry else { continue };
             let path = entry.path();
-            if blocked(&path, &excluded) {
+            if !crate::file_policy::evaluate(&path, visibility).allowed || blocked(&path, &excluded)
+            {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -355,6 +358,11 @@ mod tests {
         let disabled = DynamicRagStage::with_static_policy(policy.clone(), None);
         assert_eq!(disabled.execute(&input, prompt).prompt, prompt);
         policy.pc_indexing_enabled = true;
+        let deny = fw_core::file_policy::FilePolicy {
+            blocked_globs: vec!["*".into()],
+            ..Default::default()
+        };
+        assert!(search(&deny, &policy, prompt, 5, Duration::from_secs(1)).is_none());
         let enabled = DynamicRagStage::with_static_policy(policy, None);
         let result = enabled.execute(&input, prompt);
         assert_eq!(result.trace.rag_status, "ok");

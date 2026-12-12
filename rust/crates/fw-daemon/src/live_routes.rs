@@ -4716,7 +4716,11 @@ pub(crate) fn respond_rag_contents(head: &Head<'_>, live: Option<&LiveServices>)
 }
 
 /// Handle `GET/HEAD /v1/rag/probe?q=...` and `/api/rag/probe?q=...`.
-pub(crate) fn respond_rag_probe(head: &Head<'_>, live: Option<&LiveServices>) -> Response {
+pub(crate) fn respond_rag_probe(
+    head: &Head<'_>,
+    live: Option<&LiveServices>,
+    policy_dir: Option<&Path>,
+) -> Response {
     let raw_query = match parse_rag_probe_query(head.query) {
         Ok(q) => q,
         Err(resp) => return resp,
@@ -4728,10 +4732,22 @@ pub(crate) fn respond_rag_probe(head: &Head<'_>, live: Option<&LiveServices>) ->
     if terms.is_empty() {
         return json_response(200, &json!(RagProbeReport::unavailable(terms)));
     }
-    let report = match live.and_then(|s| s.rag.as_ref()) {
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(403, "file_policy_blocked");
+    };
+    let mut report = match live.and_then(|s| s.rag.as_ref()) {
         Some(rag) => rag.probe(&terms),
         None => RagProbeReport::unavailable(terms),
     };
+    let count = report.hits.len();
+    report
+        .hits
+        .retain(|hit| crate::file_policy::visible_hit(&hit.path, &policy));
+    if count != report.hits.len() {
+        report.topk_tokens_est = None;
+        report.full_file_tokens_est = None;
+        report.savings_pct_est = None;
+    }
     json_response(200, &json!(report))
 }
 

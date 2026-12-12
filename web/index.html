@@ -18064,6 +18064,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
+          <div class="setting-group" id="fileVisibility">
+            <div class="setting-group-label">File Visibility &amp; Access</div>
+            <p class="setting-desc">Limit workspace browsing and personal file search. Empty Allowed Folders keeps existing access. Add absolute folder paths to restrict it. Blocks always win. Existing safety rules still apply.</p>
+            <fieldset disabled style="border:0;padding:0;min-width:0">
+              <div id="visibilityRules"></div>
+              <button type="button" class="chip-btn" id="visibilitySave">Save</button>
+              <p class="setting-desc">Test Path checks the saved policy only. It does not grant access or open the file.</p>
+              <label>Test Path <input id="visibilityPath" placeholder="Absolute path" autocomplete="off"></label>
+              <button type="button" class="chip-btn" id="visibilityCheck">Check</button>
+            </fieldset>
+            <button type="button" class="chip-btn" id="visibilityReload">Reload saved rules</button>
+            <div role="status" class="setting-desc" id="visibilityResult"></div>
+          </div>
+
           <!-- Quick Jump & Live Commands (synced with Customize FW) -->
           <div class="setting-group" id="settingsQuickJumpGroup">
             <div class="setting-group-label">Quick Jump &amp; Live Commands</div>
@@ -75194,6 +75208,99 @@ html, body {
   }
 
   bindVectorCatalog();
+  function bindFileVisibility() {
+    const card = document.getElementById("fileVisibility");
+    if (!card) return;
+    const fields = card.querySelector("fieldset");
+    const lists = card.querySelector("#visibilityRules");
+    const result = card.querySelector("#visibilityResult");
+    const reload = card.querySelector("#visibilityReload");
+    const path = "/v1/file-policy";
+    const groups = [
+      ["allowed_roots", "Allowed Folders", "Absolute folder path"],
+      ["blocked_paths", "Blocked Folders / Paths", "Absolute path or folder name"],
+      ["blocked_globs", "Blocked Patterns", "*.env, *.pem or id_rsa* (one per row)"]
+    ];
+    function render(policy) {
+      lists.replaceChildren();
+      for (const [key, label, hint] of groups) {
+        const section = document.createElement("div");
+        const heading = document.createElement("strong");
+        heading.textContent = label;
+        const add = document.createElement("button");
+        add.type = "button";
+        add.className = "chip-btn";
+        add.textContent = "+ Add";
+        add.setAttribute("aria-label", "Add to " + label);
+        section.append(heading, " ", add);
+        lists.append(section);
+        function row(value) {
+          const line = document.createElement("div");
+          line.style.cssText = "display:flex;gap:8px;margin:6px 0";
+          const input = document.createElement("input");
+          input.style.cssText = "flex:1;min-width:0";
+          input.name = key;
+          input.placeholder = hint;
+          input.setAttribute("aria-label", label);
+          input.value = value;
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "chip-btn";
+          remove.textContent = "?";
+          remove.setAttribute("aria-label", "Remove from " + label);
+          remove.onclick = () => { line.remove(); result.textContent = "Unsaved changes"; };
+          line.append(input, remove);
+          section.append(line);
+          return input;
+        }
+        policy[key].forEach(row);
+        add.onclick = () => row("").focus();
+      }
+    }
+    let bearer;
+    async function request(action, data) {
+      fields.disabled = reload.disabled = true;
+      result.textContent = "Working?";
+      if (!action) {
+        const session = await apiJsonLive(path + "/session");
+        bearer = session.ok && session.data?.bearer;
+      }
+      const headers = { Authorization: "Bearer " + bearer, "Content-Type": "application/json" };
+      const response = bearer && await apiJson(path + action, {
+        method: data ? "POST" : "GET", headers, body: JSON.stringify(data)
+      });
+      reload.disabled = false;
+      fields.disabled = !data && !response?.ok;
+      if (!response?.ok) {
+        result.textContent = response?.status === 400
+          ? "Invalid rules. Check paths and remove empty rows."
+          : "Policy unavailable. Reload saved rules to try again.";
+        return;
+      }
+      const policy = response.data;
+      if (action) {
+        result.textContent = policy.allowed ? "Allowed" :
+          "Blocked (" + policy.reason.replaceAll("_", " ") + ")" +
+          (policy.matched_rule ? " ? " + policy.matched_rule : "");
+      } else {
+        render(policy);
+        result.textContent = data ? "Saved" : "Saved rules loaded";
+      }
+    }
+    lists.oninput = () => { result.textContent = "Unsaved changes"; };
+    reload.onclick = () => request("");
+    card.querySelector("#visibilitySave").onclick = () => {
+      const policy = {};
+      for (const [key] of groups) {
+        policy[key] = Array.from(lists.querySelectorAll("input[name=" + key + "]"), input => input.value);
+      }
+      request("", policy);
+    };
+    card.querySelector("#visibilityCheck").onclick = () =>
+      request("/check", { path: card.querySelector("#visibilityPath").value });
+    request("");
+  }
+  bindFileVisibility();
   bindPersonalRagSettings();
   bindStandingGrants();
 

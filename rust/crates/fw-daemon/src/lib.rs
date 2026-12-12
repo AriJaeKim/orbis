@@ -52,6 +52,7 @@ pub mod modular_choices;
 pub mod native_harness;
 mod pace;
 pub mod pairing_auth;
+mod file_policy;
 mod personal_rag;
 pub mod phone_pwa;
 mod poll;
