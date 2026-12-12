@@ -54888,6 +54888,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const bInfo = document.createElement("span");
     bInfo.className = "mono";
     bInfo.style.cssText = "font-size:11px;color:var(--ink-3);";
+    banner.dataset.inspectedThread = th.thread_id || th.id || "";
     bInfo.textContent = "Loaded thread · " + [th.status || "completed", th.provider || "", th.model || ""].filter(Boolean).join(" · ");
     const bInspect = document.createElement("button");
     bInspect.type = "button";
@@ -87395,6 +87396,10 @@ dialog[open] > .orbis-flow__drawer {
   const maxTextChars = 1024;
   const maxLabelChars = 80;
   const maxReplyKeys = 512;
+  function activeThread() {
+    return document.querySelector("#orchStream > [data-inspected-thread]")?.dataset.inspectedThread
+      || window.__fwActiveChatThreadId;
+  }
   const seen = new Set();
   const cursors = new Map();
   let startedAtMs = Date.now();
@@ -87418,7 +87423,7 @@ dialog[open] > .orbis-flow__drawer {
     window.__fwMessageBubblePoll.active = ready;
     status.textContent = !enabled ? "Off · Show replies in Android notifications and floating chats."
       : ready ? "On · New replies can appear over other apps." : "On · Test Bubble to check Android permissions.";
-    pop.hidden = !ready || !window.__fwActiveChatThreadId;
+    pop.hidden = !ready || !activeThread();
   }
   toggle.addEventListener("click", () => {
     window.FleetWatchAndroid?.setMessageBubblesEnabled(!enabled);
@@ -87428,7 +87433,7 @@ dialog[open] > .orbis-flow__drawer {
   window.addEventListener("fleetwatchandroidready", sync);
   window.addEventListener("focus", sync);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
-  new MutationObserver(() => { pop.hidden = !window.__fwActiveChatThreadId || !canUse(); })
+  new MutationObserver(() => { pop.hidden = !enabled || !activeThread() || !canUse(); })
     .observe(title, { childList: true });
 
   function post(threadId, label, sender, text, replyId) {
@@ -87440,7 +87445,7 @@ dialog[open] > .orbis-flow__drawer {
       const accepted = window.FleetWatchAndroid.notifyMessageBubble(JSON.stringify({
         threadId, title: String(label || threadId).slice(0, maxLabelChars),
         sender: String(sender || "Orbis").slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
-        autoExpand: manual || document.hidden
+        autoExpand: manual || document.hidden, ...(manual ? { manual: true } : {})
       }));
       if (!manual && accepted) {
         seen.add(key);
@@ -87450,7 +87455,7 @@ dialog[open] > .orbis-flow__drawer {
     } catch (_) { return false; }
   }
   pop.addEventListener("click", () => {
-    const tid = window.__fwActiveChatThreadId;
+    const tid = activeThread();
     const last = Array.from(document.querySelectorAll('#orchStream .orch-entry[data-kind="assistant"]'))
       .reverse().find(el => el.dataset.streaming !== "true" && (!el.dataset.replyThread || el.dataset.replyThread === tid));
     const text = last?.dataset.rawMessage || title.textContent;
@@ -87474,7 +87479,7 @@ dialog[open] > .orbis-flow__drawer {
       const id = t?.thread_id || t?.id;
       if (!id || t.archived) continue;
       const messages = adhoc ? [{ id, role: "assistant", content: t.reply, status: t.status,
-        created_at: t.completed_at || t.updated_at }] : (Array.isArray(t.messages) ? t.messages : []);
+        created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
       const old = previous?.get(id);
       const completed = messages.filter(m => m?.role === "assistant" && !m.partial && !m.streaming
         && !/^(error|cancelled|canceled|aborted|interrupted)$/i.test(m.finish_reason || "")
@@ -87485,7 +87490,8 @@ dialog[open] > .orbis-flow__drawer {
       if (!last || !previous || next.get(id) === old) continue;
       const index = old ? completed.findIndex(m => (m.id || m.message_id) === old) : -1;
       for (const m of completed.slice(index + 1)) {
-        if (index < 0 && old !== null && !(Date.parse(m.created_at) >= startedAtMs)) continue;
+        const completedAtMs = m.finishedAtMs ?? Date.parse(m.created_at);
+        if (index < 0 && old !== null && !(completedAtMs >= startedAtMs)) continue;
         post(id, t.title || t.prompt_preview, m.model || t.model || t.provider, m.content, m.id || m.message_id);
       }
     }

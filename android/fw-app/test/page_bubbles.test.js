@@ -108,7 +108,7 @@ function target() {
 const elements = {};
 const document = Object.assign(target(), {
     hidden: false,
-    querySelectorAll: () => [],
+    querySelector: () => null, querySelectorAll: () => [],
     getElementById(id) { return elements[id] ||= target(); }
 });
 const app = target();
@@ -158,6 +158,7 @@ finish(reply);
 assert.deepEqual(sent, [{ threadId: "chat1", title: "First", sender: "Agent", text: "Hello", autoExpand: false }]);
 pop.emit("click");
 assert.equal(sent.at(-1).threadId, "chat2");
+assert.equal(sent.at(-1).manual, true);
 assert.equal(sent.at(-1).autoExpand, true);
 document.hidden = true;
 finish({ ...reply, threadId: "chat2" });
@@ -183,10 +184,15 @@ const done = [{ id: "adhoc_a", status: "completed", reply: "Detached reply" }];
 poll(done, true);
 poll(done, true);
 assert.equal(sent.length, 5);
+poll([...done, { id: "adhoc_b", status: "completed", reply: "Quick", finished_at_ms: Date.now() }], true);
+assert.equal(sent.length, 6);
+document.querySelector = () => ({ dataset: { inspectedThread: "inspected" } });
+pop.emit("click");
+assert.equal(sent.at(-1).threadId, "inspected");
 allowed = false;
 app.emit("focus");
 assert.ok(pop.hidden);
 finish({ ...reply, messageId: "blocked" });
-assert.equal(sent.length, 5);
+assert.equal(sent.length, 7);
 toggle.emit("click");
 assert.ok(!on && test.disabled && !poll.active);

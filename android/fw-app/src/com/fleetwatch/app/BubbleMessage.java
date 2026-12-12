@@ -18,15 +18,16 @@ final class BubbleMessage {
     private static final int DIGEST_CHARS = 24;
 
     final String threadId, title, sender, text;
-    final boolean autoExpand;
+    final boolean autoExpand, manual;
     final long timestampMs;
 
-    BubbleMessage(String threadId, String title, String sender, String text, boolean autoExpand) {
+    BubbleMessage(String threadId, String title, String sender, String text, boolean autoExpand, boolean manual) {
         this.threadId = threadId;
         this.title = title;
         this.sender = sender;
         this.text = text;
         this.autoExpand = autoExpand;
+        this.manual = manual;
         this.timestampMs = System.currentTimeMillis();
     }
 
@@ -61,12 +62,14 @@ final class BubbleMessage {
             Map<String, Object> fields = new ApkUpdateVerifier.JsonParser(json).parseFlatObject();
             Object id = fields.get("threadId");
             Object expand = fields.getOrDefault("autoExpand", Boolean.FALSE);
+            Object manual = fields.getOrDefault("manual", Boolean.FALSE);
             String title = clean(fields.get("title"), MAX_LABEL_CHARS);
             String sender = clean(fields.get("sender"), MAX_LABEL_CHARS);
             String text = clean(fields.get("text"), MAX_TEXT_CHARS);
             if (!(id instanceof String) || !validThread((String) id) || !(expand instanceof Boolean)
+                    || !(manual instanceof Boolean)
                     || title.isEmpty() || sender.isEmpty() || text.isEmpty()) return null;
-            return new BubbleMessage((String) id, title, sender, text, (Boolean) expand);
+            return new BubbleMessage((String) id, title, sender, text, (Boolean) expand, (Boolean) manual);
         } catch (SecurityException | IllegalArgumentException invalid) {
             return null;
         }
@@ -78,8 +81,11 @@ final class BubbleMessage {
         void add(String key, BubbleMessage message) {
             ArrayDeque<BubbleMessage> messages = threads.remove(key);
             if (messages == null) messages = new ArrayDeque<>();
-            if (messages.size() == MAX_MESSAGES) messages.removeFirst();
-            messages.addLast(message);
+            // Reopening an existing conversation should not replay its last reply into history.
+            if (!message.manual || messages.isEmpty()) {
+                if (messages.size() == MAX_MESSAGES) messages.removeFirst();
+                messages.addLast(message);
+            }
             threads.put(key, messages);
             if (threads.size() > MAX_THREADS) threads.remove(threads.keySet().iterator().next());
         }

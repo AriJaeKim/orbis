@@ -102,7 +102,7 @@ final class MessageBubbles {
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setShortcutId(id)
                     .setContentIntent(content)
-                    .setOnlyAlertOnce(false)
+                    .setOnlyAlertOnce(message.manual)
                     .setBubbleMetadata(bubble)
                     .build();
             activity.getSystemService(NotificationManager.class).notify(id, NOTIFICATION_ID, notification);

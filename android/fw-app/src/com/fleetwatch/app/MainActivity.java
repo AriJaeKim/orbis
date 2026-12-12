@@ -460,7 +460,7 @@ public final class MainActivity extends Activity {
             return false;
         }
         if (postMessageBubble(new BubbleMessage("main-console", "Main Console", "Orbis",
-                "Test message from Orbis", true))) return true;
+                "Test message from Orbis", true, false))) return true;
         Toast.makeText(this, "Check the server connection and Android bubble settings.", Toast.LENGTH_LONG).show();
         requestBubbleAccess();
         return false;

@@ -45,6 +45,7 @@ public final class MessageBubblesTest {
         for (int i = 0; i <= BubbleMessage.MAX_MESSAGES; i++) {
             history.add(key, BubbleMessage.parse(PAYLOAD.replace("Hi", "Reply " + i)));
         }
+        history.add(key, BubbleMessage.parse(PAYLOAD.replace("true}", "true,\"manual\":true}")));
         BubbleMessage[] recent = history.recent(key);
         expect(recent.length == BubbleMessage.MAX_MESSAGES && "Reply 1".equals(recent[0].text));
         expect(("Reply " + BubbleMessage.MAX_MESSAGES).equals(recent[recent.length - 1].text));
