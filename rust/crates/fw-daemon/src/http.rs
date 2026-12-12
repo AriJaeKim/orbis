@@ -3032,7 +3032,8 @@ struct CreateDelegateBody {
     #[serde(default)]
     repo_path: Option<String>,
     /// Omitted requests use the supervised default, subject to the stored parent ceiling.
-    permission_mode: Option<crate::runner::PermissionMode>,
+    #[serde(default)]
+    permission_mode: crate::runner::PermissionMode,
     #[serde(default)]
     target_node: Option<String>,
     #[serde(default)]
@@ -4006,19 +4007,13 @@ fn place_delegate(
         };
         let policy = auto_policy.ok_or_else(|| error(503, "auto_policy_unavailable"))?;
         let flags = policy.frozen_security_flags();
-        input.permission_mode = Some(
-            input
-                .permission_mode
-                .unwrap_or_default()
-                .min(flags.max_runtime_mode()),
-        );
+        input.permission_mode = input.permission_mode.min(flags.max_runtime_mode());
         if flags.enforce_grants() {
             // Resolve the parent through its persisted grant before admitting its
             // identity to the breaker. The runner rechecks before dispatch.
-            input.permission_mode = Some(
-                svc.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode)
-                    .map_err(map_service_error)?,
-            );
+            input.permission_mode = svc
+                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode))
+                .map_err(map_service_error)?;
         }
         let route_policy = policy
             .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, || {
@@ -4107,8 +4102,8 @@ fn place_delegate(
                 };
                 crate::runner::validate_delegate_fields(&provider, &model, &input.prompt)
                     .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode) {
-                    Ok(mode) => input.permission_mode = Some(mode),
+                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode)) {
+                    Ok(mode) => input.permission_mode = mode,
                     Err(err) => return Err(map_service_error(err)),
                 }
                 let id = match input.id.take() {
@@ -4145,7 +4140,7 @@ fn place_delegate(
             model,
             prompt: input.prompt,
             worktree: input.worktree,
-            permission_mode: input.permission_mode,
+            permission_mode: Some(input.permission_mode),
             parent_permission_ceiling: None,
         },
         isolation,
@@ -10304,6 +10299,49 @@ mod tests {
     }
 
     #[test]
+    fn delegate_permission_mode_is_strict_and_capped_before_spawn() {
+        let (root, svc, stub) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let dispatch = |mode: Option<Value>| {
+            let mut input = json!({
+                "parent_thread_id": "main-console", "provider": "codex",
+                "model": "gpt-5.3-codex", "prompt": "Edit the workspace"
+            });
+            if let Some(mode) = mode {
+                input["permission_mode"] = mode;
+            }
+            send_session(Some(&svc), &post("/v1/delegates", &hdr, input.to_string().as_bytes()))
+        };
+        for invalid in [json!("unknown"), json!("AUTO"), json!(" auto"), json!(null), json!(true)] {
+            let response = dispatch(Some(invalid));
+            assert_eq!(response.status, 400);
+            assert_eq!(code(&response), "invalid_request");
+        }
+        assert!(stub.recorded_runs().is_empty());
+        std::fs::write(
+            root.join("sessions/permission-ceilings/main-console.json"),
+            json!({
+                "schema_version": crate::threads::STORE_SCHEMA_VERSION,
+                "permission_ceiling": "auto_accept_edits"
+            }).to_string(),
+        ).unwrap();
+        for (requested, effective, sandbox) in [
+            (None, "supervised", "read-only"),
+            (Some(json!("auto_accept_edits")), "auto_accept_edits", "workspace-write"),
+            (Some(json!("full_access")), "auto_accept_edits", "workspace-write"),
+        ] {
+            let response = dispatch(requested);
+            assert_eq!(response.status, 201, "{}", body(&response));
+            let plan = stub.recorded_plans().pop().unwrap();
+            assert_eq!(plan.env["FW_PERMISSION_MODE"], effective);
+            assert!(plan.args.windows(2).any(|pair| pair == ["--sandbox", sandbox]));
+            assert!(!plan.args.iter().any(|arg| arg.contains("bypass")));
+            stub.finish_success(body(&response)["delegate"]["id"].as_str().unwrap(), "done").unwrap();
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn thread_and_delegate_http_round_trip_with_wakeups_and_cancel() {
         let (root, svc, stub) = session_harness();
         let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -15290,7 +15328,7 @@ mod tests {
     #[test]
     fn wake_router_loopback_accepts_poll_and_serves_persisted_event() {
         let dir = crate::storage::tests::temp_root("fw-wake-http");
-        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 · READY — fixture\n\n@review\n").unwrap();
+        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 Â· READY â€” fixture\n\n@review\n").unwrap();
         let config = crate::wake_router::WakeConfig::from_config(&json!({"daemon_wake_router": {
             "enabled": true, "channels": {"team": "channel.md"}, "subscribers": {"review": {}}
         }}), &dir).unwrap();
