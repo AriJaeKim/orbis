@@ -20228,6 +20228,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <div class="orch-subagent-strip" id="orchSubagentStrip" aria-label="Live and recent subagents"></div>
       </div>
       <button class="orch-button orch-new" id="orchNew" type="button" hidden>↓ New</button>
+      <button class="fw-scroll-bottom-btn" id="fwSubsScrollTopBtn" type="button" aria-label="Scroll to top of Subs" title="Scroll to top of Subs" hidden>&uarr;</button>
       <button class="fw-scroll-bottom-btn" id="fwScrollBottomBtn" type="button" aria-label="Scroll to bottom" title="Scroll to bottom" hidden>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
       </button>
@@ -56034,10 +56035,16 @@ function subThreadToggle(items, content, key) {
   const summary = document.createElement("span");
   summary.textContent = "Sub-Threads · " + counts.in_progress + " in progress · " + counts.waiting + " to do"
     + (counts.unknown ? " · " + counts.unknown + " unknown" : "") + " · " + items.length + " total";
+  button.appendChild(summary);
+  bindSubThreadToggle(button, content, key);
+  return button;
+}
+
+function bindSubThreadToggle(button, content, key) {
   const arrow = document.createElement("span");
   arrow.className = "fw-subagents-chevron";
   arrow.setAttribute("aria-hidden", "true");
-  button.append(summary, arrow);
+  button.appendChild(arrow);
   function update(collapsed) {
     button.setAttribute("aria-expanded", String(!collapsed));
     content.hidden = collapsed;
@@ -56050,8 +56057,33 @@ function subThreadToggle(items, content, key) {
   button.addEventListener("click", () => {
     update(!content.hidden);
     try { localStorage.setItem(key, content.hidden ? "1" : "0"); } catch (_) {}
+    window.__fwSyncScrollBottomBtn?.();
   });
-  return button;
+}
+
+const SUBS_COLLAPSED_KEY_PREFIX = "fw_subthreads_category_collapsed_v1_";
+const SUBS_PREVIEW_CHARS = 280;
+
+function delegatePreview(value, skipTelemetry = false) {
+  const text = String(value || "").trim();
+  if (text.startsWith("{")) {
+    try {
+      const data = JSON.parse(text);
+      if (typeof data.result === "string" && data.result.trim()) return data.result.trim();
+      if (skipTelemetry && ("duration_api_ms" in data || "stop_reason" in data)) return "";
+    } catch (_) {
+      if (skipTelemetry && /^\{\s*"(duration_api_ms|stop_reason)"\s*:/.test(text)) return "";
+    }
+  }
+  return text;
+}
+
+function subsCardPreview(item) {
+  for (const value of [item.summary, item.result, item.output, item.text, item.snippet, item.error, item.prompt, item.task]) {
+    const preview = delegatePreview(value, true);
+    if (preview) return preview.slice(0, SUBS_PREVIEW_CHARS);
+  }
+  return "(open thread for full conversation)";
 }
 </script>
 <script id="fwThreadInspectorScript">
@@ -69503,6 +69535,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (!targetStream) return;
       const previous = targetStream.firstElementChild;
       const restoreFocus = previous && previous === document.activeElement;
+      const focusedGroup = targetStream.querySelector(".fw-subs-section-head:focus")?.parentElement.dataset.subsGroup;
       const subsList = collectSubagentEntries();
       if (!subsList.length) {
         targetStream.textContent = delegatesLoadedOnce || window.__fwOrchSubagents?.loaded
@@ -69517,7 +69550,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         targetTid: String(s.thread_id || s.id || s.delegate_id || s.subagent_id || ""),
         title: String(s.title || s.role || s.name || s.id || "Subagent"),
         meta: [s.provider, s.model, s.reasoning_effort || s.effort].filter(Boolean).join(" · ") || "Subagent",
-        preview: String(s.summary || s.snippet || s.prompt || s.task || "(open thread for full conversation)").slice(0, 280)
+        preview: subsCardPreview(s)
       }));
       const snapshot = JSON.stringify(rows);
       if (subsSnapshots.get(previous) === snapshot) return;
@@ -69541,9 +69574,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         secEl.className = "fw-subs-section";
         secEl.setAttribute("data-subs-group", sec.key);
 
-        const headEl = document.createElement("div");
+        const headEl = document.createElement("button");
+        headEl.type = "button";
         headEl.className = "fw-subs-section-head";
-        const titleWrap = document.createElement("div");
+        const titleWrap = document.createElement("span");
         titleWrap.className = "fw-subs-section-title";
         const ledEl = document.createElement("span");
         ledEl.className = "led " + sec.led;
@@ -69559,6 +69593,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
         const listWrap = document.createElement("div");
         listWrap.className = "fw-subs-section-list";
+        bindSubThreadToggle(headEl, listWrap, SUBS_COLLAPSED_KEY_PREFIX + sec.key);
         if (!entries.length) {
           const emptyNote = document.createElement("div");
           emptyNote.className = "live-empty-note";
@@ -69615,6 +69650,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         }
         secEl.appendChild(listWrap);
         content.appendChild(secEl);
+        if (focusedGroup === sec.key) headEl.focus({ preventScroll: true });
       });
       if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
     }
@@ -69860,13 +69896,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const did = String(d.id || d.task_id || d.thread_id || "");
       if (!did || seen.has("del:" + did)) return;
       seen.add("del:" + did);
-      let txt = String(d.summary || d.result || d.text || d.error || "").trim();
-      if (txt.startsWith("{")) {
-        try {
-          const { result } = JSON.parse(txt);
-          if (typeof result === "string" && result.trim()) txt = result.trim();
-        } catch (_) { /* Keep the original preview for incomplete JSON. */ }
-      }
+      const txt = delegatePreview(d.summary || d.result || d.text || d.error);
       if (!txt) return;
       out.push({
         id: did,
@@ -91709,7 +91739,14 @@ html body #fwRightDrawerEdgeHandle .fw-drawer-edge-pill {
   gap: 8px;
   margin-bottom: 10px;
 }
+.fw-subs-section-list[hidden] { display: none !important; }
 .fw-subs-section-head {
+  width: 100%;
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -91718,6 +91755,7 @@ html body #fwRightDrawerEdgeHandle .fw-drawer-edge-pill {
   border-bottom: 1px solid var(--u-line);
 }
 .fw-subs-section-title {
+  margin-right: auto;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -91914,17 +91952,18 @@ html body #fwChatsSbFooter a {
   }
 }
 
-/* (9) Auto scroll-to-bottom floating circular down-arrow button above composer */
-html body #fwScrollBottomBtn.fw-scroll-bottom-btn {
+/* Stream navigation above the composer */
+html body :is(#fwScrollBottomBtn, #fwSubsScrollTopBtn).fw-scroll-bottom-btn {
+  --stream-tap-size: 44px;
   position: absolute !important;
   left: 50% !important;
   transform: translateX(-50%) !important;
   bottom: 12px !important;
   z-index: 20 !important;
-  width: 38px !important;
-  min-width: 38px !important;
-  height: 38px !important;
-  min-height: 38px !important;
+  width: var(--stream-tap-size) !important;
+  min-width: var(--stream-tap-size) !important;
+  height: var(--stream-tap-size) !important;
+  min-height: var(--stream-tap-size) !important;
   padding: 0 !important;
   border-radius: 999px !important;
   border: 1px solid var(--u-line-strong) !important;
@@ -91937,23 +91976,19 @@ html body #fwScrollBottomBtn.fw-scroll-bottom-btn {
   cursor: pointer !important;
   transition: transform 140ms ease, background 140ms ease, border-color 140ms ease, color 140ms ease !important;
 }
-html body #fwScrollBottomBtn.fw-scroll-bottom-btn:hover {
+html body :is(#fwScrollBottomBtn, #fwSubsScrollTopBtn).fw-scroll-bottom-btn:hover {
   background: var(--u-thumb) !important;
   border-color: var(--u-accent) !important;
   color: var(--u-accent) !important;
   transform: translateX(-50%) translateY(-1px) !important;
 }
-html body #fwScrollBottomBtn.fw-scroll-bottom-btn[hidden] {
+html body :is(#fwScrollBottomBtn, #fwSubsScrollTopBtn).fw-scroll-bottom-btn[hidden] {
   display: none !important;
 }
-@media (max-width: 1023px) {
-  html body #fwScrollBottomBtn.fw-scroll-bottom-btn {
-    width: 40px !important;
-    min-width: 40px !important;
-    height: 40px !important;
-    min-height: 40px !important;
-    bottom: 10px !important;
-  }
+html body #fwSubsScrollTopBtn.fw-scroll-bottom-btn {
+  --stream-button-gap: 8px;
+  left: calc(50% - var(--stream-tap-size) - var(--stream-button-gap)) !important;
+  font-size: 22px;
 }
 </style>
 <script id="fwPolishBatch10Items20261210Script">
@@ -91966,13 +92001,16 @@ html body #fwScrollBottomBtn.fw-scroll-bottom-btn[hidden] {
     return orchStream || document.getElementById("chatsMessageStream");
   }
 
+  const SUBS_TOP_THRESHOLD_PX = 48;
+  const BOTTOM_THRESHOLD_PX = 48;
   function syncScrollBottomBtn() {
     const btn = document.getElementById("fwScrollBottomBtn");
     const stream = getActiveStream();
     if (!btn || !stream) return;
     const dist = stream.scrollHeight - stream.clientHeight - stream.scrollTop;
-    const canScroll = stream.scrollHeight > stream.clientHeight + 24;
-    btn.hidden = !(canScroll && dist > 48);
+    btn.hidden = dist <= BOTTOM_THRESHOLD_PX;
+    const top = document.getElementById("fwSubsScrollTopBtn");
+    top.hidden = window.__fwActiveChatThreadId !== "subs-console" || stream.scrollTop <= SUBS_TOP_THRESHOLD_PX;
   }
   window.__fwSyncScrollBottomBtn = syncScrollBottomBtn;
 
@@ -91982,6 +92020,12 @@ html body #fwScrollBottomBtn.fw-scroll-bottom-btn[hidden] {
     const chatStream = document.getElementById("chatsMessageStream");
     if (!btn) return;
 
+    document.getElementById("fwSubsScrollTopBtn").addEventListener("click", () => {
+      const stream = getActiveStream();
+      if (!stream || window.__fwActiveChatThreadId !== "subs-console") return;
+      try { stream.scrollTo({ top: 0, behavior: "smooth" }); }
+      catch (_) { stream.scrollTop = 0; }
+    });
     [orchStream, chatStream].forEach((el) => {
       if (!el) return;
       el.addEventListener("scroll", syncScrollBottomBtn, { passive: true });

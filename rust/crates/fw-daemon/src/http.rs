@@ -211,7 +211,6 @@ const HEALTH_OVERFLOW_READ_DEADLINE: Duration = Duration::from_millis(100);
 pub const MAX_HEADERS: usize = 64;
 /// Nesting beyond this depth is replaced by `null` when a snapshot is served.
 pub const MAX_SNAPSHOT_DEPTH: usize = 32;
-const MIN_API_GZIP_BYTES: usize = 1024;
 /// Hex characters of SHA-256 kept in an entity tag (128 bits).
 const ETAG_HEX_LEN: usize = 32;
 /// Per-connection read and write deadline.
@@ -1907,7 +1906,7 @@ pub(crate) fn json_response(status: u16, value: &Value) -> Response {
 }
 
 fn encode_api_json(head: &Head<'_>, response: &mut Response) {
-    use crate::web_host_routes::{accepts_gzip, gzip_compress};
+    use crate::web_host_routes::negotiate;
 
     if response.header("Content-Type") != Some("application/json")
         || response.header("Content-Encoding").is_some()
@@ -1918,14 +1917,13 @@ fn encode_api_json(head: &Head<'_>, response: &mut Response) {
     response.headers.push(("Vary", "Accept-Encoding".into()));
     if head.method != "HEAD"
         && !matches!(response.status, 204 | 304)
-        && response.body.len() >= MIN_API_GZIP_BYTES
-        && accepts_gzip(head.accept_encoding.as_deref())
-        && let Ok(encoded) = gzip_compress(&response.body)
+        && let Some(coding) = negotiate(head.accept_encoding.as_deref(), response.body.len())
+        && let Ok(encoded) = coding.compress(&response.body)
     {
         response.body = encoded;
         response.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Length"));
         response.headers.push(("Content-Length", response.body.len().to_string()));
-        response.headers.push(("Content-Encoding", "gzip".into()));
+        response.headers.push(("Content-Encoding", coding.name().into()));
     }
 }
 
@@ -8198,15 +8196,53 @@ mod tests {
     }
 
     #[test]
+    fn api_zstd_revalidates_only_matching_wire_bytes() {
+        use crate::web_host_routes::MIN_COMPRESS_BYTES;
+        let status = json!({"data": "x".repeat(MIN_COMPRESS_BYTES * 2)});
+        let providers = providers();
+        let snapshot = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let request = |encoding: &str, validator: &str| {
+            let extra = format!(
+                "Accept-Encoding: gzip\r\nAccept-Encoding: {encoding}\r\nIf-None-Match: {validator}\r\n"
+            );
+            route(&get("/v1/status", &extra), &snapshot)
+        };
+        let plain = route(&get("/v1/status", ""), &snapshot);
+        let gzip = request("zstd;q=0", plain.header("ETag").unwrap());
+        assert_eq!(gzip.header("Content-Encoding"), Some("gzip"));
+        let z = request("zstd", gzip.header("ETag").unwrap());
+        assert_eq!(z.status, 200);
+        assert_eq!(z.header("Content-Encoding"), Some("zstd"));
+        assert_eq!(z.header("Vary"), Some("Accept-Encoding"));
+        assert_eq!(
+            z.header("Content-Length").unwrap(),
+            z.body.len().to_string()
+        );
+        let decoded = zstd::bulk::decompress(&z.body, plain.body.len()).unwrap();
+        assert_eq!(decoded, plain.body);
+        let tag = z.header("ETag").unwrap();
+        assert_eq!(tag, etag(&z.body));
+        let hit = request("zstd", tag);
+        assert_eq!(hit.status, 304);
+        assert_eq!(hit.header("Vary"), Some("Accept-Encoding"));
+        assert!(hit.body.is_empty());
+    }
+
+    #[test]
     fn api_gzip_negotiates_at_threshold_and_round_trips() {
+        use crate::web_host_routes::MIN_COMPRESS_BYTES;
         use std::io::Read;
         for (method, status, encoding, size, compressed) in [
-            ("GET", 200, "gzip", MIN_API_GZIP_BYTES, true),
-            ("GET", 200, "gzip;q=0", MIN_API_GZIP_BYTES, false),
-            ("GET", 200, "gzip", MIN_API_GZIP_BYTES - 1, false),
-            ("HEAD", 200, "gzip", MIN_API_GZIP_BYTES, false),
-            ("GET", 204, "gzip", MIN_API_GZIP_BYTES, false),
-            ("GET", 304, "gzip", MIN_API_GZIP_BYTES, false),
+            ("GET", 200, "gzip", MIN_COMPRESS_BYTES, true),
+            ("GET", 200, "gzip;q=0", MIN_COMPRESS_BYTES, false),
+            ("GET", 200, "gzip", MIN_COMPRESS_BYTES - 1, false),
+            ("GET", 200, "zstd", MIN_COMPRESS_BYTES - 1, false),
+            ("HEAD", 200, "gzip", MIN_COMPRESS_BYTES, false),
+            ("GET", 204, "gzip", MIN_COMPRESS_BYTES, false),
+            ("GET", 304, "gzip", MIN_COMPRESS_BYTES, false),
         ] {
             let raw = format!("{method} /v1/status HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {encoding}\r\n\r\n");
             let head = parse_head(raw.as_bytes()).unwrap();
