@@ -577,6 +577,7 @@ impl Fixture {
                 .unwrap()
                 .join(format!(".sync-test-{}", storage::nonce().unwrap())),
         );
+        fs::create_dir(&fixture.0).unwrap();
         fixture
     }
 }
@@ -660,7 +661,6 @@ mod tests {
     fn incremental_sync_preserves_unchanged_rows_and_prunes_fts() {
         let fixture = Fixture::new();
         let root = &fixture.0;
-        fs::create_dir(root).unwrap();
         let state = storage::tests::temp_root("sync-index");
         let store = RagPolicyStore::new(&state);
         let path = state.join("symbols.sqlite3");
