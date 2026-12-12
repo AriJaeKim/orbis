@@ -99,8 +99,8 @@ for (const width of [390, 1280]) {
           expect(requests[0].url).toBe("/v1/threads");
           requests[0].resolve({ thread: { id: "new" } });
         }
-        await vi.waitFor(() => expect(requests.at(-1)?.url).toBe("/api/prompt"));
-        const first = requests.at(-1)!;
+        await vi.waitFor(() => expect(requests[requests.length - 1]?.url).toBe("/api/prompt"));
+        const first = requests[requests.length - 1];
         expect(first.body.thread_id).toBe(overview ? "new" : "existing");
         expect(first.body.prompt).toBe("hello");
         if (retry) {
@@ -108,10 +108,10 @@ for (const width of [390, 1280]) {
           await vi.waitFor(() => expect(row.textContent).toContain("Send failed"));
           row.querySelector<HTMLButtonElement>(".orch-send-state button")!.click();
           expect(row.textContent).toContain("Working");
-          await vi.waitFor(() => expect(requests.at(-1)).not.toBe(first));
-          expect(requests.at(-1)?.body.prompt_id).toBe(first.body.prompt_id);
+          await vi.waitFor(() => expect(requests[requests.length - 1]).not.toBe(first));
+          expect(requests[requests.length - 1]?.body.prompt_id).toBe(first.body.prompt_id);
         }
-        requests.at(-1)!.resolve({ ok: true, reply: "done", message_id: "reply" });
+        requests[requests.length - 1].resolve({ ok: true, reply: "done", message_id: "reply" });
         await vi.waitFor(() => expect(row.textContent).toContain("Sent"));
         expect(stream.querySelectorAll('[data-kind="user"]')).toHaveLength(1);
         expect(stream.querySelector('[data-kind="user"]')).toBe(row);
