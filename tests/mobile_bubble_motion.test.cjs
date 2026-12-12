@@ -3,36 +3,58 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-const source = html.slice(html.indexOf("  const PINCH_MS ="), html.indexOf("  // Smooth pointer-driven dragging"));
+const start = html.indexOf("  const ORB_POS_KEY =");
+const source = html.slice(start, html.indexOf("})();", start));
 const pill = { left: 12, top: 330, width: 400, height: 130 };
 
 function fixture(bubble, reduced = false) {
   const classes = new Set();
   const animations = [];
-  let expanded = "false", resize, reads = 0;
+  let expanded = "false", reads = 0, scale = 1, drawerChanged;
+  const timers = new Map(), body = new Set(), styles = {};
+  const element = { addEventListener() {}, setAttribute() {}, querySelector() {} };
+  const sidebar = { classList: new Set(["is-open"]) };
+  sidebar.classList.contains = name => sidebar.classList.has(name);
   function animate(frames, timing) {
     const animation = { frames, timing, reverse() { this.reversed = true; }, cancel() { this.cancelled = true; } };
     animations.push(animation);
     return animation;
   }
-  const orb = { animate, setAttribute(_, value) { expanded = value; }, getAttribute() { return expanded; } };
+  const orb = { ...element, animate, setAttribute(_, value) { expanded = value; }, getAttribute() { return expanded; } };
   const nav = {
+    ...element, addEventListener(name, handler) { this[name] = handler; }, querySelector: () => element,
+    style: { setProperty(key, value) { styles[key] = parseFloat(value); } },
     animate, children: [orb, { animate }],
     classList: {
       add(...names) { names.forEach(name => classes.add(name)); },
+      contains: name => classes.has(name),
       remove(name) { classes.delete(name); },
       toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
     },
     getBoundingClientRect() { reads++; return classes.has("is-pill-open") ? pill : bubble; },
   };
   const win = {
-    innerWidth: 424, CSS: { supports: () => true }, matchMedia: () => ({ matches: reduced }),
-    addEventListener(_, handler) { resize = handler; },
+    innerWidth: 424, innerHeight: 800, CSS: { supports: () => true }, matchMedia: () => ({ matches: reduced }),
+    addEventListener(name, handler) { this[name] = handler; },
   };
-  const doc = { body: { classList: { toggle() {} } }, getElementById: () => ({ textContent: "Auto" }) };
-  const set = new Function("window", "document", "nav", "orbBtn", "mode", source + "\nreturn setPillOpen;")(
-    win, doc, nav, orb, { setAttribute() {} });
-  return { nav, classes, animations, set, resize, reads: () => reads };
+  const doc = {
+    body: { classList: { toggle() {}, add: name => body.add(name), remove: name => body.delete(name) } },
+    getElementById: id => id === "fwChatsSidebar" ? sidebar : id === "orchCompose" ? null : element,
+    addEventListener: win.addEventListener,
+  };
+  const env = {
+    window: win, document: doc, nav, orbBtn: orb, closeBtn: element,
+    getComputedStyle: () => ({ getPropertyValue: key => key === "--fw-menu-scale" ? String(scale) : "" }),
+    localStorage: { getItem: () => null, setItem() {} },
+    MutationObserver: class { constructor(fn) { drawerChanged = fn; } observe() {} },
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  };
+  const api = new Function(...Object.keys(env), source + "\nreturn { set: setPillOpen, clampOrbPos, loadSavedOrbPos };")(
+    ...Object.values(env));
+  return { ...api, nav, classes, animations, resize: win.resize, reads: () => reads,
+    win, doc, body, timers, styles, sidebar, drawerChanged, storage: env.localStorage,
+    zoom(value) { scale = value; } };
 }
 
 test("pinches in place, then lands on the current dragged orb even after menu zoom", () => {
@@ -86,4 +108,68 @@ test("reduced motion switches immediately without measuring or animating", () =>
   assert.equal(f.classes.size, 0);
   assert.equal(f.reads(), 0);
   assert.equal(f.animations.length, 0);
+});
+
+test("zoomed saved positions stay visible through viewport changes and dragging", () => {
+  const f = fixture({ left: 100, top: 200, width: 62.5, height: 62.5 });
+  const scale = 1.25;
+  f.zoom(scale);
+  const { x, y } = f.clampOrbPos(999, 999);
+  assert.ok((x + 50) * scale <= f.win.innerWidth);
+  assert.ok((y + 50) * scale <= f.win.innerHeight);
+  f.storage.getItem = () => '{"rx":1,"ry":1}';
+  f.loadSavedOrbPos();
+  for (const event of ["fw-ui-scale-change", "orientationchange", "pageshow", "resize"]) {
+    f.win.innerWidth -= 20;
+    f.win.innerHeight -= 30;
+    f.win[event]();
+    assert.ok((f.styles["--fw-orb-x"] + 50) * scale <= f.win.innerWidth);
+    assert.ok((f.styles["--fw-orb-y"] + 50) * scale <= f.win.innerHeight);
+  }
+  f.nav.pointerdown({ clientX: 110, clientY: 210 });
+  f.win.pointermove({ clientX: 135, clientY: 235, preventDefault() {} });
+  f.win.pointerup({});
+  f.win.pageshow();
+  assert.equal(f.styles["--fw-orb-x"], 100);
+  assert.equal(f.styles["--fw-orb-y"], 180);
+  f.zoom(0);
+  assert.deepEqual(f.clampOrbPos(999, 999), { x: f.win.innerWidth - 60, y: f.win.innerHeight - 60 });
+});
+
+test("a dropped finish callback cannot leave the closing orb hidden or inert", () => {
+  for (const event of ["watchdog", "visibilitychange", "pageshow", "fw-tab-change", "drawer"]) {
+    const f = fixture({ left: 320, top: 500, width: 50, height: 50 });
+    f.set(true);
+    f.set(false);
+    assert.equal(f.nav.inert, true);
+    assert.deepEqual([...f.timers.values()], [610]);
+    if (event === "watchdog") [...f.timers.keys()][0]();
+    else if (event === "visibilitychange") {
+      f.doc.hidden = true;
+      f.doc.visibilitychange();
+    } else {
+      f.classes.add("is-scroll-hidden");
+      if (event === "drawer") {
+        f.sidebar.classList.delete("is-open");
+        f.drawerChanged();
+      } else f.win[event]();
+    }
+    assert.equal(f.nav.inert, false, event);
+    assert.ok(f.animations.every(a => a.cancelled), event);
+    assert.equal(f.classes.size, 0, event);
+    assert.equal(f.timers.size, 0, event);
+  }
+});
+
+test("missing focusout recovers without revealing the orb over an active draft", () => {
+  const f = fixture(null, true);
+  for (const event of [f.doc.visibilitychange, f.win["fw-tab-change"], f.resize, f.doc.pointerdown]) {
+    f.doc.activeElement = { id: "orchDraft" };
+    f.doc.focusin({ target: f.doc.activeElement });
+    f.resize();
+    assert.ok(f.body.has("fw-composer-focused"));
+    f.doc.activeElement = null;
+    event({ target: { closest: () => null } });
+    assert.ok(!f.body.has("fw-composer-focused"));
+  }
 });
