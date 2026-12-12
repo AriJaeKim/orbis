@@ -76,7 +76,7 @@ test("composer settings expose exactly the allow-listed modes and the prompt bod
     assert.match(menu, /Don't Ask/);
     assert.match(menu, /Bypass Permissions/);
   }
-  assert.match(html, /Claude Permission Mode/);
+  assert.match(html, /<span class="fw-perm-label">Permission Mode<\/span>/);
   assert.match(html, /\.\.\.promptPayload,\s*\.\.\.\(window\.fwClaudePermissionMode \? window\.fwClaudePermissionMode\.promptFields\(\{\s*provider: promptPayload\.provider,\s*adHoc: promptPayload\.ad_hoc === true,\s*backlog: promptPayload\.save_to_backlog === true/);
 });
 
