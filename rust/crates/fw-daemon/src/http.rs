@@ -154,7 +154,7 @@ use std::{
     borrow::Cow,
     fmt,
     io::{self, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -2466,6 +2466,7 @@ fn loopback_host(host: &str) -> bool {
 }
 
 pub(crate) struct Head<'a> {
+    pub(crate) tls_group: &'static str,
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
@@ -2608,6 +2609,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         None => (target, None),
     };
     Ok(Head {
+        tls_group: "unknown",
         method,
         path,
         query,
@@ -6367,6 +6369,9 @@ fn respond_preflighted(
         return crate::sse::sse_handshake_response();
     }
     let (mut value, cache) = representation(res, snap, environment, now);
+    if res == Resource::Status {
+        value["tls_group"] = json!(head.tls_group);
+    }
     if res == Resource::Status
         && let Some(slots) = web_host
             .and_then(|cfg| cfg.prompt_executor.as_deref())
@@ -6439,7 +6444,7 @@ fn respond_license(
 /// with an absolute deadline. Uses `peek` + exact `read_exact` so zero body bytes are
 /// consumed from the socket before [`preflight_head`] has verified route, Bearer
 /// authentication, HTTP method, and route-specific body cap.
-fn read_request_head(stream: &mut TcpStream, until: Instant) -> io::Result<Vec<u8>> {
+fn read_request_head(stream: &mut crate::tls::HttpStream, until: Instant) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0; READ_CHUNK];
     let mut window = Vec::with_capacity(READ_CHUNK + HEAD_END.len() - 1);
@@ -6476,7 +6481,7 @@ fn read_request_head(stream: &mut TcpStream, until: Instant) -> io::Result<Vec<u
 
 /// Read the remaining `POST` body bytes up to `body_start + content_len` within `until`.
 fn read_request_body(
-    stream: &mut TcpStream,
+    stream: &mut crate::tls::HttpStream,
     buf: &mut Vec<u8>,
     body_start: usize,
     content_len: usize,
@@ -6509,6 +6514,7 @@ fn read_request_body(
 /// Listener bound to IPv4 loopback. There is no way to choose another address.
 pub struct LoopbackServer {
     listener: TcpListener,
+    pub(crate) tls: Option<crate::tls::Listener>,
     token: Option<BearerToken>,
     environment: RuntimeEnvironment,
     events: crate::sse::EventBus,
@@ -6616,6 +6622,7 @@ impl LoopbackServer {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            tls: None,
             token,
             environment: RuntimeEnvironment::Production,
             events,
@@ -7014,7 +7021,23 @@ impl LoopbackServer {
         worktrees: Option<&WorktreeService>,
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) -> io::Result<bool> {
-        let (mut stream, peer) = match self.listener.accept() {
+        let plain = self.serve_listener(snap, sessions, worktrees, verifier.clone(), None)?;
+        if let Some(tls) = &self.tls {
+            return Ok(self.serve_listener(snap, sessions, worktrees, verifier, Some(tls))? || plain);
+        }
+        Ok(plain)
+    }
+
+    fn serve_listener(
+        &self,
+        snap: &Snapshot,
+        sessions: Option<&SessionService>,
+        worktrees: Option<&WorktreeService>,
+        verifier: Option<Arc<dyn VerifyBackend>>,
+        tls: Option<&crate::tls::Listener>,
+    ) -> io::Result<bool> {
+        let listener = tls.map_or(&self.listener, |t| &t.socket);
+        let (stream, peer) = match listener.accept() {
             Ok(pair) => pair,
             Err(e)
                 if matches!(
@@ -7037,6 +7060,17 @@ impl LoopbackServer {
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(true);
         }
+        let mut stream = if let Some(tls) = tls {
+            let Some(state) = self.toggles.as_ref().and_then(|s| s.load().ok()) else {
+                return Ok(true);
+            };
+            let Ok(stream) = tls.handshake(stream, state.pq_tls, IO_DEADLINE) else {
+                return Ok(true);
+            };
+            stream
+        } else {
+            stream.into()
+        };
         let Some(conn_slot) =
             try_acquire_slot(&self.active_connections, self.max_active_connections)
         else {
@@ -7251,9 +7285,10 @@ impl LoopbackServer {
             }
         }
 
-        if let Ok(head) = parse_head(&raw)
+        if let Ok(mut head) = parse_head(&raw)
             && let Some(res) = resource(head.path)
         {
+            head.tls_group = stream.group;
             if let Resource::LocalLlm(action) = res {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -7688,7 +7723,7 @@ impl LoopbackServer {
 
     fn serve_peer_dispatch(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut crate::tls::HttpStream,
         conn_slot: ActiveSlotGuard,
         endpoint: crate::workload_balancer::PeerEndpoint,
         id: String,
@@ -7709,6 +7744,10 @@ impl LoopbackServer {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
             return;
         };
+        let Some(store) = self.toggles.clone() else {
+            write_response(stream, error(503, "tls_policy_unavailable"));
+            return;
+        };
         let node = endpoint.name.clone();
         if let Err(response) = balancer.check_remote_claim(&id, Some(&node), Utc::now()) {
             write_response(stream, response);
@@ -7720,7 +7759,7 @@ impl LoopbackServer {
             .spawn(move || {
                 let _conn_slot = conn_slot;
                 let _slot = slot;
-                let response = crate::tailnet_dispatch::dispatch(&endpoint, &id, &input);
+                let response = crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input);
                 if (200..300).contains(&response.status)
                     && let Some(live) = live
                 {
@@ -7739,7 +7778,7 @@ impl LoopbackServer {
     /// that owns the connection so a slow target cannot stall the daemon API.
     fn serve_harness(
         &self,
-        mut stream: TcpStream,
+        mut stream: crate::tls::HttpStream,
         head: &Head<'_>,
         sessions: Option<&SessionService>,
         conn_slot: ActiveSlotGuard,
@@ -7776,7 +7815,7 @@ impl LoopbackServer {
 /// Send a response selected from the request head before body bytes are read. Discard
 /// only already available bytes (bounded by the global body cap) to avoid a reset that
 /// could hide the response from clients that sent a body with the headers.
-fn reject_from_head(stream: &mut TcpStream, response: &Response) {
+fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
         || stream.write_all(&response.to_bytes()).is_err()
     {
@@ -7799,7 +7838,7 @@ fn reject_from_head(stream: &mut TcpStream, response: &Response) {
     }
 }
 
-fn write_response(stream: &mut TcpStream, response: Response) {
+fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
     if stream
         .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
         .is_ok()
@@ -7819,6 +7858,7 @@ impl Drop for LoopbackServer {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpStream;
     use super::*;
 
     #[test]
@@ -12605,7 +12645,8 @@ mod tests {
         combined.extend_from_slice(payload);
 
         let mut client = TcpStream::connect(addr).unwrap();
-        let (mut server_stream, _) = listener.accept().unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let mut server_stream = crate::tls::HttpStream::from(server_stream);
         client.write_all(&combined).unwrap();
         client.flush().unwrap();
 
@@ -12627,7 +12668,8 @@ mod tests {
         split_combined.extend_from_slice(split_body);
 
         let mut client2 = TcpStream::connect(addr).unwrap();
-        let (mut server_stream2, _) = listener.accept().unwrap();
+        let (server_stream2, _) = listener.accept().unwrap();
+        let mut server_stream2 = crate::tls::HttpStream::from(server_stream2);
         client2.write_all(&split_combined).unwrap();
         client2.flush().unwrap();
 

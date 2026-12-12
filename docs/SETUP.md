@@ -48,6 +48,36 @@ For command-line installs, add `export PATH="$HOME/.fleet-watch/bin:$PATH"` to `
 
 Use `fw-daemon --install-service` only when persistent startup is wanted. For a supervised container or a local terminal, run `fw-daemon --run` in the foreground.
 
+## Native HTTPS and peer key exchange
+
+With daemon_http enabled, set ORBIS_TLS_PORT to a separate unused port and set
+ORBIS_TLS_CERT and ORBIS_TLS_KEY to the PEM chain (leaf first) and matching unencrypted
+private key file. Restrict key access to the daemon account. Restart the daemon and
+open https://localhost:PORT with a trusted certificate valid for localhost. The optional
+listener binds IPv4 loopback only. Invalid TLS configuration fails startup. Remove all
+three variables and restart to disable it. The existing loopback HTTP endpoint remains
+available for local clients.
+
+In Settings under Network security, choose the policy for new native TLS 1.3 handshakes
+and outbound peer probes and dispatches. The authenticated /api/toggles endpoint accepts
+a JSON POST with a pq_tls field.
+
+- hybrid_preferred (default) prefers X25519MLKEM768 and permits X25519 or secp256r1.
+- hybrid_required accepts only X25519MLKEM768. Classical clients receive a handshake
+  failure. Check peer compatibility before enabling it. Use the authenticated local API
+  to revert if the browser cannot connect.
+- standard offers only X25519 and secp256r1.
+
+The hybrid group combines X25519 with ML-KEM-768 for key establishment. Certificate
+authentication is unchanged. Status, live and toggle responses report tls_group for
+the request reaching the daemon. Plain HTTP, including requests forwarded after
+Tailscale Serve terminates HTTPS, reports unknown. This policy cannot enforce the
+external proxy's inbound TLS settings or change phone pairing. Existing streams
+retain their original negotiation until reconnect.
+
+Source builds need a C compiler and CMake on PATH. On Windows use MSVC Build Tools
+with C++ CMake tools. The pinned AWS-LC build enables prebuilt NASM objects.
+
 ## Balance delegation across machines
 
 Authenticated clients can read the daemon policy, current capacity and suggested placement at
@@ -62,7 +92,7 @@ using `local` or the peer's full Tailscale DNS name. A larger weight gives a hos
 - For a remote target, enable private Tailscale Serve HTTPS for that daemon's loopback HTTP port and
   restrict tailnet access to trusted dispatchers. Add the peer's full lowercase Tailscale DNS name
   to `peers` on the dispatcher with its HTTPS Serve port, for example
-  `"peers": {"workstation.example.ts.net": {"port": 8444}}`. The dispatcher needs `curl` on its PATH.
+  `"peers": {"workstation.example.ts.net": {"port": 8444}}`. Peer HTTPS uses rustls with Mozilla roots and validates the configured DNS name at the discovered tailnet IP.
 - The capacity view lists `credential_env` for each configured peer. Set that variable in the
   dispatcher's daemon environment to the peer daemon's bearer token. That token grants access to the
   peer daemon, so share it only with a trusted dispatcher. Restart the dispatcher to pick up

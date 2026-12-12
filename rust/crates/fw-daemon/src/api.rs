@@ -100,7 +100,8 @@ impl Api {
             Some(port) => {
                 let bearer = BearerToken::new(&token)
                     .map_err(|_| invalid("loopback HTTP API requires a valid private token"))?;
-                let server = LoopbackServer::bind(port, Some(bearer))?;
+                let mut server = LoopbackServer::bind(port, Some(bearer))?;
+                server.tls = crate::tls::Listener::from_env()?;
                 if !server.local_addr()?.ip().is_loopback() {
                     return Err(invalid("loopback HTTP API bound a non-loopback address"));
                 }

@@ -60,6 +60,11 @@ jobs:
       - name: Build native commands for product contract tests
         if: matrix.python != '3.9'
         run: cargo build --manifest-path rust/Cargo.toml --workspace --bins --locked
+      - name: Test TLS 1.3 policy on Windows and Linux
+        if: matrix.python != '3.9'
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --test pq_tls
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --lib tls::tests::native_listener
       - name: Run product and release tests
         if: matrix.python != '3.9'
         env:
@@ -150,6 +155,8 @@ jobs:
           export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-core --lib -- own_process_start_time_matches_itself
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --lib -- macos_ service::launchd::
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --test pq_tls
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --lib tls::tests::native_listener
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --test daemon -- macos_install
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-meters --lib -- process::
           python3 -I -B -X utf8 -m unittest discover -s tests -p test_macos_install.py -v

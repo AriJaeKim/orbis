@@ -19302,6 +19302,27 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
             </details>
 
+            <details class="ob-collapse" id="settingsTls" open>
+              <summary><span class="ob-section-title">Network security</span></summary>
+              <div class="ob-collapse-body">
+                <div class="ob-option-row">
+                  <label for="pqTlsMode" class="ob-option-name">TLS 1.3 key exchange</label>
+                  <select id="pqTlsMode" class="pro-env-input" disabled>
+                    <option value="hybrid_preferred">Hybrid PQ (Preferred)</option>
+                    <option value="hybrid_required">Hybrid PQ (Required)</option>
+                    <option value="standard">Standard TLS</option>
+                  </select>
+                </div>
+                <div class="ob-option-sub">Applies to new native HTTPS and peer delegation connections. Preferred allows classical fallback. Required rejects classical peers. This setting does not enable HTTPS or change Tailscale Serve.</div>
+                <div class="ob-option-row">
+                  <span>Last dashboard request &middot; key exchange</span>
+                  <output class="tag mono" id="pqTlsGroup">Unknown</output>
+                </div>
+                <div class="ob-option-sub">HTTP and externally terminated TLS show Unknown.</div>
+                <div class="ob-option-sub" role="status" id="pqTlsStatus"></div>
+              </div>
+            </details>
+
             <details class="ob-collapse" id="settingsTailscaleDetails" open>
               <summary>
                 <span class="ob-collapse-head-left">
@@ -89111,6 +89132,47 @@ dialog[open] > .orbis-flow__drawer {
     }
     cursors.set(adhoc, next);
   };
+  sync();
+})();
+</script>
+<script id="pqTlsSettings">
+(() => {
+  const mode = document.getElementById("pqTlsMode");
+  const status = document.getElementById("pqTlsStatus");
+  const group = document.getElementById("pqTlsGroup");
+  if (!mode || !status || !group) return;
+  let saved = "";
+  mode.selectedIndex = -1;
+  function display(value) {
+    group.textContent = ["X25519MLKEM768", "X25519", "secp256r1"].includes(value) ? value : "Unknown";
+  }
+  window.addEventListener("fw:live-connected", event => display(event.detail?.tls_group));
+  window.addEventListener("fw:live-disconnected", () => display(null));
+  async function sync(next) {
+    mode.disabled = true;
+    status.textContent = next ? "Saving..." : "Loading...";
+    try {
+      const response = await fetch("/api/toggles", {
+        cache: "no-store",
+        ...(next ? { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pq_tls: next }) } : {})
+      });
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      const value = data.toggles?.pq_tls;
+      if (![...mode.options].some(option => option.value === value) || (next && value !== next)) throw Error();
+      saved = value;
+      display(data.tls_group);
+      status.textContent = next ? "Saved for new connections." : "";
+    } catch {
+      display(null);
+      status.textContent = next ? "Save unconfirmed. Reload to check the current policy." : "TLS policy unavailable.";
+    } finally {
+      mode.value = saved;
+      mode.disabled = !saved;
+    }
+  }
+  mode.addEventListener("change", () => sync(mode.value));
   sync();
 })();
 </script>

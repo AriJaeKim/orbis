@@ -404,6 +404,7 @@ impl WorkloadBalancer {
         cache.refreshing = true;
         cache.last_refresh = Some(Instant::now());
         let shared_cache = Arc::clone(&self.peers);
+        let store = crate::toggles::ToggleStore::new(&self.state_dir);
         struct RefreshResetGuard(Arc<Mutex<PeerCache>>);
         impl Drop for RefreshResetGuard {
             fn drop(&mut self) {
@@ -418,7 +419,7 @@ impl WorkloadBalancer {
             .spawn(move || {
                 let _reset = RefreshResetGuard(Arc::clone(&shared_cache));
                 for endpoint in endpoints {
-                    let capacity = crate::tailnet_dispatch::probe(&endpoint);
+                    let capacity = crate::tailnet_dispatch::probe(&store, &endpoint);
                     let mut cache = shared_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
