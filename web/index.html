@@ -2850,16 +2850,52 @@
     min-width: 0;
   }
 
-  .composer-chips {
+  #composerChips, #orchAttachChips {
     display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    padding: 6px 12px 0;
+    order: -2;
+    flex: 0 0 100%;
+    min-width: 0;
+    max-width: 100%;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 2px;
+    box-sizing: border-box;
   }
-  .composer-chips:empty { display: none; }
+  #composerChips:empty, #orchAttachChips:empty { display: none; }
+
+  .attach-thumb {
+    position: relative;
+    flex: none;
+  }
+  .attach-thumb img {
+    display: block;
+    width: 64px;
+    height: 64px;
+    box-sizing: border-box;
+    object-fit: cover;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+  }
+  .attach-thumb button {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid rgba(255,255,255,.35);
+    border-radius: 50%;
+    background: rgba(0,0,0,.76);
+    color: white;
+    font: 18px/1 sans-serif;
+    cursor: pointer;
+  }
 
   .attach-chip {
     display: inline-flex;
+    flex: none;
+    max-width: 100%;
     align-items: center;
     gap: 5px;
     padding: 2px 7px;
@@ -2871,6 +2907,11 @@
     color: var(--ink);
   }
 
+  .attach-chip > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .attach-chip button {
     color: var(--ink-3);
     font-size: 13px;
@@ -13544,13 +13585,6 @@
     color: var(--ink);
   }
 
-  .orch-attach-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .orch-attach-chips:empty { display: none; }
-
   .orch-compose-card {
     display: flex;
     flex-direction: column;
@@ -15400,7 +15434,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <button class="goal-chip" type="button" data-goal-starter="brainstorm">Brainstorm ideas</button>
             <button class="goal-chip" type="button" data-goal-starter="status">Summarize status</button>
           </div>
-          <div class="composer-chips" id="composerChips"></div>
+          <div class="composer-chips" id="composerChips" aria-label="Attached files"></div>
           <div class="composer-input-wrap">
             <textarea class="composer-textarea" id="composerTextarea" rows="2" placeholder="What does 'done' look like? e.g. Fix the checkout crash and verify tests pass"></textarea>
             <div class="goal-clarity" id="goalClarity" role="status" aria-live="polite" data-clarity="idle">
@@ -15419,7 +15453,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <path d="M7 2.5v9M2.5 7h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
                 </svg>
               </button>
-              <input type="file" id="composerFileInput" multiple accept="image/*,.txt,.md,.markdown,.json,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.hpp,.css,.html,.xml,.yaml,.yml,.toml,.ini,.cfg,.csv,.log,.sh,.ps1,.sql,.pdf" style="position:fixed;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;">
               <button class="tool-btn fw-icon-btn" id="composerVoiceBtn" type="button" aria-pressed="false" aria-label="Voice input" title="Voice input">
                 <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
                   <rect x="4.8" y="1.5" width="4.4" height="7" rx="2.2" stroke="currentColor" stroke-width="1.35"/>
@@ -19699,7 +19732,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-starter-chip" id="orchClarify" type="button" role="switch" aria-checked="false">Clarify: OFF</button>
         <button class="orch-starter-chip" id="orchDelegate" type="button" aria-expanded="false" aria-controls="orchDelegateSheet"></button>
       </div>
-      <div class="orch-attach-chips" id="orchAttachChips" aria-label="Attached files"></div>
       <div class="orch-side-chats-bar" id="orchSideChatsBar" hidden aria-hidden="true" aria-label="Side chats">
         <span class="orch-side-chats-label" style="display:inline-flex;align-items:center;gap:5px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Side chats</span></span>
         <div class="orch-side-chats-pills" id="orchSideChatsPills" role="list"></div>
@@ -19733,6 +19765,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </button>
       </div>
       <div class="orch-compose-card">
+        <div class="orch-attach-chips" id="orchAttachChips" aria-label="Attached files"></div>
         <button class="orch-pill-icon" id="orchAttachBtn" type="button" aria-label="Attach files" title="Attach files">
           <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
@@ -19746,7 +19779,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <circle cx="6.5" cy="12" r="1.5" fill="var(--bg-card, #16101e)" stroke="currentColor" stroke-width="1.3"/>
           </svg>
         </button>
-        <input type="file" id="orchFileInput" multiple accept="image/*,.txt,.md,.markdown,.json,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.hpp,.css,.html,.xml,.yaml,.yml,.toml,.ini,.cfg,.csv,.log,.sh,.ps1,.sql,.pdf" style="position:fixed;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;">
         <textarea id="orchDraft" rows="1" placeholder="What's your goal?" aria-label="Prompt"></textarea>
         <button class="orch-pill-target" id="orchTargetBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="orchTargetSheet" title="Choose device, provider, model, effort, and access">
           <span class="composer-target-icon" id="orchTargetIcon" aria-hidden="true"></span>
@@ -32705,7 +32737,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const delegateMode = $("orchDelegateMode");
     const delegateStreams = $("orchDelegateStreams");
     const delegateAgents = $("orchDelegateAgents");
-    const attachBtn = $("orchAttachBtn");
     const voiceBtn = $("orchVoiceBtn");
     const customizeBtn = $("orchCustomizeBtn");
     const targetBtn = $("orchTargetBtn");
@@ -34531,7 +34562,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     sheetDone.addEventListener("click", () => showSheet(false));
     targetBtn?.addEventListener("click", () => showTargetSheet(targetSheet.hidden));
     targetDone?.addEventListener("click", () => showTargetSheet(false));
-    attachBtn?.addEventListener("click", () => { $("composerAttachBtn")?.click(); });
     voiceBtn?.addEventListener("click", () => {
       $("composerVoiceBtn")?.click();
       setTimeout(syncOrchTargetFromOverview, 30);
@@ -34617,26 +34647,47 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return ["txt","md","markdown","json","js","ts","tsx","jsx","py","rs","go","java","c","cpp","h","hpp","css","html","xml","yaml","yml","toml","ini","cfg","csv","log","sh","ps1","sql"].includes(ext);
   }
 
+  function removeAttachments(items) {
+    state.attachments = state.attachments.filter((item) => {
+      if (!items.includes(item)) return true;
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      return false;
+    });
+    renderAttachments();
+  }
+
   function renderAttachments() {
     [$("composerChips"), $("orchAttachChips")].forEach((host) => {
       if (!host) return;
       host.innerHTML = "";
-      state.attachments.forEach((item, idx) => {
+      state.attachments.forEach((item) => {
         const name = typeof item === "string" ? item : String(item?.name || "file");
         const sizeLabel = typeof item === "object" && item?.size ? (" (" + formatAttachSize(item.size) + ")") : "";
         const chip = document.createElement("span");
-        chip.className = "attach-chip";
-        const span = document.createElement("span");
-        span.textContent = name + sizeLabel;
+        chip.title = name + sizeLabel;
+        const label = document.createElement("span");
+        label.textContent = chip.title;
+        const preview = item.previewUrl || (/^data:image\//i.test(item.data_url) && item.data_url);
+        if (preview) {
+          chip.className = "attach-thumb";
+          const img = document.createElement("img");
+          img.alt = name;
+          img.addEventListener("error", () => {
+            chip.className = "attach-chip";
+            img.replaceWith(label);
+          }, { once: true });
+          img.src = preview;
+          chip.appendChild(img);
+        } else {
+          chip.className = "attach-chip";
+          chip.appendChild(label);
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.setAttribute("aria-label", "Remove " + name);
         btn.textContent = "×";
-        btn.addEventListener("click", () => {
-          state.attachments.splice(idx, 1);
-          renderAttachments();
-        });
-        chip.append(span, btn);
+        btn.addEventListener("click", () => removeAttachments([item]));
+        chip.appendChild(btn);
         host.appendChild(chip);
       });
     });
@@ -35348,22 +35399,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       sendBtn.innerHTML = '<span>■</span><span>Stop</span>';
     }
     try {
-      const attachmentsPayload = Array.isArray(state.attachments)
-        ? state.attachments.slice(0, 8).map((item) => {
-            if (typeof item === "string") return { name: item, type: "text/plain", size: 0, content: "", binary: false };
-            return {
-              name: String(item.name || "file"),
-              type: String(item.type || "application/octet-stream"),
-              size: Number(item.size || 0),
-              content: typeof item.content === "string" ? item.content.slice(0, 4000) : "",
-              ...(typeof item.upload_id === "string" && item.upload_id
-                ? { upload_id: item.upload_id }
-                : (typeof item.data_url === "string" && item.data_url.startsWith("data:") ? { data_url: item.data_url } : {})),
-              truncated: Boolean(item.truncated),
-              binary: Boolean(item.binary),
-            };
-          })
-        : [];
+      const sentAttachments = state.attachments.slice(0, 8);
+      const attachmentsPayload = sentAttachments.map((item) => {
+        if (typeof item === "string") return { name: item, type: "text/plain", size: 0, content: "", binary: false };
+        return {
+          name: String(item.name || "file"),
+          type: String(item.type || "application/octet-stream"),
+          size: Number(item.size || 0),
+          content: typeof item.content === "string" ? item.content.slice(0, 4000) : "",
+          ...(typeof item.upload_id === "string" && item.upload_id
+            ? { upload_id: item.upload_id }
+            : (typeof item.data_url === "string" && item.data_url.startsWith("data:") ? { data_url: item.data_url } : {})),
+          truncated: Boolean(item.truncated),
+          binary: Boolean(item.binary),
+        };
+      });
       const historyPayload = (() => {
         try {
           const rows = Array.from(document.querySelectorAll("#orchStream .orch-entry"));
@@ -35486,10 +35536,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           body: promptBody,
         });
       }
-      if (attachmentsPayload.length > 0) {
-        state.attachments = [];
-        renderAttachments();
-      }
       const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
       if (!resp.ok || !data.ok) {
         const rawErr = data && data.error;
@@ -35503,6 +35549,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return { ok: false, error: errMsg };
       }
 
+      if (sentAttachments.length) removeAttachments(sentAttachments);
       if (data && data.ok && (data.ad_hoc || data.detached)) {
         const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
         $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
@@ -36468,11 +36515,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     });
 
-    $("composerAttachBtn").addEventListener("click", () => {
-      const fileInput = $("composerFileInput");
-      if (fileInput) fileInput.click();
-    });
-
     async function ingestAttachedFiles(fileList) {
       const files = Array.from(fileList || []);
       if (!files.length) return 0;
@@ -36524,7 +36566,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           } catch (_) { /* fall back to inline data_url */ }
           if (uploadId) dataUrl = "";
         }
+        // Another pick, paste or drop may have completed during the upload.
+        if (state.attachments.length >= maxFiles) {
+          showToast("Max " + maxFiles + " attachments reached");
+          break;
+        }
+        const image = file.type?.startsWith("image/") || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(file.name);
         state.attachments.push({
+          previewUrl: image && URL.createObjectURL ? URL.createObjectURL(file) : "",
           name: file.name,
           type: file.type || "application/octet-stream",
           size: file.size || 0,
@@ -36534,23 +36583,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           truncated,
           binary: !textLike && !dataUrl && !uploadId,
         });
+        renderAttachments();
         added++;
       }
-      renderAttachments();
       if (added > 0) showToast("Attached " + added + (added === 1 ? " file" : " files"));
       return added;
     }
     window.fwAttachFiles = ingestAttachedFiles;
-
-    if ($("composerFileInput")) {
-      $("composerFileInput").addEventListener("change", async (e) => {
-        try {
-          await ingestAttachedFiles(e.target.files);
-        } finally {
-          try { e.target.value = ""; } catch (_) {}
-        }
-      });
-    }
 
     // Composer Ask Clarifying Questions toggle
     $("composerClarifyToggle").addEventListener("click", () => {
@@ -52247,7 +52286,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     pill.id = "fwPullToRefreshPill";
     pill.setAttribute("aria-live", "polite");
     pill.style.cssText =
-      "position:fixed;top:12px;left:50%;transform:translate(-50%,-72px);z-index:9999;" +
+      "position:fixed;left:50%;transform:translateX(-50%);z-index:9999;" +
       "padding:8px 16px;border-radius:999px;font-size:12.5px;font-weight:600;" +
       "background:rgba(17,24,39,0.92);color:#e2e8f0;border:1px solid rgba(138,180,248,0.45);" +
       "box-shadow:0 8px 24px rgba(0,0,0,0.45);pointer-events:none;opacity:0;" +
@@ -52265,6 +52304,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         pulling = false;
         return;
       }
+      // Both headers can wrap on phones. Keep the entire animation below their controls.
+      const bottoms = Array.from(document.querySelectorAll(".app-header, #orchPage .orch-top"),
+        (header) => header.getBoundingClientRect().bottom);
+      pill.style.top = "max(env(safe-area-inset-top, 0px), " + Math.max(0, ...bottoms) + "px)";
       startY = ev.touches[0].clientY;
       deltaY = 0;
       pulling = true;
@@ -52276,12 +52319,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (dy <= 0 || !isAtTop()) {
         deltaY = 0;
         pill.style.opacity = "0";
-        pill.style.transform = "translate(-50%,-72px)";
+        pill.style.transform = "translateX(-50%)";
         return;
       }
       deltaY = Math.min(PULL_MAX_PX, dy * 0.55);
       pill.style.opacity = String(Math.min(1, deltaY / PULL_THRESHOLD_PX));
-      pill.style.transform = "translate(-50%," + Math.round(deltaY - 56) + "px)";
+      pill.style.transform = "translate(-50%," + Math.round(deltaY / 4) + "px)";
       pill.textContent = deltaY >= PULL_THRESHOLD_PX ? "Release to refresh" : "Pull to refresh";
     }, { passive: true });
 
@@ -52297,7 +52340,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         setTimeout(() => { refreshing = false; }, PULL_RESET_MS);
       } else {
         pill.style.opacity = "0";
-        pill.style.transform = "translate(-50%,-72px)";
+        pill.style.transform = "translateX(-50%)";
       }
       deltaY = 0;
     }, { passive: true });
@@ -62615,6 +62658,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       '<circle cx="6.5" cy="12" r="1.5" fill="var(--bg-card, #16101e)" stroke="currentColor" stroke-width="1.3"/>' +
       '</svg>';
 
+    const chips = document.getElementById("composerChips");
+    if (chips) pillBar.appendChild(chips);
     if (ovAttach) pillBar.appendChild(ovAttach);
     pillBar.appendChild(ovToolsBtn);
     const spacer = document.createElement("span");
@@ -63820,7 +63865,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   align-items: center;
   gap: 10px;
   width: 100%;
-  min-height: 40px;
+  min-height: 44px;
   padding: 8px 12px;
   border: 0;
   border-radius: var(--radius-sm, 10px);
@@ -63858,33 +63903,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 <script id="fwSafeAttachMenuScript">
 (function () {
   "use strict";
-  ["composerFileInput", "orchFileInput"].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.removeAttribute("accept");
-  });
-
   let activeTarget = "overview";
 
   async function handlePickedFiles(files) {
     try {
-      const arr = Array.from(files || []);
-      if (!arr.length) return;
-      if (typeof window.fwAttachFiles === "function") {
-        await window.fwAttachFiles(arr);
-        return;
-      }
-      const host = document.getElementById(activeTarget === "orch" ? "orchAttachChips" : "composerChips");
-      if (host) {
-        arr.forEach((f) => {
-          const chip = document.createElement("span");
-          chip.className = "attach-chip";
-          chip.textContent = f.name;
-          host.appendChild(chip);
-        });
-      }
-      if (typeof window.showToast === "function") {
-        window.showToast("Attached " + arr.length + (arr.length === 1 ? " file: " + arr[0].name : " files"));
-      }
+      await window.fwAttachFiles(files);
     } catch (_) {
       if (typeof window.showToast === "function") {
         window.showToast("Could not read selected file — try Paste from Clipboard");
@@ -63892,12 +63915,27 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
   }
 
+  for (const composer of document.querySelectorAll("#promptComposer, .orch-compose-card")) {
+    composer.addEventListener("dragover", (ev) => {
+      if (ev.dataTransfer?.types.includes("Files")) ev.preventDefault();
+    });
+    for (const event of ["drop", "paste"]) {
+      composer.addEventListener(event, (ev) => {
+        const files = (ev.dataTransfer || ev.clipboardData)?.files;
+        if (!files?.length) return;
+        ev.preventDefault();
+        handlePickedFiles(files);
+      });
+    }
+  }
+
   // Mount file inputs on document.body (never inside <dialog> or backdrop-filter popover)
   const imgInput = document.createElement("input");
   imgInput.id = "fwSafeImageInput";
   imgInput.type = "file";
-  imgInput.accept = "image/*,video/*";
+  imgInput.accept = "image/*";
   imgInput.multiple = true;
+  imgInput.tabIndex = -1;
   imgInput.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
   document.body.appendChild(imgInput);
 
@@ -63905,6 +63943,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   fileInput.id = "fwSafeFileInput";
   fileInput.type = "file";
   fileInput.multiple = true;
+  fileInput.tabIndex = -1;
   fileInput.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
   document.body.appendChild(fileInput);
 
@@ -63940,13 +63979,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         '<circle cx="6.4" cy="7.1" r="1.35" stroke="currentColor" stroke-width="1.35"/>' +
         '<path d="M3.2 13l3.6-3.4 2.6 2.4 2.2-2.1 3.2 3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
       '</svg>' +
-      '<span>Photos &amp; Videos</span>' +
+      '<span>Photos</span>' +
     '</button>' +
     '<button type="button" class="fw-attach-opt" id="fwAttachFilesBtn" role="menuitem">' +
       '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">' +
         '<path d="M12.8 6.4 7.7 11.5a2 2 0 1 1-2.8-2.8l5.8-5.8a3.2 3.2 0 0 1 4.5 4.5l-6 6a4.4 4.4 0 0 1-6.2-6.2l5.4-5.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>' +
       '</svg>' +
-      '<span>Files &amp; Documents</span>' +
+      '<span>Files</span>' +
     '</button>' +
     '<button type="button" class="fw-attach-opt" id="fwAttachPasteBtn" role="menuitem">' +
       '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">' +
@@ -64002,6 +64041,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const ta = document.getElementById(activeTarget === "orch" ? "orchDraft" : "composerTextarea");
     if (!ta) return;
     try {
+      if (navigator.clipboard?.read) {
+        const items = await navigator.clipboard.read().catch(() => []);
+        const images = [];
+        for (const item of items) {
+          const type = item.types.find((mime) => mime.startsWith("image/"));
+          if (!type) continue;
+          const blob = await item.getType(type);
+          images.push(new File([blob], "clipboard-" + (images.length + 1) + "." + type.split("/")[1], { type }));
+        }
+        if (images.length) return handlePickedFiles(images);
+      }
       if (navigator.clipboard && navigator.clipboard.readText) {
         const txt = await navigator.clipboard.readText();
         if (txt) {
