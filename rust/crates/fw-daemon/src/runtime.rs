@@ -942,6 +942,9 @@ pub struct Options {
     pub colab_fw_dir: Option<PathBuf>,
     /// Allowlisted read-only workspace roots for `/api/workspace/*` and `/v1/workspace/*`.
     pub workspace_roots: crate::workspace_routes::WorkspaceRoots,
+    /// Opt-in period of the background incremental RAG sync ticker (`None` = off). Set from
+    /// `FW_RAG_AUTO_SYNC_SECS` or `daemon_rag_sync`, clamped to 60..=86400 s; needs the HTTP API.
+    pub rag_auto_sync: Option<Duration>,
 }
 impl Options {
     /// Load options from the installed skill's config.json (HTTP switch, Phone PWA switch,
@@ -1067,6 +1070,16 @@ impl Options {
             colab_keepwarm,
             colab_fw_dir: default_runtime_fw_dir(),
             workspace_roots,
+            rag_auto_sync: if http.enabled {
+                crate::rag_indexer::auto_sync_interval(
+                    &config,
+                    std::env::var(crate::rag_indexer::AUTO_SYNC_ENV)
+                        .ok()
+                        .as_deref(),
+                )
+            } else {
+                None
+            },
         })
     }
 
@@ -1383,6 +1396,7 @@ where
             ))
         })
     });
+    let mut rag_auto_sync_plan = None;
     let http = http.map(|server| {
         let license = options
             .license
@@ -1412,6 +1426,15 @@ where
                 .map(|rag_index| Arc::new(LocalRagBackend::new(rag_index)) as Arc<dyn crate::live_routes::RagBackend>);
         if let Some(ref backend) = local_rag_backend {
             live_services = live_services.with_rag(Arc::clone(backend));
+        }
+        if let Some((interval, path)) = options.rag_auto_sync.zip(
+            local_rag_backend
+                .as_deref()
+                .and_then(crate::live_routes::RagBackend::symbol_rebuild_path)
+                .map(Path::to_owned),
+        ) {
+            live_services.sync.set_auto_interval(Some(interval));
+            rag_auto_sync_plan = Some((Arc::clone(&live_services.sync), path, interval));
         }
         let mut composite_rag =
             crate::dynamic_rag::CompositeLocalRagRetriever::new().with_thread_state_dir(dir);
@@ -1522,6 +1545,17 @@ where
         .service()
         .map(|service| {
             HookTimerWorker::spawn(Arc::clone(service), options.hook_timers.tick_interval)
+        })
+        .transpose()?;
+    let mut rag_auto_sync_worker = rag_auto_sync_plan
+        .map(|(state, path, interval)| {
+            crate::rag_indexer::AutoSyncWorker::spawn(
+                state,
+                path,
+                crate::dynamic_rag::RagPolicyStore::new(dir),
+                interval,
+                || crate::host::sample_memory().map(|snap| snap.used_percent),
+            )
         })
         .transpose()?;
     let mut fr_worker = fr_dispatcher
@@ -1682,6 +1716,9 @@ where
         );
     }
     if let Some(worker) = colab_keepwarm.as_mut() {
+        worker.shutdown();
+    }
+    if let Some(worker) = rag_auto_sync_worker.as_mut() {
         worker.shutdown();
     }
     if let Some(worker) = fr_worker.as_mut() {

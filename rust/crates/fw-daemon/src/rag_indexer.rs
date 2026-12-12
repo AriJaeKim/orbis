@@ -9,16 +9,36 @@ use crate::{
 use fw_core::{redact::scrub_for_export, secrets::redact_string};
 use rusqlite::{Transaction, params};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
-    path::Path,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Env override for the background auto-sync period in seconds (`0`/invalid = off).
+pub(crate) const AUTO_SYNC_ENV: &str = "FW_RAG_AUTO_SYNC_SECS";
+/// `config.json` section (`enabled`, `interval_secs`) for the opt-in auto-sync ticker.
+const AUTO_SYNC_CONFIG_KEY: &str = "daemon_rag_sync";
+/// Shortest allowed auto-sync period (seconds); smaller configured values are raised to it.
+const MIN_RAG_AUTO_SYNC_SECS: u64 = 60;
+/// Longest allowed auto-sync period (seconds, 24 h); larger configured values are lowered to it.
+const MAX_RAG_AUTO_SYNC_SECS: u64 = 86_400;
+/// Period used when auto-sync is enabled without an explicit interval (seconds).
+const DEFAULT_RAG_AUTO_SYNC_SECS: u64 = 300;
+/// A tick is skipped while host RAM usage is above this percentage.
+const RAG_AUTO_SYNC_MAX_RAM_PCT: f64 = 85.0;
+const SKIP_RAM_CEILING: &str = "ram_ceiling";
+const SKIP_SYNC_RUNNING: &str = "sync_running";
+const SKIP_WORKER_UNAVAILABLE: &str = "worker_unavailable";
+const AUTO_SYNC_THREAD_NAME: &str = "rag-auto-sync";
 const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
@@ -34,8 +54,15 @@ struct Progress {
     languages: BTreeSet<&'static str>,
 }
 
+/// Manual/auto sync job state plus the daemon-lifetime auto-sync ticker status.
 #[derive(Default)]
-pub(crate) struct SyncJob(Mutex<Job>);
+pub(crate) struct SyncJob(Mutex<Job>, Mutex<AutoStatus>);
+/// What `GET /v1/rag/sync` reports about the ticker; unlike `Job` it survives new runs.
+#[derive(Default)]
+struct AutoStatus {
+    interval_secs: Option<u64>,
+    skipped_reason: Option<&'static str>,
+}
 #[derive(Default)]
 struct Job {
     id: u64,
@@ -70,30 +97,9 @@ pub(crate) fn respond(
         let Some(store) = policy.cloned() else {
             return error(503, "policy_unavailable");
         };
-        let state = Arc::clone(&live.sync);
-        let worker = std::thread::Builder::new()
-            .name("rag-sync".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(|| sync(&path, &store, &state))
-                    .unwrap_or(Err("worker_failed"));
-                let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
-                job.running = false;
-                match result {
-                    Ok(progress) => job.progress = progress,
-                    Err(err) => {
-                        job.error = Some(err);
-                        job.progress = Progress::default();
-                    }
-                }
-            });
-        if worker.is_err() {
+        if launch(&mut job, &live.sync, path, store).is_err() {
             return error(503, "worker_unavailable");
         }
-        *job = Job {
-            id: job.id + 1,
-            running: true,
-            ..Job::default()
-        };
     }
     let state = if job.running {
         "running"
@@ -108,7 +114,149 @@ pub(crate) fn respond(
     out["id"] = json!(job.id);
     out["state"] = json!(state);
     out["error"] = json!(job.error);
+    drop(job);
+    let auto = live.sync.1.lock().unwrap_or_else(|e| e.into_inner());
+    out["auto_sync_enabled"] = json!(auto.interval_secs.is_some());
+    out["auto_sync_interval_secs"] = json!(auto.interval_secs);
+    out["last_auto_sync_skipped_reason"] = json!(auto.skipped_reason);
     json_response(200, &out)
+}
+
+/// Starts a detached `rag-sync` worker; the caller holds the job lock and has checked `!running`.
+fn launch(
+    job: &mut Job,
+    state: &Arc<SyncJob>,
+    path: PathBuf,
+    store: RagPolicyStore,
+) -> std::io::Result<()> {
+    let state = Arc::clone(state);
+    thread::Builder::new()
+        .name("rag-sync".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(|| sync(&path, &store, &state))
+                .unwrap_or(Err("worker_failed"));
+            let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            job.running = false;
+            match result {
+                Ok(progress) => job.progress = progress,
+                Err(err) => {
+                    job.error = Some(err);
+                    job.progress = Progress::default();
+                }
+            }
+        })?;
+    *job = Job {
+        id: job.id + 1,
+        running: true,
+        ..Job::default()
+    };
+    Ok(())
+}
+
+/// Auto-sync period from `FW_RAG_AUTO_SYNC_SECS` (wins when set) or `daemon_rag_sync`.
+/// Off unless a positive `interval_secs` (or `enabled: true`, defaulting to 300 s) is given;
+/// the period is clamped to `[MIN_RAG_AUTO_SYNC_SECS, MAX_RAG_AUTO_SYNC_SECS]`.
+pub(crate) fn auto_sync_interval(config: &Value, env: Option<&str>) -> Option<Duration> {
+    let section = &config[AUTO_SYNC_CONFIG_KEY];
+    let secs = match env {
+        Some(raw) => raw.trim().parse::<u64>().ok()?,
+        None => match section["interval_secs"].as_u64() {
+            Some(secs) => secs,
+            None if section["enabled"] == Value::Bool(true) => DEFAULT_RAG_AUTO_SYNC_SECS,
+            None => 0,
+        },
+    };
+    (secs > 0)
+        .then(|| Duration::from_secs(secs.clamp(MIN_RAG_AUTO_SYNC_SECS, MAX_RAG_AUTO_SYNC_SECS)))
+}
+
+impl SyncJob {
+    /// Records the configured period so `GET /v1/rag/sync` can report it (`None` = disabled).
+    pub(crate) fn set_auto_interval(&self, interval: Option<Duration>) {
+        self.1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interval_secs = interval.map(|d| d.as_secs());
+    }
+}
+
+/// Opt-in background thread that starts an incremental sync every `interval`.
+pub(crate) struct AutoSyncWorker {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AutoSyncWorker {
+    /// `ram_pct` reads host RAM usage in percent (`None` = unreadable, which does not block).
+    pub(crate) fn spawn(
+        state: Arc<SyncJob>,
+        path: PathBuf,
+        store: RagPolicyStore,
+        interval: Duration,
+        ram_pct: impl Fn() -> Option<f64> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name(AUTO_SYNC_THREAD_NAME.into())
+            .spawn(move || {
+                // `park_timeout` returns early on `unpark`, so shutdown never waits for a tick.
+                // A sync that is still running is detached and never awaited here.
+                loop {
+                    let due = Instant::now() + interval;
+                    while let Some(left) = due.checked_duration_since(Instant::now()) {
+                        if worker_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::park_timeout(left);
+                    }
+                    if worker_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    auto_tick(&state, &path, &store, &ram_pct);
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AutoSyncWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// One tick: start a sync, or record why it was skipped. Never waits on a running sync.
+fn auto_tick(
+    state: &Arc<SyncJob>,
+    path: &Path,
+    store: &RagPolicyStore,
+    ram_pct: &impl Fn() -> Option<f64>,
+) {
+    let skipped = if ram_pct().is_some_and(|pct| pct > RAG_AUTO_SYNC_MAX_RAM_PCT) {
+        Some(SKIP_RAM_CEILING)
+    } else {
+        let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if job.running {
+            Some(SKIP_SYNC_RUNNING)
+        } else {
+            launch(&mut job, state, path.to_owned(), store.clone())
+                .err()
+                .map(|_| SKIP_WORKER_UNAVAILABLE)
+        }
+    };
+    state.1.lock().unwrap_or_else(|e| e.into_inner()).skipped_reason = skipped;
 }
 
 fn language(path: &Path) -> Option<&'static str> {
@@ -756,5 +904,174 @@ mod tests {
                 0
             );
         }
+    }
+
+    const TEST_WAIT: Duration = Duration::from_secs(10);
+    const TEST_TICK: Duration = Duration::from_millis(40);
+    const TEST_POLL: Duration = Duration::from_millis(5);
+
+    struct AutoFixture {
+        _fixture: Fixture,
+        root: PathBuf,
+        path: PathBuf,
+        store: RagPolicyStore,
+        state: Arc<SyncJob>,
+    }
+
+    impl AutoFixture {
+        fn new(label: &str) -> Self {
+            let fixture = Fixture::new();
+            let dir = storage::tests::temp_root(label);
+            let path = dir.join("symbols.sqlite3");
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
+                .unwrap();
+            let root = fixture.0.clone();
+            db.execute("INSERT INTO repos VALUES('demo',?)", [root.to_str().unwrap()])
+                .unwrap();
+            Self {
+                _fixture: fixture,
+                root,
+                path,
+                store: RagPolicyStore::new(&dir),
+                state: Arc::default(),
+            }
+        }
+
+        fn worker(&self, interval: Duration, ram: Option<f64>) -> AutoSyncWorker {
+            AutoSyncWorker::spawn(
+                Arc::clone(&self.state),
+                self.path.clone(),
+                self.store.clone(),
+                interval,
+                move || ram,
+            )
+            .unwrap()
+        }
+
+        fn tick(&self, ram: Option<f64>) {
+            auto_tick(&self.state, &self.path, &self.store, &move || ram);
+        }
+
+        fn job(&self) -> (u64, bool, Progress) {
+            let job = self.state.0.lock().unwrap();
+            (job.id, job.running, job.progress.clone())
+        }
+
+        fn skipped(&self) -> Option<&'static str> {
+            self.state.1.lock().unwrap().skipped_reason
+        }
+
+        fn files(&self) -> i64 {
+            let db = rusqlite::Connection::open(&self.path).unwrap();
+            db.busy_timeout(TEST_WAIT).unwrap();
+            db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + TEST_WAIT;
+            while !done(self) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(TEST_POLL);
+            }
+        }
+
+        /// Waits for a finished job that scanned `skipped` unchanged files and updated none.
+        fn wait_unchanged_tick(&self, skipped: usize) {
+            self.wait("an unchanged tick", |f| {
+                let (id, running, progress) = f.job();
+                id > 0
+                    && !running
+                    && progress.files_updated == 0
+                    && progress.files_skipped_unchanged == skipped
+            });
+        }
+    }
+
+    #[test]
+    fn auto_sync_indexes_new_files_then_skips_unchanged_on_later_ticks() {
+        let fx = AutoFixture::new("auto-sync-schedule");
+        let mut worker = fx.worker(TEST_TICK, Some(10.0));
+        thread::sleep(TEST_TICK / 2);
+        assert_eq!(fx.job().0, 0, "nothing runs before the first interval");
+        fs::write(fx.root.join("one.rs"), "pub fn first() {}").unwrap();
+        fx.wait("first file indexed", |f| f.files() == 1);
+        fx.wait_unchanged_tick(1);
+        fs::write(fx.root.join("two.py"), "def second(): pass").unwrap();
+        fx.wait("new file indexed", |f| f.files() == 2);
+        fx.wait_unchanged_tick(2);
+        assert_eq!(fx.skipped(), None);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn auto_sync_skips_above_ram_ceiling_and_recovers() {
+        let fx = AutoFixture::new("auto-sync-ram");
+        fs::write(fx.root.join("one.rs"), "pub fn first() {}").unwrap();
+        let mut worker = fx.worker(TEST_TICK, Some(RAG_AUTO_SYNC_MAX_RAM_PCT + 5.0));
+        fx.wait("ram skip", |f| f.skipped() == Some("ram_ceiling"));
+        assert_eq!((fx.job().0, fx.files()), (0, 0), "no sync was started");
+        worker.shutdown();
+        // The ceiling is exclusive, an unreadable sample does not block, and a started
+        // sync clears the recorded reason.
+        fx.tick(Some(RAG_AUTO_SYNC_MAX_RAM_PCT + 0.1));
+        assert_eq!((fx.skipped(), fx.job().0), (Some("ram_ceiling"), 0));
+        fx.tick(Some(RAG_AUTO_SYNC_MAX_RAM_PCT));
+        assert_eq!((fx.skipped(), fx.job().0), (None, 1));
+        fx.wait("sync finish", |f| !f.job().1);
+        assert_eq!(fx.files(), 1);
+        fx.tick(None);
+        assert_eq!((fx.skipped(), fx.job().0), (None, 2));
+    }
+
+    #[test]
+    fn auto_sync_skips_while_a_sync_runs_and_stops_promptly() {
+        let fx = AutoFixture::new("auto-sync-busy");
+        fx.state.0.lock().unwrap().running = true;
+        let mut worker = fx.worker(TEST_TICK, Some(10.0));
+        fx.wait("busy skip", |f| f.skipped() == Some("sync_running"));
+        assert_eq!(fx.job().0, 0, "the running job was left alone");
+        let started = Instant::now();
+        worker.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Even a far-off tick is interrupted immediately.
+        let mut idle = fx.worker(Duration::from_secs(MAX_RAG_AUTO_SYNC_SECS), Some(10.0));
+        let started = Instant::now();
+        idle.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(fx.job().0, 0);
+    }
+
+    #[test]
+    fn auto_sync_config_is_off_by_default_and_clamped() {
+        let secs = |config: Value, env: Option<&str>| {
+            auto_sync_interval(&config, env).map(|d| d.as_secs())
+        };
+        assert_eq!(secs(json!({}), None), None);
+        assert_eq!(secs(Value::Null, None), None);
+        assert_eq!(secs(json!({"daemon_rag_sync": {"enabled": false}}), None), None);
+        assert_eq!(secs(json!({"daemon_rag_sync": {"interval_secs": 0}}), None), None);
+        assert_eq!(secs(json!({"daemon_rag_sync": {"interval_secs": "90"}}), None), None);
+        assert_eq!(secs(json!({"daemon_rag_sync": {"enabled": true}}), None), Some(300));
+        let interval = |n: u64| json!({"daemon_rag_sync": {"interval_secs": n}});
+        assert_eq!(secs(interval(1), None), Some(MIN_RAG_AUTO_SYNC_SECS));
+        assert_eq!(secs(interval(600), None), Some(600));
+        assert_eq!(secs(interval(u64::MAX), None), Some(MAX_RAG_AUTO_SYNC_SECS));
+        // The env var wins when set; zero or garbage turns auto-sync off.
+        assert_eq!(secs(interval(600), Some(" 120 ")), Some(120));
+        assert_eq!(secs(json!({}), Some("5")), Some(MIN_RAG_AUTO_SYNC_SECS));
+        assert_eq!(secs(json!({}), Some("999999")), Some(MAX_RAG_AUTO_SYNC_SECS));
+        assert_eq!(secs(interval(600), Some("0")), None);
+        assert_eq!(secs(interval(600), Some("soon")), None);
+        assert_eq!(secs(interval(600), Some("")), None);
+        let state = SyncJob::default();
+        let report = |s: &SyncJob| {
+            let auto = s.1.lock().unwrap();
+            (auto.interval_secs, auto.skipped_reason)
+        };
+        assert_eq!(report(&state), (None, None));
+        state.set_auto_interval(Some(Duration::from_secs(300)));
+        assert_eq!(report(&state), (Some(300), None));
     }
 }

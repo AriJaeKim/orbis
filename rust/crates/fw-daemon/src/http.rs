@@ -9942,7 +9942,14 @@ mod tests {
         assert_eq!(send(&get(url, "")).status, 401);
         assert_eq!(send(&post(url, "", b"{}")).status, 401);
         assert_eq!(send(&post(url, &hdr, br#"{"root":"other"}"#)).status, 400);
-        assert_eq!(body(&send(&get(url, &hdr)))["state"], "idle");
+        let idle = body(&send(&get(url, &hdr)));
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(idle["auto_sync_enabled"], false);
+        assert_eq!(idle["auto_sync_interval_secs"], json!(null));
+        assert_eq!(idle["last_auto_sync_skipped_reason"], json!(null));
+        live.sync.set_auto_interval(Some(std::time::Duration::from_secs(300)));
+        let auto = body(&send(&get(url, &hdr)));
+        assert_eq!((&auto["auto_sync_enabled"], &auto["auto_sync_interval_secs"]), (&json!(true), &json!(300)));
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
         let start = body(&send(&post(url, &hdr, b"{}")));
         assert_eq!(start["state"], "running");
