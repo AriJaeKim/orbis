@@ -35938,11 +35938,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // Send tap on the same thread would dispatch the prompt twice and duplicate the error bubble.
     // Other threads keep their own guard so a send in one never waits on another.
     const liveDispatchKeys = new Set();
+    const _fwTurnKey = (threadId) => String(threadId || "") || "__main__";
+    const _fwViewedTurnKey = () => _fwTurnKey(window.__fwActiveChatThreadId);
     async function dispatchLiveOrchPrompt(message, opts) {
       // Ad-Hoc sends spawn independent detached threads, so they never wait on (or block)
       // the main console's in-flight prompt.
       if (!opts?.sideChat && isAdhocRoutingActive()) return runLiveOrchPrompt(message, opts);
-      const dispatchKey = fwViewedTurnKey();
+      const dispatchKey = _fwViewedTurnKey();
       if (liveDispatchKeys.has(dispatchKey)) return { ok: false, duplicate: true };
       liveDispatchKeys.add(dispatchKey);
       try {
@@ -36034,7 +36036,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         retry.className = "mini-btn";
         retry.textContent = "Retry";
         retry.addEventListener("click", () => {
-          if (liveDispatchKeys.has(fwViewedTurnKey()) || !stream.contains(userEntry.row)) return;
+          if (liveDispatchKeys.has(_fwViewedTurnKey()) || !stream.contains(userEntry.row)) return;
           dispatchLiveOrchPrompt(promptText, { existingEntry: userEntry, skipNlRoute: true, promptId, project: createdProject });
         });
         receipt.append(retry);
@@ -36056,7 +36058,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       window.__fwOrchRunningThreadId = originThreadId;
       let turnOutcome = null;
       setOrchSendRunning(true, promptId, originThreadId);
-      const liveTurn = fwWorkingTurns.get(fwTurnKey(originThreadId));
+      const liveTurn = window.__fwWorkingTurns?.get(_fwTurnKey(originThreadId)) || null;
       // This turn may finish while another thread is on screen; only the origin thread's view is touched then.
       const onOrigin = () => !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
@@ -36150,8 +36152,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     window.__fwOrchAddEntry = addEntry;
     window.__fwOrchDispatchPrompt = dispatchLiveOrchPrompt;
     // Any thread busy (background pollers back off) vs. the thread on screen (composer, follow-up queue).
-    window.__fwOrchIsRunning = () => Boolean(fwWorkingTurns.size || demoRunning || liveDispatchKeys.size);
-    window.__fwOrchIsRunningHere = () => Boolean(liveRunning() || demoRunning || liveDispatchKeys.has(fwViewedTurnKey()));
+    window.__fwOrchIsRunning = () => Boolean(window.__fwWorkingTurns?.size || demoRunning || liveDispatchKeys.size);
+    window.__fwOrchIsRunningHere = () => Boolean((typeof liveRunning === "function" ? liveRunning() : liveRunning) || demoRunning || liveDispatchKeys.has(_fwViewedTurnKey()));
 
     const STEER_STATE_WAITING = "waiting to be read";
     const STEER_STATE_FOLLOW_UP = "turn ended · sent next";
