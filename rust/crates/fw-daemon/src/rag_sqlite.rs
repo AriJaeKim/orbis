@@ -963,26 +963,23 @@ fn load_repo_scopes(
     Vec::new()
 }
 
-/// Deduplication key for merging indexed symbol lookups with FTS5 hits.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct HitDedupKey {
-    source: String,
-    path: String,
-    kind: String,
-    lines: u64,
+/// Query-local only. Leave any on-disk chunk hashes in their original format.
+fn hit_fingerprint(hit: &RawRagProbeHit) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for field in [&hit.source, &hit.path, &hit.kind] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.update(&hit.lines.to_le_bytes());
+    hash.finalize()
 }
 
 fn upsert_hit(
     hits: &mut Vec<RawRagProbeHit>,
-    seen: &mut HashMap<HitDedupKey, usize>,
+    seen: &mut HashMap<blake3::Hash, usize>,
     hit: RawRagProbeHit,
 ) {
-    let key = HitDedupKey {
-        source: hit.source.clone(),
-        path: hit.path.clone(),
-        kind: hit.kind.clone(),
-        lines: hit.lines,
-    };
+    let key = hit_fingerprint(&hit);
     if let Some(&idx) = seen.get(&key) {
         let existing_score = hits[idx].score.unwrap_or(0.0);
         let new_score = hit.score.unwrap_or(0.0);
@@ -1070,7 +1067,7 @@ fn probe_one_db(
     let like_patterns: Vec<String> = terms.iter().map(|t| format!("%{}%", like_escape(t))).collect();
 
     let mut hits: Vec<RawRagProbeHit> = Vec::new();
-    let mut seen: HashMap<HitDedupKey, usize> = HashMap::new();
+    let mut seen: HashMap<blake3::Hash, usize> = HashMap::new();
 
     // 1. Symbols table: indexed exact/prefix lookup + FTS5 MATCH (bounded fallback only if no FTS5).
     if tables.contains("symbols") {
@@ -2079,6 +2076,44 @@ fn probe_one_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_fingerprints_preserve_field_boundaries_and_merge_metadata() {
+        let hit = RawRagProbeHit {
+            source: "ab".into(),
+            path: "c".into(),
+            kind: "chunk".into(),
+            lines: 3,
+            score: Some(1.0),
+            tokens_est: 4,
+            file_tokens_est: None,
+        };
+        let mut hits = Vec::new();
+        let mut seen = HashMap::new();
+        upsert_hit(&mut hits, &mut seen, hit.clone());
+        upsert_hit(
+            &mut hits,
+            &mut seen,
+            RawRagProbeHit {
+                source: "a".into(),
+                path: "bc".into(),
+                ..hit.clone()
+            },
+        );
+        upsert_hit(
+            &mut hits,
+            &mut seen,
+            RawRagProbeHit {
+                score: Some(2.0),
+                file_tokens_est: Some(8),
+                ..hit
+            },
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].score, Some(2.0));
+        assert_eq!(hits[0].file_tokens_est, Some(8));
+        assert_eq!(hits[1].score, Some(1.0));
+    }
     use crate::{
         dynamic_rag::{
             CompositeLocalRagRetriever, DynamicRagStage, RAG_STAGE_TIMEOUT_MS, RagEngineKind,

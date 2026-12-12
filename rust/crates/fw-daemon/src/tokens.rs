@@ -4,9 +4,10 @@
 //! wins), weighted by model family. A usage this cannot count fails the whole
 //! load: unknown spend is never reported as 0.
 use chrono::DateTime;
+use memchr::memmem::Finder;
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -78,8 +79,8 @@ fn truthy(v: &Value) -> bool {
 
 /// Compact 128-bit digest of a message ID so cached transcripts retain no heap strings.
 fn id_key(id: &str) -> NonZeroU128 {
-    let digest = Sha256::digest(id.as_bytes());
-    let raw = u128::from_le_bytes(digest[..16].try_into().expect("16-byte prefix"));
+    let digest = blake3::hash(id.as_bytes());
+    let raw = u128::from_le_bytes(digest.as_bytes()[..16].try_into().expect("16-byte prefix"));
     NonZeroU128::new(raw).unwrap_or(NonZeroU128::MIN)
 }
 
@@ -126,9 +127,8 @@ struct Message {
     usage: Value,
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
+static ASSISTANT: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"assistant\""));
+static USAGE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"usage\""));
 
 /// Opus-equivalent tokens of a usage object before the model weight; `None` when no
 /// recognized token counter is present or a present field is not a finite, nonnegative number.
@@ -151,7 +151,7 @@ fn base_tokens(usage: &Value) -> Option<f64> {
 }
 
 fn parse_line(raw: &[u8]) -> Option<Record> {
-    if !find(raw, b"\"assistant\"") || !find(raw, b"\"usage\"") {
+    if ASSISTANT.find(raw).is_none() || USAGE.find(raw).is_none() {
         return None;
     }
     let raw = raw.strip_prefix(BOM).unwrap_or(raw);
@@ -545,6 +545,33 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_filters_match_sliding_windows() {
+        for finder in [&*ASSISTANT, &*USAGE] {
+            let needle = finder.needle();
+            for text in [
+                "",
+                "usage",
+                "\"assistant\"",
+                "\"usage\"usage\"",
+                "é\"assistant\"中\"usage\"",
+                "\"usage\"🙂",
+            ] {
+                let bytes = text.as_bytes();
+                assert_eq!(
+                    finder.find(bytes),
+                    bytes.windows(needle.len()).position(|w| w == needle)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_id_uses_stable_little_endian_prefix() {
+        assert_eq!(id_key("abc").get(), 0xb58d3a27753bb6ff_33514638acb33764);
+        assert_ne!(id_key("abc"), id_key("abc\0"));
+    }
     use crate::storage::tests::temp_root;
     use serde_json::json;
     use std::io::Write;

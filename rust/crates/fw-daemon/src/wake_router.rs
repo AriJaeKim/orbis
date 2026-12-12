@@ -607,11 +607,24 @@ struct Entry<'a> {
     published_ms: Option<i64>,
 }
 
+fn collab_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        // ASCII LF cannot occur inside a multibyte UTF-8 character.
+        let end = memchr::memchr(b'\n', text.as_bytes()).map_or(text.len(), |i| i + 1);
+        let (line, rest) = text.split_at(end);
+        text = rest;
+        Some(line)
+    })
+}
+
 fn entries(text: &str) -> Vec<Entry<'_>> {
     let mut parsed: Vec<(usize, Entry<'_>)> = Vec::new();
     let mut offset = 0;
     let mut fence = None;
-    for raw in text.split_inclusive('\n') {
+    for raw in collab_lines(text) {
         let line = raw.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start();
         if let Some(mark) = fence_marker(trimmed) {
@@ -1044,6 +1057,13 @@ impl WakeRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collab_lines_preserve_body_offsets() {
+        for text in ["", "\n", "\n\n", "é", "中\r\n🙂\n", "a\n\nb", "### [N]\r"] {
+            assert!(collab_lines(text).eq(text.split_inclusive('\n')));
+        }
+    }
     use serde_json::json;
 
     const REPO: &str = "owner/repository";
