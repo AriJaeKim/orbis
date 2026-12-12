@@ -51602,7 +51602,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       else if (!isAvail) { badge.dataset.tone = "bad"; badge.textContent = "Unavailable"; }
       else if (isFinite(ageH) && ageH <= CFG.staleHours) { badge.dataset.tone = "ok"; badge.textContent = "Healthy"; }
       else { badge.dataset.tone = "amb"; badge.textContent = "Stale"; }
-      sub.textContent = [src.index_path || (lr && lr.directory) || "index", src.backend || (lr && lr.backend) || null, "updated " + fmtAge(updatedAt)].filter(Boolean).join(" · ");
+      sub.textContent = [
+        src.index_path || (lr && lr.directory) || "index",
+        src.backend || (lr && lr.backend) || null,
+        "updated " + fmtAge(updatedAt),
+        isNum(src.db_bytes) && src.db_bytes >= 0 && "DB " + fmtBytes(src.db_bytes),
+        isNum(src.wal_bytes) && src.wal_bytes >= 0 && "WAL " + fmtBytes(src.wal_bytes)
+      ].filter(Boolean).join(" · ");
       const colsArr = resolveCollections(src, lr);
       const vecSum = colsArr.length ? colsArr.reduce((a, c) => (a == null || !isNum(c.vectors) ? null : a + c.vectors), 0) : null;
       const vecTotal = isNum(src.vectors) ? src.vectors : (lr && isNum(lr.vectors) ? lr.vectors : vecSum);
