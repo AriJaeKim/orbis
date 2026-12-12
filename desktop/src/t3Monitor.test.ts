@@ -8,6 +8,7 @@ beforeAll(async () => {
   const fs = await import(/* @vite-ignore */ fsMod);
   html = fs.readFileSync("../web/index.html", "utf8");
   setup = new Function("document", "fetch",
+    html.slice(html.indexOf("function isRunningStatus(st)"), html.indexOf("function isCompletedStatus(st)")) +
     html.slice(html.indexOf("const T3_ROOT ="), html.indexOf("  t3Monitor();")) +
     "return t3Monitor;");
 });
@@ -15,7 +16,9 @@ beforeAll(async () => {
 const request = vi.fn();
 beforeEach(() => {
   request.mockReset();
-  document.body.innerHTML = html.slice(html.indexOf('<div class="panel dfh-panel"'), html.indexOf("<!-- Maximize Usage Mode omitted"));
+  localStorage.clear();
+  document.body.innerHTML = html.slice(html.indexOf('<div class="panel dfh-panel"'), html.indexOf("<!-- Maximize Usage Mode omitted")) +
+    html.slice(html.indexOf('<div class="setting-group" id="t3DisplaySettings"'), html.indexOf("<!-- Component Design Style"));
 });
 const reply = (data: unknown) => ({ ok: true, json: async () => data });
 const read = (id: string) => document.getElementById(id)!.textContent!;
@@ -55,4 +58,82 @@ it("distinguishes offline and empty from missing evidence on refresh", async () 
   expect(read("t3Activity")).toContain("subagents unknown");
   expect(read("t3ProjectList")).toBe("Unknown");
   expect(request).toHaveBeenCalledTimes(4);
+});
+
+function mountViews() {
+  const list = document.createElement("div");
+  const stream = document.createElement("div");
+  const open = vi.fn();
+  const section = (start: string, end: string) => html.slice(html.indexOf(start), html.indexOf(end, html.indexOf(start)));
+  const refresh = new Function("fetch", "listEl", "orchStream", "t3Open", `
+    const activeFilter = "running", searchInput = { value: "" }, isDockedOrch = true, activeThreadId = null;
+    const collectRunningItems = () => [], collectOrchestratorOutputItems = () => [];
+    const updateFloatingPill = () => renderMainConsoleLiveFeed();
+    ${section("function esc(s) {", "\n  }")}
+    }
+    ${section("function isRunningStatus(st)", "function isCompletedStatus(st)")}
+    ${section("const T3_ROOT =", "  t3Monitor();")}
+    ${section("function t3Button(", "function t3Render()")}
+    ${section("const ORCH_OUTPUTS_COLLAPSED_KEY", 'window.addEventListener("fw:orch-prompt-finished"')}
+    return t3Monitor;
+  `)(request, list, stream, open);
+  return { list, stream, open, refresh };
+}
+
+it("keeps display choices independent and restores them across reloads", async () => {
+  const thread = { id: "a", title: "Build", model: "Model A", status: "working", preview: "<img>reply" };
+  request.mockImplementation(async url => reply(url.endsWith("/t3")
+    ? { t3_leases: [] } : { threads: [thread, { id: "b", status: "idle" }] }));
+  const { list, stream, open, refresh } = mountViews();
+  await refresh();
+  expect(list.children).toHaveLength(0);
+  expect(stream.children).toHaveLength(0);
+  document.getElementById("t3Console")!.click();
+  expect(stream.textContent).toContain("T3 · Build");
+  expect(stream.textContent).toContain("<img>reply");
+  expect(stream.querySelector("img")).toBeNull();
+  expect(list.children).toHaveLength(0);
+  const output = stream.querySelector("article button") as HTMLButtonElement;
+  await refresh();
+  expect(stream.querySelector("article button")).toBe(output);
+  expect(stream.querySelectorAll("article")).toHaveLength(1);
+  output.click();
+  document.getElementById("t3Running")!.click();
+  expect(list.textContent).toContain("working / Model A");
+  expect(list.children).toHaveLength(1);
+  list.querySelector("button")!.click();
+  expect(open.mock.calls.map(([t]) => t.id)).toEqual(["a", "a"]);
+  await refresh();
+  document.querySelectorAll<HTMLInputElement>("#t3DisplaySettings input").forEach(input => { input.checked = false; });
+  const reloaded = mountViews();
+  await reloaded.refresh();
+  expect(reloaded.stream.textContent).toContain("T3 · Build");
+  expect(reloaded.list.children).toHaveLength(1);
+  document.getElementById("t3Console")!.click();
+  expect(reloaded.stream.children).toHaveLength(0);
+  expect(reloaded.list.children).toHaveLength(1);
+  document.getElementById("t3Running")!.click();
+  expect(reloaded.list.children).toHaveLength(0);
+});
+
+it("merges leases by thread, updates replies and clears stale activity", async () => {
+  localStorage.setItem("fw.t3Console.v1", "1");
+  localStorage.setItem("fw.t3Running.v1", "1");
+  const { list, stream, refresh } = mountViews();
+  request.mockResolvedValueOnce(reply({ t3_leases: [{ thread_id: "a", status: "running" }, { thread_id: "older" }] }))
+    .mockResolvedValueOnce(reply({ threads: [{ id: "a", preview: "first" }] }));
+  await refresh();
+  expect(list.children).toHaveLength(2);
+  expect(stream.querySelectorAll("article")).toHaveLength(2);
+  expect(list.textContent).toContain("older");
+  request.mockResolvedValueOnce(reply({ t3_leases: [] }))
+    .mockResolvedValueOnce(reply({ threads: [{ id: "a", status: "completed", preview: "final" }] }));
+  await refresh();
+  expect(list.children).toHaveLength(0);
+  expect(stream.textContent).toContain("completed");
+  expect(stream.textContent).toContain("final");
+  expect(stream.textContent).not.toContain("first");
+  request.mockRejectedValue(Error());
+  await refresh();
+  expect(stream.children).toHaveLength(0);
 });
