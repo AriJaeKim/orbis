@@ -6,7 +6,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## 0.2.0
 
-Major feature, security, and cross-platform release for **Orbis** (PRs #28–#149).
+Major feature, security, and cross-platform release for **Orbis** (PRs #29–#149).
 
 ### Added
 
@@ -28,7 +28,7 @@ Major feature, security, and cross-platform release for **Orbis** (PRs #28–#14
 - **Mobile UX & Navigation (#100, #104, #106, #110, #112, #113, #114, #118, #121):** Prevented sheet-dismiss reloads, moved Settings to the mobile Chats header and floating nav orb, kept Phone Settings last in General and Android-only, fixed Agents contrast, and folded Orchestrator outputs independently.
 - **Scheduled Claude Runs & Local Contention (#97, #98, #99, #102, #103, #120):** Scoped scheduled Claude runs with safe CLI exit diagnostics, per-model credential failover in `fw-meters`, session-frozen curated memory, and Local LLM slot coordination.
 - **TypeScript ES2020 Compatibility (#148):** Replaced `Array.at(-1)` in `desktop/src/instantSend.test.ts` for clean `tsc --noEmit` across CI targets.
-- **Version Alignment:** Bumped `VERSION`, all 6 Rust workspace crates (`fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`), `desktop` (`package.json`, `package-lock.json`, `Cargo.toml`, `tauri.conf.json`), `mobile` (`package.json`, `package-lock.json`, `app.json`), `android/fw-app` (`AndroidManifest.xml`, `MainActivity.java`), and lockfiles to `0.2.0`.
+- **Version Alignment:** Bumped `VERSION`, all 6 Rust workspace crates (`fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`), `desktop` (`package.json`, `package-lock.json`, `Cargo.toml`, `tauri.conf.json`), `mobile` (`package.json`, `package-lock.json`, `app.json`), `android/fw-app` (`AndroidManifest.xml`, `MainActivity.java`, `build_fw_apk.py`), and lockfiles to `0.2.0`.
 
 ## 0.1.3
 
