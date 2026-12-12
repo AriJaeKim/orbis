@@ -5976,7 +5976,7 @@ fn respond_preflighted(
         return respond_verification(res, head, sessions, worktrees, token);
     }
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
-        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota);
+        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers);
     }
     if res == Resource::DispatchEvaluate {
         return respond_dispatch_evaluate(head, snap, now, host_memory);
