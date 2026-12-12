@@ -4,8 +4,9 @@ const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
 const [, script] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
 
-function setup(result, status = () => result, sizes = {}) {
+function setup(result, status = () => result, sizes = {}, saveConfig = body => ({ body })) {
   const requests = [];
+  const saved = [];
   const nodes = [];
   const createElement = () => {
     const node = {
@@ -20,6 +21,11 @@ function setup(result, status = () => result, sizes = {}) {
   const fetch = async (url, options) => {
     const method = options.method || "GET";
     requests.push([method, url]);
+    if (url === "/v1/rag/sync/config") {
+      saved.push(JSON.parse(options.body));
+      const reply = await saveConfig(saved.at(-1));
+      return { ok: reply.status === undefined, status: reply.status || 200, json: async () => reply.body };
+    }
     if (url === "/v1/rag/sync") {
       const info = await status();
       return { ok: info !== null, status: info === null ? 404 : 200, json: async () => info };
@@ -36,7 +42,7 @@ function setup(result, status = () => result, sizes = {}) {
     setTimeout(fn, ms) { if (ms === 1000) queueMicrotask(fn); } });
   const card = window.FW_RAG_VISUAL.mountFleet(createElement());
   const byText = text => nodes.find(n => n.textContent === text);
-  return { card, requests, byText, nodes };
+  return { card, requests, byText, nodes, saved };
 }
 
 async function metadata(sizes) {
@@ -156,4 +162,68 @@ test("slow or missing status cannot block refresh or manual sync", async () => {
   assert.equal(byText("Refresh").disabled, false);
   await byText("Sync Files").click();
   assert.ok(byText("Synced 2 files, 4 unchanged, 10 symbols indexed"));
+});
+
+const cadencePicker = nodes => nodes.find(n => n.className === "frc-select frc-autosync");
+
+test("auto-sync cadence picker saves the chosen cadence and shows what the daemon applied", async () => {
+  const info = { auto_sync_enabled: false, auto_sync_interval_secs: null };
+  const { card, requests, byText, nodes, saved } = setup({}, () => info, {}, body => ({
+    body: { auto_sync_enabled: body.enabled, auto_sync_interval_secs: body.enabled ? body.interval_secs : null }
+  }));
+  await card.load();
+  const pick = cadencePicker(nodes);
+  assert.equal(pick.hidden, false);
+  assert.equal(pick.value, "0");
+  pick.value = "900";
+  await pick.change();
+  assert.deepEqual(saved, [{ enabled: true, interval_secs: 900 }]);
+  assert.equal(requests.at(-1)[0] + " " + requests.at(-1)[1], "POST /v1/rag/sync/config");
+  assert.equal(pick.value, "900");
+  assert.equal(pick.disabled, false);
+  assert.ok(byText("Auto-sync: every 15m"));
+  assert.ok(byText("Auto-sync set to every 15m"));
+  pick.value = "0";
+  await pick.change();
+  assert.deepEqual(saved.at(-1), { enabled: false });
+  assert.equal(pick.value, "0");
+  assert.ok(byText("Auto-sync: off (manual Sync Files)"));
+  assert.ok(byText("Auto-sync turned off"));
+  // Saving reads nothing else: no extra status or contents requests.
+  assert.equal(requests.filter(([method, url]) => method === "POST" || url !== "/v1/rag/sync" && url !== "/api/rag/contents").length, 2);
+});
+
+test("auto-sync cadence picker rolls back and explains a failed save", async () => {
+  const info = { auto_sync_enabled: true, auto_sync_interval_secs: 300 };
+  const failures = [{ status: 400, body: { error: { code: "invalid_interval" } } }, { status: 409, body: { error: { code: "auto_sync_env_override" } } }];
+  const { card, byText, nodes } = setup({}, () => info, {}, () => failures.shift());
+  await card.load();
+  const pick = cadencePicker(nodes);
+  assert.equal(pick.value, "300");
+  pick.value = "60";
+  await pick.change();
+  assert.equal(pick.value, "300");
+  assert.equal(pick.disabled, false);
+  assert.ok(byText("Auto-sync not changed - invalid_interval"));
+  assert.ok(byText("Auto-sync: every 5m"));
+  pick.value = "3600";
+  await pick.change();
+  assert.equal(pick.value, "300");
+  assert.ok(byText("Auto-sync not changed - auto_sync_env_override"));
+});
+
+test("auto-sync cadence picker hides on older daemons, keeps odd cadences and locks on env override", async () => {
+  const replies = [{}, null, { auto_sync_enabled: true, auto_sync_interval_secs: 120 },
+    { auto_sync_enabled: true, auto_sync_interval_secs: 300, auto_sync_env_override: true }];
+  const { card, nodes } = setup({}, () => replies.shift());
+  const pick = cadencePicker(nodes);
+  await card.load();
+  assert.equal(pick.hidden, true);
+  await card.load(true);
+  assert.equal(pick.hidden, true);
+  await card.load(true);
+  assert.deepEqual([pick.hidden, pick.value, pick.disabled], [false, "120", false]);
+  await card.load(true);
+  assert.deepEqual([pick.hidden, pick.value, pick.disabled], [false, "300", true]);
+  assert.match(pick.title, /environment/);
 });

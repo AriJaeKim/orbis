@@ -944,6 +944,7 @@ pub struct Options {
     pub workspace_roots: crate::workspace_routes::WorkspaceRoots,
     /// Opt-in period of the background incremental RAG sync ticker (`None` = off). Set from
     /// `FW_RAG_AUTO_SYNC_SECS` or `daemon_rag_sync`, clamped to 60..=86400 s; needs the HTTP API.
+    /// Only the starting cadence: `POST /v1/rag/sync/config` changes it live.
     pub rag_auto_sync: Option<Duration>,
 }
 impl Options {
@@ -1427,14 +1428,17 @@ where
         if let Some(ref backend) = local_rag_backend {
             live_services = live_services.with_rag(Arc::clone(backend));
         }
-        if let Some((interval, path)) = options.rag_auto_sync.zip(
-            local_rag_backend
-                .as_deref()
-                .and_then(crate::live_routes::RagBackend::symbol_rebuild_path)
-                .map(Path::to_owned),
-        ) {
-            live_services.sync.set_auto_interval(Some(interval));
-            rag_auto_sync_plan = Some((Arc::clone(&live_services.sync), path, interval));
+        // The worker always runs (idle while off) so `POST /v1/rag/sync/config` can retune it live.
+        if let Some(path) = local_rag_backend
+            .as_deref()
+            .and_then(crate::live_routes::RagBackend::symbol_rebuild_path)
+            .map(Path::to_owned)
+        {
+            live_services.sync.set_auto_interval(options.rag_auto_sync);
+            if std::env::var_os(crate::rag_indexer::AUTO_SYNC_ENV).is_some() {
+                live_services.sync.lock_auto_interval_to_env();
+            }
+            rag_auto_sync_plan = Some((Arc::clone(&live_services.sync), path));
         }
         let mut composite_rag =
             crate::dynamic_rag::CompositeLocalRagRetriever::new().with_thread_state_dir(dir);
@@ -1548,12 +1552,11 @@ where
         })
         .transpose()?;
     let mut rag_auto_sync_worker = rag_auto_sync_plan
-        .map(|(state, path, interval)| {
+        .map(|(state, path)| {
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,
                 crate::dynamic_rag::RagPolicyStore::new(dir),
-                interval,
                 || crate::host::sample_memory().map(|snap| snap.used_percent),
             )
         })

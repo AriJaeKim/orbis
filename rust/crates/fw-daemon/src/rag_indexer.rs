@@ -8,14 +8,14 @@ use crate::{
 };
 use fw_core::{redact::scrub_for_export, secrets::redact_string};
 use rusqlite::{Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -39,6 +39,10 @@ const SKIP_RAM_CEILING: &str = "ram_ceiling";
 const SKIP_SYNC_RUNNING: &str = "sync_running";
 const SKIP_WORKER_UNAVAILABLE: &str = "worker_unavailable";
 const AUTO_SYNC_THREAD_NAME: &str = "rag-auto-sync";
+/// Largest `POST /v1/rag/sync/config` body (bytes); `{"enabled":true,"interval_secs":86400}` is 41.
+pub(crate) const MAX_CONFIG_BODY_BYTES: usize = 256;
+/// `config.json` file name inside the skill directory (the daemon's persistent configuration).
+const CONFIG_FILE: &str = "config.json";
 const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
@@ -54,14 +58,32 @@ struct Progress {
     languages: BTreeSet<&'static str>,
 }
 
-/// Manual/auto sync job state plus the daemon-lifetime auto-sync ticker status.
+/// Manual/auto sync job state, the daemon-lifetime auto-sync ticker status (also the live
+/// cadence the worker follows), and the condvar that wakes the worker when it changes.
 #[derive(Default)]
-pub(crate) struct SyncJob(Mutex<Job>, Mutex<AutoStatus>);
+pub(crate) struct SyncJob(Mutex<Job>, Mutex<AutoStatus>, Condvar);
 /// What `GET /v1/rag/sync` reports about the ticker; unlike `Job` it survives new runs.
 #[derive(Default)]
 struct AutoStatus {
-    interval_secs: Option<u64>,
+    /// Live cadence; `None` = auto-sync off.
+    interval: Option<Duration>,
+    /// Bumped on every cadence change so the worker restarts its countdown immediately.
+    generation: u64,
+    /// `FW_RAG_AUTO_SYNC_SECS` is set, so it overrides `config.json` and edits are refused.
+    env_locked: bool,
     skipped_reason: Option<&'static str>,
+}
+
+impl AutoStatus {
+    fn set_interval(&mut self, interval: Option<Duration>) {
+        if self.interval != interval {
+            self.generation += 1;
+        }
+        self.interval = interval;
+        if interval.is_none() {
+            self.skipped_reason = None;
+        }
+    }
 }
 #[derive(Default)]
 struct Job {
@@ -101,6 +123,13 @@ pub(crate) fn respond(
             return error(503, "worker_unavailable");
         }
     }
+    let out = report(&job, &live.sync);
+    drop(job);
+    json_response(200, &out)
+}
+
+/// The `GET /v1/rag/sync` body. Lock order is job, then auto status; never the reverse.
+fn report(job: &Job, sync: &SyncJob) -> Value {
     let state = if job.running {
         "running"
     } else if job.error.is_some() {
@@ -114,12 +143,101 @@ pub(crate) fn respond(
     out["id"] = json!(job.id);
     out["state"] = json!(state);
     out["error"] = json!(job.error);
-    drop(job);
-    let auto = live.sync.1.lock().unwrap_or_else(|e| e.into_inner());
-    out["auto_sync_enabled"] = json!(auto.interval_secs.is_some());
-    out["auto_sync_interval_secs"] = json!(auto.interval_secs);
+    let auto = lock(&sync.1);
+    out["auto_sync_enabled"] = json!(auto.interval.is_some());
+    out["auto_sync_interval_secs"] = json!(auto.interval.map(|d| d.as_secs()));
+    out["auto_sync_env_override"] = json!(auto.env_locked);
     out["last_auto_sync_skipped_reason"] = json!(auto.skipped_reason);
+    out
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigRequest {
+    enabled: bool,
+    interval_secs: Option<u64>,
+}
+
+/// `POST /v1/rag/sync/config`: persists `daemon_rag_sync` into `config.json` and retunes the
+/// live worker, so the new cadence applies at once. Replies with the `GET /v1/rag/sync` body.
+pub(crate) fn respond_config(head: &Head<'_>, live: Option<&LiveServices>) -> Response {
+    let Some(live) = live else {
+        return error(503, "rag_unavailable");
+    };
+    let limits = fw_core::json::Limits {
+        max_bytes: MAX_CONFIG_BODY_BYTES,
+        ..Default::default()
+    };
+    let Some(request) = fw_core::json::parse_strict(head.body, limits)
+        .ok()
+        .and_then(|value| serde_json::from_value::<ConfigRequest>(value).ok())
+        .filter(|_| head.query.is_none())
+    else {
+        return error(400, "invalid_request");
+    };
+    let interval = match (request.enabled, request.interval_secs) {
+        (false, _) => None,
+        (true, secs) => {
+            let secs = secs.unwrap_or(DEFAULT_RAG_AUTO_SYNC_SECS);
+            if !(MIN_RAG_AUTO_SYNC_SECS..=MAX_RAG_AUTO_SYNC_SECS).contains(&secs) {
+                return error(400, "invalid_interval");
+            }
+            Some(Duration::from_secs(secs))
+        }
+    };
+    if live.rag.as_ref().and_then(|r| r.symbol_rebuild_path()).is_none() {
+        return error(503, "symbol_index_unavailable");
+    }
+    let Some(skill_dir) = live.skill_dir.as_deref() else {
+        return error(503, "config_unavailable");
+    };
+    // Held across the file write so concurrent edits cannot interleave or reorder.
+    let mut auto = lock(&live.sync.1);
+    if auto.env_locked {
+        return error(409, "auto_sync_env_override");
+    }
+    if let Err(code) = persist_config(skill_dir, interval) {
+        return error(500, code);
+    }
+    auto.set_interval(interval);
+    drop(auto);
+    live.sync.2.notify_all();
+    let job = lock(&live.sync.0);
+    let out = report(&job, &live.sync);
+    drop(job);
     json_response(200, &out)
+}
+
+/// Atomically rewrites `<skill_dir>/config.json` with the new `daemon_rag_sync` section and
+/// every other key untouched. A missing file starts empty; an unreadable or non-object one is
+/// left alone rather than overwritten.
+fn persist_config(skill_dir: &Path, interval: Option<Duration>) -> Result<(), &'static str> {
+    let path = skill_dir.join(CONFIG_FILE);
+    let limits = fw_core::json::Limits::default();
+    storage::verify_dir_no_reparse(skill_dir).map_err(|_| "config_unreadable")?;
+    let mut config = match storage::read(&path, limits.max_bytes) {
+        Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).map_err(|_| "config_invalid")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(_) => return Err("config_unreadable"),
+    };
+    let root = config.as_object_mut().ok_or("config_invalid")?;
+    let mut section = match root.remove(AUTO_SYNC_CONFIG_KEY) {
+        Some(Value::Object(section)) => section,
+        _ => Default::default(),
+    };
+    section.insert("enabled".into(), json!(interval.is_some()));
+    // A leftover `interval_secs` would keep the ticker on, so it only exists while enabled.
+    match interval {
+        Some(interval) => section.insert("interval_secs".into(), json!(interval.as_secs())),
+        None => section.remove("interval_secs"),
+    };
+    root.insert(AUTO_SYNC_CONFIG_KEY.into(), Value::Object(section));
+    let bytes = serde_json::to_vec_pretty(&config).map_err(|_| "config_write_failed")?;
+    storage::atomic(&path, &bytes, None).map_err(|_| "config_write_failed")
 }
 
 /// Starts a detached `rag-sync` worker; the caller holds the job lock and has checked `!running`.
@@ -171,61 +289,101 @@ pub(crate) fn auto_sync_interval(config: &Value, env: Option<&str>) -> Option<Du
 }
 
 impl SyncJob {
-    /// Records the configured period so `GET /v1/rag/sync` can report it (`None` = disabled).
+    /// Sets the live period (`None` = off), reports it from `GET /v1/rag/sync` and wakes the
+    /// worker so the new cadence applies at once.
     pub(crate) fn set_auto_interval(&self, interval: Option<Duration>) {
-        self.1
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .interval_secs = interval.map(|d| d.as_secs());
+        lock(&self.1).set_interval(interval);
+        self.2.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_interval_secs(&self) -> Option<u64> {
+        lock(&self.1).interval.map(|d| d.as_secs())
+    }
+
+    /// Marks `FW_RAG_AUTO_SYNC_SECS` as controlling the cadence, so config edits are refused.
+    pub(crate) fn lock_auto_interval_to_env(&self) {
+        lock(&self.1).env_locked = true;
     }
 }
 
-/// Opt-in background thread that starts an incremental sync every `interval`.
+/// Background thread that starts an incremental sync every live interval. It always runs
+/// (idle while auto-sync is off) so a cadence set at runtime takes effect without a restart.
 pub(crate) struct AutoSyncWorker {
     stop: Arc<AtomicBool>,
+    state: Arc<SyncJob>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl AutoSyncWorker {
     /// `ram_pct` reads host RAM usage in percent (`None` = unreadable, which does not block).
+    /// The cadence comes from `state` ([`SyncJob::set_auto_interval`]).
     pub(crate) fn spawn(
         state: Arc<SyncJob>,
         path: PathBuf,
         store: RagPolicyStore,
-        interval: Duration,
         ram_pct: impl Fn() -> Option<f64> + Send + 'static,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let worker_state = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name(AUTO_SYNC_THREAD_NAME.into())
             .spawn(move || {
-                // `park_timeout` returns early on `unpark`, so shutdown never waits for a tick.
-                // A sync that is still running is detached and never awaited here.
+                // The condvar wakes on shutdown and on every cadence change, so neither waits
+                // for a tick. A sync that is still running is detached and never awaited here.
+                let state = worker_state;
+                let wait = |auto, timeout: Option<Duration>| match timeout {
+                    Some(left) => state
+                        .2
+                        .wait_timeout(auto, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0,
+                    None => state.2.wait(auto).unwrap_or_else(|e| e.into_inner()),
+                };
+                let mut auto = lock(&state.1);
                 loop {
-                    let due = Instant::now() + interval;
-                    while let Some(left) = due.checked_duration_since(Instant::now()) {
-                        if worker_stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        thread::park_timeout(left);
-                    }
                     if worker_stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    auto_tick(&state, &path, &store, &ram_pct);
+                    let Some(interval) = auto.interval else {
+                        auto = wait(auto, None);
+                        continue;
+                    };
+                    let generation = auto.generation;
+                    let due = Instant::now() + interval;
+                    let tick_due = loop {
+                        if worker_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if auto.generation != generation {
+                            break false;
+                        }
+                        let Some(left) = due.checked_duration_since(Instant::now()) else {
+                            break true;
+                        };
+                        auto = wait(auto, Some(left));
+                    };
+                    if tick_due {
+                        drop(auto);
+                        auto_tick(&state, &path, &store, &ram_pct);
+                        auto = lock(&state.1);
+                    }
                 }
             })?;
         Ok(Self {
             stop,
+            state,
             handle: Some(handle),
         })
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Taking the lock orders this wakeup after the worker either saw `stop` or is waiting.
+        drop(lock(&self.state.1));
+        self.state.2.notify_all();
         if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -256,7 +414,7 @@ fn auto_tick(
                 .map(|_| SKIP_WORKER_UNAVAILABLE)
         }
     };
-    state.1.lock().unwrap_or_else(|e| e.into_inner()).skipped_reason = skipped;
+    lock(&state.1).skipped_reason = skipped;
 }
 
 fn language(path: &Path) -> Option<&'static str> {
@@ -939,11 +1097,11 @@ mod tests {
         }
 
         fn worker(&self, interval: Duration, ram: Option<f64>) -> AutoSyncWorker {
+            self.state.set_auto_interval(Some(interval));
             AutoSyncWorker::spawn(
                 Arc::clone(&self.state),
                 self.path.clone(),
                 self.store.clone(),
-                interval,
                 move || ram,
             )
             .unwrap()
@@ -1068,10 +1226,90 @@ mod tests {
         let state = SyncJob::default();
         let report = |s: &SyncJob| {
             let auto = s.1.lock().unwrap();
-            (auto.interval_secs, auto.skipped_reason)
+            (auto.interval.map(|d| d.as_secs()), auto.skipped_reason)
         };
         assert_eq!(report(&state), (None, None));
         state.set_auto_interval(Some(Duration::from_secs(300)));
         assert_eq!(report(&state), (Some(300), None));
+    }
+
+    #[test]
+    fn live_cadence_changes_enable_retune_and_disable_the_running_worker() {
+        let fx = AutoFixture::new("auto-sync-live");
+        let mut worker =
+            AutoSyncWorker::spawn(Arc::clone(&fx.state), fx.path.clone(), fx.store.clone(), || Some(10.0))
+                .unwrap();
+        thread::sleep(TEST_TICK * 3);
+        assert_eq!(fx.job().0, 0, "an idle worker never syncs while auto-sync is off");
+        // Off -> on wakes the idle worker.
+        fx.state.set_auto_interval(Some(TEST_TICK));
+        fx.wait("first tick after enabling", |f| f.job().0 > 0);
+        // On -> off stops further ticks (a tick already in flight may still finish).
+        fx.state.set_auto_interval(None);
+        fx.wait("in-flight sync finish", |f| !f.job().1);
+        let stopped_at = fx.job().0;
+        thread::sleep(TEST_TICK * 4);
+        assert_eq!(fx.job().0, stopped_at, "disabled worker must not start syncs");
+        assert_eq!(fx.skipped(), None);
+        // A far-off cadence is abandoned at once when retuned to a short one.
+        fx.state.set_auto_interval(Some(Duration::from_secs(MAX_RAG_AUTO_SYNC_SECS)));
+        thread::sleep(TEST_TICK * 2);
+        assert_eq!(fx.job().0, stopped_at);
+        fx.state.set_auto_interval(Some(TEST_TICK));
+        fx.wait("tick after retune", |f| f.job().0 > stopped_at);
+        let started = Instant::now();
+        worker.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    fn config_fixture(label: &str, raw: Option<&str>) -> PathBuf {
+        let dir = storage::tests::temp_root(label);
+        if let Some(raw) = raw {
+            fs::write(dir.join(CONFIG_FILE), raw).unwrap();
+        }
+        dir
+    }
+
+    fn read_config(dir: &Path) -> Value {
+        serde_json::from_slice(&fs::read(dir.join(CONFIG_FILE)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn persist_config_keeps_other_keys_and_drops_a_stale_interval() {
+        let dir = config_fixture(
+            "auto-sync-persist",
+            Some(r#"{"daemon_http":{"enabled":true,"port":7777},"daemon_rag_sync":{"interval_secs":600,"note":"mine"},"z":[1,2]}"#),
+        );
+        persist_config(&dir, Some(Duration::from_secs(900))).unwrap();
+        let on = read_config(&dir);
+        assert_eq!(on["daemon_http"], json!({"enabled": true, "port": 7777}));
+        assert_eq!(on["z"], json!([1, 2]));
+        assert_eq!(
+            on["daemon_rag_sync"],
+            json!({"interval_secs": 900, "note": "mine", "enabled": true})
+        );
+        assert_eq!(auto_sync_interval(&on, None), Some(Duration::from_secs(900)));
+        persist_config(&dir, None).unwrap();
+        let off = read_config(&dir);
+        assert_eq!(off["daemon_rag_sync"], json!({"note": "mine", "enabled": false}));
+        assert_eq!(off["daemon_http"], on["daemon_http"]);
+        assert_eq!(auto_sync_interval(&off, None), None, "off must survive a restart");
+        let leftovers = fs::read_dir(&dir).unwrap().filter_map(Result::ok).count();
+        assert_eq!(leftovers, 1, "the temp file was renamed away");
+    }
+
+    #[test]
+    fn persist_config_creates_a_missing_file_and_never_clobbers_a_bad_one() {
+        let fresh = config_fixture("auto-sync-fresh", None);
+        persist_config(&fresh, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(
+            read_config(&fresh),
+            json!({"daemon_rag_sync": {"enabled": true, "interval_secs": 60}})
+        );
+        for raw in ["{broken", "[1]", r#"{"a":1,"a":2}"#] {
+            let dir = config_fixture("auto-sync-bad", Some(raw));
+            assert_eq!(persist_config(&dir, None), Err("config_invalid"), "{raw}");
+            assert_eq!(fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), raw);
+        }
     }
 }
