@@ -52,3 +52,20 @@ it("includes a native macOS icon in the desktop bundle", () => {
   const icon = bundle.icon.find((file: string) => file.endsWith(".icns"));
   expect(read("src-tauri/" + icon).slice(0, 4)).toBe("icns");
 });
+
+it("uses the same paired glass recipe for Ultra Clear cards and overlays", () => {
+  const layer = html.split("@layer ultra-clear {")[1].split("</style>")[0];
+  const [selectors, declarations] = layer.split("}", 1)[0].split("{");
+  const scope = ':root[data-fw-surface="ultra_clear"] body :where(';
+  expect(selectors.trim().startsWith(scope)).toBe(true);
+  const targets = selectors.trim().slice(scope.length, -1).split(",").map(s => s.trim());
+  expect(targets).toEqual(expect.arrayContaining([
+    ".panel", ".fw-proj-card", ".setting-group", ".provider-card", "#fwMainConsoleLiveFeed",
+    "#fwOrchOutputs", "#promptComposer", ".orch-compose-card", ".fw-chats-sidebar",
+    ".inbox-drawer", ".fw-sb-workers-pane", ".settings-sheet", "#fwModelSheet .fw-ms-panel",
+    ".fw-cmd-modal", "dialog[open]", ".app-header", ".bottom-nav.is-pill-open", ".attach-chip",
+  ]));
+  expect(declarations).toContain("background: var(--u-card) !important;");
+  expect(declarations).toContain("border: 1px solid var(--u-line) !important;");
+  expect(declarations).toMatch(/backdrop-filter: (var\(--u-surface-blur\) !important);\s*-webkit-backdrop-filter: \1;/);
+});
