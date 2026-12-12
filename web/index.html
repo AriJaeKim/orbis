@@ -68786,10 +68786,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }));
   }
   let t3Snapshot = [];
-  function t3Option(id) {
+  function t3Option(id, defaultChecked = false) {
     const input = document.getElementById(id);
     const key = "fw." + id + ".v1";
-    try { input.checked = localStorage.getItem(key) === "1"; } catch (_) {}
+    let saved = null;
+    try { saved = localStorage.getItem(key); } catch (_) {}
+    input.checked = saved === null ? defaultChecked : saved === "1";
     input.onchange = () => {
       try { localStorage.setItem(key, input.checked ? "1" : "0"); } catch (_) {}
       refreshT3Views();
@@ -68798,10 +68800,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return input;
   }
   const t3Console = t3Option("t3Console");
-  const t3Running = t3Option("t3Running");
+  const t3Running = t3Option("t3Running", true);
   function refreshT3Views() {
-    if (activeFilter === "running" && !searchInput.value) t3Recent();
-    updateFloatingPill();
+    if (typeof activeFilter !== "undefined" && activeFilter === "running" && (typeof searchInput === "undefined" || !searchInput.value)) t3Recent();
+    if (typeof updateFloatingPill === "function") updateFloatingPill();
+    else if (typeof renderMainConsoleLiveFeed === "function") renderMainConsoleLiveFeed();
   }
   function t3RunningThreads() {
     return t3Running.checked ? t3Snapshot.filter(t => t.openRun || isRunningStatus(t.status)) : [];
@@ -69712,7 +69715,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const did = String(d.id || d.task_id || d.thread_id || "");
       if (!did || seen.has("del:" + did)) return;
       seen.add("del:" + did);
-      const txt = String(d.summary || d.result || d.error || "").trim();
+      let txt = String(d.summary || d.result || d.text || d.error || "").trim();
+      if (txt.startsWith("{")) {
+        try {
+          const { result } = JSON.parse(txt);
+          if (typeof result === "string" && result.trim()) txt = result.trim();
+        } catch (_) { /* Keep the original preview for incomplete JSON. */ }
+      }
       if (!txt) return;
       out.push({
         id: did,
@@ -69782,6 +69791,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     const runningItems = collectRunningItems();
+    const runningIds = new Set(runningItems.flatMap(it => [it.id, it.thread_id]));
+    const t3RunningList = typeof t3RunningThreads === "function" ? t3RunningThreads() : [];
+    for (const thread of t3RunningList) {
+      if (!thread.id || runningIds.has(thread.id)) continue;
+      runningIds.add(thread.id);
+      runningItems.push({
+        id: thread.id, title: thread.title, model: thread.model, source: "T3",
+        snippet: thread.preview || thread.status, _t3Thread: thread
+      });
+    }
     const orchItems = collectOrchestratorOutputItems().concat(t3Outputs());
     if (!runningItems.length && !orchItems.length) {
       if (existing) existing.remove();
@@ -69829,7 +69848,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         snipSpan.textContent = it.snippet ? ("— " + String(it.snippet)) : "";
         row.append(dot, titleSpan, metaSpan, snipSpan);
         row.addEventListener("click", () => {
-          if (it._isDelegate && typeof window.__fwOpenSubagentInspector === "function") {
+          if (it._t3Thread) {
+            t3Open(it._t3Thread);
+          } else if (it._isDelegate && typeof window.__fwOpenSubagentInspector === "function") {
             window.__fwOpenSubagentInspector(it.id || null);
           } else if (it.thread_id || it.id) {
             const targetId = String(it.thread_id || it.id);
@@ -70435,7 +70456,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function updateFloatingPill() {
-    if (!floatPill || !floatText) return renderMainConsoleLiveFeed();
+    updateFloatingPillCounts();
+    renderMainConsoleLiveFeed();
+  }
+  function updateFloatingPillCounts() {
+    if (!floatPill || !floatText) return;
     const runningCount = t3RunningThreads().length + collectRunningItems().filter((it) => it && it.source !== "CORE Gate").length;
     const gq = (window.liveData && window.liveData.gate_queue) ? window.liveData.gate_queue : {};
     const qRun = Array.isArray(gq.running) ? gq.running.length : (Number(gq.running) || 0);
@@ -70447,7 +70472,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     } else {
       floatPill.classList.add("is-hidden");
     }
-    renderMainConsoleLiveFeed();
   }
 
   if (filterWrap) {

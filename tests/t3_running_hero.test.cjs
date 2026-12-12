@@ -1,0 +1,71 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+
+function element() {
+  return {
+    style: {}, children: [], setAttribute() {}, querySelector() { return null; },
+    replaceChildren() { this.children = []; },
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(node) { this.append(node); },
+    addEventListener(type, handler) { this[type] = handler; }
+  };
+}
+
+function setup(saved = null) {
+  const ctx = vm.createContext({
+    document: { getElementById: element, createElement: element },
+    localStorage: { getItem: key => key === "fw.t3Running.v1" ? saved : null },
+    window: {}, allSchedules: [], allDelegates: [], streamEl: element(),
+    activeFilter: "", activeThreadId: "", isDockedOrch: false,
+    updateFloatingPill() { ctx.renderMainConsoleLiveFeed(); }, isRunningStatus: status => status === "running",
+    collectRunningItems: () => [{ thread_id: "existing" }],
+    t3Open: thread => { ctx.opened = thread; }
+  });
+  function run(start, end) {
+    const i = html.indexOf(start);
+    const j = html.indexOf(end, i);
+    assert.ok(i >= 0 && j > i);
+    vm.runInContext(html.slice(i, j), ctx);
+  }
+  run("let t3Snapshot = [];", "let t3Pending;");
+  run("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"');
+  return ctx;
+}
+
+test("Running defaults on, console output defaults off, and saved choices win", () => {
+  for (const saved of [null, "0", "1"]) {
+    const ctx = setup(saved);
+    assert.equal(vm.runInContext("t3Running.checked", ctx), saved !== "0");
+    assert.equal(vm.runInContext("t3Console.checked", ctx), false);
+  }
+});
+
+test("T3 refresh renders unique running threads and opens the tapped thread", () => {
+  const ctx = setup();
+  const thread = { id: "one", title: "Build", model: "model", preview: "Starting", openRun: true };
+  ctx.threads = [thread, thread, { id: "existing", openRun: true }, { id: "idle", status: "idle" },
+    { id: "two", status: "running" }];
+  vm.runInContext("t3Snapshot = threads; refreshT3Views()", ctx);
+  const [header, existing, first, second] = ctx.streamEl.children[0].children;
+  assert.equal(header.textContent, "Running now (3)");
+  assert.equal(first.children[1].textContent, "Build");
+  assert.match(first.children[2].textContent, /model.*T3/);
+  assert.match(first.children[3].textContent, /Starting/);
+  assert.match(second.children[3].textContent, /running/);
+  first.click();
+  assert.equal(ctx.opened, thread);
+});
+
+test("delegate previews unwrap string results before truncation and preserve other text", () => {
+  const ctx = setup();
+  for (const field of ["summary", "text", "result"]) {
+    ctx.allDelegates = [{ id: "d", [field]: JSON.stringify({ telemetry: "x".repeat(300), result: " Done " }) }];
+    assert.equal(ctx.collectOrchestratorOutputItems()[0].text, "Done");
+  }
+  for (const summary of ["plain", "{partial", '{"result":" "}', '{"result":42}', "{}"]) {
+    ctx.allDelegates = [{ id: "d", summary }];
+    assert.equal(ctx.collectOrchestratorOutputItems()[0].text, summary);
+  }
+});
