@@ -15,6 +15,11 @@ pub(super) fn sample() -> Option<MemorySnapshot> {
     let mut total = 0u64;
     let mut len = size_of_val(&total);
     let mut count = libc::HOST_VM_INFO64_COUNT;
+    const REQUIRED_VM_INFO64_COUNT: u32 = ((std::mem::offset_of!(
+        libc::vm_statistics64,
+        compressor_page_count
+    ) + size_of::<u32>())
+        / size_of::<libc::integer_t>()) as u32;
     // SAFETY: the output buffers match hw.memsize and HOST_VM_INFO64. Check
     // both return codes and lengths before using the counters.
     let (page_size, vm) = unsafe {
@@ -33,7 +38,7 @@ pub(super) fn sample() -> Option<MemorySnapshot> {
                 (&raw mut vm).cast(),
                 &mut count,
             ) != libc::KERN_SUCCESS
-            || count != libc::HOST_VM_INFO64_COUNT
+            || count < REQUIRED_VM_INFO64_COUNT
         {
             return None;
         }
@@ -47,7 +52,7 @@ pub(super) fn sample() -> Option<MemorySnapshot> {
     if used == 0 {
         return None;
     }
-    snapshot_from_bytes(total, total.checked_sub(used)?)
+    snapshot_from_bytes(total, total.saturating_sub(used))
 }
 
 pub(super) fn sample_commit() -> Option<CommitSnapshot> {
