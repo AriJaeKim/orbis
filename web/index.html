@@ -16597,10 +16597,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                     <span class="orb-power-switch-track"><span class="orb-power-switch-knob"></span></span>
                     <span id="orb-lbl-node-toggle">ON</span>
                   </button>
-                  <button class="fw-min-btn" type="button" data-min-target="orbit-inspector" aria-expanded="true" aria-label="Minimize Node Inspector" title="Minimize / Expand">&minus;</button>
+                  <button class="fw-min-btn" type="button" data-min-target="orbit-inspector" aria-expanded="true" aria-controls="orbInspectorBody" aria-label="Toggle selected shell inspector" title="Minimize / Expand">&minus;</button>
                 </div>
               </div>
-              <div class="orb-panel-body">
+              <div class="orb-panel-body" id="orbInspectorBody">
                 <p class="orb-insp-desc" id="orb-insp-desc">Central local orchestrator bus coordinating provider routing, ledger writes, and local reading health.</p>
                 <div class="orb-insp-grid">
                   <div class="orb-insp-stat">
@@ -16637,14 +16637,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
               </summary>
               <div class="fw-declutter-body">
-            <section class="orb-panel" id="orbDirectoryPanel" data-min-id="orbit-directory" aria-label="Fleet topology directory">
-              <div class="orb-panel-head" hidden aria-hidden="true" style="display:none;">
-                <div class="orb-panel-title-wrap">
-                  <span class="orb-panel-kicker">TOPOLOGY DIRECTORY</span>
-                  <span class="orb-panel-title">Fleet Nodes</span>
-                </div>
-                <button class="fw-min-btn" type="button" data-min-target="orbit-directory" aria-expanded="true" aria-label="Minimize Fleet Topology Directory" title="Minimize / Expand">&minus;</button>
-              </div>
+            <section id="orbDirectoryPanel" aria-label="Fleet topology directory">
+              <span class="orb-panel-title" hidden>Fleet Nodes</span>
               <div class="orb-shell-tabs" role="tablist" aria-label="Filter by orbital shell">
                 <button type="button" class="orb-shell-tab is-active" id="orb-tab-all" data-orb-shell="all" role="tab" aria-selected="true">All</button>
                 <button type="button" class="orb-shell-tab" id="orb-tab-core" data-orb-shell="core" role="tab" aria-selected="false">Core</button>
@@ -93707,8 +93701,6 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 :root[data-fw-surface="transparent"] body #tab-constellation .orb-panel,
 :root[data-fw-surface="transparent"] body #tab-constellation .orbit-prompter,
 :root[data-fw-surface="transparent"] body #tab-constellation .fw5-tile,
-:root[data-fw-surface="transparent"] body #tab-constellation .orb-workspace,
-:root[data-fw-surface="transparent"] body #tab-constellation .orb-console,
 :root[data-fw-surface="transparent"] body #tab-constellation .orb-calm-summary-pill,
 :root[data-fw-surface="transparent"] body #tab-constellation .orb-hud-alert,
 :root[data-fw-surface="transparent"] body #tab-constellation .orb-stage-hint,
@@ -93910,7 +93902,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     .fw-ti-node, .theme-card, .ob-mode-card, .fw-rag-opt,
     .companion-avatar-opt, .fw-sb-guide, #tab-constellation .orb-bezel, #tab-constellation .orb-stage-shell,
     #tab-constellation .orb-stage-bar, #tab-constellation .orb-kpi-grid, #tab-constellation .orb-panel, #tab-constellation .orbit-prompter,
-    #tab-constellation .fw5-tile, #tab-constellation .orb-workspace, #tab-constellation .orb-console, #tab-constellation .orb-calm-summary-pill,
+    #tab-constellation .fw5-tile, #tab-constellation .orb-calm-summary-pill,
     #tab-constellation .orb-hud-alert, #tab-constellation .orb-stage-hint, #tab-constellation .orb-cam-controls, #tab-constellation .orb-node-label,
     .proj-card, .fw-p3-delegate-card, .fw-ms-card, .fw-pu-card,
     .fw-subagents-card, .fw-chat-subagent-card, .orch-subagent-card, .orch-t3-card,
@@ -93953,6 +93945,44 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     -webkit-backdrop-filter: var(--u-surface-blur) !important;
     color: var(--ink) !important;
     --ink-3: var(--ink-2);
+  }
+
+  /* Keep layout-only ancestors clear so adjacent cards have independent edges. */
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) body :where(
+    .app-main, #tab-overview, .fw-chats-shell, #orchPageOverlay, #orchPage, #orchStream,
+    #tab-constellation, #tab-constellation :is(.orb-app, .orb-workspace, .orb-console,
+      .orb-stage-canvas-wrap canvas, .orb-flowchart-mount, .orbis-flow,
+      .fw-declutter-body, #orbDirectoryPanel)
+  ) {
+    background: transparent !important;
+  }
+
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) body :where(
+    #orchPage .orch-top, .orch-topbar, .fw-chats-header, .fw-chats-main,
+    #tab-constellation :is(
+      .orb-bezel, .orb-stage-shell, .orb-stage-header-bar, .orb-stage-canvas-wrap,
+      .orb-stage-footer, .orb-legend-badge, .orb-hud-tag, .orb-fallback-banner,
+      .orb-mode-bar, .orb-mode-btn, .orb-bar-btn, .orb-bar-select, .orb-cam-btn,
+      .orb-hw-btn, .orb-density-pill, .orb-scenario-pill, .orb-sim-group,
+      .orb-guide-btn, .orb-guide-item, .orb-guide-key, .orb-guide-tabs, .orb-guide-tab,
+      .orb-live-feed-stream, .orb-kpi-grid, #orbInspectorPanel, #fwOrbDirectoryDetails,
+      #fwOrbPrompterDetails, .orb-insp-grid, .orb-neighbor-chip, .orb-power-toggle,
+      .orb-shell-tabs, .orb-shell-tab, .orb-node-row, .orbit-prompter-input,
+      .orbit-prompter-receipt, .orbis-flow__stage, .orbis-flow__heading,
+      .orbis-flow__card, .orbis-flow__badge, .orbis-flow__drawer
+    )
+  ) {
+    background: var(--u-card) !important;
+    border: 1px solid var(--u-line) !important;
+    backdrop-filter: var(--u-surface-blur) !important;
+    -webkit-backdrop-filter: var(--u-surface-blur) !important;
+    color: var(--ink) !important;
+  }
+
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"])
+    #tab-constellation :is(.orb-mode-btn, .orb-shell-tab, .orb-node-row, .orb-guide-tab):is(.is-active, [aria-selected="true"]) {
+    border-color: var(--accent) !important;
+    background: color-mix(in srgb, var(--accent) 18%, var(--u-card)) !important;
   }
 
   :root[data-fw-surface="ultra_clear"] body :is(.sub-tab, .subtab, .filter-pill, .fw-chats-chip,
