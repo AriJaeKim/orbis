@@ -23,7 +23,7 @@ fn print_help() {
                   [--keep-delivery-receipts] [--omit-empty-metadata | --keep-empty-metadata]\n\
          \n\
          OPTIONS:\n\
-           --skill-dir DIR        Fleet Watch data/skill directory (default: current directory)\n\
+           --skill-dir DIR        Fleet Watch data/skill directory (default: FW_SKILL_DIR, FLEET_WATCH_SKILL_DIR, then ~/.claude/skills/usage-ledger)\n\
            --queue-file FILE      Markdown work queue file for queue_status\n\
            --collab-file FILE     Agent-collab channel: adds collab_read, collab_post, collab_status,\n\
                                   roster_status, collab_headers and collab_fetch (off unless given)\n\
@@ -41,6 +41,24 @@ fn print_help() {
            -V, --version          Print version and exit\n\
            -h, --help             Print this help and exit"
     );
+}
+
+/// An explicit `--skill-dir` (made absolute against the working directory), else the
+/// default shared with `fw-daemon` and `fleet-watch` (`FW_SKILL_DIR`,
+/// `FLEET_WATCH_SKILL_DIR`, then the Claude `skills/usage-ledger` folder), else the
+/// working directory.
+fn resolve_skill_dir(
+    explicit: Option<PathBuf>,
+    shared_default: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let cwd = || {
+        env::current_dir().map_err(|_| "could not determine current working directory".to_owned())
+    };
+    match explicit.or(shared_default) {
+        Some(p) if p.is_absolute() => Ok(p),
+        Some(p) => Ok(cwd()?.join(p)),
+        None => cwd(),
+    }
 }
 
 fn parse_args() -> Result<Option<ServerConfig>, String> {
@@ -161,19 +179,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
         return Err("--queue-file and --sources-config are mutually exclusive".to_owned());
     }
 
-    let resolved_skill = match skill_dir {
-        Some(p) => {
-            if p.is_absolute() {
-                p
-            } else {
-                env::current_dir()
-                    .map_err(|_| "could not determine current working directory".to_owned())?
-                    .join(p)
-            }
-        }
-        None => env::current_dir()
-            .map_err(|_| "could not determine current working directory".to_owned())?,
-    };
+    let resolved_skill = resolve_skill_dir(skill_dir, fw_core::skill_dir::default_skill_dir())?;
 
     let resolved_queue = if let Some(cfg_path) = sources_config {
         load_sources_config(&cfg_path)?
@@ -235,5 +241,33 @@ fn main() -> ExitCode {
             eprintln!("fw-mcp: io error: {}", e.kind());
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_skill_dir_beats_the_shared_default() {
+        let explicit = env::temp_dir().join("explicit-skill");
+        let shared = env::temp_dir().join("shared-skill");
+        let got = resolve_skill_dir(Some(explicit.clone()), Some(shared)).unwrap();
+        assert_eq!(got, explicit);
+    }
+
+    #[test]
+    fn missing_flag_uses_the_shared_default_instead_of_the_working_directory() {
+        let shared = env::temp_dir().join("shared-skill");
+        let got = resolve_skill_dir(None, Some(shared.clone())).unwrap();
+        assert_eq!(got, shared);
+        assert_ne!(got, env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn relative_values_resolve_against_the_working_directory_and_none_falls_back_to_it() {
+        let cwd = env::current_dir().unwrap();
+        assert_eq!(resolve_skill_dir(Some(PathBuf::from("rel")), None).unwrap(), cwd.join("rel"));
+        assert_eq!(resolve_skill_dir(None, None).unwrap(), cwd);
     }
 }

@@ -36,6 +36,8 @@ fw-daemon --status --json
 fleet-watch doctor --json
 ```
 
+`fw-daemon`, `fleet-watch`, and `fw-mcp` share one default data folder: `FW_SKILL_DIR`, then `FLEET_WATCH_SKILL_DIR`, then `skills/usage-ledger` under `CLAUDE_CONFIG_DIR` (default `~/.claude`). On Windows, `fw-daemon` is a console program: `--run` stays in your terminal, and `--status --json` and `--start --no-task --json` print to it. `fw-daemon --stop` leaves a `daemon/stopped.json` marker so logon and supervisors do not restart the daemon. Running `fw-daemon --run` from a terminal, or `fw-daemon --start`, clears the marker. A background or supervised `--run` keeps honoring it and prints `"started": false` with `"reason": "stopped_marker_present"`.
+
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
 
 ## File visibility

@@ -4,6 +4,11 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
+### Fixed
+
+- **One default skill directory (#203):** `fw-daemon`, `fleet-watch`, and `fw-mcp` resolve the same default folder through `fw_core::skill_dir`, and `fw-mcp` honors `FW_SKILL_DIR` and `FLEET_WATCH_SKILL_DIR`. Explicit `--skill-dir` and `--state-dir` still win.
+- **Windows console and `--run` after `--stop` (#205):** `fw-daemon.exe` is a console program, so PowerShell waits for it and shows its JSON. Background runs release any console they were given and spawns keep `CREATE_NO_WINDOW`. `fw-daemon --run` from a terminal clears `stopped.json`; supervised runs report `stopped_marker_present` instead of exiting silently.
+
 ## 0.2.0
 
 Major feature, security, and cross-platform release for **Orbis** (PRs #14, #20, and #29–#151).

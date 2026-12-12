@@ -35,6 +35,7 @@ pub mod secrets;
 pub mod shared_checkout_guard;
 #[cfg(feature = "signing")]
 pub mod signing;
+pub mod skill_dir;
 pub mod skills_guard;
 pub mod skills_validator;
 pub mod slot_refill;
