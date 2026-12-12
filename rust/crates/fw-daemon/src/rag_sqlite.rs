@@ -103,7 +103,7 @@ const DEFAULT_DOCS_SOURCE: &str = "docs";
 const DEFAULT_DOCS_KIND: &str = "doc";
 const DEFAULT_FILE_KIND: &str = "file";
 
-const SQLITE_SIDECAR_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
+const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 const VECTOR_TABLE_CANDIDATES: [&str; 2] = ["vectors", "embeddings"];
 
 /// Generic prompt verbs/nouns deprioritized during the fast high-specificity FTS5 pass
@@ -183,7 +183,7 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
     }
 }
 
-fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
+pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let mut sidecar_os = db_path.as_os_str().to_os_string();
         sidecar_os.push(suffix);
@@ -195,7 +195,7 @@ fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
     true
 }
 
-fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Connection> {
+pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Connection> {
     if !validate_sidecars_no_reparse(path) {
         return None;
     }

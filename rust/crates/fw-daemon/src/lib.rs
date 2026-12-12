@@ -60,6 +60,7 @@ pub mod queued_run_order;
 pub mod preview_routes;
 pub mod provider_eval;
 pub mod provider_ingest;
+mod rag_collections;
 pub mod rag_sqlite;
 pub mod regression;
 pub mod restart_continuation;

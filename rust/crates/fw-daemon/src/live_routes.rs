@@ -972,7 +972,7 @@ impl RagBackend for LocalRagBackend {
     }
 }
 
-fn system_time_to_rfc3339(ts: SystemTime) -> Option<String> {
+pub(crate) fn system_time_to_rfc3339(ts: SystemTime) -> Option<String> {
     let dur = ts.duration_since(UNIX_EPOCH).ok()?;
     let dt = DateTime::<Utc>::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())?;
     Some(dt.to_rfc3339())
@@ -1053,6 +1053,25 @@ fn read_coach_lessons_sqlite(fw_dir: &Path) -> Option<CoachLessonsSnapshot> {
         .flatten()
 }
 
+pub(crate) fn vector_file_stats(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mut size_bytes = meta.len();
+    let mut latest_mtime = meta.modified().ok();
+    let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+    if regular_exists_no_follow(&wal_path).unwrap_or(false)
+        && let Ok(wal_meta) = std::fs::metadata(&wal_path)
+        && wal_meta.len() > 0
+    {
+        size_bytes = size_bytes.saturating_add(wal_meta.len());
+        if let Ok(wal_m) = wal_meta.modified()
+            && latest_mtime.is_none_or(|cur| wal_m > cur)
+        {
+            latest_mtime = Some(wal_m);
+        }
+    }
+    Some((size_bytes, latest_mtime))
+}
+
 fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
     if fw_dir.as_os_str().is_empty() || has_parent_dir(fw_dir) {
         return Vec::new();
@@ -1089,23 +1108,9 @@ fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
         if stem.is_empty() || !regular_exists_no_follow(&path).unwrap_or(false) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Some((size_bytes, latest_mtime)) = vector_file_stats(&path) else {
             continue;
         };
-        let mut size_bytes = meta.len();
-        let mut latest_mtime = meta.modified().ok();
-        let wal_path = PathBuf::from(format!("{}-wal", path.display()));
-        if regular_exists_no_follow(&wal_path).unwrap_or(false)
-            && let Ok(wal_meta) = std::fs::metadata(&wal_path)
-            && wal_meta.len() > 0
-        {
-            size_bytes = size_bytes.saturating_add(wal_meta.len());
-            if let Ok(wal_m) = wal_meta.modified()
-                && latest_mtime.is_none_or(|cur| wal_m > cur)
-            {
-                latest_mtime = Some(wal_m);
-            }
-        }
         candidates.push(Candidate {
             name: redact_string(stem),
             path,
@@ -7115,6 +7120,29 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
             );
         }
         let _ = std::fs::remove_dir_all(&fw_dir);
+    }
+
+    #[test]
+    fn rag_collections_authenticates_and_persists_project_settings() {
+        let fw_dir = crate::storage::tests::temp_root("fw-vector-route");
+        let services = LiveServices::new().with_fw_dir(&fw_dir);
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let token = BearerToken::new(TOKEN).unwrap();
+        let route = |raw: Vec<u8>| {
+            route_with_live_services(&raw, &snap, Some(&services), Some(&token), Utc::now())
+        };
+        let path = "/v1/rag/collections";
+        let body = br#"{"action":"configure","collection":{"key":{"domain":"docs","project_id":"demo","id":"adr"},"name":"Design","enabled":true}}"#;
+        assert_eq!(route(http_post(path, body, "")).status, 401);
+        assert_eq!(route(http_post(path, body, &auth_hdr())).status, 200);
+        let response = route(http_get("/api/rag/collections", &auth_hdr()));
+        assert_eq!(response.status, 200);
+        let data: Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(data["collections"].as_array().unwrap().iter().any(|row| {
+            row["project_id"] == "demo" && row["id"] == "adr" && row["name"] == "Design"
+                && row["enabled"] == true && row["vectors"].is_null()
+        }));
     }
 
     #[test]

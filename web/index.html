@@ -17249,6 +17249,41 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </details>
 
+          <details class="panel" id="fwVectorCatalog">
+            <summary class="panel-head">Vector collections</summary>
+            <div class="panel-body">
+              <p class="section-sub">Search stays within one project. Shared collections are separate. Personal vectors also require Personal RAG and explicit permission on each request.</p>
+              <div class="fw-wave-action-row">
+                <button class="keycap-btn" id="fwVectorNew" type="button">New collection</button>
+                <button class="mini-btn" id="fwVectorReload" type="button">Reload</button>
+                <span class="fw-wave-status" id="fwVectorStatus" role="status"></span>
+              </div>
+              <form id="fwVectorForm" hidden>
+                <fieldset style="border:0;padding:8px 0;display:grid;gap:8px;min-width:0">
+                  <legend id="fwVectorTitle">New project collection</legend>
+                  <label>Project ID <input class="settings-input mono" name="project" required placeholder="my-project"></label>
+                  <label>Domain <select class="settings-input" name="domain">
+                    <option>symbols</option><option>docs</option><option>threads</option><option>lessons</option><option>personal</option>
+                  </select></label>
+                  <label>Custom ID <input class="settings-input mono" name="custom" placeholder="Leave blank for the default collection"></label>
+                  <small>Use lowercase letters, digits, dots, hyphens or underscores for IDs. Leave Custom ID blank to configure the default for this project and domain.</small>
+                  <label>Display name <input class="settings-input" name="label" required></label>
+                  <label><input type="checkbox" name="enabled"> Enabled for indexing and search</label>
+                  <div class="fw-wave-action-row">
+                    <button class="keycap-btn is-accent" type="submit">Save collection</button>
+                    <button class="keycap-btn" id="fwVectorCancel" type="button">Cancel</button>
+                  </div>
+                </fieldset>
+              </form>
+              <div style="overflow:auto;max-height:24rem">
+                <table style="width:100%;text-align:left">
+                  <thead><tr><th>Project</th><th>Domain</th><th>Name</th><th>Vectors</th><th>Bytes</th><th>Updated</th><th>State</th><th></th></tr></thead>
+                  <tbody id="fwVectorRows"></tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+
           <details class="panel" id="fwPersonalRag">
             <summary class="panel-head">Personal RAG</summary>
             <form class="panel-body" id="fwPersonalRagForm">
@@ -74804,6 +74839,97 @@ html, body {
     });
   }
 
+  function bindVectorCatalog() {
+    const panel = document.getElementById("fwVectorCatalog");
+    if (!panel) return;
+    const form = document.getElementById("fwVectorForm");
+    const fields = form.elements;
+    const rows = document.getElementById("fwVectorRows");
+    const status = document.getElementById("fwVectorStatus");
+    const path = "/v1/rag/collections";
+    let busy = false;
+    let editing = null;
+    let collections = [];
+
+    function edit(row) {
+      if (busy) return;
+      editing = row;
+      form.hidden = false;
+      document.getElementById("fwVectorTitle").textContent = row ? "Edit collection" : "New project collection";
+      fields.project.value = row ? row.project_id || "Shared" : "";
+      fields.domain.value = row ? row.domain : "docs";
+      fields.custom.value = row ? row.id || "" : "";
+      fields.project.disabled = fields.domain.disabled = fields.custom.disabled = !!row;
+      fields.label.value = row ? row.name : "";
+      fields.enabled.checked = !!(row && row.enabled);
+      (row ? fields.label : fields.project).focus();
+    }
+
+    async function refresh(saved) {
+      if (busy) return;
+      busy = true;
+      setStatus(status, "Reading collections...", "");
+      const res = await apiJsonLive(path);
+      busy = false;
+      rows.replaceChildren();
+      collections = [];
+      if (!res.ok || !Array.isArray(res.data?.collections)) {
+        setStatus(status, "Collection status unavailable. Reload to try again.", "is-warn");
+        return;
+      }
+      collections = res.data.collections;
+      const number = n => Number.isFinite(n) ? n.toLocaleString() : "Unknown";
+      collections.forEach(row => {
+        const tr = rows.insertRow();
+        const state = !row.enabled ? "Disabled" :
+          row.domain === "personal" && !res.data.personal_enabled ? "Personal RAG off" : "Enabled";
+        const updated = row.updated_at ? new Date(row.updated_at).toLocaleString() : "Unknown";
+        [row.project_id || "Shared", row.domain, row.name + (row.id ? " (" + row.id + ")" : ""),
+          number(row.vectors), number(row.on_disk_bytes), updated, state].forEach(value => {
+          tr.insertCell().textContent = value;
+        });
+        const button = document.createElement("button");
+        button.className = "mini-btn";
+        button.type = "button";
+        button.textContent = "Edit";
+        button.addEventListener("click", () => edit(row));
+        tr.insertCell().appendChild(button);
+      });
+      setStatus(status, saved ? "Collection saved." : "Unknown means no index or count available.", "");
+    }
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (busy) return;
+      const key = {
+        project_id: editing ? editing.project_id : fields.project.value.trim(),
+        domain: fields.domain.value,
+        id: fields.custom.value.trim() || null
+      };
+      if (!editing && collections.some(row => row.project_id === key.project_id && row.domain === key.domain && row.id === key.id)) {
+        setStatus(status, "That collection exists. Use Edit to change it.", "is-warn");
+        return;
+      }
+      const collection = { key, name: fields.label.value.trim(), enabled: fields.enabled.checked };
+      busy = true;
+      form.querySelector("fieldset").disabled = true;
+      const res = await apiJson(path, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "configure", collection }) });
+      busy = false;
+      form.querySelector("fieldset").disabled = false;
+      if (!res.ok || !res.data?.ok) {
+        setStatus(status, "Could not save. " + (res.data?.error || "Check the daemon connection."), "is-err");
+        return;
+      }
+      form.hidden = true;
+      await refresh(true);
+    });
+    document.getElementById("fwVectorNew").addEventListener("click", () => edit(null));
+    document.getElementById("fwVectorCancel").addEventListener("click", () => { form.hidden = true; });
+    document.getElementById("fwVectorReload").addEventListener("click", () => refresh(false));
+    panel.addEventListener("toggle", () => { if (panel.open) refresh(false); });
+  }
+
   function bindPersonalRagSettings() {
     const panel = document.getElementById("fwPersonalRag");
     if (!panel) return;
@@ -74934,6 +75060,7 @@ html, body {
     });
   }
 
+  bindVectorCatalog();
   bindPersonalRagSettings();
   bindStandingGrants();
 
