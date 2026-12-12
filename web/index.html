@@ -70439,7 +70439,7 @@ details.new-advanced-menu > summary:hover {
   window.__fwOpenLeftDrawer = () => openDrawer(true);
   window.__fwCloseLeftDrawer = () => openDrawer(false);
 
-  // 1. Add Gemini-style footer controls inside Threads sidebar (Mode, Guide, Inbox, Settings)
+  // 1. Drawer header actions and desktop footer. Keep New mounted for orb and palette clicks.
   if (sidebar && !document.getElementById("fwChatsSbFooter")) {
     const foot = document.createElement("div");
     foot.className = "fw-chats-sb-footer";
@@ -70500,15 +70500,20 @@ details.new-advanced-menu > summary:hover {
       const ib = document.getElementById("openInboxBtn") || document.querySelector("[aria-controls='inboxBackdrop']");
       if (ib) ib.click();
     });
+    inboxBtn.id = "fwSbInboxBtn";
+    const settingsTrigger = document.getElementById("openSettingsBtn") || document.querySelector(".app-header [aria-label='Settings']");
+    const showSettings = () => settingsTrigger?.click();
+    const headerSettings = mkBtn("", "Settings", showSettings);
+    headerSettings.id = "fwSbSettingsBtn";
+    headerSettings.setAttribute("aria-label", "Settings");
+    const gear = settingsTrigger?.querySelector("svg");
+    headerSettings.append(gear ? gear.cloneNode(true) : "Settings");
     const newChatBtn = document.getElementById("chatsNewThreadBtn");
     if (newChatBtn && newChatBtn.parentElement) {
-      newChatBtn.parentElement.insertBefore(inboxBtn, newChatBtn);
+      newChatBtn.before(inboxBtn, headerSettings);
       newChatBtn.addEventListener("click", () => openDrawer(false));
     }
-    const settingsBtn = mkBtn("", "Open Settings", () => {
-      const st = document.getElementById("openSettingsBtn") || document.querySelector("[aria-label='Settings'], [title*='Settings']");
-      if (st) st.click();
-    });
+    const settingsBtn = mkBtn("", "Open Settings", showSettings);
     settingsBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="margin-right:5px;vertical-align:-2px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg><span>Settings</span>';
     const topRow = document.createElement("div");
     topRow.style.cssText = "display:flex;align-items:center;gap:6px;width:100%;";
@@ -87123,7 +87128,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
   display: none !important;
 }
 
-/* On Chats tab (where Left Menu provides New, Inbox, Settings), deduplicate top-right Inbox & Settings */
+/* On Chats, hide the app header shortcuts for Inbox and Settings. */
 body.fw-on-chats-tab .app-header #openInboxBtn,
 body.fw-on-chats-tab .app-header #openSettingsBtn,
 .app-header:has(~ .app-main #tab-overview.is-active) #openInboxBtn,
@@ -88773,6 +88778,18 @@ html body #fwSidebarWorkersRefreshBtn {
   box-shadow: none !important;
   flex: 0 0 auto !important;
   line-height: 1 !important;
+}
+/* The mobile drawer replaces Inbox with Settings. The orb supplies Mode and New. */
+#fwSbSettingsBtn { display: none !important; }
+@media (max-width: 1023px) {
+  #fwSbInboxBtn, #fwChatsSbFooter { display: none !important; }
+  #fwSbSettingsBtn {
+    display: inline-flex !important;
+    min-width: 44px !important;
+    min-height: 44px !important;
+    padding: 0 !important;
+  }
+  #fwChatsSidebar { padding-bottom: env(safe-area-inset-bottom, 0px); }
 }
 /* right drawer close (→) stays borderless on the left side */
 html body #closeInboxBtn,
