@@ -39,6 +39,7 @@ pub const PROVIDERS: &[&str] = &[
     "antigravity",
     "claudeAgent",
     "codex",
+    fw_core::providers::CODEX_API,
     "cursor",
     "fx",
     "grok",
@@ -306,8 +307,13 @@ fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
 
 impl ModelCatalogProbe for LocalProbe {
     fn discover(&self, provider: &str, refresh: bool) -> Option<ProviderDiscovery> {
+        let cache_id = if provider == fw_core::providers::CODEX_API {
+            fw_core::providers::CODEX_API_T3
+        } else {
+            provider
+        };
         let cached = project_t3(&read_json(
-            &self.t3_home.join("caches").join(format!("{provider}.json")),
+            &self.t3_home.join("caches").join(format!("{cache_id}.json")),
         )?)?;
         if provider != "codex" {
             return Some(cached);
@@ -628,6 +634,14 @@ mod tests {
         )
         .unwrap();
 
+        fs::write(
+            t3_caches.join("codex_2.json"),
+            serde_json::to_vec(&json!({
+                "enabled": true, "installed": true, "status": "ready",
+                "checkedAt": "2026-12-07T10:00:00Z",
+                "models": [{"slug": "api-only", "name": "API model"}]
+            })).unwrap(),
+        ).unwrap();
         let probe = LocalProbe::new(root.join("t3"), codex_dir);
         let resp = handle_request(&probe, false, b"");
         let _ = fs::remove_dir_all(&root);
@@ -638,6 +652,8 @@ mod tests {
         let codex = entries.iter().find(|p| p["provider"] == "codex").unwrap();
         assert_eq!(codex["available"], true);
         assert_eq!(codex["source"], "cached");
+        let api = entries.iter().find(|p| p["provider"] == "codex_api").unwrap();
+        assert_eq!(api["models"][0]["id"], "api-only");
         assert_eq!(codex["fetched_at"], "2026-12-07T11:00:00Z");
         assert_eq!(
             codex["models"],

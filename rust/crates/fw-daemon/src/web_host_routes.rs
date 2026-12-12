@@ -3410,6 +3410,7 @@ pub struct StdCliPromptRunner {
     max_output_bytes: usize,
     path_override: Option<OsString>,
     workspace_dir_override: Option<PathBuf>,
+    codex_api_dir: Option<PathBuf>,
     trace_store: Option<Arc<PromptTraceStore>>,
 }
 
@@ -3427,8 +3428,14 @@ impl StdCliPromptRunner {
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
+            codex_api_dir: None,
             trace_store: None,
         }
+    }
+
+    pub(crate) fn with_codex_api_dir(mut self, dir: PathBuf) -> Self {
+        self.codex_api_dir = Some(dir);
+        self
     }
 
     /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using
@@ -3440,6 +3447,7 @@ impl StdCliPromptRunner {
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
+            codex_api_dir: None,
             trace_store: None,
         }
     }
@@ -3795,7 +3803,55 @@ impl CliPromptRunner for StdCliPromptRunner {
         let mut is_agy_json = false;
         let mut resolved_model_override: Option<String> = None;
 
-        let (mut cmd, stdin_prompt): (Command, Option<String>) = if matches!(
+        let mut api_key = None;
+        let (mut cmd, stdin_prompt): (Command, Option<String>) = if let Some(id) =
+            fw_core::providers::codex_api_id(&request.provider)
+        {
+            let dir = self.codex_api_dir.as_deref()
+                .ok_or_else(|| PromptError::Unavailable("codex_api_unavailable".into()))?;
+            let profile = crate::codex_api::profile(dir, id)
+                .ok_or_else(|| PromptError::Unavailable("codex_api_profile_unavailable".into()))?;
+            let mut cli_request = request.clone();
+            cli_request.provider = "codex".into();
+            if cli_request.model.is_none() {
+                cli_request.model = profile.model.clone();
+                resolved_model_override = cli_request.model.clone();
+            }
+            let (program, mut args, prompt) =
+                build_cli_stdin_command_spec_for_mode(&cli_request, stream_json)?;
+            // Keep the prompt on stdin, including for native executables. It must
+            // never be parsed as an override of the endpoint or auth mode.
+            // Place overrides immediately after "exec". Pin both HTTP and WebSocket
+            // Responses to the selected endpoint, even when the CLI ignores the env URL.
+            const AFTER_EXEC: usize = 1;
+            args.splice(AFTER_EXEC..AFTER_EXEC, [
+                "--ephemeral".into(), "--ignore-user-config".into(),
+                "-c".into(), "forced_login_method=api".into(),
+                "-c".into(), "cli_auth_credentials_store=file".into(),
+                "-c".into(), format!("openai_base_url={}", profile.base_url),
+            ]);
+            let target = resolve_cli_target(program, path_var.as_deref())
+                .ok_or_else(|| PromptError::Unavailable("cli_not_found".into()))?;
+            let mut cmd = match target {
+                ResolvedCliTarget::Direct(exe) => {
+                    let mut cmd = Command::new(exe);
+                    cmd.args(&args);
+                    cmd
+                }
+                #[cfg(windows)]
+                ResolvedCliTarget::NodeScript { node_exe, script } => {
+                    let mut cmd = Command::new(node_exe);
+                    cmd.arg(script).args(&args);
+                    cmd
+                }
+                #[cfg(windows)]
+                ResolvedCliTarget::CmdShim(path) => cmd_shim_command(&path, &args)?,
+            };
+            api_key = Some(profile.configure(dir, &mut cmd)
+                .map_err(|code| PromptError::Unavailable(code.into()))?);
+            cmd.stdin(Stdio::piped());
+            (cmd, Some(prompt))
+        } else if matches!(
             request.provider.as_str(),
             "gemini" | "antigravity"
         ) {
@@ -3876,7 +3932,7 @@ impl CliPromptRunner for StdCliPromptRunner {
 
         // Image references for providers without a native image flag are relative to
         // the upload directory. Attachment preparation stores them in one directory.
-        let upload_dir = if request.provider == "codex" {
+        let upload_dir = if request.provider == "codex" || api_key.is_some() {
             None
         } else {
             let paths = cli_image_paths(request)?;
@@ -3961,7 +4017,9 @@ impl CliPromptRunner for StdCliPromptRunner {
 
         let max_out = self.max_output_bytes;
         let saw_terminal = AtomicBool::new(false);
-        let streaming = trace_prompt_id.is_some() && effective_trace.is_some();
+        // API replies are scrubbed after assembling deltas so even a key split
+        // across events cannot be replayed from the trace.
+        let streaming = api_key.is_none() && trace_prompt_id.is_some() && effective_trace.is_some();
         let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         // Detached reader threads report over channels so a descendant that keeps the pipes
         // open can never stall the caller past the deadline (no unbounded `join`).
@@ -4108,7 +4166,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                     .chars()
                     .take(256)
                     .collect();
-                let msg = if redacted_err.is_empty() {
+                let msg = if api_key.is_some() || redacted_err.is_empty() {
                     format!("cli_failed_exit_{}", status.code().unwrap_or(-1))
                 } else {
                     format!("cli_failed: {redacted_err}")
@@ -4137,6 +4195,13 @@ impl CliPromptRunner for StdCliPromptRunner {
         let reply = if stream_json {
             match extract_cli_stream_reply(&raw_out) {
                 Ok(text) => text,
+                Err(_) if api_key.is_some() => {
+                    let code = "codex_api_reply_failed";
+                    push_trace(PromptTraceEvent::new(
+                        "error", "CLI failed", code, "error", elapsed_millis_u64(started),
+                    ));
+                    return Err(PromptError::Backend(code.into()));
+                }
                 Err(err) => {
                     push_trace(PromptTraceEvent::new(
                         "error",
@@ -4156,6 +4221,10 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
             }
             redacted
+        };
+        let reply = match api_key {
+            Some(key) => reply.replace(key.expose(), secrets::REDACTED),
+            None => reply,
         };
         let model = resolved_model_override
             .or_else(|| {
@@ -4721,6 +4790,15 @@ impl HarnessPromptExecutor {
             && is_forbidden_model(model)
         {
             return Err(PromptError::ForbiddenModel("forbidden model".into()));
+        }
+
+        // An explicit API profile must never fall through to an OAuth or
+        // similarly named native-harness target, even if no key is available.
+        if fw_core::providers::codex_api_id(&request.provider).is_some() {
+            let runner = self.cli_runner.as_ref()
+                .filter(|_| self.harness.as_ref().is_none_or(|s| s.config().enabled))
+                .ok_or_else(|| PromptError::Unavailable("codex_api_unavailable".into()))?;
+            return runner.run_prompt_with_trace(request, trace_store);
         }
 
         if request.attachments.iter().any(is_image_attachment) {
@@ -6198,6 +6276,7 @@ pub(crate) fn vision_error_response(err: &PromptError) -> Response {
 
 pub(crate) fn is_vision_provider(provider: &str) -> bool {
     matches!(provider, "claude" | "codex" | "gemini" | "antigravity")
+        || fw_core::providers::codex_api_id(provider).is_some()
 }
 
 pub(crate) fn is_image_attachment(attachment: &Value) -> bool {
@@ -8888,10 +8967,11 @@ fn respond_api_prompt_inner(
             }
         }
         Some(explicit) => {
-            if !valid_provider_name(explicit) {
+            let id = fw_core::providers::codex_api_id(explicit).unwrap_or(explicit);
+            if !valid_provider_name(id) {
                 return error(400, "invalid_provider");
             }
-            (explicit.to_owned(), requested_model.clone())
+            (id.to_owned(), requested_model.clone())
         }
     };
 
@@ -11136,6 +11216,26 @@ mod tests {
         assert_eq!(body["engine"], "fw-daemon-rust");
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["environment"], "production");
+    }
+
+    #[test]
+    fn post_api_prompt_keeps_codex_api_billing_explicit() {
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
+        for (provider, expected) in [
+            ("codex_2", "codex_api"), ("codex_api", "codex_api"),
+            ("Codex API Key", "codex_api"), ("codex_api_work", "codex_api_work"),
+            ("codex", "codex"),
+        ] {
+            let payload = json!({"provider": provider, "prompt":"test", "model":"gpt-example"});
+            let resp = route_with_web_host(&http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+                &snap, &cfg, None, fixed_now());
+            assert_eq!(resp.status, 200);
+            assert_eq!(parse_json_body(&resp)["provider"], expected);
+            assert_eq!(executor.recorded.lock().unwrap().last().unwrap().provider, expected);
+        }
     }
 
     #[test]
@@ -13643,6 +13743,67 @@ mod tests {
 
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&fw_dir);
+    }
+
+    #[test]
+    fn codex_api_dispatch_isolates_home_and_redacts_cli_output_and_trace() {
+        let dir = temp_dir("codex-api");
+        let key = "synthetic-runner-value";
+        let mut settings = json!({"id":"codex_api", "enabled":true,
+            "base_url":"https://example.org/v1", "api_key_env":"CODEX_API_KEY",
+            "model":"test-model", "api_key":key});
+        assert_eq!(crate::codex_api::save(&dir, settings.to_string().as_bytes()).status, 200);
+        #[cfg(windows)]
+        fs::write(dir.join("codex.cmd"), r#"@echo off
+if not "%OPENAI_API_KEY%"=="synthetic-runner-value" exit /b 1
+if not "%CODEX_API_KEY%"=="%OPENAI_API_KEY%" exit /b 1
+if not "%OPENAI_BASE_URL%"=="https://example.org/v1" exit /b 1
+if not exist "%CODEX_HOME%\." exit /b 1
+echo %* > "%CODEX_HOME%\argv"
+echo {"type":"item.completed","item":{"type":"agent_message","text":"OK %OPENAI_API_KEY%"}}
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cli = dir.join("codex");
+            fs::write(&cli, r#"#!/bin/sh
+set -eu
+test "$OPENAI_API_KEY" = synthetic-runner-value
+test "$CODEX_API_KEY" = "$OPENAI_API_KEY"
+test "$OPENAI_BASE_URL" = https://example.org/v1
+echo "$*" > "$CODEX_HOME/argv"
+echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"OK $OPENAI_API_KEY\"}}"
+"#).unwrap();
+            fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let runner = StdCliPromptRunner::new().with_path_override(dir.as_os_str())
+            .with_codex_api_dir(dir.clone());
+        let exec = HarnessPromptExecutor::unavailable().with_cli_runner(Arc::new(runner));
+        let req = ResolvedPromptRequest {
+            prompt: "stdin-only".into(), provider: "codex_api".into(), model: None,
+            effort: None, project: None, attachments: vec![], history: vec![],
+            prompt_id: Some("codex-api-run".into()),
+        };
+        let traces = PromptTraceStore::new();
+        let out = exec.execute_with_trace(&req, Some(&traces)).unwrap();
+        assert_eq!(out.provider, "codex_api");
+        assert_eq!(out.model, "test-model");
+        assert!(out.reply.starts_with("OK ") && !out.reply.contains(key));
+        assert!(!format!("{:?}", traces.snapshot("codex-api-run", None)).contains(key));
+        let args = fs::read_to_string(dir.join("codex-api-home/argv")).unwrap();
+        assert!(args.contains("forced_login_method=api") && args.contains("test-model"));
+        assert!(args.contains("openai_base_url=https://example.org/v1"));
+        assert!(!args.contains(key) && !args.contains("stdin-only"));
+        #[cfg(windows)]
+        fs::write(dir.join("codex.cmd"), "@echo off\r\necho %OPENAI_API_KEY% 1>&2\r\nexit /b 1\r\n").unwrap();
+        #[cfg(unix)]
+        fs::write(dir.join("codex"), "#!/bin/sh\necho \"$OPENAI_API_KEY\" >&2\nexit 1\n").unwrap();
+        let errors = PromptTraceStore::new();
+        let failure = exec.execute_with_trace(&req, Some(&errors)).unwrap_err();
+        assert!(!format!("{failure:?} {:?}", errors.snapshot("codex-api-run", None)).contains(key));
+        settings["enabled"] = json!(false);
+        assert_eq!(crate::codex_api::save(&dir, settings.to_string().as_bytes()).status, 200);
+        assert!(matches!(exec.execute(&req), Err(PromptError::Unavailable(_))));
     }
 
     #[test]

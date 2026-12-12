@@ -594,6 +594,51 @@ pub fn validate(config: &Value, env_present: impl Fn(&str) -> bool) -> RegistryV
     }
     out
 }
+/// Explicit API billing is never an alias for subscription Codex.
+pub const CODEX_API: &str = "codex_api";
+pub const CODEX_API_T3: &str = "codex_2";
+pub const CODEX_API_URL: &str = "https://api.openai.com/v1";
+
+pub fn codex_api_id(id: &str) -> Option<&str> {
+    match id {
+        CODEX_API | CODEX_API_T3 | "codex api key" => Some(CODEX_API),
+        _ if id.starts_with("codex_api_") && id != "codex_api_" && ID.is_match(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Supply an opt-in catalog entry even on installations predating API profiles.
+/// Preserve explicit config.json references and keep the validation-only API unchanged.
+pub fn codex_api_default() -> Provider {
+    Provider {
+        id: CODEX_API.into(),
+        schema_version: 1,
+        enabled: false,
+        display_name: Some("Codex API Key".into()),
+        auth_mode: "api_key".into(),
+        protocol: "cli".into(),
+        base_url: Some(CODEX_API_URL.into()),
+        api_key_env: Some("CODEX_API_KEY".into()),
+        api_key_present: false,
+        unmetered: false,
+        models: Vec::new(),
+        burn_mode: false,
+        burn_model_policy: BurnModelPolicy::default(),
+        caps: Caps::default(),
+    }
+}
+
+#[test]
+fn codex_api_is_opt_in_and_distinct_from_subscription() {
+    let api = codex_api_default();
+    assert_eq!(api.display_name.as_deref(), Some("Codex API Key"));
+    assert_eq!(api.auth_mode, "api_key");
+    assert!(!api.enabled && !api.api_key_present);
+    assert_eq!(codex_api_id("codex_2"), Some(api.id.as_str()));
+    assert_eq!(codex_api_id("codex"), None);
+    assert_eq!(codex_api_id("codex_api_team"), Some("codex_api_team"));
+}
+
 pub enum Source<'a> {
     File(&'a Path),
     SkillDir(&'a Path),

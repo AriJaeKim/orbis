@@ -555,6 +555,7 @@ fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions
         return error(503, "endpoint_unavailable");
     };
     match res {
+        Resource::CodexApiSettings => crate::codex_api::save(&rw.skill_dir, head.body),
         Resource::ProviderPacingMode => {
             let body = match parse_json_body::<PacingModeBody>(head.body) {
                 Ok(v) => v,
@@ -661,6 +662,9 @@ fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions
             root.insert("schema_version".into(), json!(1));
             root.insert("ok".into(), json!(ok));
             for (id, p) in registry.providers {
+                if fw_core::providers::codex_api_id(&id).is_some() {
+                    continue;
+                }
                 let installed = match p.auth_mode.as_str() {
                     "subscription" => provider_cli_installed(&id),
                     _ => true,
@@ -726,6 +730,15 @@ fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions
                 && let Some(qwen) = providers.get("qwen-local")
             {
                 root.insert("qwen4".into(), qwen.clone());
+            }
+            // A damaged API store must not take subscription probes offline.
+            let profiles = crate::codex_api::views(&rw.skill_dir).unwrap_or_else(|_| {
+                root.insert("codex_api_error".into(), json!("store_unavailable"));
+                Default::default()
+            });
+            for (id, view) in profiles {
+                root.insert(id.clone(), view.clone());
+                providers.insert(id, view);
             }
             root.insert("providers".into(), Value::Object(providers));
             json_response(200, &Value::Object(root))
@@ -861,6 +874,7 @@ enum Resource<'a> {
     McpConfigs,
     McpServers,
     McpServer(&'a str),
+    CodexApiSettings,
     ProviderPacingMode,
     ProviderAuth,
     CustomProviders,
@@ -1072,6 +1086,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         TOGGLES_PATH | "/api/toggles" => Some(Resource::Toggles),
         crate::mcp_manager::COLLECTION => Some(Resource::McpConfigs),
         crate::mcp_manager::SERVERS => Some(Resource::McpServers),
+        "/v1/providers/codex-api" | "/api/providers/codex-api" => Some(Resource::CodexApiSettings),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
         "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
@@ -1407,7 +1422,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::McpServers => "POST",
         Resource::McpServer(_) => "DELETE",
         Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
-        Resource::ProviderPacingMode => "POST",
+        Resource::CodexApiSettings | Resource::ProviderPacingMode => "POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
         }
@@ -1556,7 +1571,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::McpServers => method == "POST",
         Resource::McpServer(_) => method == "DELETE",
         Resource::DispatchLedger => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
-        Resource::ProviderPacingMode => method == "POST",
+        Resource::CodexApiSettings | Resource::ProviderPacingMode => method == "POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
             matches!(method, "GET" | "HEAD" | "PUT")
         }
@@ -1696,6 +1711,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
             crate::export_import_routes::MAX_DIAGNOSTICS_EXPORT_BODY_BYTES
         }
         Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
+        Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
@@ -2193,6 +2209,7 @@ fn representation(
         | Resource::McpConfigs
         | Resource::McpServers
         | Resource::McpServer(_)
+        | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
@@ -2680,6 +2697,7 @@ fn preflight_head<'a>(
                 | Resource::LicenseImport
                 | Resource::Toggles
                 | Resource::HooksToggle
+                | Resource::CodexApiSettings
                 | Resource::ProviderPacingMode
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
@@ -5630,6 +5648,22 @@ fn respond_preflighted(
     resource_telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     workload_balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
 ) -> Response {
+    // The startup snapshot predates Settings edits. Overlay only the public API
+    // profiles here so an explicit billing choice is never added to Auto routing.
+    let catalog;
+    let refreshed;
+    let snap = if matches!(res, Resource::Providers | Resource::DashboardSnapshot)
+        && let Some(rw) = rw
+    {
+        let mut entries = snap.providers.as_object().cloned().unwrap_or_default();
+        entries.retain(|id, _| fw_core::providers::codex_api_id(id).is_none());
+        entries.extend(crate::codex_api::views(&rw.skill_dir).unwrap_or_default());
+        catalog = Value::Object(entries);
+        refreshed = Snapshot { status: snap.status, providers: &catalog };
+        &refreshed
+    } else {
+        snap
+    };
     match res {
         Resource::McpConfigs | Resource::McpServers => {
             return crate::mcp_manager::respond(head, None);
@@ -5972,7 +6006,7 @@ fn respond_preflighted(
     if res == Resource::ProviderOutcome {
         return respond_provider_outcome(head, provider_eval, now);
     }
-    if matches!(res, Resource::ProviderPacingMode | Resource::ProviderAuth)
+    if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth)
         || is_schedule_resource(res)
         || is_hook_timer_resource(res)
     {
@@ -7431,7 +7465,7 @@ impl LoopbackServer {
             }
             let mut response = if is_removing_verified {
                 error(409, "verification_in_progress")
-            } else if matches!(res, Resource::ProviderPacingMode | Resource::ProviderAuth) {
+            } else if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
                 rw_options_response(res, &head, self.rw_options.as_ref())
             } else if matches!(
                 res,
@@ -14427,6 +14461,50 @@ mod tests {
             .and_then(|(_, b)| serde_json::from_str(b).ok())
             .unwrap_or(Value::Null);
         (status, json)
+    }
+
+    #[test]
+    fn codex_api_settings_auth_catalog_and_connection_are_consistent_and_redacted() {
+        let dir = crate::storage::tests::temp_root("codex-api-settings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
+            .with_rw_options(dir.clone(), dir.clone());
+        let hdr = schedule_auth();
+        let key = "synthetic-value-without-known-prefix";
+        let send = |request: Vec<u8>| {
+            let (status, body) = schedule_socket_exchange(&server, &request);
+            assert!(!body.to_string().contains(key));
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let path = "/v1/providers/codex-api";
+        let mut settings = json!({"id":"codex_api", "enabled":true,
+            "base_url":"https://api.openai.com/v1", "api_key_env":"ORBIS_TEST_UNSET_API_KEY",
+            "model":"test-model", "api_key":key});
+        assert_eq!(schedule_socket_exchange(&server, &post(path, "", settings.to_string().as_bytes())).0, 401);
+        send(post(path, &hdr, settings.to_string().as_bytes()));
+        settings["api_key"] = json!("");
+        send(post(path, &hdr, settings.to_string().as_bytes()));
+        let auth = send(get("/v1/providers/auth", &hdr));
+        assert_eq!(auth["codex_api"], auth["providers"]["codex_api"]);
+        let api = &auth["codex_api"];
+        assert_eq!(api["api_key_present"], true);
+        assert_eq!(api["auth_ready"], api["installed"]);
+        assert_eq!(api["has_saved_key"], true);
+        let catalog = send(get("/v1/providers", &hdr));
+        let entry = &catalog["providers"]["codex_api"];
+        assert_eq!(entry["display_name"], "Codex API Key");
+        assert_eq!(entry["burn_mode"], false);
+        assert!(entry["caps"].is_object());
+        let probe = send(post("/api/providers/test", &hdr, br#"{"provider":"codex_2"}"#));
+        assert_eq!(probe["status"], api["status"]);
+        assert_eq!(probe["ok"], api["auth_ready"]);
+        settings["clear"] = json!(true);
+        send(post(path, &hdr, settings.to_string().as_bytes()));
+        let missing = send(get("/api/providers/auth", &hdr));
+        assert_eq!(missing["codex_api"]["api_key_present"], false);
+        assert_eq!(missing["codex_api"]["auth_ready"], false);
+        assert!(!dir.join("config.json").exists());
     }
 
     #[test]

@@ -60,7 +60,7 @@ function mountPanel() {
 }
 
 describe("ProviderConnectPanel", () => {
-  it("defaults to Quick Connect with all 6 providers and fail-closed Unknown status pills", () => {
+  it("defaults to Quick Connect with all 7 providers and fail-closed Unknown status pills", () => {
     const html = renderToStaticMarkup(<ProviderConnectPanel nowMs={nowMs} />);
 
     expect(html).toContain('role="tab"');
@@ -70,7 +70,7 @@ describe("ProviderConnectPanel", () => {
     expect(html).toContain('data-testid="provider-connect-quick-panel"');
     expect(html).not.toContain('data-testid="provider-connect-advanced-panel"');
 
-    for (const label of ["Claude Code", "Codex", "Gemini", "Local Bonsai", "Ollama", "Custom BYOK"]) {
+    for (const label of ["Claude Code", "Codex", "Codex API Key", "Gemini", "Local Bonsai", "Ollama", "Custom BYOK"]) {
       expect(html).toContain(label);
     }
     expect(html).toContain(":8089");
@@ -78,7 +78,7 @@ describe("ProviderConnectPanel", () => {
     expect(html).toContain("Opt-in");
 
     // Never fake green when unverified: every provider starts as Unknown
-    expect(html.match(/data-status="unknown"/g)).toHaveLength(6);
+    expect(html.match(/data-status="unknown"/g)).toHaveLength(7);
     expect(html).not.toContain('data-status="connected"');
   });
 
@@ -98,8 +98,8 @@ describe("ProviderConnectPanel", () => {
     expect(html).toContain(">Connected<");
     expect(html).toContain(">Sign-in required<");
     expect(html).toContain(">Offline<");
-    // ollama is 10m stale (> 5m) + gemini + custom_byok unverified = 3 Unknown
-    expect(html.match(/data-status="unknown"/g)).toHaveLength(3);
+    // ollama is 10m stale (> 5m) + gemini, codex_api and custom_byok unverified = 4 Unknown
+    expect(html.match(/data-status="unknown"/g)).toHaveLength(4);
   });
 
   it("switches between Quick Connect and Advanced Granularity via click and keyboard arrows", async () => {
@@ -278,19 +278,14 @@ describe("ProviderConnectPanel", () => {
     });
 
     await panel.render({ nowMs, onTestConnection });
-    const testBtnsWithHost = panel.findAll(
-      (el) => el.type === "button" && el.props.children === "Test Connection",
-    );
-
-    // Index 3 is Local Bonsai, index 4 is Ollama
     await act(async () => {
-      (testBtnsWithHost[3].props.onClick as () => void)();
+      (panel.findAll((el) => el.props["aria-label"] === "Test Connection for Local Bonsai")[0].props.onClick as () => void)();
     });
     expect(panel.markup()).toContain("Local Bonsai: Connected.");
     expect(panel.markup()).toContain('data-status="connected"');
 
     await act(async () => {
-      (panel.findAll((el) => el.type === "button" && el.props.children === "Test Connection")[4].props.onClick as () => void)();
+      (panel.findAll((el) => el.props["aria-label"] === "Test Connection for Ollama")[0].props.onClick as () => void)();
     });
     expect(panel.markup()).toContain("Ollama: connection test failed; status remains Unknown.");
   });
@@ -302,7 +297,7 @@ describe("ProviderConnectPanel", () => {
     });
     await panel.render({ nowMs, onTestConnection });
     await act(async () => {
-      (panel.findAll((el) => el.type === "button" && el.props.children === "Test Connection")[4].props.onClick as () => void)();
+      (panel.findAll((el) => el.props["aria-label"] === "Test Connection for Ollama")[0].props.onClick as () => void)();
     });
     expect(panel.markup()).toContain("Ollama: connection test failed; status remains Unknown.");
     expect(panel.markup()).not.toContain('data-status="connected"');
@@ -330,7 +325,7 @@ describe("ProviderConnectPanel", () => {
 
     await act(() => vi.advanceTimersByTime(1_000));
     expect(panel.markup()).not.toContain('data-status="connected"');
-    expect(panel.markup().match(/data-status="unknown"/g)).toHaveLength(6);
+    expect(panel.markup().match(/data-status="unknown"/g)).toHaveLength(7);
 
     await panel.unmount();
     expect(vi.getTimerCount()).toBe(0);

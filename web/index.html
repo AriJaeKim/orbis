@@ -21263,12 +21263,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return state.customProviders.find((cp) => cp && cp.name === clean) || null;
   }
 
+  // Only explicit picks may spend API credit. Never infer API billing from a GPT model id.
+  const apiProfiles = new Map();
+  window.fwCodexApiProfiles = apiProfiles;
+  window.fwSetCodexApiProfiles = (profiles) => {
+    apiProfiles.clear();
+    for (const p of profiles) {
+      if (p.enabled && p.auth_ready && p.installed) {
+        const models = [...new Set([...(p.models || []), ...MODEL_CATALOG.Codex])];
+        apiProfiles.set(p.display_name, { id: p.id, models, defaultModel: p.models?.[0] });
+      }
+    }
+    syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, { skipSave: true });
+    renderProvidersModelsSettings();
+    window.__fwRefreshModelSheet?.();
+  };
+
   function getActiveComposerProviders() {
     const enabledMap = (typeof state !== "undefined" && state && state.enabledProviders) ? state.enabledProviders : null;
     const list = ["Auto"];
     BUILTIN_COMPOSER_PROVIDERS.forEach((p) => {
-      if (!enabledMap || enabledMap[p] !== false) list.push(p);
+      if (p !== "Codex API Key" && (!enabledMap || enabledMap[p] !== false)) list.push(p);
     });
+    list.push(...apiProfiles.keys());
     if (typeof state !== "undefined" && state && Array.isArray(state.customProviders)) {
       state.customProviders.forEach((cp) => {
         if (cp && typeof cp.name === "string" && cp.name && !list.includes(cp.name)) {
@@ -21280,6 +21297,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function getModelsForProvider(prov) {
+    if (apiProfiles.has(prov)) return apiProfiles.get(prov).models;
     if (MODEL_CATALOG[prov]) return MODEL_CATALOG[prov];
     const custom = getCustomProviderByName(prov);
     if (custom && Array.isArray(custom.models) && custom.models.length > 0) {
@@ -21340,7 +21358,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const active = getActiveComposerProviders();
     for (let i = 0; i < active.length; i++) {
       const prov = active[i];
-      if (prov === "Auto") continue;
+      if (prov === "Auto" || apiProfiles.has(prov)) continue;
       const list = getModelsForProvider(prov);
       if (list.includes(modelId) && modelId !== "Auto" && modelId !== "Default") return prov;
     }
@@ -21669,14 +21687,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       "Auto": "Bonsai 2.5 27B (Local)",
       "Claude": "Claude Sonnet 5.5",
       "Codex": "GPT-6.2 Sol",
-      "Codex API Key": "GPT-6.2 Sol",
+      "Codex API Key": "CLI default",
       "Antigravity": "Gemini 4 Neon",
       "Bonsai (Local)": "Bonsai 2.5 27B (Local)",
       "OpenCode": "Default",
       "Kiro": "Default",
       "Ollama": "Default"
     };
-    const resolvedModel = mod === "Auto" ? ((routed && routed.model) || autoDefaults[prov] || getModelsForProvider(prov)[0] || "Claude Sonnet 5.5") : mod;
+    const resolvedModel = mod === "Auto" ? ((routed && routed.model) || apiProfiles.get(prov)?.defaultModel || autoDefaults[prov] || getModelsForProvider(prov)[0] || "Claude Sonnet 5.5") : mod;
     const resolvedFamily = prov === "Auto" ? (routed ? routed.family : findFamilyForModel(resolvedModel)) : prov;
     const resolvedEffort = eff === "Auto" ? (routedAny ? routedAny.effort : "Medium") : eff;
     const isAllAuto = prov === "Auto" && mod === "Auto" && eff === "Auto";
@@ -22505,11 +22523,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const builtinHost = $("settingsBuiltinProvidersList");
     const customHost = $("settingsCustomProvidersList");
     const countTag = $("settingsProvidersCountTag");
-    let enabledCount = 0;
+    let enabledCount = apiProfiles.has("Codex API Key") ? 1 : 0;
 
     if (builtinHost) {
       builtinHost.textContent = "";
       BUILTIN_COMPOSER_PROVIDERS.forEach((provName) => {
+        // API enablement is persisted by Quick Connect, never by local preferences.
+        if (provName === "Codex API Key") return;
         const isOn = state.enabledProviders[provName] !== false;
         if (isOn) enabledCount++;
         const row = document.createElement("div");
@@ -22532,7 +22552,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         builtinHost.appendChild(row);
       });
     } else {
-      BUILTIN_COMPOSER_PROVIDERS.forEach((p) => { if (state.enabledProviders[p] !== false) enabledCount++; });
+      BUILTIN_COMPOSER_PROVIDERS.forEach((p) => { if (p !== "Codex API Key" && state.enabledProviders[p] !== false) enabledCount++; });
     }
 
     if (customHost) {
@@ -35452,7 +35472,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           provider: (() => {
             if (sel.provider === "Auto") return "auto";
             const rawProv = sel.routed ? sel.resolvedFamily : sel.provider;
+            const api = apiProfiles.get(rawProv);
+            if (api) return api.id;
             const low = String(rawProv || "").toLowerCase();
+            if (low.startsWith("codex api key") || low.startsWith("codex_api") || low === "codex_2") return low;
             if (low === "local" || low.includes("qwen4")) return "qwen4";
             if (low.includes("colab")) return "colab";
             if (low.includes("bonsai")) return "bonsai";
@@ -35470,6 +35493,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           })(),
           // resolved_model may be a display label ("Claude Sonnet 5.5"); only send model ids.
           resolved_model: (() => {
+            if (apiProfiles.has(sel.provider) && sel.model === "Auto") return "";
             const s = String(sel.resolvedModel || "").trim();
             return /\s/.test(s) ? "" : s;
           })(),
@@ -45444,7 +45468,92 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return p.login || provAdv(p.id).endpoint || p.endpoint;
   }
 
+  function apiCards() {
+    return Object.values(authState?.providers || {}).filter((p) =>
+      p && /^codex_api(?:_[a-z0-9_-]+)?$/.test(p.id) && p.auth_mode === "api_key" && p.display_name);
+  }
+
+  function renderApiProfiles() {
+    const host = $("fwxCodexApi");
+    if (!host) return;
+    const profiles = apiCards();
+    window.fwSetCodexApiProfiles?.(profiles);
+    if (!profiles.length) {
+      host.textContent = "Codex API Key · " + (authErr || authState?.codex_api_error ? "Status unavailable" : authState ? "Update the daemon to configure API keys." : "Checking…");
+      return;
+    }
+    const choices = (window.FW_T3_MODEL_CATALOG || []).filter((m) => m.provider === "Codex");
+    host.innerHTML = '<datalist id="fwxApiModels">' + choices.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.label) + '</option>').join("") + '</datalist>' +
+      profiles.map((p) => {
+        const st = STATUS_VIEW[p.status] || STATUS_VIEW.unknown;
+        return '<div class="fwx-adv-card fwx-prov-card" data-api-profile="' + esc(p.id) + '">' +
+          '<div class="fwx-prov-top"><strong>' + esc(p.display_name) + '</strong>' +
+          '<span class="tag mono ' + st[0] + '" data-fwx-status>' + (p.enabled ? esc(st[1]) : "Disabled") + '</span>' +
+          '<button type="button" class="hw-toggle" role="switch" aria-label="Enable ' + esc(p.display_name) + '" aria-checked="' + p.enabled + '" data-api-action="toggle"></button></div>' +
+          '<div class="setting-desc">Uses API credits separately from your Codex subscription. ' +
+          (p.api_key_present ? esc(METHOD_LABEL[p.auth_method]) : "No key found") + '. Test Connection checks local setup only.</div>' +
+          '<div class="fwx-adv-grid">' +
+          '<label class="fwx-field">Base URL<input class="settings-input" type="url" data-api-url value="' + esc(p.base_url) + '"></label>' +
+          '<label class="fwx-field">Default model<input class="settings-input" data-api-model list="fwxApiModels" placeholder="CLI default" value="' + esc(p.models?.[0]) + '"></label>' +
+          '<label class="fwx-field">Environment variable<input class="settings-input" data-api-env autocomplete="off" spellcheck="false" value="' + esc(p.api_key_env) + '"></label>' +
+          '<label class="fwx-field">API key<input class="settings-input" data-api-key type="password" autocomplete="new-password" spellcheck="false" placeholder="' +
+          (p.has_saved_key ? "Saved (leave blank to keep)" : "Enter an API key") + '"></label></div>' +
+          '<div class="setting-desc">The OpenAI endpoint checks CODEX_API_KEY then OPENAI_API_KEY by default. For a custom endpoint, enter a dedicated key. Clearing a saved key allows environment fallback.</div>' +
+          '<div class="fwx-prov-actions"><button type="button" class="keycap-btn is-accent" data-api-action="save">Save</button>' +
+          '<button type="button" class="mini-btn" data-api-action="clear"' + (p.has_saved_key ? "" : " disabled") + '>Clear saved key</button>' +
+          '<button type="button" class="mini-btn" data-fwx-test="' + esc(p.id) + '"' + (p.enabled ? "" : " disabled") + '>Test Connection</button></div>' +
+          '<span class="fwx-prov-result" data-fwx-result role="status"></span></div>';
+      }).join("") +
+      '<div class="fwx-prov-actions"><label class="fwx-field">New profile name<input class="settings-input" data-api-name maxlength="48" placeholder="work"></label>' +
+      '<button type="button" class="mini-btn" data-api-action="create">Add Codex API Key profile</button></div>';
+  }
+
+  async function saveApiProfile(btn) {
+    const action = btn.dataset.apiAction;
+    const card = btn.closest("[data-api-profile]");
+    const p = card && authState?.providers?.[card.dataset.apiProfile];
+    const create = action === "create";
+    const name = create ? $("fwxCodexApi").querySelector("[data-api-name]").value.trim().toLowerCase() : "";
+    if (create && !/^[a-z0-9][a-z0-9_-]*$/.test(name)) {
+      toast("Use letters, numbers, hyphens or underscores in the profile name.");
+      return;
+    }
+    if (!create && !p) return;
+    const edit = action === "save" || action === "toggle";
+    const input = card?.querySelector("[data-api-key]");
+    const payload = {
+      id: create ? "codex_api_" + name : p.id, create,
+      enabled: create ? false : action === "toggle" ? !p.enabled : p.enabled,
+      model: edit ? card.querySelector("[data-api-model]").value.trim() : p?.models?.[0] || "",
+      base_url: edit ? card.querySelector("[data-api-url]").value.trim() : p?.base_url || "https://api.openai.com/v1",
+      api_key_env: edit ? card.querySelector("[data-api-env]").value.trim() : p?.api_key_env || "CODEX_API_KEY",
+      clear: action === "clear", api_key: edit ? input.value.trim() : ""
+    };
+    if (input) input.value = "";
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/providers/codex-api", { method: "POST", cache: "no-store", redirect: "error",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      if (!res.ok) {
+        const code = (await res.json().catch(() => null))?.error?.code;
+        const messages = { reenter_key_for_new_endpoint: "Re-enter the key or clear it before changing the endpoint.",
+          profile_conflict: "That profile already exists. Refresh to edit it.",
+          invalid_base_url: "Use HTTPS or a loopback URL without credentials.",
+          expected_api_key_variable: "Choose an environment name ending in _API_KEY." };
+        toast(messages[code] || "Could not save. Check the URL, model, environment name and key.");
+        return;
+      }
+      await loadAuth();
+      toast("Codex API profile saved");
+    } catch (_) {
+      toast("Could not save the Codex API profile.");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   function renderQuick() {
+    renderApiProfiles();
     const grid = $("fwxQuickGrid");
     if (!grid) return;
     grid.innerHTML = PROVIDERS.map((p) => {
@@ -45462,8 +45571,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }).join("");
     const tag = $("fwxQuickTag");
     if (tag) {
-      const connected = authState ? PROVIDERS.filter((p) => statusOf(p) === "connected" && isOn(p)).length : null;
-      tag.textContent = connected === null ? (authErr ? "status unavailable" : "checking…") : (connected + "/" + PROVIDERS.filter(isOn).length + " connected");
+      const api = apiCards().filter((p) => p.enabled);
+      const connected = authState ? PROVIDERS.filter((p) => statusOf(p) === "connected" && isOn(p)).length + api.filter((p) => p.auth_ready).length : null;
+      tag.textContent = connected === null ? (authErr ? "status unavailable" : "checking…") : (connected + "/" + (PROVIDERS.filter(isOn).length + api.length) + " connected");
       tag.className = "tag mono " + (connected === null ? "" : connected > 0 ? "ok" : "amber");
     }
   }
@@ -45514,7 +45624,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         r = { ok: false, status: null, message: "Test failed: " + (err && err.message || err) };
       }
     }
-    if (r && r.status) applyCardStatus(id, card, r.status, r.latency_ms);
+    if (r && r.status && card?.dataset.apiProfile && authState?.providers?.[id]) {
+      const p = authState.providers[id];
+      p.status = r.status;
+      p.auth_ready = r.ok === true;
+      const st = STATUS_VIEW[p.status] || STATUS_VIEW.unknown;
+      const pill = card.querySelector("[data-fwx-status]");
+      pill.textContent = st[1];
+      pill.className = "tag mono " + st[0];
+      window.fwSetCodexApiProfiles?.(apiCards());
+    } else if (r && r.status) applyCardStatus(id, card, r.status, r.latency_ms);
     btn.disabled = false; btn.textContent = "Test Connection";
     if (out) {
       out.dataset.tone = r && r.ok ? "ok" : "bad";
@@ -45532,7 +45651,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     list.innerHTML = PROVIDERS.map((p) => {
       const a = provAdv(p.id);
       const models = p.models.length ? '<datalist id="fwxModels-' + p.id + '">' + p.models.map((m) => '<option value="' + esc(m) + '">').join("") + "</datalist>" : "";
-      const auth = p.kind === "cli"
+      const auth = p.id === "codex"
+        ? '<div class="fwx-field">CLI OAuth · Configure Codex API Key in Quick Connect.</div>'
+        : p.kind === "cli"
         ? '<label class="fwx-field"><span>Auth mode</span>' + seg("authMode", ["cli_oauth", "api_key_env"], a.authMode, ["CLI OAuth", "API Key Env Var"]) + "</label>" +
           '<label class="fwx-field"><span>Env var name (never the key)</span><input class="settings-input mono" type="text" maxlength="64" autocomplete="off" spellcheck="false" data-fwx-adv="envVar" value="' + esc(a.envVar) + '" placeholder="' + esc(p.env) + '"' + (a.authMode === "api_key_env" ? "" : " disabled") + '><em class="fwx-field-err" data-fwx-err="envVar"></em></label>'
         : '<label class="fwx-field"><span>Auth mode</span><span class="tag mono" style="align-self:flex-start;text-transform:none;letter-spacing:0;">Local · no auth</span></label>';
@@ -45566,11 +45687,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       '<div class="fwx-pane" id="fwxPaneQuick" role="tabpanel" aria-labelledby="fwxTabQuick"><div class="setting-group">' +
       '<div class="setting-row" style="padding-bottom:2px;"><div class="setting-group-label" style="margin:0;">Quick Connect</div>' +
       '<span style="display:flex;gap:6px;align-items:center;"><span class="tag mono" id="fwxQuickTag">checking…</span><button class="mini-btn" type="button" id="fwxQuickRefresh">Refresh</button></span></div>' +
-      '<div class="setting-desc">' + (FWX_DEMO ? "Demo auth states (sanitized)." : "Live local auth status.") + ' Copy a login command, test the connection, or switch a provider off. Keys never leave your machine.</div>' +
-      '<div class="fwx-prov-grid" id="fwxQuickGrid"></div></div></div>' +
+      '<div class="setting-desc">' + (FWX_DEMO ? "Demo auth states (sanitized)." : "Live local auth status.") + ' Copy a login command, test the connection, or switch a provider off. API keys are sent to your daemon and the chosen API endpoint.</div>' +
+      '<div class="fwx-prov-grid" id="fwxQuickGrid"></div><div class="fwx-adv-list" id="fwxCodexApi"></div></div></div>' +
       '<div class="fwx-pane" id="fwxPaneAdv" role="tabpanel" aria-labelledby="fwxTabAdv" hidden><div class="setting-group" id="fwxAdvGroup">' +
       '<div class="setting-row" style="padding-bottom:2px;"><div class="setting-group-label" style="margin:0;">Per-Provider Granularity</div><span class="tag mono">saved on this device</span></div>' +
-      '<div class="setting-desc">Auth mode, endpoint, default model, reasoning effort, parallel streams and pacing per provider. API keys stay in your environment; only the variable <strong>name</strong> is stored.</div>' +
+      '<div class="setting-desc">Auth mode, endpoint, default model, reasoning effort, parallel streams and pacing per provider. This tab stores only environment variable names. Manage Codex API keys in Quick Connect.</div>' +
       '<div class="fwx-adv-list" id="fwxAdvList"></div></div></div>';
     const advPane = shell.querySelector("#fwxPaneAdv");
     while (page.firstChild) advPane.appendChild(page.firstChild);
@@ -45592,7 +45713,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const t = ev.target.closest("button");
       if (!t || !shell.contains(t)) return;
       if (t.dataset.fwxSubtab) { setSub(t.dataset.fwxSubtab); return; }
-      if (t.id === "fwxQuickRefresh") { authState = null; authErr = null; renderQuick(); loadAuth(); return; }
+      if (t.id === "fwxQuickRefresh") { loadAuth(); return; }
+      if (t.dataset.apiAction) { saveApiProfile(t); return; }
       if (t.dataset.fwxTest) { testProvider(t.dataset.fwxTest, t); return; }
       if (t.dataset.fwxCopy) {
         const p = PROVIDERS.find((x) => x.id === t.dataset.fwxCopy);
@@ -59084,7 +59206,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function getCatalog() {
-    const base = Array.isArray(window.FW_T3_MODEL_CATALOG) ? window.FW_T3_MODEL_CATALOG.slice() : [];
+    const base = (window.FW_T3_MODEL_CATALOG || []).filter((m) =>
+      !/^(codex api key|codex_api|codex_2)/i.test(m.provider || ""));
+    for (const [name, profile] of window.fwCodexApiProfiles || []) {
+      for (const id of profile.models) {
+        if (id === "Auto") continue;
+        const source = base.find((m) => m.provider === "Codex" && m.id === id);
+        base.push({ ...source, id, label: source?.label || id, provider: name, provider_group: name,
+          efforts: source?.efforts || ["auto"], favorite: false, badge: "API key" });
+      }
+    }
     const seen = new Set(base.map((m) => (m.provider_group || m.provider || "") + "::" + m.id));
     // Ensure Local Qwen4 and Colab Qwen4 appear under separate Local and Colab providers
     [
@@ -59171,7 +59302,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const cat = getCatalog();
     return cat.find((m) =>
       m.id === modelId &&
-      (m.provider === prov || (prov === "Gemini" && m.provider === "Antigravity") || (prov === "Codex API Key" && m.provider === "Codex"))
+      (m.provider === prov || (prov === "Gemini" && m.provider === "Antigravity"))
     ) || cat.find((m) => m.id === modelId) || null;
   }
 

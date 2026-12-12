@@ -1,6 +1,6 @@
 import type { RagTraceData } from "../rag-trace";
 
-export type ProviderFamily = "auto" | "claude" | "codex" | "gemini" | "antigravity" | "openrouter";
+export type ProviderFamily = "auto" | "claude" | "codex" | "codex_api" | "gemini" | "antigravity" | "openrouter";
 
 export type EffortLevel = "auto" | "low" | "medium" | "high" | "xhigh";
 
@@ -10,9 +10,16 @@ export const PROVIDER_FAMILIES: readonly { value: ProviderFamily; label: string 
   { value: "auto", label: "Auto" },
   { value: "claude", label: "Claude" },
   { value: "codex", label: "Codex" },
+  { value: "codex_api", label: "Codex API Key" },
   { value: "gemini", label: "Gemini" },
   { value: "antigravity", label: "Antigravity" },
   { value: "openrouter", label: "OpenRouter" },
+] as const;
+
+const CODEX_MODELS = [
+  { value: "auto", label: "Auto" },
+  { value: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
+  { value: "gpt-5.2-codex", label: "GPT-5.2 Codex" },
 ] as const;
 
 export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value: string; label: string }[]>> = {
@@ -23,11 +30,8 @@ export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value:
     { value: "claude-sonnet-4-6", label: "Sonnet 4.6" },
     { value: "claude-haiku-4-5", label: "Haiku 4.5" },
   ],
-  codex: [
-    { value: "auto", label: "Auto" },
-    { value: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
-    { value: "gpt-5.2-codex", label: "GPT-5.2 Codex" },
-  ],
+  codex: CODEX_MODELS,
+  codex_api: CODEX_MODELS,
   gemini: [
     { value: "auto", label: "Auto" },
     { value: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },

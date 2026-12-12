@@ -120,6 +120,7 @@ impl T3QuotaConfig {
         match provider {
             "claude" => DEFAULT_CLAUDE_PROVIDER_INSTANCE_ID,
             "codex" => DEFAULT_CODEX_PROVIDER_INSTANCE_ID,
+            fw_core::providers::CODEX_API => fw_core::providers::CODEX_API_T3,
             "gemini" => DEFAULT_GEMINI_PROVIDER_INSTANCE_ID,
             _ => "",
         }
@@ -135,9 +136,9 @@ fn apply_provider_instance_ids(
     };
     for (raw_key, raw_val) in map {
         let key = raw_key.trim().to_ascii_lowercase();
-        if !PROVIDERS.contains(&key.as_str()) {
+        if key != fw_core::providers::CODEX_API && !PROVIDERS.contains(&key.as_str()) {
             return Err(invalid(
-                "t3_provider_instance_ids keys must be one of claude, codex, gemini",
+                "t3_provider_instance_ids keys must be one of claude, codex, codex_api, gemini",
             ));
         }
         let Some(val) = raw_val.as_str() else {
@@ -578,6 +579,7 @@ mod tests {
         let cfg = T3QuotaConfig::default();
         assert_eq!(cfg.provider_instance_id("claude"), "claudeAgent");
         assert_eq!(cfg.provider_instance_id("codex"), "codex");
+        assert_eq!(cfg.provider_instance_id("codex_api"), "codex_2");
         assert_eq!(cfg.provider_instance_id("gemini"), "antigravity");
 
         // Partial override keeps built-in defaults for untouched providers.
