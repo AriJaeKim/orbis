@@ -32,6 +32,7 @@ mod gemini;
 pub mod harness_api;
 pub mod handoff_budget;
 mod portable_handoff;
+mod t3_chat;
 pub mod hook_timers;
 pub mod idle_compaction;
 pub mod host;

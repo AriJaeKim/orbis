@@ -853,6 +853,9 @@ enum Resource<'a> {
     Ready,
     T3Quota,
     IntegrationStatus,
+    T3Threads,
+    T3Detail(&'a str),
+    T3Send(&'a str),
     ColabPacing,
     ColabStatus,
     ColabStart,
@@ -1003,7 +1006,14 @@ enum Resource<'a> {
     PrCiRerun(&'a str),
 }
 fn resource(path: &str) -> Option<Resource<'_>> {
+    if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
+        return Some(match rest.strip_suffix("/send") {
+            Some(id) => Resource::T3Send(id),
+            None => Resource::T3Detail(rest),
+        });
+    }
     match path {
+        "/v1/integrations/t3/threads" => Some(Resource::T3Threads),
         WEB_UI_INDEX_PATH => Some(Resource::WebUiIndex),
         APK_DOWNLOAD_PATH => Some(Resource::ApkDownload),
         APK_MANIFEST_PATH => Some(Resource::ApkManifest),
@@ -1479,7 +1489,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
         Resource::WakeStatus => "GET, HEAD",
         Resource::WakePoll | Resource::WakeDelivery => "POST",
-        Resource::Schedules => "GET, HEAD, POST",
+        Resource::T3Detail(_) => ALLOW,
+        Resource::T3Send(_) => "POST",
+        Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
         Resource::Schedule(_) => "PATCH, DELETE",
         Resource::ScheduleRun(_) => "POST",
         Resource::HookTimers => "GET, HEAD, POST",
@@ -1628,7 +1640,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
-        Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::T3Detail(_) => matches!(method, "GET" | "HEAD"),
+        Resource::T3Send(_) => method == "POST",
+        Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::ScheduleRun(_) => method == "POST",
         Resource::HookTimers => matches!(method, "GET" | "HEAD" | "POST"),
@@ -1676,6 +1690,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,
         Resource::SecretsCancel(_) | Resource::SecretsConsume(_) => MAX_SECRET_ACTION_BODY_BYTES,
         Resource::Toggles => MAX_TOGGLES_BODY_BYTES,
+        Resource::T3Threads | Resource::T3Send(_) => crate::t3_chat::MAX_BODY,
         Resource::ThreadHandoff(_) => MAX_HANDOFF_EXPORT_BODY_BYTES,
         Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
         Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
@@ -2187,6 +2202,7 @@ fn representation(
         | Resource::Ready
         | Resource::T3Quota
         | Resource::IntegrationStatus
+        | Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_)
         | Resource::ColabPacing
         | Resource::RegressionSummary
         | Resource::ColabStatus
@@ -2684,7 +2700,8 @@ fn preflight_head<'a>(
     )
         && (matches!(
             res,
-            Resource::TokenEconomics
+            Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_) | Resource::IntegrationStatus
+                | Resource::TokenEconomics
                 | Resource::TelemetryResources
                 | Resource::DelegationBalance
                 | Resource::DelegationBalancePolicy
@@ -6059,6 +6076,23 @@ fn respond_preflighted(
     }
     if res == Resource::Ready {
         return ready_response(head.query, snap, now);
+    }
+    if matches!(res, Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_)) {
+        let id = match res {
+            Resource::T3Detail(id) | Resource::T3Send(id) => match decode_query_component(id) {
+                Ok(decoded) => Some(decoded),
+                Err(_) => return error(400, "invalid_id"),
+            },
+            _ => None,
+        };
+        return crate::t3_chat::respond(crate::t3_chat::deliver, head, id.as_deref(), live_services, |source| {
+            validate_id(source).map_err(|_| error(400, "invalid_id"))?;
+            let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
+            svc.get_thread(source).and_then(|thread| {
+                crate::portable_handoff::Export::default()
+                    .build(&thread, &svc.context_policy()?).map_err(Into::into)
+            }).map_err(map_service_error)
+        });
     }
     if res == Resource::IntegrationStatus {
         if head.query.is_some_and(|q| !q.is_empty()) {
@@ -10158,6 +10192,28 @@ mod tests {
         assert_eq!(b["accounts"][1]["windows"][0]["usedPercent"], 0.0);
         let stale = route_at(&get(source, &hdr), &snap, Some(&tok), at(NOW) + chrono::Duration::days(1));
         assert_eq!(body(&stale), json!({"version":1,"accounts":[]}));
+    }
+
+    #[test]
+    fn t3_chat_requires_auth_and_rejects_invalid_targets() {
+        let st = t3_quota_status(NOW);
+        let p = providers();
+        let snap = Snapshot { status: &st, providers: &p };
+        let tok = bearer();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let base = "/v1/integrations/t3/threads";
+        for request in [get(base, ""), get(&format!("{base}/abc"), ""),
+            post(base, "", b"{}"), post(&format!("{base}/abc/send"), "", b"{}")] {
+            for token in [None, Some(&tok)] {
+                assert_eq!(route_at(&request, &snap, token, at(NOW)).status, 401);
+            }
+        }
+        for bad in ["..", "a/b", "abc%2Fdef", "--help", "bad&command"] {
+            let req = get(&format!("{base}/{bad}"), &hdr);
+            assert_eq!(route_at(&req, &snap, Some(&tok), at(NOW)).status, 400);
+        }
+        let large = post(&format!("{base}/abc/send"), &hdr, &vec![b'x'; crate::t3_chat::MAX_BODY + 1]);
+        assert_eq!(route_at(&large, &snap, Some(&tok), at(NOW)).status, 413);
     }
 
     #[test]
