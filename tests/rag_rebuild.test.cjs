@@ -47,13 +47,13 @@ test("Refresh only reads status, rebuild polls then loads the committed timestam
   await byText("Refresh").click();
   assert.deepEqual(requests, [
     ["GET", "/v1/rag/sync"], ["GET", "/api/rag/contents"],
-    ["GET", "/v1/rag/sync"], ["GET", "/api/rag/contents?refresh=1"]
+    ["GET", "/api/rag/contents?refresh=1"]
   ]);
   const button = byText("Rebuild Index");
   const pending = button.click();
   assert.equal(button.disabled, true);
   await pending;
-  assert.deepEqual(requests.slice(4), [
+  assert.deepEqual(requests.slice(3), [
     ["POST", "/api/rag/rebuild"], ["GET", "/api/rag/rebuild"], ["GET", "/api/rag/contents?refresh=1"]
   ]);
   assert.equal(badge.textContent, "Healthy");
@@ -103,11 +103,11 @@ test("auto-sync shows the reported cadence and last skip, then clears it when of
     ["worker_unavailable", "worker unavailable"]
   ]) {
     info.last_auto_sync_skipped_reason = reason;
-    await byText("Refresh").click();
+    await card.load(true);
     assert.equal(pill.textContent, "Auto-sync: every 5m · Last run skipped — " + note);
   }
   info.auto_sync_enabled = false;
-  await byText("Refresh").click();
+  await card.load(true);
   assert.equal(pill.textContent, "Auto-sync: off (manual Sync Files)");
 });
 
@@ -118,17 +118,18 @@ test("slow or missing status cannot block refresh or manual sync", async () => {
   const { card, byText } = setup({ id: 1, state: "complete", files_updated: 2,
     files_skipped_unchanged: 4, symbols_indexed: 10 }, () => replies.shift());
   await card.load();
-  await byText("Refresh").click();
+  await card.load(true);
   const pill = byText("Auto-sync: on");
   finish({ auto_sync_enabled: false });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(pill.textContent, "Auto-sync: on");
-  await byText("Refresh").click();
+  await card.load(true);
   assert.equal(pill.hidden, true);
-  await byText("Refresh").click();
+  await card.load(true);
   assert.equal(pill.hidden, false);
-  await byText("Refresh").click();
+  await card.load(true);
   assert.equal(pill.hidden, true);
+  await byText("Refresh").click();
   assert.equal(byText("Refresh").disabled, false);
   await byText("Sync Files").click();
   assert.ok(byText("Synced 2 files, 4 unchanged, 10 symbols indexed"));

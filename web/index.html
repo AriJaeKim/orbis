@@ -51484,7 +51484,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     sync.title = "Index changed source files in registered repositories";
     const autoSync = el("span", "frc-pill");
     autoSync.hidden = true;
-    autoSync.setAttribute("role", "status");
     head.append(badge, refresh, sync, autoSync, rebuild);
 
     let statusRequest = 0;
@@ -51668,7 +51667,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       refresh.disabled = true;
       refresh.textContent = "Refreshing…";
       status.textContent = "Checking index status…";
-      void refreshAutoSync();
       try {
         const result = await getContents(true);
         if (!loaded) apply(result);
