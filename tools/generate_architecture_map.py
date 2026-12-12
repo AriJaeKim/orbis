@@ -1,0 +1,274 @@
+"""Build the Orbis source atlas using public identifiers and relative paths only."""
+import argparse
+from collections import defaultdict
+import html
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+CRATES = ROOT / "rust/crates"
+OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def codes(items):
+    return ", ".join(f"`{item}`" for item in items)
+
+
+def table(header, rows):
+    return "\n".join(["| " + " | ".join(row) + " |"
+                      for row in [header, ["---"] * len(header), *rows]])
+
+
+def workspace():
+    # Only the literal members array and target tables used by this workspace.
+    manifest = read(ROOT / "rust/Cargo.toml")
+    members = re.search(r"(?ms)^members\s*=\s*\[(.*?)\]", manifest)[1]
+    rows = []
+    for member in sorted(re.findall(r'"crates/([\w-]+)"', members)):
+        crate = CRATES / member
+        cargo = read(crate / "Cargo.toml")
+        name = re.search(r'(?m)^name\s*=\s*"([\w-]+)"', cargo)[1]
+        targets = []
+        for kind, entry in (("lib", "lib"), ("bin", "main")):
+            sections = re.findall(r"(?ms)^\[+" + kind + r"\]+\s*(.*?)(?=^\[|\Z)", cargo)
+            if not sections and (crate / f"src/{entry}.rs").exists():
+                sections = [""]
+            for section in sections:
+                target = re.search(r'name\s*=\s*"([\w-]+)"', section)
+                default = name.replace("-", "_") if kind == "lib" else name
+                targets.append(kind + " " + (target[1] if target else default))
+        src = crate / "src"
+        sizes = {p.relative_to(src).as_posix(): len(read(p).splitlines())
+                 for p in sorted(src.rglob("*.rs")) if re.fullmatch(r"[\w/-]+\.rs", p.relative_to(src).as_posix())}
+        keys = [k for k in ("lib.rs", "main.rs") if k in sizes]
+        keys.extend(sorted((k for k in sizes if k not in keys and "test" not in k),
+                           key=lambda k: (-sizes[k], k))[:3])
+        rows.append([name, codes(targets), str(len(sizes) - len({"lib.rs", "main.rs"} & sizes.keys())),
+                     codes(f"{k} ({sizes[k]})" for k in keys)])
+    return table(["Crate", "Targets", "Module files", "Entry points and largest sources (lines)"], rows)
+
+
+def production(path):
+    return re.split(r"(?m)^(?:pub\(crate\) )?mod tests\s*\{", read(path), maxsplit=1)[0]
+
+
+def routes():
+    src = CRATES / "fw-daemon/src"
+    dispatch = "\n".join(production(src / n) for n in ("http.rs", "web_host_routes.rs"))
+    dispatch = re.sub(r"(?m)^\s*//.*$", "", dispatch)
+    names = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
+    pattern = r'(/(?:api|v1)/[a-z0-9_/-]+)'
+    paths = set(re.findall('"' + pattern + '"', dispatch))
+    # Resolve imported route constants in their owning modules.
+    for file in src.glob("*.rs"):
+        for key, path in re.findall(r'const (\w+):\s*&str\s*=\s*"' + pattern + '"', production(file)):
+            if key in names:
+                paths.add(path)
+    groups = defaultdict(list)
+    for path in sorted(paths):
+        _, family, topic, *tail = path.split("/")
+        groups[f"/{family}/" + (topic if tail else "(root)")].append(path)
+    return table(["Family", "Route literals"], [[k, codes(groups[k])] for k in sorted(groups)])
+
+
+def tools():
+    rows = []
+    for path in sorted((CRATES / "fw-mcp/src/tools").glob("*.rs")):
+        source = production(path)
+        constants = dict(re.findall(r'const (\w+):\s*&str\s*=\s*"([a-z_0-9]+)"', source))
+        names = set(re.findall(r'(?:"name":\s*|descriptor\(\s*)"([a-z_0-9]+)"', source))
+        names.update(constants[k] for k in re.findall(r'"name":\s*(\w+)', source) if k in constants)
+        for block in re.findall(r"const NAMES:.*?=\s*&\[(.*?)\]", source, re.S):
+            names.update(re.findall(r'"([a-z_0-9]+)"', block))
+        if names:
+            rows.append([path.name, codes(sorted(names))])
+    return table(["Module under fw-mcp/src/tools", "Tools (some configuration-dependent)"], rows)
+
+
+def commands():
+    cli = production(CRATES / "fw-cli/src/lib.rs").split("match args[0].as_str() {", 1)[1]
+    commands = re.findall(r'(?m)^        "([a-z-]+)" =>', cli.split("other =>", 1)[0])
+    rows = [["fleet-watch", "fw-cli/src/main.rs → lib.rs", codes(commands)]]
+    for name in ("fw-daemon", "fw-mcp"):
+        entry = f"{name}/src/main.rs"
+        flags = sorted(set(re.findall(r'"(--[a-z-]+)"', production(CRATES / entry))))
+        rows.append([name, entry, codes(flags)])
+    return table(["Binary", "Under rust/crates", "Commands or options"], rows)
+
+
+def web():
+    page = read(ROOT / "web/index.html")
+    lines = page.splitlines()
+    scripts, settings, tabs = [], {}, {}
+    current = None
+    for number, line in enumerate(lines, 1):
+        start = re.search(r'<script\b[^>]*\bid="([\w-]+)"', line)
+        if start:
+            current = (start[1], number)
+        if current and "</script>" in line:
+            name, first = current
+            block = "\n".join(lines[first - 1:number])
+            exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
+            scripts.append([name, f"{first}–{number}", codes(exports) or "—"])
+            current = None
+        for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
+            tabs.setdefault(tab, number)
+        label = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
+        if label:
+            value = html.unescape(label[1]).strip()
+            if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
+                settings.setdefault(value, number)
+    contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", page)))
+    return "\n\n".join([
+        "Main tabs (first button) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
+        "### Named scripts",
+        table(["Script ID", "Inclusive lines", "Direct window assignments"], scripts),
+        "### Settings groups",
+        table(["Label", "First line"], [[k, str(v)] for k, v in settings.items()]),
+        "### Global contracts",
+        "Direct assignments across all scripts, including anonymous blocks. Prefix each with `window.`.",
+        *[codes(contracts[i:i+8]) for i in range(0, len(contracts), 8)]])
+
+def render():
+    desktop = ROOT / "desktop/src"
+    folders = sorted(p.name for p in desktop.iterdir() if p.is_dir() and re.fullmatch(r"[\w-]+", p.name) and p.name != "__pycache__")
+    builds = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "android").glob("**/build*apk.py")
+                    if re.fullmatch(r"android/(?:[\w-]+/)*build\w*apk\.py", p.relative_to(ROOT).as_posix()))
+    return f"""# Orbis Application Architecture Map
+
+Generated from repository source. Edit `tools/generate_architecture_map.py` and regenerate.
+For design context see [Architecture](ARCHITECTURE.md).
+
+## System Topology Diagram
+
+```mermaid
+flowchart TD
+    Clients["Web UI / Android / Desktop Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
+    Proxy --> Daemon["fw-daemon · HTTP / IPC"]
+    CLI["fleet-watch CLI"] --> Daemon
+    MCP["fw-mcp · stdio"] --> Daemon
+    Daemon --> Host["Web Host"]
+    Daemon --> Router["Prompt Router"]
+    Daemon --> Delegates["Delegates"]
+    Daemon --> Schedules["Schedules"]
+    Daemon --> RAG["RAG Engine"]
+    Daemon --> Meters["Meters / Pacing"]
+    Daemon --> Bridge["T3 Bridge · HTTP / WebSocket"]
+    Schedules --> Router
+    Delegates --> Router
+    RAG --> Router
+    Meters --> Router
+    Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
+    Bridge --> Providers
+```
+
+The proxy is optional. Local clients can connect directly. The CLI and MCP server also read local state.
+
+## Rust Workspace Crates & Binaries
+
+Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude main and lib roots.
+Line counts include inline tests.
+
+{workspace()}
+
+## Daemon HTTP / WebSocket API Surface
+
+Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
+The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
+dynamic resources. Check the handler for verbs, suffixes and access rules.
+`GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
+concern upstream connections.
+
+{routes()}
+
+## CLI & MCP Surface
+
+{commands()}
+
+{tools()}
+
+## Web UI Architecture
+
+`web/index.html` uses one-based line numbers below. Search by ID after local edits.
+
+{web()}
+
+## Desktop (Tauri) & Android/Mobile Shells
+
+- Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include {codes(folders)}.
+- Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
+- Android APK build entrypoints include {codes(builds)}. Each shell has its own AndroidManifest.xml.
+- Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
+
+## RAG & Storage Architecture
+
+| Relative state location | Responsibility |
+| --- | --- |
+| `config.json` | The daemon_rag_sync section controls the opt-in incremental ticker. |
+| `daemon/local-api.json` | Local connection discovery. Keep its contents private. |
+| `index/symbols.sqlite3` | Registered roots, files, symbols and FTS5 search. |
+| `index/docs.sqlite3` | Document chunks and lexical lookup. |
+
+1. `rag_indexer.rs` scans registered roots, including Markdown, skips unchanged files and prunes removed entries. Check `GET /v1/rag/sync` for progress and skipped ticks.
+2. `rag_sqlite.rs` reads the SQLite indexes. Keep WAL and shared-memory sidecars with a live database.
+3. `rag_vector_provider.rs` handles vector retrieval. A local loopback embedder supplies query vectors for compact int8 shard search.
+4. `dynamic_rag.rs` combines ranked candidates with reciprocal rank fusion (RRF) in hybrid mode. `fw-core/src/rag_compact.rs` defines the compact format.
+
+## Test Suites & CI Verification Gates
+
+| Scope | Discovery or command |
+| --- | --- |
+| Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
+| Web | {len(list((ROOT / 'tests').glob('*.test.cjs')))} files matching `tests/*.test.cjs` |
+| Desktop | {len(list(desktop.rglob('*.test.*')))} files matching `desktop/src/**/*.test.*` |
+| OSS metadata and privacy | {len(list((ROOT / 'tests').glob('test_oss_*.py')))} files matching `tests/test_oss_*.py` |
+| CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
+
+See `.github/workflows/ci.yml` for the PR matrix. Focused map checks cover only this reference.
+
+## How Continuous Updates Work
+
+Run from the repository root after changing a mapped surface.
+
+```sh
+python -I -B -X utf8 tools/generate_architecture_map.py
+python -I -B -X utf8 tools/generate_architecture_map.py --check
+```
+
+Commit the refreshed document with the source change. The Python test suite checks drift.
+Both check modes compare exact bytes because the map has no timestamp or commit ID.
+For a daily scheduler, run the generator with `--out <registered-root>/docs/ARCHITECTURE_MAP.md`
+and check that path with `--check --out`. The next enabled RAG sync picks up changed Markdown.
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=OUTPUT)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--strict", action="store_true", help="Exact byte check (also the default for --check)")
+    args = parser.parse_args()
+    data = render().encode("utf-8")
+    if args.check or args.strict:
+        if not args.out.is_file():
+            print("Architecture map missing. Run the generator.", file=sys.stderr)
+            return 1
+        old = args.out.read_bytes()
+        if old != data:
+            line = next((n for n, (a, b) in enumerate(zip(old.splitlines(True), data.splitlines(True)), 1)
+                         if a != b), min(len(old.splitlines()), len(data.splitlines())) + 1)
+            print(f"Architecture map drift at line {line} ({len(old)} → {len(data)} bytes). Regenerate.", file=sys.stderr)
+            return 1
+    else:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_bytes(data)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
