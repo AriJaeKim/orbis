@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
-const source = html.slice(html.indexOf("const THREAD_BUSY_RETRY_MS"), html.indexOf("async function submitComposer("));
+const source = html.slice(html.indexOf("const THREAD_BUSY_RETRY_MS"), html.indexOf("const onboardingDraft ="));
 
 for (const action of ["timer", "Retry now", "Cancel", "other conflict"]) {
   test("busy thread pending send - " + action, async () => {

@@ -36548,41 +36548,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, { project, skipNlRoute: true, skipEnsureThread: true });
-  const THREAD_BUSY_RETRY_MS = 5000;
-  // Keep the original serialized request (including thread, prompt ID and attachments).
-  // Only a definite rejection before execution is safe to retry automatically.
-  async function sendThreadPrompt(send, receipt, controller) {
-    const { signal } = controller;
-    for (;;) {
-      signal.throwIfAborted();
-      const resp = await send();
-      const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
-      if (resp.status !== 409 || (data.error?.code ?? data.error) !== "thread_prompt_already_running") {
-        return { resp, data };
-      }
-      await new Promise(resolve => {
-        receipt.textContent = "Previous turn still running — queued to send next. ";
-        const resume = () => {
-          clearTimeout(timer);
-          signal.removeEventListener("abort", resume);
-          receipt.textContent = "Working…";
-          resolve();
-        };
-        const timer = setTimeout(resume, THREAD_BUSY_RETRY_MS);
-        signal.addEventListener("abort", resume, { once: true });
-        for (const [label, action] of [["Retry now", resume], ["Cancel", () => controller.abort()]]) {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.className = "mini-btn";
-          button.textContent = label;
-          button.addEventListener("click", action, { once: true });
-          receipt.append(button);
-        }
-        if (signal.aborted) resume();
-      });
-    }
-  }
-
   async function submitComposer(promptOverride, submitOpts) {
     const activePromptId = (submitOpts && submitOpts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
     const ta = $("composerTextarea");
@@ -36923,6 +36888,42 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   /* ──────────────────────────────────────────────────────────
      FIRST-RUN EXPERIENCE-LEVEL ONBOARDING MODAL (PASS #4)
      ────────────────────────────────────────────────────────── */
+  const THREAD_BUSY_RETRY_MS = 5000;
+  // Keep the original serialized request (including thread, prompt ID and attachments).
+  // Only a definite rejection before execution is safe to retry automatically.
+  async function sendThreadPrompt(send, receipt, controller) {
+    const { signal } = controller;
+    for (;;) {
+      if (signal?.aborted) { const err = new Error("Aborted"); err.name = "AbortError"; throw err; }
+      const resp = await send();
+      const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
+      if (resp.status !== 409 || (data.error?.code ?? data.error) !== "thread_prompt_already_running") {
+        return { resp, data };
+      }
+      await new Promise(resolve => {
+        receipt.textContent = "Previous turn still running — queued to send next. ";
+        const resume = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", resume);
+          receipt.textContent = "Working…";
+          resolve();
+        };
+        const timer = setTimeout(resume, THREAD_BUSY_RETRY_MS);
+        signal.addEventListener("abort", resume, { once: true });
+        for (const [label, action] of [["Retry now", resume], ["Cancel", () => controller.abort()]]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "mini-btn";
+          button.textContent = label;
+          button.addEventListener("click", action, { once: true });
+          receipt.append(button);
+        }
+        if (signal.aborted) resume();
+      });
+    }
+  }
+
+
   const onboardingDraft = {
     step: 1,
     mode: "simple",
