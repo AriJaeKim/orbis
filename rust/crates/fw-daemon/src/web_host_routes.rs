@@ -36,7 +36,7 @@ use crate::{
     },
     dynamic_rag::{
         DeviceTier, DynamicRagStage, RAG_TAIL_MARKER_BEGIN, RAG_TAIL_MARKER_END,
-        RAG_TRACE_EVENT_KIND, RagRouteInput, RagTraceRecord, truncate_utf8_bytes,
+        RAG_TRACE_EVENT_KIND, RagRouteInput, RagStageTimings, RagTraceRecord, truncate_utf8_bytes,
     },
     harness_api::HarnessService,
     html_render_safety::{
@@ -933,6 +933,8 @@ pub struct RagTracePayload {
     pub engine: String,
     pub status: String,
     pub hits: usize,
+    #[serde(default, skip_serializing_if = "RagStageTimings::is_empty")]
+    pub stage_timings: RagStageTimings,
     pub latency_ms: u64,
     pub injected_bytes: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1068,6 +1070,7 @@ fn sanitize_rag_trace_payload(payload: RagTracePayload) -> RagTracePayload {
         status: bound_redacted_text(&payload.status, MAX_TRACE_TITLE_CHARS),
         hits: payload.hits,
         latency_ms: payload.latency_ms,
+        stage_timings: payload.stage_timings,
         injected_bytes: payload.injected_bytes,
         sources: payload
             .sources
@@ -1100,6 +1103,7 @@ fn build_rag_trace_payload(
         status: record.rag_status.clone(),
         hits: record.rag_hits,
         latency_ms: record.rag_latency_ms,
+        stage_timings: record.stage_timings,
         injected_bytes: record.injected_bytes,
         sources: record.rag_sources.clone(),
         items,
@@ -1269,6 +1273,7 @@ impl PromptTraceStore {
             status: record.rag_status.clone(),
             hits: record.rag_hits,
             latency_ms: record.rag_latency_ms,
+            stage_timings: record.stage_timings,
             injected_bytes: record.injected_bytes,
             sources: record.rag_sources.clone(),
             items: Vec::new(),
@@ -1292,6 +1297,7 @@ impl PromptTraceStore {
             rag_engine: bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS),
             rag_hits: record.rag_hits,
             rag_latency_ms: record.rag_latency_ms,
+            stage_timings: record.stage_timings,
             rag_status: bound_redacted_text(&record.rag_status, MAX_TRACE_TITLE_CHARS),
             rag_sources: record
                 .rag_sources
@@ -19050,11 +19056,24 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             rag_engine: "hybrid".to_owned(),
             rag_hits: 1,
             rag_latency_ms: 12,
+            stage_timings: RagStageTimings {
+                lexical_ms: Some(7),
+                vector_ms: Some(3),
+                fusion_ms: Some(0),
+            },
             rag_status: "ok".to_owned(),
             rag_sources: vec!["docs:docs/guide.md".to_owned()],
             injected_bytes: post_prompt.len() - base_prompt.len(),
         };
         let payload = build_rag_trace_payload(&record, base_prompt.len(), &post_prompt);
+        let mut wire = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            wire["stage_timings"],
+            json!({"lexical_ms":7,"vector_ms":3,"fusion_ms":0})
+        );
+        wire.as_object_mut().unwrap().remove("stage_timings");
+        let legacy: RagTracePayload = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
         let ctx = payload
             .retrieved_context
             .as_deref()

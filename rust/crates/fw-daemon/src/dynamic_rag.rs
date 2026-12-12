@@ -1398,6 +1398,107 @@ pub struct RagHitItem {
     pub snippet: String,
 }
 
+const RRF_K: f64 = 60.0;
+const BM25_WEIGHT: f64 = 1.0;
+const VECTOR_WEIGHT: f64 = 1.0;
+
+fn rank_hits(hits: &mut [RagHitItem]) {
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.path_or_id.cmp(&b.path_or_id))
+    });
+}
+
+// Each list contributes once per unique ID. Repeated chunks may improve the
+// preview, but neither vote again nor consume another rank.
+fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<RagHitItem> {
+    if vectors.is_empty() {
+        return lexical;
+    }
+    let mut merged = BTreeMap::new();
+    for (list, weight) in [(lexical, BM25_WEIGHT), (vectors, VECTOR_WEIGHT)] {
+        let mut seen = BTreeSet::new();
+        for mut hit in list {
+            let first = seen.insert(hit.path_or_id.clone());
+            let score = if first {
+                weight / (RRF_K + seen.len() as f64)
+            } else {
+                0.0
+            };
+            hit.score = score;
+            merged
+                .entry(hit.path_or_id.clone())
+                .and_modify(|old: &mut RagHitItem| {
+                    old.score += score;
+                    if hit.snippet.trim().len() > old.snippet.trim().len() {
+                        old.snippet.clone_from(&hit.snippet);
+                    }
+                    if old.source.is_empty() {
+                        old.source.clone_from(&hit.source);
+                    }
+                    if old.kind.is_empty() {
+                        old.kind.clone_from(&hit.kind);
+                    }
+                })
+                .or_insert(hit);
+        }
+    }
+    let mut hits: Vec<_> = merged.into_values().collect();
+    rank_hits(&mut hits);
+    hits
+}
+
+/// A project-scoped compact index and its row-aligned, policy-safe previews.
+/// Providers return None when no matching query embedding is available.
+pub trait RagVectorProvider: Send + Sync {
+    fn query(&self, text: &str, project: Option<&str>, metadata_only: bool)
+    -> Option<CompactQuery>;
+}
+
+pub struct CompactQuery {
+    pub embedding: fw_core::rag_compact::QuantizedVector,
+    pub index: Arc<fw_core::rag_compact::QuantizedIndex>,
+    pub rows: Arc<[RagHitItem]>,
+}
+
+impl CompactQuery {
+    fn hits(&self, limit: usize) -> Vec<RagHitItem> {
+        if self.index.len() != self.rows.len() {
+            return Vec::new();
+        }
+        let mut hits: Vec<_> = self
+            .index
+            .search(&self.embedding, limit)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|result| {
+                let mut hit = self.rows[result.row].clone();
+                hit.score = f64::from(result.score);
+                hit
+            })
+            .collect();
+        rank_hits(&mut hits);
+        hits
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RagStageTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lexical_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fusion_ms: Option<u64>,
+}
+
+impl RagStageTimings {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Outcome returned by a [`RagRetriever`] implementation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RagRetrievalOutcome {
@@ -1420,6 +1521,21 @@ pub trait RagRetriever: Send + Sync {
         metadata_only: bool,
         timeout: Duration,
     ) -> RagRetrievalOutcome;
+
+    fn retrieve_timed(
+        &self,
+        engine: RagEngineKind,
+        query: &str,
+        project: Option<&str>,
+        max_hits: usize,
+        metadata_only: bool,
+        timeout: Duration,
+    ) -> (RagRetrievalOutcome, RagStageTimings) {
+        (
+            self.retrieve(engine, query, project, max_hits, metadata_only, timeout),
+            RagStageTimings::default(),
+        )
+    }
 }
 
 /// Status string recorded for a pre-execution RAG stage in `PromptTraceStore`.
@@ -1461,6 +1577,8 @@ pub struct RagTraceRecord {
     pub rag_engine: String,
     pub rag_hits: usize,
     pub rag_latency_ms: u64,
+    #[serde(default, skip_serializing_if = "RagStageTimings::is_empty")]
+    pub stage_timings: RagStageTimings,
     pub rag_status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rag_sources: Vec<String>,
@@ -1485,6 +1603,7 @@ pub struct RagStageResult {
 pub struct CompositeLocalRagRetriever {
     thread_state_dir: Option<PathBuf>,
     rag_backend: Option<Arc<dyn RagBackend>>,
+    vectors: Option<Arc<dyn RagVectorProvider>>,
     federated: Option<Arc<dyn RagRetriever>>,
 }
 
@@ -1505,6 +1624,7 @@ impl CompositeLocalRagRetriever {
         Self {
             thread_state_dir: None,
             rag_backend: None,
+            vectors: None,
             federated: None,
         }
     }
@@ -1527,6 +1647,12 @@ impl CompositeLocalRagRetriever {
     #[must_use]
     pub fn with_federated(mut self, federated: Arc<dyn RagRetriever>) -> Self {
         self.federated = Some(federated);
+        self
+    }
+
+    #[must_use]
+    pub fn with_vectors(mut self, provider: Arc<dyn RagVectorProvider>) -> Self {
+        self.vectors = Some(provider);
         self
     }
 
@@ -1635,42 +1761,74 @@ impl RagRetriever for CompositeLocalRagRetriever {
         metadata_only: bool,
         timeout: Duration,
     ) -> RagRetrievalOutcome {
-        match engine {
+        self.retrieve_timed(engine, query, project, max_hits, metadata_only, timeout)
+            .0
+    }
+
+    fn retrieve_timed(
+        &self,
+        engine: RagEngineKind,
+        query: &str,
+        project: Option<&str>,
+        max_hits: usize,
+        metadata_only: bool,
+        timeout: Duration,
+    ) -> (RagRetrievalOutcome, RagStageTimings) {
+        let mut times = RagStageTimings::default();
+        let started = Instant::now();
+        let outcome = match engine {
             RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
             RagEngineKind::SymbolAst => match self.query_index_probe(query, max_hits, true) {
                 Some(hits) => RagRetrievalOutcome::Hits(hits),
                 None => RagRetrievalOutcome::Unavailable,
             },
-            RagEngineKind::DocThread => match self.query_threads(query, project, max_hits, metadata_only) {
-                Some(hits) => RagRetrievalOutcome::Hits(hits),
-                None => RagRetrievalOutcome::Unavailable,
-            },
+            RagEngineKind::DocThread => {
+                match self.query_threads(query, project, max_hits, metadata_only) {
+                    Some(hits) => RagRetrievalOutcome::Hits(hits),
+                    None => RagRetrievalOutcome::Unavailable,
+                }
+            }
             RagEngineKind::Hybrid => {
-                let probe_hits = self.query_index_probe(query, max_hits, false);
-                let thread_hits = self.query_threads(query, project, max_hits, metadata_only);
-                if probe_hits.is_none() && thread_hits.is_none() {
-                    return RagRetrievalOutcome::Unavailable;
+                let probe = self.query_index_probe(query, max_hits, false);
+                let threads = self.query_threads(query, project, max_hits, metadata_only);
+                let available = probe.is_some() || threads.is_some();
+                let mut hits = probe.unwrap_or_default();
+                hits.extend(threads.unwrap_or_default());
+                rank_hits(&mut hits);
+                if self.rag_backend.is_some() || self.thread_state_dir.is_some() {
+                    times.lexical_ms = Some(elapsed_ms(started));
                 }
-                let mut merged = Vec::new();
-                if let Some(items) = probe_hits {
-                    merged.extend(items);
+                if let Some(provider) = &self.vectors {
+                    let vector_start = Instant::now();
+                    if let Some(compact) = provider.query(query, project, metadata_only) {
+                        let vectors = compact.hits(max_hits.max(1));
+                        times.vector_ms = Some(elapsed_ms(vector_start));
+                        if !vectors.is_empty() {
+                            let fusion_start = Instant::now();
+                            hits = fuse(hits, vectors);
+                            times.fusion_ms = Some(elapsed_ms(fusion_start));
+                        }
+                    }
                 }
-                if let Some(items) = thread_hits {
-                    merged.extend(items);
+                if !available && hits.is_empty() {
+                    return (RagRetrievalOutcome::Unavailable, times);
                 }
-                merged.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.path_or_id.cmp(&b.path_or_id))
-                });
-                merged.truncate(max_hits.max(1));
-                RagRetrievalOutcome::Hits(merged)
+                hits.truncate(max_hits.max(1));
+                RagRetrievalOutcome::Hits(hits)
             }
             RagEngineKind::Federated => match self.federated.as_deref() {
-                Some(peer) => peer.retrieve(engine, query, project, max_hits, metadata_only, timeout),
+                Some(peer) => {
+                    peer.retrieve(engine, query, project, max_hits, metadata_only, timeout)
+                }
                 None => RagRetrievalOutcome::Unavailable,
             },
+        };
+        if (engine == RagEngineKind::SymbolAst && self.rag_backend.is_some())
+            || (engine == RagEngineKind::DocThread && self.thread_state_dir.is_some())
+        {
+            times.lexical_ms = Some(elapsed_ms(started));
         }
+        (outcome, times)
     }
 }
 
@@ -1816,6 +1974,7 @@ impl DynamicRagStage {
                     trace: RagTraceRecord {
                         rag_engine: RagEngineKind::None.as_str().to_owned(),
                         rag_hits: 0,
+                        stage_timings: RagStageTimings::default(),
                         rag_latency_ms: elapsed,
                         rag_status: RagStageStatus::Unavailable.as_str().to_owned(),
                         rag_sources: Vec::new(),
@@ -1839,6 +1998,7 @@ impl DynamicRagStage {
                 trace: RagTraceRecord {
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
+                    stage_timings: RagStageTimings::default(),
                     rag_latency_ms: elapsed_ms(started),
                     rag_status: status.as_str().to_owned(),
                     rag_sources: Vec::new(),
@@ -1859,6 +2019,7 @@ impl DynamicRagStage {
                 trace: RagTraceRecord {
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
+                    stage_timings: RagStageTimings::default(),
                     rag_latency_ms: elapsed_ms(started),
                     rag_status: RagStageStatus::Unavailable.as_str().to_owned(),
                     rag_sources: Vec::new(),
@@ -1879,15 +2040,22 @@ impl DynamicRagStage {
             PolicySource::Static(_) => None,
             PolicySource::Store(store) => Some(store.state_dir().to_owned()),
         };
-        let outcome = run_retriever_with_timeout(timeout, move || {
+        let (outcome, stage_timings) = run_retriever_with_timeout(timeout, move |times| {
             let retrieval_started = Instant::now();
             let Ok(visibility) = crate::file_policy::load(policy_dir.as_deref()) else {
                 return RagRetrievalOutcome::Unavailable;
             };
             let mut existing = retriever.map_or(RagRetrievalOutcome::Unavailable, |retriever| {
-                retriever.retrieve(
-                    engine, &query, project.as_deref(), max_hits, metadata_only, timeout,
-                )
+                let (result, measured) = retriever.retrieve_timed(
+                    engine,
+                    &query,
+                    project.as_deref(),
+                    max_hits,
+                    metadata_only,
+                    timeout,
+                );
+                *times = measured;
+                result
             });
             if let RagRetrievalOutcome::Hits(hits) = &mut existing {
                 hits.retain(|hit| {
@@ -1944,6 +2112,7 @@ impl DynamicRagStage {
                 trace: RagTraceRecord {
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
+                    stage_timings,
                     rag_latency_ms: elapsed_ms(started),
                     rag_status: RagStageStatus::Unavailable.as_str().to_owned(),
                     rag_sources: Vec::new(),
@@ -1956,6 +2125,7 @@ impl DynamicRagStage {
                 trace: RagTraceRecord {
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
+                    stage_timings,
                     rag_latency_ms: elapsed_ms(started),
                     rag_status: RagStageStatus::Timeout.as_str().to_owned(),
                     rag_sources: Vec::new(),
@@ -1970,6 +2140,7 @@ impl DynamicRagStage {
                         trace: RagTraceRecord {
                             rag_engine: decision.engine.as_str().to_owned(),
                             rag_hits: 0,
+                            stage_timings,
                             rag_latency_ms: elapsed_ms(started),
                             rag_status: RagStageStatus::Empty.as_str().to_owned(),
                             rag_sources: Vec::new(),
@@ -2000,6 +2171,7 @@ impl DynamicRagStage {
                     trace: RagTraceRecord {
                         rag_engine: decision.engine.as_str().to_owned(),
                         rag_hits: included_hits,
+                        stage_timings,
                         rag_latency_ms: elapsed_ms(started),
                         rag_status: status.as_str().to_owned(),
                         rag_sources: sources,
@@ -2014,21 +2186,26 @@ impl DynamicRagStage {
 
 fn run_retriever_with_timeout(
     timeout: Duration,
-    retrieve: impl FnOnce() -> RagRetrievalOutcome + Send + 'static,
-) -> RagRetrievalOutcome {
+    retrieve: impl FnOnce(&mut RagStageTimings) -> RagRetrievalOutcome + Send + 'static,
+) -> (RagRetrievalOutcome, RagStageTimings) {
     let (tx, rx) = mpsc::channel();
     let spawn_res = thread::Builder::new()
         .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
         .spawn(move || {
-            let _ = tx.send(retrieve());
+            let mut times = RagStageTimings::default();
+            let _ = tx.send((retrieve(&mut times), times));
         });
     if spawn_res.is_err() {
-        return RagRetrievalOutcome::Unavailable;
+        return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
     }
     match rx.recv_timeout(timeout) {
         Ok(outcome) => outcome,
-        Err(mpsc::RecvTimeoutError::Timeout) => RagRetrievalOutcome::Timeout,
-        Err(mpsc::RecvTimeoutError::Disconnected) => RagRetrievalOutcome::Unavailable,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            (RagRetrievalOutcome::Timeout, RagStageTimings::default())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            (RagRetrievalOutcome::Unavailable, RagStageTimings::default())
+        }
     }
 }
 
@@ -2257,6 +2434,123 @@ mod tests {
         },
     };
     use std::sync::Mutex as StdMutex;
+
+    fn candidate(id: &str) -> RagHitItem {
+        RagHitItem {
+            path_or_id: id.into(),
+            source: "docs".into(),
+            kind: "file".into(),
+            score: 99.0,
+            snippet: id.into(),
+        }
+    }
+
+    #[test]
+    fn repeated_chunks_vote_once_and_keep_rich_metadata() {
+        let mut sparse = candidate("b");
+        sparse.kind.clear();
+        let mut rich = candidate("b");
+        rich.snippet = "the most useful preview".into();
+        let hits = fuse(
+            vec![sparse, rich, candidate("a")],
+            vec![candidate("a"), candidate("b"), candidate("b")],
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path_or_id, "a");
+        assert_eq!(hits[1].path_or_id, "b");
+        assert_eq!(hits[0].score, 1.0 / 61.0 + 1.0 / 62.0);
+        assert_eq!(hits[0].score, hits[1].score);
+        assert_eq!(hits[1].kind, "file");
+        assert_eq!(hits[1].snippet, "the most useful preview");
+        assert_eq!(fuse(hits.clone(), vec![]), hits);
+    }
+
+    struct GoldenIndex;
+    impl RagBackend for GoldenIndex {
+        fn contents(&self, _: bool) -> crate::live_routes::RagContentsReport {
+            unreachable!()
+        }
+        fn probe(&self, terms: &[String]) -> crate::live_routes::RagProbeReport {
+            let mut report = crate::live_routes::RagProbeReport::unavailable(terms.to_vec());
+            report.available = true;
+            for (path, score) in [("lexical", 99.0), ("both", 5.0)] {
+                report.hits.push(crate::live_routes::RagProbeHit {
+                    path: path.into(),
+                    source: "docs".into(),
+                    kind: "file".into(),
+                    lines: 1,
+                    score: Some(score),
+                    tokens_est: 5,
+                });
+            }
+            report
+        }
+    }
+
+    impl RagVectorProvider for GoldenIndex {
+        fn query(&self, text: &str, project: Option<&str>, _: bool) -> Option<CompactQuery> {
+            use fw_core::rag_compact::{QuantizedIndex, QuantizedVector};
+            assert_eq!(project, Some("demo"));
+            if text == "missing" {
+                return None;
+            }
+            let mut index = QuantizedIndex::new(2).unwrap();
+            let mut rows = Vec::new();
+            if text != "empty" {
+                index.push(&[0.7, 0.7]).unwrap();
+                index.push(&[1.0, 0.0]).unwrap();
+                rows.extend([candidate("both"), candidate("vector")]);
+            }
+            Some(CompactQuery {
+                embedding: QuantizedVector::quantize(&[1.0, 0.0]).unwrap(),
+                index: Arc::new(index),
+                rows: rows.into(),
+            })
+        }
+    }
+
+    #[test]
+    fn hybrid_compact_consensus_and_skipped_stages() {
+        let retriever = CompositeLocalRagRetriever::new()
+            .with_rag_backend(Arc::new(GoldenIndex))
+            .with_vectors(Arc::new(GoldenIndex));
+        let run = |text| {
+            retriever.retrieve_timed(
+                RagEngineKind::Hybrid,
+                text,
+                Some("demo"),
+                3,
+                false,
+                Duration::from_secs(1),
+            )
+        };
+        let (RagRetrievalOutcome::Hits(hits), times) = run("consensus") else {
+            panic!()
+        };
+        assert_eq!(
+            hits.iter()
+                .map(|h| h.path_or_id.as_str())
+                .collect::<Vec<_>>(),
+            ["both", "lexical", "vector"]
+        );
+        assert_eq!(hits[0].score, 2.0 / 62.0);
+        assert!(
+            times.lexical_ms.is_some() && times.vector_ms.is_some() && times.fusion_ms.is_some()
+        );
+        let (fallback, absent) = run("missing");
+        let (empty, searched) = run("empty");
+        assert_eq!(fallback, empty);
+        let RagRetrievalOutcome::Hits(hits) = fallback else {
+            panic!()
+        };
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].score, 99.0);
+        assert!(searched.vector_ms.is_some() && searched.fusion_ms.is_none());
+        assert_eq!(
+            serde_json::to_value(absent).unwrap(),
+            serde_json::json!({"lexical_ms": absent.lexical_ms.unwrap()})
+        );
+    }
 
     struct StubRetriever {
         outcome: RagRetrievalOutcome,
