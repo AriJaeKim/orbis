@@ -677,6 +677,10 @@ fn mentioned(text: &str, alias: &str) -> bool {
 /// Exposed for the hot_paths benchmark.
 #[doc(hidden)]
 pub fn body_mentions(body: &str, alias: &str) -> bool {
+    if !body.contains('@') {
+        return false;
+    }
+
     let mut fence = None;
     body.lines().any(|line| {
         let trimmed = line.trim_start();
