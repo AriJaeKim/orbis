@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
 const [, script] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
 
-function setup(result) {
+function setup(result, status = () => result) {
   const requests = [];
   const nodes = [];
   const createElement = () => {
@@ -20,8 +20,12 @@ function setup(result) {
   const fetch = async (url, options) => {
     const method = options.method || "GET";
     requests.push([method, url]);
+    if (url === "/v1/rag/sync") {
+      const info = await status();
+      return { ok: info !== null, status: info === null ? 404 : 200, json: async () => info };
+    }
     const job = method === "POST" ? { id: 1, state: "running" } : result;
-    const fresh = requests.length > 1 && result.state === "complete";
+    const fresh = requests.some(([method]) => method === "POST") && result.state === "complete";
     const contents = {
       available: true, updated_at: fresh ? new Date().toISOString() : "2001-01-01",
       collections: [{ name: "example", model: "org/test-model", dimensions: 384 }]
@@ -41,12 +45,15 @@ test("Refresh only reads status, rebuild polls then loads the committed timestam
   const badge = byText("Stale");
   assert.ok(byText("org/test-model") && byText("384-d"));
   await byText("Refresh").click();
-  assert.deepEqual(requests.map(r => r[0]), ["GET", "GET"]);
+  assert.deepEqual(requests, [
+    ["GET", "/v1/rag/sync"], ["GET", "/api/rag/contents"],
+    ["GET", "/v1/rag/sync"], ["GET", "/api/rag/contents?refresh=1"]
+  ]);
   const button = byText("Rebuild Index");
   const pending = button.click();
   assert.equal(button.disabled, true);
   await pending;
-  assert.deepEqual(requests.slice(2), [
+  assert.deepEqual(requests.slice(4), [
     ["POST", "/api/rag/rebuild"], ["GET", "/api/rag/rebuild"], ["GET", "/api/rag/contents?refresh=1"]
   ]);
   assert.equal(badge.textContent, "Healthy");
@@ -82,5 +89,47 @@ test("failed sync leaves the last committed contents visible", async () => {
   await byText("Sync Files").click();
   assert.ok(byText("Sync failed - sync_timeout"));
   assert.ok(byText("Stale"));
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 4);
+});
+
+test("auto-sync shows the reported cadence and last skip, then clears it when off", async () => {
+  const info = { auto_sync_enabled: true, auto_sync_interval_secs: 300 };
+  const { card, byText } = setup({}, () => info);
+  await card.load();
+  const pill = byText("Auto-sync: every 5m");
+  assert.equal(pill.hidden, false);
+  for (const [reason, note] of [
+    ["ram_ceiling", "RAM > 85%"], ["sync_running", "sync already running"],
+    ["worker_unavailable", "worker unavailable"]
+  ]) {
+    info.last_auto_sync_skipped_reason = reason;
+    await byText("Refresh").click();
+    assert.equal(pill.textContent, "Auto-sync: every 5m · Last run skipped — " + note);
+  }
+  info.auto_sync_enabled = false;
+  await byText("Refresh").click();
+  assert.equal(pill.textContent, "Auto-sync: off (manual Sync Files)");
+});
+
+test("slow or missing status cannot block refresh or manual sync", async () => {
+  let finish;
+  const slow = new Promise(resolve => { finish = resolve; });
+  const replies = [slow, { auto_sync_enabled: true }, {}, { auto_sync_enabled: false }, null];
+  const { card, byText } = setup({ id: 1, state: "complete", files_updated: 2,
+    files_skipped_unchanged: 4, symbols_indexed: 10 }, () => replies.shift());
+  await card.load();
+  await byText("Refresh").click();
+  const pill = byText("Auto-sync: on");
+  finish({ auto_sync_enabled: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pill.textContent, "Auto-sync: on");
+  await byText("Refresh").click();
+  assert.equal(pill.hidden, true);
+  await byText("Refresh").click();
+  assert.equal(pill.hidden, false);
+  await byText("Refresh").click();
+  assert.equal(pill.hidden, true);
+  assert.equal(byText("Refresh").disabled, false);
+  await byText("Sync Files").click();
+  assert.ok(byText("Synced 2 files, 4 unchanged, 10 symbols indexed"));
 });
