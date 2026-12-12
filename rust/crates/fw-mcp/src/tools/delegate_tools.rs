@@ -289,7 +289,7 @@ fn delegate_task_descriptor() -> Value {
                     "minLength": 1,
                     "maxLength": MAX_PROVIDER_BYTES,
                     "pattern": "^[A-Za-z0-9._-]+$",
-                    "description": "Provider (default auto: daemon-side routing)."
+                    "description": "Provider (default auto). Use qwen4 or local for Local LLM, colab or qwen4_colab for Colab. These text-only delegates can analyze, review, research supplied material or summarize without tools, edits or worktrees. Omit model for the endpoint default."
                 },
                 "permission_mode": {
                     "type": "string",
@@ -1100,6 +1100,20 @@ mod tests {
 
     fn assert_no_token(output: &ToolOutput) {
         assert!(!output.payload.to_string().contains(TEST_TOKEN));
+    }
+
+    #[test]
+    fn delegate_task_forwards_loopback_aliases_without_a_model() {
+        for provider in ["local", "qwen4", "colab", "qwen4_colab"] {
+            let (dir, server) = mock_daemon(provider, "HTTP/1.1 201 Created", json!({
+                "delegate": {"id": "del_local", "state": "working"}
+            }));
+            let out = call(DELEGATE_TASK, json!({"prompt": "Review", "provider": provider}), &dir.0);
+            let sent: Value = serde_json::from_str(&server.join().unwrap().body).unwrap();
+            assert!(!out.is_error);
+            assert_eq!(sent["provider"], provider);
+            assert!(sent.get("model").is_none());
+        }
     }
 
     #[test]

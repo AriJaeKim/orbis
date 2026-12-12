@@ -4025,7 +4025,19 @@ fn place_delegate(
         Ok(isolation) => isolation,
         Err(_) => return Err(error(400, "invalid_isolation")),
     };
-    let (provider, model, effort) = if input.provider == "auto" {
+    let loopback = match input.provider.as_str() {
+        "local" | "qwen4" => Some("qwen4"),
+        "colab" | "qwen4_colab" => Some("colab"),
+        _ => None,
+    };
+    let (provider, model, effort) = if let Some(provider) = loopback {
+        if isolation.is_some() || input.worktree.is_some()
+            || input.permission_mode > crate::runner::PermissionMode::Supervised
+        {
+            return Err(error(400, "loopback_delegate_read_only"));
+        }
+        (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
+    } else if input.provider == "auto" {
         if !matches!(input.model.as_deref(), None | Some("auto")) {
             return Err(error(400, "auto_delegate_requires_auto_model"));
         }
@@ -4102,7 +4114,7 @@ fn place_delegate(
             balancer.check_remote_claim(id, None, now)?;
         }
         // A batch's completions must reach the same process-local parent inbox.
-        let local_only = target == "local"
+        let local_only = loopback.is_some() || target == "local"
             || input.worktree.is_some()
             || input.repo_path.is_some()
             || batch.is_some();
@@ -4166,6 +4178,25 @@ fn place_delegate(
             }
             BalanceDecision::Selected { .. } => {}
         }
+    }
+    if loopback.is_some() {
+        let delegate = svc.create_loopback_delegate(crate::threads::NewDelegate {
+            id: input.id,
+            parent_thread_id: input.parent_thread_id,
+            provider,
+            model,
+            worktree: None,
+        }, input.prompt, batch, now).map_err(map_service_error)?;
+        if let Some(balancer) = balance.balancer {
+            balancer.record_dispatch("local");
+        }
+        return Ok(DelegatePlacement::Local(json_response(201, &json!({
+            "schema_version": SCHEMA_VERSION,
+            "delegate": delegate,
+            "command_plan": null,
+            "isolation": {"mode": "none"},
+            "target_node": "local",
+        }))));
     }
     match svc.create_delegate_isolated(
         StartDelegateRequest {
