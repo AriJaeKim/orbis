@@ -86,6 +86,7 @@ fn map_dispatch_response(
         return dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id);
     }
     response["target_node"] = json!(endpoint.name);
+    response["routing_reason"] = json!("prefer_mesh_peer");
     json_response(HTTPS_CREATED, &response)
 }
 
@@ -304,6 +305,7 @@ mod tests {
         assert_eq!(ok.status, 201);
         let ok_json: Value = serde_json::from_slice(&ok.body).expect("json");
         assert_eq!(ok_json["target_node"], endpoint.name);
+        assert_eq!(ok_json["routing_reason"], "prefer_mesh_peer");
 
         let mismatched_id = serde_json::to_vec(&json!({
             "schema_version": SCHEMA_VERSION,

@@ -4654,20 +4654,46 @@ impl HarnessPromptExecutor {
         self.loopback_candidates(provider, model)
     }
 
-    /// Pin a healthy endpoint before accepting a delegate. Never fall back to a CLI,
-    /// another provider, or an API-key target for a text-only task.
+    /// Apply Auto policy before pinning a single healthy text endpoint.
+    pub(crate) fn preferred_text_delegate(
+        &self,
+        policy: &AutoRoutePolicy,
+        eligible: impl Fn(&str) -> bool,
+    ) -> Option<(&'static str, Self, String)> {
+        self.ordered_loopback_candidates("auto", None, Some(policy))
+            .into_iter()
+            .filter(|ep| eligible(&ep.provider))
+            .find_map(|ep| {
+                let provider = match ep.provider.as_str() {
+                    "qwen4" if self.local_concurrency.is_available_with_limit(
+                        &ep.base_url, policy.max_concurrent_local_requests,
+                    ) => "qwen4",
+                    "colab" if self.local_concurrency.is_colab_available() => "colab",
+                    _ => return None,
+                };
+                let (executor, model) = self.pin_delegate_endpoint(ep)?;
+                Some((provider, executor, model))
+            })
+    }
+
     pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
+        self.loopback_endpoints.iter()
+            .filter(|ep| ep.provider == provider)
+            .find_map(|ep| self.pin_delegate_endpoint(ep))
+    }
+
+    fn pin_delegate_endpoint(&self, endpoint: &LoopbackPromptEndpoint) -> Option<(Self, String)> {
         self.loopback_runner.as_ref()?;
-        if provider == COLAB_PROVIDER
+        if endpoint.provider == COLAB_PROVIDER
             && self.colab_checker.as_ref().is_some_and(|checker| !checker.is_colab_available())
         {
             return None;
         }
-        let probe = self.health_probe.as_ref()?;
-        let endpoint = self.loopback_endpoints.iter().find(|ep| {
-            ep.provider == provider && is_strict_ipv4_loopback_http_url(&ep.base_url)
-                && probe.is_healthy(&ep.base_url)
-        })?;
+        if !is_strict_ipv4_loopback_http_url(&endpoint.base_url)
+            || !self.health_probe.as_ref()?.is_healthy(&endpoint.base_url)
+        {
+            return None;
+        }
         Some((self.clone().with_loopback_endpoints(vec![endpoint.clone()]), endpoint.model.clone()))
     }
 
@@ -10584,7 +10610,7 @@ pub(crate) fn respond_hooks_toggle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::http::{BearerToken, LoopbackServer, route_with_web_host};
     use chrono::TimeZone;
@@ -16100,6 +16126,22 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(panic.is_err());
         assert!(cfg.begin_thread_prompt(id).is_some());
         assert!(PROMPT_INTERRUPT.with(|slot| slot.borrow().is_none()));
+    }
+
+    pub(crate) fn delegate_executor(local: bool, colab: bool) -> Arc<HarnessPromptExecutor> {
+        let endpoints = default_loopback_prompt_endpoints();
+        let healthy_urls = endpoints.iter()
+            .filter(|ep| (local && ep.provider == "qwen4") || (colab && ep.provider == "colab"))
+            .map(|ep| ep.base_url.clone()).collect();
+        let runner = NativeHarnessRunner::new(
+            MockHarnessTransport::ok("summary", "test"),
+            Arc::new(crate::native_harness::MapSecretProvider::new()),
+        );
+        Arc::new(HarnessPromptExecutor::loopback_only(endpoints, Arc::new(runner))
+            .with_colab_checker(Arc::new(StubColabChecker(colab)))
+            .with_health_probe(Arc::new(CachedLoopbackHealthProbe::with_defaults(
+                Arc::new(StubHealthProbe { healthy_urls }),
+            ))))
     }
 
     #[test]
