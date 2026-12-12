@@ -17,7 +17,7 @@ use crate::{
         CommitSnapshot, MemorySnapshot, sample_commit_memory, sample_cpu_pct, sample_disk,
         sample_memory, sample_uptime_s,
     },
-    http::{Head, Response, SCHEMA_VERSION, Snapshot, error, json_bytes_response, json_response},
+    http::{Head, Response, SCHEMA_VERSION, Snapshot, error, json_response, tagged_json},
     schedules::{ScheduleAccess, ScheduleStatus},
     storage::{
         is_reparse_or_symlink, read as storage_read, regular_exists_no_follow,
@@ -4247,7 +4247,7 @@ pub(crate) fn respond_live(
         let end = body.pop();
         debug_assert_eq!(end, Some(b'}'));
         body.extend_from_slice(format!(r#","tls_group":"{}"}}"#, head.tls_group).as_bytes());
-        json_bytes_response(200, body)
+        tagged_json(head, body, "no-store")
     };
     let refresh = match parse_refresh_query(head.query) {
         Ok(v) => v,
@@ -4994,6 +4994,45 @@ mod tests {
                 savings_pct_est: Some(90.0),
             }
         }
+    }
+
+    #[test]
+    fn live_gzip_revalidates_only_after_authentication() {
+        let status = json!({"padding": "x".repeat(4096)});
+        let providers = json!({});
+        let snap = Snapshot { status: &status, providers: &providers };
+        let token = BearerToken::new(TOKEN).unwrap();
+        let services = LiveServices::new().with_rag(Arc::new(StubRag));
+        let now = Utc::now();
+        let poll = |headers: &str| {
+            route_with_live_services(
+                &http_get(LEGACY_LIVE_PATH, headers), &snap, Some(&services), Some(&token), now,
+            )
+        };
+        let gzip = format!("{}Accept-Encoding: gzip\r\n", auth_hdr());
+        let first = poll(&gzip);
+        assert_eq!(first.status, 200);
+        assert_eq!(first.header("Content-Encoding"), Some("gzip"));
+        let tag = first.header("ETag").unwrap();
+        assert_eq!(tag, crate::http::etag(&first.body));
+        let condition = format!("If-None-Match: {tag}\r\n");
+        assert_eq!(poll(&condition).status, 401);
+        let hit = poll(&format!("{gzip}{condition}"));
+        assert_eq!(hit.status, 304);
+        assert!(hit.body.is_empty());
+        assert_eq!(hit.header("ETag"), Some(tag));
+        assert_eq!(hit.header("Cache-Control"), Some("no-store"));
+        assert_eq!(hit.header("Vary"), Some("Accept-Encoding"));
+        assert_eq!(hit.header("Content-Encoding"), None);
+        let plain = poll(&format!("{}{condition}Accept-Encoding: gzip;q=0\r\n", auth_hdr()));
+        assert_eq!(plain.status, 200);
+        assert_eq!(plain.header("Content-Encoding"), None);
+        assert_ne!(plain.header("ETag"), Some(tag));
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(first.body.as_slice()), &mut decoded,
+        ).unwrap();
+        assert_eq!(decoded, plain.body);
     }
 
     #[test]

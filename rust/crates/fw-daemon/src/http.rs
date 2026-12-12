@@ -211,6 +211,7 @@ const HEALTH_OVERFLOW_READ_DEADLINE: Duration = Duration::from_millis(100);
 pub const MAX_HEADERS: usize = 64;
 /// Nesting beyond this depth is replaced by `null` when a snapshot is served.
 pub const MAX_SNAPSHOT_DEPTH: usize = 32;
+const MIN_API_GZIP_BYTES: usize = 1024;
 /// Hex characters of SHA-256 kept in an entity tag (128 bits).
 const ETAG_HEX_LEN: usize = 32;
 /// Per-connection read and write deadline.
@@ -1881,7 +1882,11 @@ pub(crate) fn error_with_retry_after(
 }
 
 pub(crate) fn json_bytes_response(status: u16, body: Vec<u8>) -> Response {
-    let mut headers = base_headers("no-store");
+    json_with_cache(status, body, "no-store")
+}
+
+fn json_with_cache(status: u16, body: Vec<u8>, cache: &'static str) -> Response {
+    let mut headers = base_headers(cache);
     headers.push(("Content-Type", "application/json".into()));
     headers.push(("Content-Length", body.len().to_string()));
     Response {
@@ -1896,25 +1901,46 @@ pub(crate) fn json_response(status: u16, value: &Value) -> Response {
     json_bytes_response(status, body)
 }
 
-fn json_etag_response(value: &Value, if_none_match: Option<&str>) -> Response {
-    let body = serde_json::to_vec(value).expect("serializable JSON response");
-    let tag = etag(&body);
-    let mut headers = base_headers("no-cache");
-    headers.push(("ETag", tag.clone()));
-    if if_none_match.is_some_and(|h| none_match(h, &tag)) {
-        return Response {
-            status: 304,
-            headers,
-            body: Vec::new(),
-        };
+fn encode_api_json(head: &Head<'_>, response: &mut Response) {
+    use crate::web_host_routes::{accepts_gzip, gzip_compress};
+
+    if response.header("Content-Type") != Some("application/json")
+        || response.header("Content-Encoding").is_some()
+        || response.header("ETag").is_some()
+    {
+        return;
     }
-    headers.push(("Content-Type", "application/json".into()));
-    headers.push(("Content-Length", body.len().to_string()));
-    Response {
-        status: 200,
-        headers,
-        body,
+    response.headers.push(("Vary", "Accept-Encoding".into()));
+    if head.method != "HEAD"
+        && !matches!(response.status, 204 | 304)
+        && response.body.len() >= MIN_API_GZIP_BYTES
+        && accepts_gzip(head.accept_encoding.as_deref())
+        && let Ok(encoded) = gzip_compress(&response.body)
+    {
+        response.body = encoded;
+        response.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Length"));
+        response.headers.push(("Content-Length", response.body.len().to_string()));
+        response.headers.push(("Content-Encoding", "gzip".into()));
     }
+}
+
+// Validate the selected wire representation, including any negotiated coding.
+pub(crate) fn tagged_json(head: &Head<'_>, body: Vec<u8>, cache: &'static str) -> Response {
+    let mut response = json_with_cache(200, body, cache);
+    encode_api_json(head, &mut response);
+    let tag = etag(&response.body);
+    if head.if_none_match.is_some_and(|h| none_match(h, &tag)) {
+        response.status = 304;
+        response.body.clear();
+        response.headers = base_headers(cache);
+        response.headers.push(("Vary", "Accept-Encoding".into()));
+    }
+    response.headers.push(("ETag", tag));
+    response
+}
+
+fn json_etag_response(value: &Value, head: &Head<'_>) -> Response {
+    tagged_json(head, serde_json::to_vec(value).expect("serializable JSON response"), "no-cache")
 }
 
 /// Strong entity tag over the exact representation bytes.
@@ -4375,13 +4401,13 @@ fn respond_session(
                                 "older_cursor": page["older_cursor"],
                                 "has_more": page["has_more"],
                             }),
-                            head.if_none_match,
+                            head,
                         ),
                         Err(response) => response,
                     },
                     None => json_etag_response(
                         &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
-                        head.if_none_match,
+                        head,
                     ),
                 },
                 Err(e) => map_service_error(e),
@@ -5686,6 +5712,7 @@ fn route_full(
         }
         Err(r) => r,
     };
+    encode_api_json(&head, &mut response);
     // HEAD never carries a body, errors included; Content-Length still describes GET.
     if head.method == "HEAD" {
         response.body.clear();
@@ -6449,26 +6476,10 @@ fn respond_preflighted(
         );
     }
     let body = serde_json::to_vec(&value).expect("serializable snapshot");
-    let mut headers = base_headers(cache);
-    // Health is `no-store` and never revalidated, so it carries no ETag and ignores
-    // If-None-Match; every other route sends an ETag and honors If-None-Match.
-    if res != Resource::Health {
-        let tag = etag(&body);
-        headers.push(("ETag", tag.clone()));
-        if head.if_none_match.is_some_and(|h| none_match(h, &tag)) {
-            return Response {
-                status: 304,
-                headers,
-                body: Vec::new(),
-            };
-        }
-    }
-    headers.push(("Content-Type", "application/json".into()));
-    headers.push(("Content-Length", body.len().to_string()));
-    Response {
-        status: 200,
-        headers,
-        body,
+    if res == Resource::Health {
+        json_bytes_response(200, body)
+    } else {
+        tagged_json(head, body, cache)
     }
 }
 
@@ -7196,6 +7207,7 @@ impl LoopbackServer {
                         None,
                     )
                 };
+                encode_api_json(&head, &mut resp);
                 if head.method == "HEAD" {
                     resp.body.clear();
                 }
@@ -7772,6 +7784,7 @@ impl LoopbackServer {
                     self.workload_balancer.as_ref(),
                 )
             };
+            encode_api_json(&head, &mut response);
             if is_head {
                 response.body.clear();
             } else if matches!(head.method, "POST" | "PUT" | "PATCH" | "DELETE")
@@ -8168,6 +8181,36 @@ mod tests {
             );
             assert_eq!(status.status, 200);
             assert_eq!(body(&status)["environment"], expected);
+        }
+    }
+
+    #[test]
+    fn api_gzip_negotiates_at_threshold_and_round_trips() {
+        use std::io::Read;
+        for (method, status, encoding, size, compressed) in [
+            ("GET", 200, "gzip", MIN_API_GZIP_BYTES, true),
+            ("GET", 200, "gzip;q=0", MIN_API_GZIP_BYTES, false),
+            ("GET", 200, "gzip", MIN_API_GZIP_BYTES - 1, false),
+            ("HEAD", 200, "gzip", MIN_API_GZIP_BYTES, false),
+            ("GET", 204, "gzip", MIN_API_GZIP_BYTES, false),
+            ("GET", 304, "gzip", MIN_API_GZIP_BYTES, false),
+        ] {
+            let raw = format!("{method} /v1/status HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {encoding}\r\n\r\n");
+            let head = parse_head(raw.as_bytes()).unwrap();
+            let body = serde_json::to_vec(&"x".repeat(size - 2)).unwrap();
+            let mut response = json_bytes_response(status, body.clone());
+            encode_api_json(&head, &mut response);
+            assert_eq!(response.header("Vary"), Some("Accept-Encoding"));
+            assert_eq!(response.header("Content-Length").unwrap(), response.body.len().to_string());
+            assert_eq!(response.header("Content-Encoding"), compressed.then_some("gzip"));
+            if compressed {
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(response.body.as_slice())
+                    .read_to_end(&mut decoded).unwrap();
+                assert_eq!(decoded, body);
+            } else {
+                assert_eq!(response.body, body);
+            }
         }
     }
 
