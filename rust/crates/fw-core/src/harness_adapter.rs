@@ -168,6 +168,16 @@ impl fmt::Display for HarnessKind {
     }
 }
 
+/// Stable dispatch keys must not shadow a built-in harness or provider alias.
+pub fn is_user_harness_id(id: &str) -> bool {
+    matches!(HarnessKind::parse(id), Ok(HarnessKind::Custom(normalized)) if normalized == id)
+        && id.split('-').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && !matches!(id, "auto" | "local" | "colab" | "bonsai" | "qwen4" | "qwen" | "ollama"
+            | "anthropic" | "openai" | "google" | "codex-api" | "openrouter" | "lmstudio")
+}
+
 fn validate_custom_harness_id(id: &str) -> Result<(), HarnessAdapterError> {
     if id.chars().any(char::is_control) {
         return Err(HarnessAdapterError::ControlCharInHarnessId);

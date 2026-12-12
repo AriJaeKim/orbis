@@ -881,6 +881,7 @@ enum Resource<'a> {
     CodexApiSettings,
     ProviderPacingMode,
     ProviderAuth,
+    CustomHarnesses,
     CustomProviders,
     CustomProvider(&'a str),
     ProviderIngest,
@@ -1102,6 +1103,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/providers/codex-api" | "/api/providers/codex-api" => Some(Resource::CodexApiSettings),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
         "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
+        "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
         "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
@@ -1422,6 +1424,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::CustomScriptsConfig => "GET, HEAD, PUT",
         Resource::CustomScript(_) => "GET, HEAD, PUT, PATCH, DELETE",
         Resource::CustomScriptRun(_) => "POST",
+        Resource::CustomHarnesses => "GET, POST, DELETE",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
         Resource::ProviderIngest => "POST",
@@ -1576,6 +1579,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::CustomScriptsConfig => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
         Resource::CustomScriptRun(_) => method == "POST",
+        Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
         Resource::ProviderIngest => method == "POST",
@@ -1732,6 +1736,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         }
         Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
+        Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
@@ -2233,6 +2238,7 @@ fn representation(
         | Resource::McpServer(_)
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
+        | Resource::CustomHarnesses
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
         | Resource::ProviderIngest
@@ -2667,7 +2673,8 @@ fn preflight_head<'a>(
     // private local API bearer even when this listener also accepts browser cookies.
     if matches!(
         res,
-        Resource::WakeStatus
+        Resource::CustomHarnesses
+            | Resource::WakeStatus
             | Resource::WakePoll
             | Resource::WakeDelivery
             | Resource::McpConfigs
@@ -2723,6 +2730,7 @@ fn preflight_head<'a>(
                 | Resource::HooksToggle
                 | Resource::CodexApiSettings
                 | Resource::ProviderPacingMode
+                | Resource::CustomHarnesses
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
                 | Resource::ProviderIngest
@@ -5799,12 +5807,18 @@ fn respond_preflighted(
         snap
     };
     if res == Resource::WebPrompt {
-        let web_with_threads = web_host.zip(sessions).map(|(config, sessions)| {
+        let mut web_with_threads = web_host.zip(sessions).map(|(config, sessions)| {
             config
                 .clone()
                 .with_prompt_threads(sessions.thread_store())
                 .with_prompt_wake_inbox(sessions.wake_inbox())
         });
+        if token.is_some_and(|t| t.authorizes(head.authorization))
+            && let (Some(config), Some(store)) = (web_host, custom_providers)
+        {
+            web_with_threads.get_or_insert_with(|| config.clone()).harness_dir =
+                Some(store.state_dir().to_owned());
+        }
         return respond_api_prompt_with_all_stores(
             head.query,
             head.body,
@@ -5956,6 +5970,9 @@ fn respond_preflighted(
             rw.map(|r| r.skill_dir.as_path()),
             now,
         );
+    }
+    if res == Resource::CustomHarnesses {
+        return crate::custom_harnesses::respond(custom_providers, head.method, head.query, head.body);
     }
     if res == Resource::CustomProviders {
         return respond_custom_providers(head, None, custom_providers, provider_secret_lookup, now);
@@ -7231,6 +7248,10 @@ impl LoopbackServer {
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
+                if self.token.as_ref().is_some_and(|t| t.authorizes(head.authorization)) {
+                    web_host_owned.harness_dir = self.custom_providers.as_ref()
+                        .map(|store| store.state_dir().to_owned());
+                }
                 if let Some(sessions) = sessions {
                     web_host_owned = web_host_owned
                         .with_prompt_threads(sessions.thread_store())
@@ -7751,6 +7772,9 @@ mod tests {
     fn mcp_manager_requires_bearer_and_checks_route_methods() {
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
         for (method, path, expected) in [
+            ("GET", "/v1/harnesses", Resource::CustomHarnesses),
+            ("POST", "/api/harnesses", Resource::CustomHarnesses),
+            ("DELETE", "/v1/harnesses?id=example", Resource::CustomHarnesses),
             ("GET", "/v1/mcp", Resource::McpConfigs),
             ("POST", "/v1/mcp/servers", Resource::McpServers),
             (
