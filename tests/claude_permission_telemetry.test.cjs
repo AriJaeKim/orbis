@@ -77,7 +77,7 @@ test("composer settings expose exactly the allow-listed modes and the prompt bod
     assert.match(menu, /Bypass Permissions/);
   }
   assert.match(html, /Claude Permission Mode/);
-  assert.match(html, /\.\.\.\(window\.fwClaudePermissionMode \? window\.fwClaudePermissionMode\.promptFields\(\) : \{\}\),\s*mode: \(document\.documentElement/);
+  assert.match(html, /\.\.\.promptPayload,\s*\.\.\.\(window\.fwClaudePermissionMode \? window\.fwClaudePermissionMode\.promptFields\(\{\s*provider: promptPayload\.provider,\s*adHoc: promptPayload\.ad_hoc === true,\s*backlog: promptPayload\.save_to_backlog === true/);
 });
 
 function routeContext() {
@@ -188,4 +188,21 @@ test("permission_mode fallback never retries unrelated failures or bodies withou
   assert.equal(calls, 1);
   assert.equal(api.isUnsupported(), false);
   assert.match(html, /postWithFallback\(postBody, promptBody/);
+});
+
+test("permission_mode is Claude-only: ad-hoc, backlog and non-Claude sends omit a saved mode", () => {
+  const { api } = permContext({ [PERM_KEY]: "acceptEdits" });
+  const sent = { permission_mode: "acceptEdits" };
+  assert.deepEqual(J(api.promptFields({ provider: "claude" })), sent);
+  assert.deepEqual(J(api.promptFields({ provider: "auto" })), sent);
+  assert.deepEqual(J(api.promptFields({ provider: "Claude", adHoc: false, backlog: false })), sent);
+  assert.deepEqual(J(api.promptFields()), sent, "unspecified provider keeps the legacy behaviour");
+  assert.deepEqual(J(api.promptFields({ provider: "claude", adHoc: true })), {});
+  assert.deepEqual(J(api.promptFields({ provider: "auto", adHoc: true })), {});
+  assert.deepEqual(J(api.promptFields({ provider: "claude", backlog: true })), {});
+  for (const provider of ["codex", "gemini", "qwen4", "colab", "ollama"]) {
+    assert.deepEqual(J(api.promptFields({ provider })), {}, provider);
+  }
+  // The send site derives these flags from the final payload.
+  assert.match(html, /adHoc: promptPayload\.ad_hoc === true/);
 });

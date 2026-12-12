@@ -9252,15 +9252,6 @@ fn respond_api_prompt_inner(
             default_policy_path.as_path()
         }
     };
-    let permission_mode =
-        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, policy_path) {
-            ClaudeModeCeiling::Allowed(mode) => mode,
-            ClaudeModeCeiling::Refused => return error(403, "runtime_mode_ceiling"),
-            ClaudeModeCeiling::PolicyUnavailable => {
-                return error(503, "managed_policy_unavailable");
-            }
-        };
-
     let raw_provider = req
         .provider
         .as_deref()
@@ -9478,6 +9469,20 @@ fn respond_api_prompt_inner(
     {
         return error(400, "forbidden_model");
     }
+
+    // Permission modes are Claude-only: apply the managed-policy ceiling only once the provider is
+    // resolved to Claude, and drop the mode for every other provider so they never see a 403.
+    let permission_mode = if provider == "claude" {
+        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, policy_path) {
+            ClaudeModeCeiling::Allowed(mode) => mode,
+            ClaudeModeCeiling::Refused => return error(403, "runtime_mode_ceiling"),
+            ClaudeModeCeiling::PolicyUnavailable => {
+                return error(503, "managed_policy_unavailable");
+            }
+        }
+    } else {
+        None
+    };
 
     let Some(executor) = executor_opt else {
         return error(503, "prompt_executor_unavailable");
@@ -12195,6 +12200,38 @@ pub(crate) mod tests {
         assert_eq!(parse_json_body(&resp)["error"]["code"], "managed_policy_unavailable");
         assert_eq!(post(None).status, 200, "no mode needs no policy");
         assert_eq!(executor.recorded.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn post_api_prompt_ignores_permission_mode_for_non_claude_providers_under_ceiling() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let policy = unique_temp_policy_path("non-claude");
+        write_ceiling_policy(&policy, "approval-required");
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy)
+            .with_prompt_executor(executor.clone());
+        let send = |body: serde_json::Value| {
+            let body = serde_json::to_vec(&body).unwrap();
+            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+        };
+        let resp = send(json!({
+            "prompt": "test", "provider": "codex", "permission_mode": "bypassPermissions"
+        }));
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(executor.recorded.lock().unwrap().last().unwrap().permission_mode, None);
+
+        // The same mode on Claude is still refused, and an invalid string still fails with 400.
+        let resp = send(json!({
+            "prompt": "test", "provider": "claude", "permission_mode": "bypassPermissions"
+        }));
+        assert_eq!(resp.status, 403);
+        let resp = send(json!({
+            "prompt": "test", "provider": "codex", "permission_mode": "bogus"
+        }));
+        assert_eq!(resp.status, 400);
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode");
     }
 
     #[test]

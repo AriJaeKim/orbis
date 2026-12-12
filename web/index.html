@@ -34032,7 +34032,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           api.sync();
           return true;
         },
-        promptFields() { const m = stored(); return m && m !== "default" && !unsupported ? { permission_mode: m } : {}; },
+        // Claude-only: ad-hoc, backlog and explicit non-Claude sends never carry a permission mode.
+        promptFields({ provider, adHoc, backlog } = {}) {
+          if (adHoc || backlog) return {};
+          const p = String(provider || "").trim().toLowerCase();
+          if (p && p !== "claude" && p !== "auto") return {};
+          const m = stored();
+          return m && m !== "default" && !unsupported ? { permission_mode: m } : {};
+        },
         isUnsupported() { return unsupported; },
         markUnsupported() { unsupported = true; api.sync(); },
         // POST `body`; if an older daemon answers 400 invalid_request to a body carrying
@@ -36904,7 +36911,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       })();
       window.chatContext?.begin(activePromptId);
-      const promptBody = JSON.stringify({
+      const promptPayload = {
           prompt_id: activePromptId,
           ...(submitOpts?.livePrompt && replyThreadId ? { thread_id: replyThreadId } : {}),
           prompt,
@@ -36941,7 +36948,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             return /\s/.test(s) ? "" : s;
           })(),
           effort: sel.effort && sel.effort !== "Auto" ? sel.effort : (sel.routed ? sel.resolvedEffort : "Auto"),
-          ...(window.fwClaudePermissionMode ? window.fwClaudePermissionMode.promptFields() : {}),
           mode: (document.documentElement.getAttribute("data-mode") || "default").trim(),
           env,
           clarify: clarifyOn,
@@ -37002,7 +37008,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             record_in_thread: true, rag_auto_inject: true, ad_hoc: false } : {}),
           ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
-        });
+        };
+      // Claude-only permission mode: omitted for ad-hoc, backlog and explicit non-Claude sends.
+      const promptBody = JSON.stringify({
+        ...promptPayload,
+        ...(window.fwClaudePermissionMode ? window.fwClaudePermissionMode.promptFields({
+          provider: promptPayload.provider,
+          adHoc: promptPayload.ad_hoc === true,
+          backlog: promptPayload.save_to_backlog === true
+        }) : {})
+      });
       const postBody = (body) => fetch("/api/prompt", {
         method: "POST",
         credentials: "same-origin",
