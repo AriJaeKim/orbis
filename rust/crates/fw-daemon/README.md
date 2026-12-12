@@ -57,6 +57,18 @@ and POST accept strict JSON and use the existing 256 KiB HTTP body limit.
   (8–2000 or `null` for the model limit). The trigger is
   `"after_task_handoff"`, `"at_95_full"`, `{"after_idle_minutes":30}` (positive
   minutes), or `"manual_only"`. Both automation switches default to off.
+  The envelope also supplies editable task `presets`, `min_tokens`, `max_tokens`
+  and `max_profiles`. Set `auto_compact_threshold_tokens` and/or
+  `auto_clear_threshold_tokens` globally or in `threshold_overrides` selected by
+  model, task and effort. Clear must exceed compact after inheritance. Explicit
+  `auto_select_window: false` pauses overrides without losing them. Omission
+  keeps legacy overrides active. True also sizes unpinned windows automatically.
+  Threaded `POST /v1/harness/prompt` accepts optional `task`, `effort`,
+  `model_max_tokens` and `used_tokens`. Without readings the harness estimates
+  transcript text and uses the default capacity. Clear takes precedence over
+  deterministic compaction and retains the active handoff, pinned messages
+  (`metadata.pinned: true`), request system text and prompt. Both operations
+  affect the outgoing request only. The stored transcript remains available.
 - `POST /v1/threads/:id/clear` accepts
   `{"expected_last_message_id":"msg_123","handoff_summary":"Next step..."}`.
   Send the last message ID from the history used to prepare the summary. A

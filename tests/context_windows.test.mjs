@@ -1,0 +1,89 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+
+const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const source = html.slice(html.indexOf("  function windowUpdate("), html.indexOf("  function bindPersonalRagSettings("));
+const update = runInNewContext(source + "windowUpdate");
+const compact = "auto_compact_threshold_tokens", clear = "auto_clear_threshold_tokens";
+const global = { [compact]: 4000, [clear]: 8000 };
+const rule = { task: "quick", model: "local", effort: "low", [clear]: 6000 };
+
+test("profile edits preserve unrelated settings and allow deletion", () => {
+  const policy = update({ compact_rearm_pct: 50 }, {auto_select_window:true}, [global, rule]);
+  assert.equal(policy.threshold_overrides[0], rule);
+  const edited = update(policy, {}, [global, {...rule, [clear]:7000}]);
+  assert.equal(edited.threshold_overrides[0][clear], 7000);
+  const removed = update(edited, {auto_select_window:false}, [{}]);
+  assert.equal(removed.threshold_overrides.length, 0);
+  assert.equal(removed.auto_select_window, false);
+  assert.equal(removed.compact_rearm_pct, 50);
+  assert.equal(removed[compact], undefined);
+});
+
+test("rejects duplicate or empty selectors and inherited equality", () => {
+  for (const rows of [[global, rule, rule], [global, { [clear]:9000 }],
+    [global, {task:"quick"}], [global, {...rule, [clear]:4000}], [{...global, [compact]:8001}]]) {
+    assert.throws(() => update({}, {}, rows));
+  }
+});
+
+test("settings load daemon bounds, add a preset, edit, save and remove it", async () => {
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; }
+    append(child) { child.parent = this; this.children.push(child); }
+    add(child) { this.append(child); }
+    remove() { this.parent.children = this.parent.children.filter(x => x !== this); }
+    replaceChildren(...items) { this.children = []; items.forEach(x => this.append(x)); }
+    get childElementCount() { return this.children.length; }
+    set value(v) { this.text = String(v); }
+    get value() { return this.text ?? ""; }
+    get valueAsNumber() { return Number(this.value); }
+    querySelectorAll(selector) {
+      return this.children.flatMap(x => [
+        ...(selector === "[data-window-row]" ? x.dataset.windowRow !== undefined :
+          selector.split(",").includes(x.tag) ? true : false) ? [x] : [],
+        ...x.querySelectorAll(selector)
+      ]);
+    }
+  }
+  const nodes = Object.fromEntries(["form","fieldset","output","select","[data-add]","[data-reload]",
+    "[data-profiles]","[data-global]"].map(key => [key, new Element(key)]));
+  const flags = [...html.slice(html.indexOf("fwWindows"), html.indexOf("fwPersonalRag"))
+    .matchAll(/type="checkbox" name="(.*?)"/g)].map(m => ({name:m[1]}));
+  const fields = nodes.fieldset;
+  fields.append(nodes["[data-global]"]);
+  fields.append(nodes["[data-profiles]"]);
+  const query = fields.querySelectorAll.bind(fields);
+  fields.querySelectorAll = key => key.includes("checkbox") ? flags : query(key);
+  const panel = { querySelector:key => nodes[key], addEventListener() {} };
+  const data = {context_policy:global, min_tokens:4000, max_tokens:2000000, max_profiles:1,
+    presets:[{task:"quick", ...global}]};
+  const writes = [];
+  runInNewContext(source + "bindContextWindows()", {
+    document:{getElementById:() => panel, createElement:tag => new Element(tag)}, Option:Element,
+    apiJsonLive:async () => ({ok:true,data}),
+    putSettings:async (path, policy) => {
+      writes.push({path,policy});
+      return {ok:true,data:{...data,context_policy:policy}};
+    }
+  });
+  await nodes["[data-reload]"].onclick();
+  nodes.select.value = "0";
+  nodes["[data-add]"].onclick();
+  assert.equal(nodes["[data-add]"].disabled, true);
+  const profiles = nodes["[data-profiles]"];
+  const limit = profiles.querySelectorAll("input").find(x => x.name === clear);
+  assert.equal(limit.min, data.min_tokens);
+  assert.equal(limit.max, data.max_tokens);
+  limit.value = 9000;
+  const save = () => nodes.form.onsubmit({preventDefault(){}});
+  await save();
+  assert.equal(writes[0].path, "/v1/context-policy");
+  assert.equal(writes[0].policy.threshold_overrides[0][clear], 9000);
+  assert.equal(writes[0].policy.auto_select_window, true);
+  profiles.querySelectorAll("button")[0].onclick();
+  await save();
+  assert.equal(writes[1].policy.threshold_overrides.length, 0);
+});
