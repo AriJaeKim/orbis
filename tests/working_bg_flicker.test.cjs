@@ -90,7 +90,7 @@ test("a structural change such as a new running item still rebuilds the card", (
 });
 
 test("the one-second working tick only writes text and never rebuilds markup", () => {
-  const tick = section("fwWorkTimerId = fwVisibleInterval(() => {", "WORK_ACTIVITY_TICK_MS);");
+  const tick = section("turn.timerId = fwVisibleInterval(() => {", "WORK_ACTIVITY_TICK_MS);");
   assert.match(tick, /tm\.textContent = elapsed/);
   assert.doesNotMatch(tick, /innerHTML|replaceChildren|createElement|className\s*=|willChange|backdropFilter/);
 });

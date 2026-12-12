@@ -79,7 +79,7 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
 impl Api {
     #[cfg(test)]
     pub(crate) fn bind(dir: &Path) -> io::Result<Self> {
-        Ok(Self::bind_with_listeners(dir, None, None)?.0)
+        Ok(Self::bind_with_listeners(dir, "local-api.json", None, None)?.0)
     }
     /// Bind the line API and, when enabled, the bearer-authenticated loopback HTTP API
     /// and/or Phone PWA listener. All enabled listeners share the per-launch private
@@ -88,6 +88,7 @@ impl Api {
     /// HTTP listener can exist.
     pub(crate) fn bind_with_listeners(
         dir: &Path,
+        descriptor: &str,
         http_port: Option<u16>,
         phone_pwa_config: Option<&PhonePwaRuntimeConfig>,
     ) -> io::Result<(Self, Option<LoopbackServer>, Option<PhonePwaServer>)> {
@@ -132,7 +133,7 @@ impl Api {
                 .map(|a| a.port()),
         };
         atomic(
-            &dir.join("local-api.json"),
+            &dir.join(descriptor),
             &serde_json::to_vec(&endpoint)?,
             None,
         )?;

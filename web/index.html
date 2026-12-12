@@ -15779,7 +15779,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span class="clarify-pill-state" id="composerClarifyState">OFF</span>
               </button>
               <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
-              <label class="mono fw-claude-perm" data-claude-perm-label>Claude Permission Mode <select class="tool-select" data-claude-perm aria-label="Claude Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
+              <label class="mono fw-claude-perm" data-claude-perm-label><span class="fw-perm-label">Permission Mode</span> <select class="tool-select" data-claude-perm aria-label="Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
               <div class="delegate-quick-wrap pro-only" id="composerDelegateWrap">
                 <button class="delegate-pill is-smart" id="composerDelegatePill" type="button" aria-expanded="false" aria-controls="composerDelegateMenu">
                   <span class="led accent" id="composerDelegateLed"></span>
@@ -19114,11 +19114,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <label class="setting-name" for="mainConsoleRoute">Main Console Send Routing</label>
                 <div class="setting-desc" id="mainConsoleRouteHelp">Auto routing creates a new thread if no match is found. Side Chat saves a draft note.</div>
               </div>
-              <select class="tool-select" id="mainConsoleRoute" aria-describedby="mainConsoleRouteHelp" style="max-width:52%">
+              <select class="tool-select setting-control" id="mainConsoleRoute" aria-describedby="mainConsoleRouteHelp">
                 <option value="new_thread">Create new thread</option>
                 <option value="auto_thread">Auto route to thread</option>
                 <option value="auto_side_chat">Auto route to side chat in thread</option>
               </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name" id="stayInConsoleLabel">Stay in the console</div>
+                <div class="setting-desc" id="stayInConsoleHelp">Keep Main Console open after sending a message instead of switching into the new or routed thread.</div>
+              </div>
+              <button class="hw-toggle" id="stayInConsoleToggle" type="button" role="switch" aria-checked="false" aria-labelledby="stayInConsoleLabel" aria-describedby="stayInConsoleHelp"></button>
             </div>
           </div>
 
@@ -19130,10 +19137,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="setting-name">Primary Fallback &amp; Drafts</div>
                 <div class="setting-desc">Used for quick commands &amp; local routing</div>
               </div>
-              <div style="width:180px;max-width:52%">
-                <select class="tool-select" id="settingsDefaultModel" aria-label="Default Text-Gen Model" style="width:100%"></select>
+              <div class="setting-control-stack">
+                <select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Default Text-Gen Model"></select>
                 <form id="settingsCustomModelForm" hidden>
-                  <input class="tool-select" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256" style="width:100%">
+                  <input class="tool-select setting-control" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256">
                   <button type="submit" class="tool-btn">Save model</button>
                 </form>
               </div>
@@ -20318,7 +20325,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-starter-chip" id="orchSuggestBtn" type="button" aria-expanded="false" aria-controls="orchStarters">Suggest</button>
         <button class="orch-starter-chip" id="orchClarify" type="button" role="switch" aria-checked="false">Clarify: OFF</button>
               <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
-        <label class="mono fw-claude-perm" data-claude-perm-label>Claude Permission Mode <select class="tool-select" data-claude-perm aria-label="Claude Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
+        <label class="mono fw-claude-perm" data-claude-perm-label><span class="fw-perm-label">Permission Mode</span> <select class="tool-select" data-claude-perm aria-label="Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
         <button class="orch-starter-chip" id="orchDelegate" type="button" aria-expanded="false" aria-controls="orchDelegateSheet"></button>
       </div>
       <div class="orch-side-chats-bar" id="orchSideChatsBar" hidden aria-hidden="true" aria-label="Side chats">
@@ -36138,10 +36145,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         receipt.append(retry);
         return { ok: false, error: reason };
       };
+      let stayTargetId = "";
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
           const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint);
           if (target?.routedToSideChat) return { ok: true, handled: true, ...target };
+          if (target?.stayedInConsole) stayTargetId = String(target.threadId || "");
         } catch (err) {
           if (!userEntry.row.isConnected && !draft.value) {
             draft.value = promptText;
@@ -36151,7 +36160,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return fail(err.message || "Could not create thread");
         }
       }
-      const originThreadId = String(window.__fwActiveChatThreadId || "");
+      const originThreadId = String(stayTargetId || window.__fwActiveChatThreadId || "");
       if (originThreadId && !userEntry.recorded) {
         window.__fwRecordLocalThreadMessage?.(originThreadId, "user", promptText);
         userEntry.recorded = true;
@@ -36164,7 +36173,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       // This turn may finish while another thread is on screen; only the origin thread's view is touched then.
       const onOrigin = () => !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject })).then((result) => {
+      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject, targetThreadId: stayTargetId || undefined })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
           if (onOrigin()) {
@@ -37205,6 +37214,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return window.__fwOrchDispatchPrompt?.(prompt, { overview: true, skipNlRoute: true, promptId: activePromptId });
     }
     let project = submitOpts?.project;
+    let stayTargetId = String(submitOpts?.targetThreadId || "");
     if (!submitOpts?.skipEnsureThread) {
       try { project = await window.FW_PROJECT_CREATE?.preparePrompt?.(prompt); }
       catch (err) { return { ok: false, error: err.message }; }
@@ -37218,6 +37228,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           updateGoalClarity();
           return { ok: true, handled: true, ...target };
         }
+        if (target?.stayedInConsole) stayTargetId = String(target.threadId || "");
       } catch (err) {
         if (window.__fwMainConsoleRoute && window.__fwMainConsoleRoute.get() !== "new_thread") {
           return { ok: false, error: err.message };
@@ -37232,7 +37243,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const out = $("composerOutput");
     const env = $("composerEnv").value;
     if (!submitOpts?.adhoc) {
-      project ??= window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId);
+      project ??= window.FW_PROJECTS_API?.forThread?.(stayTargetId || window.__fwActiveChatThreadId);
     }
     const sel = project?.target ? { ...project.target, resolvedModel: project.target.model }
       : project?.mainThreadId ? { provider: "Auto", model: "Auto", effort: "Auto" } : resolveComposerSelection();
@@ -37276,7 +37287,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     const adhocDispatch = Boolean(submitOpts && submitOpts.adhoc);
-    const replyThreadId = adhocDispatch ? null : project?.mainThreadId || window.__fwActiveChatThreadId;
+    const replyThreadId = adhocDispatch ? null : project?.mainThreadId || stayTargetId || window.__fwActiveChatThreadId;
     let routedProject;
     const sendBtn = adhocDispatch ? null : $("composerSendBtn");
     const liveTurn = adhocDispatch ? null : liveTurnFor(activePromptId);
@@ -68193,7 +68204,22 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     return best?.thread || (active.length === 1 ? active[0] : null);
   }
-  window.__fwMainConsoleRoute = { get: () => mode, set, matchThread };
+  // "Stay in the console": keep Main Console on screen after a send; the prompt still goes to its thread.
+  const stayKey = "fw.stayInConsole";
+  const stayToggle = document.getElementById("stayInConsoleToggle");
+  let stay = false;
+  try { stay = localStorage.getItem(stayKey) === "1"; } catch {}
+  function setStayInConsole(value) {
+    stay = value === true;
+    if (stayToggle) stayToggle.setAttribute("aria-checked", String(stay));
+    try { localStorage.setItem(stayKey, stay ? "1" : "0"); } catch {}
+    return stay;
+  }
+  if (stayToggle) {
+    stayToggle.setAttribute("aria-checked", String(stay));
+    stayToggle.onclick = () => setStayInConsole(!stay);
+  }
+  window.__fwMainConsoleRoute = { get: () => mode, set, matchThread, stayInConsole: () => stay, setStayInConsole };
 })();
 </script>
 
@@ -68324,14 +68350,20 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     list.scrollTop = list.scrollHeight;
     input.focus();
   };
-  function addNote(text) {
+  function addNote(text, key = active) {
     const note = { text, id: Date.now().toString(36) + Math.random().toString(36).slice(2) };
-    thread(active).notes.push(note);
-    update(active, note.id, "Draft");
+    thread(key).notes.push(note);
+    update(key, note.id, "Draft");
     return note;
   }
-  window.__fwSideChat = { sync, update, routeNote(threadId, text) {
-    if (threadId !== queue.currentKey() || !text.trim()) return false;
+  window.__fwSideChat = { sync, update, routeNote(threadId, text, opts) {
+    if (!text.trim()) return false;
+    // Background notes are saved for a thread that is not on screen (Stay in the console).
+    if (opts?.background === true && threadId && threadId !== queue.currentKey()) {
+      addNote(text, threadId);
+      return true;
+    }
+    if (threadId !== queue.currentKey()) return false;
     open(true);
     addNote(text);
     list.scrollTop = list.scrollHeight;
@@ -70845,11 +70877,24 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const project_id = routing?.projectMode === "existing" ? routing.existingProject : undefined;
     const route = cur === MAIN_CONSOLE_ID && window.__fwMainConsoleRoute;
     const mode = route && route.get();
+    const stay = cur === MAIN_CONSOLE_ID && route?.stayInConsole?.() === true;
+    const STAY_NOTE = " \u00b7 staying in Main Console";
     if (mode === "auto_thread" || mode === "auto_side_chat") {
       const match = route.matchThread(promptText, allThreads, { project_id });
       if (match) {
         const threadId = String(match.thread_id || match.id);
         const title = match.title || threadId;
+        if (stay) {
+          // The prompt still goes to the matched thread; Main Console stays on screen.
+          if (mode === "auto_side_chat") {
+            pendingRow?.remove();
+            if (!window.__fwSideChat?.routeNote(threadId, promptText, { background: true })) throw Error("Side Chat unavailable");
+            window.showToast?.('Saved Side Chat draft in "' + title + '"' + STAY_NOTE);
+            return { threadId, title, created: false, routedToSideChat: true, stayedInConsole: true };
+          }
+          window.showToast?.('Sent to "' + title + '"' + STAY_NOTE);
+          return { threadId, title, created: false, routed: true, stayedInConsole: true };
+        }
         // Keep the optimistic row out of the saved Main Console snapshot.
         pendingRow?.remove();
         await loadThread(threadId);
@@ -70864,7 +70909,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         return { threadId, created: false, routed: true };
       }
     }
-    if (pendingRow) {
+    if (pendingRow && !stay) {
       if (orchTitleEl) orchTitleEl.textContent = autoTitle;
       if (cur === MAIN_CONSOLE_ID && orchStream) {
         orchStream.querySelectorAll(".orch-entry").forEach((el) => { if (el !== pendingRow) el.remove(); });
@@ -70949,6 +70994,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     localThreadsCache.set(newId, localThreadsCache.get(newId) || []);
     allThreads = withMainConsole([createdThread].concat((allThreads || []).filter((t) => String(t && (t.thread_id || t.id) || "") !== newId)));
     window.__fwAllThreads = allThreads;
+    if (stay) {
+      // Create/route the thread but leave Main Console (and its live feed) on screen.
+      const refreshStay = () => {
+        renderThreadList(allThreads, false);
+        renderSideChatsBar();
+      };
+      if (afterPaint) afterPaint(refreshStay);
+      else refreshStay();
+      window.showToast?.('Sent to "' + autoTitle + '"' + STAY_NOTE);
+      return { threadId: newId, title: autoTitle, created: true, stayedInConsole: true };
+    }
     activeThreadId = newId;
     window.__fwActiveChatThreadId = newId;
     window.__fwSyncComposerButtons?.();
@@ -71134,6 +71190,69 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   let lastMainFeedSig = "";
   let lastMainFeedStructSig = "";
+  const FINISHED_THREADS_CAP = 12;
+  const FINISHED_RENDER_CAP = 6;
+  const FINISHED_RECENT_MS = 15 * 60 * 1000;
+  const FINISHED_PREVIEW_CHARS = 400;
+  const finishedThreads = [];
+  const finishedClip = (value) => {
+    const text = String(value == null ? "" : value).replace(/\r\n/g, "\n").trim();
+    return text.length > FINISHED_PREVIEW_CHARS ? text.slice(0, FINISHED_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : text;
+  };
+  const finishedAgo = (ms) => {
+    const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    if (sec < 45) return "just now";
+    const min = Math.round(sec / 60);
+    return min < 60 ? (min + "m ago") : (Math.round(min / 60) + "h ago");
+  };
+  // Remembers the newest completion per thread so Main Console can show what just finished.
+  window.__fwRecordFinishedThread = function recordFinishedThread(info) {
+    const threadId = String(info && info.threadId || "");
+    const reply = finishedClip(info && info.reply);
+    if (!threadId || !reply || threadId === MAIN_CONSOLE_ID || threadId === "subs-console") return null;
+    let title = String(info.title || "").trim();
+    if (!title && typeof allThreads !== "undefined") {
+      const known = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === threadId);
+      title = String(known && known.title || "").trim();
+    }
+    const finishedAt = Number(info.finishedAt) > 0 ? Number(info.finishedAt) : Date.now();
+    const entry = { threadId, title: title || threadId, model: String(info.model || ""), provider: String(info.provider || ""), reply, finishedAt };
+    const at = finishedThreads.findIndex((it) => it.threadId === threadId);
+    if (at >= 0) finishedThreads.splice(at, 1);
+    finishedThreads.unshift(entry);
+    finishedThreads.length = Math.min(finishedThreads.length, FINISHED_THREADS_CAP);
+    try { renderMainConsoleLiveFeed(); } catch (_) {}
+    return entry;
+  };
+  window.__fwFinishedThreads = () => finishedThreads.slice();
+  function collectFinishedItems(runningById) {
+    const items = [];
+    const seen = new Set();
+    const add = (it) => {
+      if (seen.has(it.threadId) || runningById.has(it.threadId)) return;
+      seen.add(it.threadId);
+      items.push(it);
+    };
+    finishedThreads.forEach(add);
+    // Threads that finished in the background and arrived through the thread poll.
+    const now = Date.now();
+    const cache = typeof localThreadsCache !== "undefined" ? localThreadsCache : null;
+    (typeof allThreads !== "undefined" ? (allThreads || []) : []).forEach((t) => {
+      const threadId = String(t && (t.thread_id || t.id) || "");
+      if (!threadId || threadId === MAIN_CONSOLE_ID || threadId === "subs-console" || t.archived) return;
+      const st = String(t.status || t.state || "").trim().toLowerCase();
+      if (isRunningStatus(st) || st === "failed" || st === "error" || st === "errored") return;
+      const finishedAt = Date.parse(t.updated_at || t.completed_at || "") || 0;
+      if (!finishedAt || now - finishedAt > FINISHED_RECENT_MS) return;
+      const msgs = (cache && cache.get(threadId)) || [];
+      const last = msgs.slice().reverse().find((m) => m && m.role === "assistant" && m.content);
+      const reply = finishedClip(last ? last.content : (t.reply || t.last_reply || ""));
+      if (!reply) return;
+      add({ threadId, title: String(t.title || threadId), model: String(t.model || ""), provider: String(t.provider || ""), reply, finishedAt });
+    });
+    items.sort((a, b) => b.finishedAt - a.finishedAt);
+    return items.slice(0, FINISHED_RENDER_CAP);
+  }
   function renderMainConsoleLiveFeed() {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
@@ -71162,7 +71281,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       runningItems.push(row);
     }
     const orchItems = collectOrchestratorOutputItems().concat(t3Outputs());
-    if (!runningItems.length && !orchItems.length) {
+    const finishedItems = collectFinishedItems(runningById);
+    const finMeta = (it) => [it.provider, it.model, finishedAgo(it.finishedAt)].filter(Boolean).join(" \u00b7 ");
+    if (!runningItems.length && !orchItems.length && !finishedItems.length) {
       if (existing) existing.remove();
       lastMainFeedSig = "";
       return;
@@ -71170,7 +71291,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const runMeta = (it) => [it.model, it.source].filter(Boolean).join(" \u00b7 ");
     const sig = JSON.stringify([
       runningItems.map((it) => [it._t3Thread?.id, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
-      orchItems.map((it) => [it.id || "", it.title || "", it.status || "", it.meta || "", it.text || ""])
+      orchItems.map((it) => [it.id || "", it.title || "", it.status || "", it.meta || "", it.text || ""]),
+      finishedItems.map((it) => [it.threadId, it.title, finMeta(it), it.reply])
     ]);
     if (existing && sig === lastMainFeedSig) {
       if (ts.lastChild !== existing) ts.appendChild(existing);
@@ -71180,13 +71302,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     // rows and focus are never destroyed and recreated while a turn is working.
     const structSig = JSON.stringify([
       runningItems.map((it) => [it._t3Thread?.id, it.id || it.thread_id || "", it.title || ""]),
-      orchItems.map((it) => [it.id || "", it.title || "", it.status || ""])
+      orchItems.map((it) => [it.id || "", it.title || "", it.status || ""]),
+      finishedItems.map((it) => [it.threadId, it.title])
     ]);
     if (existing && structSig === lastMainFeedStructSig) {
       const setText = (el, value) => { if (el && el.textContent !== value) el.textContent = value; };
       const runRows = existing.querySelectorAll(".orch-feed-run");
       const outRows = existing.querySelectorAll(".orch-feed-output");
-      if (runRows.length === runningItems.length && outRows.length === orchItems.length) {
+      const finRows = existing.querySelectorAll(".orch-feed-finished");
+      if (runRows.length === runningItems.length && outRows.length === orchItems.length && finRows.length === finishedItems.length) {
         runningItems.forEach((it, i) => {
           setText(runRows[i].querySelector(".orch-feed-run-meta"), runMeta(it));
           setText(runRows[i].querySelector(".orch-feed-run-snip"), it.snippet ? ("\u2014 " + String(it.snippet)) : "");
@@ -71194,6 +71318,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         orchItems.forEach((it, i) => {
           setText(outRows[i].querySelector(".orch-feed-meta"), it.meta);
           setText(outRows[i].querySelector(".orch-feed-body"), it.text);
+        });
+        finishedItems.forEach((it, i) => {
+          setText(finRows[i].querySelector(".orch-feed-fin-meta"), finMeta(it));
+          setText(finRows[i].querySelector(".orch-feed-fin-body"), it.reply);
         });
         lastMainFeedSig = sig;
         if (ts.lastChild !== existing) ts.appendChild(existing);
@@ -71250,9 +71378,46 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     }
 
+    if (finishedItems.length) {
+      const finHead = document.createElement("div");
+      finHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;" + (runningItems.length ? "padding-top:6px;border-top:1px solid var(--line,rgba(148,163,184,0.12));" : "");
+      finHead.className = "orch-finished-header";
+      finHead.textContent = "Recently finished (" + finishedItems.length + ")";
+      box.appendChild(finHead);
+      finishedItems.forEach((it) => {
+        const item = document.createElement("article");
+        item.className = "orch-feed-finished";
+        item.dataset.threadId = it.threadId;
+        const row = document.createElement("button");
+        row.type = "button";
+        row.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;width:100%;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.4;cursor:pointer;";
+        const topLine = document.createElement("div");
+        topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+        const dot = document.createElement("span");
+        dot.className = "fw-gem-dot is-idle";
+        dot.setAttribute("aria-hidden", "true");
+        const titleSpan = document.createElement("span");
+        titleSpan.style.fontWeight = "600";
+        titleSpan.textContent = it.title;
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "mono orch-feed-fin-meta";
+        metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);";
+        metaSpan.textContent = finMeta(it);
+        topLine.append(dot, titleSpan, metaSpan);
+        const bodyLine = document.createElement("div");
+        bodyLine.className = "orch-feed-fin-body";
+        bodyLine.style.cssText = "color:var(--muted,#cbd5e1);font-size:12px;white-space:pre-wrap;word-break:break-word;";
+        bodyLine.textContent = it.reply;
+        row.append(topLine, bodyLine);
+        row.addEventListener("click", () => { loadThread(it.threadId); });
+        item.appendChild(row);
+        box.appendChild(item);
+      });
+    }
+
     if (orchItems.length) {
       const orchHead = document.createElement("div");
-      orchHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;" + (runningItems.length ? "padding-top:6px;border-top:1px solid var(--line,rgba(148,163,184,0.12));" : "");
+      orchHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;" + ((runningItems.length || finishedItems.length) ? "padding-top:6px;border-top:1px solid var(--line,rgba(148,163,184,0.12));" : "");
       orchHead.textContent = "Orchestrator Outputs (" + orchItems.length + ")";
       orchHead.className = "orch-outputs-header";
       const outputs = document.createElement("div");
@@ -71323,7 +71488,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     if (ts.lastChild !== box) ts.appendChild(box);
   }
-  window.addEventListener("fw:orch-prompt-finished", () => {
+  window.addEventListener("fw:orch-prompt-finished", (ev) => {
+    const d = ev && ev.detail;
+    if (d && d.ok && !d.partial && d.threadId && d.reply) {
+      try {
+        window.__fwRecordFinishedThread({ threadId: d.threadId, model: d.model, provider: d.provider, reply: d.reply, finishedAt: Date.now() });
+      } catch (_) {}
+    }
     try { renderMainConsoleLiveFeed(); } catch (_) {}
   });
 
@@ -97158,6 +97329,137 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 #environmentEditor button:disabled { opacity:.45 }
 #environmentEditor .actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between }
 #environmentEditor button[type=submit] { background:#365bb7; color:white }
+</style>
+<style id="fwUnifiedSettingsCss">
+/* Unified Settings sheet + composer Tools popover: one set of spacing, control and focus tokens.
+   Colors come only from theme variables, so Light and Dark stay in parity. */
+#settingsSheetBody,
+#orchToolsMenu,
+#composerToolsMenu {
+  --fw-set-pad: 12px;
+  --fw-set-gap: 10px;
+  --fw-set-control-h: 36px;
+  --fw-set-control-w: 220px;
+  --fw-set-radius: 10px;
+}
+#settingsSheetBody .setting-group {
+  padding: var(--fw-set-pad);
+  gap: var(--fw-set-gap);
+}
+#settingsSheetBody .setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: var(--fw-set-control-h);
+}
+#settingsSheetBody .setting-row > :first-child { flex: 1 1 0; min-width: 0; }
+#settingsSheetBody .setting-name { font-size: 13px; font-weight: 600; line-height: 1.3; color: var(--ink); }
+#settingsSheetBody .setting-desc { font-size: 11.5px; line-height: 1.4; color: var(--ink-2); margin-top: 2px; overflow-wrap: anywhere; }
+#settingsSheetBody .setting-row > .hw-toggle { flex: 0 0 auto; }
+
+/* Shared control look: Settings selects and the Tools popover selects. */
+#settingsSheetBody .setting-control,
+#orchToolsMenu .tool-select,
+#composerToolsMenu .tool-select,
+.fw-claude-perm .tool-select {
+  box-sizing: border-box;
+  min-height: var(--fw-set-control-h);
+  padding: 6px 28px 6px 10px;
+  border-radius: var(--fw-set-radius);
+  border: 1px solid var(--line);
+  background-color: var(--bg-raised);
+  background-position: right 10px center;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: normal;
+}
+#settingsSheetBody .setting-control:hover,
+#orchToolsMenu .tool-select:hover,
+#composerToolsMenu .tool-select:hover,
+.fw-claude-perm .tool-select:hover { border-color: var(--accent-line); }
+#settingsSheetBody .setting-control:focus-visible,
+#orchToolsMenu .tool-select:focus-visible,
+#composerToolsMenu .tool-select:focus-visible,
+.fw-claude-perm .tool-select:focus-visible,
+#settingsSheetBody .hw-toggle:focus-visible,
+#orchToolsMenu .fw-ov-pill-group > button:focus-visible,
+#composerToolsMenu .fw-ov-pill-group > button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent-line);
+}
+#settingsSheetBody .setting-row > .setting-control,
+#settingsSheetBody .setting-row > .setting-control-stack {
+  flex: 0 1 var(--fw-set-control-w);
+  width: var(--fw-set-control-w);
+  max-width: 52%;
+  min-width: 0;
+}
+#settingsSheetBody .setting-control-stack { display: flex; flex-direction: column; gap: 6px; }
+#settingsSheetBody .setting-control-stack > .setting-control,
+#settingsSheetBody .setting-control-stack form { width: 100%; }
+#settingsSheetBody .setting-control-stack form { display: flex; flex-direction: column; gap: 6px; }
+
+/* Tools popover sections share the Settings label / hint / pill-group look. */
+.fw-claude-perm,
+#orchToolsMenu .fw-sq-setting,
+#composerToolsMenu .fw-sq-setting {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.fw-claude-perm .fw-perm-label,
+.fw-sq-setting-label {
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  line-height: 1.3;
+  color: var(--ink);
+  opacity: 1;
+}
+.fw-claude-perm .fw-claude-perm-hint,
+.fw-sq-setting-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  opacity: 1;
+}
+:root:root #orchToolsMenu.orch-t3-quick-bar .fw-ov-pill-group,
+:root:root #composerToolsMenu.fw-ov-tools-menu .fw-ov-pill-group {
+  box-sizing: border-box;
+  min-height: var(--fw-set-control-h);
+  align-items: stretch;
+  background: var(--bg-raised) !important;
+  border: 1px solid var(--line) !important;
+}
+:root:root #orchToolsMenu.orch-t3-quick-bar .fw-ov-pill-group > button,
+:root:root #composerToolsMenu.fw-ov-tools-menu .fw-ov-pill-group > button {
+  min-height: 28px !important;
+  color: var(--ink-2) !important;
+}
+:root:root #orchToolsMenu.orch-t3-quick-bar .fw-ov-pill-group > button.is-active,
+:root:root #composerToolsMenu.fw-ov-tools-menu .fw-ov-pill-group > button.is-active,
+:root:root #orchToolsMenu.orch-t3-quick-bar .fw-ov-pill-group > button[aria-pressed="true"],
+:root:root #composerToolsMenu.fw-ov-tools-menu .fw-ov-pill-group > button[aria-pressed="true"] {
+  background: var(--accent-soft) !important;
+  color: var(--ink) !important;
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+@media (max-width: 480px) {
+  #settingsSheetBody .setting-row:has(> .setting-control, > .setting-control-stack) { flex-wrap: wrap; }
+  #settingsSheetBody .setting-row > .setting-control,
+  #settingsSheetBody .setting-row > .setting-control-stack {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+  }
+}
 </style>
 <dialog id="environmentEditor" aria-labelledby="environmentTitle">
   <form>

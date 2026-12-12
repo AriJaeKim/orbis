@@ -83,6 +83,20 @@ pub(super) fn respond(
     if storage::ensure_dir_no_reparse(dir).is_err() {
         return error(500, "unsafe_project_store");
     }
+    // WRITE only orders requests within this process. A shared staging daemon
+    // must take the same disk lock before reading a revision for mutation.
+    let _writer = if matches!(head.method, "GET" | "HEAD") {
+        None
+    } else {
+        let Ok(guard) = fw_core::storage::lock_sidecar(
+            &dir.join("projects.json.lock"),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(10),
+        ) else {
+            return error(503, "project_lock");
+        };
+        Some(guard)
+    };
     let mut rows: Vec<Value> = match storage::regular_exists_no_follow(&path) {
         Ok(false) => Vec::new(),
         Ok(true) => match storage::read(&path, STORE_LIMIT)
