@@ -10318,7 +10318,7 @@
 
   [data-bg-style="wallpaper"] .fw-bg-layer {
     opacity: 1;
-    background-size: cover;
+    background-size: var(--studio-fit, cover);
     background-position: center;
     background-repeat: no-repeat;
     filter: blur(var(--fw-bg-blur, 6px));
@@ -15217,6 +15217,49 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     <div class="fw-bg-layer" id="fwBgLayer"></div>
     <div class="fw-bg-dim" id="fwBgDim"></div>
   </div>
+  <script id="providerHelpScript">
+  function providerHelp(label, key, auto) {
+    const wrap = document.createElement("span");
+    wrap.className = "studio-help";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mini-btn";
+    button.textContent = label + " (?)";
+    const tip = document.createElement("span");
+    tip.id = "providerTip-" + key;
+    tip.setAttribute("role", "tooltip");
+    tip.hidden = true;
+    tip.textContent = (auto
+      ? "Auto Pacing follows quota headroom and reset windows. Maximize Usage can shift routine work to providers with spare capacity and reserve stronger models for complex tasks."
+      : "Auto Mode checks task and tool requirements, then uses live capability calibration, quota headroom and pacing to rank eligible providers and models.") +
+      " Unknown quota stays unknown, never 0%. Tasks requiring tools never silently fall back to chat-only local endpoints.";
+    let pinned = false;
+    function close() { pinned = false; tip.hidden = true; }
+    for (const trigger of [button, auto].filter(Boolean)) {
+      trigger.setAttribute("aria-describedby", tip.id);
+      trigger.addEventListener("focus", () => tip.hidden = false);
+      trigger.addEventListener("blur", close);
+      trigger.addEventListener("pointerenter", () => tip.hidden = false);
+      trigger.addEventListener("pointerleave", () => {
+        if (!pinned && document.activeElement !== trigger) tip.hidden = true;
+      });
+      trigger.addEventListener("keydown", event => {
+        if (event.key === "Escape" && !tip.hidden) {
+          event.stopPropagation();
+          close();
+        }
+      });
+    }
+    button.onclick = () => {
+      if (pinned) return close();
+      button.focus();
+      pinned = true;
+      tip.hidden = false;
+    };
+    wrap.append(button, tip);
+    return wrap;
+  }
+  </script>
   <div class="fw-live-bg-layer" id="fwLiveBgLayer" data-live-preset="off" data-live-motion="playing" aria-hidden="true"></div>
 
   <!-- 1. WINRAR-STYLE HONOR RIBBON -->
@@ -15673,7 +15716,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <summary class="pc-thinking-summary">
                   <span class="pc-thinking-left">
                     <span class="pc-thinking-chev" aria-hidden="true">&#9656;</span>
-                    <span>Thinking</span>
+                    <span class="fw-gem-dot is-working" aria-hidden="true"></span><span>Thinking</span>
                   </span>
                   <span class="pc-thinking-meta mono" id="pcThinkingMeta">Live agent traces</span>
                 </summary>
@@ -18189,6 +18232,31 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- 7 Curated Theme Preset Gallery -->
+          <section class="setting-group" id="themeStudio">
+            <div class="setting-group-label">Theme studio</div>
+            <div class="studio-row">
+              <label>Harmony <select class="tool-select" id="studioHarmony"></select></label>
+              <button type="button" class="mini-btn" id="studioGenerate">Generate Theme</button>
+            </div>
+            <div class="studio-row">
+              <label>Base <select class="tool-select" id="studioBase"><option value="dark">Dark</option><option value="light">Light</option></select></label>
+              <label>Accent <input type="color" id="studioAccent"></label>
+              <label>Secondary glow <input type="color" id="studioGlow"></label>
+              <label>Contrast <input type="range" id="studioContrast" min="0" max="100"></label>
+              <label>Saturation <input type="range" id="studioSaturation" min="0" max="100"></label>
+            </div>
+            <div id="studioSample"><strong>Preview</strong> ? Your workspace <span>? Working</span></div>
+            <div class="studio-row">
+              <input class="settings-input" id="studioName" aria-label="Custom theme name" placeholder="Theme name" maxlength="48">
+              <button type="button" class="mini-btn is-accent" id="studioSave">Save as Custom Theme</button>
+            </div>
+            <div class="studio-row">
+              <select class="tool-select" aria-label="Saved themes" id="studioLibrary"></select>
+              <button type="button" class="mini-btn" id="studioApply">Apply</button>
+              <button type="button" class="mini-btn" id="studioEdit">Edit</button>
+              <button type="button" class="mini-btn" id="studioDelete">Delete</button>
+            </div>
+          </section>
           <div class="setting-group" id="settingsThemeGalleryGroup">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Theme Presets</div>
@@ -18278,6 +18346,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <div style="display:flex; gap:6px; align-items:center;">
                 <label class="mini-btn is-accent" for="settingsWallpaperInput" style="cursor:pointer;">Choose Image</label>
                 <input id="settingsWallpaperInput" type="file" accept="image/*" style="display:none;" aria-label="Choose local wallpaper image">
+                <label>Fit <select class="tool-select" id="studioFit"><option value="cover">Cover</option><option value="contain">Contain</option><option value="100% 100%">Stretch</option></select></label>
                 <button class="mini-btn" id="settingsClearWallpaperBtn" type="button" style="display:none;">Clear</button>
               </div>
             </div>
@@ -18300,16 +18369,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="tag mono" id="fwLiveBgBadge">Off</span>
             </div>
             <div class="setting-desc">Subtle animated meshes, low-CPU bokeh particles, or your own MP4, WebM, GIF, WebP, PNG, or JPG stored locally in IndexedDB.</div>
+            <label class="studio-row">Motion speed <input id="studioSpeed" type="range" min="25" max="200" step="5"><output for="studioSpeed"></output></label>
             <div class="fw-live-bg-presets" id="fwLiveBgPresetGroup" role="group" aria-label="Live background preset">
               <button class="mini-btn fw-live-bg-pill is-active is-accent" type="button" data-live-bg-preset="off" aria-pressed="true">Off</button>
               <button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="aurora" aria-pressed="false">Aurora Drift</button>
               <button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="particles" aria-pressed="false">Ambient Particles</button>
               <button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="waves" aria-pressed="false">Wave Mesh</button>
+              <button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="stars" aria-pressed="false">Starfield</button>
+              <button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="calm" aria-pressed="false">Calm Gradient</button>
               <button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="custom" aria-pressed="false">Custom</button>
             </div>
             <div class="bg-sliders-grid">
               <div class="bg-slider-block">
-                <div class="bg-slider-head"><label for="fwLiveBgOpacityInput">Opacity</label><output class="mono" id="fwLiveBgOpacityVal" for="fwLiveBgOpacityInput">30%</output></div>
+                <div class="bg-slider-head"><label for="fwLiveBgOpacityInput">Intensity</label><output class="mono" id="fwLiveBgOpacityVal" for="fwLiveBgOpacityInput">30%</output></div>
                 <input id="fwLiveBgOpacityInput" type="range" min="5" max="80" step="1" value="30" aria-label="Live background opacity percentage">
               </div>
               <div class="bg-slider-block">
@@ -25949,9 +26021,130 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return buildDerivedThemeFromCore(CURATED_THEMES[state.themeId] || CURATED_THEMES.obsidian);
   }
 
+  function mountThemeStudio() {
+    const studio = $("themeStudio");
+    if (!studio) return;
+    const LIBRARY_KEY = "fw.customThemes.v1";
+    const DEFAULT_CONTRAST = 75, DEFAULT_SATURATION = 90;
+    const HUE_CIRCLE = 360, GLOW_OFFSET = 55;
+    const LIGHTNESS = { light: 36, dark: 70 };
+    const ACCENT_SATURATION = 85, GLOW_SATURATION = 80, GLOW_LIGHTNESS = 60, CARD_TINT = 0.07;
+    const harmonies = {
+      Aurora: ["dark", "#70e5c2", "#9985ff"],
+      Terracotta: ["light", "#a33921", "#eb9749"],
+      Bioluminescence: ["dark", "#24f1ff", "#59ff91"],
+      "Paper Ink": ["light", "#252748", "#a36447"],
+      "Midnight Slate": ["dark", "#90baff", "#647ca5"]
+    };
+    const fields = ["Base", "Accent", "Glow", "Contrast", "Saturation"];
+    const controls = fields.map(key => $("studio" + key));
+    const library = $("studioLibrary"), name = $("studioName"), harmony = $("studioHarmony");
+    let saved = [], editing = null;
+    try {
+      const records = JSON.parse(localStorage.getItem(LIBRARY_KEY) || "[]");
+      saved = records.filter(t => t && typeof t.label === "string" && t.label.trim() &&
+        t.label.length <= name.maxLength && Array.isArray(t.values) && t.values.length === fields.length &&
+        ["light", "dark"].includes(t.values[0]) &&
+        t.values.slice(1, 3).every(c => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c)) &&
+        t.values.slice(3).every(n => typeof n === "string" && /^\d{1,3}$/.test(n) && Number(n) <= 100));
+    } catch (_) {}
+    function palette(values) {
+      const [baseMode, primary, secondary, contrast, saturation] = values;
+      const light = baseMode === "light";
+      const neutral = light ? "#ffffff" : "#090b10";
+      const tint = light ? "#e0deda" : "#303441";
+      const bg = mixHex(tint, neutral, contrast / 100);
+      const saturate = color => {
+        const {r, g, b} = hexToRgb(color);
+        const gray = (r + g + b) / 3;
+        return mixHex(rgbToHex(gray, gray, gray), color, saturation / 100);
+      };
+      const orbAccent = saturate(secondary);
+      return { baseMode, bg, card: mixHex(bg, orbAccent, CARD_TINT), accent: saturate(primary), orbAccent };
+    }
+    const read = () => controls.map(input => input.value);
+    function preview() {
+      const theme = buildDerivedThemeFromCore(palette(read()));
+      const sample = $("studioSample");
+      Object.assign(sample.style, { background: theme.card, color: theme.ink, borderColor: theme.orbAccent });
+      sample.querySelector("span").style.color = theme.accent;
+    }
+    function load(values) {
+      controls.forEach((input, i) => input.value = values[i]);
+      preview();
+    }
+    function refresh(selected) {
+      library.replaceChildren(...saved.map(t => new Option(t.label, t.label)));
+      if (selected) library.value = selected;
+      for (const action of ["Apply", "Edit", "Delete"]) $("studio" + action).disabled = !saved.length;
+    }
+    function persist(next, selected) {
+      try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(next)); }
+      catch (_) { showToast("Could not save themes. Check browser storage."); return false; }
+      saved = next;
+      editing = null;
+      refresh(selected);
+      return true;
+    }
+    function apply(t) {
+      applyTheme("custom", { customTheme: { label: t.label, ...palette(t.values) } });
+    }
+    Object.keys(harmonies).forEach(label => harmony.add(new Option(label, label)));
+    function preset() {
+      editing = null;
+      name.value = harmony.value;
+      load([...harmonies[harmony.value], DEFAULT_CONTRAST, DEFAULT_SATURATION]);
+    }
+    harmony.onchange = preset;
+    studio.addEventListener("input", preview);
+    $("studioGenerate").onclick = () => {
+      const hue = Math.random() * HUE_CIRCLE;
+      const [base, , , contrast, saturation] = read();
+      load([base, hslToHex(hue, ACCENT_SATURATION, LIGHTNESS[base]),
+        hslToHex(hue + GLOW_OFFSET, GLOW_SATURATION, GLOW_LIGHTNESS), contrast, saturation]);
+      editing = null;
+      name.value = "";
+    };
+    $("studioSave").onclick = () => {
+      const label = name.value.trim();
+      if (!label || saved.some(t => t.label === label && t !== editing)) {
+        showToast("Choose a unique theme name");
+        name.focus();
+        return;
+      }
+      const theme = { label, values: read() };
+      if (persist([...saved.filter(t => t !== editing), theme], label)) apply(theme);
+    };
+    const selected = () => saved[library.selectedIndex];
+    library.onchange = () => { editing = null; };
+    $("studioApply").onclick = () => apply(selected());
+    $("studioEdit").onclick = () => {
+      editing = selected();
+      name.value = editing.label;
+      load(editing.values);
+      name.focus();
+    };
+    $("studioDelete").onclick = () => {
+      const item = selected();
+      if (!persist(saved.filter(t => t !== item))) return;
+      if (state.themeId === "custom" && state.customTheme?.label === item.label) {
+        applyTheme(item.values[0] === "light" ? "alabaster" : "obsidian");
+      }
+      preset();
+    };
+    refresh();
+    preset();
+  }
+
+  function isLocalImage(url) {
+    const MAX_DATA_LENGTH = Math.ceil(WALLPAPER_MAX_BYTES / 3) * 4 + "data:image/jpeg;base64,".length;
+    return url.length <= MAX_DATA_LENGTH && /^data:image\/(?:png|jpeg|webp|avif|bmp|gif);base64,[a-z0-9+/]+=*$/i.test(url);
+  }
+
   function readLocalWallpaperDataUrl() {
     try {
-      return window.localStorage.getItem(WALLPAPER_STORAGE_KEY) || "";
+      const url = window.localStorage.getItem(WALLPAPER_STORAGE_KEY) || "";
+      return isLocalImage(url) ? url : "";
     } catch (_) {
       return "";
     }
@@ -37837,6 +38030,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     }
 
+    mountThemeStudio();
     // "Vibe a Theme" Prompt Generator
     if ($("vibeThemeGenBtn")) {
       $("vibeThemeGenBtn").addEventListener("click", () => {
@@ -37926,7 +38120,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const reader = new FileReader();
         reader.onload = () => {
           const dataUrl = String(reader.result || "");
-          if (!dataUrl.startsWith("data:image/")) {
+          if (!isLocalImage(dataUrl)) {
             showToast("Unsupported image file");
             return;
           }
@@ -45791,9 +45985,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         '<label class="fwx-field"><span>Default model</span><input class="settings-input mono" type="text" maxlength="80" autocomplete="off" spellcheck="false" data-fwx-adv="model" value="' + esc(a.model) + '" placeholder="Provider default"' + (models ? ' list="fwxModels-' + p.id + '"' : "") + ">" + models + "</label>" +
         '<label class="fwx-field"><span>Reasoning effort</span><select class="tool-select" data-fwx-adv="effort">' + EFFORTS.map((e) => '<option value="' + e + '"' + (e === a.effort ? " selected" : "") + ">" + e + "</option>").join("") + "</select></label>" +
         '<label class="fwx-field"><span>Max parallel streams</span><input class="settings-input mono" type="text" inputmode="numeric" placeholder="∞ Unlimited" data-fwx-adv="streams" value="' + esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
-        '<label class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Burn", "Hold"]) + "</label>" +
+        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Burn", "Hold"]) + "</div>" +
         "</div></div>";
     }).join("");
+    list.querySelectorAll('[data-fwx-seg="pacing"]').forEach((group, index) => {
+      const auto = group.querySelector('[data-value="auto"]');
+      group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
+    });
   }
   function saveAdv(id, patch, card) {
     adv[id] = Object.assign(provAdv(id), patch);
@@ -45823,6 +46021,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const advPane = shell.querySelector("#fwxPaneAdv");
     while (page.firstChild) advPane.appendChild(page.firstChild);
     page.appendChild(shell);
+    shell.prepend(providerHelp("Auto Mode", "routing"));
 
     function setSub(which) {
       const quickOn = which !== "advanced";
@@ -63350,19 +63549,24 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       aTitle.textContent = "Thinking & Working Animation";
       const aDesc = document.createElement("div");
       aDesc.className = "setting-desc";
-      aDesc.textContent = "Visual indicator shown in chat while an agent is working (custom AI-generated animations coming with Use AI To Create).";
+      aDesc.innerHTML = '<span class="fw-gem-dot is-working" aria-hidden="true"></span> Working ? live preview';
       const aSeg = document.createElement("div");
       aSeg.className = "segmented is-full";
       aSeg.id = "fwThinkingAnimSeg";
       aSeg.setAttribute("role", "group");
       aSeg.setAttribute("aria-label", "Thinking and working animation");
       aSeg.style.marginTop = "8px";
-      const curAnim = localStorage.getItem("fw_thinking_anim_v1") || "orbital";
+      const ANIMATION_KEY = "fw_thinking_anim_v1";
       const animOpts = [
-        ["orbital", "Orbital"],
+        ["orbital", "Orbit Pulse"],
         ["trace", "Trace Shimmer"],
-        ["pulse", "Pulse Dots"]
+        ["pulse", "Constellation Dots"],
+        ["bar", "Pulse Bar"],
+        ["static", "Minimal / Static"]
       ];
+      const storedAnim = localStorage.getItem(ANIMATION_KEY);
+      const curAnim = animOpts.some(([id]) => id === storedAnim) ? storedAnim : "orbital";
+      document.documentElement.dataset.fwThinking = curAnim;
       const syncAnimBtns = (val) => {
         aSeg.querySelectorAll("button[data-anim]").forEach((b) => {
           const on = b.getAttribute("data-anim") === val;
@@ -63380,7 +63584,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         b.addEventListener("click", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          try { localStorage.setItem("fw_thinking_anim_v1", v); } catch (_) {}
+          try { localStorage.setItem(ANIMATION_KEY, v); } catch (_) {}
+          document.documentElement.dataset.fwThinking = v;
           syncAnimBtns(v);
           if (typeof window.showToast === "function") window.showToast("Thinking animation: " + l);
         });
@@ -63389,12 +63594,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       aCard.append(aTitle, aDesc, aSeg);
       appPage.appendChild(aCard);
     }
+    const surfaceDefaults = {
+      standard: [100, 0], transparent: [86, 16], liquid: [76, 24], ultra_clear: [68, 10], paper: [98, 0]
+    };
     const surfKey = "fw_surface_style_v1";
     const applySurface = (v) => {
       if (!v || v === "standard") delete document.documentElement.dataset.fwSurface;
       else document.documentElement.dataset.fwSurface = v;
     };
-    applySurface(localStorage.getItem(surfKey) || "ultra_clear");
+    const storedSurface = localStorage.getItem(surfKey);
+    const curSurf = Object.hasOwn(surfaceDefaults, storedSurface) ? storedSurface : "ultra_clear";
+    applySurface(curSurf);
     if (!document.getElementById("fwSurfaceStyleCard")) {
       const sCard = document.createElement("div");
       sCard.className = "setting-group";
@@ -63411,9 +63621,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       sSeg.setAttribute("role", "group");
       sSeg.setAttribute("aria-label", "Surface transparency");
       sSeg.style.marginTop = "8px";
-      const curSurf = localStorage.getItem(surfKey) || "ultra_clear";
       const surfOpts = [
-        ["standard", "Standard"],
+        ["standard", "Solid / Matte"],
+        ["liquid", "Liquid Glass"],
+        ["paper", "Alabaster Paper"],
         ["transparent", "Frosted Glass"],
         ["ultra_clear", "Ultra Clear"]
       ];
@@ -63436,12 +63647,42 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           ev.stopPropagation();
           try { localStorage.setItem(surfKey, v); } catch (_) {}
           applySurface(v);
+          tune(v);
           syncSurfBtns(v);
           if (typeof window.showToast === "function") window.showToast("Surface style: " + l);
         });
         sSeg.appendChild(b);
       });
-      sCard.append(sTitle, sDesc, sSeg);
+      const fine = document.createElement("div");
+      fine.className = "studio-row";
+      fine.innerHTML = '<label>Card opacity <input type="range" min="65" max="100"><output></output></label>' +
+        '<label>Card blur <input type="range" min="0" max="32"><output></output></label>';
+      const tune = (style) => {
+        const defaults = surfaceDefaults[style];
+        const root = document.documentElement;
+        // Preserve existing surfaces until explicitly customized.
+        root.toggleAttribute("data-studio-surface", style === "paper" || style === "liquid");
+        fine.querySelectorAll("input").forEach((input, i) => {
+          const prop = i ? "--studio-blur" : "--studio-opacity";
+          const key = surfKey + "." + style + "." + prop;
+          const stored = localStorage.getItem(key);
+          if (stored !== null) root.setAttribute("data-studio-surface", "");
+          input.value = stored ?? defaults[i];
+          const paint = () => {
+            const value = input.value + (i ? "px" : "%");
+            input.nextElementSibling.textContent = value;
+            document.documentElement.style.setProperty(prop, value);
+          };
+          input.oninput = () => {
+            paint();
+            root.setAttribute("data-studio-surface", "");
+            try { localStorage.setItem(key, input.value); } catch (_) {}
+          };
+          paint();
+        });
+      };
+      tune(curSurf);
+      sCard.append(sTitle, sDesc, sSeg, fine);
       appPage.appendChild(sCard);
     }
     sel.addEventListener("change", () => setDefaultOrch(sel.value));
@@ -79544,6 +79785,7 @@ dialog[open] {
       el("div", { class: "setting-desc" }, ["Loading live policy from /api/auto/policy..."])
     ]);
     panel.append(headerRow, desc, body);
+    headerRow.firstElementChild.append(providerHelp("Auto routing", "policy"));
     anchor.insertAdjacentElement("afterend", panel);
     loadAndRenderPolicy();
   }
@@ -91237,6 +91479,54 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   initCompactChatsBubble();
 })();
 </script>
+<style id="studioStyles">
+.studio-row, #fwThinkingAnimSeg, #fwSurfaceStyleSeg {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-block:10px;
+}
+.studio-row label {display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap}
+.studio-row input, .studio-row select {max-width:100%; width:auto}
+#studioSample {padding:14px; border:2px solid; border-radius:12px}
+#studioSample span {display:inline-block; margin-inline-start:12px}
+#fwThinkingAnimCard .setting-desc {padding:8px 12px}
+:root[data-fw-thinking] .fw-gem-dot.is-working {background:var(--accent); animation:studioOrbit 1.6s ease-out infinite}
+@keyframes studioOrbit {from {box-shadow:0 0 0 0 var(--accent)} to {box-shadow:0 0 0 7px transparent}}
+:root[data-fw-thinking="trace"] .fw-gem-dot.is-working {
+  width:30px; background:linear-gradient(100deg,var(--accent),var(--bg-card),var(--accent)) 0 0 / 200% 100%;
+  animation:studioTrace 1.4s linear infinite;
+}
+@keyframes studioTrace {to {background-position:200% 0}}
+:root[data-fw-thinking="pulse"] .fw-gem-dot.is-working {
+  margin-inline:10px; width:6px; height:6px; color:var(--accent);
+  box-shadow:-9px 0 currentColor, 9px 0 currentColor; animation:studioDots 1.4s ease-in-out infinite alternate;
+}
+:root[data-fw-thinking="bar"] .fw-gem-dot.is-working {width:28px; height:5px; animation:studioBar .8s ease-in-out infinite alternate}
+@keyframes studioDots {to {transform:translateY(-3px); opacity:.55}}
+@keyframes studioBar {from {transform:scaleX(.25)}}
+:root[data-fw-thinking="static"] .fw-gem-dot.is-working {animation:none}
+@media (prefers-reduced-motion:reduce) {
+  :root[data-fw-thinking] .fw-gem-dot.is-working {animation:none!important}
+}
+:root[data-studio-surface]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) :is(.panel,.card,.setting-group,.fw-working-bubble,.orch-msg) {
+  background-color:color-mix(in srgb,var(--studio-card,var(--bg-card)) var(--studio-opacity),transparent)!important;
+  backdrop-filter:blur(var(--studio-blur))!important;
+}
+:root[data-fw-surface="paper"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,#e7be84)}
+:root[data-fw-surface="liquid"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,var(--accent))}
+#fwLiveBgLayer[data-live-preset="stars"] .fw-live-bg-stage {
+  background:radial-gradient(circle,var(--ink) 1px,transparent 2px) 0 0/71px 83px,
+    radial-gradient(circle,var(--accent) 1px,transparent 3px) 0 0/113px 127px;
+  animation:studioStars calc(40s / var(--studio-speed,1)) linear infinite;
+}
+@keyframes studioStars {to {background-position:71px 83px,113px 127px}}
+#fwLiveBgLayer[data-live-preset="calm"] .fw-live-bg-stage {
+  background:linear-gradient(120deg,var(--accent),transparent,var(--violet)) 0 0/200% 100%;
+  animation:studioTrace calc(36s / var(--studio-speed,1)) ease-in-out infinite alternate;
+}
+#fwLiveBgLayer.is-paused[data-live-preset] .fw-live-bg-stage {animation-play-state:paused}
+#settingsPageProviders .studio-help {display:inline-block; margin:4px; text-transform:none; letter-spacing:normal}
+#settingsPageProviders [role="tooltip"] {display:block; padding:10px; max-width:42ch; font:normal 13px/1.5 system-ui; color:var(--ink); background:var(--bg-card); border:1px solid var(--line); border-radius:10px}
+#settingsPageProviders [role="tooltip"][hidden] {display:none}
+</style>
 <style id="fwLiveWallpaper20261210Css">
 /* === LIVE BACKGROUND / LIVE WALLPAPER LAYER (2026-12-10) === */
 #fwLiveBgLayer.fw-live-bg-layer {
@@ -91278,7 +91568,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   left: -14vmax;
   top: -16vmax;
   background: radial-gradient(circle, color-mix(in srgb, var(--accent, #5A8DEE) 76%, transparent) 0%, transparent 66%);
-  animation: fwLiveAuroraA 24s ease-in-out infinite alternate;
+  animation: fwLiveAuroraA calc(24s / var(--studio-speed, 1)) ease-in-out infinite alternate;
 }
 .fw-live-aurora-blob-2 {
   width: 64vmax;
@@ -91286,7 +91576,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   right: -14vmax;
   top: 6vmax;
   background: radial-gradient(circle, color-mix(in srgb, var(--violet, #9A7DF0) 74%, transparent) 0%, transparent 66%);
-  animation: fwLiveAuroraB 29s ease-in-out infinite alternate;
+  animation: fwLiveAuroraB calc(29s / var(--studio-speed, 1)) ease-in-out infinite alternate;
 }
 .fw-live-aurora-blob-3 {
   width: 72vmax;
@@ -91294,7 +91584,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   left: 18%;
   bottom: -24vmax;
   background: radial-gradient(circle, color-mix(in srgb, var(--ok, #34D399) 62%, transparent) 0%, transparent 66%);
-  animation: fwLiveAuroraC 34s ease-in-out infinite alternate;
+  animation: fwLiveAuroraC calc(34s / var(--studio-speed, 1)) ease-in-out infinite alternate;
 }
 @keyframes fwLiveAuroraA {
   0%   { transform: translate3d(0, 0, 0) scale(1); }
@@ -91342,7 +91632,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
     color-mix(in srgb, var(--accent, #5A8DEE) 68%, transparent) 0%,
     color-mix(in srgb, var(--violet, #9A7DF0) 58%, transparent) 52%,
     color-mix(in srgb, var(--ok, #34D399) 46%, transparent) 100%);
-  animation: fwLiveWaveA 20s ease-in-out infinite alternate;
+  animation: fwLiveWaveA calc(20s / var(--studio-speed, 1)) ease-in-out infinite alternate;
 }
 .fw-live-wave-2 {
   top: -28%;
@@ -91351,7 +91641,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
     color-mix(in srgb, var(--violet, #9A7DF0) 64%, transparent) 0%,
     color-mix(in srgb, var(--accent, #5A8DEE) 52%, transparent) 54%,
     color-mix(in srgb, var(--ok, #34D399) 42%, transparent) 100%);
-  animation: fwLiveWaveB 26s ease-in-out infinite alternate;
+  animation: fwLiveWaveB calc(26s / var(--studio-speed, 1)) ease-in-out infinite alternate;
 }
 @keyframes fwLiveWaveA {
   0%   { transform: translate3d(-4%, 2%, 0) rotate(-3deg) scale(1); }
@@ -91406,6 +91696,31 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   position: relative;
 }
 </style>
+<script id="studioWallpaperControls">
+(() => {
+  const SPEED_KEY = "fw.motionSpeed.v1", FIT_KEY = "fw.wallpaperFit.v1";
+  const DEFAULT_SPEED = 100;
+  const speed = document.getElementById("studioSpeed"), fit = document.getElementById("studioFit");
+  const root = document.documentElement.style;
+  try {
+    speed.value = localStorage.getItem(SPEED_KEY) || DEFAULT_SPEED;
+    fit.value = localStorage.getItem(FIT_KEY) || "cover";
+  } catch (_) { speed.value = DEFAULT_SPEED; }
+  function paint() {
+    root.setProperty("--studio-fit", fit.value || "cover");
+    root.setProperty("--studio-speed", String(speed.valueAsNumber / DEFAULT_SPEED));
+    speed.nextElementSibling.textContent = speed.value + "%";
+  }
+  speed.oninput = fit.onchange = () => {
+    paint();
+    try {
+      localStorage.setItem(SPEED_KEY, speed.value);
+      localStorage.setItem(FIT_KEY, fit.value);
+    } catch (_) {}
+  };
+  paint();
+})();
+</script>
 <script id="fwLiveWallpaper20261210Script">
 (function initFwLiveWallpaper() {
   "use strict";
@@ -91416,12 +91731,14 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   const STORE_NAME = "wallpapers";
   const RECORD_ID = "current";
   const MAX_CUSTOM_BYTES = 64 * 1024 * 1024;
-  const VALID_PRESETS = ["off", "aurora", "particles", "waves", "custom"];
+  const VALID_PRESETS = ["off", "aurora", "particles", "waves", "stars", "calm", "custom"];
   const PRESET_LABELS = {
     off: "Off",
     aurora: "Aurora Drift",
     particles: "Ambient Particles",
     waves: "Wave Mesh",
+    stars: "Starfield",
+    calm: "Calm Gradient",
     custom: "Custom"
   };
   const VIDEO_EXTS = [".mp4", ".webm"];
@@ -91675,10 +91992,11 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       ctx.clearRect(0, 0, width, height);
       const count = particles.length;
       if (advance) {
+        const speed = Number(document.documentElement.style.getPropertyValue("--studio-speed")) || 1;
         for (let i = 0; i < count; i++) {
           const p = particles[i];
-          p.x += p.vx;
-          p.y += p.vy;
+          p.x += p.vx * speed;
+          p.y += p.vy * speed;
           if (p.x < -12) p.x = width + 12;
           else if (p.x > width + 12) p.x = -12;
           if (p.y < -12) p.y = height + 12;
