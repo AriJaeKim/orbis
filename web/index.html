@@ -29261,6 +29261,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         desc: "Multimodal synthesis, long-context analysis, and parallel research provider." },
       { id: "bonsai", label: "Bonsai 27B", shell: "inner", ring: 1, accent: "violet", baseLoad: null, baseLat: "—",
         desc: "Local quantized 27B model server providing zero-quota overflow and offline inference." },
+      { id: "t3", label: "T3 Agents", shell: "inner", ring: 1, accent: "info", baseLoad: null, baseLat: "—",
+        desc: "T3 Code integration threads running agent work alongside the local daemon." },
 
       /* Mid Ring — Control Plane & Intelligence (7) */
       { id: "rag", label: "RAG / BM25", shell: "mid", ring: 2, accent: "info", baseLoad: null, baseLat: "—",
@@ -29324,6 +29326,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ["fw-daemon", "codex", "provider"],
       ["fw-daemon", "gemini", "provider"],
       ["fw-daemon", "bonsai", "provider"],
+      ["fw-daemon", "t3", "provider"],
       ["fw-daemon", "rag", "rag"],
       ["fw-daemon", "hooks", "control"],
       ["fw-daemon", "pace", "pace"],
@@ -29930,6 +29933,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if ((byProv.codex || 0) > 0) firing.codex = true;
       if ((byProv.antigravity || byProv.gemini || 0) > 0) firing.gemini = true;
       if ((t3a.running_runs || 0) > 0) firing["mcp-mesh"] = true;
+      if (t3AgentsInfo().running > 0) firing.t3 = true;
       if (runningGates.length > 0) {
         firing["gate-queue"] = true;
         firing["verify-runner"] = true;
@@ -30548,6 +30552,57 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       updateOrbitLauncherSummary();
     }
 
+    // Live T3 integration threads published by the T3 monitor (window.__fwT3Agents); never double-counted with daemon agents.
+    function t3AgentsInfo() {
+      const raw = window.__fwT3Agents;
+      if (!raw || typeof raw !== "object") return { known: false, connected: false, running: 0, threads: [] };
+      const running = raw.connected && Number(raw.running) > 0 ? Math.floor(Number(raw.running)) : 0;
+      return { known: true, connected: !!raw.connected, running, threads: Array.isArray(raw.threads) ? raw.threads : [] };
+    }
+    function t3AgentsReading() {
+      const t3 = t3AgentsInfo();
+      if (!t3.known) {
+        return { label: "T3 Agents", desc: "T3 integration status not reported yet.", loadText: "UNKNOWN", latText: "—",
+          status: "UNKNOWN", tone: "unknown", colorKey: "unknown", isUnknown: true, isOff: false };
+      }
+      if (!t3.connected) {
+        return { label: "T3 Agents", desc: "T3 integration is not connected or has Running threads disabled. No T3 agents counted.",
+          loadText: "OFF", latText: "—", status: "OFFLINE", tone: "off", colorKey: "unknown", isUnknown: false, isOff: true };
+      }
+      const names = t3.threads.map((th) => th && (th.title || th.id)).filter(Boolean).slice(0, 3).join(", ");
+      return {
+        label: "T3 Agents",
+        desc: t3.running > 0
+          ? (t3.running + " T3 agent" + (t3.running === 1 ? "" : "s") + " running" + (names ? (": " + names) : "") + ".")
+          : "T3 integration connected · no running agents.",
+        loadText: t3.running + " run",
+        latText: t3.running > 0 ? "LIVE" : "IDLE",
+        status: t3.running > 0 ? "RUNNING" : "IDLE",
+        tone: t3.running > 0 ? "info" : "ok",
+        colorKey: "info",
+        isUnknown: false,
+        isOff: false
+      };
+    }
+    function setT3Agents() {
+      liveNodeState.t3 = t3AgentsReading();
+      const n = nodeMap.t3;
+      if (n) {
+        n.label = liveNodeState.t3.label;
+        n.desc = liveNodeState.t3.desc;
+        if (n.labelTextEl) n.labelTextEl.textContent = n.label;
+      }
+      computeSustainedFiringFromRuntime(lastLiveData);
+      updateAllUI();
+      syncSceneStyles();
+      if (oState.mode === "flowchart") renderFlowchartView(lastLiveData);
+      if (oState.isActive && !oState.webglActive && dom.svgFallback.classList.contains("is-visible")) {
+        renderSvgFallback();
+      }
+      if (oState.isActive && oState.webglActive) requestRenderOnce();
+      updateOrbitLauncherSummary();
+    }
+
     function applyLiveToOrbit(data) {
       if (!data) return;
       lastLiveData = data;
@@ -30700,6 +30755,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         isUnknown: false,
         isOff: !t3Up
       });
+
+      setN("t3", t3AgentsReading());
 
       setN("rag", {
         label: "Open PRs",
@@ -33766,6 +33823,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       getActivePacketCount() { return lastActivePacketCount; },
       getActivePulseCount() { return lastActivePulseCount; },
       updateLive: applyLiveToOrbit,
+      setT3Agents,
       resize: resizeStage,
       isRunning() { return oState.rafId !== 0; },
       isWebglActive() { return oState.webglActive; },
@@ -69781,7 +69839,28 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   const t3Console = t3Option("t3Console");
   const t3Running = t3Option("t3Running", true);
+  let t3Connected = false, t3PublishedSig = "";
+  // Publish live T3 running threads so the agent pill and Orbit "T3 Agents" node share one count.
+  function t3PublishAgents() {
+    const seen = new Set();
+    const threads = [];
+    if (t3Connected) {
+      for (const t of t3RunningThreads()) {
+        if (!t || !t.id || seen.has(t.id)) continue;
+        seen.add(t.id);
+        threads.push({ id: t.id, title: t.title || "", model: t.model || "" });
+      }
+    }
+    const info = { enabled: !!t3Running.checked, connected: t3Connected && !!t3Running.checked, running: threads.length, threads };
+    window.__fwT3Agents = info;
+    const sig = JSON.stringify([info.connected, threads.map(t => t.id + "|" + t.title)]);
+    if (sig === t3PublishedSig) return;
+    t3PublishedSig = sig;
+    try { if (typeof window.__fwRefreshOrchPipeline === "function") window.__fwRefreshOrchPipeline(); } catch (_) {}
+    try { if (window.__fwOrbit && typeof window.__fwOrbit.setT3Agents === "function") window.__fwOrbit.setT3Agents(info); } catch (_) {}
+  }
   function refreshT3Views() {
+    t3PublishAgents();
     if (typeof activeFilter !== "undefined" && activeFilter === "running" && (typeof searchInput === "undefined" || !searchInput.value)) t3Recent();
     if (typeof updateFloatingPill === "function") updateFloatingPill();
     else if (typeof renderMainConsoleLiveFeed === "function") renderMainConsoleLiveFeed();
@@ -69838,6 +69917,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         snapshot.set(id, { id, openRun: true, status });
       }
       t3Snapshot = Array.from(snapshot.values());
+      t3Connected = bridge?.up === true || Array.isArray(leases) || Array.isArray(page?.threads);
+      t3PublishAgents();
       if (!Array.isArray(leases)) rows.push("Open runs unknown");
       if (!Array.isArray(page?.threads)) rows.push("Thread details and subagents unknown");
       else if (page.next_offset != null) rows.push("Subagent counts cover recent threads only");
@@ -75546,6 +75627,14 @@ html, body {
           addAgent(k, rt.title || rt.task || rt.host || k, rt.host || "Remote", isLiveRunningState(st));
         });
       }
+    }
+
+    // 5. Live T3 integration threads (same snapshot as "Running now"); keyed by thread id so daemon delegates are not double-counted.
+    const t3Live = window.__fwT3Agents;
+    const t3Threads = t3Live && t3Live.connected && Array.isArray(t3Live.threads) ? t3Live.threads : [];
+    if (t3Threads.some((th) => th && th.id)) {
+      Array.from(activeMap.keys()).forEach((k) => { if (k.indexOf("t3prov:") === 0) { activeMap.delete(k); allMap.delete(k); } });
+      t3Threads.forEach((th) => { if (th && th.id) addAgent(th.id, th.title || th.id, "T3", true); });
     }
 
     const subRunCount = subSnap ? Number(subSnap.runningCount || 0) : 0;
