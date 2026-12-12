@@ -492,6 +492,8 @@ pub struct ToggleState {
     pub auto_restore: bool,
     pub ad_hoc_mode: bool,
     pub gate_queue_enabled: bool,
+    #[serde(default)]
+    pub token_cache_economics_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_dispatch_feature_requests: bool,
     #[serde(default = "default_true")]
@@ -524,6 +526,7 @@ impl Default for ToggleState {
             auto_restore: false,
             ad_hoc_mode: false,
             gate_queue_enabled: false,
+            token_cache_economics_enabled: false,
             auto_dispatch_feature_requests: true,
             share_tailscale_local_llms: true,
             fleet_sharing: FleetSharingConfig::default(),
@@ -781,6 +784,8 @@ pub struct TogglePatch {
     #[serde(default)]
     pub gate_queue_enabled: Option<bool>,
     #[serde(default)]
+    pub token_cache_economics_enabled: Option<bool>,
+    #[serde(default)]
     pub auto_dispatch_feature_requests: Option<bool>,
     #[serde(default)]
     pub share_tailscale_local_llms: Option<bool>,
@@ -1013,6 +1018,9 @@ impl ToggleStore {
         }
         if let Some(v) = patch.ad_hoc_mode {
             next.ad_hoc_mode = v;
+        }
+        if let Some(v) = patch.token_cache_economics_enabled {
+            next.token_cache_economics_enabled = v;
         }
         if let Some(v) = patch.gate_queue_enabled {
             next.gate_queue_enabled = v;
@@ -1379,6 +1387,22 @@ mod tests {
         assert!(state.providers.is_empty());
         assert_eq!(state.updated_at_ms, 0);
         assert!(!store.path().exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn token_economics_requires_explicit_consent_and_can_be_revoked() {
+        let root = temp_root("fw-economics-toggle");
+        let store = ToggleStore::new(&root);
+        assert!(!store.load().unwrap().token_cache_economics_enabled);
+        for enabled in [true, false] {
+            let patch = serde_json::from_value(json!({
+                "token_cache_economics_enabled": enabled
+            }))
+            .unwrap();
+            store.apply_patch(&patch, 1).unwrap();
+            assert_eq!(store.load().unwrap().token_cache_economics_enabled, enabled);
+        }
         let _ = fs::remove_dir_all(root);
     }
 

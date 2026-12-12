@@ -17043,25 +17043,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
         </details>
 
-        <!-- 4. TOKEN & CACHE ECONOMICS (collapsed by default; summary shows live hit rate & savings) -->
-        <details class="timeline-quota-details" id="tokenEconomicsDetails" style="margin-top:10px;">
-          <summary class="timeline-quota-summary">
-            <div class="timeline-quota-summary-left">
-              <div class="timeline-quota-summary-title">
-                <span>Token &amp; Cache Economics</span>
-                <span class="tag ok mono" id="tokEconHitPill">Loading…</span>
-                <span class="tag accent mono" id="tokEconSavingsPill">—</span>
-                <span class="fw-backing-file-info mono" data-backing-subsystem="token_mode">path unavailable</span>
-                <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="token_mode" title="View Token Mode JSON">JSON</button>
-              </div>
-              <div class="timeline-quota-summary-sub" id="tokEconSub">Real processed tokens, cache hit rate, cache savings &amp; cost breakdown</div>
-            </div>
-            <span class="timeline-quota-chevron" aria-hidden="true">▾</span>
-          </summary>
-          <div class="timeline-quota-body" id="tokenEconomicsBody">
-            <div class="live-empty-note">Loading real token &amp; cache economics…</div>
-          </div>
-        </details>
+        <section class="timeline-quota-details" id="tokenEconomicsDetails" style="margin-top:10px;padding:12px">
+          <label class="timeline-quota-summary-title">
+            <input type="checkbox" role="switch" id="tokEconEnabled">
+            Token &amp; Cache Economics
+          </label>
+          <div class="timeline-quota-summary-sub" id="tokEconSub">Opt in to inspect real token usage, cache hit rates, and estimated cost savings from your local daemon telemetry.</div>
+          <button class="mini-btn" type="button" id="tokEconRefresh" hidden>Refresh</button>
+          <div role="status" id="tokEconStatus"></div>
+          <div id="tokenEconomicsBody"></div>
+        </section>
         </div>
 
           </div>
@@ -27099,7 +27090,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     overviewStream: "",
     quotas: "",
     swimlanes: "",
-    tokenEconomics: "",
     pipeline: "",
     safety: "",
     fleet: "",
@@ -27120,13 +27110,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } else if (scopeKey === "quotas") {
       liveRenderFp.quotas = "";
       liveRenderFp.swimlanes = "";
-      liveRenderFp.tokenEconomics = "";
       liveRenderFp.teamGate = "";
     } else if (scopeKey === "monitor") {
       liveRenderFp.quotas = "";
       liveRenderFp.pipeline = "";
       liveRenderFp.fleet = "";
-      liveRenderFp.tokenEconomics = "";
     } else if (scopeKey === "fleet") {
       liveRenderFp.fleet = "";
       liveRenderFp.safety = "";
@@ -41273,7 +41261,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         hooks: data && data.hooks,
         audit_log: data && data.audit_log,
         skills: data && data.skills,
-        token_economics: data && data.token_economics,
         team_gate: data && data.team_gate,
         rag: data && data.rag
       })
@@ -41447,118 +41434,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     updateLivePrioritizationItems(data);
 
-  function renderLiveTokenEconomics(data) {
-    const body = $("tokenEconomicsBody");
-    const hitPill = $("tokEconHitPill");
-    const savPill = $("tokEconSavingsPill");
-    const subEl = $("tokEconSub");
-    if (!body) return;
-    const te = data && data.token_economics;
-    if (!te || !te.available || !te.totals) {
-      if (hitPill) hitPill.textContent = "Unavailable";
-      if (savPill) savPill.textContent = "—";
-      body.innerHTML = `<div class="live-empty-note">Token economics unavailable (${escapeHtml(String((te && te.error) || "no_data"))}).</div>`;
-      return;
-    }
-    const fmtTok = (n) => {
-      const v = Number(n) || 0;
-      if (v >= 1e9) return (v / 1e9).toFixed(2) + "B";
-      if (v >= 1e6) return (v / 1e6).toFixed(1) + "M";
-      if (v >= 1e3) return (v / 1e3).toFixed(1) + "K";
-      return String(Math.round(v));
-    };
-    const fmtUsd = (n) => "$" + (Number(n) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const t = te.totals;
-    const c = te.cost_by_type || {};
-    const win = te.window || {};
-    const hitTxt = t.cache_hit_pct == null ? "Unknown" : `${t.cache_hit_pct.toFixed(1)}% hit`;
-    if (hitPill) hitPill.textContent = hitTxt;
-    if (savPill) savPill.textContent = `${fmtUsd(t.cache_savings_usd)} saved`;
-    if (subEl) {
-      const span = win.since_day && win.until_day ? `${win.since_day} → ${win.until_day}` : "Live window";
-      subEl.textContent = `${span} · ${fmtTok(t.processed_tokens)} processed · ${fmtUsd(t.total_cost_usd)} raw equiv · ${t.unpriced_pct.toFixed(1)}% unpriced`;
-    }
-
-    const totalCat = Math.max(0.01, (c.input || 0) + (c.cache_read || 0) + (c.cache_write || 0) + (c.output || 0));
-    const pct = (v) => Math.max(0, ((Number(v) || 0) / totalCat) * 100).toFixed(1);
-
-    const provRows = (te.by_provider || []).map((p) => {
-      const pCls = p.provider === "claude" ? "p-claude" : p.provider === "codex" ? "p-codex" : p.provider === "gemini" ? "p-gemini" : "";
-      const hitStr = p.cache_hit_pct == null ? "" : ` · ${p.cache_hit_pct.toFixed(1)}% hit`;
-      return `<div class="tok-rank-row">
-        <div class="tok-rank-top">
-          <span class="tok-rank-name">${escapeHtml(p.label)}</span>
-          <span class="tok-rank-meta mono">${fmtTok(p.tokens)} · ${p.share_pct.toFixed(1)}% · ${fmtUsd(p.cost_usd)}${hitStr}</span>
-        </div>
-        <div class="tok-rank-track"><div class="tok-rank-fill ${pCls}" style="width:${Math.min(100, p.share_pct)}%"></div></div>
-      </div>`;
-    }).join("");
-
-    const modelRows = (te.by_model || []).map((m) => {
-      const pCls = m.provider === "claude" ? "p-claude" : m.provider === "codex" ? "p-codex" : m.provider === "gemini" ? "p-gemini" : "";
-      return `<div class="tok-rank-row">
-        <div class="tok-rank-top">
-          <span class="tok-rank-name mono">${escapeHtml(m.model)}</span>
-          <span class="tok-rank-meta mono">${fmtTok(m.tokens)} · ${m.share_pct.toFixed(1)}% · ${fmtUsd(m.cost_usd)}</span>
-        </div>
-        <div class="tok-rank-track"><div class="tok-rank-fill ${pCls}" style="width:${Math.min(100, m.share_pct)}%"></div></div>
-      </div>`;
-    }).join("");
-
-    body.innerHTML = `
-      <div class="tok-kpi-grid">
-        <div class="tok-kpi">
-          <div class="tok-kpi-label">Processed Tokens</div>
-          <div class="tok-kpi-val mono">${fmtTok(t.processed_tokens)}</div>
-          <div class="tok-kpi-sub mono">${(t.records || 0).toLocaleString()} turns</div>
-        </div>
-        <div class="tok-kpi">
-          <div class="tok-kpi-label">Cache Savings</div>
-          <div class="tok-kpi-val is-ok mono">${fmtUsd(t.cache_savings_usd)}</div>
-          <div class="tok-kpi-sub mono">${t.savings_multiplier != null ? `${t.savings_multiplier}x raw cost` : "—"}</div>
-        </div>
-        <div class="tok-kpi">
-          <div class="tok-kpi-label">Cached Input</div>
-          <div class="tok-kpi-val mono">${fmtTok(t.cached_input_tokens)}</div>
-          <div class="tok-kpi-sub mono">${t.cache_hit_pct != null ? `${t.cache_hit_pct.toFixed(1)}% of observed input` : "Unknown"}</div>
-        </div>
-        <div class="tok-kpi">
-          <div class="tok-kpi-label">Uncached &amp; Output</div>
-          <div class="tok-kpi-val mono">${fmtTok(t.uncached_input_tokens)} / ${fmtTok(t.output_tokens)}</div>
-          <div class="tok-kpi-sub mono">${fmtTok(t.cache_write_tokens)} write · ${fmtTok(t.reasoning_tokens)} reasoning</div>
-        </div>
-      </div>
-      <div class="tok-cost-box">
-        <div class="tok-cost-head">
-          <span>API-Equiv Cost Breakdown</span>
-          <span class="mono">${fmtUsd(t.total_cost_usd)}</span>
-        </div>
-        <div class="tok-cost-bar" role="img" aria-label="Cost breakdown by token type">
-          <div class="tok-cost-seg c-input" style="width:${pct(c.input)}%" title="Input ${fmtUsd(c.input)}"></div>
-          <div class="tok-cost-seg c-read" style="width:${pct(c.cache_read)}%" title="Cache read ${fmtUsd(c.cache_read)}"></div>
-          <div class="tok-cost-seg c-write" style="width:${pct(c.cache_write)}%" title="Cache write ${fmtUsd(c.cache_write)}"></div>
-          <div class="tok-cost-seg c-output" style="width:${pct(c.output)}%" title="Output ${fmtUsd(c.output)}"></div>
-        </div>
-        <div class="tok-cost-legend mono">
-          <span class="tok-cost-leg-item"><span class="tok-cost-dot" style="background:#64748b"></span>Input ${fmtUsd(c.input)}</span>
-          <span class="tok-cost-leg-item"><span class="tok-cost-dot" style="background:#38bdf8"></span>Cache read ${fmtUsd(c.cache_read)}</span>
-          <span class="tok-cost-leg-item"><span class="tok-cost-dot" style="background:#f59e0b"></span>Cache write ${fmtUsd(c.cache_write)}</span>
-          <span class="tok-cost-leg-item"><span class="tok-cost-dot" style="background:#a855f7"></span>Output ${fmtUsd(c.output)}</span>
-        </div>
-      </div>
-      <div class="tok-split-grid">
-        <div class="tok-list-card">
-          <div class="tok-list-title">By Provider</div>
-          ${provRows || '<div class="live-empty-note">No provider buckets</div>'}
-        </div>
-        <div class="tok-list-card">
-          <div class="tok-list-title">Top Models</div>
-          ${modelRows || '<div class="live-empty-note">No model buckets</div>'}
-        </div>
-      </div>
-    `;
-  }
-
     // Update all views cleanly (skip unchanged DOM subtrees unless forceRender is set)
     renderOverviewStatus(forceRender);
 
@@ -41585,12 +41460,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (forceRender || liveRenderFp.swimlanes !== swimlanesFp) {
       liveRenderFp.swimlanes = swimlanesFp;
       renderLiveSwimlanes(data);
-    }
-
-    const tokEconFp = fwSliceFingerprint(data && data.token_economics);
-    if (forceRender || liveRenderFp.tokenEconomics !== tokEconFp) {
-      liveRenderFp.tokenEconomics = tokEconFp;
-      renderLiveTokenEconomics(data);
     }
 
     renderPrioritizationPanel();
@@ -44458,6 +44327,129 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     return serverTogglesPromise;
   }
+  function initTokenEconomics() {
+    const KEY = "token_cache_economics_enabled";
+    const ENDPOINT = "/v1/token-economics";
+    const MAX_PERCENT = 100;
+    const USD = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+    const toggle = document.getElementById("tokEconEnabled");
+    const refresh = document.getElementById("tokEconRefresh");
+    const status = document.getElementById("tokEconStatus");
+    const body = document.getElementById("tokenEconomicsBody");
+    const explanation = document.getElementById("tokEconSub");
+    let pending;
+    const measured = n => Number.isFinite(n) && n >= 0;
+    const tokens = n => measured(n) && Number.isSafeInteger(n) ? n.toLocaleString() : "—";
+    const money = n => measured(n) ? USD.format(n) : "—";
+
+    function render(data) {
+      const grid = document.createElement("div");
+      grid.className = "tok-kpi-grid";
+      const hit = data.cache_hit_pct;
+      const priced = data.cost_complete !== false;
+      const metrics = [
+        ["Processed tokens", tokens(data.processed_tokens)],
+        ["Cached input", tokens(data.cached_input_tokens)],
+        ["Uncached input", tokens(data.uncached_input_tokens)],
+        ["Output", tokens(data.output_tokens)],
+        ["Cache hit rate", measured(hit) && hit <= MAX_PERCENT ? hit.toLocaleString() + "%" : "—"],
+        ["Estimated cost", priced ? money(data.total_cost_usd) : "—"],
+        ["Estimated savings", priced ? money(data.cache_savings_usd) : "—"]
+      ];
+      for (const [label, value] of metrics) {
+        const card = document.createElement("div");
+        card.className = "tok-kpi";
+        card.innerHTML = '<div class="tok-kpi-label"></div><div class="tok-kpi-val mono"></div>';
+        card.firstElementChild.textContent = label;
+        card.lastElementChild.textContent = value;
+        grid.append(card);
+      }
+      body.replaceChildren(grid);
+    }
+
+    async function load() {
+      if (!toggle.checked || pending) return;
+      const controller = new AbortController();
+      pending = controller;
+      refresh.disabled = true;
+      status.textContent = "Reading local telemetry…";
+      body.replaceChildren();
+      try {
+        const response = await fetch(ENDPOINT, {
+          cache: "no-store", credentials: "same-origin", signal: controller.signal
+        });
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        if (data?.available !== true) {
+          status.textContent = "Telemetry unavailable. Check token_economics.enabled and summary_path in the daemon configuration, then refresh.";
+          return;
+        }
+        render(data);
+        status.textContent = "";
+      } catch {
+        if (!controller.signal.aborted) status.textContent = "Cannot read daemon telemetry. Check your connection and refresh.";
+      } finally {
+        if (pending === controller) {
+          pending = null;
+          refresh.disabled = false;
+        }
+      }
+    }
+
+    function display(enabled) {
+      toggle.checked = enabled;
+      refresh.hidden = !enabled;
+      explanation.hidden = enabled;
+      status.textContent = "";
+      if (enabled) return load();
+      pending?.abort();
+      pending = null;
+      refresh.disabled = false;
+      body.replaceChildren();
+    }
+
+    function remember(enabled) {
+      try { localStorage.setItem(KEY, String(enabled)); } catch { /* Storage may be disabled. */ }
+    }
+
+    refresh.addEventListener("click", load);
+    toggle.addEventListener("change", async () => {
+      const enabled = toggle.checked;
+      toggle.disabled = true;
+      if (!enabled) {
+        remember(false);
+        display(false);
+      }
+      try {
+        const response = await fetch("/api/toggles", {
+          method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ [KEY]: enabled })
+        });
+        if (!response.ok || (await response.json()).toggles?.[KEY] !== enabled) throw new Error();
+        remember(enabled);
+        display(enabled);
+      } catch {
+        display(false);
+        remember(false);
+        status.textContent = "Off in this browser. Could not save your preference to the daemon.";
+      } finally {
+        toggle.disabled = false;
+      }
+    });
+
+    display(false);
+    // Require browser consent and reuse the dashboard's shared daemon settings read.
+    try { if (localStorage.getItem(KEY) !== "true") return; } catch { return; }
+    toggle.disabled = true;
+    serverToggles().then(settings => {
+      toggle.disabled = false;
+      if (settings?.[KEY] === true) display(true);
+      else if (!settings) status.textContent = "Could not verify daemon settings. Economics remains off.";
+      else remember(false);
+    });
+  }
+
   function toast(msg) { try { if (typeof window.showToast === "function") window.showToast(msg); } catch (_) {} }
   function setInvalid(el, bad) { if (bad) el.setAttribute("aria-invalid", "true"); else el.removeAttribute("aria-invalid"); }
   function clean(text, max) { return String(text == null ? "" : text).replace(CTRL, " ").trim().slice(0, max); }
@@ -45883,6 +45875,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function init() {
+    initTokenEconomics();
     try { initEngine(); } catch (err) { console.warn("[FW] engine limits init failed", err); }
     // Deferred: W5 moves Providers/Engine nodes during its own init, after this script.
     setTimeout(() => { try { initGrid(); } catch (err) { console.warn("[FW] grid reorder init failed", err); } }, 0);
@@ -46478,147 +46471,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     refresh();
   }
 
-  /* ═════════ 3. TOKEN & CACHE ECONOMICS HISTOGRAM ═════════ */
-  const RANGES = [["24h", "24hr"], ["3d", "3d"], ["7d", "7d"], ["30d", "30d"], ["all_time", "All Time"]];
-  let histData = null;        // token_economics.histogram (live) or demo buckets
-  let histReported = false;   // false until a snapshot has been seen
-  let histRange = store.get(KEYS.histRange, "7d");
-  if (!RANGES.some((r) => r[0] === histRange)) histRange = "7d";
-
-  function fmtTok(n) {
-    if (typeof n !== "number" || !isFinite(n)) return "—";
-    const a = Math.abs(n);
-    if (a >= 1e9) return (n / 1e9).toFixed(2) + "B";
-    if (a >= 1e6) return (n / 1e6).toFixed(1) + "M";
-    if (a >= 1e3) return (n / 1e3).toFixed(1) + "K";
-    return String(Math.round(n));
-  }
-  function fmtUsd(n) { return typeof n === "number" && isFinite(n) ? "$" + n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "—"; }
-
-  function demoHistogram() {
-    let seed = 20261207;
-    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
-    const today = new Date(); today.setHours(0, 0, 0, 0);
-    const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    function bucket(label, total) {
-      const hit = 0.86 + rand() * 0.1;
-      const output = Math.round(total * (0.015 + rand() * 0.01));
-      const input = total - output;
-      const cached = Math.round(input * hit);
-      const uncached = input - cached;
-      const cost = (cached * 0.3 + uncached * 3 + output * 15) / 1e6;
-      return { label, cached_tokens: cached, uncached_tokens: uncached, output_tokens: output, total_tokens: total, cost_usd: cost, cache_savings_usd: cached * 2.7 / 1e6 };
-    }
-    const days = [];
-    for (let i = 59; i >= 0; i--) {
-      const d = new Date(today.getTime() - i * 86400000);
-      const weekend = d.getDay() === 0 || d.getDay() === 6;
-      days.push(bucket(MONTHS[d.getMonth()] + " " + d.getDate(), Math.round((weekend ? 55e6 : 120e6) + rand() * 95e6)));
-    }
-    const hours = [];
-    const nowH = new Date().getHours();
-    for (let i = 23; i >= 0; i--) {
-      const h = (nowH - i + 24) % 24;
-      const busy = h >= 9 && h <= 23 ? 1 : 0.25;
-      hours.push(bucket(String(h).padStart(2, "0") + ":00", Math.round((1.2e6 + rand() * 7.5e6) * busy)));
-    }
-    function pack(range, unit, buckets) {
-      const sum = (k) => buckets.reduce((s, b) => s + b[k], 0);
-      const cached = sum("cached_tokens");
-      const input = cached + sum("uncached_tokens");
-      return { range, bucket_unit: unit, buckets, summary: { total_tokens: sum("total_tokens"), cached_tokens: cached, cache_hit_pct: Math.round(cached / input * 1000) / 10, total_cost_usd: sum("cost_usd"), cache_savings_usd: sum("cache_savings_usd") } };
-    }
-    return {
-      "24h": pack("24h", "hour", hours),
-      "3d": pack("3d", "day", days.slice(-3)),
-      "7d": pack("7d", "day", days.slice(-7)),
-      "30d": pack("30d", "day", days.slice(-30)),
-      "all_time": pack("all_time", "day", days)
-    };
-  }
-
-  function renderHist() {
-    if (window.fwUxW3 && typeof window.fwUxW3.renderTok === "function") { window.fwUxW3.renderTok(); return; }
-    const chart = $("fwxHistChart");
-    const sum = $("fwxHistSummary");
-    const axis = $("fwxHistAxis");
-    if (!chart) return;
-    document.querySelectorAll("[data-fwx-range]").forEach((b) => {
-      const on = b.dataset.fwxRange === histRange;
-      b.classList.toggle("is-active", on);
-      b.setAttribute("aria-checked", String(on));
-    });
-    const entry = histData && histData[histRange];
-    const buckets = entry && Array.isArray(entry.buckets) ? entry.buckets.filter((b) => b && typeof b === "object") : [];
-    if (!buckets.length) {
-      // Fail closed: no buckets means no bars. Never render fabricated zeros.
-      chart.className = "fwx-hist-empty";
-      chart.removeAttribute("role");
-      chart.textContent = histReported || histData ? "No hourly bucket data in cache" : "Loading token buckets…";
-      sum.textContent = "";
-      axis.innerHTML = "";
-      return;
-    }
-    chart.className = "fwx-hist-chart";
-    const num = (v) => (typeof v === "number" && isFinite(v) && v >= 0 ? v : 0);
-    const rows = buckets.map((b) => {
-      const cached = num(b.cached_tokens);
-      const rest = num(b.uncached_tokens) + num(b.output_tokens);
-      return { label: String(b.label || ""), cached, rest, total: cached + rest, raw: b };
-    });
-    const max = Math.max.apply(null, rows.map((r) => r.total)) || 1;
-    chart.setAttribute("role", "img");
-    const s = entry.summary || {};
-    chart.setAttribute("aria-label", "Token volume, " + rows.length + " " + (entry.bucket_unit || "day") + " buckets, cached input versus uncached and output tokens");
-    chart.innerHTML = '<span class="fwx-hist-ymax">' + esc(fmtTok(max)) + "</span>" + rows.map((r) => {
-      const tip = r.label + " · total " + fmtTok(r.total) + " · cached " + fmtTok(r.cached) + " · uncached+output " + fmtTok(r.rest) + (typeof r.raw.cost_usd === "number" ? " · " + fmtUsd(r.raw.cost_usd) : "");
-      return '<div class="fwx-hist-bar" title="' + esc(tip) + '">' +
-        '<div class="fwx-hist-seg is-uncached" style="height:' + (r.rest / max * 100).toFixed(2) + '%"></div>' +
-        '<div class="fwx-hist-seg is-cached" style="height:' + (r.cached / max * 100).toFixed(2) + '%"></div></div>';
-    }).join("");
-    const mid = rows[Math.floor((rows.length - 1) / 2)];
-    axis.innerHTML = "<span>" + esc(rows[0].label) + "</span>" + (rows.length > 2 ? "<span>" + esc(mid.label) + "</span>" : "") + (rows.length > 1 ? "<span>" + esc(rows[rows.length - 1].label) + "</span>" : "");
-    sum.textContent = fmtTok(s.total_tokens) + " tokens · " + (typeof s.cache_hit_pct === "number" ? s.cache_hit_pct + "% cache hit" : "hit —") +
-      " · cost " + fmtUsd(s.total_cost_usd) + " · saved " + fmtUsd(s.cache_savings_usd) + " · " + rows.length + " " + (entry.bucket_unit || "day") + (rows.length === 1 ? "" : "s");
-  }
-
-  function initHistogram() {
-    const details = $("tokenEconomicsDetails");
-    if (!details || $("fwxHist")) return;
-    const box = document.createElement("div");
-    box.className = "fwx-hist";
-    box.id = "fwxHist";
-    box.innerHTML = '<div class="fwx-hist-head"><span class="fwx-hist-title">Token volume</span>' +
-      '<div class="segmented fwx-hist-pills" role="radiogroup" aria-label="Histogram range">' +
-      RANGES.map((r) => '<button class="seg-btn" type="button" role="radio" data-fwx-range="' + r[0] + '">' + r[1] + "</button>").join("") + "</div></div>" +
-      '<div class="fwx-hist-legend"><span><i style="background:#10b981"></i>Cached input</span><span><i style="background:#38bdf8"></i>Uncached input + output</span></div>' +
-      '<div class="fwx-hist-summary" id="fwxHistSummary"></div><div id="fwxHistChart"></div><div class="fwx-hist-axis" id="fwxHistAxis"></div>';
-    details.appendChild(box);
-    box.addEventListener("click", (ev) => {
-      const b = ev.target.closest("[data-fwx-range]");
-      if (!b) return;
-      histRange = b.dataset.fwxRange;
-      store.set(KEYS.histRange, histRange);
-      renderHist();
-    });
-    if (FWX_DEMO) { histData = demoHistogram(); histReported = true; }
-    renderHist();
-  }
-
-  function onLive(data) {
-    if (FWX_DEMO || !data || typeof data !== "object") return;
-    const te = data.token_economics;
-    histReported = true;
-    histData = te && te.histogram && typeof te.histogram === "object" ? te.histogram : null;
-    renderHist();
-  }
-
   function init() {
     try { initProviders(); } catch (err) { console.warn("[FW] providers UX init failed", err); }
     try { initEngine(); } catch (err) { console.warn("[FW] engine apply bar init failed", err); }
-    try { initHistogram(); } catch (err) { console.warn("[FW] token histogram init failed", err); }
   }
-  window.fwUx5 = { onLive, postToggles, queueToggles, checkEnvName, renderHist, ranges: RANGES.map((r) => r[0]) };
+  window.fwUx5 = { postToggles, queueToggles, checkEnvName };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
 })();
 </script>
@@ -46683,17 +46540,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   @media (prefers-reduced-motion: reduce) { .fwx-rag-pipe.is-live li { animation: none; } .fwx-gl, .fwx-gn { transition: none; } }
   @media (max-width: 560px) { .fwx-rag-pipe li + li::before { content: "↓"; } .fwx-rag-pipe { flex-direction: column; align-items: stretch; } }
 
-  /* Token Economics controls */
-  #tokenEconomicsDetails:has(#fwxTokPanel) > #tokenEconomicsBody { display: none !important; }
-  .fwx-tok { margin-top: 10px; display: grid; gap: 10px; }
-  .fwx-tok-ctl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .fwx-tok-seg .seg-btn { padding: 5px 10px; }
-  .fwx-tok-note { font-size: 11.5px; color: var(--ink-2); font-family: var(--font-mono, ui-monospace, monospace); min-height: 1em; }
-  .fwx-tok .tok-kpi-grid { margin: 0; }
-  @media (min-width: 900px) { .fwx-tok .fwx-tok-kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
-  .fwx-tok .tok-kpi-val { overflow-wrap: anywhere; }
-  .fwx-tok .tok-rank-row.fwx-dim { opacity: .4; }
-  .fwx-tok .fwx-hist { margin-top: 0; }
+  #tokenEconomicsDetails [hidden] { display: none !important; }
+  #tokenEconomicsBody .tok-kpi-val { overflow-wrap: anywhere; }
 </style>
 <script id="fwUxW3Script">
 (() => {
@@ -47403,186 +47251,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       stages.map((s, i) => '<li><span class="fwx-rag-step">' + (i + 1) + "</span>" + esc(s) + "</li>").join("") + "</ol>";
   }
 
-  /* ═════════ Token Economics: range × provider × histogram mode ═════════ */
-  function initTok() {
-    const details = $("tokenEconomicsDetails");
-    if (!details || $("fwxTokPanel")) return;
-    const panel = document.createElement("div");
-    panel.className = "fwx-tok";
-    panel.id = "fwxTokPanel";
-    const seg = (label, attr, list) => '<div class="segmented fwx-tok-seg" role="radiogroup" aria-label="' + label + '">' +
-      list.map((r) => '<button class="seg-btn" type="button" role="radio" ' + attr + '="' + r[0] + '">' + esc(r[1]) + "</button>").join("") + "</div>";
-    panel.innerHTML = '<div class="fwx-tok-ctl">' +
-      seg("Token range", "data-fwx-tok-range", RANGES) + seg("Provider", "data-fwx-tok-prov", PROVS) +
-      seg("Histogram mode", "data-fwx-tok-mode", [["cache", "Cache Split"], ["provider", "By Provider"]]) + "</div>" +
-      '<div class="fwx-tok-note" id="fwxTokNote" role="status" aria-live="polite"></div>' +
-      '<div class="tok-kpi-grid fwx-tok-kpis" id="fwxTokKpis"></div>' +
-      '<div class="tok-list-card fwx-tok-byprov"><div class="tok-list-title">By Provider</div><div id="fwxTokByProv"></div></div>';
-    const summary = details.querySelector("summary");
-    if (summary && summary.nextSibling) details.insertBefore(panel, summary.nextSibling); else details.appendChild(panel);
-    const hist = $("fwxHist");
-    if (hist) {
-      panel.appendChild(hist);
-      const oldPills = hist.querySelector(".fwx-hist-pills");
-      if (oldPills) oldPills.remove();
-    }
-    panel.addEventListener("click", (ev) => {
-      const b = ev.target.closest("[data-fwx-tok-range], [data-fwx-tok-prov], [data-fwx-tok-mode]");
-      if (!b) return;
-      if (b.dataset.fwxTokRange) { state.range = b.dataset.fwxTokRange; store.set(CFG.rangeKey, state.range); }
-      if (b.dataset.fwxTokProv) { state.prov = b.dataset.fwxTokProv; store.set(CFG.provKey, state.prov); }
-      if (b.dataset.fwxTokMode) { state.histMode = b.dataset.fwxTokMode; store.set(CFG.histModeKey, state.histMode); }
-      renderTok();
-    });
-    renderTok();
-  }
-  function tokView() {
-    const d = state.data;
-    const te = d && d.token_economics;
-    const prov = state.prov;
-    const v = { processed: null, cached: null, rest: null, savings: null, top: null, hit: null, byProv: [], hist: null, histOld: null, note: "", source: "none" };
-    if (!te) { v.note = state.data ? "Token economics unavailable" : "Loading token economics…"; return v; }
-    const br = rangeEntry(d, state.range);
-    if (br) {
-      v.source = "range";
-      const bp = br.by_provider && typeof br.by_provider === "object" ? br.by_provider : {};
-      if (prov === "all") {
-        v.processed = num(br.processed_tokens); v.cached = num(br.cached_input); v.rest = num(br.uncached_and_output);
-        v.savings = num(br.cache_savings_usd != null ? br.cache_savings_usd : br.cache_savings); v.top = br.top_model || null; v.hit = num(br.cache_hit_pct);
-      } else if (bp[prov]) {
-        const p = bp[prov];
-        v.processed = num(p.processed_tokens); v.cached = num(p.cached_input); v.rest = num(p.uncached_and_output);
-        v.savings = num(p.cache_savings_usd != null ? p.cache_savings_usd : p.cache_savings); v.top = p.top_model || null;
-      } else {
-        v.note = "No " + (PROVS.find((p) => p[0] === prov) || [0, prov])[1] + " usage reported in this range";
-      }
-      if (v.hit == null && v.cached != null && v.processed) v.hit = v.cached / v.processed * 100;
-      v.byProv = Object.keys(bp).map((k) => ({ provider: k, tokens: num(bp[k].processed_tokens) })).filter((r) => r.tokens != null).sort((a, b) => b.tokens - a.tokens);
-      v.hist = Array.isArray(br.histogram) ? br.histogram : [];
-      const w = br.window || {};
-      if (!v.note) v.note = (w.since_day ? w.since_day + (w.until_day && w.until_day !== w.since_day ? " → " + w.until_day : "") : "") + (w.approximate ? " · calendar-day approx." : "") + (te.demo ? " · sanitized demo data" : "");
-    } else {
-      // Range bucket missing: fall back to the existing all-time aggregates, clearly labelled.
-      v.source = "aggregate";
-      const t = te.totals || {};
-      const list = Array.isArray(te.by_provider) ? te.by_provider : [];
-      const models = Array.isArray(te.by_model) ? te.by_model : [];
-      if (prov === "all") {
-        v.processed = num(t.processed_tokens); v.cached = num(t.cached_input_tokens);
-        v.rest = v.processed != null && v.cached != null ? v.processed - v.cached : null;
-        v.savings = num(t.cache_savings_usd); v.hit = num(t.cache_hit_pct);
-        v.top = models[0] ? models[0].model : null;
-      } else {
-        const p = list.find((x) => x && x.provider === prov);
-        v.processed = p ? num(p.tokens) : null;
-        v.hit = p ? num(p.cache_hit_pct) : null;
-        const m = models.find((x) => x && x.provider === prov);
-        v.top = m ? m.model : null;
-      }
-      v.byProv = list.map((p) => ({ provider: p.provider, tokens: num(p.tokens) })).filter((r) => r.tokens != null);
-      const old = te.histogram && te.histogram[state.range];
-      v.histOld = old && Array.isArray(old.buckets) ? old.buckets : null;
-      v.note = "Range data unavailable for " + (RANGES.find((r) => r[0] === state.range) || [0, state.range])[1] + " · showing all-time aggregates";
-    }
-    return v;
-  }
-  function renderTok() {
-    document.querySelectorAll("[data-fwx-tok-range]").forEach((b) => { const on = b.dataset.fwxTokRange === state.range; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
-    document.querySelectorAll("[data-fwx-tok-prov]").forEach((b) => { const on = b.dataset.fwxTokProv === state.prov; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
-    document.querySelectorAll("[data-fwx-tok-mode]").forEach((b) => { const on = b.dataset.fwxTokMode === state.histMode; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
-    const v = tokView();
-    const kpis = $("fwxTokKpis");
-    if (kpis) {
-      const kpi = (label, val, sub, key) => '<div class="tok-kpi" data-kpi="' + key + '"><div class="tok-kpi-label">' + esc(label) + '</div><div class="tok-kpi-val">' + esc(val) + '</div><div class="tok-kpi-sub">' + esc(sub) + "</div></div>";
-      const share = (x) => (x != null && v.processed ? fmtPct(x / v.processed * 100) + " of processed" : "—");
-      kpis.innerHTML =
-        kpi("Processed Tokens", fmtTok(v.processed), v.hit == null ? "cache hit —" : fmtPct(v.hit) + " cache hit", "processed") +
-        kpi("Cache Savings", fmtUsd(v.savings), "vs. uncached input pricing", "savings") +
-        kpi("Cached Input", fmtTok(v.cached), share(v.cached), "cached") +
-        kpi("Uncached & Output", fmtTok(v.rest), share(v.rest), "rest") +
-        kpi("Top Model", v.top || "—", state.prov === "all" ? "All providers" : (PROVS.find((p) => p[0] === state.prov) || [0, ""])[1], "top");
-    }
-    const bp = $("fwxTokByProv");
-    if (bp) {
-      const total = v.byProv.reduce((s, r) => s + r.tokens, 0);
-      bp.innerHTML = v.byProv.length ? v.byProv.map((r) => {
-        const pct = total ? r.tokens / total * 100 : 0;
-        const dim = state.prov !== "all" && state.prov !== r.provider;
-        return '<div class="tok-rank-row' + (dim ? " fwx-dim" : "") + '" data-prov="' + esc(r.provider) + '"><div class="tok-rank-top"><span class="tok-rank-name">' + esc((PROVS.find((p) => p[0] === r.provider) || [0, r.provider])[1]) +
-          '</span><span class="tok-rank-meta">' + esc(fmtTok(r.tokens) + " · " + fmtPct(pct)) + '</span></div><div class="tok-rank-track"><div class="tok-rank-fill" style="width:' + pct.toFixed(1) + "%;background:" + (PROV_COLOR[r.provider] || "#94a3b8") + '"></div></div></div>';
-      }).join("") : '<div class="fwx-chart-empty">No provider breakdown reported</div>';
-    }
-    const note = $("fwxTokNote");
-    if (note) note.textContent = v.note;
-    renderHistogram(v);
-    updatePills(v);
-  }
-  function renderHistogram(v) {
-    const chart = $("fwxHistChart"), sum = $("fwxHistSummary"), axis = $("fwxHistAxis");
-    if (!chart) return;
-    const legend = document.querySelector("#fwxHist .fwx-hist-legend");
-    const provKeys = PROVS.slice(1).map((p) => p[0]).filter((k) => state.prov === "all" || k === state.prov);
-    let rows = [];
-    let canByProv = true;
-    if (v.hist) {
-      rows = v.hist.filter((b) => b && typeof b === "object").map((b) => {
-        const bp = b.by_provider && typeof b.by_provider === "object" ? b.by_provider : {};
-        let cached, rest;
-        if (state.prov === "all") { cached = num(b.cached_input); rest = num(b.uncached_and_output); }
-        else { const p = bp[state.prov]; cached = p ? num(p.cached_input) : null; rest = p ? num(p.uncached_and_output) : null; }
-        const parts = provKeys.map((k) => ({ k, v: bp[k] ? num(bp[k].total != null ? bp[k].total : (bp[k].cached_input || 0) + (bp[k].uncached_and_output || 0)) : null }));
-        return { label: String(b.label || b.start || ""), cached, rest, parts };
-      });
-    } else if (v.histOld) {
-      canByProv = false;
-      rows = state.prov === "all" ? v.histOld.filter((b) => b && typeof b === "object").map((b) => ({ label: String(b.label || ""), cached: num(b.cached_tokens), rest: num(b.uncached_tokens) == null && num(b.output_tokens) == null ? null : (b.uncached_tokens || 0) + (b.output_tokens || 0), parts: [] })) : [];
-    }
-    const mode = state.histMode === "provider" && canByProv ? "provider" : "cache";
-    rows = rows.filter((r) => (mode === "cache" ? r.cached != null || r.rest != null : r.parts.some((p) => p.v != null)));
-    if (legend) {
-      legend.innerHTML = mode === "cache"
-        ? '<span><i style="background:' + HIST_CACHED + '"></i>Cached input</span><span><i style="background:' + HIST_REST + '"></i>Uncached input + output</span>'
-        : provKeys.map((k) => '<span><i style="background:' + PROV_COLOR[k] + '"></i>' + esc((PROVS.find((p) => p[0] === k) || [0, k])[1]) + "</span>").join("");
-    }
-    if (!rows.length) {
-      chart.className = "fwx-hist-empty";
-      chart.removeAttribute("role");
-      chart.textContent = !state.data ? "Loading token buckets…" : state.histMode === "provider" && !canByProv ? "Per-provider buckets unavailable for this range" : "No bucket data for this range and provider";
-      if (sum) sum.textContent = "";
-      if (axis) axis.innerHTML = "";
-      return;
-    }
-    chart.className = "fwx-hist-chart";
-    chart.dataset.mode = mode;
-    const totals = rows.map((r) => (mode === "cache" ? (r.cached || 0) + (r.rest || 0) : r.parts.reduce((s, p) => s + (p.v || 0), 0)));
-    const max = Math.max(...totals) || 1;
-    chart.setAttribute("role", "img");
-    chart.setAttribute("aria-label", "Token volume, " + rows.length + " buckets, " + (mode === "cache" ? "cached versus uncached and output" : "stacked by provider"));
-    chart.innerHTML = '<span class="fwx-hist-ymax">' + esc(fmtTok(max)) + "</span>" + rows.map((r, i) => {
-      let segs, tip;
-      if (mode === "cache") {
-        segs = '<div class="fwx-hist-seg is-uncached" style="height:' + ((r.rest || 0) / max * 100).toFixed(2) + '%"></div><div class="fwx-hist-seg is-cached" style="height:' + ((r.cached || 0) / max * 100).toFixed(2) + '%"></div>';
-        tip = r.label + " · total " + fmtTok(totals[i]) + " · cached " + fmtTok(r.cached) + " · uncached+output " + fmtTok(r.rest);
-      } else {
-        segs = r.parts.slice().reverse().map((p) => '<div class="fwx-hist-seg" style="background:' + PROV_COLOR[p.k] + ";height:" + ((p.v || 0) / max * 100).toFixed(2) + '%"></div>').join("");
-        tip = r.label + " · " + r.parts.map((p) => p.k + " " + fmtTok(p.v)).join(" · ");
-      }
-      return '<div class="fwx-hist-bar" title="' + esc(tip) + '">' + segs + "</div>";
-    }).join("");
-    const mid = rows[Math.floor((rows.length - 1) / 2)];
-    if (axis) axis.innerHTML = "<span>" + esc(rows[0].label) + "</span>" + (rows.length > 2 ? "<span>" + esc(mid.label) + "</span>" : "") + (rows.length > 1 ? "<span>" + esc(rows[rows.length - 1].label) + "</span>" : "");
-    if (sum) sum.textContent = fmtTok(totals.reduce((s, x) => s + x, 0)) + " tokens · " + (RANGES.find((r) => r[0] === state.range) || [0, state.range])[1] + " · " +
-      (state.prov === "all" ? "all providers" : state.prov) + " · " + rows.length + " bucket" + (rows.length === 1 ? "" : "s") + (mode === "provider" ? " · by provider" : " · cache split");
-  }
-  function updatePills(v) {
-    const hitPill = $("tokEconHitPill"), savPill = $("tokEconSavingsPill"), sub = $("tokEconSub");
-    if (!state.data || !state.data.token_economics) return;
-    const rl = (RANGES.find((r) => r[0] === state.range) || [0, state.range])[1];
-    if (hitPill) hitPill.textContent = v.hit == null ? "hit —" : fmtPct(v.hit) + " hit";
-    if (savPill) savPill.textContent = v.savings == null ? "—" : fmtUsd(v.savings) + " saved";
-    if (sub) sub.textContent = (v.source === "aggregate" ? "All-time aggregate" : rl) + " · " + (state.prov === "all" ? "All providers" : (PROVS.find((p) => p[0] === state.prov) || [0, state.prov])[1]) + " · " + fmtTok(v.processed) + " processed";
-  }
-
   /* ═════════ Live hook ═════════ */
   function onLive(raw) {
     if (!raw || typeof raw !== "object") return;
@@ -47592,7 +47260,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     state.samples.push({ t: Date.now(), concurrency: m.concurrency, throughput: m.throughput, cacheHit: m.cacheHit });
     if (state.samples.length > CFG.sampleMax) state.samples.splice(0, state.samples.length - CFG.sampleMax);
     // Legacy renderers run after this hook inside hydrate; re-assert our views afterwards.
-    setTimeout(() => { renderTok(); renderViz(); kick(); fw5Notify("live", d); }, 0);
+    setTimeout(() => { renderViz(); kick(); fw5Notify("live", d); }, 0);
   }
   function hook() {
     const ux5 = window.fwUx5;
@@ -47605,17 +47273,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function init() {
     try { hook(); } catch (err) { console.warn("[FW] W3 live hook failed", err); }
     try { initViz(); } catch (err) { console.warn("[FW] visualizer init failed", err); }
-    try { initTok(); } catch (err) { console.warn("[FW] token controls init failed", err); }
   }
   window.fwUxW3 = {
-    renderTok, setViz, spotlight, onLive,
+    setViz, spotlight, onLive,
     buildGraphModel, KIND_COLOR, KIND_LABEL,
     renderChartsInto: (box) => renderCharts(box),
     data: () => state.data,
     metrics: () => (state.data ? metrics(state.data) : null),
     state: () => ({ viz: state.viz, range: state.range, prov: state.prov, histMode: state.histMode, samples: state.samples.length, hasData: !!state.data }),
     graph: () => ({ nodes: [...graph.nodes.values()].map((n) => ({ id: n.id, kind: n.kind })), links: graph.links.map((l) => l.slice()), hot: graph.hot }),
-    tokView, config: CFG
+    config: CFG
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
 })();
