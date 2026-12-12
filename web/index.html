@@ -93627,6 +93627,93 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   -webkit-backdrop-filter: var(--u-surface-blur) !important;
 }
 
+/* Important layers win in declaration order. Keep popup contrast independent
+   of the card opacity applied by ultra-clear, including inside glass drawers. */
+@layer menu-surfaces {
+  :root {
+    --menu-paper: #20232b;
+    --menu-text: #f5f7fb;
+    --menu-ring: #93c5fd;
+    --menu-selected: #28476d;
+    --menu-fill: var(--menu-paper);
+    --menu-field: var(--menu-paper);
+    --menu-blur: none;
+    --menu-shadow: 0 12px 32px rgb(0 0 0 / 32%);
+  }
+  :root[data-theme="light"] {
+    --menu-paper: #ffffff;
+    --menu-text: #172033;
+    --menu-ring: #185abc;
+    --menu-selected: #daeaff;
+    --menu-shadow: 0 12px 32px rgb(15 23 42 / 16%);
+  }
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) {
+    --menu-fill: color-mix(in srgb, var(--menu-paper) 94%, transparent);
+    --menu-field: color-mix(in srgb, var(--menu-paper) 76%, transparent);
+    --menu-blur: var(--u-surface-blur, blur(18px));
+  }
+  select {
+    color-scheme: dark !important;
+    color: var(--menu-text) !important;
+    background-color: var(--menu-field) !important;
+    border: 1px solid color-mix(in srgb, var(--menu-text) 26%, transparent) !important;
+    border-radius: 8px !important;
+    padding: 6px 8px;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  :root[data-theme="light"] select { color-scheme: light !important; }
+  /* Background shorthands in glass themes erase the old SVG arrow. */
+  select.tool-select {
+    -webkit-appearance: auto !important;
+    appearance: auto !important;
+    background-image: none !important;
+    padding-inline-end: 4px !important;
+  }
+  :is(.mode-menu-item-sub, .mode-menu-head, .fw-mode-picker-opt-desc, .fw-menu-hint) {
+    color: color-mix(in srgb, var(--menu-text) 85%, var(--menu-paper)) !important;
+  }
+  .fw-proj-prio.is-high { border-color: #d97706 !important; }
+  .fw-proj-prio.is-urgent { border-color: var(--menu-ring) !important; box-shadow: inset 3px 0 var(--menu-ring); }
+  select:hover:not(:disabled) { border-color: var(--menu-ring) !important; }
+  /* OS-hosted lists cannot sample the page backdrop. */
+  select :is(option, optgroup) {
+    background: var(--menu-paper) !important;
+    color: var(--menu-text) !important;
+  }
+  select option:is(:checked, :hover) {
+    background: var(--menu-selected) !important;
+  }
+  :is(.fw-menu, .fws-menu, .mobile-menu, .mode-menu, .mode-switcher-menu,
+      .delegate-menu, .composer-target-menu, .new-advanced-menu, .fw4-dd-panel,
+      .fw-tip-popover, .fw-attach-popover, .dropdown, #orchToolsMenu, #composerToolsMenu,
+      [role=menu]:not(.fw-mode-picker-list), [role=listbox]:not(.fw-cmd-list),
+      .fw-ms-panel, .fw-mode-picker-sheet, .fw-thread-actions-sheet, .orch-delegate-sheet, .fw-cmd-modal) {
+    background: var(--menu-fill) !important;
+    color: var(--menu-text) !important;
+    border: 1px solid color-mix(in srgb, var(--menu-text) 20%, transparent) !important;
+    box-shadow: var(--menu-shadow) !important;
+    backdrop-filter: var(--menu-blur) !important;
+    -webkit-backdrop-filter: var(--menu-blur) !important;
+    border-radius: 12px;
+    padding: 6px;
+  }
+  :is(.fw4-dd, .fw4-card, .fw-routing-rule-card):has(.fw4-dd-panel:not([hidden])) {
+    position: relative;
+    overflow: visible !important;
+    z-index: 51;
+  }
+  :is(.fw-menu-item, .mode-menu-item, .fw-mode-picker-opt, .fw-attach-opt,
+      .fw-ms-row, .delegation-mode-btn, [role^=menuitem], [role=option], #composerToolsMenu button, #orchToolsMenu button) {
+    &:is(:hover, :focus-visible, .is-active, .is-selected, [aria-checked=true], [aria-selected=true], [aria-pressed=true]) {
+      background: var(--menu-selected) !important;
+      color: var(--menu-text) !important;
+    }
+    &:focus-visible { outline: 2px solid var(--menu-ring) !important; outline-offset: -2px; }
+  }
+  select:focus-visible { outline: 2px solid var(--menu-ring) !important; outline-offset: 2px; }
+}
+
 /* Important declarations in a named layer take precedence over the older
    unlayered theme and layout overrides, including ID-specific drawer fills.
    Keep the scrims outside the glass so live backgrounds remain visible. */
