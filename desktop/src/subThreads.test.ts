@@ -1,0 +1,79 @@
+﻿// @vitest-environment jsdom
+import { expect, it } from "vitest";
+
+const fsMod = "node:fs";
+const fs = await import(/* @vite-ignore */ fsMod);
+const html = fs.readFileSync("../web/index.html", "utf8");
+function between(start: string, end: string) {
+  const from = html.indexOf(start);
+  const to = html.indexOf(end, from);
+  if (from < 0 || to < 0) throw new Error("Missing console source: " + start);
+  return html.slice(from, to);
+}
+
+type Row = { id: string; state?: string; status?: string; updated_at?: string };
+function mount(rows: Row[], docked: boolean, delegates: Row[] = []) {
+  const stream = document.createElement("main");
+  document.body.replaceChildren(stream);
+  const host = { __fwOrchSubagents: { subs: rows }, __fwRefreshSubsConsole() {} };
+  const script = between("function classifySubStatus(item)", "</script>")
+    + between("function collectSubagentEntries()", "function findSubagentById")
+    + between("function renderSubsConsoleStream(", "const localThreadsCache");
+  new Function("window", "allDelegates", "isDockedOrch", "streamEl", "orchStream",
+    'const activeThreadId = "subs-console", delegatesLoadedOnce = false;\n' + script
+  )(host, delegates, docked, docked ? null : stream, docked ? stream : null);
+  host.__fwRefreshSubsConsole();
+  return { stream, refresh: host.__fwRefreshSubsConsole,
+    toggle: () => stream.querySelector("button")! };
+}
+
+it.each([1440, 375])("renders live groups and remembers the toggle at %i px", width => {
+  localStorage.clear();
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  const rows: Row[] = Array.from({ length: 61 }, (_, i) => ({ id: String(i), state: "completed" }));
+  const active = ["running", "working", "starting", "active"];
+  const queued = ["queued", "pending", "todo", "waiting"];
+  rows.push(...active.map(state => ({ id: state, state })), ...queued.map(status => ({ id: status, status })),
+    { id: "bad", state: "failed" }, { id: "missing" });
+  const docked = width > 600;
+  const view = mount(rows, docked);
+  const badges = (group: string) => [...view.stream.querySelectorAll('[data-subs-group="' + group + '"] .fw-subs-card .tag')].map(el => el.textContent);
+  expect(badges("in_progress")).toEqual(active);
+  expect(badges("waiting")).toEqual(queued);
+  expect(badges("done")).toHaveLength(62);
+  expect(view.stream.querySelector(".tag.danger")?.textContent).toBe("failed");
+  expect(badges("unknown")).toEqual(["unknown"]);
+  expect(view.toggle().textContent).toContain("4 in progress · 4 to do");
+  view.toggle().click();
+  rows[61].state = "completed";
+  view.refresh();
+  expect(view.toggle().textContent).toContain("3 in progress · 4 to do");
+  expect(view.toggle().getAttribute("aria-expanded")).toBe("false");
+  expect(view.toggle().nextElementSibling?.hasAttribute("hidden")).toBe(true);
+  const reload = mount(rows, docked);
+  expect(reload.toggle().getAttribute("aria-expanded")).toBe("false");
+  reload.toggle().click();
+  expect(mount(rows, docked).toggle().getAttribute("aria-expanded")).toBe("true");
+});
+
+it("uses the newer state for a duplicate and distinguishes unavailable counts", () => {
+  expect(mount([], false).stream.textContent).toContain("unavailable");
+  const { toggle } = mount([{ id: "a", status: "completed", updated_at: "2026-01-01" }], true,
+    [{ id: "a", state: "starting", updated_at: "2026-01-02" }]);
+  expect(toggle().textContent).toContain("1 in progress · 0 to do · 1 total");
+});
+
+it("shows model and status for children beyond the old 12-row cutoff", () => {
+  localStorage.clear();
+  const stream = document.createElement("div");
+  const children = Array.from({ length: 14 }, (_, i) => ({
+    thread_id: String(i), model: "example", state: i < 12 ? "completed" : i === 12 ? "starting" : "todo",
+  }));
+  const script = between("function classifySubStatus(item)", "</script>")
+    + between("const kids = Array.isArray(th.children)", "stream.scrollTop = stream.scrollHeight");
+  new Function("stream", "th", script)(stream, { children });
+  expect(stream.querySelector("button")?.textContent).toContain("1 in progress · 1 to do");
+  const badges = stream.querySelectorAll(".tag");
+  expect(badges).toHaveLength(14);
+  expect(badges[13].textContent).toBe("example · todo");
+});
