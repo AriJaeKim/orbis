@@ -20,6 +20,7 @@ final class MessageBubbles {
     static final String EXTRA_THREAD_ID = "com.fleetwatch.app.THREAD_ID";
     private static final int HEIGHT_DP = 600;
     private static final int NOTIFICATION_ID = 2;
+    private static final int BUBBLE_REQUEST_CODE_SALT = 0x5A5A5A5A;
     private static final BubbleMessage.History history = new BubbleMessage.History();
 
     private MessageBubbles() {}
@@ -87,9 +88,10 @@ final class MessageBubbles {
                 return false;
             }
             int requestCode = id.hashCode();
+            int bubbleRequestCode = requestCode ^ BUBBLE_REQUEST_CODE_SALT;
             PendingIntent content = PendingIntent.getActivity(activity, requestCode, target,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            PendingIntent bubbleIntent = PendingIntent.getActivity(activity, requestCode, target,
+            PendingIntent bubbleIntent = PendingIntent.getActivity(activity, bubbleRequestCode, target,
                     PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             Notification.MessagingStyle style = new Notification.MessagingStyle(new Person.Builder()
                     .setName("You").build()).setConversationTitle(message.title).setGroupConversation(false);

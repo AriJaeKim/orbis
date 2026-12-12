@@ -24,6 +24,7 @@ final class PageBubbles {
     private static final String SHORTCUT_PREFIX = "fleet_watch_page_";
     private static final int HEIGHT_DP = 600;
     private static final int NOTIFICATION_ID = 1;
+    private static final int BUBBLE_REQUEST_CODE_SALT = 0x5A5A5A5A;
 
     private PageBubbles() {}
 
@@ -96,9 +97,10 @@ final class PageBubbles {
             shortcuts.pushDynamicShortcut(shortcut);
 
             int requestCode = id.hashCode();
+            int bubbleRequestCode = requestCode ^ BUBBLE_REQUEST_CODE_SALT;
             PendingIntent content = PendingIntent.getActivity(activity, requestCode, target,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            PendingIntent bubbleIntent = PendingIntent.getActivity(activity, requestCode, target,
+            PendingIntent bubbleIntent = PendingIntent.getActivity(activity, bubbleRequestCode, target,
                     PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             Notification.BubbleMetadata bubble = new Notification.BubbleMetadata.Builder(bubbleIntent, icon)
                     .setDesiredHeight(HEIGHT_DP)

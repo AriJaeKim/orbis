@@ -549,13 +549,17 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
                      ".setLocusId(locusId)", "ShortcutInfo.SHORTCUT_CATEGORY_CONVERSATION",
                      "new Notification.MessagingStyle(", ".setBubbleMetadata(bubble)", ".setDesiredHeight(HEIGHT_DP)",
                      "manager.areBubblesEnabled()", "manager.areNotificationsEnabled()",
-                     "channel.getConversationId() != null && channel.canBubble()", "getBubblePreference()"]:
+                     "channel.getConversationId() != null && channel.canBubble()", "getBubblePreference()",
+                     "int bubbleRequestCode = requestCode ^ BUBBLE_REQUEST_CODE_SALT;",
+                     "PendingIntent.getActivity(activity, bubbleRequestCode, target,"]:
             self.assertIn(call, notifications)
         self.assertLess(notifications.index("pushDynamicShortcut(shortcut)"), notifications.index(".notify("))
         messages = VERIFIER.with_name("MessageBubbles.java").read_text(encoding="utf-8")
         for call in ["new Notification.BubbleMetadata.Builder(bubbleIntent, icon)", "PendingIntent.FLAG_MUTABLE",
                      ".setLocusId(locusId)", "ShortcutInfo.SHORTCUT_CATEGORY_CONVERSATION",
-                     "new Notification.MessagingStyle(", ".setShortcutId(id)", ".setBubbleMetadata(bubble)"]:
+                     "new Notification.MessagingStyle(", ".setShortcutId(id)", ".setBubbleMetadata(bubble)",
+                     "int bubbleRequestCode = requestCode ^ BUBBLE_REQUEST_CODE_SALT;",
+                     "PendingIntent.getActivity(activity, bubbleRequestCode, target,"]:
             self.assertIn(call, messages)
         bubble = VERIFIER.with_name("PageBubbleActivity.java").read_text(encoding="utf-8")
         self.assertIn("BubblePage.find(getIntent().getStringExtra(PageBubbles.EXTRA_PAGE))", bubble)
