@@ -417,6 +417,72 @@ pub struct MaximizeUsageSettings {
     pub modules: MaximizeUsageModules,
 }
 
+const MAX_GOAL_PROFILES: usize = 32;
+const MAX_GOAL_NAME_BYTES: usize = 80;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaceGoal {
+    selected: usize,
+    profiles: Vec<GoalProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoalProfile {
+    name: String,
+    strategy: String,
+    weight: u8,
+    budget_usd: Option<f64>,
+    monthly_mtokens: Option<f64>,
+}
+
+impl PaceGoal {
+    fn validate(&self) -> Result<(), ToggleError> {
+        if self.selected >= self.profiles.len()
+            || self.profiles.len() > MAX_GOAL_PROFILES
+            || self.profiles.iter().any(|p| {
+                p.name.trim().is_empty()
+                    || p.name.len() > MAX_GOAL_NAME_BYTES
+                    || p.name.chars().any(char::is_control)
+                    || !matches!(
+                        p.strategy.as_str(),
+                        "optimal" | "balanced" | "quality" | "cost"
+                    )
+                    || p.weight > 100
+                    || p.budget_usd.is_some_and(|v| !v.is_finite() || v < 0.0)
+                    || p.monthly_mtokens
+                        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+            })
+        {
+            return Err(ToggleError::InvalidInput("invalid_pace_goal"));
+        }
+        Ok(())
+    }
+}
+
+fn pace_models() -> Vec<serde_json::Value> {
+    use crate::dispatch_eval::{ModelTier, ProviderKind, model_for};
+    let mut rows = Vec::new();
+    for provider in [
+        ProviderKind::Claude,
+        ProviderKind::Codex,
+        ProviderKind::Antigravity,
+        ProviderKind::Bonsai,
+    ] {
+        for (tier, kind) in [
+            ("light", ModelTier::Lightweight),
+            ("standard", ModelTier::MidWeight),
+            ("complex", ModelTier::Flagship),
+        ] {
+            if let Some((model, _)) = model_for(provider, kind) {
+                rows.push(json!({"provider":provider.as_str(), "model":model, "tier":tier}));
+            }
+        }
+    }
+    rows
+}
+
 /// Persisted live toggle state at `<state_dir>/toggles.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -433,6 +499,8 @@ pub struct ToggleState {
     #[serde(default)]
     pub fleet_sharing: FleetSharingConfig,
     pub providers: BTreeMap<String, ProviderToggleSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_goal: Option<PaceGoal>,
     #[serde(default)]
     pub provider_pacing: BTreeMap<String, ProviderPacingSettings>,
     #[serde(default)]
@@ -460,6 +528,7 @@ impl Default for ToggleState {
             share_tailscale_local_llms: true,
             fleet_sharing: FleetSharingConfig::default(),
             providers: BTreeMap::new(),
+            pace_goal: None,
             provider_pacing: BTreeMap::new(),
             burn_mode_models: BTreeMap::new(),
             maximize_usage: None,
@@ -474,6 +543,9 @@ impl Default for ToggleState {
 impl ToggleState {
     /// Validate schema version, provider count/keys, and per-provider settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(goal) = &self.pace_goal {
+            goal.validate()?;
+        }
         if self.schema_version != TOGGLES_SCHEMA_VERSION {
             return Err(ToggleError::StoreUnavailable);
         }
@@ -716,6 +788,8 @@ pub struct TogglePatch {
     pub fleet_sharing: Option<FleetSharingPatch>,
     #[serde(default)]
     pub providers: Option<BTreeMap<String, Option<ProviderTogglePatch>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_goal: Option<PaceGoal>,
     #[serde(default)]
     pub provider_pacing: Option<BTreeMap<String, Option<ProviderPacingPatch>>>,
     #[serde(default)]
@@ -748,6 +822,9 @@ where
 impl TogglePatch {
     /// Validate provider keys, provider patch count, fleet sharing keys, and numeric CU cap bounds.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(goal) = &self.pace_goal {
+            goal.validate()?;
+        }
         if let Some(rules) = &self.auto_routing_rules {
             validate_rules(rules).map_err(ToggleError::InvalidInput)?;
         }
@@ -1025,6 +1102,9 @@ impl ToggleStore {
                 }
             }
         }
+        if let Some(goal) = &patch.pace_goal {
+            next.pace_goal = Some(goal.clone());
+        }
         if let Some(pacing) = &patch.provider_pacing {
             for (key, maybe_patch) in pacing {
                 match maybe_patch {
@@ -1162,6 +1242,7 @@ pub(crate) fn respond_toggles(
                 &json!({
                     "schema_version": SCHEMA_VERSION,
                     "toggles": toggles,
+                    "pace_models": pace_models(),
                     "provider_pacing": toggles.provider_pacing,
                     "auto_routing_models": model_choices(),
                 }),
@@ -1196,6 +1277,21 @@ mod tests {
         storage::tests::{RedirectFixture, temp_root},
     };
     use serde_json::Value;
+
+    #[test]
+    fn pace_goal_round_trip_and_bounds() {
+        let mut body = json!({"pace_goal":{"selected":0,"profiles":[
+            {"name":"Optimal","strategy":"optimal","weight":75,"budget_usd":0}
+        ]}});
+        let patch = parse_toggle_patch(body.to_string().as_bytes())
+            .ok()
+            .unwrap();
+        let store = ToggleStore::new(temp_root("fw-pace-goal"));
+        store.apply_patch(&patch, 1).unwrap();
+        assert_eq!(store.load().unwrap().pace_goal, patch.pace_goal);
+        body["pace_goal"]["profiles"][0]["weight"] = json!(101);
+        assert!(parse_toggle_patch(body.to_string().as_bytes()).is_err());
+    }
 
     #[test]
     fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
