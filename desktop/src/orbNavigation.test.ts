@@ -19,14 +19,24 @@ function between(start: string, end: string) {
   return html.slice(from, to);
 }
 
-function openMenu() {
+function openMenu(inChats = true) {
   const frame = document.body.appendChild(document.createElement("iframe"));
   const doc = frame.contentDocument!;
-  for (const selector of [".bottom-nav", "#openSettingsBtn", "#settingsBackdrop"]) {
+  for (const selector of [".bottom-nav", "#openSettingsBtn", "#settingsBackdrop", "#headerModeLabel", "#chatsNewThreadBtn"]) {
     doc.body.append(page.querySelector(selector)!.cloneNode(true));
   }
   const byId = (id: string) => doc.getElementById(id)!;
+  const overview = doc.body.appendChild(doc.createElement("section"));
+  overview.id = "tab-overview";
+  overview.classList.toggle("is-active", inChats);
+  overview.innerHTML = '<span id="chatsActiveTitle">Thread</span><div id="chatsMessageStream">History</div><textarea id="composerTextarea"></textarea>';
   const switchTab = vi.fn();
+  Object.assign(frame.contentWindow!, { switchTab });
+  const pageBubble = vi.fn();
+  // Mirror Android's capture selector, including synthetic clicks in this fixture.
+  doc.addEventListener("click", event => {
+    if ((event.target as Element).closest(".bottom-nav button.bottom-tab")) pageBubble();
+  }, true);
   // Run the real navigation and drawer handlers without starting the live dashboard.
   const script = [
     "const state = {}, closeTransientMenus = () => {}, closeSettings = () => {};",
@@ -35,6 +45,11 @@ function openMenu() {
     between("let settingsSwipeCloseTimer", "let orbitSettingsHighlightTimer"),
     between('$("openSettingsBtn").addEventListener', "window.fwOpenSettings"),
     between("// 5-Tab navigation", "// Fleet sub-tabs"),
+    'const newBtn = $("chatsNewThreadBtn"), titleEl = $("chatsActiveTitle"), streamEl = $("chatsMessageStream");',
+    "let activeThreadId = 'thread'; const orchTitleEl = null, srcTagEl = null, isDockedOrch = false, allThreads = [];",
+    "const renderThreadList = () => {}, setDrawerOpen = () => {};",
+    between("function resetToNewChat()", "if (clearBtn) clearBtn.addEventListener"),
+    page.getElementById("fwPass4PhonePolishScript")!.textContent,
     between("(function initCollapsibleBottomNav()", "</script>"),
   ].join("\n");
   new Function("document", "window", "$", "switchTab", script)(doc, frame.contentWindow, byId, switchTab);
@@ -43,30 +58,78 @@ function openMenu() {
   orb.click();
   expect(nav.classList.contains("is-pill-open")).toBe(true);
   const settings = nav.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')!;
-  return { nav, orb, settings, byId, switchTab, doc };
+  const mode = nav.querySelector<HTMLButtonElement>(".bottom-mode")!;
+  const newChat = nav.querySelector<HTMLButtonElement>(".bottom-new-chat")!;
+  return { nav, orb, mode, settings, newChat, byId, switchTab, pageBubble, doc };
 }
 
-it("places Settings directly beneath Orbis without registering another page bubble", () => {
-  const { nav, settings, doc } = openMenu();
+it.each([390, 600])("puts the three actions below the five page tabs at %ipx", width => {
+  const { nav, mode, settings, newChat, doc, orb } = openMenu();
   const orbis = nav.querySelector('[data-tab="constellation"]')!;
-  expect(orbis.nextElementSibling).toBe(settings);
+  expect(orb.title).toContain("Mode, Settings, New Chat");
 
-  // jsdom does not evaluate width queries. Apply the mobile rules to this frame.
+  // jsdom does not evaluate width queries. Flatten matching mobile rules in source order.
   const style = doc.head.appendChild(doc.createElement("style"));
   style.textContent = page.getElementById("fwGeminiDesignSystem")!.textContent;
-  const mobile = Array.from(style.sheet!.cssRules).filter((rule): rule is CSSMediaRule =>
-    rule instanceof doc.defaultView!.CSSMediaRule && rule.conditionText === "(max-width: 1023px)");
-  style.textContent = mobile.flatMap(rule => Array.from(rule.cssRules, child => child.cssText)).join("\n");
-  expect(doc.defaultView!.getComputedStyle(orbis).gridArea).toBe("1 / 3");
-  expect(doc.defaultView!.getComputedStyle(settings).gridArea).toBe("2 / 3");
-  expect(doc.defaultView!.getComputedStyle(settings).display).toBe("flex");
-  expect(settings.type).toBe("button");
-  expect(settings.textContent?.trim()).toBe("Settings");
-  expect(settings.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
-  expect(settings.matches(".bottom-nav button.bottom-tab, [data-tab]")).toBe(false);
+  function matchingRules(rules: CSSRuleList): string {
+    return Array.from(rules, rule => {
+      if (!(rule instanceof doc.defaultView!.CSSMediaRule)) return rule.cssText;
+      const max = rule.conditionText.match(/^\(max-width: (\d+)px\)$/);
+      return max && width <= Number(max[1]) ? matchingRules(rule.cssRules) : "";
+    }).join("\n");
+  }
+  style.textContent = matchingRules(style.sheet!.cssRules);
+  const computed = (element: Element) => doc.defaultView!.getComputedStyle(element);
+  expect(computed(nav).gridTemplateColumns).toBe("repeat(5, minmax(0, 1fr))" + (width <= 410 ? "" : " auto"));
+  expect(computed(orbis).gridArea).toBe("1 / 3");
+  if (width <= 410) expect(computed(nav.querySelector("#fwNavPillClose")!).gridArea).toBe("2 / 5");
+  const actions = [mode, settings, newChat];
+  expect(actions.map(button => button.textContent?.trim())).toEqual(["Mode", "Settings", "New Chat"]);
+  actions.forEach((button, i) => {
+    expect(computed(button).gridArea).toBe("2 / " + (i + 2));
+    expect(computed(button).display).toBe("flex");
+    expect(button.type).toBe("button");
+    expect(button.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
+    expect(button.matches(".bottom-nav button.bottom-tab, [data-tab]")).toBe(false);
+  });
   expect(nav.querySelectorAll("button.bottom-tab")).toHaveLength(5);
   settings.click();
-  expect(doc.defaultView!.getComputedStyle(settings).display).toBe("none");
+  for (const action of actions) expect(computed(action).display).toBe("none");
+});
+
+it("closes the orb before opening the current Mode picker without selecting a page", () => {
+  const { mode, orb, byId, switchTab, pageBubble, nav, doc } = openMenu();
+  expect(mode.getAttribute("aria-label")).toContain("Default");
+  byId("fwNavPillClose").click();
+  byId("headerModeLabel").textContent = "Engineer";
+  doc.documentElement.dataset.mode = "engineer";
+  orb.click();
+  expect(mode.getAttribute("aria-label")).toContain("Engineer");
+  const onFocus = vi.fn(() => orb.getAttribute("aria-expanded"));
+  doc.addEventListener("focusin", onFocus);
+  mode.click();
+  expect(onFocus).toHaveReturnedWith("false");
+  expect(nav.classList.contains("is-pill-open")).toBe(false);
+  expect(byId("fwModePickerBackdrop").hidden).toBe(false);
+  expect((doc.activeElement as HTMLElement).dataset.pickMode).toBe("engineer");
+  expect(switchTab).not.toHaveBeenCalled();
+  expect(pageBubble).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("closes the orb and resets the chat without a page bubble (in Chats: %s)", inChats => {
+  const { newChat, orb, byId, switchTab, pageBubble, doc } = openMenu(inChats);
+  const onNew = vi.fn(() => orb.getAttribute("aria-expanded"));
+  byId("chatsNewThreadBtn").addEventListener("click", onNew);
+  newChat.click();
+  expect(onNew).toHaveBeenCalledTimes(1);
+  expect(onNew).toHaveReturnedWith("false");
+  expect(doc.body.classList.contains("fw-nav-pill-open")).toBe(false);
+  expect(switchTab.mock.calls).toEqual(inChats ? [] : [["chats"]]);
+  if (!inChats) expect(switchTab).toHaveBeenCalledBefore(onNew);
+  expect(byId("chatsActiveTitle").textContent).toBe("New Chat");
+  expect(byId("chatsEmptyState")).toBeTruthy();
+  expect(doc.activeElement).toBe(byId("composerTextarea"));
+  expect(pageBubble).not.toHaveBeenCalled();
 });
 
 it("collapses the menu before opening the existing Settings sheet and preserves the active tab", () => {
