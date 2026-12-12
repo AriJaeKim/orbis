@@ -71771,16 +71771,7 @@ details.new-advanced-menu > summary:hover {
     user-select: none !important;
     -webkit-user-select: none !important;
     cursor: grab !important;
-    transition: width 520ms cubic-bezier(0.22, 1, 0.36, 1), height 520ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 520ms cubic-bezier(0.22, 1, 0.36, 1), left 520ms cubic-bezier(0.22, 1, 0.36, 1), right 520ms cubic-bezier(0.22, 1, 0.36, 1), top 520ms cubic-bezier(0.22, 1, 0.36, 1), bottom 520ms cubic-bezier(0.22, 1, 0.36, 1), opacity 420ms ease, transform 520ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease !important;
-  }
-  @keyframes fwOrbPillMorphIn {
-    0% { opacity: 0.35; transform: scale(0.76) translateY(8px); }
-    65% { opacity: 1; transform: scale(1.02) translateY(-1px); }
-    100% { opacity: 1; transform: scale(1) translateY(0); }
-  }
-  @keyframes fwOrbTabReveal {
-    0% { opacity: 0; transform: scale(0.84) translateY(6px); }
-    100% { opacity: 1; transform: scale(1) translateY(0); }
+    transition: opacity 180ms ease !important;
   }
   .bottom-nav.has-custom-pos:not(.is-pill-open) {
     right: auto !important;
@@ -71802,7 +71793,7 @@ details.new-advanced-menu > summary:hover {
   .bottom-nav:not(.is-pill-open) :is(.bottom-tab, .bottom-orb-action) {
     display: none !important;
   }
-  .bottom-nav:not(.is-pill-open) #fwNavOrbToggle {
+  .bottom-nav #fwNavOrbToggle {
     display: inline-flex !important;
     align-items: center;
     justify-content: center;
@@ -71834,7 +71825,6 @@ details.new-advanced-menu > summary:hover {
     gap: 2px !important;
     touch-action: auto !important;
     cursor: default !important;
-    animation: fwOrbPillMorphIn 520ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
   }
   .bottom-nav.has-custom-pos.is-pill-open {
     top: min(var(--pill-limit), var(--fw-orb-y)) !important;
@@ -71853,11 +71843,18 @@ details.new-advanced-menu > summary:hover {
   .bottom-nav.is-pill-open #fwNavOrbToggle {
     display: none !important;
   }
+  .bottom-nav.is-pill-open.is-pill-morphing #fwNavOrbToggle {
+    display: inline-flex !important;
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    pointer-events: none;
+    visibility: hidden;
+  }
   .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) {
     display: flex !important;
     min-width: 0;
     padding: 4px 2px !important;
-    animation: fwOrbTabReveal 480ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
   }
   .bottom-nav.is-pill-open .bottom-tab-orbit .orbit-medallion {
     margin-top: 0 !important;
@@ -73145,12 +73142,81 @@ details.new-advanced-menu > summary:hover {
   }
 
   const mode = nav.querySelector(".bottom-mode");
-  function setPillOpen(open) {
-    if (open) mode.setAttribute("aria-label", "Mode, currently " + document.getElementById("headerModeLabel").textContent);
-    nav.classList.toggle("is-pill-open", !!open);
-    document.body.classList.toggle("fw-nav-pill-open", !!open);
-    if (orbBtn) orbBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  const PINCH_MS = 180;
+  const GLIDE_MS = 280;
+  const PINCH_EASE = "cubic-bezier(.4,0,.2,1)";
+  const GLIDE_EASE = "cubic-bezier(.22,.61,.36,1)";
+  const PINCH_INSET = 0.32;
+  const PILL_RADIUS_PX = 26;
+  const FULL_RADIUS_PX = 999;
+  const PINCH_END = PINCH_MS / (PINCH_MS + GLIDE_MS);
+
+  function pillFrames(pill, bubble) {
+    // Percentages stay in the nav's coordinate space even with menu zoom.
+    const dx = (bubble.left + bubble.width / 2 - pill.left) / pill.width - 0.5;
+    const dy = (bubble.top + bubble.height / 2 - pill.top) / pill.height - 0.5;
+    const squareInset = Math.max(0, (1 - pill.height / pill.width) / 2);
+    const pinch = Math.min(PINCH_INSET, squareInset);
+    return [
+      { translate: "0% 0%", scale: "1", clipPath: `inset(0 0% round ${PILL_RADIUS_PX}px)`, easing: PINCH_EASE },
+      { translate: "0% 0%", scale: "1", clipPath: `inset(0 ${pinch * 100}% round ${FULL_RADIUS_PX}px)`,
+        offset: PINCH_END, easing: GLIDE_EASE },
+      { translate: `${dx * 100}% ${dy * 100}%`, scale: String(bubble.height / pill.height),
+        clipPath: `inset(0 ${squareInset * 100}% round ${FULL_RADIUS_PX}px)` },
+    ];
   }
+
+  let pillMotion = null;
+  function finishPillMotion() {
+    if (!pillMotion) return;
+    const animations = pillMotion;
+    pillMotion = null;
+    for (const animation of animations) animation.cancel();
+    nav.classList.remove("is-pill-morphing");
+    nav.classList.toggle("is-pill-open", orbBtn.getAttribute("aria-expanded") === "true");
+    nav.inert = false;
+    window.__fwSyncCompactChatsBubble?.();
+  }
+
+  function setPillOpen(open) {
+    if (orbBtn.getAttribute("aria-expanded") === String(open)) return;
+    if (open) mode.setAttribute("aria-label", "Mode, currently " + document.getElementById("headerModeLabel").textContent);
+    document.body.classList.toggle("fw-nav-pill-open", open);
+    orbBtn.setAttribute("aria-expanded", String(open));
+    const animate = window.innerWidth <= 1023 && nav.animate &&
+      window.CSS?.supports("translate", "1%") && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (animate && pillMotion) {
+      nav.inert = !open;
+      for (const animation of pillMotion) animation.reverse();
+      return;
+    }
+    finishPillMotion();
+    const before = animate && nav.getBoundingClientRect();
+    nav.classList.toggle("is-pill-open", open);
+    if (!animate) return;
+    const after = nav.getBoundingClientRect();
+    const [pill, bubble] = open ? [after, before] : [before, after];
+    if (!(pill.width > pill.height && pill.height > 0 && bubble.height > 0 && bubble.width > 0)) return;
+
+    // Keep the grid painted while it closes, but retire its controls immediately.
+    nav.classList.add("is-pill-open", "is-pill-morphing");
+    nav.inert = !open;
+    const timing = { duration: PINCH_MS + GLIDE_MS, direction: open ? "reverse" : "normal", fill: "both" };
+    const motion = nav.animate(pillFrames(pill, bubble), timing);
+    pillMotion = [motion];
+    for (const child of nav.children) {
+      const frames = child === orbBtn
+        ? [{ opacity: 0, visibility: "hidden", scale: "1" },
+           { opacity: 0, visibility: "visible", offset: PINCH_END },
+           { opacity: 1, visibility: "visible", scale: String(pill.height / bubble.height) }]
+        : [{ opacity: 1 }, { opacity: 0, offset: PINCH_END }, { opacity: 0 }];
+      pillMotion.push(child.animate(frames, timing));
+    }
+    motion.onfinish = motion.oncancel = () => {
+      if (pillMotion?.[0] === motion) finishPillMotion();
+    };
+  }
+  window.addEventListener("resize", finishPillMotion);
 
   // Smooth pointer-driven dragging on mobile so the user can move the Orbit bubble anywhere
   let dragState = null;
@@ -73289,6 +73355,7 @@ details.new-advanced-menu > summary:hover {
   document.addEventListener("focusin", (ev) => {
     if (window.innerWidth <= 1023 && ev.target && ev.target.id === "orchDraft") {
       setPillOpen(false);
+      finishPillMotion();
       document.body.classList.add("fw-composer-focused");
     }
   });
@@ -92410,7 +92477,11 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
 
     if (!prevCompact && isCompact) {
       // Desktop (>= 1024px) -> Compact/Mobile (< 1024px): FLIP fly-down from .desktop-nav to .bottom-nav orb
-      if (nav) nav.classList.remove("is-pill-open", "is-scroll-hidden");
+      if (nav) {
+        nav.classList.remove("is-pill-open", "is-scroll-hidden");
+        document.body.classList.remove("fw-nav-pill-open");
+        document.getElementById("fwNavOrbToggle")?.setAttribute("aria-expanded", "false");
+      }
       const rawEnd = nav ? nav.getBoundingClientRect() : null;
       const endRect = (rawEnd && rawEnd.width > 10 && rawEnd.height > 10)
         ? { left: rawEnd.left, top: rawEnd.top, width: rawEnd.width, height: rawEnd.height }
