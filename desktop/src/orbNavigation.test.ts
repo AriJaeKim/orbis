@@ -19,10 +19,10 @@ function between(start: string, end: string) {
   return html.slice(from, to);
 }
 
-function openMenu(inChats = true) {
+function setupNavigation(inChats = true, width = 390) {
   const frame = document.body.appendChild(document.createElement("iframe"));
   const doc = frame.contentDocument!;
-  for (const selector of [".bottom-nav", "#openSettingsBtn", "#settingsBackdrop", "#headerModeLabel", "#chatsNewThreadBtn"]) {
+  for (const selector of [".bottom-nav", "#openSettingsBtn", "#settingsBackdrop", "#headerModeLabel", "#fwChatsSidebar", "#fwChatsBackdrop"]) {
     doc.body.append(page.querySelector(selector)!.cloneNode(true));
   }
   const byId = (id: string) => doc.getElementById(id)!;
@@ -31,7 +31,7 @@ function openMenu(inChats = true) {
   overview.classList.toggle("is-active", inChats);
   overview.innerHTML = '<span id="chatsActiveTitle">Thread</span><div id="chatsMessageStream">History</div><textarea id="composerTextarea"></textarea>';
   const switchTab = vi.fn();
-  Object.assign(frame.contentWindow!, { switchTab });
+  Object.assign(frame.contentWindow!, { switchTab, innerWidth: width });
   const pageBubble = vi.fn();
   // Mirror Android's capture selector, including synthetic clicks in this fixture.
   doc.addEventListener("click", event => {
@@ -49,10 +49,17 @@ function openMenu(inChats = true) {
     "let activeThreadId = 'thread'; const orchTitleEl = null, srcTagEl = null, isDockedOrch = false, allThreads = [];",
     "const renderThreadList = () => {}, setDrawerOpen = () => {};",
     between("function resetToNewChat()", "if (clearBtn) clearBtn.addEventListener"),
+    between("(function initMobileChromeAndSwipeThreads()", "// 2. Top-right Settings") + "})();",
     page.getElementById("fwPass4PhonePolishScript")!.textContent,
     between("(function initCollapsibleBottomNav()", "</script>"),
+    "return window.__fwOpenLeftDrawer;",
   ].join("\n");
-  new Function("document", "window", "$", "switchTab", script)(doc, frame.contentWindow, byId, switchTab);
+  const openDrawer = new Function("document", "window", "$", "switchTab", script)(doc, frame.contentWindow, byId, switchTab);
+  return { doc, byId, switchTab, pageBubble, openDrawer };
+}
+
+function openMenu(inChats = true) {
+  const { doc, byId, switchTab, pageBubble } = setupNavigation(inChats);
   const nav = doc.querySelector(".bottom-nav")!;
   const orb = byId("fwNavOrbToggle");
   orb.click();
@@ -63,14 +70,10 @@ function openMenu(inChats = true) {
   return { nav, orb, mode, settings, newChat, byId, switchTab, pageBubble, doc };
 }
 
-it.each([390, 600])("puts the three actions below the five page tabs at %ipx", width => {
-  const { nav, mode, settings, newChat, doc, orb } = openMenu();
-  const orbis = nav.querySelector('[data-tab="constellation"]')!;
-  expect(orb.title).toContain("Mode, Settings, New Chat");
-
+function applyStyles(doc: Document, width: number, ...ids: string[]) {
   // jsdom does not evaluate width queries. Flatten matching mobile rules in source order.
   const style = doc.head.appendChild(doc.createElement("style"));
-  style.textContent = page.getElementById("fwGeminiDesignSystem")!.textContent;
+  style.textContent = ids.map(id => page.getElementById(id)!.textContent).join("\n");
   function matchingRules(rules: CSSRuleList): string {
     return Array.from(rules, rule => {
       if (!(rule instanceof doc.defaultView!.CSSMediaRule)) return rule.cssText;
@@ -79,7 +82,54 @@ it.each([390, 600])("puts the three actions below the five page tabs at %ipx", w
     }).join("\n");
   }
   style.textContent = matchingRules(style.sheet!.cssRules);
-  const computed = (element: Element) => doc.defaultView!.getComputedStyle(element);
+  return (element: Element) => doc.defaultView!.getComputedStyle(element);
+}
+
+it.each([390, 1023])("replaces Inbox and the footer with a Settings shortcut at %ipx", width => {
+  const { doc, byId, openDrawer } = setupNavigation(true, width);
+  const computed = applyStyles(doc, width, "fwGeminiDesignSystem", "fwUnifiedDesignSystem");
+  const sidebar = byId("fwChatsSidebar");
+  const backdrop = byId("fwChatsBackdrop");
+  openDrawer();
+  expect(sidebar.classList.contains("is-open")).toBe(true);
+  expect(backdrop.hidden).toBe(false);
+  const header = sidebar.querySelector(".fw-chats-sb-head")!;
+  const settings = header.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')!;
+  expect(settings.nextElementSibling).toBe(byId("chatsCloseSidebarBtn"));
+  expect(settings.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
+  expect(computed(settings).display).toBe("inline-flex");
+  expect(parseFloat(computed(settings).minWidth)).toBeGreaterThanOrEqual(44);
+  expect(parseFloat(computed(settings).minHeight)).toBeGreaterThanOrEqual(44);
+  expect(computed(header.querySelector('[title="Important Inbox"]')!).display).toBe("none");
+  const footer = byId("fwChatsSbFooter");
+  expect(computed(footer).display).toBe("none");
+  expect(footer.contains(byId("chatsNewThreadBtn"))).toBe(true);
+  expect(footer.querySelector('[title="Switch experience mode"]')).toBeTruthy();
+  expect(footer.querySelector('[title="Open Settings"]')).toBeTruthy();
+
+  const onOpen = vi.fn(() => !sidebar.classList.contains("is-open") && backdrop.hidden);
+  byId("openSettingsBtn").addEventListener("click", onOpen);
+  settings.click();
+  expect(onOpen).toHaveBeenCalledTimes(1);
+  expect(onOpen).toHaveReturnedWith(true);
+  expect(byId("settingsBackdrop").classList.contains("is-open")).toBe(true);
+  expect(doc.activeElement).toBe(byId("closeSettingsBtn"));
+});
+
+it("keeps Inbox and the original footer on desktop", () => {
+  const { doc, byId } = setupNavigation(true, 1024);
+  const computed = applyStyles(doc, 1024, "fwGeminiDesignSystem", "fwUnifiedDesignSystem");
+  const header = byId("fwChatsSidebar").querySelector(".fw-chats-sb-head")!;
+  expect(computed(header.querySelector('[aria-label="Settings"]')!).display).toBe("none");
+  expect(computed(header.querySelector('[title="Important Inbox"]')!).display).toBe("inline-flex");
+  expect(computed(byId("fwChatsSbFooter")).display).toBe("flex");
+});
+
+it.each([390, 600])("puts the three actions below the five page tabs at %ipx", width => {
+  const { nav, mode, settings, newChat, doc, orb } = openMenu();
+  const orbis = nav.querySelector('[data-tab="constellation"]')!;
+  expect(orb.title).toContain("Mode, Settings, New Chat");
+  const computed = applyStyles(doc, width, "fwGeminiDesignSystem");
   expect(computed(nav).gridTemplateColumns).toBe("repeat(5, minmax(0, 1fr))" + (width <= 410 ? "" : " auto"));
   expect(computed(orbis).gridArea).toBe("1 / 3");
   if (width <= 410) expect(computed(nav.querySelector("#fwNavPillClose")!).gridArea).toBe("2 / 5");
@@ -118,6 +168,8 @@ it("closes the orb before opening the current Mode picker without selecting a pa
 
 it.each([true, false])("closes the orb and resets the chat without a page bubble (in Chats: %s)", inChats => {
   const { newChat, orb, byId, switchTab, pageBubble, doc } = openMenu(inChats);
+  const computed = applyStyles(doc, 390, "fwGeminiDesignSystem", "fwUnifiedDesignSystem");
+  expect(computed(byId("fwChatsSbFooter")).display).toBe("none");
   const onNew = vi.fn(() => orb.getAttribute("aria-expanded"));
   byId("chatsNewThreadBtn").addEventListener("click", onNew);
   newChat.click();
