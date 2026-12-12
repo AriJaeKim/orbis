@@ -18731,6 +18731,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
               </form>
             </section>
+            <section id="packPanel" style="display:grid;gap:10px;margin:16px 0">
+              <div class="setting-row">
+                <div class="setting-group-label">Polymath Packs</div>
+                <button type="button" class="mini-btn" id="packLoad">Load packs</button>
+                <button type="button" class="mini-btn is-accent" id="packNew">+ New / Import</button>
+              </div>
+              <div class="setting-desc">Connect with the private daemon bearer above. Bindings are saved as plain text and never run here. Keep secrets out of packs.</div>
+              <div id="packList" style="display:grid;gap:6px"></div>
+              <div id="packEditor" hidden>
+                <label for="packJson" id="packTitle"></label>
+                <div class="setting-desc">Paste JSON to import. Use a unique lowercase ID, a version like 1.0.0 and built_in false for new packs. Asset kinds include template, prompt and reference. Connector kinds include app, desktop_command, mcp and uri.</div>
+                <textarea id="packJson" rows="16" spellcheck="false" style="width:100%;box-sizing:border-box;font-family:monospace;color:inherit;background:transparent"></textarea>
+                <button type="button" class="mini-btn is-accent" id="packSave">Save pack</button>
+                <button type="button" class="mini-btn" id="packCancel">Cancel</button>
+              </div>
+              <div id="packStatus" class="setting-desc" role="status"></div>
+            </section>
             <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
             <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Custom providers"></div>
             <form class="custom-prov-form" id="settingsAddCustomProviderForm" novalidate>
@@ -21886,6 +21903,98 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     headers: window.userCores?.needsBearer?.(body) ? harnessHeaders() : { "Content-Type": "application/json" },
     body
   });
+  function setupPolymathPacks() {
+    const panel = $("packPanel");
+    if (!panel) return;
+    const status = $("packStatus"), editor = $("packEditor"), input = $("packJson");
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+      status.textContent = "Open Orbis on loopback to manage packs.";
+      $("packLoad").disabled = $("packNew").disabled = true;
+      return;
+    }
+    let editing = null;
+    function edit(pack) {
+      editing = pack?.id ?? null;
+      $("packTitle").textContent = editing ? "Edit " + editing + " (ID is fixed)" : "Create or paste a pack";
+      input.value = JSON.stringify(pack ?? {
+        id: "my-pack", name: "My pack", domain: "custom", version: "1.0.0",
+        description: "Describe your pack", enabled: true, built_in: false,
+        assets: [{kind: "prompt", content: "Describe the task"}],
+        connectors: [], custom_cores: [], workflow_presets: []
+      }, null, 2);
+      editor.hidden = false;
+      input.focus();
+    }
+    function render(packs) {
+      const list = $("packList");
+      list.replaceChildren();
+      for (const pack of packs) {
+        const row = document.createElement("div");
+        row.className = "setting-row";
+        const label = document.createElement("span");
+        label.textContent = [pack.name, pack.domain, pack.version, pack.enabled ? "Enabled" : "Disabled",
+          pack.built_in ? "Built-in" : "Custom"].join(" / ");
+        row.append(label);
+        function action(title, handler) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "mini-btn";
+          button.textContent = title;
+          button.onclick = handler;
+          row.append(button);
+        }
+        const path = "/" + encodeURIComponent(pack.id);
+        action("Inspect / Edit", () => edit(pack));
+        action("Export", () => request("POST", path + "/export"));
+        const verb = pack.built_in ? "Reset" : "Delete";
+        action(verb, () => {
+          if (confirm(verb + " " + pack.id + "?")) return request("DELETE", path);
+        });
+        list.append(row);
+      }
+    }
+    async function request(method, suffix = "", body) {
+      panel.inert = true;
+      try {
+        const response = await fetch("/v1/packs" + suffix, {
+          method, body, headers: harnessHeaders(), cache: "no-store", redirect: "error"
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(response.status === 401
+          ? "Connect with the private daemon bearer above, then retry."
+          : data.error?.code || "Request failed (" + response.status + ")");
+        if (suffix.endsWith("/export")) {
+          const link = document.createElement("a");
+          link.download = data.id + ".json";
+          link.href = URL.createObjectURL(new Blob([JSON.stringify(data)], {type:"application/json"}));
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 0);
+          status.textContent = "Export prepared. Change the ID before importing a copy.";
+          return;
+        }
+        render(data.packs);
+        if (method !== "GET") editor.hidden = true;
+        status.textContent = method === "GET" ? "Packs loaded." : "Changes saved.";
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        panel.inert = false;
+      }
+    }
+    $("packLoad").onclick = () => request("GET");
+    $("packNew").onclick = () => edit(null);
+    $("packCancel").onclick = () => { editor.hidden = true; };
+    $("packSave").onclick = () => {
+      try {
+        const pack = JSON.parse(input.value);
+        if (editing && pack.id !== editing) throw new Error("Keep the original ID or create a new pack.");
+        return request(editing ? "PUT" : "POST", editing ? "/" + encodeURIComponent(editing) : "", input.value);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    };
+  }
+
   function setupHarnesses() {
     const form = $("harnessForm");
     if (!form) return;
@@ -23235,6 +23344,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
      HELPERS & TOAST
      ────────────────────────────────────────────────────────── */
   const $ = (id) => document.getElementById(id);
+  setupPolymathPacks();
   setupHarnesses();
   let toastTimer = null;
 

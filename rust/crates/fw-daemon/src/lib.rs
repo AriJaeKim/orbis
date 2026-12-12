@@ -64,6 +64,7 @@ pub mod preview_routes;
 pub mod provider_eval;
 mod cores;
 mod custom_harnesses;
+mod packs;
 pub mod provider_ingest;
 mod rag_collections;
 pub mod rag_sqlite;
