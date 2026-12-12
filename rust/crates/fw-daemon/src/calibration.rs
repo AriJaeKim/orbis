@@ -167,7 +167,12 @@ fn load(dir: &Path, now: DateTime<Utc>) -> Option<(DateTime<Utc>, Option<Ranking
 
 pub(crate) fn status(dir: &Path, now: DateTime<Utc>) -> Value {
     match load(dir, now) {
-        Some((at, ranks)) => json!({"measured_at": at, "fresh": ranks.is_some()}),
+        Some((at, ranks)) => {
+            let scores: Vec<_> = ranks.iter().flat_map(|r| &r.0)
+                .map(|((provider, model), rate)| json!({"provider":provider,"model":model,"pass_rate":rate}))
+                .collect();
+            json!({"measured_at": at, "fresh": ranks.is_some(), "scores":scores})
+        }
         None => Value::Null,
     }
 }
@@ -219,11 +224,13 @@ mod tests {
         assert_eq!(rows[1]["tool_calling"], Value::Null);
         assert_eq!(rows[1]["passed"], Value::Null);
         assert_eq!(status(&dir, now)["fresh"], true);
+        assert_eq!(status(&dir, now)["scores"][0]["pass_rate"], 0.0);
         let ranked = Rankings::load(&dir, now);
         assert_eq!(ranked.0.len(), 1);
         assert_eq!(ranked.0[&("codex".into(), "gpt-6.2-sol".into())], 0.0);
         let expired = now + TimeDelta::days(MAX_AGE_DAYS);
         assert_eq!(status(&dir, expired)["fresh"], false);
+        assert_eq!(status(&dir, expired)["scores"], json!([]));
         assert_eq!(Rankings::load(&dir, expired), Rankings::default());
         assert!(status(&dir, now - TimeDelta::seconds(1)).is_null());
     }

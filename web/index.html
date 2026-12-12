@@ -16944,8 +16944,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="pro-only stack">
               <div class="panel-head" style="margin-bottom:2px;">
                 <div>
-                  <h1 class="display-head">Provider Quotas &amp; Pace</h1>
-                  <p class="section-sub">Expected-pace tick marks, gap deltas, and per-provider throttle control.</p>
+                  <h1 class="display-head">Pace Controls &amp; Optimal Goal</h1>
+                  <p class="section-sub">Compare routes by task, then adjust provider limits below.</p>
                 </div>
                 <div class="fw-head-right">
                   <span class="fw-backing-file-info mono" data-backing-subsystem="pace">path unavailable</span>
@@ -16954,7 +16954,24 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <button class="keycap-btn" id="resetAllPaceBtn" type="button">Reset Auto</button>
                 </div>
               </div>
-              <div class="quota-grid" id="proQuotasMount"></div>
+              <form class="panel stack" id="paceGoal">
+                <h2 class="display-head fw4-h2">Optimal Goal</h2>
+                <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:end">
+                  <label>Goal <select class="tool-select" name="profile"></select></label>
+                  <label>Monthly API budget ($) <input class="tool-select" type="number" min="0" step="any" placeholder="Unset" name="budget"></label>
+                  <label>Million tokens/month <input class="tool-select" type="number" min="0" step="any" placeholder="Unknown" name="volume"></label>
+                  <label>Cost weight <output name="percent"></output><input type="range" name="weight" min="0" max="100"></label>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+                  <button class="mini-btn is-accent" type="submit">Save changes</button>
+                  <input class="tool-select" name="custom" aria-label="New goal name" placeholder="New goal name" maxlength="80">
+                  <button class="mini-btn" type="submit" value="copy">Save as new goal</button>
+                  <span role="status"></span>
+                </div>
+                <strong>Cost-Aware Optimal Recommendation</strong>
+                <div class="stack" data-recommendations></div>
+                <p class="section-sub">Advisory only. Optimal and Max Quality favor measured routes first. Cost weight trades pass rate against relative API cost. Light tasks can use Bonsai, Qwen4 or Ollama for $0 in local API fees. Standard uses mid-tier models and Complex / Security requires flagship models. Flat plans favor spare quota near reset. API estimates use complete historical costs at your projected volume. Confirm API access separately. Budget filters estimates, it does not enforce spending.</p>
+              </form>
               <div class="fw-custom-cfg-section" data-custom-config-list="pace"></div>
             </div>
 
@@ -20738,6 +20755,199 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     view.update(liveData, Boolean(isDemo));
   };
+})();
+</script>
+<script id="paceGoalScript">
+(() => {
+  const form = document.getElementById("paceGoal");
+  if (!form) return;
+  const fields = form.elements;
+  const status = form.querySelector("[role=status]");
+  const results = form.querySelector("[data-recommendations]");
+  const demo = window.FWX_DEMO === true || window.FW_DEMO === true;
+  const key = demo ? "pace_goal_demo" : "pace_goal";
+  const MILLION = 1e6, SECONDS_PER_HOUR = 3600, MAX_PROFILES = 32, MAX_NAME_BYTES = 80;
+  const tiers = { light: "Light / Routine", standard: "Standard", complex: "Complex / Security" };
+  // Initial cost weights are user-editable percentages, not observations.
+  const presets = [
+    ["balanced", "Balanced", 50], ["quality", "Max Quality", 0],
+    ["cost", "Min Cost", 100], ["optimal", "Optimal (Cost-Aware)", 75]
+  ];
+  const defaults = presets.map(([strategy, name, weight]) =>
+    ({ strategy, name, weight, budget_usd: null, monthly_mtokens: null }));
+  const validName = name => typeof name === "string" && name.trim() &&
+    !/[\x00-\x1f\x7f]/.test(name) && new TextEncoder().encode(name).length <= MAX_NAME_BYTES;
+  const finite = Number.isFinite;
+  function valid(g) {
+    return Array.isArray(g?.profiles) && g.profiles.length <= MAX_PROFILES &&
+      Number.isInteger(g.selected) && !!g.profiles[g.selected] && g.profiles.every(p =>
+        validName(p?.name) && defaults.some(d => d.strategy === p.strategy) &&
+        Number.isInteger(p.weight) && p.weight >= 0 && p.weight <= 100 &&
+        (p.budget_usd == null || finite(p.budget_usd) && p.budget_usd >= 0) &&
+        (p.monthly_mtokens == null || finite(p.monthly_mtokens) && p.monthly_mtokens > 0));
+  }
+  let goal = { selected: 0, profiles: defaults };
+  let cached;
+  try { cached = JSON.parse(localStorage.getItem(key)); } catch {}
+  if (valid(cached?.goal)) goal = cached.goal;
+  let providers = [], models = [], prices = [], scores = [], revision = 0;
+  let queue = Promise.resolve();
+  const active = () => goal.profiles[goal.selected];
+  const percent = n => finite(n) ? Math.round(n * 100) + "%" : "unknown";
+  const dollars = n => finite(n) ? "$" + Number(n.toPrecision(4)) : "unknown";
+  const match = (a, b) => a.provider === b.provider && a.model === b.model;
+
+  function recommend(tier, prefs) {
+    const choices = [];
+    const live = window.liveData || {};
+    const add = (row, kind, detail, cost, capacity) => {
+      const rate = row.model ? scores.find(s => match(s, row))?.pass_rate : null;
+      const quality = finite(rate) && rate >= 0 && rate <= 1 ? rate : null;
+      if (quality === 0) return;
+      choices.push({ ...row, kind, detail, quality, cost, capacity });
+    };
+    if (tier === "light") {
+      for (const id of ["bonsai", "qwen4", "ollama"]) {
+        const p = providers.find(p => p.id === id);
+        if (p?.liveOnline === true && p.pace !== "Hold") {
+          const row = models.find(m => m.provider === id && m.tier === tier);
+          add(row || { provider: id }, "local", "$0 API fees", 0, 1);
+        }
+      }
+    }
+    for (const row of models.filter(m => m.tier === tier && m.provider !== "bonsai")) {
+      const id = row.provider === "antigravity" ? "gemini" : row.provider;
+      const provider = providers.find(p => p.id === id);
+      if (provider?.pace === "Hold") continue;
+      const q = live.providers?.[id];
+      const windows = ["session", "weekly"].map(k => {
+        const reset = Date.parse(q?.[k + "_resets_at"]);
+        const MS_PER_SECOND = 1000;
+        return { used: q?.[k + "_pct"], seconds: finite(reset) ? (reset - Date.now()) / MS_PER_SECOND : q?.[k + "_left_s"] };
+      }).filter(w => finite(w.used) && w.used >= 0 && w.used <= 100);
+      if (q?.ok === true && !q.stale && windows.length) {
+        const remaining = 100 - Math.max(...windows.map(w => w.used));
+        const resets = windows.map(w => w.seconds).filter(s => finite(s) && s > 0);
+        const hours = resets.length ? Math.min(...resets) / SECONDS_PER_HOUR : null;
+        const urgency = hours == null ? 0 : 1 / (1 + hours);
+        if (remaining > 0) add(row, "flat plan", remaining + "% left · next reset " +
+          (hours == null ? "unknown" : Number(hours.toPrecision(3)) + "h"), 0, remaining / 100 * (1 + urgency));
+      }
+      const t = prices.find(m => match(m, row))?.totals;
+      if (t?.cost_complete !== true || !finite(t.total_cost_usd) || t.total_cost_usd <= 0 ||
+          !finite(t.processed_tokens) || t.processed_tokens <= 0) continue;
+      const unit = t.total_cost_usd * MILLION / t.processed_tokens;
+      const monthly = prefs.monthly_mtokens == null ? null : unit * prefs.monthly_mtokens;
+      if (!finite(unit) || (prefs.budget_usd != null && (!finite(monthly) || monthly > prefs.budget_usd))) continue;
+      add(row, "API estimate", dollars(unit) + "/M · " + dollars(monthly) + "/month", unit, 0);
+    }
+    // Compare only observed quality. Never turn missing calibration into a pass rate.
+    const weight = prefs.weight / 100;
+    const maxCost = Math.max(...choices.map(c => c.cost));
+    const prioritizeMeasured = prefs.strategy === "optimal" || prefs.strategy === "quality";
+    const bestRate = Math.max(...choices.map(c => c.quality ?? -Infinity));
+    const score = c => {
+      const loss = c.quality == null ? 0 : bestRate - c.quality;
+      return (maxCost > 0 ? weight * c.cost / maxCost : 0) + (1 - weight) * loss;
+    };
+    choices.sort((a, b) => (prioritizeMeasured ? Number(b.quality != null) - Number(a.quality != null) : 0) ||
+      score(a) - score(b) ||
+      Number(b.quality != null) - Number(a.quality != null) ||
+      Number(b.kind === "local") - Number(a.kind === "local") || b.capacity - a.capacity || a.cost - b.cost);
+    const pick = choices[0];
+    const api = choices.filter(c => c.kind === "API estimate").sort((a,b) => a.cost - b.cost)[0];
+    return tiers[tier] + " — " + (pick ? [pick.provider, pick.model, pick.kind, pick.detail].filter(Boolean).join(" · ") :
+      "No eligible route") + " · calibrated pass rate " + percent(pick?.quality) +
+      (pick?.kind === "flat plan" ? "" : " · " + (choices.some(c => c.kind === "flat plan") ? "flat plan available" : "quota unknown or unavailable")) +
+      (pick === api && pick ? "" : " · " + (api ? api.provider + " API " + api.detail : "API price unknown or outside budget"));
+  }
+
+  function render() {
+    fields.percent.value = fields.weight.value + "%";
+    const prefs = { ...active(), weight: Number(fields.weight.value),
+      budget_usd: fields.budget.valueAsNumber, monthly_mtokens: fields.volume.valueAsNumber };
+    if (!finite(prefs.budget_usd)) prefs.budget_usd = null;
+    if (!finite(prefs.monthly_mtokens) || prefs.monthly_mtokens <= 0) prefs.monthly_mtokens = null;
+    results.replaceChildren(...Object.keys(tiers).map(tier => {
+      const line = document.createElement("div");
+      line.textContent = recommend(tier, prefs);
+      return line;
+    }));
+    return prefs;
+  }
+  function load() {
+    fields.profile.replaceChildren(...goal.profiles.map((p, i) => new Option(p.name, i)));
+    fields.profile.value = goal.selected;
+    fields.weight.value = active().weight;
+    fields.budget.value = active().budget_usd ?? "";
+    fields.volume.value = active().monthly_mtokens ?? "";
+    render();
+  }
+  function save() {
+    const current = ++revision;
+    const body = JSON.stringify({ pace_goal: goal });
+    const cache = pending => {
+      try { localStorage.setItem(key, JSON.stringify({ goal, pending })); return true; } catch { return false; }
+    };
+    const local = cache(true);
+    status.textContent = local ? "Saved in this browser." : "Browser storage unavailable.";
+    if (demo) return;
+    queue = queue.then(async () => {
+      try {
+        const res = await fetch("/api/toggles", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+        if (!res.ok || !valid((await res.json()).toggles?.pace_goal)) throw Error();
+        if (revision === current) { cache(false); status.textContent = "Goal saved."; }
+      } catch {
+        if (revision === current) status.textContent = local ? "Saved in this browser only." : "Could not save goal.";
+      }
+    });
+  }
+  fields.profile.onchange = () => { goal.selected = Number(fields.profile.value); load(); save(); };
+  form.oninput = () => { render(); };
+  form.onsubmit = e => {
+    e.preventDefault();
+    if (fields.volume.valueAsNumber === 0) { status.textContent = "Enter positive volume or leave it blank."; return; }
+    const prefs = render();
+    if (e.submitter?.value === "copy") {
+      const name = fields.custom.value.trim();
+      if (!validName(name) || goal.profiles.some(p => p.name === name) || goal.profiles.length >= MAX_PROFILES) {
+        status.textContent = "Use a unique short name. Up to " + MAX_PROFILES + " goals."; return;
+      }
+      goal.selected = goal.profiles.push({ ...prefs, name }) - 1;
+      fields.custom.value = "";
+    } else goal.profiles[goal.selected] = prefs;
+    load();
+    save();
+  };
+  window.refreshPaceGoal = rows => { providers = rows; render(); };
+  load();
+  async function read(path) {
+    try {
+      const r = await fetch(path, { cache: "no-store" });
+      if (r.ok) return await r.json();
+    } catch {}
+    return null;
+  }
+  if (!demo) {
+    read("/api/toggles").then(data => {
+      if (Array.isArray(data?.pace_models)) models = data.pace_models;
+      if (!revision && !(cached?.pending && valid(cached.goal)) && valid(data?.toggles?.pace_goal)) {
+        goal = data.toggles.pace_goal;
+        try { localStorage.setItem(key, JSON.stringify({ goal, pending: false })); } catch {}
+        load();
+      } else render();
+    });
+    async function evidence() {
+      const [economics, catalog] = await Promise.all([read("/v1/token-economics"), read("/v1/loops/catalog")]);
+      prices = economics?.available && Array.isArray(economics.by_model) ? economics.by_model : [];
+      const cal = catalog?.calibration;
+      scores = cal?.fresh && Array.isArray(cal.scores) ? cal.scores : [];
+      render();
+    }
+    evidence();
+    const EVIDENCE_REFRESH_MS = 5 * 60 * 1000;
+    setInterval(() => { if (!document.hidden) evidence(); }, EVIDENCE_REFRESH_MS);
+  }
 })();
 </script>
 <script id="fwAiRoutingScript">
@@ -26862,18 +27072,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function renderQuotas(force) {
     const simpleMount = $("simpleQuotasMount");
-    const proMount = $("proQuotasMount");
-    if (!simpleMount || !proMount) return;
+    window.refreshPaceGoal?.(state.providers);
+    if (!simpleMount) return;
     const quotasFp = state.mode + "|" + fwSliceFingerprint({
       providers: state.providers,
       colab: window.__fwColabPacingCache || null
     });
-    if (!force && liveRenderFp.quotas === quotasFp && simpleMount.childElementCount > 0 && proMount.childElementCount > 0) {
+    if (!force && liveRenderFp.quotas === quotasFp && simpleMount.childElementCount > 0) {
       return;
     }
     liveRenderFp.quotas = quotasFp;
     simpleMount.innerHTML = "";
-    proMount.innerHTML = "";
 
     const simpleList = state.providers.filter((p) => p.enabledOnOverview !== false && (!p.proOnly || p.custom));
     (simpleList.length > 0 ? simpleList : state.providers.filter((p) => !p.proOnly)).forEach((p) => {
@@ -26931,135 +27140,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       window.__fwBindColabControls(simpleMount);
     }
 
-    const proList = state.providers.filter((p) => p.enabledOnOverview !== false);
-    (proList.length > 0 ? proList : state.providers).forEach((p) => {
-      const has5 = p.win5h != null && isFinite(Number(p.win5h));
-      const has7 = p.win7d != null && isFinite(Number(p.win7d));
-      const gapVal = (has7 && p.expected7d != null)
-        ? Math.round((p.win7d - p.expected7d) * 10) / 10
-        : ((has5 && p.expected5h != null) ? Math.round((p.win5h - p.expected5h) * 10) / 10 : null);
-      const isDrain = String(p.category || "").toLowerCase() === "cloud";
-      const gapStr = p.unknown
-        ? "Unknown ≠ 0%"
-        : (gapVal == null
-          ? "Live"
-          : (isDrain
-            ? ((gapVal >= 0 ? "+" : "") + gapVal + " pts vs pace")
-            : (gapVal <= 0 ? (Math.abs(gapVal) + "% headroom") : ("+" + gapVal + "% over cap"))));
-      const gapClass = p.unknown ? "" : (gapVal != null && gapVal > 10 ? "danger" : (gapVal != null && gapVal > 1 ? "amber" : (gapVal != null && gapVal < -2 ? "ok" : "")));
-      const curPaceQ = (p.pace === "Catch Up") ? "Catch-Up" : (p.pace === "Step Down" ? "Slow" : (p.pace || "Auto"));
-      const isAutoPaceQ = p.paceIsAuto === true || (p.paceIsAuto !== false && curPaceQ === "Auto");
-      const optionsHtml = PACE_MODES.map((m) => {
-        const isSel = curPaceQ === m;
-        const optLabel = (isAutoPaceQ && isSel)
-          ? (m === "Auto" ? "Normal (auto)" : (m + " (auto)"))
-          : m;
-        return '<option value="' + m + '"' + (isSel ? " selected" : "") + '>' + optLabel + '</option>';
-      }).join("");
-      const expPrefix = isDrain ? "/ exp " : "/ cap ";
-      const expSuffix = isDrain ? " left" : "";
-      const disp5 = has5 ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.win5h))) * 10) / 10 : Number(p.win5h)) : null;
-      const disp7 = has7 ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.win7d))) * 10) / 10 : Number(p.win7d)) : null;
-      const exp5 = p.expected5h != null ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.expected5h))) * 10) / 10 : Number(p.expected5h)) : null;
-      const exp7 = p.expected7d != null ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.expected7d))) * 10) / 10 : Number(p.expected7d)) : null;
-      const suffix = isDrain ? " left" : "";
-      const fill5 = !has5 ? "is-unknown" : (p.win5h >= 95 ? "danger" : (p.win5h > 80 ? "amber" : (p.color || "ok")));
-      const fill7 = !has7 ? "is-unknown" : (p.win7d >= 95 ? "danger" : (p.win7d > 75 ? "amber" : (p.color || "ok")));
-
-      const card = document.createElement("div");
-      card.className = "quota-card";
-      card.setAttribute("data-provider-card", p.id);
-      card.innerHTML =
-        '<div class="quota-header-row" data-provider-header="' + escapeHtml(p.id) + '">' +
-          '<div class="quota-provider-id">' +
-            '<span class="led ' + escapeHtml(p.color || "ok") + '"></span>' +
-            '<span class="quota-provider-name" data-provider-name="' + escapeHtml(p.id) + '">' + escapeHtml(p.name) + '</span>' +
-          '</div>' +
-          '<div class="quota-pace-wrap">' +
-            '<span class="quota-pace-label">Pace</span>' +
-            '<select class="tool-select quota-pace-select' + (isAutoPaceQ ? " is-auto-mode" : "") + '" data-pace-provider="' + escapeHtml(p.id) + '" aria-label="' + escapeHtml(p.name) + ' pace mode">' +
-              optionsHtml +
-            '</select>' +
-          '</div>' +
-        '</div>' +
-        '<div class="meter-block">' +
-          '<div class="meter-meta"><span class="meter-label">' + escapeHtml(p.short || "5h / Rolling") + '</span><span class="meter-nums">' +
-            (has5 ? (escapeHtml(fmtPctOrUnknown(disp5)) + suffix + (exp5 != null ? (' <span style="color:var(--ink-3);">' + expPrefix + escapeHtml(fmtPctOrUnknown(exp5)) + expSuffix + '</span>') : "")) : escapeHtml(p.bar1NaText || "Unknown")) +
-          '</span></div>' +
-          '<div class="meter-track"><div class="meter-fill ' + escapeHtml(fill5) + '" style="width:' + (has5 ? Math.max(3, Math.min(100, disp5)) : 100) + '%"></div>' +
-            (has5 && exp5 != null ? '<span class="meter-tick" style="left:' + escapeHtml(exp5) + '%" title="Expected remaining"></span>' : '') +
-          '</div>' +
-        '</div>' +
-        '<div class="meter-block">' +
-          '<div class="meter-meta"><span class="meter-label">' + escapeHtml(p.bar2Label || "7d Weekly") + '</span><span class="meter-nums">' +
-            (has7 ? (escapeHtml(fmtPctOrUnknown(disp7)) + suffix + (exp7 != null ? (' <span style="color:var(--ink-3);">' + expPrefix + escapeHtml(fmtPctOrUnknown(exp7)) + expSuffix + '</span>') : "")) : "Unknown") +
-          '</span></div>' +
-          '<div class="meter-track"><div class="meter-fill ' + escapeHtml(fill7) + '" style="width:' + (has7 ? Math.max(3, Math.min(100, disp7)) : 100) + '%"></div>' +
-            (has7 && exp7 != null ? '<span class="meter-tick" style="left:' + escapeHtml(exp7) + '%" title="Expected weekly remaining"></span>' : '') +
-          '</div>' +
-        '</div>' +
-        '<div class="quota-foot">' +
-          '<span>' + escapeHtml(p.resetText) + '</span>' +
-          '<span class="tag ' + gapClass + '">' + escapeHtml(gapStr) + '</span>' +
-        '</div>' +
-        (p.id === "colab" && typeof window.__fwRenderColabControlsHtml === "function" ? window.__fwRenderColabControlsHtml() : '');
-      proMount.appendChild(card);
-    });
-
-    if (typeof window.__fwBindColabControls === "function") {
-      window.__fwBindColabControls(proMount);
-    }
-
-    proMount.querySelectorAll("[data-pace-provider]").forEach((sel) => {
-      sel.addEventListener("change", async (e) => {
-        const pid = e.target.getAttribute("data-pace-provider");
-        const prov = state.providers.find((x) => x.id === pid);
-        if (!prov) return;
-        const prevPace = prov.pace;
-        const prevIsAuto = prov.paceIsAuto;
-        const nextPace = e.target.value;
-        prov.pace = nextPace;
-        prov.paceIsAuto = nextPace === "Auto";
-        e.target.classList.toggle("is-auto-mode", prov.paceIsAuto);
-        const modeMap = { Auto: "auto", Burn: "burn", "Catch-Up": "catch_up", Slow: "slow", Hold: "hold" };
-        const burnKeyMap = { claude: "anthropic", codex: "openai", gemini: "gemini" };
-        const apiMode = modeMap[nextPace] || "auto";
-        const body = {};
-        if (["claude", "codex", "gemini", "colab", "bonsai", "ollama"].includes(pid)) {
-          body.provider_pacing = { [pid]: { mode: apiMode } };
-        }
-        if (burnKeyMap[pid]) {
-          body.burn_mode = { [burnKeyMap[pid]]: apiMode === "burn" };
-        }
-        try {
-          const res = await fetch("/api/toggles", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(body)
-          });
-          const data = await res.json().catch(() => ({}));
-          if (res.ok && data.ok) {
-            showToast(prov.name + " pace set to " + nextPace + " (live)");
-            if (typeof fetchLive === "function") fetchLive(true);
-          } else {
-            prov.pace = prevPace;
-            prov.paceIsAuto = prevIsAuto;
-            e.target.value = (prevPace === "Catch Up") ? "Catch-Up" : (prevPace === "Step Down" ? "Slow" : prevPace);
-            e.target.classList.toggle("is-auto-mode", prevIsAuto === true || (prevIsAuto !== false && e.target.value === "Auto"));
-            const err = data.error || ("HTTP " + res.status);
-            showToast(err === "loopback_only"
-              ? (prov.name + " write blocked over Tailscale (fw-daemon loopback-only write guard)")
-              : ("Could not update " + prov.name + " pace (" + err + ")"));
-          }
-        } catch (err) {
-          prov.pace = prevPace;
-          prov.paceIsAuto = prevIsAuto;
-          e.target.value = (prevPace === "Catch Up") ? "Catch-Up" : (prevPace === "Step Down" ? "Slow" : prevPace);
-          e.target.classList.toggle("is-auto-mode", prevIsAuto === true || (prevIsAuto !== false && e.target.value === "Auto"));
-          showToast("Could not reach /api/toggles for " + prov.name);
-        }
-      });
-    });
     syncTimelineQuotaSummary();
   }
 
@@ -47677,7 +47757,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   /* ═════════ 5. PROVIDER QUOTAS & PACE — inline editable ═════════ */
   async function initPacing() {
-    const mountQ = $("proQuotasMount");
+    const mountQ = $("paceGoal");
     if (!mountQ || $("fwW4Pacing")) return;
     const block = mountQ.closest(".pro-only") || mountQ.parentElement;
     const sec = el("div", "stack fw4-pacing-section");
@@ -78233,8 +78313,7 @@ html, body {
 #tab-monitor .quota-card,
 #tab-quotas .quota-card,
 #tab-quotas .tok-rank-row,
-#simpleQuotasMount .quota-card,
-#proQuotasMount .quota-card {
+#simpleQuotasMount .quota-card {
   content-visibility: auto;
   contain-intrinsic-size: auto 128px;
 }
