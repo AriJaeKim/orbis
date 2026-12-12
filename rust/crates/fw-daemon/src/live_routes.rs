@@ -4241,6 +4241,14 @@ pub(crate) fn respond_live(
     schedules: Option<&ScheduleAccess>,
     now: DateTime<Utc>,
 ) -> Response {
+    // The snapshot cache is shared across connections. Attach the group only
+    // to the outgoing JSON object, including on cache hits.
+    let respond = |mut body: Vec<u8>| {
+        let end = body.pop();
+        debug_assert_eq!(end, Some(b'}'));
+        body.extend_from_slice(format!(r#","tls_group":"{}"}}"#, head.tls_group).as_bytes());
+        json_bytes_response(200, body)
+    };
     let refresh = match parse_refresh_query(head.query) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -4292,7 +4300,7 @@ pub(crate) fn respond_live(
             {
                 let body = cached.body.to_vec();
                 guard.hits = guard.hits.saturating_add(1);
-                return json_bytes_response(200, body);
+                return respond(body);
             }
             guard.misses = guard.misses.saturating_add(1);
             Some(guard.generation)
@@ -4555,7 +4563,7 @@ pub(crate) fn respond_live(
             });
         }
     }
-    json_bytes_response(200, body)
+    respond(body)
 }
 
 #[derive(Deserialize)]
@@ -7453,6 +7461,18 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
         assert_eq!(rag_calls.load(Ordering::SeqCst), 1);
         assert_eq!(services.snapshot_cache_stats(), (2, 1));
 
+        // Reuse the same cached snapshot over different transports.
+        let raw = http_get(LIVE_PATH, &auth_hdr());
+        let mut head = crate::http::parse_head(&raw).unwrap();
+        for group in ["X25519MLKEM768", "X25519", "unknown"] {
+            head.tls_group = group;
+            let response = respond_live(&head, &snap, None, Some(&services), None, None, None, None, now);
+            let mut expected = b1.clone();
+            expected["tls_group"] = json!(group);
+            assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap(), expected);
+        }
+        assert_eq!(services.snapshot_cache_stats(), (5, 1));
+
         // 3. `?refresh=1` always bypasses and invalidates cache.
         let r_refresh = route_with_live_services(
             &http_get("/api/live?refresh=1", &auth_hdr()),
@@ -7464,7 +7484,7 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
         assert_eq!(r_refresh.status, 200);
         assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
         assert_eq!(rag_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(services.snapshot_cache_stats(), (2, 2));
+        assert_eq!(services.snapshot_cache_stats(), (5, 2));
         let b_refresh: Value = serde_json::from_slice(&r_refresh.body).unwrap();
         assert_eq!(b_refresh["refresh"], true);
 
@@ -7490,7 +7510,7 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
         );
         assert_eq!(r_hit2.status, 200);
         assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(services.snapshot_cache_stats(), (3, 3));
+        assert_eq!(services.snapshot_cache_stats(), (6, 3));
 
         // 5. Explicit dirty invalidation forces immediate recomputation.
         services.invalidate_live_cache();

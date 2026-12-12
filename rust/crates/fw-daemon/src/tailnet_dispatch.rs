@@ -10,11 +10,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
-    process::{Command, Stdio},
+    net::{SocketAddr, TcpStream},
+    time::{Duration, Instant},
 };
 
-const PEER_PROBE_TIMEOUT_SECS: &str = "3";
-const PEER_DISPATCH_TIMEOUT_SECS: &str = "10";
+const PEER_PROBE_TIMEOUT_SECS: u64 = 3;
+const PEER_DISPATCH_TIMEOUT_SECS: u64 = 10;
 const HTTPS_OK: u16 = 200;
 const HTTPS_CREATED: u16 = 201;
 const CREDENTIAL_ENV_PREFIX: &str = "FW_DELEGATION_PEER_TOKEN_";
@@ -27,8 +28,12 @@ struct CapacityResponse {
     capacity: Capacity,
 }
 
-pub(crate) fn probe(endpoint: &PeerEndpoint) -> Option<Capacity> {
-    let (status, body) = request::<()>(endpoint, "/v1/delegation/balance?scope=local", None)?;
+pub(crate) fn probe(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+) -> Option<Capacity> {
+    let (status, body) =
+        request::<()>(store, endpoint, "/v1/delegation/balance?scope=local", None)?;
     parse_probe_response(status, &body)
 }
 
@@ -46,12 +51,13 @@ fn parse_probe_response(status: u16, body: &[u8]) -> Option<Capacity> {
 }
 
 pub(crate) fn dispatch(
+    store: &crate::toggles::ToggleStore,
     endpoint: &PeerEndpoint,
     id: &str,
     input: &impl serde::Serialize,
 ) -> Response {
     map_dispatch_response(
-        request(endpoint, "/v1/delegates", Some(input)),
+        request(store, endpoint, "/v1/delegates", Some(input)),
         endpoint,
         id,
     )
@@ -95,11 +101,6 @@ fn dispatch_error(status: u16, code: &str, endpoint: &PeerEndpoint, id: &str) ->
     )
 }
 
-fn curl_config_line(key: &str, value: &str) -> String {
-    let value = value.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("{key} = \"{value}\"\n")
-}
-
 pub(crate) fn credential_env(name: &str, port: u16) -> String {
     let authority = format!("{name}:{port}");
     format!(
@@ -109,6 +110,7 @@ pub(crate) fn credential_env(name: &str, port: u16) -> String {
 }
 
 fn request<T: serde::Serialize>(
+    store: &crate::toggles::ToggleStore,
     endpoint: &PeerEndpoint,
     path: &str,
     payload: Option<&T>,
@@ -117,99 +119,102 @@ fn request<T: serde::Serialize>(
         &std::env::var(credential_env(&endpoint.name, endpoint.config.port)).ok()?,
     )
     .ok()?;
-    let mut config = curl_config_line(
-        "header",
-        &format!("Authorization: Bearer {}", token.raw_token()),
-    );
-    if let Some(payload) = payload {
-        config.push_str(&curl_config_line(
-            "header",
-            "Content-Type: application/json",
-        ));
-        config.push_str(&curl_config_line(
-            "data-binary",
-            &serde_json::to_string(payload).ok()?,
-        ));
-    }
+    let mode = store.load().ok()?.pq_tls;
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = mode.client(roots).ok()?;
+    let name = rustls::pki_types::ServerName::try_from(endpoint.name.clone()).ok()?;
+    let conn = rustls::ClientConnection::new(config.into(), name).ok()?;
     let port = endpoint.config.port;
-    let resolve = format!("{}:{port}:{}", endpoint.name, endpoint.ip);
-    let url = format!("https://{}:{port}{path}", endpoint.name);
-    let max_response = MAX_PEER_RESPONSE_BYTES.to_string();
-    let mut command = Command::new("curl");
-    command
-        .args([
-            "--disable",
-            "--silent",
-            "--noproxy",
-            "*",
-            "--proto",
-            "=https",
-            "--max-time",
-            if payload.is_some() {
-                PEER_DISPATCH_TIMEOUT_SECS
-            } else {
-                PEER_PROBE_TIMEOUT_SECS
-            },
-            "--max-filesize",
-            &max_response,
-            "--resolve",
-            &resolve,
-            "--config",
-            "-",
-            "--write-out",
-            "\n%{http_code}",
-            "--",
-            &url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    for (key, _) in std::env::vars_os().filter(|(key, _)| {
-        key.to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with(CREDENTIAL_ENV_PREFIX)
-    }) {
-        command.env_remove(key);
-    }
-    let mut child = command.spawn().ok()?;
-    let input_written = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(config.as_bytes()).is_ok());
-    let mut raw = Vec::new();
-    let limit = MAX_PEER_RESPONSE_BYTES + STATUS_TRAILER_BYTES;
-    let output_read = child.stdout.take().is_some_and(|stdout| {
-        stdout
-            .take((limit + 1) as u64)
-            .read_to_end(&mut raw)
-            .is_ok()
+    let addr = SocketAddr::new(endpoint.ip.parse().ok()?, port);
+    let timeout = Duration::from_secs(if payload.is_some() {
+        PEER_DISPATCH_TIMEOUT_SECS
+    } else {
+        PEER_PROBE_TIMEOUT_SECS
     });
-    if !input_written || !output_read || raw.len() > limit {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
+    let until = Instant::now() + timeout;
+    let socket = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let mut stream = rustls::StreamOwned::new(conn, Deadline { socket, until });
+    // HTTP/1.0 requests a close-delimited or fixed-length reply without chunking.
+    // No redirects, proxy lookup, DNS re-resolution or retry of a dispatch.
+    let (method, body) = match payload {
+        Some(value) => ("POST", serde_json::to_vec(value).ok()?),
+        None => ("GET", Vec::new()),
+    };
+    let mut request = format!(
+        "{method} {path} HTTP/1.0\r\nHost: {}:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
+        endpoint.name,
+        token.raw_token()
+    );
+    if payload.is_some() {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
     }
-    if !child.wait().ok()?.success() {
-        return None;
-    }
-    parse_status_trailer(&raw)
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    stream.write_all(&body).ok()?;
+    stream.flush().ok()?;
+    read_response(stream)
 }
 
-const STATUS_TRAILER_BYTES: usize = 4;
+struct Deadline {
+    socket: TcpStream,
+    until: Instant,
+}
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.socket
+            .set_read_timeout(Some(self.until.saturating_duration_since(Instant::now())))?;
+        self.socket.read(buf)
+    }
+}
+impl Write for Deadline {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.socket
+            .set_write_timeout(Some(self.until.saturating_duration_since(Instant::now())))?;
+        self.socket.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
 
-fn parse_status_trailer(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
-    let (body, status) = raw.split_at_checked(raw.len().checked_sub(STATUS_TRAILER_BYTES)?)?;
-    let status = std::str::from_utf8(status.strip_prefix(b"\n")?)
-        .ok()?
-        .parse()
+fn read_response(stream: impl Read) -> Option<(u16, Vec<u8>)> {
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    stream
+        .take((MAX_HEAD + MAX_PEER_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
         .ok()?;
-    Some((status, body.to_vec()))
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut res = httparse::Response::new(&mut headers);
+    let httparse::Status::Complete(offset) = res.parse(&bytes).ok()? else {
+        return None;
+    };
+    let body = &bytes[offset..];
+    if offset > MAX_HEAD || body.len() > MAX_PEER_RESPONSE_BYTES {
+        return None;
+    }
+    let mut saw_length = false;
+    for header in res.headers.iter() {
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if header.name.eq_ignore_ascii_case("content-length") {
+            if saw_length
+                || std::str::from_utf8(header.value)
+                    .ok()?
+                    .parse::<usize>()
+                    .ok()?
+                    != body.len()
+            {
+                return None;
+            }
+            saw_length = true;
+        }
+    }
+    Some((res.code?, body.to_vec()))
 }
 
 #[cfg(test)]
@@ -226,23 +231,24 @@ mod tests {
     }
 
     #[test]
-    fn curl_config_line_escapes_backslashes_and_quotes() {
-        let line = curl_config_line("data-binary", r#"{"prompt":"say \"hi\" \\ bye"}"#);
+    fn response_framing_and_bounds() {
+        let read = |bytes: &[u8]| read_response(bytes);
         assert_eq!(
-            line,
-            "data-binary = \"{\\\"prompt\\\":\\\"say \\\\\\\"hi\\\\\\\" \\\\\\\\ bye\\\"}\"\n"
+            read(b"HTTP/1.0 201 Created\r\nContent-Length: 2\r\n\r\n{}"),
+            Some((201, b"{}".to_vec()))
         );
-    }
-
-    #[test]
-    fn parse_status_trailer_splits_valid_and_rejects_malformed() {
-        let (status, body) = parse_status_trailer(b"{\"ok\":true}\n201").expect("valid trailer");
-        assert_eq!(status, 201);
-        assert_eq!(body, b"{\"ok\":true}");
-
-        assert!(parse_status_trailer(b"201").is_none());
-        assert!(parse_status_trailer(b"{\"ok\":true}201").is_none());
-        assert!(parse_status_trailer(b"{\"ok\":true}\n20x").is_none());
+        assert!(read(b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n{}").is_none());
+        assert!(read(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}").is_none());
+        assert!(
+            read(
+                &[
+                    b"HTTP/1.0 200 OK\r\n\r\n".as_slice(),
+                    &vec![0; MAX_PEER_RESPONSE_BYTES + 1]
+                ]
+                .concat()
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -307,7 +313,10 @@ mod tests {
         let mismatch = map_dispatch_response(Some((201, mismatched_id)), &endpoint, "del-123");
         assert_eq!(mismatch.status, 502);
         let mismatch_json: Value = serde_json::from_slice(&mismatch.body).expect("json");
-        assert_eq!(mismatch_json["error"]["code"], "peer_dispatch_outcome_unknown");
+        assert_eq!(
+            mismatch_json["error"]["code"],
+            "peer_dispatch_outcome_unknown"
+        );
 
         let rejected = map_dispatch_response(Some((409, b"{}".to_vec())), &endpoint, "del-123");
         assert_eq!(rejected.status, 409);
@@ -317,7 +326,10 @@ mod tests {
         let unknown = map_dispatch_response(Some((500, b"boom".to_vec())), &endpoint, "del-123");
         assert_eq!(unknown.status, 502);
         let unknown_json: Value = serde_json::from_slice(&unknown.body).expect("json");
-        assert_eq!(unknown_json["error"]["code"], "peer_dispatch_outcome_unknown");
+        assert_eq!(
+            unknown_json["error"]["code"],
+            "peer_dispatch_outcome_unknown"
+        );
 
         let transport_err = map_dispatch_response(None, &endpoint, "del-123");
         assert_eq!(transport_err.status, 502);

@@ -7,6 +7,10 @@ publish.workspace = true
 rust-version = "1.89"
 
 [dependencies]
+webpki-roots = "=1.0.12"
+httparse = "=1.10.1"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
@@ -30,4 +34,5 @@ libc.workspace = true
 windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_IO", "Win32_Security", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
 fw-hooks = { path = "../fw-hooks" }

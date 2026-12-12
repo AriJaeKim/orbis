@@ -88,7 +88,6 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    net::TcpStream,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -1364,7 +1363,7 @@ impl PromptTraceStore {
     /// Stream buffered and live [`PromptTraceEvent`] frames for `prompt_id` over SSE.
     pub(crate) fn serve_sse(
         &self,
-        mut stream: TcpStream,
+        mut stream: crate::tls::HttpStream,
         prompt_id: &str,
         after: Option<usize>,
         shutdown: Option<&AtomicBool>,

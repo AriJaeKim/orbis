@@ -14,7 +14,6 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     io::{self, Write},
-    net::TcpStream,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1589,13 +1588,14 @@ pub fn stream_to_writer<W: Write>(
     }
 }
 
-/// Stream an accepted SSE subscription over a loopback [`TcpStream`] with bounded write timeout.
+/// Stream an accepted SSE subscription over a loopback [`std::net::TcpStream`] with bounded write timeout.
 pub fn serve_sse_stream(
-    mut stream: TcpStream,
+    stream: impl Into<crate::tls::HttpStream>,
     mut subscription: EventSubscription,
     config: StreamConfig,
     shutdown: Option<&AtomicBool>,
 ) -> StreamExit {
+    let mut stream = stream.into();
     let _ = stream.set_nodelay(true);
     if stream
         .set_write_timeout(Some(config.write_timeout))

@@ -504,6 +504,8 @@ pub struct ToggleState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_goal: Option<PaceGoal>,
     #[serde(default)]
+    pub pq_tls: crate::tls::Mode,
+    #[serde(default)]
     pub provider_pacing: BTreeMap<String, ProviderPacingSettings>,
     #[serde(default)]
     pub burn_mode_models: BTreeMap<String, bool>,
@@ -532,6 +534,7 @@ impl Default for ToggleState {
             fleet_sharing: FleetSharingConfig::default(),
             providers: BTreeMap::new(),
             pace_goal: None,
+            pq_tls: Default::default(),
             provider_pacing: BTreeMap::new(),
             burn_mode_models: BTreeMap::new(),
             maximize_usage: None,
@@ -775,6 +778,8 @@ impl FleetSharingPatch {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TogglePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_tls: Option<crate::tls::Mode>,
     #[serde(default)]
     pub auto_clear: Option<bool>,
     #[serde(default)]
@@ -1110,6 +1115,9 @@ impl ToggleStore {
                 }
             }
         }
+        if let Some(mode) = patch.pq_tls {
+            next.pq_tls = mode;
+        }
         if let Some(goal) = &patch.pace_goal {
             next.pace_goal = Some(goal.clone());
         }
@@ -1214,6 +1222,9 @@ fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     if !value.is_object() {
         return Err(error(400, "invalid_request"));
     }
+    if value.get("pq_tls").is_some_and(serde_json::Value::is_null) {
+        return Err(error(400, "invalid_request"));
+    }
     let patch: TogglePatch =
         serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))?;
     patch.validate().map_err(map_toggle_error)?;
@@ -1249,6 +1260,7 @@ pub(crate) fn respond_toggles(
                 200,
                 &json!({
                     "schema_version": SCHEMA_VERSION,
+                    "tls_group": head.tls_group,
                     "toggles": toggles,
                     "pace_models": pace_models(),
                     "provider_pacing": toggles.provider_pacing,
@@ -1268,6 +1280,7 @@ pub(crate) fn respond_toggles(
             &json!({
                 "schema_version": SCHEMA_VERSION,
                 "ok": true,
+                "tls_group": head.tls_group,
                 "toggles": toggles,
                 "provider_pacing": toggles.provider_pacing,
                 "auto_routing_models": model_choices(),
