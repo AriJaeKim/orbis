@@ -79,7 +79,7 @@ pub fn parse_flexible_iso(raw: &str) -> Option<DateTime<Utc>> {
         .map(|naive| Utc.from_utc_datetime(&naive))
 }
 
-fn epoch_from_value(v: &Value, require_zone: bool) -> Option<f64> {
+pub(crate) fn epoch_from_value(v: &Value, require_zone: bool) -> Option<f64> {
     if let Some(x) = finite_f64(v) {
         let sec = if x.abs() > 1e11 { x / 1000.0 } else { x };
         return sec.is_finite().then_some(sec);
@@ -249,7 +249,7 @@ pub fn neutral_provider_display_name(source: &str) -> String {
     }
 }
 
-fn meter_fresh(
+pub(crate) fn meter_fresh(
     entry: &Map<String, Value>,
     status: &Map<String, Value>,
     source: &str,
@@ -296,14 +296,14 @@ fn meter_fresh(
     within(s, limit) && within(c, check_limit) && within(u, container_limit) && s <= c && c <= u
 }
 
-fn window_reset(win: &Map<String, Value>) -> Option<f64> {
+pub(crate) fn window_reset(win: &Map<String, Value>) -> Option<f64> {
     match win.get("resets_at_epoch") {
         Some(v) if !v.is_null() => epoch_from_value(v, false),
         _ => win.get("resets_at").and_then(|v| epoch_from_value(v, false)),
     }
 }
 
-fn window_value(win: &Map<String, Value>, now_epoch: f64) -> Option<f64> {
+pub(crate) fn window_value(win: &Map<String, Value>, now_epoch: f64) -> Option<f64> {
     if !now_epoch.is_finite() {
         return None;
     }
@@ -328,7 +328,10 @@ fn window_value(win: &Map<String, Value>, now_epoch: f64) -> Option<f64> {
     Some(pct)
 }
 
-fn codex_window(entry: &Map<String, Value>, minutes: f64) -> Option<&Map<String, Value>> {
+pub(crate) fn codex_window(
+    entry: &Map<String, Value>,
+    minutes: f64,
+) -> Option<&Map<String, Value>> {
     let mut matched = None;
     let mut count = 0usize;
     for key in ["primary", "secondary"] {

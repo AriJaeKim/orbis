@@ -294,6 +294,53 @@ fn status_check_health_exit_codes_and_redaction() {
 }
 
 #[test]
+fn pace_falls_back_to_fresh_daemon_windows_only_when_balance_is_missing() {
+    let tmp = TempDir::new("pace-live");
+    let daemon = tmp.path().join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    let run = || {
+        let out = run_fw(
+            &[
+                "pace",
+                "--json",
+                "--skill-dir",
+                tmp.path().to_str().unwrap(),
+                "--now",
+                NOW_ISO,
+            ],
+            &[],
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let mut status = json!({"updated_at": NOW_ISO, "meters": {"gemini": {
+        "ok": true, "stale": false, "as_of": NOW_ISO, "checked_at": NOW_ISO,
+        "primary": {"pct": 12, "window_min": 300, "resets_at": "2026-12-04T19:30:00Z"}
+    }}});
+    let path = daemon.join("status.json");
+    fs::write(&path, status.to_string()).unwrap();
+    let doc = run();
+    assert_eq!(doc["available"], true, "{doc}");
+    assert_eq!(doc["providers"][1]["used_pct"], 12.0);
+    assert_eq!(doc["providers"][1]["even_pct"], 49.5);
+    assert_eq!(doc["providers"][0]["known"], false);
+    status["meters"]["gemini"]["stale"] = json!(true);
+    fs::write(&path, status.to_string()).unwrap();
+    assert_eq!(run()["error"], "pace_no_usable_meters");
+    status["meters"]["gemini"]["stale"] = json!(false);
+    status["meters"]["codex"] = status["meters"]["gemini"].clone();
+    status["meters"]["claude"] = status["meters"]["gemini"].clone();
+    status["meters"]["claude"]["five_hour"] = status["meters"]["gemini"]["primary"].clone();
+    fs::write(path, status.to_string()).unwrap();
+    assert!(run()["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["known"] == true));
+    fs::write(daemon.join("balance_input.json"), "{}").unwrap();
+    assert_eq!(run()["error"], "pace_input_malformed");
+}
+
+#[test]
 fn pace_subcommand_neutral_labels_and_fail_closed() {
     let tmp = TempDir::new("pace");
     let skill = tmp.path().join("skill");
@@ -301,7 +348,7 @@ fn pace_subcommand_neutral_labels_and_fail_closed() {
     fs::create_dir_all(&daemon).unwrap();
     let skill_s = skill.to_string_lossy().to_string();
 
-    // Missing balance_input.json -> fail closed exit 1
+    // Both input files missing -> fail closed exit 1
     let miss = run_fw(&["pace", "--json", "--skill-dir", &skill_s, "--now", NOW_ISO], &[]);
     assert_eq!(miss.status.code(), Some(1));
     let miss_doc: Value = serde_json::from_slice(&miss.stdout).unwrap();

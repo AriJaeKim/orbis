@@ -231,11 +231,10 @@ impl Poll {
             .held_resets
             .update(ResetTimes::from_reading(reading.as_ref(), now), now);
         let (mut fields, scan_at) = self.pace_fields(reading.as_ref(), resets, now);
-        if let Some(at) = scan_at.or(claude_at) {
-            fields.insert("snapshot_at".into(), json!(zone.iso(at)));
-        }
-
-        if fields["weekly_pct"].is_null() && fields["session_pct"].is_null() {
+        if self.config.meters.iter().any(|name| name == "claude")
+            && fields["weekly_pct"].is_null()
+            && fields["session_pct"].is_null()
+        {
             fields.insert("error".into(), json!("no current Claude usage reading"));
         }
         self.meter_view.record("claude", now, claude);
@@ -272,6 +271,23 @@ impl Poll {
         } else {
             Value::Object(self.meter_view.render(&agents, zone, now, self.interval))
         };
+        // A failed probe also advances the worker clock. Only count observations.
+        let observed = |name: &str| {
+            let meter = &meters[name];
+            (meter["ok"] == true && meter["stale"] == false)
+                .then(|| meters::epoch(&meter["as_of"]))
+                .flatten()
+        };
+        let gemini_at = observed("gemini");
+        let codex_at = observed("codex");
+        if let Some(at) = [scan_at, claude_at, gemini_at, codex_at]
+            .into_iter()
+            .flatten()
+            .filter(|at| (0.0..=now).contains(at))
+            .reduce(f64::max)
+        {
+            fields.insert("snapshot_at".into(), json!(zone.iso(at)));
+        }
         fields.insert("meters".into(), meters);
         Value::Object(fields)
     }
@@ -362,6 +378,39 @@ mod tests {
         assert_eq!(snapshot["weekly_pct"], 55.0);
         assert!(snapshot["weekly_left_m"].is_null());
         assert!(snapshot["snapshot_at"].is_string());
+        fs::remove_dir_all(skill).unwrap();
+    }
+
+    #[test]
+    fn gemini_only_snapshot_uses_observation_time_without_claude_error() {
+        let skill = temp_root("fw-poll-gemini");
+        let dir = skill.join("daemon");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            skill.join("config.json"),
+            r#"{"meters":[],"limits_only":true}"#,
+        )
+        .unwrap();
+        let mut poll = Poll::new(&dir, Duration::from_secs(30));
+        poll.config.meters = vec!["gemini".into()];
+        let at = epoch_now().floor() - 5.0;
+        poll.meter_view.record(
+            "gemini",
+            at,
+            gemini::meter_entry(
+                &json!({
+                    "ok": true, "as_of": at,
+                    "primary": {"window_min": 300, "pct": 12, "resets_at_epoch": at + 900.0}
+                }),
+                &poll.config.zone,
+            ),
+        );
+        let snapshot = poll.snapshot();
+        assert_eq!(meters::epoch(&snapshot["snapshot_at"]), Some(at));
+        assert!(snapshot.get("error").is_none());
+        poll.meter_view
+            .record("gemini", at + 1.0, json!({"ok": false}));
+        assert!(poll.snapshot()["snapshot_at"].is_null());
         fs::remove_dir_all(skill).unwrap();
     }
 
@@ -489,6 +538,7 @@ mod tests {
         assert_eq!(rows["codex"]["primary"]["pct"], 75.0);
         assert_eq!(rows["codex"]["weekly"]["pct"], 75.0);
         assert!(rows["codex"]["secondary"].is_null());
+        assert_eq!(s["snapshot_at"], rows["codex"]["as_of"]);
         assert_eq!(rows["gemini"]["primary"]["pct"], 12.0);
         assert!(rows["gemini"]["secondary"].is_null());
         assert_eq!(s["gemini_meter"]["primary"]["pct"], 12.0);

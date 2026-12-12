@@ -122,6 +122,20 @@ using `local` or the peer's full Tailscale DNS name. A larger weight gives a hos
 ## Read-only MCP without a watcher
 
 Configure the client's stdio server to run the trusted local `fw-mcp` executable. Review the tools and client permissions before enabling the connection.
+For clients using `mcpServers`, replace both example paths with your executable and the same skill directory used by the daemon.
+
+```json
+{
+  "mcpServers": {
+    "fleet-watch": {
+      "command": "C:/Tools/fw-mcp.exe",
+      "args": ["--skill-dir", "C:/FleetWatch/data"]
+    }
+  }
+}
+```
+
+For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
 
 ## Read-only health report
 
