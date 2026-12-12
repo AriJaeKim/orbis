@@ -209,6 +209,8 @@ pub enum ScheduleCategory {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
     pub name: String,
     pub prompt: String,
     pub cadence: ScheduleCadence,
@@ -238,6 +240,8 @@ pub struct CreateScheduleRequest {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -261,6 +265,8 @@ pub struct UpdateScheduleRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
     pub id: String,
     pub name: String,
     pub prompt: String,
@@ -299,6 +305,8 @@ pub struct ScheduleRecord {
 /// exposes `prompt_len` (UTF-8 byte length) plus a bounded single-line `prompt_preview`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CompactScheduleRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
     pub id: String,
     pub name: String,
     pub prompt_len: usize,
@@ -364,6 +372,7 @@ impl ScheduleRecord {
     /// Project this record into a compact list row without serializing the full `prompt`.
     pub fn to_compact(&self) -> CompactScheduleRecord {
         CompactScheduleRecord {
+            core_id: self.core_id.clone(),
             id: self.id.clone(),
             name: self.name.clone(),
             prompt_len: self.prompt.len(),
@@ -389,6 +398,8 @@ impl ScheduleRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DueScheduleRun {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
     pub category: ScheduleCategory,
     pub schedule_id: String,
     pub name: String,
@@ -905,6 +916,13 @@ pub struct ScheduleStore {
     scan_count: AtomicUsize,
 }
 
+fn validate_core_id(id: Option<&str>) -> Result<(), ScheduleError> {
+    if id.is_some_and(|v| v != "review" && !crate::cores::valid_slug(v)) {
+        return Err(ScheduleError::InvalidInput("invalid core id".into()));
+    }
+    Ok(())
+}
+
 impl ScheduleStore {
     pub fn in_memory() -> Self {
         Self {
@@ -1020,6 +1038,7 @@ impl ScheduleStore {
         req: CreateScheduleRequest,
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
+        validate_core_id(req.core_id.as_deref())?;
         let name = validate_short_label(&req.name, "name", MAX_NAME_LEN)?;
         let prompt = validate_prompt(&req.prompt)?;
         let status = req.status.unwrap_or(ScheduleStatus::Active);
@@ -1043,6 +1062,7 @@ impl ScheduleStore {
             }
             let id = generate_schedule_id(staged)?;
             let record = ScheduleRecord {
+                core_id: req.core_id,
                 id: id.clone(),
                 name,
                 prompt,
@@ -1144,6 +1164,7 @@ impl ScheduleStore {
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
         let UpdateScheduleRequest {
+            core_id,
             name,
             prompt,
             cadence,
@@ -1153,7 +1174,9 @@ impl ScheduleStore {
             timezone,
             reasoning_effort,
         } = patch;
-        if name.is_none()
+        validate_core_id(core_id.as_deref().filter(|v| !v.is_empty()))?;
+        if core_id.is_none()
+            && name.is_none()
             && prompt.is_none()
             && cadence.is_none()
             && category.is_none()
@@ -1198,6 +1221,9 @@ impl ScheduleStore {
                 return Err(ScheduleError::InvalidInput(
                     "a completed schedule cannot change status or cadence".into(),
                 ));
+            }
+            if let Some(id) = core_id {
+                record.core_id = (!id.is_empty()).then_some(id);
             }
             if let Some(name) = name {
                 record.name = name;
@@ -1274,6 +1300,7 @@ impl ScheduleStore {
                 summary: None,
             });
             let run = DueScheduleRun {
+                core_id: record.core_id.clone(),
                 category: record.category,
                 schedule_id: record.id.clone(),
                 name: record.name.clone(),
@@ -1503,6 +1530,7 @@ impl ScheduleStore {
                 });
                 changed = true;
                 due.push(DueScheduleRun {
+                    core_id: record.core_id.clone(),
                     category: record.category,
                     schedule_id: record.id.clone(),
                     name: record.name.clone(),
@@ -1745,6 +1773,7 @@ impl ScheduleService {
                         break 'outer;
                     }
                     recovered.push_back(DueScheduleRun {
+                        core_id: record.core_id.clone(),
                         category: record.category,
                         schedule_id: record.id.clone(),
                         name: record.name.clone(),
@@ -1852,7 +1881,26 @@ impl ScheduleService {
         };
         let mut outcomes = Vec::with_capacity(runs.len());
         for run in &runs {
-            let dispatched = catch_unwind(AssertUnwindSafe(|| self.dispatcher.dispatch(run)));
+            let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                if let Some(id) = run.core_id.as_deref() {
+                    let mut task = run.clone();
+                    let dir = self.store.path.as_deref().and_then(Path::parent);
+                    let evidence = crate::cores::apply(
+                        dir,
+                        id,
+                        &mut task.prompt,
+                        &mut task.provider,
+                        &mut task.model,
+                        false,
+                    )?;
+                    let reply = self.dispatcher.dispatch(&task)?;
+                    if evidence && !crate::cores::verified(&reply) {
+                        return Err("core_evidence_missing".into());
+                    }
+                    return Ok(reply);
+                }
+                self.dispatcher.dispatch(run)
+            }));
             let (status, outcome) = match dispatched {
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
@@ -2016,6 +2064,7 @@ impl ScheduleService {
                         Some(entry.provider.clone())
                     };
                     due.push(DueScheduleRun {
+                        core_id: None,
                         category: if entry.id == crate::modular_choices::CALIBRATION_ID {
                             ScheduleCategory::ModelCalibration
                         } else {
@@ -2533,6 +2582,7 @@ mod tests {
 
     fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
         CreateScheduleRequest {
+            core_id: None,
             name: "15-min FW tick".into(),
             prompt: "Drain CORE and refill freed slots.".into(),
             cadence,
@@ -2878,6 +2928,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         let invalid_id = "sched-0000000000000000".to_owned();
         persisted.items.push(ScheduleRecord {
+            core_id: None,
             id: invalid_id.clone(),
             name: "corrupt-cron".into(),
             prompt: "should be isolated".into(),
@@ -3010,6 +3061,7 @@ mod tests {
         let make_records = |count: usize| -> PersistedSchedules {
             let items = (0..count)
                 .map(|i| ScheduleRecord {
+                    core_id: None,
                     id: format!("sched-{i:016x}"),
                     name: format!("sched-{i}"),
                     prompt: "tick".into(),
@@ -3311,6 +3363,7 @@ mod tests {
         assert_eq!(after.run_history, vec![run]);
         assert_eq!(
             ScheduleRecord {
+                core_id: None,
                 run_history: fired.run_history.clone(),
                 ..after.clone()
             },
@@ -3861,6 +3914,7 @@ mod tests {
         let persisted = PersistedSchedules {
             version: SCHEDULES_FILE_VERSION,
             items: vec![ScheduleRecord {
+                core_id: None,
                 id: "sched-00000000000000aa".into(),
                 name: "corrupt-cron".into(),
                 prompt: "never fires".into(),
@@ -4702,6 +4756,31 @@ mod tests {
     }
 
     #[test]
+    fn custom_core_schedules_resolve_at_dispatch_and_fail_closed() {
+        let dir = crate::storage::tests::temp_root("core-schedule");
+        let path = dir.join("custom-cores.json");
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/custom-core.schema.json")).unwrap();
+        let mut core = spec["examples"][0].clone();
+        core["profile"] = serde_json::json!("local-only");
+        let dispatcher = Arc::new(CaptureRunsDispatcher::default());
+        let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+        let service = ScheduleService::new(store, Box::new(dispatcher.clone()));
+        let mut request = interval_req("core example", 60);
+        request.core_id = Some("user-review".into());
+        let record = service.store().create(request, 0).unwrap();
+        service.request_run(&record.id, 1_000).unwrap();
+        std::fs::write(&path, serde_json::json!([core]).to_string()).unwrap();
+        assert_eq!(service.tick(1_000).succeeded, 1);
+        let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+        assert_eq!(run.provider.as_deref(), Some("local"));
+        assert!(run.prompt.contains("Identify correctness issues"));
+        std::fs::write(path, "[]").unwrap();
+        service.tick(61_000);
+        assert!(dispatcher.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn calibration_catalog_opt_in_dispatch_edits_and_manual_one_shot() {
         use crate::modular_choices::{CALIBRATION_ID, LoopToggleRequest, ModularChoicesStore};
         let dir = crate::storage::tests::temp_root("calibration-schedule");
@@ -4960,6 +5039,7 @@ mod tests {
         let short = store
             .create(
                 CreateScheduleRequest {
+                    core_id: None,
                     name: "Short prompt".into(),
                     prompt: "  check\tqueue\nnow  ".into(),
                     cadence: ScheduleCadence::Interval {
@@ -4993,6 +5073,7 @@ mod tests {
         let long = store
             .create(
                 CreateScheduleRequest {
+                    core_id: None,
                     name: "Long unicode prompt".into(),
                     prompt: long_prompt.clone(),
                     cadence: ScheduleCadence::Interval {
@@ -5136,6 +5217,7 @@ mod tests {
         let created = store
             .create(
                 CreateScheduleRequest {
+                    core_id: None,
                     name: "hint-check".into(),
                     prompt: "ping".into(),
                     cadence: ScheduleCadence::Interval { interval_secs: 60 },

@@ -962,6 +962,7 @@ enum Resource<'a> {
     RagEngine,
     RagCollections,
     RagPolicy,
+    Cores,
     Grants,
     LoopsCatalog,
     LoopsToggle,
@@ -1072,6 +1073,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/rag/collections" | "/api/rag/collections" => Some(Resource::RagCollections),
         RAG_ENGINE_PATH | LEGACY_RAG_ENGINE_PATH => Some(Resource::RagEngine),
         DYNAMIC_RAG_POLICY_PATH | LEGACY_DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
+        p if crate::cores::suffix(p).is_some() => Some(Resource::Cores),
         crate::grants::PATH => Some(Resource::Grants),
         LOOPS_CATALOG_PATH | LEGACY_LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
         LOOPS_TOGGLE_PATH | LEGACY_LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
@@ -1430,6 +1432,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::CustomScriptsConfig => "GET, HEAD, PUT",
         Resource::CustomScript(_) => "GET, HEAD, PUT, PATCH, DELETE",
         Resource::CustomScriptRun(_) => "POST",
+        Resource::Cores => "GET, POST, PATCH, DELETE",
         Resource::CustomHarnesses => "GET, POST, DELETE",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
@@ -1587,6 +1590,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::CustomScriptsConfig => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
         Resource::CustomScriptRun(_) => method == "POST",
+        Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
@@ -1756,6 +1760,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
         Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
         Resource::RagPolicy => MAX_RAG_POLICY_BODY_BYTES,
+        Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
         Resource::AutoPolicy => MAX_AUTO_POLICY_BODY_BYTES,
@@ -2331,6 +2336,7 @@ fn representation(
         | Resource::FilePolicy
         | Resource::FileCheck
         | Resource::RagPolicy
+        | Resource::Cores
         | Resource::Grants
         | Resource::LoopsCatalog
         | Resource::LoopsToggle
@@ -2794,6 +2800,7 @@ fn preflight_head<'a>(
                 | Resource::RagEngine
                 | Resource::RagCollections
                 | Resource::RagPolicy
+                | Resource::Cores
                 | Resource::Grants
                 | Resource::LoopsCatalog
                 | Resource::LoopsToggle
@@ -5856,6 +5863,14 @@ fn respond_preflighted(
             web_with_threads.get_or_insert_with(|| config.clone()).harness_dir =
                 Some(store.state_dir().to_owned());
         }
+        if let Some(config) = web_host {
+            web_with_threads
+                .get_or_insert_with(|| config.clone())
+                .core_dir = rw
+                .map(|r| r.daemon_dir.clone())
+                .or_else(|| live_services.and_then(|s| s.daemon_dir.clone()))
+                .or_else(|| config.core_dir.clone());
+        }
         return respond_api_prompt_with_all_stores(
             head.query,
             head.body,
@@ -5886,6 +5901,9 @@ fn respond_preflighted(
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
+    if res == Resource::Cores {
+        return crate::cores::respond(head, effective_daemon_dir);
+    }
     if res == Resource::Grants {
         return crate::grants::respond(head, effective_daemon_dir);
     }
@@ -7295,6 +7313,7 @@ impl LoopbackServer {
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
+                web_host_owned.core_dir = self.modular_choices.as_ref().map(|s|s.state_dir().to_owned());
                 if self.token.as_ref().is_some_and(|t| t.authorizes(head.authorization)) {
                     web_host_owned.harness_dir = self.custom_providers.as_ref()
                         .map(|store| store.state_dir().to_owned());
@@ -11999,6 +12018,141 @@ mod tests {
     }
 
     #[test]
+    fn core_routes_preserve_presets_and_reopen_saved_records() {
+        let dir = crate::storage::tests::temp_root("fw-cores-http");
+        let status = status();
+        let providers = providers();
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        assert_unauthorized(&send(&get("/v1/cores", "")), "no configured token");
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_rw_options(dir.clone(), dir.join("skills"));
+        let request = |path: &str, method: &str, authenticated: bool, body: &[u8]| {
+            let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let authorization = if authenticated {
+                auth(&format!("Bearer {TOKEN}"))
+            } else {
+                String::new()
+            };
+            write!(
+                socket,
+                "{method} {} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {}\r\n\r\n",
+                path,
+                body.len(),
+            ).unwrap();
+            socket.write_all(body).unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).unwrap();
+            let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+            let code = headers
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            (code, serde_json::from_str::<Value>(body).unwrap())
+        };
+
+        assert_eq!(request("/api/cores", "GET", false, b"").0, 401);
+        let (code, spec) = request("/v1/cores/template", "GET", true, b"");
+        assert_eq!(code, 200);
+        assert_eq!(spec, request("/api/cores/template", "GET", true, b"").1);
+        assert_eq!(
+            spec["schema"],
+            serde_json::from_str::<Value>(include_str!("../../../../docs/custom-core.schema.json"))
+                .unwrap()
+        );
+        let body = serde_json::to_vec(&spec["examples"][0]).unwrap();
+        assert_eq!(request("/api/cores", "POST", false, &body).0, 401);
+        assert_eq!(request("/api/cores", "POST", true, &body).0, 200);
+        assert_eq!(request("/v1/cores", "POST", true, &body).0, 409);
+        assert_eq!(request("/v1/cores/review", "DELETE", true, b"").0, 404);
+        assert_eq!(
+            request("/v1/cores/review", "PATCH", true, br#"{"name":"X"}"#).0,
+            404
+        );
+        assert_eq!(
+            request(
+                "/v1/cores/review/duplicate",
+                "POST",
+                true,
+                br#"{"id":"../bad"}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            request(
+                "/v1/cores/review/duplicate",
+                "POST",
+                true,
+                br#"{"id":"user-copy"}"#
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            request(
+                "/v1/cores/user-copy",
+                "PATCH",
+                true,
+                br#"{"model":"m1","provider":"codex","verification":"evidence","trigger":"check"}"#
+            )
+            .0,
+            200
+        );
+        let mut prompt = "Check this".to_owned();
+        let (mut provider, mut model) = (None, None);
+        assert_eq!(
+            crate::cores::apply(
+                Some(&dir),
+                "user-copy",
+                &mut prompt,
+                &mut provider,
+                &mut model,
+                true
+            ),
+            Ok(true)
+        );
+        assert!(prompt.contains("Identify correctness issues"));
+        assert_eq!(model.as_deref(), Some("m1"));
+        assert_eq!(provider.as_deref(), Some("codex"));
+        assert_eq!(
+            request(
+                "/api/cores/user-copy",
+                "PATCH",
+                true,
+                br#"{"enabled":false}"#
+            )
+            .0,
+            200
+        );
+        assert!(
+            crate::cores::apply(
+                Some(&dir),
+                "user-copy",
+                &mut prompt,
+                &mut provider,
+                &mut model,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(request("/api/cores/user-copy", "DELETE", true, b"").0, 200);
+        assert_eq!(
+            request("/v1/cores", "GET", true, b"").1["items"],
+            json!([spec["examples"][0]])
+        );
+    }
+
+    #[test]
     fn grants_require_auth_and_fail_closed_after_out_of_band_edits() {
         let dir = crate::storage::tests::temp_root("fw-grants-http");
         let status = status();
@@ -15156,6 +15310,7 @@ mod tests {
             .store()
             .create(
                 CreateScheduleRequest {
+                    core_id: None,
                     name: "nightly-check".into(),
                     prompt: "check fleet health".into(),
                     cadence: crate::schedules::ScheduleCadence::Interval { interval_secs: 3600 },

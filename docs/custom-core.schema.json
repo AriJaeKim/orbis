@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:orbis:custom-core:1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "maxLength": 48,
+      "description": "Unique lowercase slug starting with user-",
+      "pattern": "^user-[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 80,
+      "description": "Display name",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "Role and scope"
+    },
+    "instructions": {
+      "type": "string",
+      "maxLength": 8192,
+      "description": "Rules applied before each task"
+    },
+    "model": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "Model ID or empty for Automatic",
+      "pattern": "^([A-Za-z0-9][A-Za-z0-9_.:/-]*)?$"
+    },
+    "provider": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Provider ID or empty for Automatic",
+      "pattern": "^([A-Za-z0-9][A-Za-z0-9_.:/-]*)?$"
+    },
+    "harness": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Registered command ID without harness: (explicit chat only, overrides provider)",
+      "pattern": "^([A-Za-z0-9][A-Za-z0-9_.:/-]*)?$"
+    },
+    "trigger": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "Optional case-insensitive substring required in the task"
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "inherit",
+        "local-only"
+      ],
+      "description": "Inherit current permissions or restrict execution to local inference without CLI tools"
+    },
+    "verification": {
+      "type": "string",
+      "enum": [
+        "none",
+        "evidence"
+      ],
+      "description": "Evidence requires an Evidence: line in the answer"
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "Allow selection and execution"
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "description",
+    "instructions",
+    "model",
+    "provider",
+    "harness",
+    "trigger",
+    "profile",
+    "verification",
+    "enabled"
+  ],
+  "examples": [
+    {
+      "id": "user-review",
+      "name": "Review",
+      "description": "Review changes",
+      "instructions": "Identify correctness issues and give concrete examples.",
+      "model": "",
+      "provider": "",
+      "harness": "",
+      "trigger": "",
+      "profile": "inherit",
+      "verification": "none",
+      "enabled": true
+    },
+    {
+      "id": "user-audit",
+      "name": "Audit",
+      "description": "Review changes",
+      "instructions": "Identify correctness issues and give concrete examples.",
+      "model": "",
+      "provider": "",
+      "harness": "",
+      "trigger": "audit",
+      "profile": "inherit",
+      "verification": "evidence",
+      "enabled": true
+    }
+  ]
+}

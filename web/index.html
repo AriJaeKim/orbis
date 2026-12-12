@@ -15665,6 +15665,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span>Clarify</span>
                 <span class="clarify-pill-state" id="composerClarifyState">OFF</span>
               </button>
+              <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
               <div class="delegate-quick-wrap pro-only" id="composerDelegateWrap">
                 <button class="delegate-pill is-smart" id="composerDelegatePill" type="button" aria-expanded="false" aria-controls="composerDelegateMenu">
                   <span class="led accent" id="composerDelegateLed"></span>
@@ -16122,6 +16123,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <button class="fw-proj-pill" type="button" data-proj-prompt="Propose the highest-leverage next slice for this project's goal.">Next slice idea</button>
                   <button class="fw-proj-pill" type="button" data-proj-prompt="Review active rule overrides and check for conflicts with global rules.">Audit rule overrides</button>
                 </div>
+              <label class="mono" data-core-label="project">Core <select class="tool-select" data-user-core="project" aria-label="project Core"><option value="">Automatic</option></select></label>
                 <textarea class="fw-proj-textarea" id="fwProjPrompterInput" placeholder="Prompt this project's orchestrator with full project context &amp; rule overrides..."></textarea>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                   <span class="mono" id="fwProjPrompterStatus" style="font-size:11px;color:var(--ink-3);">Scoped to project goal, queue, docs &amp; overrides</span>
@@ -19004,6 +19006,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              ══════════════════════════════════════════════════ -->
         <div class="settings-page" id="settingsPageEngine" role="tabpanel" aria-labelledby="settingsTabEngine" data-settings-page-panel="engine">
 
+          <details class="core-connect-card" id="userCores">
+            <summary class="setting-group-label">User Cores</summary>
+            <p class="setting-desc">Define a role and routing rules. Blank targets use the current selection. A chat choice overrides the Auto-Delegate default.</p>
+            <select class="tool-select" id="coreEditChoice" aria-label="Edit Core"></select>
+            <button type="button" class="mini-btn" id="coreNew">New</button>
+            <button type="button" class="mini-btn" id="coreClone">Duplicate</button>
+            <button type="button" class="mini-btn" id="coreRemove">Delete</button>
+            <div id="coreFields" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;margin:14px 0"></div>
+            <button type="button" class="keycap-btn is-accent" id="coreSave">Save Core</button>
+            <button type="button" class="mini-btn" id="coreCopy">Copy AI Template</button>
+            <button type="button" class="mini-btn" id="coreSchema">Download Schema</button>
+            <details><summary>Import JSON</summary>
+              <textarea id="corePaste" class="fw-proj-textarea" aria-label="Core JSON" maxlength="65536"></textarea>
+              <button type="button" class="mini-btn" id="coreImport">Load into editor</button>
+            </details>
+            <p role="status" id="coreMessage"></p>
+          </details>
           <!-- Install / Connect Your Own Core (synced 2-way with Customize FW) -->
           <div class="setting-group" id="settingsCoreGroup">
             <div class="setting-row" style="padding-bottom:2px;">
@@ -20033,6 +20052,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <div class="orch-t3-quick-bar" id="orchToolsMenu" hidden>
         <button class="orch-starter-chip" id="orchSuggestBtn" type="button" aria-expanded="false" aria-controls="orchStarters">Suggest</button>
         <button class="orch-starter-chip" id="orchClarify" type="button" role="switch" aria-checked="false">Clarify: OFF</button>
+              <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
         <button class="orch-starter-chip" id="orchDelegate" type="button" aria-expanded="false" aria-controls="orchDelegateSheet"></button>
       </div>
       <div class="orch-side-chats-bar" id="orchSideChatsBar" hidden aria-hidden="true" aria-label="Side chats">
@@ -20125,6 +20145,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <strong id="orchDelegateTitle">Auto-Delegate</strong>
         <button class="orch-button" id="orchDelegateDone" type="button">Done</button>
       </header>
+              <label class="mono" data-core-label="delegate">Core <select class="tool-select" data-user-core="delegate" aria-label="delegate Core"><option value="">Automatic</option></select></label>
       <label>Mode
         <select id="orchDelegateMode">
           <option value="off">Off</option>
@@ -21803,6 +21824,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function harnessHeaders() {
     return { "Content-Type": "application/json", Authorization: "Bearer " + harnessBearer };
   }
+  window.sendProjectPrompt = body => fetch("/api/prompt", {
+    method: "POST", credentials: "same-origin", redirect: "error",
+    headers: window.userCores?.needsBearer?.(body) ? harnessHeaders() : { "Content-Type": "application/json" },
+    body
+  });
   function setupHarnesses() {
     const form = $("harnessForm");
     if (!form) return;
@@ -36264,6 +36290,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               if (ma && ma.trim()) {
                 extra.max_agents = ma.trim();
               }
+              Object.assign(extra, window.userCores?.selection?.("chat", dm));
               return extra;
             } catch (_) { return {}; }
           })()),
@@ -36272,7 +36299,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let resp = await fetch("/api/prompt", {
         method: "POST",
         credentials: "same-origin",
-        headers: window.fwHarnessTargets?.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
+        headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
         signal: ac.signal,
         body: promptBody,
       });
@@ -36281,7 +36308,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         resp = await fetch("/api/prompt", {
           method: "POST",
           credentials: "same-origin",
-          headers: window.fwHarnessTargets?.has(sel.provider) ? harnessHeaders() : { "Content-Type": "application/json" },
+          headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
           signal: ac.signal,
           body: promptBody,
         });
@@ -54508,21 +54535,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return low || "auto";
       })();
       const normModel = (orchModel && !/\s/.test(String(orchModel))) ? String(orchModel) : "";
-      const projPromptBody = JSON.stringify({ prompt: text, history: projHistory, provider: normProv, model: normModel });
-      let resp = await fetch("/api/prompt", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: projPromptBody,
-      });
+      const projPromptBody = JSON.stringify({ ...window.userCores?.selection?.("project"), prompt: text, history: projHistory, provider: normProv, model: normModel });
+      let resp = await window.sendProjectPrompt(projPromptBody);
       if (resp.status === 401) {
         await fetch("/", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
-        resp = await fetch("/api/prompt", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: projPromptBody,
-        });
+        resp = await window.sendProjectPrompt(projPromptBody);
       }
       const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
       if (resp.ok && data.ok && data.reply) {
@@ -78187,6 +78204,7 @@ html, body {
         <button class="mini-btn fw-danger-btn fw-cfg-btn" id="fwCfgDlgDeleteBtn" type="button" hidden>Delete</button>
       </div>
       <div class="fw-cfg-foot-right">
+              <label class="mono" data-core-label="schedule">Core <select class="tool-select" data-user-core="schedule" aria-label="schedule Core"><option value="">Automatic</option></select></label>
         <button class="keycap-btn fw-cfg-btn" id="fwCfgDlgCancelBtn" type="button">Cancel</button>
         <button class="keycap-btn is-accent fw-cfg-btn" id="fwCfgDlgSaveBtn" type="submit">Save Entry</button>
       </div>
@@ -78540,6 +78558,11 @@ html, body {
     const existing = entryId ? list.find((item) => item && item.id === entryId) || null : null;
 
     activeDomain = domainKey;
+    const corePicker = document.querySelector('[data-user-core="schedule"]');
+    if (corePicker) {
+      corePicker.parentElement.hidden = domainKey !== "schedules";
+      corePicker.value = existing?.core_id || "";
+    }
     activeEditingId = existing ? existing.id : null;
 
     if (dlgTitle) dlgTitle.textContent = (existing ? "Edit " : "New ") + schema.label;
@@ -78628,6 +78651,7 @@ html, body {
     const id = existing
       ? existing.id
       : ("custom-" + activeDomain + "-" + (slugify(values.name || values.label || activeDomain) || "entry").slice(0, 24) + "-" + Date.now().toString(36));
+    if (activeDomain === "schedules") values.core_id = document.querySelector('[data-user-core="schedule"]')?.value || "";
 
     const nextEntry = Object.assign({}, existing || {}, values, {
       id,
@@ -78669,6 +78693,7 @@ html, body {
               status: enabled ? "active" : "paused"
             };
 
+        if (values.core_id || hasDaemonId) body.core_id = values.core_id;
         const res = hasDaemonId
           ? await apiJson("/v1/schedules/" + encodeURIComponent(existing.daemon_id), {
               method: "PATCH",
@@ -93813,6 +93838,132 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     else if (changes.length || records.some(record => record.target.id === "fwOrchOutputs")) syncToolbar();
   }).observe(stream, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-streaming", "hidden"] });
   syncRows();
+})();
+</script>
+<script id="userCoreEditor">
+(() => {
+  const el = id => document.getElementById(id);
+  const picker = el("coreEditChoice");
+  const message = el("coreMessage");
+  const controls = new Map();
+  const selectors = () => [...document.querySelectorAll("[data-user-core]")];
+  let spec, rows = [], editing = "", source = "";
+  const current = key => selectors().find(s => s.dataset.userCore === key)?.value || "";
+  window.userCores = {
+    selection(key, mode) {
+      const id = current(key) || (key === "chat" && mode && mode !== "off" ? current("delegate") : "");
+      return id ? {core_id:id} : {};
+    },
+    needsBearer(body) {
+      const id = JSON.parse(body).core_id;
+      return rows.some(r => r.id === id && r.harness);
+    }
+  };
+  async function api(path = "", method = "GET", data) {
+    const res = await fetch("/v1/cores" + path, {method, credentials:"same-origin", cache:"no-store",
+      headers:{"Content-Type":"application/json"}, body:data && JSON.stringify(data)});
+    if (!res.ok) throw Error("Core request failed (" + res.status + "). Check the slug, fields and connection.");
+    return res.json();
+  }
+  function show(row, clone = false) {
+    const locked = row?.id === "review" && !clone;
+    source = clone ? row.id : "";
+    editing = clone ? "" : row?.id || "";
+    picker.value = editing;
+    el("coreSave").disabled = locked;
+    el("coreRemove").disabled = !editing || locked;
+    el("coreClone").disabled = !editing;
+    for (const [key,input] of controls) {
+      input.disabled = locked || (key === "id" && !!editing);
+      if (key === "enabled") input.checked = row?.enabled ?? true;
+      else input.value = row?.[key] ?? (input.options ? input.options[0].value : "");
+    }
+    if (!editing) controls.get("id").value = "user-" + Date.now().toString(36);
+    if (clone) controls.get("name").value += " copy";
+  }
+  function fields() {
+    el("coreFields").replaceChildren();
+    for (const [key,f] of Object.entries(spec.schema.properties)) {
+      const label = document.createElement("label");
+      label.textContent = key.charAt(0).toUpperCase() + key.slice(1);
+      const input = document.createElement(f.enum ? "select" : f.maxLength > 256 ? "textarea" : "input");
+      input.className = "fw-proj-select";
+      input.style.cssText = "display:block;box-sizing:border-box;width:100%;margin:4px 0";
+      if (f.type === "boolean") { input.type = "checkbox"; input.style.width = "auto"; }
+      if (f.enum) for (const v of f.enum) input.add(new Option(v,v));
+      if (f.maxLength) input.maxLength = f.maxLength;
+      if (f.pattern) input.pattern = f.pattern;
+      if (key === "instructions") { input.rows = 5; label.style.gridColumn = "1/-1"; }
+      const help = document.createElement("small");
+      help.className = "setting-desc";
+      help.textContent = f.description;
+      label.append(input,help);
+      el("coreFields").append(label);
+      controls.set(key,input);
+    }
+  }
+  async function refresh(id) {
+    const data = await api();
+    rows = data.presets.concat(data.items);
+    for (const s of [picker,...selectors()]) {
+      const previous = s.value;
+      s.replaceChildren(new Option(s === picker ? "New Core" : "Automatic",""));
+      for (const row of rows) if (s === picker || row.enabled) s.add(new Option(row.name + " (" + row.id + ")", row.id));
+      s.value = previous;
+      if (s.selectedIndex < 0) s.selectedIndex = 0;
+      if (s !== picker) s.onchange = () => {
+        for (const peer of selectors()) if (peer.dataset.userCore === s.dataset.userCore) peer.value = s.value;
+      };
+    }
+    show(rows.find(r => r.id === id));
+  }
+  function action(id,run) {
+    el(id).onclick = async () => {
+      message.textContent = "";
+      try { await run(); } catch (e) { message.textContent = e.message; }
+    };
+  }
+  async function init() {
+    spec = await api("/template");
+    fields();
+    await refresh();
+    picker.onchange = () => show(rows.find(r => r.id === picker.value));
+    action("coreNew", () => show());
+    action("coreClone", () => show(rows.find(r => r.id === editing),true));
+    action("coreSave", async () => {
+      const data = Object.fromEntries([...controls].map(([k,c]) => [k,k === "enabled" ? c.checked : c.value]));
+      if (!data.name.trim() || [...controls.values()].some(c => !c.reportValidity())) throw Error("Check name and field formats.");
+      await api(source ? "/" + source + "/duplicate" : editing ? "/" + editing : "",editing ? "PATCH" : "POST",data);
+      await refresh(data.id);
+      message.textContent = "Saved.";
+    });
+    action("coreRemove", async () => {
+      if (!confirm("Delete " + editing + "? Schedules using it will stop executing.")) return;
+      await api("/" + editing,"DELETE");
+      await refresh();
+    });
+    action("coreCopy", async () => {
+      await navigator.clipboard.writeText(JSON.stringify(spec,null,2));
+      message.textContent = "Template copied.";
+    });
+    action("coreSchema", () => {
+      const link = document.createElement("a");
+      link.download = "custom-core.schema.json";
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(spec.schema,null,2)],{type:"application/json"}));
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href),1000);
+    });
+    action("coreImport", () => {
+      const v = JSON.parse(el("corePaste").value);
+      if (!v || Object.keys(v).length !== controls.size || [...controls].some(([k,c]) =>
+        typeof v[k] !== (k === "enabled" ? "boolean" : "string") ||
+        (c.options && !spec.schema.properties[k].enum.includes(v[k])))) throw Error("Use a complete Core from the current template.");
+      show();
+      for (const [k,c] of controls) if (k === "enabled") c.checked = v[k]; else c.value = v[k];
+      message.textContent = "Review the imported Core before saving.";
+    });
+  }
+  init().catch(e => { message.textContent = e.message; });
 })();
 </script>
 </body>
