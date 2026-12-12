@@ -30943,7 +30943,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const subRunning = (window.__fwOrchSubagents && typeof window.__fwOrchSubagents.runningCount === "number")
         ? window.__fwOrchSubagents.runningCount : 0;
       const t3Running = typeof t3a.running_runs === "number" ? t3a.running_runs : 0;
-      const promptRunning = window.__fwOrchPromptActive ? 1 : 0;
+      const promptRunning = window.__fwWorkingTurns ? window.__fwWorkingTurns.size : (window.__fwOrchPromptActive ? 1 : 0);
       const realActiveStreams = (gq.available || typeof t3a.running_runs === "number" || subRunning > 0 || promptRunning > 0)
         ? (runLen + Math.max(t3Running, subRunning, promptRunning) + activeRemoteOuterIds.length)
         : null;
@@ -34174,7 +34174,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     let hasNew = false;
     let demoRunning = false;
     let demoTimerId = null;
-    let liveRunning = false;
     let awaitingClarification = false;
     let previousLiveStatus;
 
@@ -34323,11 +34322,48 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return { modelChip, routeChip, scopeChip, extraChip, isAuto };
     }
 
-    let fwWorkTimerId = 0;
-    let fwWorkStartedAt = 0;
-    let latestWorkSnapshot = null;
-    let fwTraceSource = null;
-    let activeLivePromptId = "";
+    // Every chat thread owns at most one live turn: bubble, trace stream, timer and abort controller.
+    const fwWorkingTurns = window.__fwWorkingTurns = new Map();
+    const FW_MAIN_TURN_KEY = "__main__";
+    const MAX_TURN_STORE_EVENTS = 500;
+    const fwTurnKey = (threadId) => String(threadId || "") || FW_MAIN_TURN_KEY;
+    const fwViewedTurnKey = () => fwTurnKey(window.__fwActiveChatThreadId);
+    // The viewed thread's turn, or null when that thread is idle. Other threads' turns keep running in the Map.
+    Object.defineProperty(window, "__fwWorkingTurn", {
+      configurable: true,
+      get: () => fwWorkingTurns.get(fwViewedTurnKey()) || null
+    });
+    const liveRunning = () => fwWorkingTurns.has(fwViewedTurnKey());
+    // The shared trace store follows one turn at a time; this is the turn it currently shows.
+    let fwStoreOwner = null;
+
+    function fwBeginTurn(threadId, promptId, abortController = null) {
+      const key = fwTurnKey(threadId);
+      let turn = fwWorkingTurns.get(key);
+      if (!turn) {
+        turn = { key, threadId: String(threadId || ""), promptId, wrap: null, startedAt: 0, traceSource: null, timerId: 0,
+          abortController, accepted: false, recoverReply: null, storeEvents: [] };
+        fwWorkingTurns.set(key, turn);
+      }
+      return turn;
+    }
+
+    function fwReleaseTurn(turn) {
+      if (turn.traceSource) {
+        try { turn.traceSource.close(); } catch (_) {}
+        turn.traceSource = null;
+      }
+      if (turn.timerId) { fwStopInterval(turn.timerId); turn.timerId = 0; }
+      if (turn.wrap) turn.wrap.remove();
+    }
+
+    // Re-seeds the shared trace store with a turn the user switched to, replaying what it already received.
+    function fwAdoptStore(turn) {
+      if (!turn?.adoptStore || fwStoreOwner === turn) return;
+      fwStoreOwner = turn;
+      turn.adoptStore();
+    }
+    window.__fwAdoptWorkingTurn = fwAdoptStore;
 
     function fmtWorkElapsed(ms) {
       const secs = Math.max(0, Math.floor((ms || 0) / 1000));
@@ -34706,10 +34742,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return details;
     }
 
-    // One composer turn can run at a time. Its DOM and subscriptions outlive thread renders.
-    function syncOrchWorkingBubble(active, promptId) {
-      const existing = window.__fwWorkingTurn?.wrap;
-      window.__fwOrchPromptActive = Boolean(active);
+    // Every thread may run its own turn. A turn's DOM and subscriptions outlive thread renders.
+    function syncOrchWorkingBubble(active, promptId, threadId = window.__fwOrchRunningThreadId || "") {
+      const key = fwTurnKey(threadId);
+      let turn = fwWorkingTurns.get(key);
+      // A late end for an earlier prompt must not stop the newer turn on the same thread.
+      if (turn && promptId && turn.promptId && turn.promptId !== promptId) return;
+      const finished = !active && turn;
+      if (finished) {
+        fwReleaseTurn(turn);
+        fwWorkingTurns.delete(key);
+      } else if (active && !turn) {
+        turn = fwBeginTurn(threadId, promptId);
+      }
+      window.__fwOrchPromptActive = fwWorkingTurns.size > 0;
       if (typeof window.__fwRefreshOrchPipeline === "function") {
         try { window.__fwRefreshOrchPipeline(); } catch (_) {}
       }
@@ -34726,26 +34772,27 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         try { window.__fwPollPendingSecrets(); } catch (_) {}
       }
       if (!active) {
-        if (fwTraceSource) {
-          try { fwTraceSource.close(); } catch (_) {}
-          fwTraceSource = null;
-        }
-        if (fwWorkTimerId) { fwStopInterval(fwWorkTimerId); fwWorkTimerId = 0; }
-        if (existing) existing.remove();
-        window.__fwWorkingTurn = null;
-        try {
-          window.dispatchEvent(new CustomEvent("fw:orch-working-state", {
-            detail: { active: false, promptId: promptId || "" }
-          }));
-        } catch (_) {}
-        if (typeof window.fwOrbitEmitRealTrace === "function") {
+        // Another thread's turn ending must not close the trace the shared store still follows.
+        const ownedStore = !finished || fwStoreOwner === turn;
+        if (finished && fwStoreOwner === turn) fwStoreOwner = null;
+        if (ownedStore || fwWorkingTurns.size === 0) {
           try {
-            window.fwOrbitEmitRealTrace({ kind: "prompt_end", active: false, promptId: promptId || "", title: "Prompt finished" });
+            window.dispatchEvent(new CustomEvent("fw:orch-working-state", {
+              detail: { active: false, promptId: promptId || "" }
+            }));
           } catch (_) {}
+          if (typeof window.fwOrbitEmitRealTrace === "function") {
+            try {
+              window.fwOrbitEmitRealTrace({ kind: "prompt_end", active: false, promptId: promptId || "", title: "Prompt finished" });
+            } catch (_) {}
+          }
+        }
+        if (!fwStoreOwner && fwWorkingTurns.size) {
+          fwAdoptStore(fwWorkingTurns.get(fwViewedTurnKey()) || [...fwWorkingTurns.values()].at(-1));
         }
         return;
       }
-      if (existing) return;
+      if (turn.wrap) return;
       fwResolvedRoute = null;
       const info = getLiveRoutingTelemetry();
       if (typeof window.fwOrbitEmitRealTrace === "function") {
@@ -34760,7 +34807,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           });
         } catch (_) {}
       }
-      fwWorkStartedAt = Date.now();
+      const fwWorkStartedAt = turn.startedAt = Date.now();
+      let latestWorkSnapshot = null;
       const traceEvents = [];
       const traceRowById = new Map();
       latestWorkSnapshot = {
@@ -34785,9 +34833,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       const wrap = document.createElement("div");
       wrap.id = "fwOrchWorkingBubble";
-      const threadId = window.__fwOrchRunningThreadId || "";
-      const turn = window.__fwWorkingTurn = { threadId, promptId, wrap, startedAt: fwWorkStartedAt };
-      const current = () => window.__fwWorkingTurn === turn;
+      turn.wrap = wrap;
+      // The finished reply reads this turn's activity summary, whichever thread is on screen.
+      Object.defineProperty(turn, "snapshot", { configurable: true, get: () => latestWorkSnapshot });
+      const current = () => fwWorkingTurns.get(key) === turn;
+      // Trace events reach the shared store only while it follows this turn; the turn keeps them for a later replay.
+      const emitStoreEvent = (event) => {
+        turn.storeEvents.push(event.detail);
+        if (turn.storeEvents.length > MAX_TURN_STORE_EVENTS) turn.storeEvents.shift();
+        if (fwStoreOwner === turn) window.dispatchEvent(event);
+      };
       wrap.className = "fw-working-bubble fw-gem-activity-card";
       wrap.setAttribute("role", "status");
       wrap.setAttribute("aria-live", "polite");
@@ -34978,7 +35033,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           } catch (_) {}
         }
         try {
-          window.dispatchEvent(new CustomEvent("fw:orch-trace-event", {
+          emitStoreEvent(new CustomEvent("fw:orch-trace-event", {
             detail: {
               promptId: promptId || "",
               kind,
@@ -35010,7 +35065,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ingestTraceEvent(item);
       }
       async function pollPromptTrace(recovering = false) {
-        const streaming = fwTraceSource && fwTraceSource.readyState === window.EventSource.OPEN;
+        const streaming = turn.traceSource && turn.traceSource.readyState === window.EventSource.OPEN;
         if (!promptId || (!recovering && (traceDone || streaming))) return;
         const res = await fetch(tracePath + "&after=" + traceCursor, { cache: "no-store", signal: AbortSignal.timeout(TRACE_TIMEOUT_MS) });
         if (!res.ok) return;
@@ -35059,17 +35114,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       if (promptId && !window.FW_DEMO && typeof window.EventSource === "function") {
         try {
-          if (fwTraceSource) {
-            try { fwTraceSource.close(); } catch (_) {}
-            fwTraceSource = null;
-          }
           const traceUrl = tracePath + "&stream=1";
           const es = new window.EventSource(traceUrl);
-          fwTraceSource = es;
+          turn.traceSource = es;
           let sseSawEvent = false;
           let sseFailed = false;
           const onTraceMsg = (ev) => {
-            if (!current() || fwTraceSource !== es) {
+            if (!current() || turn.traceSource !== es) {
               try { es.close(); } catch (_) {}
               return;
             }
@@ -35104,7 +35155,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             if (ev.type === "done" || payload.done === true) {
               traceDone = true;
               try { es.close(); } catch (_) {}
-              if (fwTraceSource === es) fwTraceSource = null;
+              if (turn.traceSource === es) turn.traceSource = null;
             }
           };
           es.onmessage = onTraceMsg;
@@ -35116,7 +35167,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             if (!sseSawEvent || es.readyState === window.EventSource.CLOSED) {
               sseFailed = true;
               try { es.close(); } catch (_) {}
-              if (fwTraceSource === es) fwTraceSource = null;
+              if (turn.traceSource === es) turn.traceSource = null;
               if (current()) {
                 cLiveStatus.textContent = "Trace: Polling fallback";
               }
@@ -35168,20 +35219,30 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         stream.appendChild(wrap);
         stream.scrollTop = stream.scrollHeight;
       }
-      try {
-        window.dispatchEvent(new CustomEvent("fw:orch-working-state", {
-          detail: {
-            active: true,
-            promptId: promptId || "",
-            prompt: window.__fwLastPromptText || "",
-            wrap,
-            startedAt: fwWorkStartedAt,
-            modelChip: info.modelChip,
-            routeChip: info.routeChip,
-            scopeChip: info.scopeChip + " · " + info.extraChip
-          }
-        }));
-      } catch (_) {}
+      const announceStore = () => {
+        try {
+          window.dispatchEvent(new CustomEvent("fw:orch-working-state", {
+            detail: {
+              active: true,
+              promptId: promptId || "",
+              prompt: window.__fwLastPromptText || "",
+              wrap,
+              startedAt: fwWorkStartedAt,
+              modelChip: info.modelChip,
+              routeChip: info.routeChip,
+              scopeChip: info.scopeChip + " · " + info.extraChip
+            }
+          }));
+        } catch (_) {}
+      };
+      turn.adoptStore = () => {
+        announceStore();
+        turn.storeEvents.forEach((detail) => {
+          try { window.dispatchEvent(new CustomEvent("fw:orch-trace-event", { detail })); } catch (_) {}
+        });
+      };
+      fwStoreOwner = turn;
+      announceStore();
 
       let tracePollInFlight = false;
       const WORK_ACTIVITY_LIVE_INTERVAL_MS = 10000;
@@ -35372,7 +35433,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             tasks
           };
           try {
-            window.dispatchEvent(new CustomEvent("fw:orch-poll-snapshot", {
+            if (fwStoreOwner === turn) window.dispatchEvent(new CustomEvent("fw:orch-poll-snapshot", {
               detail: {
                 promptId: promptId || "",
                 prompt: window.__fwLastPromptText || "",
@@ -35399,12 +35460,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
       pollLiveWorkActivity();
-      if (fwWorkTimerId) {
-        fwStopInterval(fwWorkTimerId);
-        fwWorkTimerId = 0;
+      if (turn.timerId) {
+        fwStopInterval(turn.timerId);
+        turn.timerId = 0;
       }
       const WORK_ACTIVITY_TICK_MS = 1000;
-      fwWorkTimerId = fwVisibleInterval(() => {
+      turn.timerId = fwVisibleInterval(() => {
         if (!current()) return;
         const el = wrap;
         const elapsed = fmtTraceDuration(Date.now() - fwWorkStartedAt);
@@ -35417,7 +35478,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     function syncRunningComposerButtons() {
       const t3 = window.__fwCurrentT3?.();
-      const stopping = liveRunning || demoRunning;
+      const stopping = liveRunning() || demoRunning;
       if (t3 || !stopping) {
         send.classList.remove("is-stop", "is-steer");
         send.type = "submit";
@@ -35451,16 +35512,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
-    function setOrchSendRunning(running, promptId) {
-      liveRunning = !!running;
-      const stopping = liveRunning || demoRunning;
+    // `threadId` names the thread whose turn starts or ends; the demo has no turn and uses the viewed thread.
+    function setOrchSendRunning(running, promptId, threadId = window.__fwActiveChatThreadId) {
+      const key = fwTurnKey(threadId);
+      if (running) fwBeginTurn(threadId, promptId, new AbortController());
       syncRunningComposerButtons();
       if (running) {
         afterSendPaint(() => {
-          if (activeLivePromptId === promptId && liveRunning) syncOrchWorkingBubble(true, promptId);
+          if (fwWorkingTurns.get(key)?.promptId === promptId) syncOrchWorkingBubble(true, promptId, threadId);
         });
+      } else if (promptId) {
+        syncOrchWorkingBubble(false, promptId, threadId);
       } else {
-        syncOrchWorkingBubble(stopping, promptId);
+        syncOrchWorkingBubble(demoRunning, undefined, threadId);
       }
     }
 
@@ -35510,15 +35574,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let activityEl = null;
       let ragTraceEl = null;
       if (kind === "assistant") {
-        const snapRag = latestWorkSnapshot && latestWorkSnapshot.ragTrace ? latestWorkSnapshot.ragTrace : null;
-        const snapRagCtx = latestWorkSnapshot && latestWorkSnapshot.ragContextPreview ? latestWorkSnapshot.ragContextPreview : null;
+        const turnSnapshot = meta?.snapshot || null;
+        const snapRag = turnSnapshot && turnSnapshot.ragTrace ? turnSnapshot.ragTrace : null;
+        const snapRagCtx = turnSnapshot && turnSnapshot.ragContextPreview ? turnSnapshot.ragContextPreview : null;
         const turnRag = (meta && (meta.rag_trace || meta.rag)) || snapRag;
         const turnRagCtx = (meta && meta.rag_context_preview) || snapRagCtx;
         if (turnRag && typeof window.fwCreateRagTraceCard === "function") {
           ragTraceEl = window.fwCreateRagTraceCard(turnRag, turnRagCtx);
         }
-        activityEl = createReplyActivityDetails(latestWorkSnapshot, meta);
-        latestWorkSnapshot = null;
+        activityEl = createReplyActivityDetails(turnSnapshot, meta);
       }
       const body = document.createElement("div");
       body.className = "fw-md";
@@ -35851,21 +35915,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     draft.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
-        if (!window.__fwCurrentT3?.() && (liveRunning || demoRunning)) {
+        if (!window.__fwCurrentT3?.() && (liveRunning() || demoRunning)) {
           if (draft.value.trim()) form.requestSubmit();
           return;
         }
         if (!send.disabled) form.requestSubmit();
       }
     });
+    // Stop only ever ends the turn of the thread on screen; other threads keep running.
     function handleStopRequest() {
+      const turn = window.__fwWorkingTurn;
       try {
         window.dispatchEvent(new CustomEvent("fw:orch-turn-stopped", {
-          detail: { threadKey: String(window.__fwOrchRunningThreadId || window.__fwActiveChatThreadId || "") }
+          detail: { threadKey: String(turn?.threadId || window.__fwActiveChatThreadId || "") }
         }));
       } catch (_) {}
-      if (liveRunning) {
-        stopActivePrompt();
+      if (turn) {
+        stopActivePrompt(turn);
       } else if (demoRunning) {
         if (demoTimerId) { window.clearTimeout(demoTimerId); demoTimerId = null; }
         demoRunning = false;
@@ -35891,19 +35957,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
-    // Guards the window before liveRunning is set (the thread-creation await), where a
-    // second Send tap would dispatch the same prompt twice and duplicate the error bubble.
-    let liveDispatchInFlight = false;
+    // Guards the window before a thread's turn starts (the thread-creation await), where a second
+    // Send tap on the same thread would dispatch the prompt twice and duplicate the error bubble.
+    // Other threads keep their own guard so a send in one never waits on another.
+    const liveDispatchKeys = new Set();
+    const _fwTurnKey = (threadId) => String(threadId || "") || "__main__";
+    const _fwViewedTurnKey = () => _fwTurnKey(window.__fwActiveChatThreadId);
     async function dispatchLiveOrchPrompt(message, opts) {
       // Ad-Hoc sends spawn independent detached threads, so they never wait on (or block)
       // the main console's in-flight prompt.
       if (!opts?.sideChat && isAdhocRoutingActive()) return runLiveOrchPrompt(message, opts);
-      if (liveDispatchInFlight) return { ok: false, duplicate: true };
-      liveDispatchInFlight = true;
+      const dispatchKey = _fwViewedTurnKey();
+      if (liveDispatchKeys.has(dispatchKey)) return { ok: false, duplicate: true };
+      liveDispatchKeys.add(dispatchKey);
       try {
         return await runLiveOrchPrompt(message, opts);
       } finally {
-        liveDispatchInFlight = false;
+        liveDispatchKeys.delete(dispatchKey);
       }
     }
     // Surfaces a detached Ad-Hoc thread in the sidebar without leaving the Main Console, so the
@@ -35924,7 +35994,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (typeof window.__fwRegisterAdhocThread === "function") {
           window.__fwRegisterAdhocThread(ahThread, false);
         }
-        if (!liveRunning) setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
+        if (!(typeof liveRunning === "function" ? liveRunning() : liveRunning)) setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
         return result;
       }
       const errMsg = (result && result.error) || "request failed";
@@ -35989,7 +36059,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         retry.className = "mini-btn";
         retry.textContent = "Retry";
         retry.addEventListener("click", () => {
-          if (liveDispatchInFlight || !stream.contains(userEntry.row)) return;
+          if (liveDispatchKeys.has(_fwViewedTurnKey()) || !stream.contains(userEntry.row)) return;
           dispatchLiveOrchPrompt(promptText, { existingEntry: userEntry, skipNlRoute: true, promptId, project: createdProject });
         });
         receipt.append(retry);
@@ -36007,18 +36077,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         window.__fwRecordLocalThreadMessage?.(originThreadId, "user", promptText);
         userEntry.recorded = true;
       }
-      activeLivePromptId = promptId;
       window.__fwActivePromptId = promptId;
       window.__fwOrchRunningThreadId = originThreadId;
       let turnOutcome = null;
-      setOrchSendRunning(true, promptId);
+      setOrchSendRunning(true, promptId, originThreadId);
+      const liveTurn = window.__fwWorkingTurns?.get(_fwTurnKey(originThreadId)) || null;
+      // This turn may finish while another thread is on screen; only the origin thread's view is touched then.
+      const onOrigin = () => !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
       return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
-          latestWorkSnapshot = null;
-          addEntry("system", "Fleet Watch", "Prompt stopped.");
-          setStatus("Stopped", "", "local", "live");
+          if (onOrigin()) {
+            addEntry("system", "Fleet Watch", "Prompt stopped.");
+            setStatus("Stopped", "", "local", "live");
+          }
           return result;
         } else if (result && result.ok && result.reply) {
           chatPromptId = result.id || promptId || "";
@@ -36026,9 +36099,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const modName = result.model || result.executed_model || "";
           const label = [provName, modName].filter(Boolean).join(" · ") || "Fleet Watch";
           const turnRagTrace = result.rag_trace || result.rag || null;
-          const stillOnOrigin = !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
-          if (stillOnOrigin) {
+          if (onOrigin()) {
             addEntry("assistant", label, result.reply, {
+              snapshot: liveTurn?.snapshot,
               message_id: result.message_id,
               provider: provName,
               model: modName,
@@ -36037,14 +36110,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               rag_trace: turnRagTrace,
               rag_context_preview: result.rag_context_preview || ""
             });
-          } else {
-            latestWorkSnapshot = null;
           }
           if (typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId) {
             window.__fwRecordLocalThreadMessage(originThreadId, "assistant", result.reply, label, turnRagTrace);
           }
           const sec = result.latency_ms ? (result.latency_ms / 1000).toFixed(1) + "s" : "ok";
-          setStatus("Ready (" + sec + ")", "ok", modName || "bonsai", "live");
+          if (onOrigin()) setStatus("Ready (" + sec + ")", "ok", modName || "bonsai", "live");
           try {
             window.dispatchEvent(new CustomEvent("fw:orch-prompt-finished", {
               detail: { promptId, ok: true, provider: provName, model: modName, reply: result.reply, latency_ms: result.latency_ms,
@@ -36055,15 +36126,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           } catch (_) {}
           return result;
         } else if (!opts?.sideChat && result && result.networkError && navigator.onLine === false && typeof window.__fwPromotePendingPrompt === "function") {
-          latestWorkSnapshot = null;
           setStatus("Waiting for connection", "warn", "offline", "cached");
           receipt.remove();
           window.__fwPromotePendingPrompt(userEntry, promptText, promptId);
           return result;
         } else {
-          latestWorkSnapshot = null;
           if (!result?.ok) fail(result?.error || "Request failed");
-          setStatus("Ready", "ok", "local", "live");
+          if (onOrigin()) setStatus("Ready", "ok", "local", "live");
           try {
             window.dispatchEvent(new CustomEvent("fw:orch-prompt-finished", {
               detail: { promptId, ok: false, error: (result && result.error) || "request failed" }
@@ -36072,7 +36141,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return result;
         }
       }).catch((err) => {
-        latestWorkSnapshot = null;
         const errMsg = err?.message || "request failed";
         if (!opts?.sideChat && typeof window.__fwPromotePendingPrompt === "function" && navigator.onLine === false) {
           setStatus("Waiting for connection", "warn", "offline", "cached");
@@ -36081,16 +36149,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return { ok: false, networkError: true, error: errMsg };
         }
         fail(errMsg);
-        setStatus("Error", "blocked", "local", "n/a");
+        if (onOrigin()) setStatus("Error", "blocked", "local", "n/a");
         return { ok: false, error: errMsg };
       }).then((outcome) => {
         turnOutcome = outcome;
         return outcome;
       }).finally(() => {
-        if (activeLivePromptId === promptId) activeLivePromptId = "";
         if (window.__fwActivePromptId === promptId) window.__fwActivePromptId = "";
         if (window.__fwOrchRunningThreadId === originThreadId) window.__fwOrchRunningThreadId = "";
-        setOrchSendRunning(false);
+        setOrchSendRunning(false, promptId, originThreadId);
         // Lets the follow-up queue recover unread steers and drain the next queued message.
         try {
           window.dispatchEvent(new CustomEvent("fw:orch-turn-ended", {
@@ -36107,7 +36174,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     window.__fwOrchAddEntry = addEntry;
     window.__fwOrchDispatchPrompt = dispatchLiveOrchPrompt;
-    window.__fwOrchIsRunning = () => Boolean(liveRunning || demoRunning || liveDispatchInFlight);
+    // Any thread busy (background pollers back off) vs. the thread on screen (composer, follow-up queue).
+    window.__fwOrchIsRunning = () => Boolean(window.__fwWorkingTurns?.size || demoRunning || liveDispatchKeys.size);
+    window.__fwOrchIsRunningHere = () => Boolean((typeof liveRunning === "function" ? liveRunning() : liveRunning) || demoRunning || liveDispatchKeys.has(_fwViewedTurnKey()));
 
     const STEER_STATE_WAITING = "waiting to be read";
     const STEER_STATE_FOLLOW_UP = "turn ended · sent next";
@@ -36118,8 +36187,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const text = String(message || "").trim();
       if (!text) return false;
       const steerTime = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-      const promptId = activeLivePromptId || window.__fwActivePromptId || "";
-      const threadKey = String(window.__fwOrchRunningThreadId || window.__fwActiveChatThreadId || "");
+      const turn = window.__fwWorkingTurn;
+      const promptId = turn?.promptId || "";
+      const threadKey = String(turn?.threadId || window.__fwActiveChatThreadId || "");
       const steerEntry = addEntry("user", "You", text, {
         isSteer: true,
         steerState: STEER_STATE_WAITING,
@@ -36173,8 +36243,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return;
       }
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
-      const adhocWhileRunning = liveRunning && !demo && isAdhocRoutingActive();
-      if ((liveRunning || demoRunning) && !adhocWhileRunning) {
+      const isLiveRunningHere = typeof liveRunning === "function" ? liveRunning() : Boolean(liveRunning);
+      const adhocWhileRunning = isLiveRunningHere && !demo && isAdhocRoutingActive();
+      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning) {
         if (!message) return;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
@@ -36999,17 +37070,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   let activePromptAbort = null;
-  function stopActivePrompt() {
-    if (activePromptAbort) {
-      try { activePromptAbort.abort(); } catch (_) {}
-      activePromptAbort = null;
-      return true;
-    }
-    return false;
+  // A live turn owns its abort controller, so stopping one thread never cancels another thread's request.
+  function stopActivePrompt(turn) {
+    const controller = turn ? turn.abortController : activePromptAbort;
+    if (!controller) return false;
+    try { controller.abort(); } catch (_) {}
+    if (!turn) activePromptAbort = null;
+    return true;
   }
 
   window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, { project, skipNlRoute: true, skipEnsureThread: true });
   async function submitComposer(promptOverride, submitOpts) {
+    const liveTurnFor = (promptId) => [...(window.__fwWorkingTurns?.values() ?? [])].find((turn) => turn.promptId === promptId) || null;
     const activePromptId = (submitOpts && submitOpts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
     const ta = $("composerTextarea");
     const fromOrbit = typeof promptOverride === "string";
@@ -37079,7 +37151,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const openConsole = () => openPromptConsoleForSubmission({ prompt, env, sel, res, clarifyOn, delSum });
       if (submitOpts?.afterSendPaint) {
         submitOpts.afterSendPaint?.(() => {
-          if (window.__fwActivePromptId === activePromptId) openConsole();
+          if (window.__fwActivePromptId === activePromptId || liveTurnFor(activePromptId)) openConsole();
         });
       } else openConsole();
     }
@@ -37105,8 +37177,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const replyThreadId = adhocDispatch ? null : project?.mainThreadId || window.__fwActiveChatThreadId;
     let routedProject;
     const sendBtn = adhocDispatch ? null : $("composerSendBtn");
-    const ac = new AbortController();
-    if (!adhocDispatch) activePromptAbort = ac;
+    const liveTurn = adhocDispatch ? null : liveTurnFor(activePromptId);
+    const ac = liveTurn?.abortController || new AbortController();
+    if (!adhocDispatch && !liveTurn) activePromptAbort = ac;
     if (sendBtn) {
       sendBtn.disabled = false;
       sendBtn.classList.add("is-stop");
@@ -37271,7 +37344,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         : postBody(promptBody);
       const { resp, data } = await sendThreadPrompt(async () => {
         const response = await post().catch(async err => {
-          const turn = window.__fwWorkingTurn;
+          const turn = liveTurn;
           if (ac.signal.aborted || !replyThreadId || turn?.threadId !== replyThreadId
               || turn.promptId !== activePromptId || !turn.accepted) throw err;
           const recovered = await turn.recoverReply(prompt, ac.signal);
@@ -37357,7 +37430,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } finally {
       window.chatContext?.finish(activePromptId, {});
       if (activePromptAbort === ac) activePromptAbort = null;
-      if (sendBtn) {
+      // Leave Stop showing when the thread on screen is running a different turn than the one that just ended.
+      const viewedTurn = window.__fwWorkingTurn;
+      if (sendBtn && (!viewedTurn || viewedTurn === liveTurn)) {
         sendBtn.classList.remove("is-stop");
         sendBtn.setAttribute("aria-label", "Send prompt");
         sendBtn.innerHTML = '<span class="fw-send-glyph" aria-hidden="true">&#8593;</span>';
@@ -38244,7 +38319,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     // Composer controls + Goal-First starters & live clarity
     $("composerSendBtn").addEventListener("click", () => {
-    if (activePromptAbort) { stopActivePrompt(); return; }
+    const viewedTurn = window.__fwWorkingTurn;
+    if (viewedTurn || activePromptAbort) { stopActivePrompt(viewedTurn); return; }
     submitComposer();
   });
     $("composerTextarea").addEventListener("input", updateGoalClarity);
@@ -67529,12 +67605,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (steerId) seenSteerIds.add(steerId);
     return { id: "fq_" + Date.now().toString(36) + "_" + itemSeq, text, steerId: steerId || "" };
   }
+  // Follow-ups queue behind the turn of the thread on screen only; other threads' turns never hold them back.
   function isRunActive() {
+    if (typeof window.__fwOrchIsRunningHere === "function") return window.__fwOrchIsRunningHere();
     if (typeof window.__fwOrchIsRunning === "function") return window.__fwOrchIsRunning();
     return Boolean(document.getElementById("fwOrchWorkingBubble"));
   }
   function isRunHere() {
-    return isRunActive() && threadKeyOf(window.__fwOrchRunningThreadId || window.__fwActiveChatThreadId) === currentKey();
+    if (typeof window.__fwOrchIsRunningHere === "function") return window.__fwOrchIsRunningHere();
+    if (!isRunActive()) return false;
+    const runKey = String(window.__fwOrchRunningThreadId || "") || "__main__";
+    return runKey === currentKey();
   }
   function toast(msg) {
     if (typeof window.showToast === "function") window.showToast(msg);
@@ -67958,7 +68039,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         update(key, note.id, "Queued");
         return;
       }
-      const prompt = queue.isRunHere() && window.__fwActivePromptId;
+      const prompt = queue.isRunHere() && (window.__fwWorkingTurn?.promptId || window.__fwActivePromptId);
       if (!prompt && !window.__fwActiveChatThreadId) throw Error();
       const target = prompt ? { prompt_id: prompt } : { thread_id: key };
       const response = await fetch("/api/prompt/steer", {
@@ -69383,6 +69464,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     activeThreadId = null;
     window.__fwActiveChatThreadId = null;
+    window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     if (titleEl) titleEl.textContent = "New Chat";
     if (orchTitleEl) orchTitleEl.textContent = MAIN_CONSOLE_TITLE;
@@ -69397,6 +69479,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function resetToNewChat() {
     activeThreadId = null;
     window.__fwActiveChatThreadId = null;
+    window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     window.__fwSavedMainConsoleHtml = "";
     if (titleEl) titleEl.textContent = "New Chat";
@@ -70180,6 +70263,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           const wasOnMainConsole = activeThreadId === MAIN_CONSOLE_ID || !activeThreadId;
           activeThreadId = "subs-console";
           window.__fwActiveChatThreadId = "subs-console";
+          window.__fwSyncComposerButtons?.();
           window.chatContext?.select();
           renderThreadList(allThreads, false);
           setDrawerOpen(false);
@@ -70213,6 +70297,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       || collectScheduledItems().map((x) => x._scheduleObj).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId);
     activeThreadId = "schedule:" + schedId;
     window.__fwActiveChatThreadId = activeThreadId;
+    window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     renderThreadList(allThreads, false);
     setDrawerOpen(false);
@@ -70595,6 +70680,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     window.__fwAllThreads = allThreads;
     activeThreadId = newId;
     window.__fwActiveChatThreadId = newId;
+    window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     window.__fwSavedMainConsoleHtml = "";
     if (titleEl) titleEl.textContent = autoTitle;
@@ -71082,6 +71168,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     window.__fwSyncComposerButtons?.();
     activeThreadId = tid;
     window.__fwActiveChatThreadId = tid;
+    window.__fwSyncComposerButtons?.();
     window.chatContext?.select(allThreads.find(t => String(t.thread_id || t.id) === tid));
     renderThreadList(allThreads);
     if (typeof window.__fwRefreshSideChats === "function") {
@@ -71090,6 +71177,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     setDrawerOpen(false);
     if (tid === MAIN_CONSOLE_ID) {
       restoreMainConsoleView();
+      reattachWorkingTurn((isDockedOrch && orchStream) ? orchStream : streamEl);
       return;
     }
     if (tid === "subs-console") {
@@ -71247,12 +71335,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
       if (ts) ts.innerHTML = '<div class="live-empty-note">Could not load thread: ' + esc(e && e.message ? e.message : e) + '</div>';
     } finally {
-      const turn = window.__fwWorkingTurn;
-      if (tsDirect && activeThreadId === tid && turn?.threadId === tid) {
-        tsDirect.appendChild(turn.wrap);
-        tsDirect.scrollTop = tsDirect.scrollHeight;
-      }
+      if (activeThreadId === tid) reattachWorkingTurn(tsDirect);
     }
+  }
+
+  // The viewed thread's live turn keeps its bubble, timer and trace cursor while another thread is on screen.
+  function reattachWorkingTurn(targetStream) {
+    const turn = window.__fwWorkingTurn;
+    if (!targetStream || !turn?.wrap) return;
+    targetStream.appendChild(turn.wrap);
+    targetStream.scrollTop = targetStream.scrollHeight;
+    window.__fwAdoptWorkingTurn?.(turn);
   }
 
   function renderConversation(tid, thread, msgs, delegates, isT3 = false) {
@@ -89395,6 +89488,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     },
     finishPrompt(res) {
       if (!traceState.current) return;
+      // Another thread's turn finishing must not close the trace this store follows.
+      if (res?.promptId && traceState.current.prompt_id && res.promptId !== traceState.current.prompt_id) return;
       traceState.current.done = true;
       traceState.current.pending_connection = false;
       traceState.current.finished_at_ms = Date.now();

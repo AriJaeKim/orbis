@@ -57,7 +57,7 @@ function harness() {
     fwVisibleInterval(fn) { window.tick = fn; return 1; }, fwStopInterval() {}
   });
   vm.runInContext(section("function summarizeOneLine(text, maxLen)", "  wrapOrbitEmit();") + "wrapOrbitEmit();" +
-    section("let fwWorkTimerId =", "function getTraceIconMeta(") +
+    section("const fwWorkingTurns =", "function getTraceIconMeta(") +
     section("function syncOrchWorkingBubble(", "function syncRunningComposerButtons(") +
     section("let nativeT3 =", "window.__fwLoadChatThread ="), ctx);
   ctx.syncOrchWorkingBubble(true, "p");
