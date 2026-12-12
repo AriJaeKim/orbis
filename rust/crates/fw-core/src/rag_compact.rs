@@ -47,6 +47,8 @@ const _: () =
 pub enum RagCompactError {
     /// A vector (or an index dimension) of length zero.
     EmptyVector,
+    /// Invalid persisted scale or signed code outside -127..=127.
+    InvalidEncoding,
     /// More components than [`MAX_DIMENSIONS`].
     TooManyDimensions { limit: usize },
     /// A `NaN` or infinite component at `index`.
@@ -60,6 +62,7 @@ pub enum RagCompactError {
 impl fmt::Display for RagCompactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidEncoding => f.write_str("invalid quantized vector"),
             Self::EmptyVector => f.write_str("empty vector"),
             Self::TooManyDimensions { limit } => write!(f, "more than {limit} dimensions"),
             Self::NonFinite { index } => write!(f, "non-finite component at index {index}"),
@@ -390,6 +393,24 @@ impl QuantizedIndex {
             });
         }
         let scale = quantize_into(values, &mut self.codes)?;
+        self.scales.push(scale);
+        Ok(self.scales.len() - 1)
+    }
+
+    /// Append persisted signed bytes directly, without a float round trip.
+    /// A zero step is possible for both zero and subnormal input vectors.
+    pub fn push_encoded(&mut self, bytes: &[u8], scale: f32) -> Result<usize, RagCompactError> {
+        if bytes.len() != self.dimensions {
+            return Err(RagCompactError::DimensionMismatch {
+                expected: self.dimensions,
+                actual: bytes.len(),
+            });
+        }
+        if !scale.is_finite() || scale < 0.0 || bytes.contains(&128) {
+            return Err(RagCompactError::InvalidEncoding);
+        }
+        self.codes
+            .extend(bytes.iter().map(|&b| i8::from_ne_bytes([b])));
         self.scales.push(scale);
         Ok(self.scales.len() - 1)
     }
@@ -971,6 +992,18 @@ mod tests {
 
     fn chunk(bytes: u64, priority: f32) -> ChunkCandidate {
         ChunkCandidate { bytes, priority }
+    }
+
+    #[test]
+    fn encoded_rows_preserve_sign_and_scale_and_reject_invalid_data() {
+        let mut index = QuantizedIndex::new(2).unwrap();
+        for (bytes, scale) in [([128, 1], 1.), ([1, 2], f32::NAN), ([1, 2], -1.)] {
+            assert!(index.push_encoded(&bytes, scale).is_err());
+        }
+        assert!(index.push_encoded(&[1], 1.).is_err());
+        assert!(index.is_empty());
+        index.push_encoded(&[129, 42], 0.5).unwrap();
+        assert_eq!(index.dequantize_row(0).unwrap(), [-63.5, 21.]);
     }
 
     #[test]
