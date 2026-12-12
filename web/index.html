@@ -67585,10 +67585,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   // Follow-ups queue behind the turn of the thread on screen only; other threads' turns never hold them back.
   function isRunActive() {
     if (typeof window.__fwOrchIsRunningHere === "function") return window.__fwOrchIsRunningHere();
+    if (typeof window.__fwOrchIsRunning === "function") return window.__fwOrchIsRunning();
     return Boolean(document.getElementById("fwOrchWorkingBubble"));
   }
   function isRunHere() {
-    return isRunActive();
+    if (typeof window.__fwOrchIsRunningHere === "function") return window.__fwOrchIsRunningHere();
+    if (!isRunActive()) return false;
+    const runKey = String(window.__fwOrchRunningThreadId || "") || "__main__";
+    return runKey === currentKey();
   }
   function toast(msg) {
     if (typeof window.showToast === "function") window.showToast(msg);
@@ -68012,7 +68016,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         update(key, note.id, "Queued");
         return;
       }
-      const prompt = queue.isRunHere() && window.__fwWorkingTurn?.promptId;
+      const prompt = queue.isRunHere() && (window.__fwWorkingTurn?.promptId || window.__fwActivePromptId);
       if (!prompt && !window.__fwActiveChatThreadId) throw Error();
       const target = prompt ? { prompt_id: prompt } : { thread_id: key };
       const response = await fetch("/api/prompt/steer", {
