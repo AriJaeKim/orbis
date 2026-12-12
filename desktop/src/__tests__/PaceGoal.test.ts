@@ -17,6 +17,8 @@ async function boot(providers = {}, paid = true, saved = {}, online = true, scor
   document.body.innerHTML = html.match(/<form [^>]*id="paceGoal">[\s\S]*?<\/form>/)![0];
   vi.stubGlobal("liveData", { providers });
   vi.stubGlobal("setInterval", vi.fn());
+  vi.stubGlobal("fwVisibleInterval", vi.fn());
+  vi.stubGlobal("fwStopInterval", vi.fn());
   const request = vi.fn(async (path: string, init: RequestInit) => {
     if (init.method === "POST" && !online) throw Error();
     const payload = path === "/api/toggles" ? {

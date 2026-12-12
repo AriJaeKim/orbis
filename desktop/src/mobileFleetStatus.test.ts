@@ -29,9 +29,9 @@ function mountCoach() {
   document.body.append(page.getElementById("fwFleetCoachPanel")!.cloneNode(true));
   const fetch = vi.fn();
   const initial = vi.fn();
-  new Function("fetch", "window", "setTimeout", "setInterval",
+  new Function("fetch", "window", "setTimeout", "setInterval", "fwVisibleInterval", "fwStopInterval",
     between("(function initFleetCoachLoopCard()", "// Project Milestones widget")
-  )(fetch, {}, initial, vi.fn());
+  )(fetch, {}, initial, vi.fn(), vi.fn(), vi.fn());
   const poll = initial.mock.calls[0][0] as () => Promise<void>;
   return { fetch, poll };
 }
