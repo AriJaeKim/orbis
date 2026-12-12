@@ -27,6 +27,8 @@ function mount(width = 1200, key = "adhoc_one") {
   vi.stubGlobal("__fwOrchIsRunning", () => true);
   vi.stubGlobal("__fwOrchDispatchPrompt", dispatch.mockReset());
   vi.stubGlobal("fetch", post.mockReset());
+  vi.stubGlobal("fwVisibleInterval", vi.fn());
+  vi.stubGlobal("fwStopInterval", vi.fn());
   const page = new DOMParser().parseFromString(html.match(/<aside id="sideChat"[\s\S]*?<\/aside>/)![0]
     + html.match(/<button [^>]*id="sideToggle"[^>]*>Side Chat<\/button>/)![0]
     + '<form id="orchForm"><div class="orch-compose-card"><textarea id="orchDraft">keep</textarea></div></form>', "text/html");

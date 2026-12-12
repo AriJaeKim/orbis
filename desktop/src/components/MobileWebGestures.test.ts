@@ -38,7 +38,7 @@ function setup(...ids: string[]) {
   const byId = (id: string) => doc.getElementById(id)!;
   const run = (script: string, fetch = vi.fn()) =>
     new Function("document", "window", "$", "fetch", "fwVisibleInterval", "fwStopInterval", script)(
-      doc, win, byId, fetch, vi.fn(), vi.fn(),
+      doc, win, byId, fetch, win.setInterval, vi.fn(),
     );
   run(section("(function installPullToRefresh()", "  let projects = loadProjects()"));
   return { doc, win, byId, run };
