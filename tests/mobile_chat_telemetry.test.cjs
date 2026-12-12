@@ -52,13 +52,16 @@ test("Qwen4 shows independent host and commit measurements and keeps port in foo
 function nativeChat(fetch) {
   const stream = { children: [], appendChild(node) { this.children.push(node); } };
   const ctx = vm.createContext({
-    fetch, window: {}, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
+    fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
+    window: {}, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
     allThreads: [], titleEl: {}, orchTitleEl: {}, srcTagEl: {}, isDockedOrch: true, orchStream: stream,
     document: { getElementById() {}, createElement: () => ({ dataset: {}, append(...children) { this.children = children; } }) },
     $: () => ctx.inline, renderThreadList() {}, saveMainConsoleSnapshot() {}, restoreMainConsoleView() {}, setDrawerOpen() {},
-    esc: String, isMainConsoleThread: () => false, draft: {}, inline: {}, updateGoalClarity() {}
+    isMainConsoleThread: () => false, draft: {}, inline: {}, updateGoalClarity() {}
   });
-  vm.runInContext(section("const T3_ROOT =", "function t3List(") +
+  vm.runInContext(section("function esc(s) {", "function setDrawerOpen(") +
+    section("async function sendT3Draft(", "function renderAttachments(") +
+    section("const T3_ROOT =", "function t3List(") +
     section("let nativeT3 =", "window.__fwLoadChatThread =") +
     section("async function submitComposer(", "    if (!(submitOpts && submitOpts.skipNlRoute)") +
     "throw Error('Unexpected overview dispatch'); }" +
@@ -71,6 +74,7 @@ test("native composer reads and replies to the same encoded T3 thread", async ()
   const requests = [];
   const ctx = nativeChat(async (url, init) => {
     requests.push({ url, init });
+    if (init.method === "POST") return { ok: true, json: async () => ({ accepted: true }) };
     return { ok: true, json: async () => ({ messages: [{ role: "assistant", content: "Done", truncated: true }] }) };
   });
   await ctx.loadThread("t3:a/b", null, { id: "a/b", title: "Work" });
@@ -110,4 +114,88 @@ test("overview replies retain the draft on unconfirmed T3 delivery", async () =>
   assert.equal((await ctx.submitComposer()).ok, false);
   assert.equal(ctx.inline.value, "Continue");
   assert.match(warning, /unconfirmed/);
+});
+
+test("image alone enables docked T3 Send and only confirmed uploads are removed", async () => {
+  let finish;
+  const posts = [];
+  const ctx = nativeChat(async (_, init) => {
+    if (!init.method) return { ok: true, json: async () => ({ messages: [] }) };
+    posts.push(JSON.parse(init.body));
+    assert.ok(init.signal instanceof AbortSignal);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  await ctx.loadThread("t3:photo", null, { id: "photo" });
+  Object.assign(ctx, { liveRunning: false, demoRunning: false, stopInlineBtn: null,
+    send: { classList: { remove() {} }, setAttribute() {} } });
+  vm.runInContext(section("function syncRunningComposerButtons()", "function setOrchSendRunning("), ctx);
+  ctx.draft.value = "";
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, true);
+  ctx.state.attachments.push({ upload_id: "att-photo.png" });
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, false);
+  const pending = ctx.submit();
+  await ctx.submit();
+  assert.deepEqual(posts, [{ message: "", upload_ids: ["att-photo.png"] }]);
+  const later = { upload_id: "att-later.png" };
+  ctx.state.attachments.push(later);
+  ctx.draft.value = "Next";
+  finish({ ok: true, json: async () => ({ accepted: true }) });
+  await pending;
+  assert.deepEqual(ctx.state.attachments, [later]);
+  assert.equal(ctx.draft.value, "Next");
+  assert.equal(ctx.window.__fwCurrentT3().sending, false);
+});
+
+test("overview preserves failed uploads and retries an image without a caption", async () => {
+  let attempts = 0;
+  const ctx = nativeChat(async (_, init) => {
+    if (!init.method) return { ok: true, json: async () => ({ messages: [] }) };
+    attempts++;
+    return { ok: true, json: async () => ({ accepted: attempts > 1 }) };
+  });
+  const warnings = [];
+  ctx.window.alert = message => warnings.push(message);
+  await ctx.loadThread("t3:photo", null, { id: "photo" });
+  ctx.inline.value = "";
+  ctx.state.attachments.push({ data_url: "data:image/png;base64,AA==" });
+  assert.equal((await ctx.submitComposer()).ok, false);
+  assert.match(warnings.pop(), /smaller PNG/);
+  assert.equal(attempts, 0);
+  ctx.state.attachments[0] = { upload_id: "att-photo.png" };
+  assert.equal((await ctx.submitComposer()).ok, false);
+  assert.match(warnings.pop(), /unconfirmed/);
+  assert.equal(ctx.state.attachments.length, 1);
+  assert.equal(ctx.window.__fwCurrentT3().sending, false);
+  assert.equal((await ctx.submitComposer()).ok, true);
+  assert.equal(ctx.state.attachments.length, 0);
+});
+
+test("native wake summaries hide encoded IDs and preserve escaped details in both layouts", async () => {
+  const messages = [
+    'Delegated task node:delegated-task:command%3Amcp%3Aabc "Slice <two>" completed.\n<img onerror=bad>',
+    "Update on pull request #175\nchecks pending",
+    "Pull request #176 was merged into dev",
+    "Explain Update on pull request #175",
+  ].map(content => ({ role: "user", content }));
+  const ctx = nativeChat(async () => ({ ok: true, json: async () => ({ messages }) }));
+  await ctx.loadThread("t3:events", null, { id: "events" });
+  const bodies = ctx.orchStream.children.map(row => row.children.at(-1));
+  assert.match(bodies[0].innerHTML, /^<details class="fw-t3-wake"><summary>Delegate completed: Slice &lt;two&gt;<\/summary>/);
+  assert.match(bodies[0].innerHTML, /command%3Amcp%3Aabc.*\n&lt;img onerror=bad&gt;/);
+  assert.match(bodies[1].innerHTML, /<summary>PR #175 update<\/summary>/);
+  assert.match(bodies[2].innerHTML, /<summary>PR #176 merged<\/summary>/);
+  assert.equal(bodies[3].textContent, messages[3].content);
+  ctx.isDockedOrch = false;
+  ctx.MAIN_CONSOLE_TITLE = "Main";
+  const rich = [];
+  ctx.window.fwRenderRichText = (_, text) => rich.push(text);
+  ctx.streamEl = { querySelectorAll: selector => selector.includes("fw-chat-bubble")
+    ? bodies.map(body => ({ querySelector: () => body.innerHTML })) : [] };
+  ctx.renderConversation("t3:events", {}, messages, [], true);
+  assert.ok(ctx.streamEl.innerHTML.includes(bodies[0].innerHTML));
+  assert.deepEqual(rich, [messages.at(-1).content]);
+  ctx.renderConversation("other", {}, messages, []);
+  assert.doesNotMatch(ctx.streamEl.innerHTML, /<details/);
 });

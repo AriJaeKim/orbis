@@ -14433,6 +14433,14 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
 }
 .fw-chat-msg { display: flex; flex-direction: column; gap: 4px; }
 .fw-chat-msg.is-user { align-items: flex-end; }
+.fw-t3-wake { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fw-t3-wake > summary {
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  list-style-position: inside;
+}
 .fw-chat-msg.is-user .fw-chat-bubble {
   background: var(--bg-raised);
   border: 1px solid var(--line-strong);
@@ -34965,14 +34973,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     function syncRunningComposerButtons() {
+      const t3 = window.__fwCurrentT3?.();
       const stopping = liveRunning || demoRunning;
-      if (!stopping) {
+      if (t3 || !stopping) {
         send.classList.remove("is-stop", "is-steer");
         send.type = "submit";
         send.setAttribute("aria-label", "Send prompt");
         send.title = "Send prompt";
         send.innerHTML = "↑";
-        send.disabled = !draft.value.trim();
+        send.disabled = !draft.value.trim() && !(t3 && state.attachments.length);
         if (stopInlineBtn) stopInlineBtn.hidden = true;
         return;
       }
@@ -35012,6 +35021,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
+    window.__fwSyncComposerButtons = syncRunningComposerButtons;
     function updateSend() {
       syncRunningComposerButtons();
     }
@@ -35398,7 +35408,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     draft.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
-        if (liveRunning || demoRunning) {
+        if (!window.__fwCurrentT3?.() && (liveRunning || demoRunning)) {
           if (draft.value.trim()) form.requestSubmit();
           return;
         }
@@ -35713,7 +35723,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let message = draft.value.trim();
       const t3 = window.__fwCurrentT3?.();
       if (t3) {
-        if (await window.__fwReplyT3(t3, message) && window.__fwCurrentT3() === t3 && draft.value.trim() === message) {
+        if (await sendT3Draft(t3, message) && window.__fwCurrentT3() === t3 && draft.value.trim() === message) {
           draft.value = inline.value = "";
           updateGoalClarity();
         }
@@ -35871,6 +35881,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return ["txt","md","markdown","json","js","ts","tsx","jsx","py","rs","go","java","c","cpp","h","hpp","css","html","xml","yaml","yml","toml","ini","cfg","csv","log","sh","ps1","sql"].includes(ext);
   }
 
+  async function sendT3Draft(chat, message) {
+    const sent = state.attachments.slice();
+    const ok = await window.__fwReplyT3(chat, message, sent);
+    if (ok && sent.length) removeAttachments(sent);
+    return ok;
+  }
+
   function removeAttachments(items) {
     state.attachments = state.attachments.filter((item) => {
       if (!items.includes(item)) return true;
@@ -35881,6 +35898,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function renderAttachments() {
+    window.__fwSyncComposerButtons?.();
     [$("composerChips"), $("orchAttachChips")].forEach((host) => {
       if (!host) return;
       host.innerHTML = "";
@@ -36553,14 +36571,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const ta = $("composerTextarea");
     const fromOrbit = typeof promptOverride === "string";
     let prompt = (submitOpts?.livePrompt ?? (fromOrbit ? promptOverride : ta.value)).trim();
-    if (!prompt) {
+    const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
+    if (!prompt && !(t3 && state.attachments.length)) {
       showToast("Describe what 'done' looks like first");
       return { ok: false, error: "empty_prompt" };
     }
-    const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
     if (t3) {
       const input = fromOrbit ? $("orbitPromptInput") : ta;
-      const ok = await window.__fwReplyT3(t3, prompt);
+      const ok = await sendT3Draft(t3, prompt);
       if (ok && window.__fwCurrentT3() === t3 && input?.value.trim() === prompt) {
         input.value = "";
         updateGoalClarity();
@@ -68923,9 +68941,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const T3_REFRESH_MS = 15000;
   const t3Status = document.getElementById("t3Bridge");
   let t3Page = [], t3Next = null, t3Loading = false, t3Error = "";
-  async function t3Request(path, body) {
+  const T3_SEND_TIMEOUT_MS = 30_000; // Includes the daemon CLI deadline and network latency.
+  async function t3Request(path, body, signal) {
     const init = { credentials: "same-origin", cache: "no-store" };
     if (body) Object.assign(init, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (signal) init.signal = signal;
     const response = await fetch(path, init);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error?.code || data.error || "T3 unavailable");
@@ -70118,6 +70138,23 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return nativeT3 && activeThreadId === nativeT3.tid ? nativeT3 : null;
   }
 
+  function t3WakeMarkup(content) {
+    const text = content.trimStart();
+    const update = text.match(/^Update on pull request #(\d+)\b/i);
+    const merge = text.match(/^Pull request #(\d+) was merged into\b/i);
+    let summary;
+    if (update) summary = "PR #" + update[1] + " update";
+    else if (merge) summary = "PR #" + merge[1] + " merged";
+    else if (/^Delegated task node:delegated-task:\S+/i.test(text)) {
+      const header = text.split("\n", 1)[0];
+      const status = header.match(/\b(completed|finished|failed|cancelled|canceled|blocked)\b/i);
+      const title = header.match(/"([^"]+)"/)?.[1] || text.match(/^Title:[ \t]*(.+)$/im)?.[1];
+      summary = "Delegate " + (status ? status[1].toLowerCase() : "update");
+      if (title && !/command%3a|node:delegated-task:/i.test(title)) summary += ": " + title.trim();
+    } else return "";
+    return '<details class="fw-t3-wake"><summary>' + esc(summary) + '</summary>' + esc(content) + '</details>';
+  }
+
   async function refreshNativeT3(chat) {
     if (chat.loading) return;
     chat.loading = true;
@@ -70135,7 +70172,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         ...m, model: chat.thread.model || "T3",
         content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "")
       }));
-      renderConversation(chat.tid, chat.thread, messages, []);
+      renderConversation(chat.tid, chat.thread, messages, [], true);
       if (!follow) stream.scrollTop = top;
       chat.snapshot = snapshot;
     } catch {
@@ -70146,22 +70183,31 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   window.__fwCurrentT3 = currentT3;
-  window.__fwReplyT3 = async (chat, message) => {
-    if (currentT3() !== chat || chat.sending || !message) return false;
+  window.__fwReplyT3 = async (chat, message, attachments = []) => {
+    if (currentT3() !== chat || chat.sending || (!message && !attachments.length)) return false;
+    const uploadIds = attachments.map(item => item?.upload_id);
+    if (uploadIds.some(id => !id)) {
+      window.alert("T3 needs uploaded files. Remove the attachment and try a smaller PNG or JPEG.");
+      return false;
+    }
     if (!chat.snapshot) {
       window.alert("Wait for the T3 conversation to load before replying.");
       return false;
     }
     chat.sending = true;
     try {
-      await t3Request(chat.path + "/send", { message });
+      const payload = uploadIds.length ? { message, upload_ids: uploadIds } : { message };
+      const result = await t3Request(chat.path + "/send", payload, AbortSignal.timeout(T3_SEND_TIMEOUT_MS));
+      if (result.accepted !== true) throw new Error("unconfirmed");
       if (currentT3() === chat) {
         if (srcTagEl) srcTagEl.textContent = "T3 · Sent";
         refreshNativeT3(chat);
       }
       return true;
-    } catch {
-      if (currentT3() === chat) window.alert("Delivery unconfirmed. Check T3 before retrying.");
+    } catch (err) {
+      if (currentT3() === chat) window.alert(/^(attachment_not_found|invalid_attachment|uploads_forbidden|uploads_unavailable)$/.test(err?.message)
+        ? "T3 couldn't access the upload. Remove and reattach the file before sending."
+        : "Delivery unconfirmed. Check T3 before retrying.");
       return false;
     } finally { chat.sending = false; }
   };
@@ -70181,6 +70227,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       saveMainConsoleSnapshot();
     }
     nativeT3 = null;
+    window.__fwSyncComposerButtons?.();
     activeThreadId = tid;
     window.__fwActiveChatThreadId = tid;
     window.chatContext?.select(allThreads.find(t => String(t.thread_id || t.id) === tid));
@@ -70214,6 +70261,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (orchTitleEl) orchTitleEl.textContent = title;
       if (srcTagEl) srcTagEl.textContent = "T3";
       tsDirect.textContent = "Loading T3 conversation…";
+      window.__fwSyncComposerButtons?.();
       return refreshNativeT3(nativeT3);
     }
     if (String(tid).startsWith("adhoc_")) {
@@ -70349,7 +70397,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
   }
 
-  function renderConversation(tid, thread, msgs, delegates) {
+  function renderConversation(tid, thread, msgs, delegates, isT3 = false) {
       const loadedIsMain = isMainConsoleThread({ id: tid, role: thread.role });
       if (titleEl) titleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || tid);
       if (orchTitleEl) orchTitleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || MAIN_CONSOLE_TITLE);
@@ -70373,7 +70421,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           heading.textContent = kind === "user" ? "You" : (m.model || m.provider || "Fleet Watch");
           const body = document.createElement("div");
           body.className = "fw-md";
-          if (typeof window.fwRenderRichText === "function") {
+          const wake = isT3 && t3WakeMarkup(content);
+          if (wake) {
+            body.innerHTML = wake;
+          } else if (typeof window.fwRenderRichText === "function") {
             window.fwRenderRichText(body, content);
           } else {
             body.textContent = content;
@@ -70420,7 +70471,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         const ts = m.created_at || m.timestamp || "";
         return (
           '<div class="fw-chat-msg ' + cls + '">' +
-          '<div class="fw-chat-bubble">' + esc(content) + '</div>' +
+          '<div class="fw-chat-bubble">' + ((isT3 && t3WakeMarkup(content)) || esc(content)) + '</div>' +
           (ts ? '<div class="fw-chat-msg-meta">' + esc(role) + ' · ' + esc(ts) + '</div>' : '') +
           '</div>'
         );
@@ -70445,7 +70496,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         const bubbles = streamEl.querySelectorAll(".fw-chat-msg .fw-chat-bubble");
         msgs.forEach((m, idx) => {
           const b = bubbles[idx];
-          if (b) window.fwRenderRichText(b, m.content || m.text || "");
+          if (b && !b.querySelector(".fw-t3-wake")) window.fwRenderRichText(b, m.content || m.text || "");
         });
       }
       streamEl.querySelectorAll("[data-open-inspector]").forEach((c) => c.addEventListener("click", openInspector));
