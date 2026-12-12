@@ -93865,6 +93865,62 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 
 /* Important layers win in declaration order. Keep popup contrast independent
    of the card opacity applied by ultra-clear, including inside glass drawers. */
+/* Dialog chrome takes priority over generic menu and card fills. Native
+   select colors, arrows and focus rings stay in menu-surfaces. */
+@layer appearance-dialogs {
+  .fw-mode-picker-sheet {
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+  :is(.fw-mode-picker-backdrop, #settingsBackdrop) {
+    background: color-mix(in srgb, var(--bg) 56%, transparent) !important;
+  }
+  :is(.fw-mode-picker-sheet, #settingsSheet) {
+    background: var(--bg) !important;
+    color: var(--ink) !important;
+    border: 1px solid var(--line) !important;
+  }
+  .fw-mode-picker-sheet :is(.fw-mode-picker-title, .fw-mode-picker-opt-name, .fw-mode-picker-close) {
+    color: var(--ink) !important;
+  }
+  .fw-mode-picker-opt-desc {
+    color: color-mix(in srgb, var(--ink) 86%, var(--bg)) !important;
+  }
+  .fw-mode-picker-opt.is-active .fw-mode-picker-check {
+    background: var(--bg) !important;
+    border-color: var(--accent) !important;
+    color: var(--ink) !important;
+  }
+  :is(.fw-mode-picker-opt, #settingsSheet :is(.settings-page-tabs, .settings-page-tab,
+      .setting-group, .settings-card, textarea, input:not([type]), input:is([type=text],
+      [type=number], [type=password], [type=url], [type=search], [type=email]))) {
+    background: var(--bg-card, var(--bg)) !important;
+    color: var(--ink) !important;
+    border: 1px solid var(--line) !important;
+    :root:is([data-fw-surface="ultra_clear"], [data-fw-surface="transparent"]) & {
+      background: var(--u-card) !important;
+      border-color: var(--u-line) !important;
+      backdrop-filter: var(--u-surface-blur) !important;
+      -webkit-backdrop-filter: var(--u-surface-blur) !important;
+    }
+  }
+  :root:is([data-fw-surface="ultra_clear"], [data-fw-surface="transparent"]) {
+    & :is(.fw-mode-picker-backdrop, #settingsBackdrop, .fw-mode-picker-sheet, #settingsSheet, #settingsSheet select) {
+      backdrop-filter: var(--u-surface-blur) !important;
+      -webkit-backdrop-filter: var(--u-surface-blur) !important;
+    }
+    & :is(.fw-mode-picker-sheet, #settingsSheet) {
+      background: var(--u-surface) !important;
+      border-color: var(--u-line) !important;
+    }
+  }
+  :root body :is(.fw-mode-picker-opt, #settingsSheet .settings-page-tab):is(:hover, :focus-visible, .is-active) {
+    border-color: var(--accent) !important;
+    background: color-mix(in srgb, var(--accent) 16%, var(--u-card, var(--bg))) !important;
+  }
+}
+
 @layer menu-surfaces {
   :root {
     --menu-paper: #20232b;
