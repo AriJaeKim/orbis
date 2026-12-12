@@ -8,14 +8,14 @@ unknown fields, formatting disclosure and user edits under the same transaction
 checks as hooks. Existing unsupported shapes are a refusal, not a reset.
 
 ## Composition and ownership
-Prefer a single Fleet Watch wrapper command plus a private versioned wrapper configuration
+Prefer a single Orbis wrapper command plus a private versioned wrapper configuration
 under SetupPlan.data_root. Capture the previous statusLine object verbatim in
 that private configuration; the receipt contains only its hash and the wrapper
 identity. Do not copy command text into logs, public summaries or the queue.
 A setting already owned by another installation is not ours to replace.
 The wrapper invokes the prior command once, passes the original stdin without
-modification, preserves its output and exit behavior, and appends Fleet Watch output only
-when that is safe. Both child runtime and captured output must be bounded. If Fleet Watch
+modification, preserves its output and exit behavior, and appends Orbis output only
+when that is safe. Both child runtime and captured output must be bounded. If Orbis
 fails, preserve the original result; never retry a side-effectful command.
 
 ## Shell boundary (review gate)

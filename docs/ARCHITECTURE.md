@@ -1,4 +1,4 @@
-# Orbis v0.1.0 architecture
+# Orbis v0.1.3 architecture
 
 Orbis turns provider usage readings into pace estimates and alerts. It keeps readings and configuration on the operator's machine and supports headless and desktop workflows. Burn mode is an explicit per-provider setting.
 

@@ -4,7 +4,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
-Changes on `main` since `v0.1.3`.
+- CI now checks release versions, changelog notes and design documentation before packaging.
 
 ## 0.1.3
 

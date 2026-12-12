@@ -10,4 +10,6 @@ builds `Upkeep(...)` with `config['enabled'] is True`, a valid registry and an
 injected `post` callable. Slice 1 is not the upkeep reminder feature and must not
 be described as complete.
 
-For v0.1.0, see [native setup](SETUP.md) and the [runtime architecture](ARCHITECTURE.md).
+Before tagging, run `python tools/check_release_docs.py --strict-release` with Python 3.11+. Update VERSION, package versions, the README badge and architecture heading together. Smoke also accepts substantive Unreleased notes. Release builds require notes under the numbered version.
+
+For current instructions, see [native setup](SETUP.md) and the [runtime architecture](ARCHITECTURE.md).
