@@ -1920,6 +1920,7 @@ impl SessionService {
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let run = self.persist_delegate(input, batch.as_ref(), now)?;
         let sink = self.coordinated_sink();

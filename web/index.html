@@ -15756,6 +15756,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span class="clarify-pill-state" id="composerClarifyState">OFF</span>
               </button>
               <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
+              <label class="mono fw-claude-perm" data-claude-perm-label>Claude Permission Mode <select class="tool-select" data-claude-perm aria-label="Claude Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
               <div class="delegate-quick-wrap pro-only" id="composerDelegateWrap">
                 <button class="delegate-pill is-smart" id="composerDelegatePill" type="button" aria-expanded="false" aria-controls="composerDelegateMenu">
                   <span class="led accent" id="composerDelegateLed"></span>
@@ -20278,6 +20279,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-starter-chip" id="orchSuggestBtn" type="button" aria-expanded="false" aria-controls="orchStarters">Suggest</button>
         <button class="orch-starter-chip" id="orchClarify" type="button" role="switch" aria-checked="false">Clarify: OFF</button>
               <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
+        <label class="mono fw-claude-perm" data-claude-perm-label>Claude Permission Mode <select class="tool-select" data-claude-perm aria-label="Claude Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
         <button class="orch-starter-chip" id="orchDelegate" type="button" aria-expanded="false" aria-controls="orchDelegateSheet"></button>
       </div>
       <div class="orch-side-chats-bar" id="orchSideChatsBar" hidden aria-hidden="true" aria-label="Side chats">
@@ -34004,6 +34006,87 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     let awaitingClarification = false;
     let previousLiveStatus;
 
+    // --- Claude permission mode (composer) ---
+    (function fwClaudePermissionModeInit() {
+      const STORAGE_KEY = "fw_orch_claude_permission_mode_v1";
+      const MODES = Object.freeze({
+        default: "Asks before risky actions. In a non-interactive chat, anything not already allowed is denied.",
+        acceptEdits: "Auto-approves file edits. Other risky commands are still denied.",
+        dontAsk: "Never prompts. Only pre-approved tools run; everything else is denied.",
+        bypassPermissions: "Runs every tool without asking. Use only in a workspace you trust."
+      });
+      const isMode = (v) => typeof v === "string" && Object.prototype.hasOwnProperty.call(MODES, v);
+      // Unset (never chosen) is distinct from an explicit "default", so a daemon-side default still applies.
+      const stored = () => {
+        try { const v = localStorage.getItem(STORAGE_KEY); return isMode(v) ? v : ""; } catch (_) { return ""; }
+      };
+      const api = {
+        modes: MODES,
+        get() { return stored() || "default"; },
+        set(mode) {
+          if (!isMode(mode)) return false;
+          try { localStorage.setItem(STORAGE_KEY, mode); } catch (_) { return false; }
+          api.sync();
+          return true;
+        },
+        promptFields() { const m = stored(); return m ? { permission_mode: m } : {}; },
+        sync() {
+          const mode = api.get();
+          document.querySelectorAll("select[data-claude-perm]").forEach((sel) => {
+            sel.value = mode;
+            const hint = sel.parentElement && sel.parentElement.querySelector("[data-claude-perm-hint]");
+            if (hint) hint.textContent = MODES[mode];
+          });
+        },
+        bind() {
+          document.querySelectorAll("select[data-claude-perm]").forEach((sel) => {
+            sel.addEventListener("change", () => { api.set(sel.value); });
+          });
+          api.sync();
+        }
+      };
+      window.fwClaudePermissionMode = api;
+      if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", api.bind);
+      else api.bind();
+    })();
+    // --- end Claude permission mode ---
+
+    // --- Resolved route label (Thinking & Telemetry) ---
+    const FW_PROVIDER_LABELS = Object.freeze({ claude: "Claude", codex: "Codex", gemini: "Gemini", antigravity: "Antigravity" });
+    function fwProviderFromModelId(model) {
+      const m = String(model || "").trim().toLowerCase();
+      if (m.startsWith("claude")) return "claude";
+      if (m.startsWith("gpt") || m.startsWith("codex")) return "codex";
+      if (m.startsWith("gemini")) return "gemini";
+      return "";
+    }
+    // Actual executed provider/model, e.g. "Auto → Claude · claude-sonnet-5-5". "" when neither is known.
+    function fwResolvedRouteLabel(provider, model, wasAuto) {
+      const m = String(model || "").trim();
+      const p = String(provider || "").trim() || fwProviderFromModelId(m);
+      if (!p && !m) return "";
+      const body = [FW_PROVIDER_LABELS[p.toLowerCase()] || p, m].filter(Boolean).join(" · ");
+      return wasAuto ? "Auto → " + body : body;
+    }
+    // Pull the executed model out of a trace event (`Session · <model>` status or explicit fields).
+    function fwRouteFromTraceEvent(ev) {
+      if (!ev || typeof ev !== "object") return null;
+      const title = String(ev.title || "");
+      let model = String(ev.model || "").trim();
+      const provider = String(ev.provider || "").trim();
+      if (!model && String(ev.kind || "").toLowerCase() === "status" && /^Session · /.test(title)) {
+        model = title.slice("Session · ".length).trim() || String(ev.detail || "").trim();
+      }
+      return model || provider ? { provider, model } : null;
+    }
+    // Replace the pre-route guess in saved telemetry lines with the executed route.
+    function fwApplyRouteToTelemetryLines(lines, label) {
+      if (!label) return lines;
+      return lines.map((line) => /^(Provider \/ Model|Model):/.test(line) ? "Provider / Model: " + label : line);
+    }
+    let fwResolvedRoute = null;
+    // --- end Resolved route label ---
+
     function getLiveRoutingTelemetry() {
       const targetLbl = (document.getElementById("orchTargetLabel")?.textContent || "Auto").trim();
       const targetEff = (document.getElementById("orchTargetEffort")?.textContent || "").trim();
@@ -34017,7 +34100,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const clarifyOn = document.getElementById("orchClarify")?.getAttribute("aria-checked") === "true";
 
       const isAuto = !targetLbl || /^auto$/i.test(targetLbl);
-      const routedModel = window.__fwLastRoutedModel || (isAuto ? "Auto → Gemini (pace-aware)" : targetLbl);
+      const resolvedLabel = fwResolvedRoute ? fwResolvedRouteLabel(fwResolvedRoute.provider, fwResolvedRoute.model, isAuto) : "";
+      const routedModel = resolvedLabel || window.__fwLastRoutedModel || (isAuto ? "Auto → Gemini (pace-aware)" : targetLbl);
       const modelChip = targetEff && !/^auto$/i.test(targetEff)
         ? (routedModel + " · " + targetEff)
         : routedModel;
@@ -34279,7 +34363,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ? s.tasks.map((t) => Object.assign({}, t, { status: t.status === "failed" ? "failed" : "done" }))
         : [{ label: "Prompt routed & completed", detail: provModel || s.routeChip || "", status: "done" }];
 
-      const thinkingLines = Array.isArray(s.thinkingLines) ? s.thinkingLines.slice() : [];
+      const thinkingLines = fwApplyRouteToTelemetryLines(
+        Array.isArray(s.thinkingLines) ? s.thinkingLines.slice() : [],
+        meta && (meta.provider || meta.model) ? fwResolvedRouteLabel(meta.provider, meta.model, !!s.routedFromAuto) : ""
+      );
       const extraThink = meta && (meta.thinking || meta.reasoning);
       if (extraThink && !thinkingLines.some((line) => line.includes(String(extraThink).slice(0, 48)))) {
         thinkingLines.unshift(String(extraThink).trim());
@@ -34453,6 +34540,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return;
       }
       if (existing) return;
+      fwResolvedRoute = null;
       const info = getLiveRoutingTelemetry();
       if (typeof window.fwOrbitEmitRealTrace === "function") {
         try {
@@ -34474,6 +34562,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         startedAt: fwWorkStartedAt,
         elapsedText: "0m 0s",
         modelChip: info.modelChip,
+        routedFromAuto: !!info.isAuto,
         routeChip: info.routeChip,
         scopeChip: info.scopeChip + " · " + info.extraChip,
         phase: "Routing",
@@ -34608,6 +34697,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
         const detail = raw.detail == null ? (raw.text != null ? String(raw.text) : (raw.delta != null ? String(raw.delta) : "")) : String(raw.detail);
         const evId = raw.id || raw.event_id || raw.call_id || "";
+        const executedRoute = fwRouteFromTraceEvent({ kind, title, detail, provider: raw.provider, model: raw.model });
+        if (executedRoute) {
+          fwResolvedRoute = { provider: executedRoute.provider || (fwResolvedRoute && fwResolvedRoute.provider) || "", model: executedRoute.model || (fwResolvedRoute && fwResolvedRoute.model) || "" };
+          const routedLabel = fwResolvedRouteLabel(fwResolvedRoute.provider, fwResolvedRoute.model, !!(latestWorkSnapshot && latestWorkSnapshot.routedFromAuto));
+          if (routedLabel) {
+            cModel.textContent = routedLabel;
+            if (latestWorkSnapshot) {
+              latestWorkSnapshot.modelChip = routedLabel;
+              latestWorkSnapshot.thinkingLines = fwApplyRouteToTelemetryLines(latestWorkSnapshot.thinkingLines || [], routedLabel);
+            }
+          }
+        }
 
         if (kind === "done") {
           traceEvents.forEach((prev) => {
@@ -34870,9 +34971,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const liveInfo = getLiveRoutingTelemetry();
           const stModel = statusData && (statusData.model || statusData.active_model || "");
           const stProv = statusData && (statusData.provider || statusData.active_provider || "");
-          const effectiveModel = (stProv || stModel)
+          const executedLabel = fwResolvedRoute
+            ? fwResolvedRouteLabel(fwResolvedRoute.provider, fwResolvedRoute.model, liveInfo.isAuto)
+            : "";
+          const effectiveModel = executedLabel || ((stProv || stModel)
             ? [stProv, stModel].filter(Boolean).join(" · ")
-            : liveInfo.modelChip;
+            : liveInfo.modelChip);
 
           cModel.textContent = effectiveModel;
           cRoute.textContent = liveInfo.routeChip;
@@ -34987,6 +35091,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             startedAt: fwWorkStartedAt,
             elapsedText: curElapsed,
             modelChip: effectiveModel,
+            routedFromAuto: !!liveInfo.isAuto,
             routeChip: liveInfo.routeChip,
             scopeChip: liveInfo.scopeChip + " · " + liveInfo.extraChip,
             phase: String(phaseStr),
@@ -36811,6 +36916,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             return /\s/.test(s) ? "" : s;
           })(),
           effort: sel.effort && sel.effort !== "Auto" ? sel.effort : (sel.routed ? sel.resolvedEffort : "Auto"),
+          ...(window.fwClaudePermissionMode ? window.fwClaudePermissionMode.promptFields() : {}),
           mode: (document.documentElement.getAttribute("data-mode") || "default").trim(),
           env,
           clarify: clarifyOn,
@@ -90069,6 +90175,8 @@ dialog[open] > .orbis-flow__drawer {
   color: #ffffff !important;
 }
 .fwx-reset-foot { display: none !important; }
+.fw-claude-perm { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.fw-claude-perm .fw-claude-perm-hint { font-size: 11px; line-height: 1.35; opacity: 0.7; white-space: normal; }
 #orchToolsMenu.orch-t3-quick-bar:not([hidden]) { display: flex; flex-direction: column; align-items: stretch; }
 /* Suggest: cleanly separated action row, not a toggle chip */
 .fw-tools-suggest {
