@@ -73,7 +73,7 @@ function harness() {
     section("function syncOrchWorkingBubble(", "function syncRunningComposerButtons(") +
     section("let nativeT3 =", "window.__fwLoadChatThread =") +
     "let activePromptAbort = null;\n" +
-    section("function stopActivePrompt(turn)", "const liveTurnFor"), ctx);
+    section("function stopActivePrompt(turn)", "window.fwSubmitProjectPrompt"), ctx);
   const start = (threadId, promptId) => {
     window.__fwOrchRunningThreadId = threadId;
     window.__fwActiveChatThreadId = threadId;
