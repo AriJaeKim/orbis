@@ -67,6 +67,48 @@ class MacInstallTests(unittest.TestCase):
         digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
         (root / "SHA256SUMS.txt").write_bytes(f"{'0'*64 if corrupt else digest}  {name}\n".encode())
 
+    def test_release_steps_match_installer_archives(self):
+        # Execute the release loop with stand-ins for Xcode and the compiler.
+        # Keep the real archive creation, paths and checksum verification.
+        bash = Path(SH).with_name("bash.exe" if os.name == "nt" else "bash")
+        if not bash.is_file():
+            self.skipTest("release workflow requires Bash")
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf8")
+        loop = workflow.split("Build and checksum native archives", 1)[1]
+        loop = loop.split("run: |", 1)[1].split("      - name:", 1)[0]
+        fixture = r"""
+set -eu
+export RELEASE_TAG=v1.2.3
+touch LICENSE NOTICE
+cargo() {
+  while [ "$1" != --target ]; do shift; done
+  case "$2" in aarch64-apple-darwin|x86_64-apple-darwin) ;; *) exit 73;; esac
+  mkdir -p "rust/target/$2/release"
+  for name in fw-daemon fleet-watch fw-hook-shim fw-mcp; do
+    echo "$2" > "rust/target/$2/release/$name"
+  done
+}
+lipo() {
+  [ "$2" = "-verify_arch" ]
+  [ "$(cat "$1")" = "${3/arm64/aarch64}-apple-darwin" ]
+}
+if ! command -v shasum >/dev/null; then
+  shasum() { sha256sum "$3"; }
+fi
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run([bash], input=fixture + loop, cwd=tmp,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for arch in ("arm64", "x86_64"):
+                archive = Path(tmp) / "release-out" / f"fleet-watch-v1.2.3-macos-{arch}.tar.gz"
+                checksum = Path(str(archive) + ".sha256").read_text().split()
+                self.assertEqual(checksum[0], hashlib.sha256(archive.read_bytes()).hexdigest())
+                self.assertEqual(checksum[1].lstrip("*"), archive.name)
+                with tarfile.open(archive) as tar:
+                    self.assertTrue({"fw-daemon", "fleet-watch", "fw-hook-shim", "fw-mcp"}
+                                    <= {Path(name).name for name in tar.getnames()})
+
     def test_archives_and_shell_guidance(self):
         for arch, asset in (("arm64", "arm64"), ("aarch64", "arm64"), ("x86_64", "x86_64")):
             with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:

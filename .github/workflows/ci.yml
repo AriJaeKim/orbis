@@ -144,6 +144,7 @@ jobs:
       - name: Test macOS service, discovery, process and host behavior
         run: |
           export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          cargo test --manifest-path rust/Cargo.toml --locked -p fw-core --lib -- own_process_start_time_matches_itself
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --lib -- macos_ service::launchd::
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --test daemon -- macos_install
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-meters --lib -- process::

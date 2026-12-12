@@ -3066,6 +3066,30 @@ fn cmd_shim_command(cmd_path: &Path, args: &[String]) -> Result<Command, PromptE
     })
 }
 
+#[cfg(target_os = "macos")]
+fn macos_linked_cli(dir: &Path, program: &str) -> Option<PathBuf> {
+    // Homebrew and global npm installs expose symlinks from prefix/bin.
+    // Restrict targets to the same installation, never arbitrary redirects.
+    if dir.file_name()? != "bin" {
+        return None;
+    }
+    let link = dir.join(program);
+    if !link.is_symlink() {
+        return None;
+    }
+    let prefix = dir.canonicalize().ok()?.parent()?.to_path_buf();
+    let target = link.canonicalize().ok()?;
+    let relative = target.strip_prefix(&prefix).ok()?;
+    let brew = matches!(prefix.to_str(), Some("/opt/homebrew" | "/usr/local"));
+    if relative.starts_with("lib/node_modules")
+        || (brew && (relative.starts_with("Cellar") || relative.starts_with("Caskroom")))
+        || (program == "claude" && relative.starts_with("share/claude/versions"))
+    {
+        return canonical_regular_file(&target);
+    }
+    None
+}
+
 /// Resolve an allowlisted CLI binary across trusted absolute `PATH` entries.
 /// On Windows, prefers `.exe` in each directory before `.cmd` or `.bat` shims.
 pub(crate) fn resolve_cli_target(
@@ -3103,6 +3127,10 @@ pub(crate) fn resolve_cli_target(
         #[cfg(not(windows))]
         {
             if let Some(exe) = canonical_regular_file(&dir.join(program)) {
+                return Some(ResolvedCliTarget::Direct(exe));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(exe) = macos_linked_cli(&dir, program) {
                 return Some(ResolvedCliTarget::Direct(exe));
             }
         }
@@ -10366,6 +10394,26 @@ mod tests {
 
     fn future_reset() -> String {
         "2026-12-08T16:00:00+00:00".to_owned()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cli_resolves_executable_npm_links_only_inside_the_prefix() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let prefix = temp_dir("npm-links");
+        let bin = prefix.join("bin");
+        let script = prefix.join("lib/node_modules/example/cli.js");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        symlink("../lib/node_modules/example/cli.js", bin.join("gemini")).unwrap();
+        let resolve = |name: &str| resolve_cli_target(name, Some(bin.as_os_str()));
+        assert_eq!(resolve("gemini"), None);
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve("gemini"), Some(ResolvedCliTarget::Direct(script)));
+        symlink("/bin/sh", bin.join("other")).unwrap();
+        assert_eq!(resolve("other"), None);
+        fs::remove_dir_all(prefix).unwrap();
     }
 
     fn temp_dir(label: &str) -> PathBuf {

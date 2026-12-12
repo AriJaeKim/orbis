@@ -443,8 +443,13 @@ mod tests {
     fn own_process_start_time_matches_itself() {
         let me = std::process::id();
         let first = process_start_time_s(me);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         assert!(first.is_some_and(|s| s > 0));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(process_start_time_s(0), None);
+            assert_eq!(process_start_time_s(u32::MAX), None);
+        }
         assert!(!start_time_mismatch(first, process_start_time_s(me)));
         assert!(!owner_gone(
             me,

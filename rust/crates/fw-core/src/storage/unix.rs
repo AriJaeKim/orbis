@@ -107,8 +107,34 @@ pub(super) fn start_time_s(pid: u32) -> Option<u64> {
         .filter(|&hz| hz > 0)?;
     boot.checked_add(ticks / hz).filter(|&s| s > 0)
 }
-/// No portable source without new dependencies: unknown, so reuse is never inferred.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) fn start_time_s(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let len = i32::try_from(size_of_val(&info)).ok()?;
+    // SAFETY: PROC_PIDTBSDINFO fills exactly one proc_bsdinfo. Never read
+    // a partial result or infer PID reuse when the process isn't visible.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            i32::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            len,
+        )
+    };
+    if written != len {
+        return None;
+    }
+    // SAFETY: the kernel returned the full structure above.
+    let info = unsafe { info.assume_init() };
+    (info.pbi_pid == pid && info.pbi_start_tvsec > 0).then_some(info.pbi_start_tvsec)
+}
+
+/// Unknown on unsupported platforms, so reuse is never inferred.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn start_time_s(_: u32) -> Option<u64> {
     None
 }
