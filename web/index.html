@@ -34534,8 +34534,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return details;
     }
 
+    // One composer turn can run at a time. Its DOM and subscriptions outlive thread renders.
     function syncOrchWorkingBubble(active, promptId) {
-      const existing = document.getElementById("fwOrchWorkingBubble");
+      const existing = window.__fwWorkingTurn?.wrap;
       window.__fwOrchPromptActive = Boolean(active);
       if (typeof window.__fwRefreshOrchPipeline === "function") {
         try { window.__fwRefreshOrchPipeline(); } catch (_) {}
@@ -34559,6 +34560,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
         if (fwWorkTimerId) { fwStopInterval(fwWorkTimerId); fwWorkTimerId = 0; }
         if (existing) existing.remove();
+        window.__fwWorkingTurn = null;
         try {
           window.dispatchEvent(new CustomEvent("fw:orch-working-state", {
             detail: { active: false, promptId: promptId || "" }
@@ -34611,6 +34613,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       const wrap = document.createElement("div");
       wrap.id = "fwOrchWorkingBubble";
+      const threadId = window.__fwOrchRunningThreadId || "";
+      const turn = window.__fwWorkingTurn = { threadId, promptId, wrap, startedAt: fwWorkStartedAt };
+      const current = () => window.__fwWorkingTurn === turn;
       wrap.className = "fw-working-bubble fw-gem-activity-card";
       wrap.setAttribute("role", "status");
       wrap.setAttribute("aria-live", "polite");
@@ -34725,11 +34730,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (!raw || typeof raw !== "object") return;
         window.chatContext?.update(promptId, raw);
         const kind = String(raw.kind || raw.type || "status").toLowerCase();
-        const status = String(raw.status || (kind === "error" ? "error" : (kind === "done" ? "ok" : "running"))).toLowerCase();
+        const status = String(raw.status || (kind === "error" ? "error" : (kind === "done" || kind === "tool_result" ? "ok" : "running"))).toLowerCase();
         const title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
         const detail = raw.detail == null ? (raw.text != null ? String(raw.text) : (raw.delta != null ? String(raw.delta) : "")) : String(raw.detail);
-        const evId = raw.id || raw.event_id || raw.call_id || "";
-        const executedRoute = fwRouteFromTraceEvent({ kind, title, detail, provider: raw.provider, model: raw.model });
+        const evId = raw.call_id || raw.tool_call_id || raw.id || raw.event_id || "";
+        const executedRoute = typeof fwRouteFromTraceEvent === "function" ? fwRouteFromTraceEvent({ kind, title, detail, provider: raw.provider, model: raw.model }) : null;
         if (executedRoute) {
           fwResolvedRoute = { provider: executedRoute.provider || (fwResolvedRoute && fwResolvedRoute.provider) || "", model: executedRoute.model || (fwResolvedRoute && fwResolvedRoute.model) || "" };
           const routedLabel = fwResolvedRouteLabel(fwResolvedRoute.provider, fwResolvedRoute.model, !!(latestWorkSnapshot && latestWorkSnapshot.routedFromAuto));
@@ -34782,7 +34787,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (traceEvents.length > 0 && !tasksDetails.dataset.userToggled) {
           tasksDetails.open = false;
         }
-        if (stream && (stream.scrollHeight - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48)) {
+        if (wrap.isConnected && stream && (stream.scrollHeight - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48)) {
           stream.scrollTop = stream.scrollHeight;
         }
         if (typeof window.fwOrbitEmitRealTrace === "function") {
@@ -34792,6 +34797,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               status,
               title,
               detail: kind === "delta" ? "" : detail.slice(0, 120),
+              mirrored: true,
               id: evId ? String(evId) : "",
               promptId: promptId || "",
               provider: raw.provider || raw.model || "",
@@ -34821,19 +34827,77 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       thinkDetails.addEventListener("toggle", () => { thinkDetails.dataset.userToggled = "1"; });
       tasksDetails.addEventListener("toggle", () => { tasksDetails.dataset.userToggled = "1"; });
 
+      const TRACE_TIMEOUT_MS = 4000;
+      const tracePath = "/api/prompt/trace?id=" + encodeURIComponent(promptId);
+      let traceCursor = 0;
+      let traceDone = false;
+      function acceptTrace(item, seq) {
+        if (!current() || (seq && seq <= traceCursor)) return;
+        if (seq) traceCursor = seq;
+        turn.accepted = true;
+        ingestTraceEvent(item);
+      }
+      async function pollPromptTrace(recovering = false) {
+        const streaming = fwTraceSource && fwTraceSource.readyState === window.EventSource.OPEN;
+        if (!promptId || (!recovering && (traceDone || streaming))) return;
+        const res = await fetch(tracePath + "&after=" + traceCursor, { cache: "no-store", signal: AbortSignal.timeout(TRACE_TIMEOUT_MS) });
+        if (!res.ok) return;
+        const snap = await res.json();
+        if (!current() || snap.prompt_id !== promptId || !Array.isArray(snap.events)) return;
+        if (!snap.found) return snap;
+        const base = snap.next_index - snap.events.length;
+        if (!Number.isSafeInteger(base) || base < 0) return;
+        snap.events.forEach((item, i) => acceptTrace(item, base + i + 1));
+        traceDone ||= snap.done === true;
+        return snap;
+      }
+
+      // A dropped POST does not cancel a daemon turn. Never enqueue a confirmed run again.
+      turn.recoverReply = async (prompt, signal) => {
+        const RETRY_MS = 1000;
+        const DISCONNECT_LIMIT_MS = 30000;
+        const SAVE_GRACE_MS = 5000;
+        let lastSeen = Date.now();
+        let finished = 0;
+        const read = async path => {
+          const res = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(TRACE_TIMEOUT_MS) });
+          return res.ok ? res.json() : null;
+        };
+        while (current() && !signal.aborted && Date.now() - lastSeen < DISCONNECT_LIMIT_MS) {
+          const snap = await pollPromptTrace(true).catch(() => null);
+          if (snap?.found) {
+            lastSeen = Date.now();
+            if (snap.done) {
+              finished ||= lastSeen;
+              const data = await read("/v1/threads/" + encodeURIComponent(threadId)).catch(() => null);
+              const msgs = data?.messages || data?.thread?.messages || [];
+              const reply = msgs.at(-1);
+              const user = msgs.at(-2);
+              if (user?.role === "user" && user.content === prompt && reply?.role === "assistant"
+                  && Date.parse(reply.created_at) >= turn.startedAt && !signal.aborted) {
+                return { ok: true, reply: reply.content, message_id: reply.id, thread_id: threadId };
+              }
+              if (lastSeen - finished >= SAVE_GRACE_MS) break;
+            }
+          } else if (snap && !snap.found) break;
+          await new Promise(resolve => setTimeout(resolve, RETRY_MS));
+        }
+        return { ok: false, error: "Lost connection to the running turn. Check the thread before retrying." };
+      };
+
       if (promptId && !window.FW_DEMO && typeof window.EventSource === "function") {
         try {
           if (fwTraceSource) {
             try { fwTraceSource.close(); } catch (_) {}
             fwTraceSource = null;
           }
-          const traceUrl = "/api/prompt/trace?id=" + encodeURIComponent(promptId) + "&stream=1";
+          const traceUrl = tracePath + "&stream=1";
           const es = new window.EventSource(traceUrl);
           fwTraceSource = es;
           let sseSawEvent = false;
           let sseFailed = false;
           const onTraceMsg = (ev) => {
-            if (!document.getElementById("fwOrchWorkingBubble") || fwTraceSource !== es) {
+            if (!current() || fwTraceSource !== es) {
               try { es.close(); } catch (_) {}
               return;
             }
@@ -34862,10 +34926,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                     latency_ms: item.rag_latency_ms
                   };
                 }
-                ingestTraceEvent(item);
+                acceptTrace(item, ev.type === "trace" ? Number(ev.lastEventId) : 0);
               }
             });
-            if (list.some((item) => item && String(item.kind || "").toLowerCase() === "done")) {
+            if (ev.type === "done" || payload.done === true) {
+              traceDone = true;
               try { es.close(); } catch (_) {}
               if (fwTraceSource === es) fwTraceSource = null;
             }
@@ -34880,7 +34945,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               sseFailed = true;
               try { es.close(); } catch (_) {}
               if (fwTraceSource === es) fwTraceSource = null;
-              if (document.getElementById("fwOrchWorkingBubble")) {
+              if (current()) {
                 cLiveStatus.textContent = "Trace: Polling fallback";
               }
             }
@@ -34927,7 +34992,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       renderTasksList(latestWorkSnapshot.tasks);
 
-      if (stream) {
+      if (stream && (!threadId || threadId === window.__fwActiveChatThreadId)) {
         stream.appendChild(wrap);
         stream.scrollTop = stream.scrollHeight;
       }
@@ -34953,7 +35018,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (tracePollInFlight || window.FW_DEMO) return;
         tracePollInFlight = true;
         try {
-          const activeTid = window.__fwActiveChatThreadId || chatPromptId || "";
+          const tracePoll = pollPromptTrace().catch(() => null);
+          const activeTid = threadId || chatPromptId || "";
           const statusUrl = "/api/status" + (activeTid ? "?prompt=" + encodeURIComponent(activeTid) : "");
           const isSlowLink = typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
           const nowMs = Date.now();
@@ -34963,11 +35029,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             fetch(statusUrl, { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null),
             shouldPollLive
               ? fetch("/api/live", { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null)
-              : Promise.resolve(null)
+              : Promise.resolve(null),
+            tracePoll
           ]);
           const statusData = statusRes && statusRes.ok ? await statusRes.json().catch(() => null) : null;
           const liveDataSnap = liveRes && liveRes.ok ? await liveRes.json().catch(() => null) : null;
 
+          if (!current()) return;
           if (statusData && activeTid && activeTid === window.__fwActiveChatThreadId) window.chatContext?.update(promptId, statusData);
           if (statusData) {
             window.__fwLastOrchStatus = statusData;
@@ -34986,7 +35054,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             }
           }
 
-          const pollThreadId = (statusData && (statusData.thread_id || statusData.active_thread_id || statusData.prompt_id))
+          const pollThreadId = threadId || (statusData && (statusData.thread_id || statusData.active_thread_id || statusData.prompt_id))
             || (liveDataSnap && liveDataSnap.prompt_trace && liveDataSnap.prompt_trace.thread_id)
             || window.__fwActiveChatThreadId
             || chatPromptId
@@ -34998,7 +35066,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             if (toRes && toRes.ok) threadOut = await toRes.json().catch(() => null);
           }
 
-          if (!document.getElementById("fwOrchWorkingBubble")) return;
+          if (!current()) return;
 
           const liveInfo = getLiveRoutingTelemetry();
           const stModel = statusData && (statusData.model || statusData.active_model || "");
@@ -35150,7 +35218,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               }
             }));
           } catch (_) {}
-          if (stream && (stream.scrollHeight - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48)) {
+          if (wrap.isConnected && stream && (stream.scrollHeight - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48)) {
             stream.scrollTop = stream.scrollHeight;
           }
         } catch (_) {
@@ -35165,8 +35233,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       const WORK_ACTIVITY_TICK_MS = 1000;
       fwWorkTimerId = fwVisibleInterval(() => {
-        const el = document.getElementById("fwOrchWorkingBubble");
-        if (!el) { fwStopInterval(fwWorkTimerId); fwWorkTimerId = 0; return; }
+        if (!current()) return;
+        const el = wrap;
         const elapsed = fmtTraceDuration(Date.now() - fwWorkStartedAt);
         const tm = el.querySelector(".fw-work-timer");
         if (tm) tm.textContent = elapsed;
@@ -37030,7 +37098,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ? window.fwClaudePermissionMode.postWithFallback(postBody, promptBody, (hint) => showToast(hint))
         : postBody(promptBody);
       const { resp, data } = await sendThreadPrompt(async () => {
-        const response = await post();
+        const response = await post().catch(async err => {
+          const turn = window.__fwWorkingTurn;
+          if (ac.signal.aborted || !replyThreadId || turn?.threadId !== replyThreadId
+              || turn.promptId !== activePromptId || !turn.accepted) throw err;
+          const recovered = await turn.recoverReply(prompt, ac.signal);
+          if (ac.signal.aborted) throw ac.signal.reason;
+          return { ok: recovered.ok, json: async () => recovered };
+        });
         if (response.status !== 401) return response;
         await fetch("/", { method: "HEAD", credentials: "same-origin", cache: "no-store", signal: ac.signal }).catch(() => null);
         return post();
@@ -50460,6 +50535,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     contentsTtlMs: 30000,
     contentsTimeoutMs: 10000,
     maxQueryChars: 80,
+    playgroundQueryChars: 512,
+    sourcePathChars: 512,
     maxClusters: 8,
     maxDots: 320,
     twinkleEvery: 4,
@@ -50691,6 +50768,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ".frc-col { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 40px; padding: 4px 10px; border-radius: 10px; background: var(--frv-glass); border: 1px solid var(--frv-line); font-size: 12px; }",
       ".frc-col b { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }",
       ".frc-col span { overflow-wrap: anywhere; color: var(--frv-mut); font-variant-numeric: tabular-nums; }",
+      ".frc-admin { min-width: 0; margin-top: 8px; padding: 12px; border: 1px solid var(--frv-line); border-radius: 12px; }",
+      ".frc-admin > * + * { margin-top: 8px; }",
+      ".frc-admin :is(button, input, summary) { min-height: 44px; box-sizing: border-box; }",
+      ".frc-admin summary { cursor: pointer; align-content: center; }",
+      ".frc-admin .frc-input { min-width: 0; }",
+      ".frc-admin .frc-col { overflow-wrap: anywhere; }",
+      ".frc-paths { display: grid; gap: 4px; padding: 0; }",
+      ".frc-paths li { justify-content: space-between; list-style: none; }",
+      ".frc-query-hit { display: grid; gap: 4px; padding: 8px 10px; }",
+      ".frc-query-snippet { white-space: pre-wrap; }",
       ".frc-tools { display: flex; gap: 8px; flex-wrap: wrap; }",
       ".frc-tools .frc-input { flex: 2 1 200px; }",
       ".frc-tools .frc-select { flex: 1 1 140px; }",
@@ -51104,6 +51191,170 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   /* ═════════ Fleet: Rag Server ═════════ */
+  function mountRagAdmin(host, request) {
+    function form(label, placeholder, action, maxChars) {
+      const row = el("form", "frc-tools");
+      const input = el("input", "frc-input");
+      input.type = "text";
+      input.maxLength = maxChars;
+      input.placeholder = placeholder;
+      input.setAttribute("aria-label", label);
+      const button = el("button", "frc-btn", action);
+      button.type = "submit";
+      row.append(input, button);
+      return { row, input, button };
+    }
+    function liveStatus() {
+      const node = el("div", "frc-status");
+      node.setAttribute("role", "status");
+      return node;
+    }
+
+    const playground = el("section", "frc-admin");
+    const query = form("Search the local index", "Search the local index", "Run Query", CFG.playgroundQueryChars);
+    const queryStatus = liveStatus();
+    const hits = el("div", "frc-cols");
+    playground.append(el("h4", "frc-h", "Live Query Playground"), query.row, queryStatus, hits);
+    query.row.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (query.button.disabled) return;
+      const text = query.input.value.trim();
+      hits.replaceChildren();
+      if (!text) {
+        queryStatus.textContent = "Enter a search query.";
+        return;
+      }
+      query.button.disabled = true;
+      queryStatus.textContent = "Searching...";
+      try {
+        const result = await request("/v1/rag/query", "POST", { query: text });
+        if (!Array.isArray(result.hits) || !isNum(result.total_ms)) throw new Error("invalid_response");
+        queryStatus.textContent = result.hits.length
+          ? result.hits.length + (result.hits.length === 1 ? " match" : " matches")
+          : "No matches found.";
+        hits.append(el("div", "frc-pill", result.total_ms + " ms"));
+        result.hits.forEach((hit) => {
+          const row = el("article", "frc-col frc-query-hit");
+          const badges = el("div", "frc-tools");
+          [hit.source, hit.kind, isNum(hit.score) ? "Score " + hit.score : null].filter(Boolean)
+            .forEach((text) => badges.append(el("span", "frc-pill", text)));
+          row.append(el("b", "", hit.path), badges);
+          if (hit.symbol) row.append(el("code", "", hit.symbol));
+          if (hit.snippet) row.append(el("div", "frc-query-snippet", hit.snippet));
+          hits.append(row);
+        });
+      } catch (error) {
+        hits.replaceChildren();
+        queryStatus.textContent = error.message === "rag_query_unavailable"
+          ? "The local index is unavailable."
+          : "The search failed. Try again.";
+      } finally {
+        query.button.disabled = false;
+      }
+    });
+
+    const manager = el("details", "frc-admin");
+    manager.append(el("summary", "frc-h", "Editable Source Manager"));
+    const sourceStatus = liveStatus();
+    const reload = el("button", "frc-btn", "Reload paths");
+    reload.type = "button";
+    const groups = [
+      { key: "pc_roots", title: "Folders to search", label: "Folder to search" },
+      { key: "excluded_paths", title: "Paths to exclude", label: "Path to exclude" }
+    ].map(({ key, title, label }) => ({
+      key, title, list: el("ul", "frc-paths"),
+      ...form(label, "Enter an absolute path", "+ Add", CFG.sourcePathChars)
+    }));
+    const policyUrl = "/v1/rag/policy";
+    let policy = null;
+    let busy = false;
+    function setBusy(value) {
+      busy = value;
+      reload.disabled = busy;
+      groups.forEach(({ input, button, removeButtons }) => {
+        input.disabled = button.disabled = busy || !policy;
+        (removeButtons || []).forEach((remove) => { remove.disabled = busy || !policy; });
+      });
+    }
+    function applyPolicy(result) {
+      const next = result.policy;
+      if (!next || !groups.every(({ key }) => Array.isArray(next[key]) &&
+          next[key].every((path) => typeof path === "string"))) throw new Error("invalid_response");
+      policy = next;
+      groups.forEach((group) => {
+        const { key, list } = group;
+        list.replaceChildren();
+        group.removeButtons = policy[key].map((path, index) => {
+          const item = el("li", "frc-col");
+          const remove = el("button", "frc-btn", "Remove");
+          remove.type = "button";
+          remove.setAttribute("aria-label", "Remove " + path);
+          remove.addEventListener("click", () => save(key, policy[key].filter((_, i) => i !== index)));
+          item.append(el("bdi", "", path), remove);
+          list.append(item);
+          return remove;
+        });
+        if (!policy[key].length) list.append(el("li", "frc-empty", "No paths configured."));
+      });
+    }
+    async function load() {
+      if (busy) return;
+      setBusy(true);
+      sourceStatus.textContent = "Loading paths...";
+      try {
+        applyPolicy(await request(policyUrl, "GET"));
+        sourceStatus.textContent = "";
+      } catch (_) {
+        sourceStatus.textContent = "Could not load saved paths. Try reloading.";
+      } finally {
+        setBusy(false);
+      }
+    }
+    async function save(key, paths) {
+      if (busy || !policy) return false;
+      setBusy(true);
+      sourceStatus.textContent = "Saving paths...";
+      try {
+        const next = { pc_roots: policy.pc_roots, excluded_paths: policy.excluded_paths, [key]: paths };
+        applyPolicy(await request(policyUrl, "POST", next));
+        sourceStatus.textContent = "Paths saved.";
+        return true;
+      } catch (error) {
+        const reasons = {
+          invalid_pc_path: "Use an absolute path without drive roots, parent steps, or links.",
+          blocked_pc_root: "A search folder cannot be inside a private, system, or excluded path.",
+          pc_path_too_long: "Use a path of 512 characters or fewer.",
+          too_many_pc_roots: "You can add up to 32 search folders.",
+          too_many_excluded_paths: "You can add up to 64 excluded paths.",
+          policy_too_large: "Shorten the path lists before saving."
+        };
+        sourceStatus.textContent = Object.hasOwn(reasons, error.message) ? reasons[error.message]
+          : "Could not confirm the save. Reload to check the saved paths.";
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    }
+    groups.forEach(({ key, title, list, row, input }) => {
+      manager.append(el("h5", "frc-h", title), list, row);
+      row.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (busy || !policy) return;
+        const path = input.value.trim();
+        if (!path || policy[key].includes(path)) {
+          sourceStatus.textContent = path ? "This path is already listed." : "Enter a path to add.";
+          return;
+        }
+        if (await save(key, [...policy[key], path])) input.value = "";
+      });
+    });
+    manager.append(sourceStatus, reload);
+    reload.addEventListener("click", load);
+    manager.addEventListener("toggle", () => { if (manager.open && !policy) return load(); });
+    setBusy(false);
+    host.append(playground, manager);
+  }
+
   function mountFleetRagContents(host) {
     ensureStyles();
     let data = null;
@@ -51150,7 +51401,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const more = el("button", "frc-btn", "Show more");
     more.type = "button";
     more.hidden = true;
-    root.append(head, status, progress, sub, kpis, srcH, srcs, colH, cols, filesH, tools, count, list, more);
+    root.append(head, status, progress, sub, kpis);
+    mountRagAdmin(root, requestRag);
+    root.append(srcH, srcs, colH, cols, filesH, tools, count, list, more);
     host.replaceChildren(root);
 
     function kpi(k, v, s) {
@@ -51282,19 +51535,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         refresh.textContent = "Refresh";
       }
     });
-    async function requestJob(url, method) {
+    async function requestRag(url, method, body = {}) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), CFG.contentsTimeoutMs);
       try {
         const options = { method, cache: "no-store", signal: controller.signal };
         if (method === "POST") {
           options.headers = { "Content-Type": "application/json" };
-          options.body = "{}";
+          options.body = JSON.stringify(body);
         }
         const response = await fetch(url, options);
-        const job = await response.json();
-        if (!response.ok) throw new Error(job.error || "HTTP " + response.status);
-        return job;
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error?.code || payload.error || "HTTP " + response.status);
+        return payload;
       } finally { clearTimeout(timeout); }
     }
     async function runJob(syncing) {
@@ -51306,14 +51559,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       progress.textContent = syncing ? "Scanning source files..." : "Starting search index rebuild...";
       const started = Date.now();
       try {
-        let job = await requestJob(url, "POST");
+        let job = await requestRag(url, "POST");
         const id = job.id;
         while (job.state === "running") {
           const elapsed = Date.now() - started;
           if (elapsed >= CFG.rebuildWaitMs) throw new Error("Timed out waiting for status");
           progress.textContent = syncing ? fmtInt(job.files_scanned || 0) + " files scanned" : "Rebuilding search from stored symbols... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
           await new Promise(resolve => setTimeout(resolve, CFG.rebuildPollMs));
-          job = await requestJob(url, "GET");
+          job = await requestRag(url, "GET");
           if (job.id !== id) throw new Error(label + " status changed");
         }
         if (job.state === "failed") {
@@ -70711,6 +70964,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         return;
       }
       if (ts) ts.innerHTML = '<div class="live-empty-note">Could not load thread: ' + esc(e && e.message ? e.message : e) + '</div>';
+    } finally {
+      const turn = window.__fwWorkingTurn;
+      if (tsDirect && activeThreadId === tid && turn?.threadId === tid) {
+        tsDirect.appendChild(turn.wrap);
+        tsDirect.scrollTop = tsDirect.scrollHeight;
+      }
     }
   }
 
@@ -70889,7 +71148,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const SHORT_HEX_CHARS = 4;
       const raw = String(rawTitle || rawId || "").trim();
       if (!raw) return kind === "subagent" ? "Subagent" : "Thread";
-      const t3Match = raw.match(/^t3del_([a-f0-9]{4,})$/i);
+      const t3Match = raw.match(/^(?:t3)?del_([a-f0-9]{4,})$/i);
       if (t3Match) return "Sub · " + t3Match[1].slice(0, SHORT_HEX_CHARS);
       const mcpMatch = raw.match(/^mcp:launch:([a-f0-9]{4,})$/i);
       if (mcpMatch) return "Main · " + mcpMatch[1].slice(0, SHORT_HEX_CHARS);
@@ -88539,9 +88798,21 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     return clean.length > limit ? (clean.slice(0, limit - 3).trimEnd() + "...") : clean;
   }
 
+  function delegateTitle(rec, id) {
+    for (const text of [rec.title, rec.label, rec.task_title, rec.prompt_preview, rec.role]) {
+      const clean = String(text || "").trim();
+      if (clean && clean !== id && !/^(?:Delegated task ["']?)?(?:t3)?del_\S+/i.test(clean)) {
+        return summarizeOneLine(clean, 60);
+      }
+    }
+    return window.__fwCompactThreadLabel?.("", id, "subagent") || summarizeOneLine(id || "Subagent", 18);
+  }
+
   function classifyToolRow(ev) {
     const kind = String((ev && ev.kind) || "status").toLowerCase();
     const rawTitle = String((ev && (ev.title || ev.tool || ev.name)) || "").trim();
+    const delegated = rawTitle.match(/^Delegated task ["']?((?:t3)?del_[\w-]+)/i);
+    if (delegated) return { category: "tool", icon: "delegate", label: delegateTitle(ev.raw || ev, delegated[1]) };
     const detail = String((ev && ev.detail) || "").trim();
     const blob = (rawTitle + " " + detail).toLowerCase();
 
@@ -88641,6 +88912,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     },
     startPrompt(meta) {
       const m = meta || {};
+      const cur = traceState.current;
+      if (m.promptId && cur?.prompt_id === m.promptId && !cur.pending_connection && !cur.done) return;
       traceState.current = {
         prompt_id: m.promptId || ("p_" + Date.now()),
         prompt: m.prompt || window.__fwLastPromptText || "",
@@ -88669,15 +88942,34 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         };
       }
       const events = Array.isArray(traceState.current.events) ? traceState.current.events.slice() : [];
-      const evId = ev.id ? String(ev.id) : "";
+      const evId = String(ev.call_id || ev.tool_call_id || ev.id || "");
       let kind = String(ev.kind || ev.type || "status").toLowerCase();
       const rawMsg = String(ev.detail || ev.title || "");
       if (kind === "error" && /is ignoring \d+ unrecognized configuration setting|check for typos or deprecated settings/i.test(rawMsg)) {
         kind = "status";
         ev = Object.assign({}, ev, { kind: "status", status: "completed", title: "CLI config note" });
       }
-      if (evId) {
-        const idx = events.findIndex((x) => x && x.id && String(x.id) === evId);
+      const title = String(ev.title || "").trim();
+      const running = row => /^(running|active)$/i.test(row.status);
+      const last = events[events.length - 1];
+      const fallback = kind === "status" && /^Fallback to /i.test(title);
+      if (fallback && last?.kind === kind && last.title === title && running(ev)) return;
+      const providerStart = kind === "status" && /^(Running .+ CLI\b|Session\s*\u00b7)/i.test(title);
+      const result = kind === "tool_result" || (kind === "done" && (evId || /^(running )?tool\b/i.test(title)))
+        || (kind === "tool_call" && /^(done|ok|completed|failed|error)$/i.test(ev.status));
+      const openTool = row => running(row) && (row.kind === "tool_call" || (row.kind === "status" && /^Running\s*\u00b7/i.test(row.title)));
+      let idx = evId ? events.findIndex(row => row.id === evId) : -1;
+      if (result && idx < 0 && !evId) {
+        // Daemon frames omit call IDs. Prefer the command, then FIFO for generic results.
+        idx = events.findIndex(row => openTool(row) && row.title === title);
+        if (idx < 0) idx = events.findIndex(openTool);
+      }
+      if (result && idx >= 0 && (events[idx].kind === "tool_call" || openTool(events[idx]))) {
+        const call = events[idx];
+        events[idx] = { ...call, status: /^(error|failed)$/i.test(ev.status) ? "error" : "done",
+          detail: ev.detail || call.detail, elapsed_ms: ev.elapsed_ms ?? call.elapsed_ms };
+        kind = "tool_result";
+      } else if (evId) {
         if (idx >= 0) {
           const prev = events[idx];
           events[idx] = Object.assign({}, prev, {
@@ -88687,7 +88979,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
             elapsed_ms: typeof ev.elapsed_ms === "number" ? ev.elapsed_ms : prev.elapsed_ms
           });
         } else {
-          events.push(ev);
+          events.push({ ...ev, id: evId });
         }
       } else if (kind === "delta" && events.length && events[events.length - 1].kind === "delta") {
         const last = Object.assign({}, events[events.length - 1]);
@@ -88708,7 +89000,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
             break;
           }
         }
-        if (!isDup) events.push(ev);
+        if (!isDup || fallback || kind === "tool_call" || providerStart) events.push(ev);
+      }
+      if (providerStart || kind === "done" || kind === "prompt_end") {
+        events.forEach((row, i) => {
+          if (row !== ev && running(row) && (!providerStart || (row.kind === "status" && (!evId || row.id !== evId)))) {
+            events[i] = { ...row, status: "done" };
+          }
+        });
       }
       if (events.length > 120) events.splice(0, events.length - 120);
       traceState.current.events = events;
@@ -88793,10 +89092,11 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           if (k === "subagents_sync" && Array.isArray(ev.subs)) {
             PromptTraceStore.syncSubagents({ subs: ev.subs });
           } else if (k === "prompt_start") {
-            PromptTraceStore.startPrompt(ev);
+            // The working-state event carries the original timer and full routing metadata.
+            if (!ev.promptId) PromptTraceStore.startPrompt(ev);
           } else if (k === "prompt_end") {
             PromptTraceStore.finishPrompt({ ok: true });
-          } else if (k && k !== "subagents_sync") {
+          } else if (k && !ev.mirrored) {
             PromptTraceStore.ingestEvent(ev);
           }
         }
@@ -88933,7 +89233,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const meta = classifyToolRow(ev);
       const st = String(ev.status || "ok").toLowerCase();
       const isErr = st === "error" || st === "failed" || String(ev.kind || "").toLowerCase() === "error";
-      const isRun = st === "running" || st === "active";
+      const isRun = !snap.done && (st === "running" || st === "active");
       const k = "tool-" + (ev.id || idx);
       seenToolKeys.add(meta.label.toLowerCase());
       frag.appendChild(buildCollapsibleRow({
@@ -88941,7 +89241,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         cls: isErr ? "is-error" : "is-tool",
         icon: meta.icon,
         title: meta.label,
-        pillText: isErr ? "error" : (isRun ? "running" : (typeof ev.elapsed_ms === "number" ? formatDurationShort(ev.elapsed_ms) : "done")),
+        pillText: isErr ? "error" : (isRun ? "running" : (st !== "done" && typeof ev.elapsed_ms === "number" ? formatDurationShort(ev.elapsed_ms) : "done")),
         pillCls: isErr ? "is-error" : (isRun ? "is-running" : "is-done"),
         detail: ev.detail || (ev.provider ? ("Provider: " + ev.provider) : "Completed with no extra output."),
         openKeys: openKeys
@@ -89010,7 +89310,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const isDone = rawStatus === "done" || rawStatus === "completed" || rawStatus === "ok" || rawStatus === "finished";
       delegates.push({
         id: id,
-        title: String(rec.title || rec.role || rec.prompt_preview || id).trim(),
+        title: delegateTitle(rec, id),
         providerModel: [rec.provider, rec.model].filter(Boolean).join(" / "),
         summary: String(rec.summary || rec.reply || rec.detail || "").trim(),
         isRunning: isRun,
@@ -89077,7 +89377,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         key: "del-done-" + d.id,
         cls: "is-delegate-done",
         icon: "check",
-        title: 'Delegated task "' + summarizeOneLine((typeof window.__fwCompactThreadLabel === "function" ? window.__fwCompactThreadLabel(d.title, d.id || "") : d.title), 56) + '" finished',
+        title: d.title,
         pillText: d.providerModel || "finished",
         pillCls: "is-done",
         detail: d.summary || ("Thread " + d.id + " completed."),
@@ -89379,7 +89679,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const isNowDone = nextSt === "completed" || nextSt === "done" || nextSt === "ok" || nextSt === "finished";
 
       if (wasRunning && isNowDone && stream) {
-        const title = String(s.title || s.role || id).trim();
         const wrap = document.createElement("div");
         wrap.className = "fw-p3-stream-milestone";
         wrap.setAttribute("data-delegate-milestone", id);
@@ -89387,7 +89686,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           key: "stream-del-" + id,
           cls: "is-delegate-done",
           icon: "check",
-          title: 'Delegated task "' + summarizeOneLine((typeof window.__fwCompactThreadLabel === "function" ? window.__fwCompactThreadLabel(title, "") : title), 60) + '" finished',
+          title: delegateTitle(s, id),
           pillText: [s.provider, s.model].filter(Boolean).join(" / ") || "done",
           pillCls: "is-done",
           detail: String(s.summary || "").trim() || ("Thread " + id + " finished."),
@@ -89420,7 +89719,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
   function renderOfflinePendingBubble() {
     const stream = document.getElementById("orchStream");
     const existing = document.getElementById("fwOrchOfflineBubble");
-    const working = document.getElementById("fwOrchWorkingBubble");
+    const working = window.__fwWorkingTurn;
 
     if (offlineQueue.length === 0 || working) {
       if (offlineStageCtl) {

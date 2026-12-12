@@ -19,6 +19,8 @@ use std::{
 };
 
 const MAX_PATHS_PER_LIST: usize = 64;
+const MAX_PC_ROOTS: usize = 32;
+const MAX_POLICY_PATH_CHARS: usize = 512;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SCAN_ENTRIES: usize = 4096;
@@ -73,6 +75,70 @@ pub(crate) fn validate_paths(roots: &[String], excluded: &[String]) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Validate both replacement lists before saving. Resolve existing ancestors
+/// so Windows short names cannot hide a private or excluded directory.
+pub(crate) fn validate_source_update(roots: &[String], excluded: &[String]) -> Result<(), RagPolicyError> {
+    if roots.len() > MAX_PC_ROOTS {
+        return Err(RagPolicyError::InvalidInput("too_many_pc_roots"));
+    }
+    if excluded.len() > MAX_PATHS_PER_LIST {
+        return Err(RagPolicyError::InvalidInput("too_many_excluded_paths"));
+    }
+    let mut excluded_keys = Vec::new();
+    for value in excluded {
+        let resolved = resolve_policy_path(value, false)?;
+        excluded_keys.extend([path_key(Path::new(value)), path_key(&resolved)]);
+    }
+    for value in roots {
+        let resolved = resolve_policy_path(value, true)?;
+        if blocked(Path::new(value), &excluded_keys) || blocked(&resolved, &excluded_keys) {
+            return Err(RagPolicyError::InvalidInput("blocked_pc_root"));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_policy_path(value: &str, directory: bool) -> Result<PathBuf, RagPolicyError> {
+    let invalid = RagPolicyError::InvalidInput("invalid_pc_path");
+    let path = Path::new(value);
+    if value.chars().count() > MAX_POLICY_PATH_CHARS {
+        return Err(RagPolicyError::InvalidInput("pc_path_too_long"));
+    }
+    if !valid_path(value) || path.parent().is_none() {
+        return Err(invalid);
+    }
+    #[cfg(windows)]
+    if path.components().any(|part| match part {
+        Component::Normal(name) => name.to_str().is_none_or(|name| {
+            name.ends_with([' ', '.']) || is_windows_device_name(name)
+        }),
+        _ => false,
+    }) {
+        return Err(invalid);
+    }
+    let parent = path.parent().ok_or(invalid.clone())?;
+    verify_dir_no_reparse(parent).map_err(|_| invalid.clone())?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_reparse_or_symlink(&meta) || (directory && !meta.is_dir()) => {
+            return Err(invalid);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(invalid),
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(canonical) => {
+                let suffix = path.strip_prefix(ancestor).map_err(|_| invalid.clone())?;
+                return Ok(canonical.join(suffix));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(invalid),
+        }
+    }
+    Err(invalid)
 }
 
 pub(crate) fn valid_path(value: &str) -> bool {

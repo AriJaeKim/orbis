@@ -1403,11 +1403,28 @@ where
         if let Some(ref backend) = local_rag_backend {
             composite_rag = composite_rag.with_rag_backend(Arc::clone(backend));
         }
-        // No local embedding model ships yet, so the provider reports `embedder_unavailable`
-        // and retrieval stays lexical-only until a `QueryEmbedder` is plugged in here.
+        // Without `FW_RAG_EMBED_URL` (or when it is not a loopback http URL) the provider
+        // reports `embedder_unavailable` and retrieval stays lexical-only, with no network use.
+        let query_embedder = crate::rag_vector_provider::local_embedder_from_config(
+            std::env::var(crate::rag_vector_provider::EMBED_URL_ENV)
+                .ok()
+                .as_deref(),
+            std::env::var(crate::rag_vector_provider::EMBED_MODEL_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .unwrap_or_else(|rejected| {
+            // Fixed label only: the configured URL may carry credentials.
+            eprintln!(
+                "fw-daemon: {} refused ({}); vector retrieval disabled",
+                crate::rag_vector_provider::EMBED_URL_ENV,
+                rejected.0
+            );
+            Arc::new(crate::rag_vector_provider::UnavailableEmbedder)
+        });
         if let Some(provider) = crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
             &fw_dir,
-            Arc::new(crate::rag_vector_provider::UnavailableEmbedder),
+            query_embedder,
             local_rag_backend
                 .as_deref()
                 .and_then(crate::live_routes::RagBackend::symbol_rebuild_path),
