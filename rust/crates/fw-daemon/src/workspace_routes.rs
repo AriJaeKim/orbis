@@ -484,7 +484,7 @@ pub(crate) fn respond_tree(
     let Ok(policy) = crate::file_policy::load(policy_dir) else {
         return error(403, "file_policy_blocked");
     };
-    if !crate::file_policy::evaluate(&target, &policy).allowed {
+    if !crate::file_policy::visible_path(&target, &policy) {
         return error(403, "file_policy_blocked");
     }
     if !target.is_dir() {
@@ -531,7 +531,7 @@ pub(crate) fn respond_tree(
         if is_windows_device_name(&name) || roots.is_blocked_segment(&name) {
             continue;
         }
-        if !crate::file_policy::evaluate(&item.path(), &policy).allowed {
+        if !crate::file_policy::visible_path(&item.path(), &policy) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(item.path()) else {
@@ -602,7 +602,7 @@ pub(crate) fn respond_file(
     let Ok(policy) = crate::file_policy::load(policy_dir) else {
         return error(403, "file_policy_blocked");
     };
-    if !crate::file_policy::evaluate(&target, &policy).allowed {
+    if !crate::file_policy::visible_path(&target, &policy) {
         return error(403, "file_policy_blocked");
     }
     if clean_rel.is_empty() {
@@ -828,10 +828,7 @@ pub(crate) fn respond_git(
     let Ok(policy) = crate::file_policy::load(policy_dir) else {
         return error(403, "file_policy_blocked");
     };
-    if !crate::file_policy::evaluate(root_dir, &policy).allowed
-        || !policy.blocked_paths.is_empty()
-        || !policy.blocked_globs.is_empty()
-    {
+    if crate::file_policy::active(&policy) {
         return error(403, "file_policy_blocked");
     }
     if verify_dir_no_reparse(root_dir).is_err() {

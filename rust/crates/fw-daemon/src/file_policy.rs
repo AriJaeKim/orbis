@@ -62,11 +62,13 @@ fn key(p: &Path) -> PathBuf {
     PathBuf::from(fold(&p.to_string_lossy()))
 }
 
+fn existing_root(path: &Path) -> bool {
+    storage::verify_dir_no_reparse(path).is_ok() && path.is_dir()
+}
+
 fn valid(p: &FilePolicy) -> bool {
     p.allowed_roots.len() + p.blocked_paths.len() + p.blocked_globs.len() <= MAX_RULES
-        && p.allowed_roots
-            .iter()
-            .all(|s| absolute(s).is_some_and(|a| storage::verify_dir_no_reparse(&a).is_ok()))
+        && p.allowed_roots.iter().all(|s| absolute(s).is_some())
         && p.blocked_paths.iter().all(|s| {
             s.len() <= MAX_PATH_BYTES && s.trim() == s && (segment(s) || absolute(s).is_some())
         })
@@ -100,13 +102,18 @@ fn matches_pattern(name: &str, pattern: &str) -> bool {
     true
 }
 
+pub(crate) fn active(p: &FilePolicy) -> bool {
+    !p.allowed_roots.is_empty() || !p.blocked_paths.is_empty() || !p.blocked_globs.is_empty()
+}
+
+pub(crate) fn visible_path(path: &Path, policy: &FilePolicy) -> bool {
+    !active(policy) || evaluate(path, policy).allowed
+}
+
 // Previously indexed results can have relative or redacted paths. Under a
 // restriction these cannot prove membership in an allowed directory.
 pub(crate) fn visible_hit(path: &str, policy: &FilePolicy) -> bool {
-    (policy.allowed_roots.is_empty()
-        && policy.blocked_paths.is_empty()
-        && policy.blocked_globs.is_empty())
-        || evaluate(Path::new(path), policy).allowed
+    visible_path(Path::new(path), policy)
 }
 
 pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
@@ -146,7 +153,7 @@ pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
     let root = p
         .allowed_roots
         .iter()
-        .find(|r| absolute(r).is_some_and(|a| target.starts_with(key(&a))));
+        .find(|r| absolute(r).is_some_and(|a| target.starts_with(key(&a)) && existing_root(&a)));
     if root.is_none() && !p.allowed_roots.is_empty() {
         return deny("outside_allowed_roots", None);
     }
@@ -204,6 +211,13 @@ pub(crate) fn respond(head: &Head<'_>, dir: Option<&Path>, check: bool) -> Respo
         let Some(p) = decode(head.body) else {
             return error(400, "invalid_file_policy");
         };
+        if !p
+            .allowed_roots
+            .iter()
+            .all(|s| absolute(s).is_some_and(|a| existing_root(&a)))
+        {
+            return error(400, "invalid_file_policy");
+        }
         if storage::ensure_dir_no_reparse(dir)
             .and_then(|()| storage::atomic(&dir.join(FILE), head.body, None))
             .is_err()
@@ -227,6 +241,14 @@ pub(crate) fn respond(head: &Head<'_>, dir: Option<&Path>, check: bool) -> Respo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_policy_preserves_native_names() {
+        assert!(visible_path(
+            Path::new("12:34:56.txt"),
+            &FilePolicy::default()
+        ));
+    }
+
     #[test]
     fn boundaries_and_denials() {
         let root = storage::tests::temp_root("visibility");

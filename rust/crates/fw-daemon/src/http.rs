@@ -6212,7 +6212,7 @@ fn respond_preflighted(
         );
     }
     if res == Resource::RagContents {
-        return crate::live_routes::respond_rag_contents(head, live_services);
+        return crate::live_routes::respond_rag_contents(head, live_services, policy_dir);
     }
     if res == Resource::RagProbe {
         return crate::live_routes::respond_rag_probe(head, live_services, policy_dir);
@@ -7815,6 +7815,21 @@ mod tests {
                 .unwrap()
                 .contains("file_policy_blocked")
         );
+        let child = dir.join("removed");
+        std::fs::create_dir(&child).unwrap();
+        let allowed = json!({"allowed_roots":[dir],"blocked_paths":[],"blocked_globs":[]});
+        assert_eq!(call(api, Some(allowed), true).status, 200);
+        assert_eq!(call("/v1/workspace/git?root=demo", None, true).status, 403);
+        let saved = json!({"allowed_roots":[child],"blocked_paths":[],"blocked_globs":[]});
+        assert_eq!(call(api, Some(saved.clone()), true).status, 200);
+        std::fs::remove_dir(&child).unwrap();
+        let loaded = crate::file_policy::load(Some(&dir)).unwrap();
+        assert!(!crate::file_policy::visible_path(&child, &loaded));
+        let get = call(api, None, true);
+        assert_eq!(get.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&get.body).unwrap(), saved);
+        assert_eq!(call(api, Some(saved), true).status, 400);
+        assert_eq!(call(api, Some(policy), true).status, 200);
         std::fs::write(dir.join("file-policy.json"), "broken").unwrap();
         assert_eq!(
             call("/v1/workspace/file?root=demo&path=visible.txt", None, true).status,

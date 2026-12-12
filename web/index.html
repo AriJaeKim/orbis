@@ -75246,7 +75246,7 @@ html, body {
           const remove = document.createElement("button");
           remove.type = "button";
           remove.className = "chip-btn";
-          remove.textContent = "?";
+          remove.textContent = "\u00d7";
           remove.setAttribute("aria-label", "Remove from " + label);
           remove.onclick = () => { line.remove(); result.textContent = "Unsaved changes"; };
           line.append(input, remove);
@@ -75260,7 +75260,7 @@ html, body {
     let bearer;
     async function request(action, data) {
       fields.disabled = reload.disabled = true;
-      result.textContent = "Working?";
+      result.textContent = "Working\u2026";
       if (!action) {
         const session = await apiJsonLive(path + "/session");
         bearer = session.ok && session.data?.bearer;
@@ -75281,7 +75281,7 @@ html, body {
       if (action) {
         result.textContent = policy.allowed ? "Allowed" :
           "Blocked (" + policy.reason.replaceAll("_", " ") + ")" +
-          (policy.matched_rule ? " ? " + policy.matched_rule : "");
+          (policy.matched_rule ? " \u2014 " + policy.matched_rule : "");
       } else {
         render(policy);
         result.textContent = data ? "Saved" : "Saved rules loaded";

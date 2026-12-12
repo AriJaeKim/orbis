@@ -200,7 +200,7 @@ pub(crate) fn search(
         if start.elapsed() >= timeout {
             break;
         }
-        if crate::file_policy::evaluate(path, visibility).allowed
+        if crate::file_policy::visible_path(path, visibility)
             && !blocked(path, &excluded)
             && verify_dir_no_reparse(path).is_ok()
             && let Ok(root) = path.canonicalize()
@@ -232,7 +232,7 @@ pub(crate) fn search(
             remaining_entries -= 1;
             let Ok(entry) = entry else { continue };
             let path = entry.path();
-            if !crate::file_policy::evaluate(&path, visibility).allowed || blocked(&path, &excluded)
+            if !crate::file_policy::visible_path(&path, visibility) || blocked(&path, &excluded)
             {
                 continue;
             }

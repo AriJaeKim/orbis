@@ -4703,15 +4703,29 @@ pub(crate) fn respond_provider_script(
 }
 
 /// Handle `GET/HEAD /v1/rag/contents` and `/api/rag/contents`.
-pub(crate) fn respond_rag_contents(head: &Head<'_>, live: Option<&LiveServices>) -> Response {
+pub(crate) fn respond_rag_contents(
+    head: &Head<'_>,
+    live: Option<&LiveServices>,
+    policy_dir: Option<&Path>,
+) -> Response {
     let refresh = match parse_refresh_query(head.query) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let report = match live.and_then(|s| s.rag.as_ref()) {
+    let Ok(policy) = crate::file_policy::load(policy_dir) else {
+        return error(403, "file_policy_blocked");
+    };
+    let mut report = match live.and_then(|s| s.rag.as_ref()) {
         Some(rag) => rag.contents(refresh),
         None => RagContentsReport::unavailable(),
     };
+    if crate::file_policy::active(&policy) {
+        report.files.retain(|file| {
+            file["path"]
+                .as_str()
+                .is_some_and(|path| crate::file_policy::visible_hit(path, &policy))
+        });
+    }
     json_response(200, &json!(report))
 }
 
@@ -4946,7 +4960,10 @@ mod tests {
                 updated_at: Some("2026-12-08T19:00:00Z".to_owned()),
                 sources: vec![json!({"name": "fw/rust", "files": 12, "chunks": 140})],
                 collections: vec![],
-                files: vec![],
+                files: vec![
+                    json!({"path": std::env::temp_dir().join("secret.env")}),
+                    json!({"path": std::env::temp_dir().join("visible.txt")}),
+                ],
                 files_truncated: false,
                 languages: Some(BTreeMap::from([("rust".to_owned(), 12)])),
                 backend: Some("fts5".to_owned()),
@@ -5078,6 +5095,20 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(extra.status, 400);
+    }
+
+    #[test]
+    fn file_policy_filters_rag_contents() {
+        let dir = crate::storage::tests::temp_root("rag-contents-policy");
+        let policy = json!({"allowed_roots":[],"blocked_paths":[],"blocked_globs":["*.env"]});
+        std::fs::write(dir.join("file-policy.json"), policy.to_string()).unwrap();
+        let services = LiveServices::new().with_rag(Arc::new(StubRag));
+        let raw = http_get(RAG_CONTENTS_PATH, &auth_hdr());
+        let head = crate::http::parse_head(&raw).unwrap_or_else(|_| panic!("invalid request"));
+        let response = respond_rag_contents(&head, Some(&services), Some(&dir));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["files"], json!([{"path": std::env::temp_dir().join("visible.txt")}]));
     }
 
     #[test]
