@@ -96581,6 +96581,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 
 /* 3. Ultra Clear (data-fw-surface="ultra_clear") theme-derived tokens */
 :root[data-fw-surface="ultra_clear"] {
+  --u-overlay: rgba(15, 20, 32, 0.92);
   --u-line: rgba(255, 255, 255, 0.16);
   --u-surface: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 30%, transparent);
   --u-card: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent);
@@ -96589,6 +96590,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   --u-surface-blur: blur(22px) saturate(145%);
 }
 :root[data-fw-surface="ultra_clear"][data-theme="light"] {
+  --u-overlay: rgba(255, 255, 255, 0.90);
   --u-line: rgba(255, 255, 255, 0.55);
   --u-surface: color-mix(in srgb, var(--bg-shell, var(--gem-bg, #f8fafd)) 42%, transparent);
   --u-card: color-mix(in srgb, var(--bg-card, var(--gem-surface, #ffffff)) 28%, transparent);
@@ -96769,6 +96771,22 @@ html body #composerToolsMenu.fw-ov-tools-menu {
    of the card opacity applied by ultra-clear, including inside glass drawers. */
 /* Dialog chrome takes priority over generic menu and card fills. Native
    select colors, arrows and focus rings stay in menu-surfaces. */
+/* Important overlay fills must precede the dialog, menu and card layers. */
+@layer ultra-overlays {
+  :root[data-fw-surface="ultra_clear"] body :is(
+    #sideToggle, #sideChat, #sidebar, #fwChatsSidebar, #fwRightDrawer,
+    .orch-t3-drawer, .orbis-flow__drawer, #settingsSheet, .fws-dialog, dialog[open]:not(#orchPageOverlay),
+    .fw-sheet, .customize-sheet, .fw-mode-picker-sheet, .fw-thread-actions-sheet,
+    .orch-delegate-sheet, #fwModelSheet .fw-ms-panel
+  ) {
+    background: var(--u-overlay) !important;
+    backdrop-filter: var(--u-surface-blur) !important;
+    -webkit-backdrop-filter: var(--u-surface-blur) !important;
+  }
+  :root[data-fw-surface="ultra_clear"] body #sideToggle {
+    border: 1px solid color-mix(in srgb, var(--ink) 40%, transparent) !important;
+  }
+}
 @layer appearance-dialogs {
   .fw-mode-picker-sheet {
     max-height: calc(100dvh - 32px);
