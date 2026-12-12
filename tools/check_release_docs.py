@@ -4,11 +4,15 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
 import tomllib
 
 if __package__:
     from . import check_docs_links as links
 else:
+    _TOOLS_DIR = str(Path(__file__).resolve().parent)
+    if _TOOLS_DIR not in sys.path:
+        sys.path.insert(0, _TOOLS_DIR)
     import check_docs_links as links
 
 ROOT = Path(__file__).resolve().parents[1]
