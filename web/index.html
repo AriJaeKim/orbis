@@ -69446,14 +69446,34 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         orchStream.querySelectorAll(".orch-entry").forEach((el) => { if (el !== pendingRow) el.remove(); });
       }
     }
+    const THREAD_CREATE_TIMEOUT_MS = 8000;
+    const DEFAULT_THREAD_PROVIDER = "bonsai";
+    const DEFAULT_THREAD_MODEL = "auto";
+    const VALID_THREAD_PROVIDERS = new Set(["claude", "codex", "agy", "bonsai", "freehand", "main_orchestrator"]);
+    const THREAD_PROVIDER_ALIASES = {
+      anthropic: "claude",
+      openai: "codex",
+      gpt: "codex",
+      gemini: "agy",
+      antigravity: "agy",
+      google: "agy",
+      local: "bonsai"
+    };
+    const rawProvider = String(document.getElementById("composerFamily")?.value || "").trim().toLowerCase();
+    const threadProvider = VALID_THREAD_PROVIDERS.has(rawProvider)
+      ? rawProvider
+      : (THREAD_PROVIDER_ALIASES[rawProvider] || DEFAULT_THREAD_PROVIDER);
+    const threadModel = String(document.getElementById("composerModel")?.value || "").trim() || DEFAULT_THREAD_MODEL;
+    const createBody = { title: autoTitle, provider: threadProvider, model: threadModel };
+    if (project_id) createBody.project_id = project_id;
     let createdThread = null;
     try {
       const resp = await fetch("/v1/threads", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(2500) : undefined,
-        body: JSON.stringify({ title: autoTitle, source: "Native", project_id })
+        signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(THREAD_CREATE_TIMEOUT_MS) : undefined,
+        body: JSON.stringify(createBody)
       });
       if (resp && resp.ok) {
         const data = await resp.json().catch(() => null);
