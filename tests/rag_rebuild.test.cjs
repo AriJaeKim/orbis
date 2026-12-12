@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
 const [, script] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
 
-function setup(result, status = () => result) {
+function setup(result, status = () => result, sizes = {}) {
   const requests = [];
   const nodes = [];
   const createElement = () => {
@@ -27,7 +27,7 @@ function setup(result, status = () => result) {
     const job = method === "POST" ? { id: 1, state: "running" } : result;
     const fresh = requests.some(([method]) => method === "POST") && result.state === "complete";
     const contents = {
-      available: true, updated_at: fresh ? new Date().toISOString() : "2001-01-01",
+      ...sizes, available: true, updated_at: fresh ? new Date().toISOString() : "2001-01-01",
       collections: [{ name: "example", model: "org/test-model", dimensions: 384 }]
     };
     return { ok: true, json: async () => url.includes("contents") ? contents : job };
@@ -38,6 +38,29 @@ function setup(result, status = () => result) {
   const byText = text => nodes.find(n => n.textContent === text);
   return { card, requests, byText, nodes };
 }
+
+async function metadata(sizes) {
+  const { card, nodes } = setup({}, undefined, sizes);
+  await card.load();
+  return nodes.find(n => n.className === "frc-sub").textContent;
+}
+
+test("RAG metadata formats database and WAL sizes", async () => {
+  const text = await metadata({ db_bytes: 19293798, wal_bytes: 262144 });
+  assert.ok(text.endsWith(" · DB " + (18.4).toLocaleString() + " MB · WAL 256 KB"), text);
+});
+
+test("older daemons omit storage sizes without placeholders", async () => {
+  const text = await metadata();
+  assert.match(text, /^index · updated [^·]+$/);
+  assert.doesNotMatch(text, /DB|WAL|0 B|undefined/);
+});
+
+test("RAG sizes distinguish measured zero from invalid or missing values", async () => {
+  assert.match(await metadata({ wal_bytes: 0 }), /^index · updated [^·]+ · WAL 0 B$/);
+  assert.match(await metadata({ db_bytes: 1024, wal_bytes: -1 }), /^index · updated [^·]+ · DB 1 KB$/);
+  assert.match(await metadata({ db_bytes: "0", wal_bytes: Infinity }), /^index · updated [^·]+$/);
+});
 
 test("Refresh only reads status, rebuild polls then loads the committed timestamp", async () => {
   const { card, requests, byText } = setup({ id: 1, state: "complete", symbols: 42 });
