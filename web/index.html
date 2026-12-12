@@ -3694,7 +3694,7 @@
     overflow: visible;
   }
 
-  .bottom-tab {
+  .bottom-tab, .bottom-settings {
     position: relative;
     height: 58px;
     display: flex;
@@ -3709,7 +3709,8 @@
     transition: color var(--t-fast);
   }
 
-  .bottom-tab:hover { color: var(--ink-2); }
+  .bottom-settings { display: none; }
+  .bottom-tab:hover, .bottom-settings:hover { color: var(--ink-2); }
   .bottom-tab.is-active { color: var(--ink); }
   .bottom-tab.is-active::before {
     content: "";
@@ -17686,6 +17687,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </svg>
       </span>
       <span class="bottom-tab-orbit-label">Orbis</span>
+    </button>
+    <button class="bottom-settings" type="button" aria-label="Settings" aria-haspopup="dialog" aria-controls="settingsBackdrop">
+      <span>Settings</span>
     </button>
     <button class="bottom-tab" type="button" data-tab="monitor">
       <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -68955,7 +68959,7 @@ body.fw-bottom-nav-hidden .app-main {
     max-height: calc(100dvh - 70px);
   }
 }
-.bottom-tab {
+.bottom-tab, .bottom-settings {
   color: var(--ink-3) !important;
   font-weight: 500 !important;
   font-size: 10.5px !important;
@@ -68964,7 +68968,7 @@ body.fw-bottom-nav-hidden .app-main {
 .bottom-tab::before {
   display: none !important;
 }
-.bottom-tab svg {
+.bottom-tab svg, .bottom-settings svg {
   padding: 4px 14px;
   border-radius: 999px;
   box-sizing: content-box;
@@ -69356,12 +69360,6 @@ details.new-advanced-menu > summary:hover {
     0% { opacity: 0; transform: scale(0.84) translateY(6px); }
     100% { opacity: 1; transform: scale(1) translateY(0); }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .bottom-nav, .bottom-nav.is-pill-open, .bottom-nav.is-pill-open .bottom-tab {
-      transition: none !important;
-      animation: none !important;
-    }
-  }
   .bottom-nav.has-custom-pos:not(.is-pill-open) {
     right: auto !important;
     bottom: auto !important;
@@ -69379,7 +69377,7 @@ details.new-advanced-menu > summary:hover {
     pointer-events: none !important;
     transform: scale(0.84) !important;
   }
-  .bottom-nav:not(.is-pill-open) .bottom-tab {
+  .bottom-nav:not(.is-pill-open) :is(.bottom-tab, .bottom-settings) {
     display: none !important;
   }
   .bottom-nav:not(.is-pill-open) #fwNavOrbToggle {
@@ -69399,27 +69397,47 @@ details.new-advanced-menu > summary:hover {
   .bottom-nav.is-pill-open {
     left: 12px !important;
     right: 12px !important;
-    top: var(--fw-orb-pill-top, auto) !important;
-    bottom: var(--fw-orb-pill-bottom, calc(var(--fw-composer-h, 156px) + 76px)) !important;
+    /* Two 58px rows, 2px gap, 12px padding and 2px border. */
+    --pill-limit: max(0px, 100% - 132px - 8px);
+    top: auto !important;
+    bottom: min(var(--pill-limit), var(--fw-composer-h, 156px) + 76px) !important;
     width: auto !important;
     height: auto !important;
     min-height: 58px !important;
     padding: 6px 8px !important;
     border-radius: 26px !important;
-    display: flex !important;
+    display: grid !important;
+    grid-template-columns: repeat(5, minmax(0, 1fr)) auto;
     align-items: center !important;
-    justify-content: space-around !important;
     gap: 2px !important;
     touch-action: auto !important;
     cursor: default !important;
     animation: fwOrbPillMorphIn 520ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
   }
+  .bottom-nav.has-custom-pos.is-pill-open {
+    top: min(var(--pill-limit), var(--fw-orb-y)) !important;
+    bottom: auto !important;
+  }
+  .bottom-nav.is-pill-open .bottom-tab-orbit {
+    grid-area: 1 / 3;
+  }
+  .bottom-nav.is-pill-open .bottom-settings {
+    grid-area: 2 / 3;
+  }
+  .bottom-nav.is-pill-open .bottom-settings svg {
+    width: 17px;
+    height: 17px;
+  }
+  @media (max-width: 410px) {
+    .bottom-nav.is-pill-open {
+      grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+    }
+  }
   .bottom-nav.is-pill-open #fwNavOrbToggle {
     display: none !important;
   }
-  .bottom-nav.is-pill-open .bottom-tab {
+  .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-settings) {
     display: flex !important;
-    flex: 1 1 0;
     min-width: 0;
     padding: 4px 2px !important;
     animation: fwOrbTabReveal 480ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
@@ -69430,6 +69448,8 @@ details.new-advanced-menu > summary:hover {
     height: 30px !important;
   }
   .bottom-nav.is-pill-open #fwNavPillClose {
+    grid-column: -2;
+    grid-row: 1 / 3;
     display: inline-flex !important;
     align-items: center;
     justify-content: center;
@@ -69445,6 +69465,12 @@ details.new-advanced-menu > summary:hover {
     cursor: pointer;
     padding: 0;
     margin-left: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bottom-nav, .bottom-nav.is-pill-open, .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-settings) {
+      transition: none !important;
+      animation: none !important;
+    }
   }
   .fw-chats-sidebar {
     transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
@@ -70590,7 +70616,7 @@ details.new-advanced-menu > summary:hover {
     const orb = document.createElement("button");
     orb.type = "button";
     orb.id = "fwNavOrbToggle";
-    orb.title = "Switch tabs (Chats, Project, Orbis, Monitor, Fleet)";
+    orb.title = "Open navigation (Chats, Project, Orbis, Monitor, Fleet, Settings)";
     orb.setAttribute("aria-label", "Open navigation tabs");
     orb.setAttribute("aria-expanded", "false");
     orb.innerHTML =
@@ -70672,21 +70698,7 @@ details.new-advanced-menu > summary:hover {
     }
   }
 
-  function syncPillAnchor() {
-    const vh = window.innerHeight || 844;
-    if (nav.classList.contains("has-custom-pos")) {
-      const rect = nav.getBoundingClientRect();
-      const pillTop = Math.round(Math.min(vh - 76, Math.max(58, rect.top)));
-      nav.style.setProperty("--fw-orb-pill-top", pillTop + "px");
-      nav.style.setProperty("--fw-orb-pill-bottom", "auto");
-    } else {
-      nav.style.setProperty("--fw-orb-pill-top", "auto");
-      nav.style.removeProperty("--fw-orb-pill-bottom");
-    }
-  }
-
   function setPillOpen(open) {
-    if (open) syncPillAnchor();
     nav.classList.toggle("is-pill-open", !!open);
     document.body.classList.toggle("fw-nav-pill-open", !!open);
     if (orbBtn) orbBtn.setAttribute("aria-expanded", open ? "true" : "false");
@@ -70766,6 +70778,15 @@ details.new-advanced-menu > summary:hover {
     ev.stopPropagation();
     if (Date.now() < suppressClickUntil) return;
     setPillOpen(true);
+  });
+  // Keep this action out of tab selection and Android PageBubbles.
+  const settings = nav.querySelector(".bottom-settings");
+  const trigger = document.getElementById("openSettingsBtn");
+  const gear = trigger.querySelector("svg");
+  if (gear) settings.prepend(gear.cloneNode(true));
+  settings.addEventListener("click", () => {
+    setPillOpen(false);
+    trigger.click();
   });
   closeBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
