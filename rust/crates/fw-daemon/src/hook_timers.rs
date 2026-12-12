@@ -2069,6 +2069,8 @@ mod tests {
         let err_logs = service.store().logs(&created.id, true, None).unwrap();
         assert_eq!(err_logs.len(), 1);
         assert_eq!(err_logs[0].status, HookRunStatus::TimedOut);
+        assert!(err_logs[0].timed_out);
+        assert_eq!(err_logs[0].error, log.error);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2091,6 +2093,7 @@ mod tests {
         let log = service.run_timer_now(&created.id, TEST_NOW_MS + 50).unwrap();
 
         assert_eq!(log.status, HookRunStatus::Failed);
+        assert_eq!(log.exit_code, Some(1));
         assert!(!log.stderr.contains(&fake_bearer_token));
         assert!(!log.stderr.contains("supersecretpass"));
         assert!(!log.stderr.contains("topsecretvalue12345"));

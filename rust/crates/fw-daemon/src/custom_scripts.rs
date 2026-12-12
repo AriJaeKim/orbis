@@ -203,10 +203,26 @@ impl InvocationMethod {
     }
 }
 
+/// Directory policy for the script and its working directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPolicy {
+    /// Restrict execution to configured directories.
+    #[default]
+    Allowlist,
+    /// Also require acknowledgement of the current revision on every run.
+    Confirm,
+    /// Permit paths outside configured directories, retaining file safety checks.
+    Unrestricted,
+}
+
 /// Permission and sandbox guardrails attached to a registered script.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptPermissions {
+    /// Defaults to the original directory allowlist for existing registrations.
+    #[serde(default)]
+    pub policy: RunPolicy,
     /// Whether this script may be invoked. Disabled scripts return HTTP 403.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -219,7 +235,7 @@ pub struct ScriptPermissions {
     /// Explicit non-secret host environment variable names permitted to pass through.
     #[serde(default)]
     pub allow_env_passthrough: Vec<String>,
-    /// Optional working directory (must reside inside an allowlisted directory).
+    /// Optional working directory (subject to the selected directory policy).
     #[serde(default)]
     pub working_dir: Option<String>,
     /// Wall-clock timeout in milliseconds (`MIN_SCRIPT_TIMEOUT_MS..=MAX_SCRIPT_TIMEOUT_MS`).
@@ -249,6 +265,7 @@ const fn default_max_output_bytes() -> usize {
 impl Default for ScriptPermissions {
     fn default() -> Self {
         Self {
+            policy: RunPolicy::default(),
             enabled: default_enabled(),
             allow_network: false,
             read_only_fs: default_read_only_fs(),
@@ -352,6 +369,9 @@ pub struct UpdateScriptsConfigRequest {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunCustomScriptRequest {
+    /// Revision explicitly approved for this invocation only.
+    #[serde(default)]
+    pub confirmed_revision: Option<i64>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -390,6 +410,7 @@ pub enum CustomScriptsError {
     NotFound,
     CapacityFull,
     ScriptDisabled,
+    ConfirmationRequired,
     ConcurrencyLimit,
     ExecutionFailed(String),
     StoreUnavailable(String),
@@ -403,6 +424,7 @@ impl fmt::Display for CustomScriptsError {
             Self::DuplicateId => f.write_str("script id already exists"),
             Self::NotFound => f.write_str("script not found"),
             Self::CapacityFull => f.write_str("script registry capacity reached"),
+            Self::ConfirmationRequired => f.write_str("confirmation required"),
             Self::ScriptDisabled => f.write_str("script is disabled"),
             Self::ConcurrencyLimit => f.write_str("script concurrency limit reached"),
             Self::ExecutionFailed(msg) => write!(f, "script execution failed: {msg}"),
@@ -422,6 +444,7 @@ impl CustomScriptsError {
             Self::DuplicateId => (409, "script_already_exists"),
             Self::NotFound => (404, "script_not_found"),
             Self::CapacityFull => (409, "script_registry_full"),
+            Self::ConfirmationRequired => (403, "script_confirmation_required"),
             Self::ScriptDisabled => (403, "script_disabled"),
             Self::ConcurrencyLimit => (429, "script_concurrency_limit"),
             Self::ExecutionFailed(_) => (500, "script_execution_failed"),
@@ -508,7 +531,9 @@ impl CustomScriptsStore {
     }
 
     /// List all registered scripts alongside the active allowlisted directories.
-    pub fn list(&self) -> Result<(CustomScriptsConfig, Vec<CustomScriptRecord>), CustomScriptsError> {
+    pub fn list(
+        &self,
+    ) -> Result<(CustomScriptsConfig, Vec<CustomScriptRecord>), CustomScriptsError> {
         let _guard = self.lock_store()?;
         let doc = self.load_document_locked()?;
         let cfg = CustomScriptsConfig {
@@ -559,8 +584,13 @@ impl CustomScriptsStore {
         validate_env_map(&req.env)?;
         validate_permissions(&req.permissions, &doc.allowed_dirs)?;
 
-        let resolved_path =
-            resolve_and_validate_script_path(&req.path, &doc.allowed_dirs, req.invocation, false)?;
+        let resolved_path = resolve_and_validate_script_path(
+            &req.path,
+            req.permissions.policy,
+            &doc.allowed_dirs,
+            req.invocation,
+            false,
+        )?;
 
         let now_ms = now.timestamp_millis();
         let record = CustomScriptRecord {
@@ -628,12 +658,13 @@ impl CustomScriptsStore {
 
         let resolved_path = resolve_and_validate_script_path(
             &candidate.path,
+            candidate.permissions.policy,
             &allowed_dirs,
             candidate.invocation,
             false,
         )?;
         candidate.path = resolved_path.to_string_lossy().into_owned();
-        candidate.updated_at_ms = now.timestamp_millis();
+        candidate.updated_at_ms = now.timestamp_millis().max(candidate.updated_at_ms.saturating_add(1));
 
         *existing = candidate.clone();
         self.save_document_locked(&doc)?;
@@ -682,6 +713,11 @@ impl CustomScriptsStore {
             (rec, doc.allowed_dirs)
         };
 
+        if record.permissions.policy == RunPolicy::Confirm
+            && req.confirmed_revision != Some(record.updated_at_ms)
+        {
+            return Err(CustomScriptsError::ConfirmationRequired);
+        }
         if !record.permissions.enabled {
             return Err(CustomScriptsError::ScriptDisabled);
         }
@@ -713,12 +749,15 @@ impl CustomScriptsStore {
         // Re-validate script path and working directory right before spawn to prevent TOCTOU.
         let canonical_script = resolve_and_validate_script_path(
             &record.path,
+            record.permissions.policy,
             &allowed_dirs,
             record.invocation,
             true,
         )?;
         let working_dir = match &record.permissions.working_dir {
-            Some(wd) => resolve_and_validate_working_dir(wd, &allowed_dirs)?,
+            Some(wd) => {
+                resolve_and_validate_working_dir(wd, record.permissions.policy, &allowed_dirs)?
+            }
             None => canonical_script
                 .parent()
                 .ok_or(CustomScriptsError::PathForbidden("missing_script_parent"))?
@@ -1247,7 +1286,7 @@ fn validate_permissions(
     validate_max_output_bytes(perms.max_output_bytes)?;
     validate_env_passthrough(&perms.allow_env_passthrough)?;
     if let Some(wd) = &perms.working_dir {
-        resolve_and_validate_working_dir(wd, allowed_dirs)?;
+        resolve_and_validate_working_dir(wd, perms.policy, allowed_dirs)?;
     }
     Ok(())
 }
@@ -1353,6 +1392,7 @@ fn validate_direct_executable_safety(path: &Path) -> Result<(), CustomScriptsErr
 
 fn resolve_and_validate_script_path(
     raw: &str,
+    policy: RunPolicy,
     allowed_dirs: &[String],
     invocation: InvocationMethod,
     require_exists: bool,
@@ -1398,7 +1438,9 @@ fn resolve_and_validate_script_path(
     }
 
     let normalized = normalize_existing_or_lexical(&candidate)?;
-    if !is_contained_in_allowed_dirs(&normalized, allowed_dirs)? {
+    if policy != RunPolicy::Unrestricted
+        && !is_contained_in_allowed_dirs(&normalized, allowed_dirs)?
+    {
         return Err(CustomScriptsError::PathForbidden(
             "script_outside_allowed_dirs",
         ));
@@ -1413,6 +1455,7 @@ fn resolve_and_validate_script_path(
 
 fn resolve_and_validate_working_dir(
     raw: &str,
+    policy: RunPolicy,
     allowed_dirs: &[String],
 ) -> Result<PathBuf, CustomScriptsError> {
     reject_path_syntax(raw)?;
@@ -1430,7 +1473,9 @@ fn resolve_and_validate_working_dir(
     verify_dir_no_reparse(&candidate)
         .map_err(|_| CustomScriptsError::PathForbidden("redirected_working_dir"))?;
     let normalized = normalize_existing_or_lexical(&candidate)?;
-    if !is_contained_in_allowed_dirs(&normalized, allowed_dirs)? {
+    if policy != RunPolicy::Unrestricted
+        && !is_contained_in_allowed_dirs(&normalized, allowed_dirs)?
+    {
         return Err(CustomScriptsError::PathForbidden(
             "working_dir_outside_allowed_dirs",
         ));
@@ -1651,6 +1696,56 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn policy_is_checked_on_create_edit_and_each_run() {
+        let root = temp_root("script-policy");
+        let store = CustomScriptsStore::new(&root);
+        let path = write_script(&root, "outside.py", "print(1)");
+        let mut req: CreateCustomScriptRequest = serde_json::from_value(json!({
+            "name":"Example", "path":path, "invocation":"python"
+        }))
+        .unwrap();
+        assert!(matches!(
+            store.create(req.clone(), test_now()),
+            Err(CustomScriptsError::PathForbidden(_))
+        ));
+        req.permissions.policy = RunPolicy::Unrestricted;
+        let record = store.create(req, test_now()).unwrap();
+        let mut edit = UpdateCustomScriptRequest {
+            permissions: Some(ScriptPermissions {
+                policy: RunPolicy::Confirm,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(store.update(&record.id, edit.clone(), test_now()).is_err());
+        edit.path = Some(
+            write_script(store.default_scripts_dir(), "inside.py", "print(1)")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let saved = store.update(&record.id, edit, test_now()).unwrap();
+        assert!(saved.updated_at_ms > record.updated_at_ms);
+        for revision in [None, Some(record.updated_at_ms)] {
+            let run = RunCustomScriptRequest {
+                confirmed_revision: revision,
+                ..Default::default()
+            };
+            assert_eq!(
+                store.run(&saved.id, run, test_now()),
+                Err(CustomScriptsError::ConfirmationRequired)
+            );
+        }
+        let approved = RunCustomScriptRequest {
+            confirmed_revision: Some(saved.updated_at_ms),
+            ..Default::default()
+        };
+        assert!(store.run(&saved.id, approved, test_now()).unwrap().success);
+        assert_eq!(store.run(&saved.id, Default::default(), test_now()),
+            Err(CustomScriptsError::ConfirmationRequired));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1992,7 +2087,7 @@ mod tests {
         // Authenticated POST /v1/scripts -> 201.
         let body = r#"{"id":"echo_one","name":"Echo One","path":"echo_arg.py","invocation":"python"}"#;
         let create_req = format!(
-            "POST /v1/scripts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let created = route_with_custom_scripts(
@@ -2007,7 +2102,7 @@ mod tests {
         // Authenticated POST /v1/scripts/echo_one/run -> 200 with stdout.
         let run_body = r#"{"args":["hello-fw"]}"#;
         let run_req = format!(
-            "POST /v1/scripts/echo_one/run HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{run_body}",
+            "POST /v1/custom-scripts/echo_one/run HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{run_body}",
             run_body.len()
         );
         let ran = route_with_custom_scripts(
@@ -2025,7 +2120,7 @@ mod tests {
         // Authenticated PUT /v1/scripts/echo_one -> 200.
         let update_body = r#"{"description":"Updated description"}"#;
         let update_req = format!(
-            "PATCH /v1/scripts/echo_one HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{update_body}",
+            "PUT /v1/custom-scripts/echo_one HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{update_body}",
             update_body.len()
         );
         let updated = route_with_custom_scripts(
