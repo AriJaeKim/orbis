@@ -4199,7 +4199,11 @@ fn respond_session(
             match result {
                 Ok(policy) => json_response(
                     200,
-                    &json!({"schema_version": SCHEMA_VERSION, "context_policy": policy}),
+                    &json!({"schema_version": SCHEMA_VERSION, "context_policy": policy,
+                        "presets": crate::context_policy::window_presets(),
+                        "min_tokens": crate::context_policy::MIN_THRESHOLD_TOKENS,
+                        "max_tokens": crate::context_policy::MAX_THRESHOLD_TOKENS,
+                        "max_profiles": crate::context_policy::MAX_THRESHOLD_OVERRIDES}),
                 ),
                 Err(err) => map_service_error(err),
             }

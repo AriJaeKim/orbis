@@ -17425,6 +17425,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </details>
 
+          <details class="panel" id="fwWindows">
+            <summary class="panel-head">Context windows</summary>
+            <form class="panel-body">
+              <strong>Auto-Clear &gt; Auto-Compact</strong>
+              <p>At the clear threshold, only the current prompt, system instructions, pinned context and active restore handoff remain in the request.</p>
+              <fieldset disabled>
+                <label><input type="checkbox" name="auto_clear_enabled"> Auto-Clear</label>
+                <label><input type="checkbox" name="auto_compact_enabled"> Auto-Compact</label>
+                <label><input type="checkbox" name="auto_select_window"> Optimal windows by task, model and effort</label>
+                <p>Blank token limits use existing percentage or trigger settings. Profiles inherit missing limits from global settings.</p>
+                <div data-global></div>
+                <h4>Profiles</h4>
+                <p>The profile with the most matching fields wins. Ties favor model, then task, then effort. Presets use medium effort and the default model capacity.</p>
+                <div data-profiles></div>
+                <select class="settings-input" aria-label="Starting preset"><option value="">Custom profile</option></select>
+                <button type="button" class="keycap-btn" data-add>Add profile</button>
+                <button type="submit" class="keycap-btn is-accent">Save windows</button>
+              </fieldset>
+              <button type="button" class="keycap-btn" data-reload>Reload</button>
+              <output role="status"></output>
+            </form>
+          </details>
+
           <details class="panel" id="fwPersonalRag">
             <summary class="panel-head">Personal RAG</summary>
             <form class="panel-body" id="fwPersonalRagForm">
@@ -76355,6 +76378,126 @@ html, body {
     panel.addEventListener("toggle", () => { if (panel.open) refresh(false); });
   }
 
+  function windowUpdate(policy, flags, rows) {
+    const [global, ...profiles] = rows;
+    const update = { ...policy, ...flags, threshold_overrides: profiles };
+    for (const key of ["auto_compact_threshold_tokens", "auto_clear_threshold_tokens"]) {
+      delete update[key];
+      if (global[key] != null) update[key] = global[key];
+    }
+    const seen = new Set();
+    for (const row of rows) {
+      if (row !== global) {
+        const key = [row.model, row.task, row.effort];
+        if (!key.some(Boolean)) throw Error("Choose a model, task or effort for each profile.");
+        if (seen.has(JSON.stringify(key))) throw Error("Duplicate profile selectors.");
+        seen.add(JSON.stringify(key));
+        if (!row.auto_compact_threshold_tokens && !row.auto_clear_threshold_tokens) throw Error("Set a token limit for each profile.");
+      }
+      const compact = row.auto_compact_threshold_tokens ?? global.auto_compact_threshold_tokens;
+      const clear = row.auto_clear_threshold_tokens ?? global.auto_clear_threshold_tokens;
+      if (clear <= compact) throw Error("Clear tokens must exceed compact tokens.");
+    }
+    return update;
+  }
+
+  function bindContextWindows() {
+    const panel = document.getElementById("fwWindows");
+    if (!panel) return;
+    const find = selector => panel.querySelector(selector);
+    const form = find("form"), fields = find("fieldset"), status = find("output");
+    const profiles = find("[data-profiles]"), preset = find("select");
+    const add = find("[data-add]"), reload = find("[data-reload]");
+    const flags = [...fields.querySelectorAll("input[type=checkbox]")];
+    let data;
+    function row(values, custom) {
+      const group = document.createElement("fieldset");
+      group.dataset.windowRow = "";
+      const control = (name, title, choices) => {
+        const label = document.createElement("label");
+        label.textContent = title + " ";
+        const el = document.createElement(choices ? "select" : "input");
+        el.className = "settings-input";
+        el.name = name;
+        if (choices) {
+          el.add(new Option("Any", ""));
+          for (const value of choices) el.add(new Option(value.replaceAll("_", " "), value));
+        } else if (name !== "model") {
+          el.type = "number";
+          el.min = data.min_tokens;
+          el.max = data.max_tokens;
+          el.step = "1";
+        }
+        el.value = values[name] ?? "";
+        label.append(el);
+        group.append(label);
+      };
+      if (custom) {
+        control("model", "Model ID");
+        control("task", "Task", data.presets.map(p => p.task));
+        control("effort", "Effort", ["low", "medium", "high", "max"]);
+      }
+      control("auto_compact_threshold_tokens", "Compact (tokens)");
+      control("auto_clear_threshold_tokens", "Clear (tokens)");
+      if (custom) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "keycap-btn";
+        remove.textContent = "Delete profile";
+        remove.onclick = () => { group.remove(); add.disabled = false; };
+        group.append(remove);
+      }
+      return group;
+    }
+    function append(values) {
+      profiles.append(row(values, true));
+      add.disabled = profiles.childElementCount >= data.max_profiles;
+    }
+    add.onclick = () => {
+      append(data.presets[preset.value] || {});
+      flags.find(f => f.name === "auto_select_window").checked = true;
+    };
+    async function sync(update) {
+      if (reload.disabled) return;
+      fields.disabled = reload.disabled = true;
+      const path = "/v1/context-policy";
+      try {
+        const res = await (update ? putSettings(path, update) : apiJsonLive(path));
+        if (!res.ok || !res.data?.context_policy || !res.data.presets) throw Error("Could not load or save context windows. Check limits and daemon version.");
+        data = res.data;
+        const policy = data.context_policy;
+        for (const flag of flags) flag.checked = policy[flag.name] ?? Boolean(policy.threshold_overrides?.length);
+        find("[data-global]").replaceChildren(row(policy, false));
+        profiles.replaceChildren();
+        add.disabled = false;
+        preset.length = 1;
+        data.presets.forEach((p, i) => preset.add(new Option(p.task.replaceAll("_", " "), String(i))));
+        (policy.threshold_overrides || []).forEach(append);
+        status.textContent = update ? "Windows saved." : "";
+      } catch (err) {
+        status.textContent = err.message;
+      } finally {
+        reload.disabled = false;
+        fields.disabled = !data;
+      }
+    }
+    reload.onclick = () => sync();
+    panel.addEventListener("toggle", () => { if (panel.open && !data) sync(); });
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        const rows = [...fields.querySelectorAll("[data-window-row]")].map(group => {
+          const values = {};
+          for (const el of group.querySelectorAll("input,select")) {
+            if (el.value.trim()) values[el.name] = el.type === "number" ? el.valueAsNumber : el.value.trim();
+          }
+          return values;
+        });
+        return sync(windowUpdate(data.context_policy, Object.fromEntries(flags.map(f => [f.name, f.checked])), rows));
+      } catch (err) { status.textContent = err.message; }
+    };
+  }
+
   function bindPersonalRagSettings() {
     const panel = document.getElementById("fwPersonalRag");
     if (!panel) return;
@@ -76628,6 +76771,7 @@ html, body {
     request("");
   }
   bindFileVisibility();
+  bindContextWindows();
   bindPersonalRagSettings();
   bindStandingGrants();
 

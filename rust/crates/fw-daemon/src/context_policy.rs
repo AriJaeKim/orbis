@@ -120,6 +120,7 @@ pub struct ContextPolicy {
     pub auto_clear_threshold_pct: Option<u8>,
     /// Optional opt-in flag to auto-select the optimal context window per task, model, and effort
     /// via `recommended_context_window_k_tokens` when `context_window_k_tokens` is `None`.
+    /// Explicit false pauses profiles. Omission preserves legacy override behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_select_window: Option<bool>,
     /// Optional warm-cache TTL in seconds (`60..=3600`, defaults to `DEFAULT_WARM_CACHE_TTL_SECS`)
@@ -562,7 +563,7 @@ impl ContextPolicy {
         let best = self
             .threshold_overrides
             .iter()
-            .filter(|ov| ov.matches(model, task, effort))
+            .filter(|ov| self.auto_select_window != Some(false) && ov.matches(model, task, effort))
             .max_by_key(|ov| ov.specificity_key());
         match best {
             Some(ov) => ResolvedTokenThresholds {
@@ -870,6 +871,37 @@ pub fn evaluate_context_action_for_context(
     )
 }
 
+/// Editable starting points, derived from the same sizing rules as automatic selection.
+pub(crate) fn window_presets() -> Vec<ContextThresholdOverride> {
+    use ContextTaskKind::*;
+    [Quick, Standard, DeepResearch, LongSession]
+        .into_iter()
+        .map(|task| {
+            let window = u64::from(
+                recommended_context_window_k_tokens(
+                    task,
+                    crate::handoff_budget::DEFAULT_CONTEXT_WINDOW,
+                    ContextEffort::Medium,
+                )
+                .expect("default capacity supports all task presets"),
+            ) * TOKENS_PER_K;
+            ContextThresholdOverride {
+                task: Some(task),
+                model: None,
+                effort: None,
+                auto_compact_threshold_tokens: Some(
+                    window * u64::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
+                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
+                ),
+                auto_clear_threshold_tokens: Some(
+                    window * u64::from(AUTO_CLEAR_AT_95_THRESHOLD_PCT)
+                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
+                ),
+            }
+        })
+        .collect()
+}
+
 /// Auto-select an optimal context window (in K tokens, `8..=2000`) for a given task profile,
 /// model capacity, and effort tier.
 ///
@@ -917,7 +949,17 @@ pub fn should_warm_cache_compact(
     current_tokens: u64,
     policy: &ContextPolicy,
 ) -> bool {
-    if !is_continue_mode || policy.validate().is_err() {
+    if !is_continue_mode
+        || policy.validate().is_err()
+        || evaluate_context_action_for_tokens(
+            policy,
+            current_tokens,
+            0,
+            0,
+            false,
+            &mut CompactionHysteresis::armed(),
+        ) == ContextAction::ClearWithHandoff
+    {
         return false;
     }
     let ttl = policy.effective_warm_cache_compact_ttl_secs();
@@ -1236,6 +1278,17 @@ pub fn compact_context(
         return None;
     }
     let used_tokens = input.used_tokens?;
+    if evaluate_context_action_for_tokens(
+        policy,
+        used_tokens,
+        input.model_max_tokens.unwrap_or_default(),
+        0,
+        false,
+        &mut CompactionHysteresis::armed(),
+    ) != ContextAction::Compact
+    {
+        return None;
+    }
     let trigger_tokens = policy.auto_compact_threshold_tokens.or_else(|| {
         let window = policy.effective_window_tokens(input.model_max_tokens?)?;
         let tokens = (u128::from(window) * u128::from(policy.auto_compact_threshold_pct))
@@ -1372,6 +1425,46 @@ mod tests {
             main_model: TEST_MAIN_MODEL,
             explicit_model: None,
         }
+    }
+
+    #[test]
+    fn window_profiles_validate_resolve_and_suppress_compaction_at_clear() {
+        let mut rules = window_presets();
+        rules[0].model = Some(TEST_MAIN_MODEL.into());
+        rules[0].effort = Some(ContextEffort::High);
+        let mut policy = ContextPolicy {
+            auto_clear_enabled: true,
+            auto_compact_enabled: true,
+            threshold_overrides: rules,
+            ..Default::default()
+        };
+        policy.validate().unwrap();
+        let resolve = |p: &ContextPolicy| {
+            p.effective_for_context(
+                Some(TEST_MAIN_MODEL),
+                Some(ContextTaskKind::Quick),
+                Some(ContextEffort::High),
+                MAX_THRESHOLD_TOKENS,
+            )
+        };
+        let effective = resolve(&policy);
+        let clear = effective.auto_clear_threshold_tokens.unwrap();
+        let mut input = compaction_input(&[]);
+        input.used_tokens = Some(clear - 1);
+        assert!(compact_context(&effective, input, |_| None).is_some());
+        let mut input = compaction_input(&[]);
+        input.used_tokens = Some(clear);
+        assert!(compact_context(&effective, input, |_| panic!()).is_none());
+        assert!(!should_warm_cache_compact(
+            true,
+            MAX_WARM_CACHE_TTL_SECS + 1,
+            clear,
+            &effective
+        ));
+        policy.auto_select_window = Some(false);
+        assert_eq!(resolve(&policy).auto_clear_threshold_tokens, None);
+        policy.threshold_overrides[0].auto_clear_threshold_tokens = Some(MAX_THRESHOLD_TOKENS + 1);
+        assert!(policy.validate().is_err());
     }
 
     #[test]

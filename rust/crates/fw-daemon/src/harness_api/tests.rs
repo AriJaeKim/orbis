@@ -1309,6 +1309,44 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
             now,
         )
         .unwrap();
+    // The most recent handoff is the only restore bookmark sent across an automatic clear.
+    let mut snapshot = store.get_thread("thr_a").unwrap();
+    let mut pinned = snapshot.messages.last().unwrap().clone();
+    pinned.metadata = Some(json!({"pinned":true}));
+    pinned.content = "pinned note".into();
+    snapshot.messages.push(pinned);
+    let input: PromptBody = serde_json::from_value(json!({
+        "target":"bonsai", "model":DEFAULT_BONSAI_MODEL, "prompt":"next",
+        "task":"quick", "effort":"high", "used_tokens":8000
+    }))
+    .unwrap();
+    let policy = crate::context_policy::ContextPolicy {
+        auto_clear_enabled: true,
+        auto_compact_enabled: true,
+        threshold_overrides: serde_json::from_value(json!([{
+            "task":"quick", "effort":"high", "model":DEFAULT_BONSAI_MODEL,
+            "auto_compact_threshold_tokens":4000,"auto_clear_threshold_tokens":8000
+        }]))
+        .unwrap(),
+        ..Default::default()
+    };
+    let prepared = assemble_thread_messages(
+        &snapshot,
+        Some("system".into()),
+        input.prompt.clone(),
+        DEFAULT_THREAD_CONTEXT_BYTES,
+        &input,
+        &policy,
+    ).unwrap();
+    assert_eq!(
+        prepared,
+        vec![
+            ChatMessage::system("system"),
+            ChatMessage::assistant("HANDOFF_SUMMARY: continue task"),
+            ChatMessage::user("pinned note"),
+            ChatMessage::user("next")
+        ]
+    );
     let sessions = crate::runner::SessionService::without_runner(store);
 
     let upstream = spawn_upstream(completion("pong", json!({"total_tokens": 5})));
