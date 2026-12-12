@@ -17,7 +17,7 @@ use crate::{
         PhonePwaServer, is_tailscale_cgnat, validate_remote_bind,
     },
     runner::{AgentRunner, SessionService},
-    schedules::{ScheduleAccess, ScheduleConfig, SchedulerWorker},
+    schedules::{ScheduleAccess, ScheduleConfig, ScheduleResourceLimits, SchedulerWorker},
     slot_refill_publisher,
     storage::{
         atomic, ensure_dir_no_reparse, invalid, lock, read, regular_exists_no_follow,
@@ -118,6 +118,11 @@ pub fn install_signals() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
+fn host_ram_probe() -> crate::schedules::RamProbe {
+    Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
 }
 
 fn empty_status() -> Value {
@@ -928,6 +933,9 @@ pub struct Options {
     /// Opt-in stored schedules on `/v1/schedules*` plus the scheduler tick thread
     /// (`daemon_schedules.enabled: true`; off by default). Needs the HTTP API.
     pub schedules: ScheduleConfig,
+    /// Per-tick cadence dispatch cap and host RAM ceiling for those runs
+    /// (`daemon_schedules.max_dispatches_per_tick`, `.max_ram_percent`).
+    pub schedule_limits: ScheduleResourceLimits,
     pub wake_router: crate::wake_router::WakeConfig,
     /// Opt-in configurable hook timers on `/v1/hook-timers*` plus the background
     /// hook-timer worker (`daemon_hook_timers.enabled: true`; off by default). Needs the HTTP API.
@@ -1014,6 +1022,7 @@ impl Options {
         } else {
             ScheduleConfig::default()
         };
+        let schedule_limits = ScheduleResourceLimits::from_config(&config);
         let wake_router = if http.enabled {
             crate::wake_router::WakeConfig::from_config(&config, skill)?
         } else {
@@ -1107,6 +1116,7 @@ impl Options {
             },
             harness,
             schedules,
+            schedule_limits,
             wake_router,
             hook_timers,
             web_host,
@@ -1432,7 +1442,7 @@ where
         ScheduleAccess::edit_only(dir)
     } else if options.schedules.enabled && http.is_some() {
         if let Some(ref service) = harness_service {
-            ScheduleAccess::open_with_dispatcher(
+            ScheduleAccess::open_with_limits(
                 dir,
                 Box::new(
                     PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
@@ -1443,9 +1453,16 @@ where
                             options.providers.clone(),
                         )),
                 ),
+                options.schedule_limits,
+                Some(host_ram_probe()),
             )
         } else {
-            ScheduleAccess::open(dir)
+            ScheduleAccess::open_with_limits(
+                dir,
+                Box::new(crate::schedules::RecordOnlyDispatcher),
+                options.schedule_limits,
+                Some(host_ram_probe()),
+            )
         }
     } else {
         ScheduleAccess::Disabled
@@ -3073,6 +3090,37 @@ mod tests {
         );
         // Enabled with a bad interval fails closed instead of guessing one.
         assert!(on(json!({"enabled": true, "tick_interval_secs": 0})).is_err());
+        let _ = fs::remove_dir_all(&skill);
+    }
+
+    #[test]
+    fn options_load_schedule_resource_limits_with_safe_clamps() {
+        use crate::schedules::{DEFAULT_MAX_RAM_PERCENT, ScheduleResourceLimits};
+        let skill = temp_root("fw-options-schedule-limits");
+        let daemon = skill.join("daemon");
+        fs::create_dir(&daemon).unwrap();
+        let load = |section: Value| {
+            let config = json!({"daemon_http": {"enabled": true}, "daemon_schedules": section});
+            fs::write(skill.join(CONFIG_FILE), config.to_string()).unwrap();
+            Options::for_daemon_dir(&daemon).unwrap().schedule_limits
+        };
+        // Omitted: the daemon runs one cadence dispatch per tick under an 85% RAM ceiling.
+        let default = load(json!({"enabled": true}));
+        assert_eq!(default, ScheduleResourceLimits::daemon_default());
+        assert_eq!(default.max_dispatches_per_tick, Some(1));
+        assert_eq!(default.max_ram_percent, DEFAULT_MAX_RAM_PERCENT);
+
+        let tuned = load(json!({"enabled": true, "max_dispatches_per_tick": 3, "max_ram_percent": 72.5}));
+        assert_eq!(tuned.max_dispatches_per_tick, Some(3));
+        assert_eq!(tuned.max_ram_percent, 72.5);
+
+        // Clamped, never rejected, so a typo cannot stop the scheduler or lift the cap.
+        let high = load(json!({"enabled": true, "max_dispatches_per_tick": 99, "max_ram_percent": 500}));
+        assert_eq!((high.max_dispatches_per_tick, high.max_ram_percent), (Some(4), 100.0));
+        let low = load(json!({"enabled": true, "max_dispatches_per_tick": 0, "max_ram_percent": -3}));
+        assert_eq!((low.max_dispatches_per_tick, low.max_ram_percent), (Some(1), 10.0));
+        let junk = load(json!({"enabled": true, "max_dispatches_per_tick": "all", "max_ram_percent": "high"}));
+        assert_eq!(junk, ScheduleResourceLimits::daemon_default());
         let _ = fs::remove_dir_all(&skill);
     }
 
