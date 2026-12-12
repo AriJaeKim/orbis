@@ -291,6 +291,45 @@
   gap: 6px;
 }
 
+.lc-composer .lc-chips {
+  flex-wrap: nowrap;
+  align-items: center;
+  overflow-x: auto;
+  padding: 2px;
+}
+
+.lc-composer .lc-file-chip {
+  flex: none;
+}
+
+.lc-thumb {
+  position: relative;
+  flex: none;
+}
+
+.lc-thumb img {
+  display: block;
+  width: 64px;
+  height: 64px;
+  box-sizing: border-box;
+  object-fit: cover;
+  border: 1px solid var(--line, #243049);
+  border-radius: 12px;
+}
+
+.lc-thumb .lc-chip-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-color: rgb(255 255 255 / 35%);
+  background: rgb(0 0 0 / 76%);
+  color: white;
+  font-size: 18px;
+}
+
 .lc-file-chip {
   display: inline-flex;
   align-items: center;

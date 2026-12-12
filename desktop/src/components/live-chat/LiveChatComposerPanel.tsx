@@ -1,5 +1,5 @@
 import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
-import { useId, useRef, type ChangeEvent, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import "./live-chat.css";
 import { RagTraceCard } from "../rag-trace";
 import {
@@ -29,6 +29,7 @@ import {
   type EffortLevel,
   type LiveChatState,
   type ProviderFamily,
+  type SafeAttachment,
   type ToolCallCard,
 } from "./types";
 
@@ -74,6 +75,38 @@ function toolStatusLabel(status: ToolCallCard["status"]): string {
   }
 }
 
+function PendingAttachment({ attachment, file, remove }: {
+  attachment: SafeAttachment;
+  file?: File;
+  remove: () => void;
+}) {
+  // Desktop allows data: images. Keep preview bytes out of chat history and requests.
+  const [preview, setPreview] = useState("");
+  useEffect(() => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => setPreview(String(reader.result));
+    reader.readAsDataURL(file);
+    return () => reader.abort();
+  }, [file]);
+
+  const { filename, sizeBytes } = attachment;
+  const size = formatBytes(sizeBytes);
+  return (
+    <span className={preview ? "lc-thumb" : "lc-file-chip"} title={filename + " (" + size + ")"}>
+      {preview ? <img src={preview} alt={filename} onError={() => setPreview("")} /> : (
+        <>
+          <span className="lc-file-name">{filename}</span>
+          <span className="lc-file-size">{size}</span>
+        </>
+      )}
+      <button type="button" className="lc-chip-remove" aria-label={"Remove " + filename} onClick={remove}>
+        ×
+      </button>
+    </span>
+  );
+}
+
 export function LiveChatComposerView({
   state,
   dispatch,
@@ -93,6 +126,12 @@ export function LiveChatComposerView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const seqRef = useRef(1);
+  const pendingImages = useRef(new Map<string, File>());
+  useEffect(() => {
+    for (const id of pendingImages.current.keys()) {
+      if (!state.attachments.some((item) => item.id === id)) pendingImages.current.delete(id);
+    }
+  });
   const lockedAuto = experienceMode !== undefined && isOrchestratorLockedAutomatic(experienceMode);
   const showModelPicker = experienceMode === undefined || isModelPickerVisibleInComposer(experienceMode);
 
@@ -123,23 +162,26 @@ export function LiveChatComposerView({
     }
   }
 
-  function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
-    const files = e.target.files;
-    if (!files) return;
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      if (!file) continue;
-      const seq = seqRef.current++;
+  function attachFiles(files: FileList) {
+    for (const file of Array.from(files)) {
+      const id = "att-" + seqRef.current++;
+      if (file.type.startsWith("image/") || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(file.name)) {
+        pendingImages.current.set(id, file);
+      }
       dispatch({
         type: "ADD_ATTACHMENT",
         candidate: {
-          id: `att-${seq}`,
+          id,
           filename: file.name,
           sizeBytes: file.size,
           mimeType: file.type || undefined,
         },
       });
     }
+  }
+
+  function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
+    if (e.target.files) attachFiles(e.target.files);
     e.target.value = "";
   }
 
@@ -224,7 +266,32 @@ export function LiveChatComposerView({
         </div>
       )}
 
-      <div className="lc-composer">
+      <div
+        className="lc-composer"
+        onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.files.length) return;
+          e.preventDefault();
+          attachFiles(e.dataTransfer.files);
+        }}
+        onPaste={(e) => {
+          if (!e.clipboardData.files.length) return;
+          e.preventDefault();
+          attachFiles(e.clipboardData.files);
+        }}
+      >
+        {state.attachments.length > 0 && (
+          <div className="lc-chips" aria-label="Attached files">
+            {state.attachments.map((att) => (
+              <PendingAttachment
+                key={att.id}
+                attachment={att}
+                file={pendingImages.current.get(att.id)}
+                remove={() => dispatch({ type: "REMOVE_ATTACHMENT", id: att.id })}
+              />
+            ))}
+          </div>
+        )}
         <label htmlFor={`${baseId}-prompt`} className="sr-only">
           Prompt
         </label>
@@ -241,25 +308,6 @@ export function LiveChatComposerView({
           }}
           onKeyDown={handleKeyDown}
         />
-
-        {state.attachments.length > 0 && (
-          <div className="lc-chips" aria-label="Attached files">
-            {state.attachments.map((att) => (
-              <span key={att.id} className="lc-file-chip">
-                <span className="lc-file-name">{att.filename}</span>
-                <span className="lc-file-size">{formatBytes(att.sizeBytes)}</span>
-                <button
-                  type="button"
-                  className="lc-chip-remove"
-                  aria-label={`Remove ${att.filename}`}
-                  onClick={() => dispatch({ type: "REMOVE_ATTACHMENT", id: att.id })}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
 
         <div className="lc-controls">
           <div className="lc-composer-bar" data-testid="lc-composer-bar">
