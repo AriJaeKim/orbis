@@ -73,6 +73,15 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
+    private static final boolean DEFAULT_PIP_ENABLED = false;
+    private static final boolean DEFAULT_MESSAGE_BUBBLES_ENABLED = true;
+    private static final String PREF_AUTO_BUBBLE_ON_LEAVE = "auto_bubble_on_leave";
+    private static final boolean DEFAULT_AUTO_BUBBLE_ON_LEAVE = true;
+    private static final String MAIN_CONSOLE_THREAD_ID = "main-console";
+    private static final String MAIN_CONSOLE_TITLE = "Main Console";
+    private static final String BUBBLE_SENDER_NAME = "Orbis";
+    private static final String FLOAT_BUBBLE_PREVIEW_TEXT = "Tap to open Orbis";
+    private static final String TEST_BUBBLE_PREVIEW_TEXT = "Test message from Orbis";
     private static final int PIP_ASPECT_WIDTH = 2;
     private static final int PIP_ASPECT_HEIGHT = 3;
     private static final String APP_VERSION = "0.2.0";
@@ -407,6 +416,24 @@ public final class MainActivity extends Activity {
         actions.add(this::reloadPage);
         items.add("Update APK");
         actions.add(this::triggerApkUpdate);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            items.add("Float as Bubble");
+            actions.add(this::floatAsBubble);
+            items.add("Message bubbles");
+            actions.add(() -> configureBubbles(true));
+            items.add("Auto-float on leave: " + (isAutoBubbleOnLeaveEnabled() ? "On" : "Off"));
+            actions.add(() -> {
+                boolean next = !isAutoBubbleOnLeaveEnabled();
+                setAutoBubbleOnLeaveEnabled(next);
+                Toast.makeText(this,
+                        next ? "Auto-float bubble on leave enabled" : "Auto-float bubble on leave disabled",
+                        Toast.LENGTH_SHORT).show();
+            });
+            items.add("Page bubbles");
+            actions.add(() -> configureBubbles(false));
+            items.add("Test message bubble");
+            actions.add(this::testMessageBubble);
+        }
         if (isPipSupported()) {
             items.add("Enter Picture-in-Picture");
             actions.add(this::enterPipMode);
@@ -418,14 +445,6 @@ public final class MainActivity extends Activity {
                         next ? "Picture-in-Picture enabled" : "Picture-in-Picture disabled",
                         Toast.LENGTH_SHORT).show();
             });
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            items.add("Page bubbles");
-            actions.add(() -> configureBubbles(false));
-            items.add("Message bubbles");
-            actions.add(() -> configureBubbles(true));
-            items.add("Test message bubble");
-            actions.add(this::testMessageBubble);
         }
         new AlertDialog.Builder(this)
                 .setTitle("Orbis v" + APP_VERSION + " — Settings")
@@ -449,6 +468,7 @@ public final class MainActivity extends Activity {
                 public boolean available() { return MessageBubbles.available(MainActivity.this); }
                 public boolean post(String json) { return postMessageBubble(BubbleMessage.parse(json)); }
                 public boolean test() { return testMessageBubble(); }
+                public boolean floatBubble() { return floatAsBubble(); }
             },
             new PhoneSettingsBridge.PipSettings() {
                 public boolean supported() { return isPipSupported(); }
@@ -462,7 +482,8 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isPipEnabled() {
-        return isPipSupported() && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_PIP_ENABLED, true);
+        return isPipSupported()
+                && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_PIP_ENABLED, DEFAULT_PIP_ENABLED);
     }
 
     private void setPipEnabled(boolean enabled) {
@@ -515,11 +536,20 @@ public final class MainActivity extends Activity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
-                && isPipEnabled()
-                && !voiceRecognitionInFlight
-                && pendingFileChooserCallback == null) {
+        if (voiceRecognitionInFlight || pendingFileChooserCallback != null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && isPipEnabled()) {
             enterPipMode();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !isPipEnabled()
+                && isAutoBubbleOnLeaveEnabled()
+                && messageBubblesEnabled(this)
+                && MessageBubbles.available(this)) {
+            postMessageBubble(new BubbleMessage(MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_TITLE, BUBBLE_SENDER_NAME,
+                    FLOAT_BUBBLE_PREVIEW_TEXT, true, false));
         }
     }
 
@@ -531,7 +561,17 @@ public final class MainActivity extends Activity {
 
     static boolean messageBubblesEnabled(Context context) {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && context.getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(MessageBubbles.PREF_ENABLED, false);
+                .getBoolean(MessageBubbles.PREF_ENABLED, DEFAULT_MESSAGE_BUBBLES_ENABLED);
+    }
+
+    private boolean isAutoBubbleOnLeaveEnabled() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(PREF_AUTO_BUBBLE_ON_LEAVE, DEFAULT_AUTO_BUBBLE_ON_LEAVE);
+    }
+
+    private void setAutoBubbleOnLeaveEnabled(boolean enabled) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_AUTO_BUBBLE_ON_LEAVE, enabled).apply();
     }
 
     private boolean postMessageBubble(BubbleMessage message) {
@@ -541,14 +581,31 @@ public final class MainActivity extends Activity {
                 && MessageBubbles.post(this, entry, message);
     }
 
+    private boolean floatAsBubble() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
+        if (!messageBubblesEnabled(this)) {
+            setMessageBubblesEnabled(true);
+        }
+        if (postMessageBubble(new BubbleMessage(MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_TITLE, BUBBLE_SENDER_NAME,
+                FLOAT_BUBBLE_PREVIEW_TEXT, true, false))) {
+            moveTaskToBack(true);
+            return true;
+        }
+        Toast.makeText(this,
+                "Enable Bubbles in Android notification settings to float Orbis.",
+                Toast.LENGTH_LONG).show();
+        requestBubbleAccess();
+        return false;
+    }
+
     private boolean testMessageBubble() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
         if (!messageBubblesEnabled(this)) {
             configureBubbles(true);
             return false;
         }
-        if (postMessageBubble(new BubbleMessage("main-console", "Main Console", "Orbis",
-                "Test message from Orbis", true, false))) return true;
+        if (postMessageBubble(new BubbleMessage(MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_TITLE, BUBBLE_SENDER_NAME,
+                TEST_BUBBLE_PREVIEW_TEXT, true, false))) return true;
         Toast.makeText(this, "Check the server connection and Android bubble settings.", Toast.LENGTH_LONG).show();
         requestBubbleAccess();
         return false;

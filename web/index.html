@@ -18310,6 +18310,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="setting-name">Message Bubbles</div>
                 <div class="setting-desc" id="fwMessageBubblesStatus" role="status"></div>
               </div>
+              <button class="mini-btn is-accent" id="fwFloatMessageBubble" type="button">Float Bubble</button>
               <button class="mini-btn" id="fwTestMessageBubble" type="button">Test Bubble</button>
               <button class="hw-toggle" id="fwMessageBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Message Bubbles"></button>
             </div>
@@ -89996,6 +89997,7 @@ html.fw-pip-mode body { font-size: 13px; }
   const row = document.getElementById("fwMessageBubblesRow");
   const toggle = document.getElementById("fwMessageBubblesToggle");
   const status = document.getElementById("fwMessageBubblesStatus");
+  const floatBtn = document.getElementById("fwFloatMessageBubble");
   const test = document.getElementById("fwTestMessageBubble");
   const pop = document.getElementById("orchMessageBubble");
   const settings = document.getElementById("orchReplySettings");
@@ -90025,6 +90027,7 @@ html.fw-pip-mode body { font-size: 13px; }
       startedAtMs = Date.now();
     }
     toggle.setAttribute("aria-checked", String(enabled));
+    if (floatBtn) floatBtn.disabled = !enabled;
     test.disabled = !enabled;
     const ready = enabled && canUse();
     window.__fwMessageBubblePoll.active = ready;
@@ -90037,6 +90040,7 @@ html.fw-pip-mode body { font-size: 13px; }
     window.FleetWatchAndroid?.setMessageBubblesEnabled(!enabled);
     sync();
   });
+  if (floatBtn) floatBtn.addEventListener("click", () => { window.FleetWatchAndroid?.floatAsBubble?.(); sync(); });
   test.addEventListener("click", () => { window.FleetWatchAndroid?.testMessageBubble(); sync(); });
   window.addEventListener("fleetwatchandroidready", sync);
   window.addEventListener("focus", sync);

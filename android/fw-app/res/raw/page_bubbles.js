@@ -43,6 +43,7 @@
         getMessageBubblesEnabled() { return window.FleetWatchPhone?.getMessageBubblesEnabled() === true; },
         setMessageBubblesEnabled(enabled) { window.FleetWatchPhone?.setMessageBubblesEnabled(enabled); },
         testMessageBubble() { return window.FleetWatchPhone?.testMessageBubble() === true; },
+        floatAsBubble() { return window.FleetWatchPhone?.floatAsBubble() === true; },
         canUseBubbles() {
             return window.prompt("FleetWatchAndroid.canUseBubbles", "") === "true";
         },
