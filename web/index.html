@@ -67525,6 +67525,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return out.slice(0, MAIN_ORCH_OUTPUT_CAP);
   }
 
+  const ORCH_OUTPUTS_COLLAPSED_KEY = "fw.orchOutputsCollapsed.v1";
+  let orchOutputsCollapsed = false;
+  try { orchOutputsCollapsed = localStorage.getItem(ORCH_OUTPUTS_COLLAPSED_KEY) === "1"; } catch (_) {}
+
   let lastMainFeedSig = "";
   function renderMainConsoleLiveFeed() {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
@@ -67556,6 +67560,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     box.id = "fwMainConsoleLiveFeed";
     box.setAttribute("aria-label", "Main Orchestrator live activity and output");
     box.style.cssText = "margin:4px 0 8px;padding:10px 12px;border-radius:10px;border:1px solid var(--line,rgba(148,163,184,0.18));background:var(--bg-inset,rgba(15,23,42,0.42));display:flex;flex-direction:column;gap:8px;";
+    const restoreToggleFocus = box.querySelector(".orch-outputs-header > :focus") !== null;
     box.replaceChildren();
 
     if (runningItems.length) {
@@ -67598,7 +67603,28 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const orchHead = document.createElement("div");
       orchHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;" + (runningItems.length ? "padding-top:6px;border-top:1px solid var(--line,rgba(148,163,184,0.12));" : "");
       orchHead.textContent = "Orchestrator Outputs (" + orchItems.length + ")";
-      box.appendChild(orchHead);
+      orchHead.className = "orch-outputs-header";
+      const outputs = document.createElement("div");
+      outputs.id = "fwOrchOutputs";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "reply-toggle";
+      toggle.setAttribute("aria-controls", outputs.id);
+      function syncOutputs() {
+        outputs.hidden = orchOutputsCollapsed;
+        toggle.setAttribute("aria-expanded", String(!orchOutputsCollapsed));
+        toggle.setAttribute("aria-label", (orchOutputsCollapsed ? "Expand" : "Collapse") + " Orchestrator Outputs");
+        toggle.textContent = orchOutputsCollapsed ? "\u25b8 Expand" : "\u25be Collapse";
+      }
+      toggle.addEventListener("click", () => {
+        orchOutputsCollapsed = !orchOutputsCollapsed;
+        syncOutputs();
+        try { localStorage.setItem(ORCH_OUTPUTS_COLLAPSED_KEY, orchOutputsCollapsed ? "1" : "0"); } catch (_) {}
+      });
+      syncOutputs();
+      orchHead.appendChild(toggle);
+      box.append(orchHead, outputs);
+      if (restoreToggleFocus) toggle.focus({ preventScroll: true });
       orchItems.forEach((it) => {
         const item = document.createElement("article");
         item.className = "orch-feed-output";
@@ -67637,7 +67663,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           });
         }
         item.appendChild(row);
-        box.appendChild(item);
+        outputs.appendChild(item);
       });
     }
 
@@ -91884,6 +91910,11 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 }
 
 #orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }
+#orchStream .orch-outputs-header > .reply-toggle { margin: 0; }
+#fwOrchOutputs:not([hidden]) { display: flex; flex-direction: column; gap: inherit; }
+:root[data-theme="light"] .orch-outputs-header,
+:root[data-theme="light"] #fwOrchOutputs { --muted: var(--ink-2); }
+:root[data-theme="light"] #fwOrchOutputs .reply-preview { color: var(--ink-2); }
 #orchStream .orch-feed-output { display: flex; flex-wrap: wrap; align-items: start; min-width: 0; }
 #orchStream .orch-feed-output > .reply-preview { flex-basis: 100%; }
 #orchStream .reply-preview[hidden], #orchStream .fw-md[hidden],
@@ -91965,7 +91996,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     replies = [];
     const rows = stream.querySelectorAll(
       ':scope > .orch-entry[data-kind="assistant"]:not(.fw-subs-card), ' +
-      ':scope > .orch-entry.is-assistant, :scope > #fwMainConsoleLiveFeed > .orch-feed-output'
+      ':scope > .orch-entry.is-assistant, :scope > #fwMainConsoleLiveFeed .orch-feed-output'
     );
     for (const row of rows) {
       let control = controls.get(row);

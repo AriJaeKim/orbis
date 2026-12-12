@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { OrchestratorPage } from "./orchestrator-page/OrchestratorPage";
 import { createInitialLiveChatState, LiveChatComposerView } from "./live-chat";
 
@@ -49,10 +49,72 @@ it("keeps live chat streaming text open and excludes user messages", () => {
   expect(screen.getByText("Streaming text").closest("[hidden]")).toBeNull();
 });
 
-it("runs the web console disclosure script against replaced rows and streaming updates", async () => {
+let html: string;
+beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
-  const html = fs.readFileSync("../web/index.html", "utf8");
+  html = fs.readFileSync("../web/index.html", "utf8");
+});
+
+// Run the inline feed with synthetic schedules, without starting the console's pollers.
+function mountFeed(stream: HTMLElement, storage: Pick<Storage, "getItem" | "setItem">) {
+  const start = html.indexOf("function collectOrchestratorOutputItems()");
+  const end = html.indexOf('window.addEventListener("fw:orch-prompt-finished"', start);
+  const schedules = [{ id: "first", last_summary: "First output" }];
+  const loadThread = vi.fn();
+  const renderFeed = new Function("orchStream", "localStorage", "allSchedules", "loadThread", `
+    const isDockedOrch = true, activeThreadId = null, allDelegates = [];
+    const collectRunningItems = () => [{ title: "In progress" }];
+    const isRunningStatus = status => status === "running";
+    ${html.slice(start, end)}
+    return renderMainConsoleLiveFeed;
+  `)(stream, storage, schedules, loadThread);
+  stream.replaceChildren();
+  renderFeed();
+  return { schedules, renderFeed, loadThread };
+}
+
+it("keeps the live count and Running Now visible while folded and restores the choice on reload", () => {
+  const stream = document.createElement("div");
+  const view = within(stream);
+  localStorage.clear();
+  try {
+    const { schedules, renderFeed } = mountFeed(stream, localStorage);
+    const toggle = view.getByRole("button", { name: "Collapse Orchestrator Outputs" });
+    expect(toggle.getAttribute("type")).toBe("button");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(view.getByText("First output").closest("[hidden]")).toBeNull();
+    toggle.click();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(view.getByText("First output").closest("[hidden]")!.id).toBe(toggle.getAttribute("aria-controls"));
+    schedules.push({ id: "second", last_summary: "Next output" });
+    renderFeed();
+    expect(view.getByText("Orchestrator Outputs (2)").closest("[hidden]")).toBeNull();
+    expect(view.getByRole("button", { name: /In progress/ })).toBeTruthy();
+    expect(view.getByText("Next output").closest("[hidden]")).toBeTruthy();
+    mountFeed(stream, localStorage);
+    view.getByRole("button", { name: "Expand Orchestrator Outputs" }).click();
+    expect(view.getByText("First output").closest("[hidden]")).toBeNull();
+    mountFeed(stream, localStorage);
+    expect(view.getByRole("button", { name: "Collapse Orchestrator Outputs" })).toBeTruthy();
+  } finally {
+    localStorage.clear();
+  }
+});
+
+it("keeps the card usable through updates when storage is blocked", () => {
+  const stream = document.createElement("div");
+  const blocked = () => { throw new DOMException("Restricted", "SecurityError"); };
+  const { schedules, renderFeed } = mountFeed(stream, { getItem: blocked, setItem: blocked });
+  within(stream).getByLabelText("Collapse Orchestrator Outputs").click();
+  schedules[0].last_summary = "Updated";
+  renderFeed();
+  expect(within(stream).getByText("Updated").closest("[hidden]")).toBeTruthy();
+  within(stream).getByLabelText("Expand Orchestrator Outputs").click();
+  expect(within(stream).getByText("Updated").closest("[hidden]")).toBeNull();
+});
+
+it("runs the web console disclosure script against replaced rows and streaming updates", async () => {
   const source = new DOMParser().parseFromString(html, "text/html");
   const header = source.getElementById("orchToggleAll")!;
   const stream = source.getElementById("orchStream")!;
@@ -94,32 +156,31 @@ it("runs the web console disclosure script against replaced rows and streaming u
     await Promise.resolve();
     expect(live.querySelector("button")!.disabled).toBe(false);
 
-    const feed = document.createElement("section");
-    feed.id = "fwMainConsoleLiveFeed";
-    stream.replaceChildren(feed);
-    const item = document.createElement("article");
-    item.className = "orch-feed-output";
-    item.dataset.replyId = "linked";
-    const link = document.createElement("button");
-    let opened = false;
-    link.onclick = () => { opened = true; };
-    const body = document.createElement("div");
-    body.className = "orch-feed-body";
-    body.textContent = "<img src=bad>";
-    link.append(body);
-    item.append(link);
-    const fresh = item.cloneNode(true);
-    feed.append(item);
+    const { schedules, renderFeed, loadThread } = mountFeed(stream, localStorage);
+    schedules[0].last_summary = "<img src=bad>";
+    renderFeed();
     await Promise.resolve();
+    const feed = stream.querySelector<HTMLElement>("#fwMainConsoleLiveFeed")!;
     within(feed).getByLabelText("Collapse reply").click();
-    expect(opened).toBe(false);
-    expect(feed.querySelector("img")).toBeNull();
-    expect(body.hidden).toBe(true);
-    link.click();
-    expect(opened).toBe(true);
-    feed.replaceChildren(fresh);
+    expect(feed.querySelector<HTMLElement>(".orch-feed-body")!.hidden).toBe(true);
+    const fold = within(feed).getByLabelText("Collapse Orchestrator Outputs");
+    fold.focus();
+    fold.click();
+    schedules.push({ id: "second", last_summary: "New reply" });
+    renderFeed();
     await Promise.resolve();
-    expect(within(feed).getByLabelText("Expand reply")).toBeTruthy();
+    const expand = within(feed).getByLabelText("Expand Orchestrator Outputs");
+    expect(document.activeElement).toBe(expand);
+    expand.click();
+    expect(loadThread).not.toHaveBeenCalled();
+    expect(feed.querySelector("img")).toBeNull();
+    const restored = feed.querySelector<HTMLElement>(".orch-feed-body")!;
+    expect(restored.hidden).toBe(true);
+    expect(within(feed).getByText("New reply").closest("[hidden]")).toBeNull();
+    within(feed).getByLabelText("Expand reply").click();
+    expect(restored.hidden).toBe(false);
+    restored.click();
+    expect(loadThread).toHaveBeenCalledWith("schedule:first");
   } finally {
     host.remove();
   }
