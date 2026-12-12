@@ -12,6 +12,7 @@ public final class PhoneSettingsBridgeTest {
         List<String> actions = new ArrayList<>();
         List<String> voiceLangs = new ArrayList<>();
         boolean[] enabled = {false};
+        boolean[] messages = {false};
         boolean[] voiceAvailable = {true};
         PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.7",
                 () -> actions.add("settings"), () -> actions.add("server"),
@@ -20,7 +21,13 @@ public final class PhoneSettingsBridgeTest {
                 () -> voiceAvailable[0], lang -> {
                     voiceLangs.add(lang == null ? "<default>" : lang);
                     return voiceAvailable[0];
-                }, () -> actions.add("tick"));
+                }, () -> actions.add("tick"), new PhoneSettingsBridge.MessageSettings() {
+                    public boolean enabled() { return messages[0]; }
+                    public void setEnabled(boolean enabled) { messages[0] = enabled; }
+                    public boolean available() { return true; }
+                    public boolean post(String json) { return actions.add(json); }
+                    public boolean test() { return actions.add("test"); }
+                });
         expect("0.1.7", call(bridge, "getAppVersion", ""));
         expect("", call(bridge, "openPhoneSettings", ""));
         expect("", call(bridge, "openServerUrl", ""));
@@ -34,6 +41,17 @@ public final class PhoneSettingsBridgeTest {
         expect(null, call(bridge, "setPageBubblesEnabled", "1"));
         expect("true", call(bridge, "getPageBubblesEnabled", ""));
         expect("", call(bridge, "setPageBubblesEnabled", "false"));
+        expect("false", call(bridge, "getPageBubblesEnabled", ""));
+        actions.clear();
+        expect("false", call(bridge, "getMessageBubblesEnabled", ""));
+        expect("false", call(bridge, "canUseMessageBubbles", ""));
+        expect("false", call(bridge, "notifyMessageBubble", "blocked"));
+        expect(null, call(bridge, "setMessageBubblesEnabled", "yes"));
+        expect("", call(bridge, "setMessageBubblesEnabled", "true"));
+        expect("true", call(bridge, "canUseMessageBubbles", ""));
+        expect("true", call(bridge, "notifyMessageBubble", "reply"));
+        expect("true", call(bridge, "testMessageBubble", ""));
+        expect(List.of("reply", "test"), actions);
         expect("false", call(bridge, "getPageBubblesEnabled", ""));
         expect("true", call(bridge, "isVoiceInputAvailable", ""));
         expect("true", call(bridge, "startVoiceInput", "en-US"));
@@ -60,6 +78,17 @@ public final class PhoneSettingsBridgeTest {
             expect(null, bridge.invoke(SERVER, blocked, PAGE, true,
                     PhoneSettingsBridge.PREFIX + "startVoiceInput", "en-US"));
         }
+        for (String name : List.of("notifyMessageBubble", "canUseMessageBubbles", "testMessageBubble",
+                "getMessageBubblesEnabled", "setMessageBubblesEnabled")) {
+            String method = PhoneSettingsBridge.PREFIX + name;
+            String foreign = "https://other.example/";
+            expect(null, bridge.invoke(SERVER, foreign, PAGE, true, method, "false"));
+            expect(null, bridge.invoke(SERVER, PAGE, foreign, true, method, "false"));
+            expect(null, bridge.invoke(SERVER, PAGE, PAGE, false, method, "false"));
+        }
+        expect("true", call(bridge, "getMessageBubblesEnabled", ""));
+        expect("", call(bridge, "setMessageBubblesEnabled", "false"));
+        expect("false", call(bridge, "canUseMessageBubbles", ""));
         expect(null, bridge.invoke(SERVER, PAGE, PAGE, false, update, ""));
         expect(null, bridge.invoke(SERVER, PAGE, PAGE, false,
                 PhoneSettingsBridge.PREFIX + "startVoiceInput", "en-US"));
@@ -74,6 +103,7 @@ public final class PhoneSettingsBridgeTest {
         expect(true, script.contains(PhoneSettingsBridge.PREFIX));
         for (String method : List.of("hapticTick", "getAppVersion", "openPhoneSettings", "openServerUrl",
                 "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled",
+                "setMessageBubblesEnabled", "getMessageBubblesEnabled", "testMessageBubble",
                 "isVoiceInputAvailable", "startVoiceInput")) {
             if (!script.contains(method + ":") || !script.contains("call('" + method + "'")) {
                 throw new AssertionError("Missing bridge script method: " + method);

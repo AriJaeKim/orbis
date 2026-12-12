@@ -20,7 +20,7 @@ import urllib.parse
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION_NAME = "0.1.7"
+VERSION_NAME = "0.1.8"
 MIN_SDK = "26"
 BUILD_TOOLS = "35.0.0"
 PLATFORM = "android-35"

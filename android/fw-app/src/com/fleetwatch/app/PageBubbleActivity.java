@@ -18,9 +18,13 @@ public final class PageBubbleActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         BubblePage page = BubblePage.find(getIntent().getStringExtra(PageBubbles.EXTRA_PAGE));
+        String threadId = getIntent().getStringExtra(MessageBubbles.EXTRA_THREAD_ID);
         String server = MainActivity.savedUrl(this);
         String entry = BubblePage.entryUrl(server);
-        if (page == null || entry == null || !transportAllowed(entry)) {
+        if (page == null || entry == null || !transportAllowed(entry)
+                || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R
+                || !BubbleMessage.validTarget(page, entry, threadId, getIntent().getIdentifier())
+                || (threadId != null && !MainActivity.messageBubblesEnabled(this))) {
             finish();
             return;
         }
@@ -60,7 +64,10 @@ public final class PageBubbleActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView web, String url) {
-                if (!isFinishing() && BubblePage.isDocument(server, url)) BubbleWebView.attach(web, server, page);
+                if (!isFinishing() && BubblePage.isDocument(server, url) && transportAllowed(url)
+                        && server.equals(MainActivity.savedUrl(PageBubbleActivity.this))) {
+                    BubbleWebView.attach(web, server, page, threadId);
+                }
             }
         });
         setContentView(view);

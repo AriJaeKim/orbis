@@ -25,18 +25,22 @@ final class PageBubbles {
 
     private PageBubbles() {}
 
-    private static boolean allowed(Activity activity, BubblePage page) {
+    static boolean allowed(Activity activity, String channelId, String shortcutId) {
+        boolean messages = MessageBubbles.CHANNEL_ID.equals(channelId);
         if (activity.getSystemService(ActivityManager.class).isLowRamDevice()) return false;
         NotificationManager manager = activity.getSystemService(NotificationManager.class);
         if (!manager.areNotificationsEnabled() || manager.areNotificationsPaused()) return false;
-        NotificationChannel parent = manager.getNotificationChannel(CHANNEL_ID);
+        NotificationChannel parent = manager.getNotificationChannel(channelId);
         if (parent == null) {
-            parent = new NotificationChannel(CHANNEL_ID, "Fleet Watch pages", NotificationManager.IMPORTANCE_DEFAULT);
+            parent = messages
+                    ? new NotificationChannel(channelId, "Orbis Messages", NotificationManager.IMPORTANCE_HIGH)
+                    : new NotificationChannel(channelId, "Fleet Watch pages", NotificationManager.IMPORTANCE_DEFAULT);
+            parent.setAllowBubbles(true);
             manager.createNotificationChannel(parent);
         }
         if (parent.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
-        NotificationChannel channel = page == null ? parent
-                : manager.getNotificationChannel(CHANNEL_ID, SHORTCUT_PREFIX + page.id);
+        NotificationChannel channel = shortcutId == null ? parent
+                : manager.getNotificationChannel(channelId, shortcutId);
         if (channel == null) channel = parent;
         if (channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
         // A channel customized for this conversation can opt out even when the app allows all pages.
@@ -52,9 +56,9 @@ final class PageBubbles {
             if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0) return false;
             all = manager.areBubblesAllowed();
         }
-        if (page != null || all) return all || channel.canBubble();
+        if (shortcutId != null || all) return all || channel.canBubble();
         for (NotificationChannel selected : manager.getNotificationChannels()) {
-            if (CHANNEL_ID.equals(selected.getParentChannelId()) && selected.canBubble()
+            if (channelId.equals(selected.getParentChannelId()) && selected.canBubble()
                     && selected.getImportance() != NotificationManager.IMPORTANCE_NONE) return true;
         }
         return parent.canBubble();
@@ -64,7 +68,7 @@ final class PageBubbles {
         BubblePage page = BubblePage.find(key);
         if (!probe && page == null) return false;
         try {
-            if (!allowed(activity, page)) return false;
+            if (!allowed(activity, CHANNEL_ID, page == null ? null : SHORTCUT_PREFIX + page.id)) return false;
             if (probe) return true;
             String id = SHORTCUT_PREFIX + page.id;
             Intent target = new Intent(activity, PageBubbleActivity.class)

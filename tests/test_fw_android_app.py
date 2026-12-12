@@ -141,9 +141,14 @@ class FwAndroidVerifierTests(unittest.TestCase):
                 cls.tmp.name,
                 str(VERIFIER),
                 str(VERIFIER.with_name("BubblePage.java")),
+                str(VERIFIER.with_name("BubbleMessage.java")),
+                str(VERIFIER.with_name("ConnectionStateDecider.java")),
                 str(VERIFIER.with_name("MicBridge.java")),
                 str(VERIFIER.with_name("PhoneSettingsBridge.java")),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "BubblePageTest.java"),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "MessageBubblesTest.java"),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "ConnectionStateDeciderTest.java"),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "ApkUpdateVerifierTest.java"),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "MicBridgeTest.java"),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "PhoneSettingsBridgeTest.java"),
                 str(CLI),
@@ -173,6 +178,15 @@ class FwAndroidVerifierTests(unittest.TestCase):
     def test_bubble_page_and_document_allowlists(self) -> None:
         subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.BubblePageTest"],
                        check=True, timeout=30, creationflags=NO_WINDOW)
+
+    def test_message_bubbles(self) -> None:
+        subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.MessageBubblesTest"],
+                       check=True, timeout=30, creationflags=NO_WINDOW)
+
+    def test_connection_and_update_rules(self) -> None:
+        for runner in ("ConnectionStateDeciderTest", "ApkUpdateVerifierTest"):
+            subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app." + runner],
+                           check=True, timeout=30, creationflags=NO_WINDOW)
 
     def test_phone_settings_bridge_allowlist_and_actions(self) -> None:
         subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.PhoneSettingsBridgeTest"],
