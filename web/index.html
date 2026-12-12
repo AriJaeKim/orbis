@@ -17851,57 +17851,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              ══════════════════════════════════════════════════ -->
         <div class="settings-page is-active" id="settingsPageGeneral" role="tabpanel" aria-labelledby="settingsTabGeneral" data-settings-page-panel="general">
 
-          <!-- Phone Settings (Android app bridge: window.FleetWatchPhone) -->
-          <div class="setting-group" id="fwPhoneSettingsGroup">
-            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
-              <div class="setting-group-label" style="margin:0;">Phone Settings</div>
-              <span class="tag mono" id="fwPhoneEnvTag">Browser</span>
-            </div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-name">Server URL</div>
-                <div class="setting-desc">Change which Fleet Watch server the phone app connects to.</div>
-              </div>
-              <button class="mini-btn" id="fwPhoneServerUrlBtn" type="button">Server URL</button>
-            </div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-name">Reload Page</div>
-                <div class="setting-desc">Reload the Fleet Watch interface.</div>
-              </div>
-              <button class="mini-btn" id="fwPhoneReloadBtn" type="button">&#8635; Reload Page</button>
-            </div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-name">Update APK</div>
-                <div class="setting-desc">Check for and install the latest Fleet Watch Android app.</div>
-              </div>
-              <button class="mini-btn is-accent" id="fwPhoneUpdateApkBtn" type="button">Update APK</button>
-            </div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-name">Android Settings</div>
-                <div class="setting-desc">Manage settings in the Orbis Android app.</div>
-              </div>
-              <button class="mini-btn" id="fwPhoneAndroidSettingsBtn" type="button">Open Android Settings</button>
-            </div>
-            <div class="setting-row" id="fwPhoneBubblesRow">
-              <div>
-                <div class="setting-name">Page Bubbles</div>
-                <div class="setting-desc" id="fwPhoneBubblesDesc">Show floating page bubbles over other apps.</div>
-              </div>
-              <button class="hw-toggle" id="fwPhoneBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Page Bubbles"></button>
-            </div>
-            <div class="setting-row" id="fwMessageBubblesRow" hidden>
-              <div>
-                <div class="setting-name">Message Bubbles</div>
-                <div class="setting-desc" id="fwMessageBubblesStatus" role="status"></div>
-              </div>
-              <button class="mini-btn" id="fwTestMessageBubble" type="button">Test Bubble</button>
-              <button class="hw-toggle" id="fwMessageBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Message Bubbles"></button>
-            </div>
-          </div>
-
           <div class="setting-group" id="fwReplySettings">
             <div class="setting-group-label">Reply defaults</div>
             <div class="setting-desc">On this device, chat settings take priority over project settings. Projects use these defaults.</div>
@@ -18118,6 +18067,57 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
               <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Enable Strict Safety</button>
               <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
+            </div>
+          </div>
+
+          <!-- Phone Settings (Android app bridge: window.FleetWatchPhone) -->
+          <div class="setting-group" id="fwPhoneSettingsGroup" hidden>
+            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+              <div class="setting-group-label" style="margin:0;">Phone Settings</div>
+              <span class="tag mono" id="fwPhoneEnvTag">Browser</span>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Server URL</div>
+                <div class="setting-desc">Change which Fleet Watch server the phone app connects to.</div>
+              </div>
+              <button class="mini-btn" id="fwPhoneServerUrlBtn" type="button">Server URL</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Reload Page</div>
+                <div class="setting-desc">Reload the Fleet Watch interface.</div>
+              </div>
+              <button class="mini-btn" id="fwPhoneReloadBtn" type="button">&#8635; Reload Page</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Update APK</div>
+                <div class="setting-desc">Check for and install the latest Fleet Watch Android app.</div>
+              </div>
+              <button class="mini-btn is-accent" id="fwPhoneUpdateApkBtn" type="button">Update APK</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Android Settings</div>
+                <div class="setting-desc">Manage settings in the Orbis Android app.</div>
+              </div>
+              <button class="mini-btn" id="fwPhoneAndroidSettingsBtn" type="button">Open Android Settings</button>
+            </div>
+            <div class="setting-row" id="fwPhoneBubblesRow">
+              <div>
+                <div class="setting-name">Page Bubbles</div>
+                <div class="setting-desc" id="fwPhoneBubblesDesc">Show floating page bubbles over other apps.</div>
+              </div>
+              <button class="hw-toggle" id="fwPhoneBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Page Bubbles"></button>
+            </div>
+            <div class="setting-row" id="fwMessageBubblesRow" hidden>
+              <div>
+                <div class="setting-name">Message Bubbles</div>
+                <div class="setting-desc" id="fwMessageBubblesStatus" role="status"></div>
+              </div>
+              <button class="mini-btn" id="fwTestMessageBubble" type="button">Test Bubble</button>
+              <button class="hw-toggle" id="fwMessageBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Message Bubbles"></button>
             </div>
           </div>
 
@@ -62626,7 +62626,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     syncSettings(depthState);
 
     card.append(title, desc, seg, customRow);
-    genPage.appendChild(card);
+    genPage.insertBefore(card, genPage.querySelector(":scope > #fwPhoneSettingsGroup"));
   }
 
   // 3. Real end-to-end Clarify turn interceptor in Main Chat (#orchForm)
@@ -63439,7 +63439,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     sel.addEventListener("change", () => setDefaultOrch(sel.value));
     card.append(title, desc, sel);
-    genPage.appendChild(card);
+    genPage.insertBefore(card, genPage.querySelector(":scope > #fwPhoneSettingsGroup"));
   }
 
   // 3. Hook Main Chat final prompt submission to create project card when Project Create is ON
@@ -88167,9 +88167,9 @@ dialog[open] > .orbis-flow__drawer {
 }
 
 /* (7) Phone Settings */
+#fwPhoneSettingsGroup[hidden] { display: none !important; }
 #fwPhoneSettingsGroup .setting-row > .mini-btn,
 #fwPhoneSettingsGroup .setting-row > .hw-toggle { flex-shrink: 0; }
-#fwPhoneSettingsGroup.is-browser-only #fwPhoneBubblesRow .hw-toggle { opacity: 0.45; pointer-events: none; }
 </style>
 <style>
 #fwMessageBubblesRow[hidden], #orchMessageBubble[hidden] { display: none !important; }
@@ -88334,8 +88334,8 @@ dialog[open] > .orbis-flow__drawer {
 
     function syncBridgeState() {
       var b = bridge();
-      group.classList.toggle("is-browser-only", !b);
-      if (envTag) { envTag.textContent = b ? "Android app" : "Browser"; envTag.classList.toggle("ok", !!b); }
+      group.hidden = !b && !window.FleetWatchAndroid;
+      if (envTag) { envTag.textContent = group.hidden ? "Browser" : "Android app"; envTag.classList.toggle("ok", !group.hidden); }
       if (!toggle) return;
       var r = call("getPageBubblesEnabled");
       if (r.ok) toggle.setAttribute("aria-checked", (r.value === true || r.value === "true") ? "true" : "false");
@@ -88344,6 +88344,7 @@ dialog[open] > .orbis-flow__drawer {
     }
     syncBridgeState();
     window.addEventListener("fleetwatchphoneready", syncBridgeState);
+    window.addEventListener("fleetwatchandroidready", syncBridgeState);
     setTimeout(syncBridgeState, 400);
     setTimeout(syncBridgeState, 1500);
     var settingsBd = document.getElementById("settingsBackdrop");
@@ -88359,7 +88360,7 @@ dialog[open] > .orbis-flow__drawer {
         var inp = document.getElementById("fwServerUrlInput");
         if (inp) {
           try { inp.scrollIntoView({ behavior: "smooth", block: "center" }); inp.focus(); } catch (_) {}
-          toast("Edit Server URL in App & Connection below");
+          toast("Edit Server URL in App & Connection");
         } else {
           toast("Server URL is available in the Android app only");
         }
