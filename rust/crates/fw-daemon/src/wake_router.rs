@@ -661,7 +661,9 @@ fn mentioned(text: &str, alias: &str) -> bool {
         })
 }
 
-fn body_mentions(body: &str, alias: &str) -> bool {
+/// Exposed for the hot_paths benchmark.
+#[doc(hidden)]
+pub fn body_mentions(body: &str, alias: &str) -> bool {
     let mut fence = None;
     body.lines().any(|line| {
         let trimmed = line.trim_start();
