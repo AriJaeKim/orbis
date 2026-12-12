@@ -3591,31 +3591,38 @@ impl StdCliPromptRunner {
     }
 }
 
-fn read_bounded_pipe_with_activity<R: Read>(
-    mut reader: R,
-    limit: usize,
+// A capture limit must never close a live pipe. Even discarded bytes count as
+// activity, and a writer can panic on BrokenPipe if we return before EOF.
+fn drain_cli_pipe(
+    mut reader: impl Read,
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> Vec<u8> {
-    let mut out = Vec::new();
+    mut consume: impl FnMut(&[u8]),
+) {
     let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
-    let hard_cap = limit.saturating_add(1);
     loop {
-        let remaining = hard_cap.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
-        let to_read = remaining.min(chunk.len());
-        match reader.read(&mut chunk[..to_read]) {
+        match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
-                out.extend_from_slice(&chunk[..n]);
+                consume(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
+}
+
+fn read_bounded_pipe_with_activity(
+    reader: impl Read,
+    limit: usize,
+    started: Instant,
+    last_activity_ms: &std::sync::atomic::AtomicU64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(limit.min(MAX_CLI_STDERR_BYTES));
+    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        out.extend_from_slice(&bytes[..bytes.len().min(limit - out.len())]);
+    });
     out
 }
 
@@ -3648,70 +3655,93 @@ fn emit_stream_line_to_trace(
 
 type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
 
-/// Reads stdout up to `limit + 1` bytes, handing each complete line to `on_line` when set
-/// and updating `last_activity_ms` on every non-empty read chunk so the idle watchdog resets
-/// whenever the provider CLI is actively producing output.
-fn read_and_stream_stdout<R: Read>(
-    mut reader: R,
+// Keep the normal parser and overflow sentinel for short streams and plain
+// output. For verbose NDJSON, retain one complete reply frame independently
+// of the trace budget. Never parse the suffix of an oversized line.
+fn read_and_stream_stdout(
+    reader: impl Read,
     limit: usize,
+    stream_json: bool,
     mut on_line: Option<&mut LineSink<'_>>,
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
 ) -> Vec<u8> {
-    if on_line.is_none() {
-        return read_bounded_pipe_with_activity(reader, limit, started, last_activity_ms);
+    let hard_cap = limit.saturating_add(1);
+    if !stream_json {
+        return read_bounded_pipe_with_activity(reader, hard_cap, started, last_activity_ms);
     }
 
     let mut out = Vec::new();
-    let mut line_buf = Vec::new();
-    let mut line_overflowed = false;
-    let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
-    let hard_cap = limit.saturating_add(1);
-
-    loop {
-        let remaining = hard_cap.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
+    let mut line = Vec::new();
+    let mut overflowed = false;
+    let mut reply = Vec::new();
+    let mut trace_remaining = limit;
+    let mut finish_line = |line: &[u8], overflowed: bool| {
+        if overflowed {
+            reply.clear();
+            return;
         }
-        let to_read = remaining.min(chunk.len());
-        match reader.read(&mut chunk[..to_read]) {
-            Ok(0) => break,
-            Ok(n) => {
-                last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
-                let slice = &chunk[..n];
-                out.extend_from_slice(slice);
-                for &b in slice {
-                    if b == b'\n' {
-                        if !line_overflowed
-                            && !line_buf.is_empty()
-                            && let Some(f) = on_line.as_mut()
-                        {
-                            f(&line_buf);
-                        }
-                        line_buf.clear();
-                        line_overflowed = false;
-                    } else if !line_overflowed {
-                        if line_buf.len() < MAX_STREAM_LINE_BYTES {
-                            line_buf.push(b);
-                        } else {
-                            line_overflowed = true;
-                            line_buf.clear();
-                        }
-                    }
-                }
+        if line.is_empty() {
+            return;
+        }
+        // Bound the total queued trace data even when the child writes indefinitely.
+        if line.len() <= MAX_STREAM_LINE_BYTES
+            && line.len() <= trace_remaining
+            && let Some(send) = on_line.as_mut()
+        {
+            send(line);
+        }
+        trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
+        if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
+            let kind = obj
+                .get("type")
+                .or_else(|| obj.get("event"))
+                .and_then(Value::as_str);
+            if matches!(
+                kind,
+                Some(
+                    "result"
+                        | "done"
+                        | "complete"
+                        | "completed"
+                        | "error"
+                        | "turn.failed"
+                        | "assistant"
+                )
+            ) || (kind == Some("item.completed")
+                && obj
+                    .get("item")
+                    .and_then(|item| item.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("agent_message"))
+            {
+                reply.clear();
+                reply.extend_from_slice(line);
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
         }
+    };
+    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let content = part.strip_suffix(b"\n").unwrap_or(part);
+            if content.len() > limit - line.len() {
+                overflowed = true;
+            } else if !overflowed {
+                line.extend_from_slice(content);
+            }
+            if part.ends_with(b"\n") {
+                finish_line(&line, overflowed);
+                line.clear();
+                overflowed = false;
+            }
+        }
+    });
+    finish_line(&line, overflowed);
+    if out.len() > limit && !reply.is_empty() {
+        reply
+    } else {
+        out
     }
-
-    if !line_overflowed
-        && !line_buf.is_empty()
-        && let Some(f) = on_line.as_mut()
-    {
-        f(&line_buf);
-    }
-    out
 }
 
 enum StdoutMsg {
@@ -4159,7 +4189,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             };
             let on_line: Option<&mut LineSink<'_>> =
                 if streaming { Some(&mut send_line) } else { None };
-            let bytes = read_and_stream_stdout(stdout, max_out, on_line, started, &out_activity);
+            let bytes = read_and_stream_stdout(stdout, max_out, stream_json, on_line, started, &out_activity);
             let _ = out_tx.send(StdoutMsg::Done(bytes));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
@@ -14979,6 +15009,102 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let reply = runner.run_prompt(&req).unwrap().reply;
         assert_eq!(fs::canonicalize(reply.trim()).unwrap(), fs::canonicalize(&workspace).unwrap());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn noisy_cli_drains_stderr_and_returns_final_reply() {
+        const CHILD: &str = "FW_TEST_NOISY_CLI_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut stderr = io::stderr().lock();
+            for _ in 0..64 {
+                stderr.write_all(&[b'x'; 4096]).unwrap();
+            }
+            println!(r#"{{"type":"result","result":"final reply"}}"#);
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "noisy_cli_drains_stderr_and_returns_final_reply",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let activity = std::sync::atomic::AtomicU64::new(0);
+        let stderr = read_bounded_pipe_with_activity(
+            child.stderr.take().unwrap(),
+            MAX_CLI_STDERR_BYTES,
+            started,
+            &activity,
+        );
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", output.status);
+        assert_eq!(stderr, vec![b'x'; MAX_CLI_STDERR_BYTES]);
+        let reply = extract_cli_stream_reply(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(reply.unwrap(), "final reply");
+    }
+
+    #[test]
+    fn noisy_cli_stream_preserves_final_frames_and_plain_overflow() {
+        let limit = MAX_CLI_PROMPT_OUTPUT_BYTES;
+        let event = "{\"type\":\"init\"}\n";
+        let noise = event.repeat(limit / event.len() + 1);
+        let activity = std::sync::atomic::AtomicU64::new(0);
+        for frame in [
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"final reply"}}
+{"type":"turn.completed"}"#,
+            r#"{"type":"result","result":"final reply"}"#,
+        ] {
+            let input = format!("{noise}{frame}");
+            assert!(input.len() > limit);
+            let out = read_and_stream_stdout(
+                input.as_bytes(),
+                limit,
+                true,
+                None,
+                Instant::now(),
+                &activity,
+            );
+            assert!(out.len() <= limit);
+            assert_eq!(
+                extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
+                "final reply"
+            );
+        }
+        let failed = format!(r#"{noise}{{"type":"result","result":"stale"}}
+{{"type":"turn.failed","error":{{"message":"failed"}}}}"#);
+        let out = read_and_stream_stdout(
+            failed.as_bytes(),
+            limit,
+            true,
+            None,
+            Instant::now(),
+            &activity,
+        );
+        let err = extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("failed"));
+
+        let huge = "x".repeat(limit + 1);
+        let input = format!("{huge}\n{event}");
+        let mut traced = Vec::new();
+        let out = read_and_stream_stdout(
+            input.as_bytes(),
+            limit,
+            true,
+            Some(&mut |line| traced.extend_from_slice(line)),
+            Instant::now(),
+            &activity,
+        );
+        assert_eq!(out.len(), limit + 1);
+        assert_eq!(traced, event.trim().as_bytes());
+
+        let mut plain = noise.as_bytes();
+        let out = read_and_stream_stdout(&mut plain, limit, false, None, Instant::now(), &activity);
+        assert_eq!(out.len(), limit + 1);
+        assert!(plain.is_empty());
     }
 
     #[test]
