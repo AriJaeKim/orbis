@@ -21687,31 +21687,77 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (lowFam.includes("codex")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultra"];
     return ["Auto", "Low", "Medium", "High", "XHigh"];
   };
-  fetch("/api/models").then(r => r.ok ? r.json() : {}).then(data => {
-    if (Array.isArray(data.catalog) && data.catalog.length) {
-      window.FW_T3_MODEL_CATALOG = data.catalog.filter((m) => m && m.id && !String(m.id).toLowerCase().includes("carbon") && !String(m.label || "").toLowerCase().includes("carbon"));
+  function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}) {
+    const aliases = new Map(Object.entries({
+      claudeAgent: "Claude", claude: "Claude", codex: "Codex", antigravity: "Antigravity",
+      gemini: "Antigravity", Gemini: "Antigravity", bonsai: "Bonsai (Local)",
+      qwen4: "Local", ollama: "Ollama", codex_api: "Codex API Key"
+    }));
+    const rows = new Map();
+    const enabled = new Set();
+    const names = new Map();
+    for (const p of [...Object.values(registry.providers || {}), ...(custom.providers || [])]) {
+      if (p?.id && p.display_name && !aliases.has(p.id)) names.set(p.id, p.display_name);
     }
-    const rawProviders = data.providers || {};
-    discovered = {};
-    for (const [family, models] of Object.entries(rawProviders)) {
-      if (!models || typeof models !== "object") continue;
-      const filtered = {};
-      for (const [slug, effs] of Object.entries(models)) {
-        if (String(slug).toLowerCase().includes("carbon")) continue;
-        filtered[slug] = Array.isArray(effs) ? effs : [];
+    function add(key, model) {
+      if (typeof key !== "string" || !key || !model) return;
+      let family = aliases.get(key) || names.get(key) || key;
+      if (!aliases.has(key) && (BUILTIN_COMPOSER_PROVIDERS.includes(family)
+          || (instanceIds.has(family) && instanceIds.get(family) !== key))) family += " (" + key + ")";
+      const id = (typeof model === "string" ? model : model?.id || model?.slug)?.trim?.();
+      if (!family || !id || id === "Auto" || /gemini-4-carbon/i.test(id) || Object.hasOwn(Object.prototype, family)) return;
+      if (!aliases.has(key)) instanceIds.set(family, key);
+      if (!rows.has(family)) rows.set(family, new Map());
+      const models = rows.get(family);
+      if (models.has(id)) return;
+      const levels = model.supported_effort_levels || model.efforts;
+      const efforts = Array.isArray(levels) && levels.length ? levels : ["auto"];
+      models.set(id, { provider: family, provider_group: family, id,
+        label: model.label || model.name || id, efforts, default_effort: efforts[0] });
+    }
+    for (const m of data.catalog || []) add(m.provider, m);
+    if (Array.isArray(data.providers)) {
+      for (const p of data.providers) {
+        if (!p.available || !Array.isArray(p.models)) continue;
+        enabled.add(p.provider);
+        for (const model of p.models) add(p.provider, model);
       }
-      discovered[family] = filtered;
-      if (family === "Gemini" || family === "Antigravity") {
-        const ordered = Object.keys(filtered);
-        if (!ordered.includes("Auto")) ordered.push("Auto");
-        MODEL_CATALOG.Gemini = ordered.slice();
-        MODEL_CATALOG.Antigravity = ordered.slice();
-      } else if (family === "Bonsai (Local)") {
-        MODEL_CATALOG[family] = Object.keys(filtered).length ? Object.keys(filtered) : ["bonsai-2.5-27b"];
-      } else {
-        MODEL_CATALOG[family] = ["Auto", ...Object.keys(filtered)];
+    } else {
+      for (const [family, models] of Object.entries(data.providers || {})) {
+        for (const [id, efforts] of Object.entries(models || {})) add(family, {id, efforts});
       }
     }
+    for (const [key, p] of Object.entries(registry.providers || {})) {
+      if (!p?.enabled || !Array.isArray(p.models) || /^codex_api(?:_|$)/.test(p.id || key)) continue;
+      const provider = p.id || key;
+      enabled.add(provider);
+      for (const model of p.models) add(provider, model);
+    }
+    for (const p of custom.providers || []) {
+      if (!p?.id || p.enabled === false) continue;
+      enabled.add(p.id);
+      for (const model of p.ingested_models || []) add(p.id, model);
+      if (p.default_model) add(p.id, p.default_model);
+    }
+    for (const p of capabilities.profiles || []) {
+      if (enabled.has(p.provider)) add(p.provider, p.model);
+    }
+    const catalog = window.FW_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
+    for (const [family, models] of rows) {
+      catalog.push(...models.values());
+      discovered[family] = Object.fromEntries([...models].map(([id, m]) => [id, m.efforts]));
+      MODEL_CATALOG[family] = ["Auto", ...models.keys()];
+      if (family === "Antigravity") MODEL_CATALOG.Gemini = MODEL_CATALOG[family];
+    }
+    window.FW_T3_MODEL_CATALOG = catalog;
+    for (const profile of apiProfiles.values()) {
+      profile.models = [...new Set([...profile.models, ...MODEL_CATALOG.Codex, ...(rows.get("Codex API Key")?.keys() || [])])];
+    }
+  }
+  fetch("/api/models").then(r => r.ok ? r.json() : {}).catch(() => ({})).then(async data => {
+    const [registry, capabilities, custom] = await Promise.all(["/v1/providers", "/v1/providers/capabilities", "/v1/providers/custom"]
+      .map(path => fetch(path).then(r => r.ok ? r.json() : {}).catch(() => ({}))));
+    mergeModelCatalog(data, registry, capabilities, custom);
     syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, {skipSave:true});
     window.FW_AI_ROUTING?.notify?.();
     if (typeof window.__fwRefreshModelSheet === "function") window.__fwRefreshModelSheet();
@@ -21835,6 +21881,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } catch (e) { status.textContent = e.message; }
       finally { panel.inert = false; }
     }
+    // An authenticated dashboard may already have read access. Keep the manual
+    // bearer connection available when the daemon requires separate authorization.
+    fetch("/v1/harnesses", {cache: "no-store", redirect: "error"})
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (!harnessBearer && Array.isArray(data?.harnesses)) render(data.harnesses);
+      }).catch(() => {});
     $("harnessConnect").onclick = () => {
       harnessBearer = $("harnessBearer").value.trim();
       $("harnessBearer").value = "";
@@ -21860,12 +21913,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   const apiProfiles = new Map();
+  const instanceIds = new Map();
   window.fwCodexApiProfiles = apiProfiles;
   window.fwSetCodexApiProfiles = (profiles) => {
     apiProfiles.clear();
     for (const p of profiles) {
       if (p.enabled && p.auth_ready && p.installed) {
-        const models = [...new Set([...(p.models || []), ...MODEL_CATALOG.Codex])];
+        const models = [...new Set([...(p.models || []), ...MODEL_CATALOG.Codex, ...(MODEL_CATALOG["Codex API Key"] || [])])];
         apiProfiles.set(p.display_name, { id: p.id, models, defaultModel: p.models?.[0] });
       }
     }
@@ -21880,6 +21934,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     BUILTIN_COMPOSER_PROVIDERS.forEach((p) => {
       if (p !== "Codex API Key" && (!enabledMap || enabledMap[p] !== false)) list.push(p);
     });
+    for (const family of Object.keys(MODEL_CATALOG)) {
+      if (!["Gemini", "Codex API Key"].includes(family) && !list.includes(family) && enabledMap?.[family] !== false) list.push(family);
+    }
     list.push(...apiProfiles.keys(), ...(window.fwHarnessTargets?.keys() || []));
     if (typeof state !== "undefined" && state && Array.isArray(state.customProviders)) {
       state.customProviders.forEach((cp) => {
@@ -36067,6 +36124,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             if (window.fwHarnessTargets?.has(rawProv)) return rawProv;
             const api = apiProfiles.get(rawProv);
             if (api) return api.id;
+            if (instanceIds.has(rawProv)) return instanceIds.get(rawProv);
             const low = String(rawProv || "").toLowerCase();
             if (low.startsWith("codex api key") || low.startsWith("codex_api") || low === "codex_2") return low;
             if (low === "local" || low.includes("qwen4")) return "qwen4";

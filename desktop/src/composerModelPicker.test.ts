@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 // Run the shipping sheet, catalog and composer change listeners in an isolated document.
-function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage) {
+function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage, discovery?: object) {
   const frame = document.body.appendChild(document.createElement("iframe"));
   const doc = frame.contentDocument!;
   doc.body.innerHTML = between('<dialog id="fwModelSheet"', '<script id="fwModelSheetScript">') +
@@ -39,12 +39,14 @@ function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage) {
     between(scriptTag, "</script>").slice(scriptTag.length),
     'window.fwSetCodexApiProfiles([{ id: "codex_api", display_name: "Codex API Key", enabled: true,',
     ' installed: true, auth_ready: true, models: ["gpt-6.2-astra"] }]);',
+    discovery ? "mergeModelCatalog(...window.discovery);" : "",
+    discovery ? 'window.fwHarnessTargets.set("harness:demo", "demo-cli");' : "",
     "window.fwOpenModelSheet(); return state.composer;",
   ].join("\n");
   const win = frame.contentWindow! as Window & {
     fwSetCodexApiProfiles(profiles: object[]): void;
   };
-  Object.assign(win, { matchMedia: () => ({ matches: true }) });
+  Object.assign(win, { discovery, matchMedia: () => ({ matches: true }) });
   const state = new Function("document", "window", "$", "localStorage", script)(
     doc, win, (id: string) => doc.getElementById(id), storage);
   const find = (sel: string) => {
@@ -165,4 +167,39 @@ it("drops disconnected API rows and keeps pins bound to the profile ID", () => {
   expect(ui.find(api + star).getAttribute("aria-pressed")).toBe("false");
   ui.win.fwSetCodexApiProfiles([{ ...profile, id: "codex_api" }]);
   expect(ui.find("#fwMsFavorites " + api + star).getAttribute("aria-pressed")).toBe("true");
+});
+
+it("selects a new instance independently of another provider with the same slug", () => {
+  const ui = mount(localStorage, [
+    { providers: [
+      { provider: "extra_alpha", available: true, models: [{ id: "shared", label: "New label" }] },
+      { provider: "extra_beta", available: true, models: [{ id: "shared" }] },
+      { provider: "offline", available: false, models: [{ id: "shared" }] },
+    ] },
+    { providers: { local: { enabled: true, models: ["sample:7b"] } } },
+    { profiles: [{ provider: "extra_alpha", model: "cap-model" }] },
+    { providers: [{ id: "custom", display_name: "Custom", ingested_models: [{id: "imported"}] }] },
+  ]);
+  ui.find('[data-ms-model-id="demo-cli"]').click();
+  expect(ui.state).toMatchObject({provider: "harness:demo", model: "demo-cli"});
+  ui.find('[data-ms-model-id="sample:7b"]').click();
+  expect(ui.state.model).toBe("sample:7b");
+  ui.find('[data-ms-model-id="imported"]').click();
+  expect(ui.state).toMatchObject({provider: "Custom", model: "imported"});
+  ui.search("shared");
+  expect(new Set(ui.providers())).toEqual(new Set(["extra_alpha", "extra_beta"]));
+  ui.filter("extra_alpha");
+  ui.find('[data-ms-model-id="shared"]').click();
+  expect(ui.state).toMatchObject({provider: "extra_alpha", model: "shared"});
+  ui.search("cap-model");
+  expect(ui.providers()).toEqual(["extra_alpha"]);
+});
+
+it("projects runtime tags through the composer and Orbit selects", () => {
+  const ui = mount(localStorage, [{ providers: [
+    {provider: "ollama", available: true, models: [{id: "sample:7b"}]},
+  ] }]);
+  ui.find('[data-ms-model-id="sample:7b"]').click();
+  expect(ui.state).toMatchObject({provider: "Ollama", model: "sample:7b"});
+  expect((ui.find("#orbitModel") as HTMLSelectElement).value).toBe("sample:7b");
 });
