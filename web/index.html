@@ -15374,6 +15374,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
           <div class="fw-chats-sb-filters" id="chatsFilterChips" role="group" aria-label="Filter threads">
             <button class="fw-chats-chip is-active" type="button" data-chat-filter="all">All</button>
+            <button class="fw-chats-chip" type="button" data-chat-filter="t3">T3</button>
             <button class="fw-chats-chip" type="button" data-chat-filter="running">Running</button>
             <button class="fw-chats-chip" type="button" data-chat-filter="completed">Completed</button>
             <button class="fw-chats-chip" type="button" data-chat-filter="scheduled">Scheduled</button>
@@ -15415,6 +15416,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="tag mono" id="chatsActiveSourceTag">Native</span>
             </div>
             <div class="fw-chats-header-right">
+              <button class="mini-btn" id="t3Handoff" type="button">Hand off to T3</button>
               <button class="mini-btn" id="chatsOpenInspectorBtn" type="button" title="Inspect all ephemeral threads &amp; subagents" hidden style="display:none !important;">Subagents</button>
               <button class="mini-btn" id="chatsClearBtn" type="button" title="Start fresh chat" hidden style="display:none !important;">New +</button>
             </div>
@@ -16550,6 +16552,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     <!-- ═══ TAB 4: MONITOR (Usage, Devices, Queues & Live Telemetry) ═══ -->
     <section class="tab-panel" id="tab-monitor" aria-label="Monitor">
+      <div class="simple-status-card">
+        <b>T3 Code</b> <span id="t3Bridge" role="status">Checking bridge...</span>
+        <button type="button" class="mini-btn" id="t3Refresh">Refresh</button>
+      </div>
       <!-- SIMPLE MONITOR -->
       <div class="simple-only simple-shell">
         <!-- (a) 1-sentence plain-English status -->
@@ -67454,7 +67460,161 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return out;
   }
 
+  const T3_ROOT = "/v1/integrations/t3";
+  const T3_THREADS = T3_ROOT + "/threads";
+  const T3_REFRESH_MS = 15000;
+  const t3Status = document.getElementById("t3Bridge");
+  let t3Page = [], t3Next = null, t3Loading = false, t3Error = "";
+  async function t3Request(path, body) {
+    const init = { credentials: "same-origin", cache: "no-store" };
+    if (body) Object.assign(init, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const response = await fetch(path, init);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error?.code || data.error || "T3 unavailable");
+    return data;
+  }
+  async function t3Monitor() {
+    try {
+      const data = await t3Request(T3_ROOT);
+      const bridge = data.bridge;
+      t3Status.textContent = [
+        bridge?.up ? "Online" : bridge ? "Offline" : "Unknown",
+        "Port " + (bridge?.port ?? "?"), (bridge?.latency_ms ?? "?") + " ms",
+        (data.t3_projects?.length ?? "?") + " projects", (data.t3_leases?.length ?? "?") + " leases",
+        (data.thread_count ?? "?") + " threads"
+      ].join(" | ");
+      return data;
+    } catch (_) { t3Status.textContent = "Status unavailable"; }
+  }
+  document.getElementById("t3Refresh").onclick = t3Monitor;
+  t3Monitor();
+
+  function t3Button(label, action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mini-btn";
+    button.textContent = label;
+    button.onclick = action;
+    return button;
+  }
+  const T3_RECENT_ROWS = 3;
+  function t3Row(thread) {
+    const row = t3Button("", () => t3Open(thread));
+    row.className = "fw-chats-thread-item";
+    row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
+      esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
+      esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
+      esc([thread.project, thread.status, thread.model, thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
+    return row;
+  }
+  function t3Recent() {
+    listEl.querySelectorAll("[data-t3-recent]").forEach(row => row.remove());
+    if (activeFilter !== "all" || searchInput.value || !t3Page.length) return;
+    const recent = t3Page.slice(0, T3_RECENT_ROWS).map(t3Row);
+    recent.forEach(row => { row.dataset.t3Recent = "true"; });
+    const main = listEl.querySelector("[data-chat-tid]");
+    if (main) main.after(...recent);
+    else listEl.prepend(...recent);
+  }
+  function t3Render() {
+    if (activeFilter !== "t3") return;
+    const query = searchInput.value.trim().toLowerCase();
+    const scroll = listEl.scrollTop;
+    listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load()));
+    if (t3Error) listEl.append(t3Error);
+    for (const thread of t3Page) {
+      if (query && ![thread.title, thread.project, thread.preview].join(" ").toLowerCase().includes(query)) continue;
+      listEl.append(t3Row(thread));
+    }
+    if (t3Next != null) listEl.append(t3Button("Load older T3 threads", () => t3Load(t3Next)));
+    else if (!t3Loading && !t3Error && !t3Page.length) listEl.append("No active T3 threads");
+    listEl.scrollTop = scroll;
+  }
+  async function t3Load(offset = 0) {
+    if (t3Loading) return;
+    t3Loading = true;
+    t3Error = "";
+    t3Render();
+    try {
+      const page = await t3Request(T3_THREADS + "?offset=" + offset);
+      t3Page = offset ? Array.from(new Map(t3Page.concat(page.threads).map(t => [t.id, t])).values()) : page.threads;
+      t3Next = page.next_offset;
+    } catch (e) {
+      t3Error = "T3 unavailable: " + e.message;
+      t3Page = [];
+      t3Next = null;
+    } finally { t3Loading = false; t3Render(); t3Recent(); }
+  }
+  async function t3Open(thread) {
+    const source = activeThreadId;
+    const dialog = document.createElement("dialog");
+    dialog.style.cssText = "width:min(44rem,92vw);background:var(--panel,#17202c);color:inherit;border:1px solid var(--line);border-radius:1rem";
+    const title = document.createElement("h3");
+    title.textContent = thread ? "T3 / " + (thread.title || thread.id) : "Hand off to T3 Code";
+    const log = document.createElement("div");
+    log.style.cssText = "max-height:50vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere";
+    const note = document.createElement("p");
+    note.role = "status";
+    const field = document.createElement(thread ? "textarea" : "select");
+    field.style.width = "100%";
+    field.setAttribute("aria-label", thread ? "Reply to T3" : "Target T3 project");
+    const close = t3Button("Close", () => dialog.close());
+    const path = thread ? T3_THREADS + "/" + encodeURIComponent(thread.id) : T3_THREADS;
+    const send = t3Button(thread ? "Send to T3" : "Start in T3", async () => {
+      if (!field.value.trim()) return;
+      send.disabled = field.disabled = true;
+      note.textContent = "Sending...";
+      try {
+        await t3Request(thread ? path + "/send" : path, thread ? { message: field.value } : { project_id: field.value, thread_id: source });
+        note.textContent = thread ? "Sent to T3" : "Handoff accepted by T3";
+        if (!thread) { t3Load(); return; }
+        field.value = "";
+      } catch (e) { note.textContent = "Delivery unconfirmed. Check T3 before retrying. " + e.message; }
+      send.disabled = field.disabled = false;
+      if (thread) refresh();
+    });
+    send.disabled = true;
+    dialog.append(close, title, log, note, field, send);
+    document.body.append(dialog);
+    dialog.showModal();
+    let busy = false;
+    async function refresh() {
+      if (busy || !dialog.open) return;
+      busy = true;
+      try {
+        const data = await t3Request(path);
+        const text = data.subagents.map(a => (a.title || a.id) + " / " + a.status)
+          .concat(data.messages.map(m => m.role + "\n" + m.content + (m.truncated ? " [truncated]" : ""))).join("\n\n");
+        const follow = log.scrollTop + log.clientHeight >= log.scrollHeight;
+        log.textContent = text || "No messages yet";
+        if (follow) log.scrollTop = log.scrollHeight;
+        if (!field.disabled) send.disabled = false;
+      } catch (_) { log.textContent = "T3 conversation unavailable"; send.disabled = true; }
+      finally { busy = false; }
+    }
+    const timer = thread && setInterval(refresh, T3_REFRESH_MS);
+    dialog.onclose = () => { clearInterval(timer); dialog.remove(); };
+    if (thread) return refresh();
+    if (!source || !allThreads.some(t => (t.thread_id || t.id) === source && !isMainConsoleThread(t))) {
+      note.textContent = "Open a saved Orbis chat first.";
+      return;
+    }
+    log.textContent = "Send the portable conversation history for " + (titleEl.textContent || source) + " to this T3 project.";
+    const status = await t3Monitor();
+    if (!status?.t3_projects?.length) { note.textContent = "No available T3 projects"; return; }
+    for (const project of status.t3_projects) field.add(new Option(project.title + " / " + project.root, project.id));
+    send.disabled = false;
+  }
+  document.getElementById("t3Handoff").onclick = () => t3Open(null);
+  setInterval(() => {
+    if (document.hidden) return;
+    if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
+    if (t3Status.offsetParent) t3Monitor();
+  }, T3_REFRESH_MS);
+  t3Load();
+
   function renderThreadList(items, isSearch) {
+    if (activeFilter === "t3") return;
     if (pendingThreadPress) return;
     renderedThreads.clear();
     const runningIds = collectRunningIdSet();
@@ -67597,6 +67757,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       );
     }).join("") + olderToggleHtml;
 
+    if (!isSearch) t3Recent();
     const toggleOlderBtn = listEl.querySelector("#fwToggleOlderThreadsBtn");
     if (toggleOlderBtn) {
       toggleOlderBtn.addEventListener("click", () => {
@@ -68856,6 +69017,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         clearTimeout(searchTimer);
         if (searchInput) searchInput.value = "";
         filterWrap.querySelectorAll("[data-chat-filter]").forEach((b) => b.classList.toggle("is-active", b === btn));
+        if (activeFilter === "t3") return t3Load();
         renderThreadList(allThreads, false);
         if (activeFilter === "scheduled") fetchSchedulesForChats(true);
         else if (activeFilter === "archived") fetchThreads(true);
@@ -68867,6 +69029,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   if (searchInput) {
     searchInput.addEventListener("input", () => {
       clearTimeout(searchTimer);
+      if (activeFilter === "t3") return t3Render();
       const q = searchInput.value.trim();
       if (!q) {
         renderThreadList(allThreads, false);

@@ -190,6 +190,17 @@ fn usage_snapshot(cache: &Value, now: DateTime<Utc>) -> Option<Value> {
     Some(json!({"readAt":read_at,"sessions":merged.sessions}))
 }
 
+pub(crate) fn bridge(live: Option<&LiveServices>) -> Option<crate::live_routes::LocalServiceStatus> {
+    match live.and_then(|s| s.service_prober.as_deref()) {
+        Some(prober) => prober.probe_services(),
+        None => LocalServiceProber::probe_ports(
+            &[("t3_code", crate::live_routes::DEFAULT_T3_CODE_PORT)],
+            Duration::from_millis(50),
+        ),
+    }
+    .remove("t3_code")
+}
+
 pub(crate) fn status(
     snapshot: &Value,
     config: &T3QuotaConfig,
@@ -198,14 +209,7 @@ pub(crate) fn status(
     worktrees: Option<&WorktreeService>,
     roots: Option<&WorkspaceRoots>,
 ) -> Value {
-    let service = match live.and_then(|s| s.service_prober.as_deref()) {
-        Some(prober) => prober.probe_services(),
-        None => LocalServiceProber::probe_ports(
-            &[("t3_code", crate::live_routes::DEFAULT_T3_CODE_PORT)],
-            Duration::from_millis(50),
-        ),
-    }
-    .remove("t3_code");
+    let service = bridge(live);
     let online = service.as_ref().is_some_and(|s| s.up);
     let projected = project_quota(snapshot, config, now, None);
     let fresh = projected["accounts"]
@@ -236,11 +240,13 @@ pub(crate) fn status(
             })
             .collect::<Vec<_>>()
     });
+    let inventory = online.then(|| crate::t3_chat::inventory(live)).flatten().unwrap_or_default();
     json!({
-        "bridge":service,
+        "bridge":service, "thread_count":inventory["thread_count"],
+        "projects":projects, "leases":GLOBAL_COORDINATOR.snapshot(),
         "quota":{"syncConfirmed":null,"freshness":if online && fresh {"fresh"} else {"unknown"},
                  "updatedAt":if online && fresh {snapshot.get("updated_at")} else {None}},
-        "usage":usage,"projects":projects,"leases":GLOBAL_COORDINATOR.snapshot()
+        "usage":usage, "t3_projects":inventory["projects"], "t3_leases":inventory["leases"]
     })
 }
 
