@@ -14291,6 +14291,27 @@
   max-height: calc(100dvh - 124px);
   background: var(--bg);
 }
+#chatContext {
+  display: none;
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--ink);
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  --meter-color: var(--accent, currentColor);
+  background: linear-gradient(var(--meter-color), var(--meter-color)) left bottom / var(--fill, 0%) 2px no-repeat;
+}
+html[data-mode="engineer"] #chatContext,
+html[data-mode="complex"] #chatContext { display: inline-block; }
+#chatContext[data-tone="warm"] { --meter-color: var(--warn, #d49024); }
+#chatContext[data-tone="alert"] { --meter-color: var(--bad, #dc505b); }
+@media (max-width: 760px) {
+  html:is([data-mode="engineer"], [data-mode="complex"]) .fw-chats-header-left { flex-wrap: wrap; }
+  #chatContext { font-size: 10px; padding: 3px 6px; }
+}
 .fw-chats-header {
   display: flex;
   align-items: center;
@@ -15408,12 +15429,56 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </aside>
 
         <div class="fw-chats-main">
+          <script id="chatContextScript">
+          window.chatContext = (() => {
+            const WARM = 70, ALERT = 85, FULL = 100, THOUSAND = 1000;
+            const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+            const compact = n => n < THOUSAND ? String(n) : Number((n / THOUSAND).toFixed(1)) + "k";
+            let prompt;
+            function render(record = {}, reset = false) {
+              const pill = document.getElementById("chatContext");
+              if (!pill) return;
+              const usage = record.turn_meter ?? record.last_token_usage ?? record.usage ?? record;
+              const used = count(usage.context_tokens_used ?? usage.context_tokens ?? record.context_tokens ?? usage.input_tokens);
+              const limit = count(usage.context_tokens_limit ?? usage.context_window ?? usage.max_context_tokens ??
+                record.context_window ?? record.max_context_tokens ?? record.model_context_window) || null;
+              if (!reset && used == null && limit == null) return;
+              const pct = used != null && limit ? used * FULL / limit : null;
+              const percent = pct == null ? "" : " · " + (pct > 0 && pct < 1 ? "<1" : Math.floor(pct)) + "%";
+              pill.textContent = used == null ? "Ctx —" : "Ctx " + compact(used) + " / " + (limit ? compact(limit) : "—") + percent;
+              pill.dataset.tone = pct >= ALERT ? "alert" : pct >= WARM ? "warm" : "normal";
+              pill.style.setProperty("--fill", pct == null ? "0%" : Math.min(FULL, pct) + "%");
+              const lines = ["Context Window", pill.textContent];
+              for (const [label, value] of [
+                ["Input tokens", usage.input_tokens ?? usage.session_input_tokens],
+                ["Cached read tokens", usage.cached_input_tokens ?? usage.cache_read_input_tokens ?? usage.cached_tokens ?? usage.session_cached_tokens],
+                ["Output tokens", usage.output_tokens ?? usage.session_output_tokens],
+                ["Model context limit", limit]
+              ]) {
+                if (count(value) != null) lines.push(label + ": " + value.toLocaleString("en-US"));
+              }
+              const detail = lines.join("\n");
+              pill.setAttribute("aria-label", detail);
+              pill.onclick = () => window.showToast?.(detail.replaceAll("\n", " · "));
+              pill.onfocus = pill.onclick;
+              pill.title = detail;
+            }
+            return {
+              select(thread = {}) { prompt = null; render(thread, true); },
+              begin(id) { prompt = id; render({}, true); },
+              update(id, record) { if (prompt && id === prompt) render(record); },
+              finish(id, data) { if (id === prompt) { render(data); prompt = null; } },
+              refresh(thread) { if (!prompt && thread) render(thread); }
+            };
+          })();
+          </script>
           <div class="fw-chats-header">
             <div class="fw-chats-header-left">
               <button class="mini-btn fw-chats-sb-toggle" id="chatsToggleSidebarBtn" type="button" aria-label="Open threads sidebar"><svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" style="margin-right:5px;vertical-align:-2px;"><path d="M3 4.5h12M3 9h12M3 13.5h12"/></svg><span>Threads</span></button>
               <span class="led ok" id="chatsHeaderLed"></span>
               <span class="fw-chats-active-title" id="chatsActiveTitle">New Chat</span>
               <span class="tag mono" id="chatsActiveSourceTag">Native</span>
+              <button type="button" class="mono" id="chatContext" aria-label="Context Window">Ctx —</button>
             </div>
             <div class="fw-chats-header-right">
               <button class="mini-btn" id="t3Handoff" type="button">Hand off to T3</button>
@@ -33523,6 +33588,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       function ingestTraceEvent(raw) {
         if (!raw || typeof raw !== "object") return;
+        window.chatContext.update(promptId, raw);
         const kind = String(raw.kind || raw.type || "status").toLowerCase();
         const status = String(raw.status || (kind === "error" ? "error" : (kind === "done" ? "ok" : "running"))).toLowerCase();
         const title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
@@ -33747,6 +33813,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const statusData = statusRes && statusRes.ok ? await statusRes.json().catch(() => null) : null;
           const liveDataSnap = liveRes && liveRes.ok ? await liveRes.json().catch(() => null) : null;
 
+          if (statusData && activeTid && activeTid === window.__fwActiveChatThreadId) window.chatContext.update(promptId, statusData);
           if (statusData) window.__fwLastOrchStatus = statusData;
           if (typeof window.__fwPollPendingSecrets === "function") {
             try { window.__fwPollPendingSecrets(); } catch (_) {}
@@ -35576,6 +35643,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return [];
         }
       })();
+      window.chatContext.begin(activePromptId);
       const promptBody = JSON.stringify({
           prompt_id: activePromptId,
           prompt,
@@ -35697,6 +35765,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
 
       if (sentAttachments.length) removeAttachments(sentAttachments);
+      if (!data.ad_hoc && !data.detached) window.chatContext.finish(activePromptId, data);
       if (data && data.ok && (data.ad_hoc || data.detached)) {
         const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
         $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
@@ -35756,6 +35825,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       showToast("Pending send · waiting for connection");
       return { ok: false, networkError: true, error: msg };
     } finally {
+      window.chatContext.finish(activePromptId, {});
       if (activePromptAbort === ac) activePromptAbort = null;
       if (sendBtn) {
         sendBtn.classList.remove("is-stop");
@@ -66849,6 +66919,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (deleting) {
         activeThreadId = null;
         if (window.__fwActiveChatThreadId === id) window.__fwActiveChatThreadId = null;
+        window.chatContext.select();
         if (titleEl) titleEl.textContent = MAIN_CONSOLE_TITLE;
         if (orchTitleEl) orchTitleEl.textContent = MAIN_CONSOLE_TITLE;
         streamEl.replaceChildren();
@@ -67102,6 +67173,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     activeThreadId = null;
     window.__fwActiveChatThreadId = null;
+    window.chatContext.select();
     if (titleEl) titleEl.textContent = "New Chat";
     if (orchTitleEl) orchTitleEl.textContent = MAIN_CONSOLE_TITLE;
     orchStream.innerHTML = "";
@@ -67115,6 +67187,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function resetToNewChat() {
     activeThreadId = null;
     window.__fwActiveChatThreadId = null;
+    window.chatContext.select();
     window.__fwSavedMainConsoleHtml = "";
     if (titleEl) titleEl.textContent = "New Chat";
     if (orchTitleEl) orchTitleEl.textContent = MAIN_CONSOLE_TITLE;
@@ -67804,6 +67877,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           const wasOnMainConsole = activeThreadId === MAIN_CONSOLE_ID || !activeThreadId;
           activeThreadId = "subs-console";
           window.__fwActiveChatThreadId = "subs-console";
+          window.chatContext.select();
           renderThreadList(allThreads, false);
           setDrawerOpen(false);
           if (titleEl) titleEl.textContent = "Subs";
@@ -67836,6 +67910,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       || collectScheduledItems().map((x) => x._scheduleObj).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId);
     activeThreadId = "schedule:" + schedId;
     window.__fwActiveChatThreadId = activeThreadId;
+    window.chatContext.select();
     renderThreadList(allThreads, false);
     setDrawerOpen(false);
     const sName = (sched && (sched.name || sched.title)) || schedId;
@@ -68161,6 +68236,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     window.__fwAllThreads = allThreads;
     activeThreadId = newId;
     window.__fwActiveChatThreadId = newId;
+    window.chatContext.select();
     window.__fwSavedMainConsoleHtml = "";
     if (titleEl) titleEl.textContent = autoTitle;
     if (orchTitleEl) orchTitleEl.textContent = autoTitle;
@@ -68513,6 +68589,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     activeThreadId = tid;
     window.__fwActiveChatThreadId = tid;
+    window.chatContext.select(allThreads.find(t => String(t.thread_id || t.id) === tid));
     renderThreadList(allThreads);
     if (typeof window.__fwRefreshSideChats === "function") {
       try { window.__fwRefreshSideChats(); } catch (_) {}
@@ -68591,6 +68668,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (activeThreadId !== tid) return;
       const thread = data.thread || data;
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
+      window.chatContext.refresh(thread);
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       const msgs = serverMsgs.length > 0 ? serverMsgs : cachedMsgs;
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
@@ -68962,6 +69040,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         allThreads = withMainConsole(localUnsynced.concat(serverThreads));
         window.__fwAllThreads = allThreads;
         window.__fwMessageBubblePoll?.(serverThreads);
+        window.chatContext.refresh(serverThreads.find(t => String(t.thread_id || t.id) === activeThreadId));
       }
       if (delData) {
         allDelegates = Array.isArray(delData.delegates)
