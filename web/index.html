@@ -17620,6 +17620,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="tag mono" id="fwCoachLessonsTag">Lessons (—)</span>
             </div>
             <p class="section-sub" id="fwCoachSummary" style="margin-top:0;">Checking Coach Loop status…</p>
+            <button type="button" class="btn" id="fwCoachRunTick">Run Tick Now</button>
+            <span role="status" class="section-sub" id="fwCoachTickResult"></span>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px;" id="fwCoachGatesRow">
               <span class="tag ok mono">eval_gate (#1263)</span>
               <span class="tag ok mono">secret_redactor (#1264)</span>
@@ -57416,14 +57418,20 @@ function subsCardPreview(item) {
   }
   // Dedicated Coach Loop sub-tab & lessons list in Fleet
   (function initFleetCoachLoopCard() {
+    const COACH_MS_PER_SECOND = 1000;
     const COACH_POLL_INITIAL_DELAY_MS = 700;
     const COACH_POLL_INTERVAL_MS = 15000;
     const COACH_TIMEOUT_MS = 10000;
     const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
     const tag = document.getElementById("fwCoachModeTag");
     const led = document.getElementById("fwCoachLed");
+    const run = document.getElementById("fwCoachRunTick");
+    const result = document.getElementById("fwCoachTickResult");
+    const summary = document.getElementById("fwCoachSummary");
     let hasCounts = false;
+    let generation = 0;
     function reconnecting() {
+      if (summary) summary.textContent = "Ticker status unavailable. Reconnecting…";
       if (led) led.className = "led amber";
       if (tag) {
         tag.className = "tag mono amber";
@@ -57436,13 +57444,39 @@ function subsCardPreview(item) {
       note.textContent = text;
       return note;
     }
-    async function pollCoach() {
+    if (run) run.addEventListener("click", async () => {
+      if (run.disabled) return;
+      run.disabled = true;
+      generation++;
+      result.textContent = "Checking lessons…";
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), COACH_TIMEOUT_MS);
       try {
-        const r = await fetch("/api/live", { cache: "no-store", signal: controller.signal });
-        if (!r.ok) return reconnecting();
-        const d = await r.json();
+        const r = await fetch("/api/coach/tick", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: "{}", signal: controller.signal, redirect: "error"
+        });
+        const tick = r.ok && await r.json();
+        result.textContent = tick && tick.outcome === "success" && isCount(tick.pending_l2_count)
+          ? "Refreshed · " + tick.pending_l2_count + " pending L2 approvals"
+          : "Refresh failed. Try again.";
+      } catch (_) {
+        result.textContent = "Couldn’t confirm refresh. Try again.";
+      } finally {
+        clearTimeout(timer);
+        run.disabled = false;
+        await pollCoach(true);
+      }
+    });
+    async function pollCoach(refresh = false) {
+      if (run && run.disabled) return;
+      const request = ++generation;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), COACH_TIMEOUT_MS);
+      try {
+        const r = await fetch(refresh ? "/api/live?refresh=1" : "/api/live", { cache: "no-store", signal: controller.signal });
+        const d = r.ok && await r.json();
+        if (request !== generation) return;
         const cl = d && d.coach_loop;
         if (!cl) return reconnecting();
         window.__fwLastCoachLoop = cl;
@@ -57451,9 +57485,13 @@ function subsCardPreview(item) {
           return reconnecting();
         }
         hasCounts = true;
-        if (led) led.className = cl.enabled ? "led ok" : "led amber";
+        const active = cl.enabled && cl.closed_loop && cl.tick_state === "active" && cl.last_outcome === "success";
+        const state = cl.last_outcome === "off" ? "TICKER OFF"
+          : cl.tick_state === "stale" ? "STALE"
+          : cl.tick_state === "manual" ? "MANUAL REFRESH"
+          : active ? "CLOSED-LOOP · ON" : "IDLE";
+        if (led) led.className = active ? "led ok" : "led amber";
         const ltag = document.getElementById("fwCoachLessonsTag");
-        const sum = document.getElementById("fwCoachSummary");
         const pendHdr = document.getElementById("fwCoachPendingHdr");
         const pendList = document.getElementById("fwCoachPendingList");
         const lesHdr = document.getElementById("fwCoachLessonsHdr");
@@ -57463,15 +57501,15 @@ function subsCardPreview(item) {
         const { pending_l2_count: pendCount, active_count: l3Count, approved_count: l2Count } = cl;
         const liveCount = l3Count + l2Count;
         const liveText = l2Count > 0 ? (liveCount + " live (" + l3Count + " L3 + " + l2Count + " L2)") : String(liveCount);
-        const outcomeText = typeof cl.last_outcome === "string"
-          ? cl.last_outcome
-          : (cl.last_outcome && typeof cl.last_outcome === "object" && cl.last_outcome.summary ? String(cl.last_outcome.summary) : "ready");
+        const outcomeText = typeof cl.last_outcome === "string" ? cl.last_outcome : "unknown";
         if (tag) {
-          tag.textContent = cl.enabled ? (cl.closed_loop ? "CLOSED-LOOP · ON" : ("ON · " + (cl.mode || "active"))) : "OFF";
-          tag.className = "tag mono " + (cl.enabled ? "ok" : "amber");
+          tag.textContent = state;
+          tag.className = "tag mono " + (active ? "ok" : "amber");
         }
-        if (ltag) ltag.textContent = cl.lessons_enabled ? (l2Count > 0 ? liveText : ("Lessons Active (" + liveCount + ")")) : "Lessons Off";
-        if (sum) sum.textContent = "Closed-loop tick & refresh " + (cl.closed_loop ? "ACTIVE" : "STANDBY") + " · Local BGE-small lessons " + (cl.lessons_enabled ? "ON" : "OFF") + " · Last tick: " + outcomeText;
+        if (ltag) ltag.textContent = cl.lessons_enabled ? ("Lessons · " + liveText) : "Lessons Off";
+        if (summary) summary.textContent = (active ? "Automatic tick & refresh active" : "Automatic tick & refresh unconfirmed")
+          + " · Last tick: " + outcomeText
+          + (cl.last_success_at > 0 ? " · Last success: " + new Date(cl.last_success_at * COACH_MS_PER_SECOND).toLocaleString() : "");
         if (pendHdr) pendHdr.textContent = "Pending L2 Approvals (" + pendCount + ")";
         if (pendList) {
           pendList.replaceChildren();
@@ -57575,7 +57613,7 @@ function subsCardPreview(item) {
           }
         }
       } catch (_) {
-        reconnecting();
+        if (request === generation) reconnecting();
       } finally {
         clearTimeout(timer);
       }

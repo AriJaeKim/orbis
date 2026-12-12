@@ -576,68 +576,6 @@ impl RagSqliteProbeRunner for PythonSqliteRagProber {
     }
 }
 
-pub(crate) fn run_python_sqlite_ro(
-    script: &str,
-    args: &[&OsStr],
-    timeout: Duration,
-    max_bytes: usize,
-    max_depth: usize,
-) -> Option<Value> {
-    let exe = if cfg!(windows) { "python" } else { "python3" };
-    let mut cmd = Command::new(exe);
-    cmd.args(["-I", "-X", "utf8", "-c", script])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut stdout)
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    };
-    let buf = reader.join().ok()?;
-    if !status.success() || buf.len() > max_bytes {
-        return None;
-    }
-    parse_strict(
-        &buf,
-        Limits {
-            max_bytes,
-            max_depth,
-        },
-    )
-    .ok()
-}
-
 fn validate_sqlite_sidecars_no_reparse(db_path: &Path) -> bool {
     for suffix in ["-wal", "-shm"] {
         let mut sidecar_os = db_path.as_os_str().to_os_string();
@@ -3607,7 +3545,81 @@ fn project_coach_lesson_live(view: &CoachLessonView) -> Value {
     })
 }
 
+// Three missed five-minute Coach intervals mean we no longer have evidence of activity.
+const COACH_TICK_STALE_SECS: f64 = 900.0;
+const COACH_TICK_VERSION: u8 = 1;
+const COACH_TICK_JSON_DEPTH: usize = 16;
+
+fn read_coach_tick(dir: &Path) -> Value {
+    read_bounded_json_object(
+        &dir.join("coach_tick.json"),
+        MAX_COACH_TICK_FILE_BYTES,
+        COACH_TICK_JSON_DEPTH,
+    )
+    .unwrap_or_default()
+}
+
+pub(crate) fn run_coach_tick(
+    daemon_dir: Option<&Path>,
+    fw_dir: Option<&Path>,
+    now: DateTime<Utc>,
+) -> Response {
+    let (Some(dir), Some(fw)) = (daemon_dir, fw_dir) else {
+        return error(503, "coach_unavailable");
+    };
+    if verify_dir_no_reparse(dir).is_err() {
+        return error(503, "coach_unavailable");
+    }
+    let _guard = match crate::storage::lock(&dir.join(".coach-tick.lock")) {
+        Ok(Some(file)) => file,
+        Ok(None) => return error(409, "coach_busy"),
+        Err(_) => return error(503, "coach_unavailable"),
+    };
+    let attempt = now.timestamp();
+    let previous = read_coach_tick(dir)["last_success_at"]
+        .as_f64()
+        .filter(|t| *t > 0.0 && *t <= attempt as f64);
+    let snapshot = read_coach_lessons_sqlite(fw);
+    let pending = snapshot.and_then(|s| s.pending_l2_count);
+    let ok = pending.is_some();
+    let tick = json!({
+        "version": COACH_TICK_VERSION,
+        "source": "manual",
+        "attempt_at": attempt,
+        "last_success_at": if ok { Some(attempt as f64) } else { previous },
+        "outcome": if ok { "success" } else { "error" },
+        "pending_l2_count": pending,
+    });
+    let path = dir.join("coach_tick.json");
+    if crate::storage::atomic(&path, tick.to_string().as_bytes(), None).is_err() {
+        return error(503, "coach_tick_write_failed");
+    }
+    json_response(if ok { 200 } else { 503 }, &tick)
+}
+
+fn coach_tick_state(tick: &Value, now: DateTime<Utc>, configured: bool) -> &'static str {
+    if tick["outcome"] == "off" {
+        return "off";
+    }
+    let fresh = |timestamp: &Value| {
+        timestamp.as_f64().is_some_and(|t| {
+            t > 0.0 && (0.0..COACH_TICK_STALE_SECS).contains(&(now.timestamp() as f64 - t))
+        })
+    };
+    if tick["outcome"] != "success" {
+        return "idle";
+    }
+    if !fresh(&tick["attempt_at"]) || !fresh(&tick["last_success_at"]) {
+        return "stale";
+    }
+    if tick["source"] == "manual" {
+        return "manual";
+    }
+    if configured { "active" } else { "idle" }
+}
+
 fn build_coach_loop_projection(
+    now: DateTime<Utc>,
     daemon_dir: Option<&Path>,
     skill_dir: Option<&Path>,
     fw_dir: Option<&Path>,
@@ -3626,11 +3638,8 @@ fn build_coach_loop_projection(
 
     if let Some(sdir) = effective_skill_dir.as_deref()
         && verify_dir_no_reparse(sdir).is_ok()
-        && let Some(cfg) = read_bounded_json_object(
-            &sdir.join("config.json"),
-            MAX_COACH_CONFIG_FILE_BYTES,
-            16,
-        )
+        && let Some(cfg) =
+            read_bounded_json_object(&sdir.join("config.json"), MAX_COACH_CONFIG_FILE_BYTES, 16)
         && let Some(wr) = cfg.get("workflow_rules").and_then(Value::as_object)
     {
         if let Some(coach) = wr.get("coach").and_then(Value::as_object) {
@@ -3659,22 +3668,15 @@ fn build_coach_loop_projection(
             .unwrap_or(false);
     }
 
-    let mut last_outcome = "unknown".to_owned();
-    if let Some(ddir) = daemon_dir
-        && verify_dir_no_reparse(ddir).is_ok()
-        && let Some(tick) = read_bounded_json_object(
-            &ddir.join("coach_tick.json"),
-            MAX_COACH_TICK_FILE_BYTES,
-            16,
-        )
-        && let Some(outcome) = tick
-            .get("outcome")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        last_outcome = truncate_chars(&redact_string(outcome), 64);
-    }
+    let tick = daemon_dir
+        .filter(|dir| verify_dir_no_reparse(dir).is_ok())
+        .map(read_coach_tick)
+        .unwrap_or_default();
+    let last_outcome = truncate_chars(
+        &redact_string(tick["outcome"].as_str().unwrap_or("unknown")),
+        64,
+    );
+    let tick_state = coach_tick_state(&tick, now, mode != "off" && tick_enabled && refresh_enabled);
 
     let lessons_snap = if let Some(path) = explicit_lessons_path {
         load_snapshot_from_path(path, None).unwrap_or_else(|_| CoachLessonsSnapshot::unavailable())
@@ -3708,7 +3710,9 @@ fn build_coach_loop_projection(
     json!({
         "enabled": enabled,
         "mode": mode,
-        "closed_loop": enabled && tick_enabled && refresh_enabled,
+        "closed_loop": tick_state == "active",
+        "tick_state": tick_state,
+        "last_success_at": tick["last_success_at"].as_f64(),
         "lessons_enabled": lessons_enabled,
         "tick_enabled": tick_enabled,
         "refresh_enabled": refresh_enabled,
@@ -4434,6 +4438,7 @@ pub(crate) fn respond_live(
     };
     let backlog = read_backlog_summary(effective_skill_dir);
     let coach_loop = build_coach_loop_projection(
+        now,
         effective_daemon_dir,
         effective_skill_dir,
         effective_fw_dir,
@@ -6000,7 +6005,7 @@ mod tests {
             assert_eq!(body["team_gate"]["pools"][0]["state"], "open");
 
             assert_eq!(body["coach_loop"]["enabled"], true);
-            assert_eq!(body["coach_loop"]["closed_loop"], true);
+            assert_eq!(body["coach_loop"]["closed_loop"], false);
             assert_eq!(body["coach_loop"]["last_outcome"], "ready");
             assert_eq!(body["coach_loop"]["lessons_available"], true);
             assert_eq!(body["coach_loop"]["active_count"], 1);
@@ -7091,6 +7096,81 @@ finally:
             return false;
         };
         out.status.success()
+    }
+
+    #[test]
+    fn coach_activity_requires_recent_success_and_configuration() {
+        let now = Utc::now();
+        let ts = now.timestamp();
+        let mut tick = json!({"outcome":"success","attempt_at":ts,"last_success_at":ts});
+        assert_eq!(coach_tick_state(&tick, now, true), "active");
+        assert_eq!(coach_tick_state(&tick, now, false), "idle");
+        tick["attempt_at"] = json!(ts as f64 - COACH_TICK_STALE_SECS);
+        assert_eq!(coach_tick_state(&tick, now, true), "stale");
+        tick["attempt_at"] = json!(ts);
+        tick["last_success_at"] = Value::Null;
+        assert_eq!(coach_tick_state(&tick, now, true), "stale");
+        tick["outcome"] = json!("off");
+        assert_eq!(coach_tick_state(&tick, now, true), "off");
+    }
+
+    #[test]
+    fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
+        let root = crate::storage::tests::temp_root("coach-tick");
+        let db_path = root.join("lessons.sqlite3");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
+            INSERT INTO events VALUES
+            (1,'L000001',1,'proposed','N','{"category":"build","claim":"Review changes"}',1.0),
+            (2,'L000001',2,'verified','TC','{}',2.0),
+            (3,'L000001',3,'l2_pending','coach','{}',3.0);"#).unwrap();
+        let services = LiveServices::new()
+            .with_fw_dir(&root)
+            .with_daemon_dir(&root);
+        let token = BearerToken::new(TOKEN).unwrap();
+        let now = Utc::now();
+        let send = |req: Vec<u8>| {
+            crate::http::route_with_toggles_and_live(
+                &req,
+                &Snapshot {
+                    status: &json!({}),
+                    providers: &json!({}),
+                },
+                None,
+                Some(&services),
+                Some(&token),
+                now,
+            )
+        };
+        let path = "/api/coach/tick";
+        let file = root.join("coach_tick.json");
+        assert_eq!(send(http_post(path, b"{}", "")).status, 401);
+        assert_eq!(send(http_get(path, &auth_hdr())).status, 405);
+        assert_eq!(
+            send(http_post(path, br#"{"approve":true}"#, &auth_hdr())).status,
+            400
+        );
+        assert!(!file.exists());
+        assert_eq!(send(http_post(path, b"{}", &auth_hdr())).status, 200);
+        let tick = read_coach_tick(&root);
+        assert_eq!(tick["pending_l2_count"], 1);
+        assert_eq!(tick["attempt_at"], now.timestamp());
+        assert_eq!(coach_tick_state(&tick, now, true), "manual");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        db.execute_batch("ALTER TABLE events RENAME TO unavailable")
+            .unwrap();
+        assert_eq!(
+            send(http_post("/v1/coach/tick", b"{}", &auth_hdr())).status,
+            503
+        );
+        let failed = read_coach_tick(&root);
+        assert_eq!(failed["outcome"], "error");
+        assert!(failed["pending_l2_count"].is_null());
+        assert_eq!(failed["last_success_at"], tick["last_success_at"]);
     }
 
     #[test]

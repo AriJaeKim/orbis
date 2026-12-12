@@ -874,6 +874,7 @@ enum Resource<'a> {
     CoachLessons,
     CoachLessonsPropose,
     CoachLessonsVerify,
+    CoachTick,
     License,
     LicenseImport,
     Toggles,
@@ -1162,6 +1163,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         COACH_LESSONS_PATH => Some(Resource::CoachLessons),
         COACH_LESSONS_PROPOSE_PATH => Some(Resource::CoachLessonsPropose),
+        "/v1/coach/tick" | "/api/coach/tick" => Some(Resource::CoachTick),
         COACH_LESSONS_VERIFY_PATH => Some(Resource::CoachLessonsVerify),
         "/v1/license" => Some(Resource::License),
         LICENSE_IMPORT_PATH => Some(Resource::LicenseImport),
@@ -1520,6 +1522,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
         | Resource::CoachLessonsPropose
+        | Resource::CoachTick
         | Resource::CoachLessonsVerify
         | Resource::SecretsRequest
         | Resource::SecretsSubmit(_)
@@ -1685,6 +1688,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
         | Resource::CoachLessonsPropose
+        | Resource::CoachTick
         | Resource::CoachLessonsVerify
         | Resource::SecretsRequest
         | Resource::SecretsSubmit(_)
@@ -1738,7 +1742,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
         Resource::Schedules | Resource::Schedule(_) => MAX_SCHEDULE_WRITE_BODY_BYTES,
-        Resource::ScheduleRun(_) => MAX_SCHEDULE_RUN_BODY_BYTES,
+        Resource::ScheduleRun(_) | Resource::CoachTick => MAX_SCHEDULE_RUN_BODY_BYTES,
         Resource::HookTimers | Resource::HookTimer(_) => MAX_HOOK_TIMER_WRITE_BODY_BYTES,
         Resource::HookTimerRun(_) => MAX_HOOK_TIMER_RUN_BODY_BYTES,
         Resource::LicenseImport => MAX_LICENSE_BYTES,
@@ -2320,6 +2324,7 @@ fn representation(
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::CoachLessonsPropose
+        | Resource::CoachTick
         | Resource::CoachLessonsVerify
         | Resource::ModelCatalog
         | Resource::License
@@ -2847,6 +2852,7 @@ fn preflight_head<'a>(
                 | Resource::StandaloneCutover
                 | Resource::CoachLessons
                 | Resource::CoachLessonsPropose
+                | Resource::CoachTick
                 | Resource::CoachLessonsVerify
                 | Resource::DispatchLedger
                 | Resource::LicenseImport
@@ -5863,6 +5869,19 @@ fn respond_preflighted(
         }
         Resource::McpServer(name) => return crate::mcp_manager::respond(head, Some(name)),
         _ => {}
+    }
+    if res == Resource::CoachTick {
+        if head.query.is_some() {
+            return error(400, "invalid_request");
+        }
+        if let Err(resp) = require_empty_run_body(head.body) {
+            return resp;
+        }
+        return crate::live_routes::run_coach_tick(
+            rw.map(|r| r.daemon_dir.as_path()).or_else(|| live_services?.daemon_dir.as_deref()),
+            live_services.and_then(|s| s.fw_dir.as_deref()),
+            now,
+        );
     }
     if res == Resource::CoachLessons {
         return crate::coach_lessons::respond(
