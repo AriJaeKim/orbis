@@ -93,10 +93,12 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
+      - name: Install pinned cargo-auditable
+        run: cargo install cargo-auditable --version '=0.7.8' --locked
       - name: Build Rust release binaries (fw-daemon, fw-cli, fw-hooks, fw-mcp)
         run: |
           set -euo pipefail
-          cargo build --manifest-path rust/Cargo.toml --release --locked -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
+          node tools/release-cargo.cjs build --manifest-path rust/Cargo.toml --release --locked -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
       - name: Package Rust release archive and SHA256
         # Crate binary targets: fw-daemon -> fw-daemon, fw-cli -> fleet-watch, fw-hooks -> fw-hook-shim, fw-mcp -> fw-mcp.
         run: |
@@ -121,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
-          npm run tauri -- build --bundles deb,appimage
+          npm run tauri -- build --bundles deb,appimage --runner "$GITHUB_WORKSPACE/tools/release-cargo.cjs" -- --locked
       - name: Stage Linux desktop bundles and SHA256
         run: |
           set -euo pipefail
@@ -195,10 +197,12 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
+      - name: Install pinned cargo-auditable
+        run: cargo install cargo-auditable --version '=0.7.8' --locked
       - name: Build Rust release binaries (fw-daemon.exe, fw-cli, fw-hooks, fw-mcp)
         run: |
           set -euo pipefail
-          cargo build --manifest-path rust/Cargo.toml --release --locked -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
+          node tools/release-cargo.cjs build --manifest-path rust/Cargo.toml --release --locked -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
       - name: Package Rust release zip and SHA256
         # Crate binary targets: fw-daemon -> fw-daemon.exe, fw-cli -> fleet-watch.exe, fw-hooks -> fw-hook-shim.exe, fw-mcp -> fw-mcp.exe.
         run: |
@@ -224,7 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
-          npm run tauri -- build --bundles msi,nsis
+          npm run tauri -- build --bundles msi,nsis --runner "$GITHUB_WORKSPACE/tools/release-cargo.cmd" -- --locked
       - name: Stage Windows desktop bundles and SHA256
         run: |
           set -euo pipefail
@@ -300,13 +304,15 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
+      - name: Install pinned cargo-auditable
+        run: cargo install cargo-auditable --version '=0.7.8' --locked
       - name: Build and checksum native archives for Apple Silicon and Intel
         run: |
           set -euo pipefail
           mkdir -p release-out
           for ARCH in arm64 x86_64; do
             TARGET="${ARCH/arm64/aarch64}-apple-darwin"
-            cargo build --manifest-path rust/Cargo.toml --release --locked --target "$TARGET" \
+            node tools/release-cargo.cjs build --manifest-path rust/Cargo.toml --release --locked --target "$TARGET" \
               -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
             BUNDLE_NAME="fleet-watch-${RELEASE_TAG}-macos-${ARCH}"
             STAGE_DIR="staging/${BUNDLE_NAME}"
@@ -325,7 +331,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
-          npm run tauri -- build --bundles dmg --target aarch64-apple-darwin
+          npm run tauri -- build --bundles dmg --target aarch64-apple-darwin --runner "$GITHUB_WORKSPACE/tools/release-cargo.cjs" -- --locked
       - name: Stage macOS desktop bundle and SHA256
         run: |
           set -euo pipefail
