@@ -966,6 +966,7 @@ enum Resource<'a> {
     ProvidersScript,
     RagContents,
     RagProbe,
+    RagQuery,
     RagThreadsSearch,
     RagEngine,
     RagCollections,
@@ -1080,6 +1081,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         crate::thread_rag::RAG_THREADS_SEARCH_PATH
         | crate::thread_rag::LEGACY_RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
+        "/v1/rag/query" => Some(Resource::RagQuery),
         "/v1/rag/sync" | "/api/rag/sync" => Some(Resource::RagSync),
         "/v1/rag/rebuild" | "/api/rag/rebuild" => Some(Resource::RagRebuild),
         "/v1/rag/collections" | "/api/rag/collections" => Some(Resource::RagCollections),
@@ -1485,8 +1487,12 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
         Resource::FilePolicy => "GET, POST",
         Resource::FileSession => "GET",
-        Resource::FileCheck | Resource::CodexApiSettings | Resource::ProviderPacingMode => "POST",
-        Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
+        Resource::FileCheck
+        | Resource::CodexApiSettings
+        | Resource::ProviderPacingMode
+        | Resource::RagQuery => "POST",
+        Resource::RagPolicy => "GET, HEAD, PUT, POST",
+        Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
         }
         Resource::ThreadMessages(_)
@@ -1650,10 +1656,14 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::DispatchLedger => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
         Resource::FilePolicy => matches!(method, "GET" | "POST"),
         Resource::FileSession => method == "GET",
-        Resource::FileCheck | Resource::CodexApiSettings | Resource::ProviderPacingMode => {
+        Resource::FileCheck
+        | Resource::CodexApiSettings
+        | Resource::ProviderPacingMode
+        | Resource::RagQuery => {
             method == "POST"
         }
-        Resource::ContextPolicy | Resource::AutoPolicy | Resource::RagPolicy | Resource::Grants => {
+        Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
+        Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
             matches!(method, "GET" | "HEAD" | "PUT")
         }
         Resource::ThreadMessages(_)
@@ -1808,7 +1818,8 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::RagCollections => crate::rag_collections::MAX_BODY_BYTES,
         Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
         Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
-        Resource::RagPolicy => MAX_RAG_POLICY_BODY_BYTES,
+        Resource::RagPolicy => crate::rag_admin::MAX_SOURCE_BODY_BYTES.max(MAX_RAG_POLICY_BODY_BYTES),
+        Resource::RagQuery => crate::rag_admin::MAX_QUERY_BODY_BYTES,
         Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
@@ -2415,6 +2426,7 @@ fn representation(
         | Resource::ProvidersScript
         | Resource::RagContents
         | Resource::RagProbe
+        | Resource::RagQuery
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagCollections
@@ -2891,6 +2903,7 @@ fn preflight_head<'a>(
                 | Resource::ProvidersScript
                 | Resource::RagContents
                 | Resource::RagProbe
+                | Resource::RagQuery
                 | Resource::RagThreadsSearch
                 | Resource::RagEngine
                 | Resource::RagCollections
@@ -6258,7 +6271,18 @@ fn respond_preflighted(
         return respond_rag_engine(head, modular_choices, now);
     }
     if res == Resource::RagPolicy {
-        return respond_rag_policy(head, rag_policy, now);
+        return if head.method == "POST" {
+            crate::rag_admin::respond_source_update(head, rag_policy, now.timestamp_millis())
+        } else {
+            respond_rag_policy(head, rag_policy, now)
+        };
+    }
+    if res == Resource::RagQuery {
+        return crate::rag_admin::respond_query(
+            head,
+            live_services,
+            rag_policy.map(RagPolicyStore::state_dir),
+        );
     }
     if res == Resource::LoopsCatalog {
         return respond_loops_catalog(head, modular_choices);
@@ -7041,7 +7065,7 @@ impl LoopbackServer {
         self.modular_choices = Some(store);
         self
     }
-    /// Attach a [`RagPolicyStore`] backing `GET`/`HEAD`/`PUT /v1/rag/policy`.
+    /// Attach a [`RagPolicyStore`] backing `GET`/`HEAD`/`PUT`/`POST /v1/rag/policy`.
     pub fn with_rag_policy(mut self, store: RagPolicyStore) -> Self {
         self.rag_policy = Some(store);
         self
@@ -9729,6 +9753,168 @@ mod tests {
         }
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
+    }
+
+    #[test]
+    fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
+        use crate::live_routes::{LiveServices, LocalRagBackend};
+        let dir = crate::storage::tests::temp_root("rag-query-route");
+        let path = dir.join("symbols.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO repos VALUES ('demo', '/workspace/demo'), ('other', '/workspace/other');
+             INSERT INTO symbols (id, repo, file, name, qualname, kind, start_line, end_line,
+                                  signature, doc_summary, is_private, is_test, sha, name_words)
+             VALUES (1, 'demo', 'src/demo.rs', 'route_example', 'route_example', 'function',
+                     1, 2, 'fn route_example()', 'Indexed playground excerpt', 0, 0, '', 'route example'),
+                    (2, 'other', 'src/other.rs', 'route_example', 'route_example', 'function',
+                     1, 2, 'fn route_example()', 'Other project excerpt', 0, 0, '', 'route example');
+             INSERT INTO symbols_fts(rowid, name, signature, doc_summary, path)
+                 SELECT id, name, signature, doc_summary, file FROM symbols;",
+        ).unwrap();
+        let secret_marker = "synthetic-secret-value";
+        let long_excerpt = format!("password={secret_marker} {}", "x".repeat(1_024));
+        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 2", [&long_excerpt]).unwrap();
+        let clean_excerpt = format!("Indexed playground excerpt {}", "x".repeat(1_024));
+        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 1", [&clean_excerpt]).unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let live = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(&path)));
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: &[u8], token: Option<&BearerToken>| route_full(
+            raw,
+            &Snapshot { status: &status(), providers: &providers() },
+            RouteServices { live_services: Some(&live), ..Default::default() },
+            token, &T3QuotaConfig::default(), at(NOW),
+        );
+        let url = "/v1/rag/query";
+        let query = br#"{"query":"route_example","project_id":"demo","limit":1}"#;
+        assert_eq!(send(&post(url, "", query), Some(&bearer())).status, 401);
+        assert_eq!(send(&post(url, &hdr, query), None).status, 401);
+        assert_eq!(send(&get(url, &hdr), Some(&bearer())).status, 405);
+        let response = send(&post(url, &hdr, query), Some(&bearer()));
+        assert_eq!(response.status, 200, "{:?}", body(&response));
+        let report = body(&response);
+        assert_eq!(report["engine"], "sqlite");
+        assert_eq!(report["hit_count"], 1);
+        assert_eq!(report["hits"][0]["source"], "demo");
+        assert_eq!(report["hits"][0]["path"], "src/demo.rs");
+        assert_eq!(report["hits"][0]["symbol"], "route_example");
+        assert_eq!(report["hits"][0]["kind"], "function");
+        let snippet = report["hits"][0]["snippet"].as_str().unwrap();
+        assert!(snippet.starts_with("Indexed playground excerpt "));
+        assert_eq!(snippet.chars().count(), 512);
+        let all = send(
+            &post(url, &hdr, br#"{"query":"route_example"}"#),
+            Some(&bearer()),
+        );
+        let all = body(&all);
+        assert_eq!(all["hit_count"], 2);
+        let excerpt = all["hits"].as_array().unwrap().iter()
+            .find(|hit| hit["source"] == "other").unwrap()["snippet"].as_str().unwrap();
+        assert!(!excerpt.contains(secret_marker));
+        assert!(excerpt.contains("<redacted>"));
+        assert!(report["hits"][0]["score"].is_number());
+        assert!(report["total_ms"].is_number());
+        let empty = send(
+            &post(url, &hdr, br#"{"query":"route_example","project_id":"absent","limit":20}"#),
+            Some(&bearer()),
+        );
+        assert_eq!(body(&empty)["hits"], json!([]));
+        let invalid = [
+            (json!({"query": " \t"}), "invalid_query"),
+            (json!({"query": "\u{03bb}".repeat(513)}), "invalid_query"),
+            (json!({"query": "demo", "limit": 0}), "invalid_limit"),
+            (json!({"query": "demo", "limit": 21}), "invalid_limit"),
+            (json!({"query": "demo", "limit": 2.5}), "invalid_request"),
+            (json!({"query": "demo", "project_id": "../demo"}), "invalid_project_id"),
+            (json!({"query": "demo", "extra": true}), "invalid_request"),
+        ];
+        for (payload, code) in invalid {
+            let response = send(&post(url, &hdr, &serde_json::to_vec(&payload).unwrap()), Some(&bearer()));
+            assert_eq!(response.status, 400);
+            assert_eq!(body(&response)["error"]["code"], code);
+        }
+        for target in ["/v1/rag/query?project_id=demo", "/v1/rag/query?"] {
+            let response = send(&post(target, &hdr, query), Some(&bearer()));
+            assert_eq!(response.status, 400);
+            assert_eq!(body(&response)["error"]["code"], "unknown_query_parameter");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes() {
+        use std::path::Path;
+        use crate::storage::tests::RedirectFixture;
+        let fixture = RedirectFixture::new("rag-policy-source-update");
+        let store = RagPolicyStore::new(&fixture.root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let send = |raw: &[u8]| route_full(
+            raw,
+            &Snapshot { status: &status(), providers: &providers() },
+            RouteServices { rag_policy: Some(&store), ..Default::default() },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+        );
+        let url = "/v1/rag/policy";
+        let (base, drive_root) = if cfg!(windows) { (r"C:\workspace", r"C:\") } else { ("/workspace", "/") };
+        let root = Path::new(base).join("demo");
+        let excluded = Path::new(base).join("demo-private");
+        let update = |roots, exclusions| json!({"pc_roots": roots, "excluded_paths": exclusions});
+        let valid = update(vec![root.to_str().unwrap()], vec![excluded.to_str().unwrap()]);
+        let request = |payload: &Value| send(&post(url, &hdr, &serde_json::to_vec(payload).unwrap()));
+        assert_eq!(send(&post(url, "", b"{}")).status, 401);
+        assert_eq!(send(&get(url, "")).status, 401);
+        // Preserve existing non-source fields while changing paths.
+        let mut put = post(url, &hdr, br#"{"rag_auto_inject":false}"#);
+        put.splice(..5, b"PUT ".iter().copied());
+        assert_eq!(send(&put).status, 200);
+        let first = request(&valid);
+        assert_eq!(first.status, 200, "{:?}", body(&first));
+        assert_eq!(body(&first)["policy"]["pc_roots"], valid["pc_roots"]);
+        assert_eq!(body(&first)["policy"]["rag_auto_inject"], false);
+        let second = request(&update(vec![], vec![excluded.to_str().unwrap()]));
+        assert_eq!(second.status, 200);
+        assert_eq!(request(&valid).status, 200);
+        let saved = std::fs::read(store.policy_path()).unwrap();
+        let before = std::fs::read_dir(&fixture.root).unwrap().count();
+        let private = Path::new(base).join(".ssh").join("files");
+        let nested = excluded.join("nested");
+        let traversal = root.join("..").join("nested");
+        let redirect = fixture.link.join("nested");
+        let too_long = root.join("x".repeat(512));
+        for (bad_path, code) in [
+            (drive_root, "invalid_pc_path"),
+            ("relative/path", "invalid_pc_path"),
+            ("bad\0path", "invalid_pc_path"),
+            (traversal.to_str().unwrap(), "invalid_pc_path"),
+            (redirect.to_str().unwrap(), "invalid_pc_path"),
+            (private.to_str().unwrap(), "blocked_pc_root"),
+            (nested.to_str().unwrap(), "blocked_pc_root"),
+            (too_long.to_str().unwrap(), "pc_path_too_long"),
+        ] {
+            let response = request(&update(vec![bad_path], vec![excluded.to_str().unwrap()]));
+            assert_eq!(response.status, 400);
+            assert_eq!(body(&response)["error"]["code"], code);
+            assert_eq!(std::fs::read(store.policy_path()).unwrap(), saved);
+        }
+        let root = root.to_str().unwrap();
+        for (payload, code) in [
+            (update(vec![root; 33], vec![]), "too_many_pc_roots"),
+            (update(vec![], vec![excluded.to_str().unwrap(); 65]), "too_many_excluded_paths"),
+            (update(vec![], vec![fixture.link.to_str().unwrap()]), "invalid_pc_path"),
+            (json!({"pc_roots": [], "excluded_paths": [], "extra": true}), "invalid_request"),
+        ] {
+            let response = request(&payload);
+            assert_eq!(response.status, 400);
+            assert_eq!(body(&response)["error"]["code"], code);
+        }
+        assert_eq!(std::fs::read(store.policy_path()).unwrap(), saved);
+        assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), before);
+        assert_eq!(body(&send(&get(url, &hdr)))["policy"]["excluded_paths"], valid["excluded_paths"]);
     }
 
     #[test]

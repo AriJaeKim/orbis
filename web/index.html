@@ -50310,6 +50310,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     contentsTtlMs: 30000,
     contentsTimeoutMs: 10000,
     maxQueryChars: 80,
+    playgroundQueryChars: 512,
+    sourcePathChars: 512,
     maxClusters: 8,
     maxDots: 320,
     twinkleEvery: 4,
@@ -50541,6 +50543,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ".frc-col { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 40px; padding: 4px 10px; border-radius: 10px; background: var(--frv-glass); border: 1px solid var(--frv-line); font-size: 12px; }",
       ".frc-col b { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }",
       ".frc-col span { overflow-wrap: anywhere; color: var(--frv-mut); font-variant-numeric: tabular-nums; }",
+      ".frc-admin { min-width: 0; margin-top: 8px; padding: 12px; border: 1px solid var(--frv-line); border-radius: 12px; }",
+      ".frc-admin > * + * { margin-top: 8px; }",
+      ".frc-admin :is(button, input, summary) { min-height: 44px; box-sizing: border-box; }",
+      ".frc-admin summary { cursor: pointer; align-content: center; }",
+      ".frc-admin .frc-input { min-width: 0; }",
+      ".frc-admin .frc-col { overflow-wrap: anywhere; }",
+      ".frc-paths { display: grid; gap: 4px; padding: 0; }",
+      ".frc-paths li { justify-content: space-between; list-style: none; }",
+      ".frc-query-hit { display: grid; gap: 4px; padding: 8px 10px; }",
+      ".frc-query-snippet { white-space: pre-wrap; }",
       ".frc-tools { display: flex; gap: 8px; flex-wrap: wrap; }",
       ".frc-tools .frc-input { flex: 2 1 200px; }",
       ".frc-tools .frc-select { flex: 1 1 140px; }",
@@ -50954,6 +50966,170 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   /* ═════════ Fleet: Rag Server ═════════ */
+  function mountRagAdmin(host, request) {
+    function form(label, placeholder, action, maxChars) {
+      const row = el("form", "frc-tools");
+      const input = el("input", "frc-input");
+      input.type = "text";
+      input.maxLength = maxChars;
+      input.placeholder = placeholder;
+      input.setAttribute("aria-label", label);
+      const button = el("button", "frc-btn", action);
+      button.type = "submit";
+      row.append(input, button);
+      return { row, input, button };
+    }
+    function liveStatus() {
+      const node = el("div", "frc-status");
+      node.setAttribute("role", "status");
+      return node;
+    }
+
+    const playground = el("section", "frc-admin");
+    const query = form("Search the local index", "Search the local index", "Run Query", CFG.playgroundQueryChars);
+    const queryStatus = liveStatus();
+    const hits = el("div", "frc-cols");
+    playground.append(el("h4", "frc-h", "Live Query Playground"), query.row, queryStatus, hits);
+    query.row.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (query.button.disabled) return;
+      const text = query.input.value.trim();
+      hits.replaceChildren();
+      if (!text) {
+        queryStatus.textContent = "Enter a search query.";
+        return;
+      }
+      query.button.disabled = true;
+      queryStatus.textContent = "Searching...";
+      try {
+        const result = await request("/v1/rag/query", "POST", { query: text });
+        if (!Array.isArray(result.hits) || !isNum(result.total_ms)) throw new Error("invalid_response");
+        queryStatus.textContent = result.hits.length
+          ? result.hits.length + (result.hits.length === 1 ? " match" : " matches")
+          : "No matches found.";
+        hits.append(el("div", "frc-pill", result.total_ms + " ms"));
+        result.hits.forEach((hit) => {
+          const row = el("article", "frc-col frc-query-hit");
+          const badges = el("div", "frc-tools");
+          [hit.source, hit.kind, isNum(hit.score) ? "Score " + hit.score : null].filter(Boolean)
+            .forEach((text) => badges.append(el("span", "frc-pill", text)));
+          row.append(el("b", "", hit.path), badges);
+          if (hit.symbol) row.append(el("code", "", hit.symbol));
+          if (hit.snippet) row.append(el("div", "frc-query-snippet", hit.snippet));
+          hits.append(row);
+        });
+      } catch (error) {
+        hits.replaceChildren();
+        queryStatus.textContent = error.message === "rag_query_unavailable"
+          ? "The local index is unavailable."
+          : "The search failed. Try again.";
+      } finally {
+        query.button.disabled = false;
+      }
+    });
+
+    const manager = el("details", "frc-admin");
+    manager.append(el("summary", "frc-h", "Editable Source Manager"));
+    const sourceStatus = liveStatus();
+    const reload = el("button", "frc-btn", "Reload paths");
+    reload.type = "button";
+    const groups = [
+      { key: "pc_roots", title: "Folders to search", label: "Folder to search" },
+      { key: "excluded_paths", title: "Paths to exclude", label: "Path to exclude" }
+    ].map(({ key, title, label }) => ({
+      key, title, list: el("ul", "frc-paths"),
+      ...form(label, "Enter an absolute path", "+ Add", CFG.sourcePathChars)
+    }));
+    const policyUrl = "/v1/rag/policy";
+    let policy = null;
+    let busy = false;
+    function setBusy(value) {
+      busy = value;
+      reload.disabled = busy;
+      groups.forEach(({ input, button, removeButtons }) => {
+        input.disabled = button.disabled = busy || !policy;
+        (removeButtons || []).forEach((remove) => { remove.disabled = busy || !policy; });
+      });
+    }
+    function applyPolicy(result) {
+      const next = result.policy;
+      if (!next || !groups.every(({ key }) => Array.isArray(next[key]) &&
+          next[key].every((path) => typeof path === "string"))) throw new Error("invalid_response");
+      policy = next;
+      groups.forEach((group) => {
+        const { key, list } = group;
+        list.replaceChildren();
+        group.removeButtons = policy[key].map((path, index) => {
+          const item = el("li", "frc-col");
+          const remove = el("button", "frc-btn", "Remove");
+          remove.type = "button";
+          remove.setAttribute("aria-label", "Remove " + path);
+          remove.addEventListener("click", () => save(key, policy[key].filter((_, i) => i !== index)));
+          item.append(el("bdi", "", path), remove);
+          list.append(item);
+          return remove;
+        });
+        if (!policy[key].length) list.append(el("li", "frc-empty", "No paths configured."));
+      });
+    }
+    async function load() {
+      if (busy) return;
+      setBusy(true);
+      sourceStatus.textContent = "Loading paths...";
+      try {
+        applyPolicy(await request(policyUrl, "GET"));
+        sourceStatus.textContent = "";
+      } catch (_) {
+        sourceStatus.textContent = "Could not load saved paths. Try reloading.";
+      } finally {
+        setBusy(false);
+      }
+    }
+    async function save(key, paths) {
+      if (busy || !policy) return false;
+      setBusy(true);
+      sourceStatus.textContent = "Saving paths...";
+      try {
+        const next = { pc_roots: policy.pc_roots, excluded_paths: policy.excluded_paths, [key]: paths };
+        applyPolicy(await request(policyUrl, "POST", next));
+        sourceStatus.textContent = "Paths saved.";
+        return true;
+      } catch (error) {
+        const reasons = {
+          invalid_pc_path: "Use an absolute path without drive roots, parent steps, or links.",
+          blocked_pc_root: "A search folder cannot be inside a private, system, or excluded path.",
+          pc_path_too_long: "Use a path of 512 characters or fewer.",
+          too_many_pc_roots: "You can add up to 32 search folders.",
+          too_many_excluded_paths: "You can add up to 64 excluded paths.",
+          policy_too_large: "Shorten the path lists before saving."
+        };
+        sourceStatus.textContent = Object.hasOwn(reasons, error.message) ? reasons[error.message]
+          : "Could not confirm the save. Reload to check the saved paths.";
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    }
+    groups.forEach(({ key, title, list, row, input }) => {
+      manager.append(el("h5", "frc-h", title), list, row);
+      row.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (busy || !policy) return;
+        const path = input.value.trim();
+        if (!path || policy[key].includes(path)) {
+          sourceStatus.textContent = path ? "This path is already listed." : "Enter a path to add.";
+          return;
+        }
+        if (await save(key, [...policy[key], path])) input.value = "";
+      });
+    });
+    manager.append(sourceStatus, reload);
+    reload.addEventListener("click", load);
+    manager.addEventListener("toggle", () => { if (manager.open && !policy) return load(); });
+    setBusy(false);
+    host.append(playground, manager);
+  }
+
   function mountFleetRagContents(host) {
     ensureStyles();
     let data = null;
@@ -51000,7 +51176,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const more = el("button", "frc-btn", "Show more");
     more.type = "button";
     more.hidden = true;
-    root.append(head, status, progress, sub, kpis, srcH, srcs, colH, cols, filesH, tools, count, list, more);
+    root.append(head, status, progress, sub, kpis);
+    mountRagAdmin(root, requestRag);
+    root.append(srcH, srcs, colH, cols, filesH, tools, count, list, more);
     host.replaceChildren(root);
 
     function kpi(k, v, s) {
@@ -51132,19 +51310,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         refresh.textContent = "Refresh";
       }
     });
-    async function requestJob(url, method) {
+    async function requestRag(url, method, body = {}) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), CFG.contentsTimeoutMs);
       try {
         const options = { method, cache: "no-store", signal: controller.signal };
         if (method === "POST") {
           options.headers = { "Content-Type": "application/json" };
-          options.body = "{}";
+          options.body = JSON.stringify(body);
         }
         const response = await fetch(url, options);
-        const job = await response.json();
-        if (!response.ok) throw new Error(job.error || "HTTP " + response.status);
-        return job;
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error?.code || payload.error || "HTTP " + response.status);
+        return payload;
       } finally { clearTimeout(timeout); }
     }
     async function runJob(syncing) {
@@ -51156,14 +51334,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       progress.textContent = syncing ? "Scanning source files..." : "Starting search index rebuild...";
       const started = Date.now();
       try {
-        let job = await requestJob(url, "POST");
+        let job = await requestRag(url, "POST");
         const id = job.id;
         while (job.state === "running") {
           const elapsed = Date.now() - started;
           if (elapsed >= CFG.rebuildWaitMs) throw new Error("Timed out waiting for status");
           progress.textContent = syncing ? fmtInt(job.files_scanned || 0) + " files scanned" : "Rebuilding search from stored symbols... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
           await new Promise(resolve => setTimeout(resolve, CFG.rebuildPollMs));
-          job = await requestJob(url, "GET");
+          job = await requestRag(url, "GET");
           if (job.id !== id) throw new Error(label + " status changed");
         }
         if (job.state === "failed") {

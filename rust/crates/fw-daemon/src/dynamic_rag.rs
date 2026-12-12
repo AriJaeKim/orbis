@@ -65,8 +65,8 @@ pub const DYNAMIC_RAG_POLICY_SCHEMA_VERSION: u8 = 1;
 
 /// Upper bound on `PUT /v1/rag/policy` request bodies (32 KiB).
 pub const MAX_RAG_POLICY_BODY_BYTES: usize = 32 * 1024;
-/// Upper bound on persisted `rag-policy.json` file size (64 KiB).
-pub const MAX_RAG_POLICY_FILE_BYTES: usize = 64 * 1024;
+/// Upper bound on persisted `rag-policy.json` file size (256 KiB).
+pub const MAX_RAG_POLICY_FILE_BYTES: usize = 256 * 1024;
 
 /// Hard upper bound on retrieved RAG bytes attached to the user-turn tail (6 KiB).
 pub const MAX_RAG_INJECT_BYTES: usize = 6_144;
@@ -892,8 +892,26 @@ impl RagPolicyStore {
             excluded_paths: update.excluded_paths.unwrap_or(previous.excluded_paths),
             updated_at_ms: update.updated_at_ms.unwrap_or(now_ms),
         };
-        next.validate()?;
+        self.save_unlocked(next)
+    }
 
+    pub(crate) fn replace_sources(
+        &self,
+        pc_roots: Vec<String>,
+        excluded_paths: Vec<String>,
+        now_ms: i64,
+    ) -> Result<RagPolicyConfig, RagPolicyError> {
+        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = self.load_unlocked()?;
+        personal_rag::validate_source_update(&pc_roots, &excluded_paths)?;
+        next.pc_roots = pc_roots;
+        next.excluded_paths = excluded_paths;
+        next.updated_at_ms = now_ms;
+        self.save_unlocked(next)
+    }
+
+    fn save_unlocked(&self, next: RagPolicyConfig) -> Result<RagPolicyConfig, RagPolicyError> {
+        next.validate()?;
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| RagPolicyError::StoreUnavailable)?;
         let path = self.policy_path();
         let _ = regular_exists_no_follow(&path).map_err(|_| RagPolicyError::StoreUnavailable)?;
@@ -1349,7 +1367,7 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn validate_rag_project_id(id: &str) -> bool {
+pub(crate) fn validate_rag_project_id(id: &str) -> bool {
     if validate_project_id(id).is_err()
         || id.is_empty()
         || id.len() > MAX_SOURCE_ID_LEN
