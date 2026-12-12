@@ -91,7 +91,7 @@ function routeContext() {
   });
   vm.runInContext(
     section("// --- Resolved route label (Thinking & Telemetry) ---", "// --- end Resolved route label ---") +
-    section("function getLiveRoutingTelemetry(", "    let fwWorkStartedAt"), ctx);
+    section("function getLiveRoutingTelemetry(", "    // Every chat thread owns at most one live turn"), ctx);
   return ctx;
 }
 
@@ -134,7 +134,7 @@ test("live trace ingestion and the finished reply footer both apply the executed
   assert.match(footer, /fwApplyRouteToTelemetryLines\(/);
   assert.match(footer, /meta\.provider \|\| meta\.model/);
   // Each new working bubble starts from an unresolved route.
-  assert.match(html, /if \(existing\) return;\s*fwResolvedRoute = null;/);
+  assert.match(html, /if \(turn\.wrap\) return;\s*fwResolvedRoute = null;/);
 });
 
 function fakeResponse(status, body) {

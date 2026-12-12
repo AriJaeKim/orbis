@@ -126,7 +126,7 @@ test("image alone enables docked T3 Send and only confirmed uploads are removed"
     return new Promise(resolve => { finish = resolve; });
   });
   await ctx.loadThread("t3:photo", null, { id: "photo" });
-  Object.assign(ctx, { liveRunning: false, demoRunning: false, stopInlineBtn: null,
+  Object.assign(ctx, { liveRunning: () => false, demoRunning: false, stopInlineBtn: null,
     send: { classList: { remove() {} }, setAttribute() {} } });
   vm.runInContext(section("function syncRunningComposerButtons()", "function setOrchSendRunning("), ctx);
   ctx.draft.value = "";
