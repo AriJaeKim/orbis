@@ -3377,6 +3377,67 @@ fn is_cli_timeout_message(lower: &str) -> bool {
     CLI_TIMEOUT_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Summarize a failed child with fixed labels only. Neither stderr nor stdout
+/// can safely be stored in a schedule outcome, even after secret-pattern scrubbing.
+fn cli_exit_failure(
+    program: &'static str,
+    code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+    scheduled: bool,
+) -> PromptError {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+    let contains = |markers: &[&str]| {
+        markers
+            .iter()
+            .any(|marker| stderr.contains(marker) || stdout.contains(marker))
+    };
+    let quota = is_cli_quota_exhausted_message(&stderr) || is_cli_quota_exhausted_message(&stdout);
+    let timeout = is_cli_timeout_message(&stderr);
+    let category = if quota {
+        "quota_exhausted"
+    } else if timeout {
+        "timeout"
+    } else if contains(&["permission denied", "access denied", "not permitted", "eacces", "eperm"]) {
+        "permission_denied"
+    } else if contains(&["unauthorized", "authentication failed", "not logged in", "signed out", "not authenticated"]) {
+        "authentication"
+    } else if contains(&["unknown option", "unrecognized argument", "unexpected argument", "invalid argument"]) {
+        "invalid_arguments"
+    } else if code.is_none() {
+        "terminated"
+    } else {
+        "process_error"
+    };
+    let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+    let summary = format!("cli_failed ({program}, exit {code}, {category})");
+    if quota {
+        PromptError::QuotaExhausted(summary)
+    } else if timeout {
+        PromptError::Timeout(if scheduled { summary } else { "cli_timeout".into() })
+    } else {
+        PromptError::Backend(summary)
+    }
+}
+
+const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
+
+/// Use the operator-selected workspace or Documents for scheduled Claude runs.
+/// Do not silently promote the entire profile (or the daemon's cwd) to a
+/// Claude working directory. Other approved roots can be configured through
+/// Claude Code's permissions.additionalDirectories setting.
+fn scheduled_claude_workspace(
+    configured: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, PromptError> {
+    configured
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|home| home.join("Documents")))
+        .filter(|path| path.is_absolute() && validate_dir_path(path).is_ok())
+        .ok_or_else(|| PromptError::Unavailable("scheduled_workspace_unavailable".into()))
+}
+
 /// Resolve the effective CLI prompt timeout from an optional [`CLI_PROMPT_TIMEOUT_ENV`] value,
 /// clamping valid integer seconds to `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`
 /// and falling back to `default` when unset or unparseable.
@@ -3409,6 +3470,7 @@ pub struct StdCliPromptRunner {
     max_output_bytes: usize,
     path_override: Option<OsString>,
     workspace_dir_override: Option<PathBuf>,
+    scheduled: bool,
     codex_api_dir: Option<PathBuf>,
     trace_store: Option<Arc<PromptTraceStore>>,
 }
@@ -3427,6 +3489,7 @@ impl StdCliPromptRunner {
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
+            scheduled: false,
             codex_api_dir: None,
             trace_store: None,
         }
@@ -3446,6 +3509,7 @@ impl StdCliPromptRunner {
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
+            scheduled: true,
             codex_api_dir: None,
             trace_store: None,
         }
@@ -3800,6 +3864,7 @@ impl CliPromptRunner for StdCliPromptRunner {
 
         let started = Instant::now();
         let mut is_agy_json = false;
+        let program;
         let mut resolved_model_override: Option<String> = None;
 
         let mut api_key = None;
@@ -3816,8 +3881,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 cli_request.model = profile.model.clone();
                 resolved_model_override = cli_request.model.clone();
             }
-            let (program, mut args, prompt) =
+            let (provider_program, mut args, prompt) =
                 build_cli_stdin_command_spec_for_mode(&cli_request, stream_json)?;
+            program = provider_program;
             // Keep the prompt on stdin, including for native executables. It must
             // never be parsed as an override of the endpoint or auth mode.
             // Place overrides immediately after "exec". Pin both HTTP and WebSocket
@@ -3865,6 +3931,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             if let (Some(exe), Some(home_dir)) = (agy_exe, agy_home) {
                 let (agy_args, agy_model) =
                     build_agy_command_args_for_mode(request, self.timeout, stream_json)?;
+                program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
                 let mut cmd = Command::new(exe);
@@ -3874,8 +3941,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                     .stdin(Stdio::null());
                 (cmd, None)
             } else {
-                let (program, direct_args) =
+                let (provider_program, direct_args) =
                     build_cli_command_spec_for_mode(request, stream_json)?;
+                program = provider_program;
                 let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                     return Err(PromptError::Unavailable("cli_not_found".into()));
                 };
@@ -3902,7 +3970,12 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             }
         } else {
-            let (program, direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
+            let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
+            program = provider_program;
+            let scheduled_claude = self.scheduled && program == "claude";
+            if scheduled_claude {
+                direct_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
+            }
             let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                 return Err(PromptError::Unavailable("cli_not_found".into()));
             };
@@ -3920,8 +3993,11 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
                 #[cfg(windows)]
                 ResolvedCliTarget::CmdShim(cmd_path) => {
-                    let (_, stdin_args, stdin_prompt) =
+                    let (_, mut stdin_args, stdin_prompt) =
                         build_cli_stdin_command_spec_for_mode(request, stream_json)?;
+                    if scheduled_claude {
+                        stdin_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
+                    }
                     let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
                     cmd.stdin(Stdio::piped());
                     (cmd, Some(stdin_prompt))
@@ -3944,7 +4020,17 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
             parent.map(Path::to_path_buf)
         };
-        if let Some(working_dir) = upload_dir
+        if self.scheduled && program == "claude" {
+            let configured = self.workspace_dir_override.clone().or_else(|| {
+                std::env::var_os(CLI_WORKSPACE_DIR_ENV)
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from)
+            });
+            cmd.current_dir(scheduled_claude_workspace(
+                configured.as_deref(),
+                default_user_home_dir().as_deref(),
+            )?);
+        } else if let Some(working_dir) = upload_dir
             .or_else(|| self.workspace_dir_override.clone())
             .or_else(resolve_cli_workspace_dir)
         {
@@ -4158,33 +4244,17 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
 
             if !status.success() {
-                let raw_err = String::from_utf8_lossy(&err_bytes);
-                let raw_out = String::from_utf8_lossy(&out_bytes);
-                let combined_lower = format!("{raw_err}\n{raw_out}").to_ascii_lowercase();
-                let redacted_err: String = secrets::redact_string(raw_err.trim())
-                    .chars()
-                    .take(256)
-                    .collect();
-                let msg = if api_key.is_some() || redacted_err.is_empty() {
-                    format!("cli_failed_exit_{}", status.code().unwrap_or(-1))
-                } else {
-                    format!("cli_failed: {redacted_err}")
-                };
+                let error = cli_exit_failure(
+                    program, status.code(), &err_bytes, &out_bytes, self.scheduled,
+                );
                 push_trace(PromptTraceEvent::new(
                     "error",
                     "CLI failed",
-                    &msg,
+                    &error.to_string(),
                     "error",
                     elapsed_millis_u64(started),
                 ));
-                let stderr_lower = raw_err.to_ascii_lowercase();
-                if is_cli_quota_exhausted_message(&combined_lower) {
-                    return Err(PromptError::QuotaExhausted(msg));
-                }
-                if is_cli_timeout_message(&stderr_lower) {
-                    return Err(PromptError::Timeout("cli_timeout".into()));
-                }
-                return Err(PromptError::Backend(msg));
+                return Err(error);
             }
 
             Ok(out_bytes)
@@ -14544,6 +14614,69 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(actual, expected);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scheduled_claude_uses_headless_permissions_in_the_selected_workspace() {
+        let root = temp_dir("scheduled-claude");
+        let bin = root.join("bin");
+        let workspace = root.join("Documents");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        assert_eq!(scheduled_claude_workspace(None, Some(&root)).unwrap(), workspace);
+        assert_eq!(scheduled_claude_workspace(Some(&bin), Some(&root)).unwrap(), bin);
+        assert!(scheduled_claude_workspace(Some(Path::new(".")), Some(&root)).is_err());
+        assert!(scheduled_claude_workspace(None, Some(&bin)).is_err());
+
+        #[cfg(windows)]
+        fs::write(
+            bin.join("claude.cmd"),
+            "@echo off\r\nif not \"%~1\"==\"--permission-mode\" exit /b 2\r\nif not \"%~2\"==\"dontAsk\" exit /b 3\r\nif not \"%~3\"==\"-p\" exit /b 4\r\ncd\r\n",
+        ).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = bin.join("claude");
+            fs::write(
+                &script,
+                "#!/bin/sh\n[ \"$1\" = --permission-mode ] && [ \"$2\" = dontAsk ] && [ \"$3\" = -p ] || exit 2\npwd\n",
+            ).unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let runner = StdCliPromptRunner::for_scheduled()
+            .with_path_override(bin.into_os_string())
+            .with_workspace_dir(&workspace);
+        let req = ResolvedPromptRequest {
+            prompt: "check workspace".into(),
+            provider: "claude".into(),
+            model: None,
+            effort: None,
+            project: None,
+            attachments: Vec::new(),
+            history: Vec::new(),
+            prompt_id: None,
+        };
+        let reply = runner.run_prompt(&req).unwrap().reply;
+        assert_eq!(fs::canonicalize(reply.trim()).unwrap(), fs::canonicalize(&workspace).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_cli_exit_uses_fixed_labels_and_preserves_error_types() {
+        let sensitive = b"token=sk-sentinel-secret path=C:/private SENTINEL_PROMPT";
+        let denied = cli_exit_failure("claude", Some(13), b"Access denied", sensitive, true);
+        assert_eq!(denied.to_string(), "cli_failed (claude, exit 13, permission_denied)");
+        let opaque = cli_exit_failure("codex", Some(1), sensitive, sensitive, true);
+        assert_eq!(opaque.to_string(), "cli_failed (codex, exit 1, process_error)");
+        let quota = cli_exit_failure("agy", Some(1), sensitive, b"Quota exceeded", true);
+        assert!(matches!(quota, PromptError::QuotaExhausted(_)));
+        assert_eq!(quota.to_string(), "cli_failed (agy, exit 1, quota_exhausted)");
+        let timeout = cli_exit_failure("gemini", Some(2), b"Error: timed out", sensitive, true);
+        assert!(matches!(timeout, PromptError::Timeout(_)));
+        assert_eq!(timeout.to_string(), "cli_failed (gemini, exit 2, timeout)");
+        let terminated = cli_exit_failure("claude", None, b"", b"", true);
+        assert_eq!(terminated.to_string(), "cli_failed (claude, exit unknown, terminated)");
     }
 
     #[test]
