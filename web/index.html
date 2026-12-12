@@ -18135,6 +18135,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
             </div>
             <div class="fw-app-conn-actions" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:6px;">
+              <button class="mini-btn is-accent" id="fwServerUrlOpenBtn" type="button" hidden>Switch &amp; Open</button>
               <button class="mini-btn is-accent" id="fwCheckUpdatesBtn" type="button">Check for Updates</button>
               <button class="mini-btn" id="fwReloadPageBtn" type="button">↻ Reload Page</button>
               <button class="mini-btn" id="fwGeneralViewJsonBtn" type="button" data-json-subsystem="hooks">View JSON</button>
@@ -75286,6 +75287,27 @@ html, body {
   </footer>
 </dialog>
 
+<script id="fwServerOrigins">
+function serverOrigin(raw, legacy = false) {
+  const invalid = "Use an HTTPS origin or local HTTP (localhost or 127.0.0.1), without credentials, path, query or fragment.";
+  if (typeof raw !== "string" || raw.length > 2048 || !/^https?:\/\/[^\s\\/?#@]+\/?$/i.test(raw)) throw Error(invalid);
+  let url;
+  try { url = new URL(raw); } catch { throw Error(invalid); }
+  if (url.origin.length > 2048 || (!legacy && url.protocol === "http:" &&
+      !["localhost", "127.0.0.1"].includes(url.hostname))) throw Error(invalid);
+  return url.origin;
+}
+
+function openServerOrigin(raw) {
+  const origin = serverOrigin(raw);
+  const phone = window.FleetWatchPhone;
+  if (phone && typeof phone.setServerUrl !== "function") {
+    throw Error("Update the app or switch using Server URL in Phone settings.");
+  }
+  if (phone && !phone.setServerUrl(origin)) throw Error("The app could not save this server. Use an HTTPS origin.");
+  window.location.assign(origin);
+}
+</script>
 <script id="fwWaveDEControlsScript">
 (function initWaveDEControls() {
   "use strict";
@@ -75295,6 +75317,7 @@ html, body {
   const originTag = document.getElementById("fwCurrentOriginTag");
   const urlInput = document.getElementById("fwServerUrlInput");
   const urlSaveBtn = document.getElementById("fwServerUrlSaveBtn");
+  const urlOpenBtn = document.getElementById("fwServerUrlOpenBtn");
   const urlResetBtn = document.getElementById("fwServerUrlResetBtn");
   const checkUpdBtn = document.getElementById("fwCheckUpdatesBtn");
   const reloadBtn = document.getElementById("fwReloadPageBtn");
@@ -75309,6 +75332,7 @@ html, body {
     if (originTag) originTag.textContent = currentOrigin || "local";
     let saved = "";
     try { saved = localStorage.getItem(SERVER_URL_KEY) || ""; } catch (_) {}
+    if (urlOpenBtn) urlOpenBtn.hidden = !saved || saved === currentOrigin;
     if (urlInput) {
       urlInput.placeholder = currentOrigin || "http://127.0.0.1:39180";
       urlInput.value = saved || currentOrigin;
@@ -75320,37 +75344,29 @@ html, body {
     }
   }
 
+  if (urlOpenBtn && urlInput) {
+    urlInput.addEventListener("input", () => { urlOpenBtn.hidden = true; });
+    urlOpenBtn.addEventListener("click", () => {
+      try {
+        const saved = localStorage.getItem(SERVER_URL_KEY);
+        if (saved !== urlInput.value) throw Error("Server URL changed. Save again before opening.");
+        openServerOrigin(saved);
+      } catch (error) { if (connStatus) connStatus.textContent = error.message; }
+    });
+  }
+
   if (urlSaveBtn && urlInput) {
     urlSaveBtn.addEventListener("click", () => {
-      const raw = (urlInput.value || "").trim().replace(/\/+$/, "");
-      if (!raw) {
-        try { localStorage.removeItem(SERVER_URL_KEY); } catch (_) {}
-        syncAppConnectionCard();
-        toast("Server URL override cleared");
-        return;
-      }
-      let parsed;
+      const raw = urlInput.value.trim();
       try {
-        parsed = new URL(raw);
-      } catch (_) {
-        if (connStatus) connStatus.textContent = "Invalid URL — enter http:// or https:// URL";
-        toast("Invalid Server URL");
+        if (raw) localStorage.setItem(SERVER_URL_KEY, serverOrigin(raw));
+        else localStorage.removeItem(SERVER_URL_KEY);
+      } catch (error) {
+        if (connStatus) connStatus.textContent = error.message;
         return;
       }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        if (connStatus) connStatus.textContent = "Server URL must use http:// or https://";
-        toast("Server URL must use http:// or https://");
-        return;
-      }
-      const normalized = parsed.origin + parsed.pathname.replace(/\/+$/, "");
-      try { localStorage.setItem(SERVER_URL_KEY, normalized); } catch (_) {}
-      urlInput.value = normalized;
-      if (connStatus) {
-        connStatus.textContent = normalized !== currentOrigin
-          ? ("Saved override: " + normalized + " (current origin: " + currentOrigin + ")")
-          : ("Saved Server URL: " + normalized);
-      }
-      toast("Server URL saved");
+      syncAppConnectionCard();
+      toast(raw ? "Server URL saved" : "Server URL override cleared");
     });
   }
 
@@ -95943,7 +95959,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     <div class="actions">
       <button type="button" id="envDelete">Delete</button>
       <button type="submit">Save</button>
-      <button type="button" id="envSwitch">Open dashboard ↗</button>
+      <button type="button" id="envSwitch">Switch &amp; Open</button>
     </div>
     <output aria-live="polite"></output>
   </form>
@@ -95962,7 +95978,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     if (tag === "PRODUCTION") return "PROD";
     return tag === "DEVELOPMENT" ? "DEV" : tag;
   }
-  function validate(raw) {
+  function validate(raw, legacy = false) {
     const profile = {};
     for (const [key, limit] of Object.entries(LIMITS)) {
       const value = raw?.[key];
@@ -95972,18 +95988,14 @@ html body #composerToolsMenu.fw-ov-tools-menu {
       profile[key] = value.trim();
     }
     if (badgeLabel(profile.tag) === "UNKNOWN") throw Error("Use a tag like staging or test-2.");
-    const invalid = "Use an HTTP or HTTPS origin without credentials, path, query or fragment.";
-    if (!/^https?:\/\/[^\s\\/?#@]+\/?$/i.test(profile.baseUrl)) throw Error(invalid);
-    let url;
-    try { url = new URL(profile.baseUrl); } catch { throw Error(invalid); }
-    if (url.origin.length > LIMITS.baseUrl) throw Error(invalid);
-    profile.baseUrl = url.origin;
+    profile.baseUrl = serverOrigin(profile.baseUrl, legacy);
     return profile;
   }
   function loadProfiles(storage) {
     const rows = JSON.parse(storage.getItem(STORAGE_KEY) ?? "[]");
     if (!Array.isArray(rows) || rows.length > MAX_PROFILES) throw Error("Invalid profile list.");
-    return rows.map(validate);
+    // Keep old HTTP rows editable without allowing them to open or be saved again.
+    return rows.map(row => validate(row, true));
   }
   function saveProfiles(storage, rows, index, raw) {
     const next = rows.slice();
@@ -96007,6 +96019,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   const list = form.querySelector("#envList");
   const message = form.querySelector("output");
   const remove = form.querySelector("#envDelete");
+  const open = form.querySelector("#envSwitch");
   const current = form.querySelector("#envCurrent");
   let rows = [];
   for (const [key, limit] of Object.entries(LIMITS)) form.elements[key].maxLength = limit;
@@ -96025,7 +96038,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   function select(index) {
     list.replaceChildren(...rows.map((row, i) => new Option(row.profileName + " · " + row.tag, i)), new Option("+ New profile", NEW));
     list.value = String(index);
-    remove.disabled = index === NEW;
+    remove.disabled = open.disabled = index === NEW;
     const row = rows[index] || {};
     for (const key of Object.keys(LIMITS)) form.elements[key].value = row[key] || "";
     message.textContent = "";
@@ -96046,6 +96059,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   };
   form.querySelector("#envClose").onclick = () => dialog.close();
   list.onchange = () => select(Number(list.value));
+  form.elements.baseUrl.oninput = () => { open.disabled = true; };
   function readForm() { return validate(Object.fromEntries(new FormData(form))); }
   function persist(deleting) {
     try {
@@ -96060,8 +96074,8 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   }
   form.onsubmit = event => { event.preventDefault(); persist(false); };
   remove.onclick = () => { if (confirm("Delete this saved profile?")) persist(true); };
-  form.querySelector("#envSwitch").onclick = () => {
-    try { window.open(readForm().baseUrl, "_blank", "noopener,noreferrer"); }
+  open.onclick = () => {
+    try { openServerOrigin(rows[Number(list.value)]?.baseUrl); }
     catch (error) { message.textContent = error.message; }
   };
 })();

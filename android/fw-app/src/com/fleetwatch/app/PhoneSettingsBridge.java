@@ -49,6 +49,7 @@ final class PhoneSettingsBridge {
     private final Runnable hapticTick;
     private final Runnable settings;
     private final Runnable serverUrl;
+    private final java.util.function.Consumer<String> persistServer;
     private final Runnable reload;
     private final Runnable update;
     private final java.util.function.BooleanSupplier bubbles;
@@ -56,7 +57,8 @@ final class PhoneSettingsBridge {
     private final java.util.function.BooleanSupplier voiceAvailable;
     private final VoiceStarter startVoice;
 
-    PhoneSettingsBridge(String version, Runnable settings, Runnable serverUrl, Runnable reload,
+    PhoneSettingsBridge(String version, Runnable settings, Runnable serverUrl,
+                        java.util.function.Consumer<String> persistServer, Runnable reload,
                         Runnable update, java.util.function.BooleanSupplier bubbles, BubbleSetting setBubbles,
                         java.util.function.BooleanSupplier voiceAvailable, VoiceStarter startVoice,
                         Runnable hapticTick, MessageSettings messages, PipSettings pip) {
@@ -66,6 +68,7 @@ final class PhoneSettingsBridge {
         this.version = version;
         this.settings = settings;
         this.serverUrl = serverUrl;
+        this.persistServer = persistServer;
         this.reload = reload;
         this.update = update;
         this.bubbles = bubbles;
@@ -85,6 +88,13 @@ final class PhoneSettingsBridge {
             case PREFIX + METHOD_GET_APP_VERSION: return version;
             case PREFIX + METHOD_OPEN_PHONE_SETTINGS: settings.run(); break;
             case PREFIX + METHOD_OPEN_SERVER_URL: serverUrl.run(); break;
+            case PREFIX + "setServerUrl":
+                // The page navigates once after persistence. Keep the APK transport policy intact.
+                if (!ApkUpdateVerifier.isValidServerUrl(value) || !value.startsWith("https://")
+                        || !value.equals(value.trim())
+                        || !java.net.URI.create(value).getRawPath().isEmpty()) return "false";
+                persistServer.accept(value);
+                return "true";
             case PREFIX + METHOD_RELOAD_PAGE: reload.run(); break;
             case PREFIX + METHOD_UPDATE_APK: update.run(); break;
             case PREFIX + METHOD_GET_PAGE_BUBBLES_ENABLED: return Boolean.toString(bubbles.getAsBoolean());
@@ -135,6 +145,7 @@ final class PhoneSettingsBridge {
                 "    " + METHOD_GET_APP_VERSION + ": () => call('" + METHOD_GET_APP_VERSION + "') || '',",
                 "    " + METHOD_OPEN_PHONE_SETTINGS + ": () => { call('" + METHOD_OPEN_PHONE_SETTINGS + "'); },",
                 "    " + METHOD_OPEN_SERVER_URL + ": () => { call('" + METHOD_OPEN_SERVER_URL + "'); },",
+                "    setServerUrl: origin => call('setServerUrl', origin) === 'true',",
                 "    " + METHOD_RELOAD_PAGE + ": () => { call('" + METHOD_RELOAD_PAGE + "'); },",
                 "    " + METHOD_UPDATE_APK + ": () => { call('" + METHOD_UPDATE_APK + "'); },",
                 "    " + METHOD_GET_PAGE_BUBBLES_ENABLED + ": () => call('"

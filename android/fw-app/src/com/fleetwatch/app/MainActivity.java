@@ -468,7 +468,8 @@ public final class MainActivity extends Activity {
     }
 
     private final PhoneSettingsBridge phoneSettings = new PhoneSettingsBridge(APP_VERSION,
-            this::showSettingsDialog, this::showUrlDialog, this::reloadPage, this::triggerApkUpdate,
+            this::showSettingsDialog, this::showUrlDialog, this::persistServer,
+            this::reloadPage, this::triggerApkUpdate,
             this::getPageBubblesEnabled, this::setPageBubblesEnabled,
             this::isVoiceInputAvailable, this::startVoiceInput,
             () -> webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK),
@@ -1197,6 +1198,11 @@ public final class MainActivity extends Activity {
     }
 
     private void saveServer(String candidate) {
+        persistServer(candidate);
+        loadSavedUrl();
+    }
+
+    private void persistServer(String candidate) {
         ServerHistory history = serverHistory().switchTo(candidate);
         if (messageBubblesEnabled(this) && !history.current.equals(savedUrl(this))) {
             MessageBubbles.clear(this);
@@ -1206,7 +1212,6 @@ public final class MainActivity extends Activity {
                 .putString(KEY_PREVIOUS, history.previous())
                 .putString(KEY_RECENT, history.encode())
                 .apply();
-        loadSavedUrl();
     }
 
     private void showUrlDialog() {
