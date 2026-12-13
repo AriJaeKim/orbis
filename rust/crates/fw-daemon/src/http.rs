@@ -6106,14 +6106,12 @@ fn respond_preflighted(
     }
     let mut pacing_status;
     let pacing_snapshot;
-    let snap = if matches!(
+    // Delegate listings only read session records, even with a newer shared toggle schema.
+    let needs_pacing = matches!(
         res,
-        Resource::Pacing
-            | Resource::DashboardSnapshot
-            | Resource::DispatchEvaluate
-            | Resource::Delegates
-    ) && let Some(store) = toggles
-    {
+        Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate
+    ) || (res == Resource::Delegates && head.method == "POST");
+    let snap = if needs_pacing && let Some(store) = toggles {
         let state = match store.load() {
             Ok(state) => state,
             Err(_) => return error(503, "pacing_settings_unavailable"),
@@ -8211,6 +8209,7 @@ impl Drop for LoopbackServer {
 mod tests {
     use std::net::TcpStream;
     use super::*;
+    mod delegates;
 
     #[test]
     fn file_policy_http_persistence_and_workspace_enforcement() {
