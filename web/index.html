@@ -46795,6 +46795,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           if (toggle.checked && !pending && lastData) render(lastData);
         } catch {
           saving = false;
+          if (!toggle.checked || !lastData) return;
           if (liveMessage !== message) {
             render(lastData);
           } else {
@@ -46824,7 +46825,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const cost = split?.[key], compare = enabled && key !== "unsplit";
         if (!compare && !(measured(cost) && cost > 0)) continue;
         const share = sum > 0 && measured(cost) ? cost / sum * MAX_PERCENT : null;
-        if (share > 0) segment(actual, share, color, label + ": " + money(cost));
+        if (measured(pricedCost) && pricedCost > 0 && share > 0) segment(actual, share, color, label + ": " + money(cost));
         const item = el("span", "tok-split-item");
         const dot = el("span", "tok-split-dot");
         dot.style.background = color;
@@ -47084,6 +47085,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       refresh.disabled = true;
       status.textContent = "Reading local telemetry…";
       share({ status: "loading" });
+      lastData = null;
       body.replaceChildren();
       try {
         const response = await fetch(ENDPOINT, {
@@ -47123,6 +47125,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       pending?.abort();
       pending = null;
       refresh.disabled = false;
+      lastData = null;
       body.replaceChildren();
       share({ status: "off" });
     }

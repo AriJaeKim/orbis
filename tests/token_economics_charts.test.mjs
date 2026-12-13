@@ -295,7 +295,7 @@ async function panel(split, enabled = true, total = 100, patchResponse) {
     assert.equal(opts.method, "PATCH");
     const patch = JSON.parse(opts.body);
     writes.push(patch);
-    if (patchResponse) return patchResponse;
+    if (patchResponse && patch.token_cost_targets) return patchResponse;
     Object.assign(settings, patch);
     return { ok: true, json: async () => ({ toggles: settings }) };
   };
@@ -305,7 +305,7 @@ async function panel(split, enabled = true, total = 100, patchResponse) {
   });
   await settle();
   const button = label => findAll(body, n => n.tag === "button" && n.textContent === label)[0];
-  return { body, writes, button };
+  return { body, writes, button, toggle: ids.tokEconEnabled };
 }
 
 const mix = { input: 20, cache_read: 35, cache_write: 15, output: 30 };
@@ -364,7 +364,12 @@ test("custom profile requires a valid sum, saves only targets, and can be delete
 });
 
 test("zero total suppresses shares and deltas despite a rounding residual", async () => {
-  const { body } = await panel({ input: 0.0000005, output: 0, cache_read: 0, cache_write: 0 }, true, 0);
+  const residual = { input: 0.0000005, output: 0, cache_read: 0, cache_write: 0 };
+  const { body } = await panel(residual, true, 0);
+  const off = await panel(residual, false, 0);
+  for (const root of [body, off.body]) {
+    assert.equal(byClass(root, "tok-split-bar")[0].children.length, 0);
+  }
   assert.doesNotMatch(body.textContent, /100%/);
   assert.deepEqual(byClass(body, "tok-delta").map(n => n.textContent), Array(4).fill("\u2014"));
 });
@@ -383,4 +388,19 @@ test("failed save restores live controls after a range switch", async () => {
   assert.equal(button("Target Ratios").disabled, false);
   assert.equal(body.querySelectorAll("select")[0].disabled, false);
   assert.match(byClass(body, "tok-target-message")[0].textContent, /Could not save/);
+});
+
+test("failed target save leaves disabled telemetry empty after a range switch", async () => {
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  const { body, button, toggle } = await panel(mix, true, 100, response);
+  button("Target Ratios").click();
+  button("7D").click();
+  toggle.checked = false;
+  toggle.dispatch("change");
+  await settle();
+  assert.equal(body.children.length, 0);
+  finish({ ok: false });
+  await settle();
+  assert.equal(body.children.length, 0);
 });
