@@ -49387,7 +49387,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   .fws-compact-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: nowrap; cursor: pointer; padding: 11px 13px; transition: border-color 140ms ease, background 140ms ease; }
   .fws-compact-row:hover { border-color: var(--accent, #ec4899); }
   .fws-compact-row .list-row-main { min-width: 0; flex: 1; }
-  .fws-compact-row .list-row-title { font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fws-compact-row .list-row-title { font-weight: 600; font-size: 13.5px; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
   .fws-compact-row .list-row-sub { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
   .fws-compact-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .fws-menu-meta { font-size: 12px; color: var(--ink-2); line-height: 1.5; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); }
@@ -49395,7 +49395,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   .fws-row .list-row-main { flex: 1 1 260px; min-width: 0; }
   .fws-row .list-row-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .fws-row .list-row-sub { overflow-wrap: anywhere; }
-  .fws-summary { margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--ink-3, #9097A1); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.2em; overflow: hidden; }
+  .fws-summary { margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--ink-3, #9097A1); white-space: pre-wrap; overflow-wrap: anywhere; }
   .fws-summary[data-tone="bad"] { color: var(--danger, #E05252); }
   .fws-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex: 0 1 auto; }
   .fws-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; border-radius: var(--radius-lg, 10px); border: 1px solid var(--line-strong, rgba(255,255,255,.13)); background: color-mix(in srgb, var(--bg-card, #14161A) 92%, transparent); color: var(--ink, #EDEFF2); box-shadow: 0 24px 64px rgba(0,0,0,.55), var(--inset-top, none); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
@@ -74086,9 +74086,10 @@ details.new-advanced-menu > summary:hover {
     padding: 6px 8px !important;
     border-radius: 26px !important;
     display: grid !important;
-    grid-template-columns: repeat(5, minmax(0, 1fr)) auto;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     align-items: center !important;
     gap: 2px !important;
+    overflow: visible !important;
     touch-action: auto !important;
     cursor: default !important;
   }
@@ -74128,8 +74129,9 @@ details.new-advanced-menu > summary:hover {
     height: 30px !important;
   }
   .bottom-nav.is-pill-open #fwNavPillClose {
-    grid-column: -2;
-    grid-row: 1 / 3;
+    position: absolute;
+    bottom: calc(100% + 8px);
+    right: 11px;
     display: inline-flex !important;
     align-items: center;
     justify-content: center;
@@ -74144,18 +74146,16 @@ details.new-advanced-menu > summary:hover {
     line-height: 1;
     cursor: pointer;
     padding: 0;
-    margin-left: 2px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+  }
+  .bottom-nav.has-custom-pos.is-pill-open #fwNavPillClose {
+    left: clamp(0px, calc(var(--fw-orb-x, 14px) - 3px), calc(100% - 32px));
+    right: auto;
   }
   @media (max-width: 410px) {
-    /* Give the close button the spare cell under Fleet, keeping both rows intact. */
     .bottom-nav.is-pill-open {
       grid-template-columns: repeat(5, minmax(0, 1fr));
       padding-inline: 4px !important;
-    }
-    .bottom-nav.is-pill-open #fwNavPillClose {
-      grid-area: 2 / 5;
-      justify-self: center;
-      margin-left: 0;
     }
     .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) svg {
       padding-inline: 8px;
