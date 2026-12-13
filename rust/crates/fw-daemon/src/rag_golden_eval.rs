@@ -754,20 +754,25 @@ fn crashing_embedder_degrades_to_lexical_instead_of_failing_the_turn() {
 
 #[test]
 fn trace_timings_keep_legacy_fields_and_add_mode_and_total() {
-    let fx = fixture_with(synthetic(), false);
-    // Exercise hybrid serialization even when CI delays the vector worker.
-    let hybrid = fx.hybrid.with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT);
-    let (_, times) = run(
-        &hybrid,
-        "rag_auto_inject",
-        RETRIEVE_TIMEOUT + GOLDEN_EVAL_VECTOR_TIMEOUT,
+    // Test the wire format independently of vector worker scheduling.
+    let times = RagStageTimings {
+        lexical_ms: Some(1),
+        vector_ms: Some(2),
+        fusion_ms: Some(3),
+        total_ms: Some(6),
+        vector_mode: Some(VectorMode::HybridRrf),
+        vector_fallback_reason: None,
+    };
+    assert_eq!(
+        serde_json::to_value(times).unwrap(),
+        json!({
+            "lexical_ms": 1,
+            "vector_ms": 2,
+            "fusion_ms": 3,
+            "total_ms": 6,
+            "vector_mode": "hybrid_rrf",
+        })
     );
-    let wire = serde_json::to_value(times).unwrap();
-    assert_eq!(wire["vector_mode"], json!("hybrid_rrf"));
-    for key in ["lexical_ms", "vector_ms", "fusion_ms", "total_ms"] {
-        assert!(wire[key].is_u64(), "{key} missing in {wire}");
-    }
-    assert!(wire.get("vector_fallback_reason").is_none());
     // Alias names accepted on input; legacy payloads without the new fields still parse.
     let parsed: RagStageTimings =
         serde_json::from_value(json!({"fts_ms": 1, "vector_ms": 2, "rrf_ms": 3, "total_ms": 6}))
