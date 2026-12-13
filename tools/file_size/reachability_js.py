@@ -54,6 +54,15 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
     elif direct or spec.startswith("."):
         resolve(g, path(folder, spec), data)
     else:
+        # An HTML import map follows the module graph across directories.
+        # Conservatively include all matching maps, relative to their own HTML.
+        mapped_import = False
+        for key, targets in g.importmaps.items():
+            if spec == key or key.endswith("/") and spec.startswith(key):
+                mapped_import = True
+                for base, target in targets:
+                    if not target.startswith(("http:", "https:", "//", "data:", "blob:")):
+                        resolve(g, path(base, target + spec[len(key):]), data)
         for base in ancestors(folder):
             aliases = sorted(g.aliases.get(base, []),
                              key=lambda alias: ("*" in alias[0], -len(alias[0])))
@@ -72,7 +81,7 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
                 return
             if spec.startswith("#") and path(base, "package.json") in g.blobs:
                 break
-        require(not spec.startswith("#"), f"{name}: unresolved {spec}")
+        require(mapped_import or not spec.startswith("#"), f"{name}: unresolved {spec}")
 
 
 def manifest(g, name, source):
@@ -108,23 +117,53 @@ def manifest(g, name, source):
 
 
 def vite_object(parts):
-    start = parts.index("default") + 1
-    if parts[start:start+2] == ["defineConfig", "("]:
-        start += 2
-    if parts[start:start+1] == ["("]:
-        _, end = group(parts, start)
+    """Return the opening brace of a literal default export or callback result."""
+    try:
+        start = next(i + 1 for i, word in enumerate(parts)
+                     if word == "default" and parts[i-1:i] == ["export"])
+        stop = len(parts) - int(parts[-1] == ";")
+        if parts[start:start+2] == ["defineConfig", "("]:
+            args, end = group(parts, start + 1)
+            if end + 1 != stop or len(args) != 1:
+                return None
+            start += 2
+            stop = start + len(args[0])
+        if parts[start] == "async":
+            start += 1
+        if parts[start] == "(":
+            _, end = group(parts, start)
+        else:
+            end = start
         if parts[end+1:end+3] == ["=", ">"]:
             start = end + 3
-    return parts.index("{", start)
+            if parts[start] == "{":
+                _, end = group(parts, start)
+                if end + 1 != stop or parts[start+1] != "return":
+                    return None
+                start += 2
+                stop = end - int(parts[end-1] == ";")
+        while parts[start] == "(":
+            _, end = group(parts, start)
+            if end + 1 != stop:
+                return None
+            start += 1
+            stop -= 1
+        if parts[start] == "{":
+            fields, end = group(parts, start)
+            if end + 1 == stop and all(field[1:2] == [":"] for field in fields):
+                return start
+    except (StopIteration, IndexError, ValueError):
+        return None
+    return None
 
 
 def vite(g, name, source):
     parts = tokens(source)
     root = dirname(name) or "."
-    if "default" not in parts:
+    start = vite_object(parts)
+    if start is None:
         g.dynamic("Vite config")
         return
-    start = vite_object(parts)
     _, end = group(parts, start)
     config = properties(parts[start:end+1])
     resolve_config = properties(config.get("resolve", ["{", "}"]))
@@ -179,9 +218,10 @@ def javascript(g, name, source, cwd=None):
     if basename(name).startswith("vite.config.") and "default" in ts:
         # Vitest-only setup functions can contain executable imports of test helpers.
         start = vite_object(ts)
-        fields, end = group(ts, start)
-        keep = [field for field in fields if (literal(field[:1]) or field[0]) != "test"]
-        ts = ts[:start+1] + [t for field in keep for t in field + [","]] + ts[end:]
+        if start is not None:
+            fields, end = group(ts, start)
+            keep = [field for field in fields if (literal(field[:1]) or field[0]) != "test"]
+            ts = ts[:start+1] + [t for field in keep for t in field + [","]] + ts[end:]
     processes(g, name, ts)
     for i, word in enumerate(ts):
         following = ts[i+1:i+6]
@@ -237,14 +277,8 @@ class Page(HTMLParser):
         if self.maps_only:
             if self.kind == "importmap":
                 base = dirname(self.name) or "."
-                aliases = self.g.aliases.setdefault(base, [])
                 for key, target in json.loads(data)["imports"].items():
-                    for existing, targets, _ in aliases:
-                        if key == existing:
-                            targets.append(target)
-                            break
-                    else:
-                        aliases.append((key, [target], key.endswith("/")))
+                    self.g.importmaps.setdefault(key, []).append((base, target))
         elif self.kind in {"", "module", "text/javascript", "application/javascript"}:
             javascript(self.g, self.name, data)
 

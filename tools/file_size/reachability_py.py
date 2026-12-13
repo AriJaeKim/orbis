@@ -117,6 +117,8 @@ def scan(g, name, source, cwd="."):
             for alias in node.names:
                 if alias.asname:
                     aliases[alias.asname] = alias.name
+    # ast.walk is breadth-first. Nested imports can follow their uses in the walk.
+    for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef):
             for sub in ast.walk(node):
                 owners[sub] = node
@@ -186,7 +188,7 @@ def scan(g, name, source, cwd="."):
                     arg = package + arg
                 module(g, arg, roots, run=method == "run_module", inherited=inherited)
             else:
-                g.resolve([path(root, arg) for root in roots])
+                g.resolve([path(root, arg) for root in roots], python_roots=inherited)
 
     for call in calls:
         target = resolve(call.func)

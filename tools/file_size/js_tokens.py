@@ -9,6 +9,7 @@ TOKEN = re.compile(
 )
 REGEX = re.compile(r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+/[a-z]*")
 REGEX_AFTER = set("([{=,:;!?&|+-*%^~<>") | {"return", "throw", "case", "yield", "typeof", "void"}
+CONDITIONS = {"if", "while", "for", "with"}
 PAIRS = {"(": ")", "{": "}", "[": "]"}
 
 
@@ -26,41 +27,50 @@ def next_token(text, pos, previous):
     return None
 
 
-def tokens(text):
-    result = []
-    pos = 0
-    while item := next_token(text, pos, result[-1] if result else None):
-        token, pos = item
-        if token == "`":
-            start = pos
-            dynamic = False
-            while pos < len(text):
-                if text[pos] == "\\":
-                    pos += 2
-                    continue
-                if text[pos] == "`":
-                    break
-                if text.startswith("${", pos):
-                    dynamic = True
-                    end = expression_end(text, pos + 2)
-                    result.extend(["(", *tokens(text[pos + 2:end]), ")"])
-                    pos = end
-                pos += 1
-            token = "DYNAMIC" if dynamic else '"' + text[start:pos] + '"'
+def template(text, pos):
+    start = pos
+    expressions = []
+    while pos < len(text):
+        if text[pos] == "\\":
+            pos += 2
+        elif text[pos] == "`":
+            literal = '"' + text[start:pos] + '"'
+            return (expressions + ["DYNAMIC"] if expressions else [literal]), pos + 1
+        elif text.startswith("${", pos):
+            inner, pos = scan_tokens(text, pos + len("${"), interpolation=True)
+            expressions.extend(["(", *inner, ")"])
+        else:
             pos += 1
-        result.append(token)
-    return result
+    raise ValueError("unterminated template literal")
 
 
-def expression_end(text, pos):
-    depth = 1
+def scan_tokens(text, pos, *, interpolation=False):
+    result = []
+    conditions = []
+    depth = 0
     previous = None
     while item := next_token(text, pos, previous):
-        previous, pos = item
-        depth += (previous == "{") - (previous == "}")
-        if not depth:
-            return pos - 1
-    raise ValueError("unterminated template interpolation")
+        token, pos = item
+        if token == "`":
+            nested, pos = template(text, pos)
+            result.extend(nested)
+            previous = nested[-1]
+            continue
+        if interpolation:
+            if token == "}" and not depth:
+                return result, pos
+            depth += (token == "{") - (token == "}")
+        if token == "(":
+            conditions.append(previous in CONDITIONS and result[-2:-1] != ["."])
+        closes_condition = token == ")" and conditions and conditions.pop()
+        previous = None if closes_condition else token
+        result.append(token)
+    require(not interpolation, "unterminated template interpolation")
+    return result, pos
+
+
+def tokens(text):
+    return scan_tokens(text, 0)[0]
 
 
 def group(items, start):

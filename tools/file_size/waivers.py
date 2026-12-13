@@ -56,6 +56,14 @@ def allowance(active, now):
     return active["allowance"] if active and timestamp(active["expires_at"]) > now else 0
 
 
+def retired_import(old, new, source):
+    """Only append the outstanding main events. Retirement grants no allowance."""
+    validate_history(new)
+    missing = [event for event in source if event not in old]
+    events = iter(new)
+    return bool(missing and new == old + missing and all(event in events for event in source))
+
+
 def transition(old, new, before, active, source, ceiling, lines, tip, now, eligible):
     require(new[:len(old)] == old, "waiver history erased")
     validate_history(new)

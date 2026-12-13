@@ -17,6 +17,7 @@ class Graph:
         self.seen = set()
         self.scripts = set()
         self.aliases = {}
+        self.importmaps = {}
         self.python_roots = {}
         self.source = "manifest"
         for name in cargo:
@@ -35,11 +36,11 @@ class Graph:
         if name not in self.seen:
             self.pending.add(name)
 
-    def resolve(self, candidates, data=()):
+    def resolve(self, candidates, data=(), *, python_roots=None):
         hits = set(candidates).intersection(self.blobs)
         require(hits, f"{self.source}: unresolved {candidates[:2]}")
         for hit in hits:
-            self.promote(hit, data)
+            self.promote(hit, data, python_roots=python_roots)
 
     def dynamic(self, action):
         mapping = self.policy["dynamic_loads"].get(self.source)

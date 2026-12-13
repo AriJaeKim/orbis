@@ -41,6 +41,9 @@ def bindings(ts):
         else:
             if ts[end+1:rhs] != ["="] or rhs >= len(ts):
                 continue
+            if start == end and ts[rhs] in methods and ts[rhs+1:rhs+2] not in (["("], ["."]):
+                methods[ts[start]] = methods[ts[rhs]]
+                continue
             if ts[rhs:rhs+2] == ["require", "("]:
                 _, rhs = group(ts, rhs + 1)
             if rhs not in receivers and ts[rhs] not in modules:

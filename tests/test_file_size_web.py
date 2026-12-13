@@ -30,6 +30,35 @@ class Web(unittest.TestCase):
                 code = f'const x = {expression}; import "./tests/helper"'
                 self.assertIn("tests/helper.js", graph({"a.js": code, "tests/helper.js": ""}).seen)
 
+    def test_regex_after_control_condition(self):
+        for condition in ("if (ok)", "while (f(ok))", "for (;ok;)", "with (obj)"):
+            source = condition + ' /`/; import "./tests/hidden.js"'
+            with self.subTest(condition=condition):
+                self.assertIn("tests/hidden.js", graph({"a.js": source, "tests/hidden.js": ""}).seen)
+
+    def test_nested_template_braces_and_imports(self):
+        for inner in ("`a}b`", "`{`", '`x${`y}`}`'):
+            source = 'const s = `outer ${' + inner + '}`; import "./tests/hidden.js"'
+            with self.subTest(inner=inner):
+                self.assertIn("tests/hidden.js", graph({"a.js": source, "tests/hidden.js": ""}).seen)
+        graph({"a.js": 'const s = `outer ${`{`}`;'})
+        source = 'const s = `outer ${`x}${import("./tests/hidden.js")}`}`;'
+        self.assertIn("tests/hidden.js", graph({"a.js": source, "tests/hidden.js": ""}).seen)
+
+    def test_vite_async_and_block_callbacks(self):
+        obj = '{build:{rollupOptions:{input:"tests/app.ts"}},test:{setup:()=>import(dynamic)}}'
+        for callback in ("async ({ mode }) => (" + obj + ")", "({ mode }) => { return " + obj + "; }"):
+            config = "export default defineConfig(" + callback + ")"
+            with self.subTest(callback=callback):
+                self.assertIn("tests/app.ts", graph({"vite.config.ts": config, "tests/app.ts": ""}).seen)
+
+    def test_vite_unknown_return_is_dynamic(self):
+        for body in ("{ return config; }", "{ if (mode) return {}; return config; }",
+                     "({}) || other", "({ ...settings })", "{ return {} || config; }"):
+            config = "export default defineConfig(async ({ mode }) => " + body + ")"
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "dynamic Vite config"):
+                graph({"vite.config.ts": config})
+
     def test_vite_callback_object(self):
         config = """export default defineConfig(({ mode }) => ({
           resolve: {alias: {"@": "./tests"}},
@@ -85,6 +114,13 @@ class Web(unittest.TestCase):
         del files["app.js"]
         self.assertIn("tests/a.js", graph(files).seen)
 
+    def test_importmap_applies_to_sibling_script_and_its_imports(self):
+        files = {"pages/index.html": '<script type="importmap">{"imports":{"local":"../tests/x.js"}}'
+                 '</script><script type="module" src="../scripts/main.js"></script>',
+                 "scripts/main.js": 'import "./util.js"', "scripts/util.js": 'import "local"',
+                 "tests/x.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
     def test_importmap_and_css(self):
         files = {"web/index.html": """
           <script type="importmap">{"imports":{"three":"https://cdn.example/three.js",
@@ -121,6 +157,12 @@ class Web(unittest.TestCase):
                 source = f'{binding}; regex.exec(line); {call}("node tests/x.js")'
                 self.assertIn("tests/x.js", graph({"app.js": source, "tests/x.js": ""}).seen)
         graph({"app.js": 'import {spawn} from "child_process"; exec(line); regex.exec(line)'})
+
+    def test_child_process_local_alias(self):
+        for binding in ('import {exec} from "node:child_process"', 'const {exec}=require("child_process")'):
+            source = binding + '; const run = exec; regex.exec(line); run("node tests/x.js")'
+            with self.subTest(binding=binding):
+                self.assertIn("tests/x.js", graph({"app.js": source, "tests/x.js": ""}).seen)
 
     def test_node_processes(self):
         for code in ['spawnSync(process.execPath, ["tests/helper.cjs"])', 'fork("tests/helper.cjs")',
@@ -178,7 +220,8 @@ class Commands(unittest.TestCase):
 
     def test_package_script_variants(self):
         package = json.dumps({"scripts": {"check": "node tests/helper.js"}})
-        for script in ["npm --prefix web run check", "cd web && npm run-script check",
+        for script in ["npm --prefix web run check", "npm --prefix=web run check",
+                       "cd web && npm run-script check",
                        "cd web && pnpm check"]:
             with self.subTest(script=script):
                 files = {"build.sh": script, "web/package.json": package, "web/tests/helper.js": ""}
@@ -198,6 +241,14 @@ class Commands(unittest.TestCase):
             for arg in ("", " $SCRIPT", ' -c"$CODE"', " -c $CODE", ' -c"echo ready && $CMD"'):
                 with self.subTest(program=program, arg=arg), self.assertRaises(ValueError):
                     graph({"build.sh": program + arg})
+
+    def test_expansion_inside_double_quoted_inline_code(self):
+        for script in ('''node -e "void 0; $CODE"''', '''python -c "print('$CODE')"''',
+                       r'''node -e "void 0; \\$CODE"'''):
+            with self.subTest(script=script), self.assertRaisesRegex(ValueError, "dynamic .*inline code"):
+                graph({"build.sh": script})
+        for script in (r'''node -e "const x = '\$CODE'"''', """python -c 'print("$CODE")'"""):
+            graph({"build.sh": script})
 
     def test_dynamic_shell(self):
         for script in ["python -", "cat foo | node -", "cat foo | python3", "node -e $SCRIPT", "python -c \"$CODE\"",

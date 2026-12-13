@@ -33,6 +33,8 @@ def npm(g, cwd, script, required=True):
 
 
 def package_command(g, prog, args, cwd):
+    if isinstance(args[0], str) and args[0].startswith("--prefix="):
+        args = ["--prefix", args[0].partition("=")[2], *args[1:]]
     if args[0] == "--prefix":
         require(len(args) > 1, "missing npm prefix")
         _, prefix, *args = args
@@ -89,9 +91,12 @@ def scan(g, name, text, cwd, *, inline_command=False):
         return key
 
     def inline(m):
-        body = m[2] if m[2] is not None else m[3].replace('\\"', '"')
-        if body.startswith("$"):
-            return m[1] + " $dynamic"
+        body = m[2]
+        if body is None:
+            # Strip escaped pairs first so an even number of slashes still expands $.
+            if "$" in re.sub(r"\\.", "", m[3], flags=re.S):
+                return m[1] + " $dynamic"
+            body = re.sub(r'\\(["$\\`])', r"\1", m[3])
         return m[1] + " " + save(body)
 
     text = HEREDOC.sub(lambda m: " << " + save(m[2]), text)

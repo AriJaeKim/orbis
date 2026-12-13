@@ -3,6 +3,7 @@ import unittest
 
 from file_size_support import NOW, changed, grant, issue, ratchet, snapshot
 from file_size.release_check import release
+from file_size.state import verify
 
 
 class Release(unittest.TestCase):
@@ -15,6 +16,12 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "strict ceiling"):
             release(dev, snapshot(570), dev, NOW)
 
+    def test_transfer_requires_compatible_main_base(self):
+        dev = issue(snapshot(630), grant())
+        with self.assertRaisesRegex(ValueError, "strict ceiling 570"):
+            release(dev, snapshot(570), changed(dev, 610), NOW)
+        release(dev, snapshot(600), dev, NOW)
+
     def test_release_honors_both_active_ceilings(self):
         main = issue(snapshot(610), grant(allowance=10))
         dev = issue(changed(main, 640), grant(kind="renew"))
@@ -22,7 +29,7 @@ class Release(unittest.TestCase):
             release(dev, main, dev, NOW)
         release(dev, main, changed(dev, 610), NOW)
         release(dev, snapshot(), changed(dev, 630), NOW)
-        with self.assertRaisesRegex(ValueError, "strict ceiling 610"):
+        with self.assertRaisesRegex(ValueError, "strict ceiling 560"):
             release(dev, snapshot(560), dev, NOW)
 
     def test_expired_debt_on_both_parents(self):
@@ -62,6 +69,60 @@ class Release(unittest.TestCase):
         dev.history.clear()
         with self.assertRaisesRegex(ValueError, "history"):
             release(dev, main, dev, NOW)
+
+    def test_rename_after_retirement_moves_history_only(self):
+        main = snapshot(480, mode=None)
+        main.retired["a.py"] = "a.py"
+        main.history["a.py"] = [grant()]
+        dev = snapshot(480, name="b.py", mode=None)
+        dev.retired = main.retired.copy()
+        dev.history["b.py"] = [grant()]
+        dev.tree.renames_from = lambda base: {"b.py": "a.py"} if base is main.tree else {}
+        verify(main, dev, NOW)
+        release(dev, main, dev, NOW)
+        dev.history.clear()
+        with self.assertRaisesRegex(ValueError, "erased main history"):
+            release(dev, main, dev, NOW)
+
+    def test_retired_import_follows_verified_rename_and_existing_history(self):
+        main = issue(snapshot(630), grant())
+        issue(main, grant(kind="renew"))
+        base = snapshot(480, name="b.py", mode=None)
+        base.tree.renames_from = lambda tree: {"b.py": "a.py"} if tree is main.tree else {}
+        base.retired["a.py"] = "a.py"
+        base.history["b.py"] = [grant()]
+        dev = snapshot(480, name="b.py", mode=None)
+        dev.tree.renames_from = base.tree.renames_from
+        dev.retired = base.retired.copy()
+        dev.history["b.py"] = [grant(), grant(kind="renew")]
+        verify(base, dev, NOW, main=main)
+        release(dev, main, dev, NOW)
+        dev.history["b.py"][0]["allowance"] -= 1
+        with self.assertRaisesRegex(ValueError, "retired history"):
+            verify(base, dev, NOW, main=main)
+
+    def test_retired_dev_imports_only_verified_main_history(self):
+        main = issue(snapshot(630), grant())
+        issue(main, grant(kind="renew"))
+        base = snapshot(480, name="b.py", mode=None)
+        base.retired["a.py"] = "b.py"
+        dev = snapshot(480, name="b.py", mode=None)
+        dev.retired = base.retired.copy()
+        dev.history["b.py"] = [grant(), grant(kind="renew")]
+        verify(base, dev, NOW, main=main)
+        release(dev, main, dev, NOW)
+        for source in (None, issue(snapshot(identity="other.py"), grant())):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                verify(base, dev, NOW, main=source)
+        dev.active["b.py"] = dev.history["b.py"][-1]
+        with self.assertRaises(ValueError):
+            verify(base, dev, NOW, main=main)
+        dev.active.clear()
+        for events in ([grant()], [grant(), grant(kind="renew", allowance=10)],
+                       [grant(), grant(kind="renew"), ratchet(480)]):
+            dev.history["b.py"] = events
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                verify(base, dev, NOW, main=main)
 
     def test_no_resurrection_or_erasure(self):
         dev = snapshot()

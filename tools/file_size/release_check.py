@@ -27,10 +27,10 @@ def reconcile(dev, main, origins):
     destinations = {v: k for k, v in origins.items()}
     for identity, last in main.retired.items():
         if last in main.history:
-            destinations[last] = dev.retired[identity]
+            destinations.setdefault(last, dev.retired[identity])
     for old, history in main.history.items():
         name = destinations.get(old, old)
-        if old in main.files:
+        if old in main.files and old not in destinations:
             identity = main.files[old]["lineage_id"]
             name = dev_ids.get(identity, dev.retired.get(identity, name))
         events = iter(dev.history.get(name, []))
@@ -68,12 +68,16 @@ def release(dev, main, candidate, now, *, main_has_state=True):
                 f"{name}: missing release ratchet")
         # Snapshot.effective is the ratcheted base, before any waiver.
         extra = waivers.allowance(dev.active.get(name), now)
-        limit = dev.effective(name) + extra
+        dev_base = dev.effective(name)
+        limit = dev_base + extra
         old = main_names.get(name, name)
         if main.files.get(old, {}).get("mode") == "strict":
             main_extra = waivers.allowance(main.active.get(old), now)
-            transferable = min(extra, main_extra) if main_extra else extra
-            limit = min(limit, main.effective(old) + transferable)
+            main_base = main.effective(old)
+            # A dev grant cannot lift a tighter main ratchet. An active main
+            # grant also imposes its own ceiling, even when the bases match.
+            if main_base < dev_base or main_extra:
+                limit = min(limit, main_base + main_extra)
         if lines > limit:
             expired = history and not extra and waivers.minimum(history, tip) < tip
             require(expired and lines <= min(tip, main.lines.get(old, 0)),

@@ -89,6 +89,19 @@ class Python(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dynamic sys.path"):
             graph({"entry.py": "from sys import path as p; p.append(expr)"})
 
+    def test_alias_import_in_nested_statement_precedes_mutation(self):
+        for mutation in ('s.path += ["tests"]', 's.path = ["tests"]'):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "dynamic sys.path"):
+                graph({"entry.py": "if True: import sys as s\n" + mutation})
+
+    def test_path_loaders_propagate_search_paths(self):
+        for load in ('runpy.run_path("tests/entry.py")',
+                     'importlib.util.spec_from_file_location("entry", "tests/entry.py")'):
+            files = {"app.py": 'import sys; sys.path.append("tests/lib"); ' + load,
+                     "tests/entry.py": "import helper", "tests/lib/helper.py": ""}
+            with self.subTest(load=load):
+                self.assertEqual(graph(files).seen, set(files))
+
     def test_static_paths_and_wrappers(self):
         for code in [
             'sys.path.insert(0, str(Path(__file__).resolve().parent / ".." / "tests"))\nimport helper',

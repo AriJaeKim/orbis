@@ -79,6 +79,14 @@ def verify(base, new, now, *, bootstrap=False, main=None):
     expected_history = {moved.get(p, p) for p in base.history}
     require(expected_history <= new.history.keys(), "history key removed")
     main_ids = main.identities() if main else {}
+    retired_sources = {}
+    if main and main.history and base.retired:
+        # A subsequent Git rename moves the journal, not the tombstone.
+        destinations = {old: p for p, old in base.tree.renames_from(main.tree).items()}
+        for identity, last in base.retired.items():
+            origin = main_ids.get(identity, main.retired.get(identity))
+            if origin in main.history:
+                retired_sources[destinations.get(origin, last)] = main.history[origin]
     paths = new.caps.keys() | new.files.keys() | new.history.keys() | {
         moved.get(p, p) for p in base.files
     }
@@ -90,7 +98,10 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         past, future = base.history.get(old, []), new.history.get(p, [])
         before, active = base.active.get(old), new.active.get(p)
         if not prev:
-            require(not entry and past == future, f"{p}: new baseline or waiver history")
+            require(not entry and not active, f"{p}: new baseline or active waiver")
+            if past != future:
+                source = retired_sources.get(old, [])
+                require(waivers.retired_import(past, future, source), f"{p}: invalid retired history")
             require(cap is None or lines <= cap, f"{p}: {lines} exceeds {cap}")
             continue
         touched = (old != p or base.tree.entries.get(old) != new.tree.entries.get(p)
