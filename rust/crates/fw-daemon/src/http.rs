@@ -7446,7 +7446,7 @@ impl LoopbackServer {
             return Ok(true);
         };
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
-            .or_else(|| self.web_host.core_dir.as_deref());
+            .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
         let seconds = Utc::now().timestamp().max(0) as u64;
         let parsed = parse_head(&raw);

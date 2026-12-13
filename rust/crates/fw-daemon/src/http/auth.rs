@@ -2,7 +2,7 @@
 //! Never turn a browser login into a bearer credential.
 #![forbid(unsafe_code)]
 use super::{BearerToken, Head, Response, error, json_response, parse};
-use crate::auth_store::{self, Login};
+use crate::auth_store::{self, AuthResult};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -17,7 +17,7 @@ const COOKIE: &str = "fw_session";
 pub(super) enum Browser {
     Legacy,
     Denied,
-    Session([u8; 32]),
+    Session([u8; auth_store::DIGEST_BYTES]),
 }
 pub(super) fn credential(header: Option<&str>) -> Option<&str> {
     let mut id = None;
@@ -114,6 +114,8 @@ pub(super) fn respond(
         return e;
     }
     let mut secure = tls;
+    let mut origin = None;
+    let mut host = None;
     let mut json_type = None;
     for line in raw[..head.body_start].split(|&b| b == b'\n').skip(1) {
         let Ok(line) = std::str::from_utf8(line) else {
@@ -122,6 +124,15 @@ pub(super) fn respond(
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
+        if k.eq_ignore_ascii_case("host") {
+            host = Some(v.trim());
+        }
+        if head.method == "POST"
+            && k.eq_ignore_ascii_case("origin")
+            && origin.replace(v.trim()).is_some()
+        {
+            return error(403, "origin_mismatch");
+        }
         if k.eq_ignore_ascii_case("x-forwarded-proto") && v.trim().eq_ignore_ascii_case("https") {
             secure = true
         }
@@ -131,6 +142,15 @@ pub(super) fn respond(
                 .is_some()
         {
             return error(400, "duplicate_content_type");
+        }
+    }
+    if let Some(origin) = origin {
+        let matches = origin.split_once("://").is_some_and(|(scheme, authority)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && host.is_some_and(|h| authority.eq_ignore_ascii_case(h))
+        });
+        if !matches {
+            return error(403, "origin_mismatch");
         }
     }
     if head.method == "POST"
@@ -172,13 +192,13 @@ fn handle(
                 return Ok(error(400, "invalid_login"));
             };
             match auth_store::login(root, source, now, &c.username, &c.password)? {
-                Login::Granted(id) => {
+                AuthResult::Granted(id) => {
                     let mut r = json_response(200, &json!({"authenticated":true}));
                     cookie(&mut r, &id, secure);
                     r
                 }
-                Login::Denied => error(401, "unauthorized"),
-                Login::Locked => error(429, "locked"),
+                AuthResult::Denied => error(401, "unauthorized"),
+                AuthResult::Locked => error(429, "locked"),
             }
         }
         LOGOUT => {
@@ -194,13 +214,14 @@ fn handle(
             if c.new_password.is_empty() || c.new_password.len() > auth_store::MAX_PASSWORD_BYTES {
                 return Ok(error(400, "invalid_password"));
             }
-            match auth_store::recover(root, &c.recovery_code, &c.new_password)? {
-                Some(codes) => {
+            match auth_store::recover(root, source, now, &c.recovery_code, &c.new_password)? {
+                AuthResult::Granted(codes) => {
                     let mut r = json_response(200, &json!({"recovery_codes":codes}));
                     cookie(&mut r, "", secure);
                     r
                 }
-                None => error(401, "unauthorized"),
+                AuthResult::Denied => error(401, "unauthorized"),
+                AuthResult::Locked => error(429, "locked"),
             }
         }
         _ => error(404, "not_found"),

@@ -36,7 +36,9 @@ const MAX_SESSIONS: usize = 48;
 const MAX_SOURCES: usize = 64;
 const MAX_USERNAME_BYTES: usize = 256;
 pub const MAX_PASSWORD_BYTES: usize = 1024;
-const PBKDF2_ITERATIONS: u32 = 600_000;
+pub(crate) const DIGEST_BYTES: usize = 32;
+const PBKDF2_ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+const SESSION_TOUCH_INTERVAL_SECS: u64 = 60;
 const VERIFIER_BYTES: usize = 64;
 const LOCKOUT_BASE_SECS: u64 = 30;
 const LOCKOUT_MAX_SECS: u64 = 900;
@@ -46,7 +48,7 @@ const STORE: &str = "auth.enc";
 const KEY: &str = "auth.key";
 const FLOOR: &str = "auth.generation";
 type Key = [u8; KEY_BYTES];
-type Hash = [u8; 32];
+type Hash = [u8; DIGEST_BYTES];
 type Salt = [u8; SALT_BYTES];
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -131,8 +133,12 @@ fn recovery_hash(salt: &Salt, code: &str) -> Hash {
         .finalize()
         .into()
 }
-fn iterations() -> NonZeroU32 {
-    NonZeroU32::new(PBKDF2_ITERATIONS).unwrap()
+fn display_code(hex: &str) -> String {
+    (0..hex.len())
+        .step_by(GROUP_LEN)
+        .map(|i| &hex[i..i + GROUP_LEN])
+        .collect::<Vec<_>>()
+        .join("-")
 }
 impl State {
     fn rotate(&mut self, password: &str) -> io::Result<Vec<String>> {
@@ -143,7 +149,7 @@ impl State {
         self.verifier = vec![0; VERIFIER_BYTES];
         pbkdf2::derive(
             pbkdf2::PBKDF2_HMAC_SHA512,
-            iterations(),
+            PBKDF2_ITERATIONS,
             &self.salt,
             password.as_bytes(),
             &mut self.verifier,
@@ -158,14 +164,9 @@ impl State {
         let mut codes = Vec::with_capacity(CODE_COUNT);
         for _ in 0..CODE_COUNT {
             let hex = hex::encode(random::<CODE_BYTES>()?);
-            let code = (0..hex.len())
-                .step_by(GROUP_LEN)
-                .map(|i| &hex[i..i + GROUP_LEN])
-                .collect::<Vec<_>>()
-                .join("-");
             let salt = random()?;
-            self.recovery.push((salt, recovery_hash(&salt, &code)));
-            codes.push(code);
+            self.recovery.push((salt, recovery_hash(&salt, &hex)));
+            codes.push(display_code(&hex));
         }
         Ok(codes)
     }
@@ -356,8 +357,8 @@ pub fn reset_password(root: &Path, password: &str) -> io::Result<Vec<String>> {
     Ok(codes)
 }
 
-pub(crate) enum Login {
-    Granted(String),
+pub(crate) enum AuthResult<T> {
+    Granted(T),
     Denied,
     Locked,
 }
@@ -367,16 +368,16 @@ pub(crate) fn login(
     now: u64,
     username: &str,
     password: &str,
-) -> io::Result<Login> {
+) -> io::Result<AuthResult<String>> {
     let mut tx = Transaction::load(root)?;
     let s = &mut tx.state;
     let source = digest(source);
     if s.remaining(source, now) > 0 {
-        return Ok(Login::Locked);
+        return Ok(AuthResult::Locked);
     }
     let valid = pbkdf2::verify(
         pbkdf2::PBKDF2_HMAC_SHA512,
-        iterations(),
+        PBKDF2_ITERATIONS,
         &s.salt,
         password.as_bytes(),
         &s.verifier,
@@ -386,7 +387,7 @@ pub(crate) fn login(
     if !valid {
         s.fail(source, now);
         tx.save()?;
-        return Ok(Login::Denied);
+        return Ok(AuthResult::Denied);
     }
     s.failures.retain(|f| f.source != source);
     let id = hex::encode(random::<SESSION_BYTES>()?);
@@ -400,23 +401,40 @@ pub(crate) fn login(
         last: now,
     });
     tx.save()?;
-    Ok(Login::Granted(id))
+    Ok(AuthResult::Granted(id))
 }
-pub(crate) fn recover(root: &Path, code: &str, password: &str) -> io::Result<Option<Vec<String>>> {
+pub(crate) fn recover(
+    root: &Path,
+    source: &str,
+    now: u64,
+    code: &str,
+    password: &str,
+) -> io::Result<AuthResult<Vec<String>>> {
     let mut tx = Transaction::load(root)?;
-    let valid = tx
-        .state
-        .recovery
-        .iter()
-        .fold(false, |found, (salt, expected)| {
-            found | equal(expected, &recovery_hash(salt, code)).is_ok()
-        });
-    if !valid {
-        return Ok(None);
+    let s = &mut tx.state;
+    let source = digest(source);
+    if s.remaining(source, now) > 0 {
+        return Ok(AuthResult::Locked);
     }
-    let codes = tx.state.rotate(password)?;
+    let mut code = code.replace(|c: char| c == '-' || c.is_whitespace(), "");
+    code.make_ascii_lowercase();
+    let valid = code.len() == CODE_BYTES * 2 && code.bytes().all(|b| b.is_ascii_hexdigit()) && {
+        // Earlier phase-one stores hashed the displayed, grouped code.
+        let grouped = display_code(&code);
+        s.recovery.iter().fold(false, |found, (salt, expected)| {
+            found
+                | equal(expected, &recovery_hash(salt, &code)).is_ok()
+                | equal(expected, &recovery_hash(salt, &grouped)).is_ok()
+        })
+    };
+    if !valid {
+        s.fail(source, now);
+        tx.save()?;
+        return Ok(AuthResult::Denied);
+    }
+    let codes = s.rotate(password)?;
     tx.save()?;
-    Ok(Some(codes))
+    Ok(AuthResult::Granted(codes))
 }
 pub(crate) fn session(
     root: &Path,
@@ -437,7 +455,7 @@ pub(crate) fn session(
         {
             if logout {
                 s.sessions.remove(index);
-            } else if s.sessions[index].last == now {
+            } else if now.saturating_sub(s.sessions[index].last) < SESSION_TOUCH_INTERVAL_SECS {
                 return Ok((true, remaining));
             } else {
                 s.sessions[index].last = now
@@ -460,7 +478,7 @@ mod tests {
         (root, codes)
     }
     fn issue(root: &Path) -> String {
-        let Login::Granted(id) = login(root, "a", 1, USER, PASS).unwrap() else {
+        let AuthResult::Granted(id) = login(root, "a", 1, USER, PASS).unwrap() else {
             panic!("login failed")
         };
         id
@@ -508,12 +526,30 @@ mod tests {
         assert!(session(&root, "a", 2, Some(&id), false).unwrap().0);
         assert!(matches!(
             login(&root, "a", 3, "wrong", PASS).unwrap(),
-            Login::Denied
+            AuthResult::Denied
         ));
-        let fresh = recover(&root, &codes[0], "new").unwrap().unwrap();
+        assert!(matches!(
+            recover(&root, "a", 4, &codes[0], "new").unwrap(),
+            AuthResult::Locked
+        ));
+        let pasted = format!("  {}\n", codes[0].replace('-', " ").to_uppercase());
+        let AuthResult::Granted(fresh) = recover(&root, "b", 4, &pasted, "new").unwrap() else {
+            panic!("recovery failed")
+        };
         assert_eq!(fresh.len(), CODE_COUNT);
         assert_ne!(codes, fresh);
-        assert!(recover(&root, &codes[0], "reuse").unwrap().is_none());
+        assert!(matches!(
+            recover(&root, "b", 4, &codes[0], "reuse").unwrap(),
+            AuthResult::Denied
+        ));
+        assert!(matches!(
+            recover(&root, "b", 5, &fresh[0], "new").unwrap(),
+            AuthResult::Locked
+        ));
+        assert!(matches!(
+            login(&root, "b", 5, USER, "new").unwrap(),
+            AuthResult::Locked
+        ));
         assert_eq!(
             session(&root, "a", 4, Some(&id), false).unwrap(),
             (false, 0)
@@ -529,11 +565,11 @@ mod tests {
         for delay in [30, 60, 120, 240, 480, 900, 900] {
             assert!(matches!(
                 login(&root, "a", now, USER, "wrong").unwrap(),
-                Login::Denied
+                AuthResult::Denied
             ));
             assert!(matches!(
                 login(&root, "a", now, USER, PASS).unwrap(),
-                Login::Locked
+                AuthResult::Locked
             ));
             assert_eq!(session(&root, "a", now, None, false).unwrap().1, delay);
             assert_eq!(session(&root, "b", now, None, false).unwrap().1, 0);
@@ -545,9 +581,28 @@ mod tests {
         assert!(!enabled(&root).unwrap());
     }
     #[test]
+    fn grouped_digest_accepts_unhyphenated_paste() {
+        let (root, codes) = fixture();
+        let mut tx = Transaction::load(&root).unwrap();
+        let (salt, hash) = &mut tx.state.recovery[0];
+        *hash = recovery_hash(salt, &codes[0]);
+        tx.save().unwrap();
+        drop(tx);
+        let pasted = codes[0].replace('-', "").to_uppercase();
+        assert!(matches!(
+            recover(&root, "a", 1, &pasted, "new").unwrap(),
+            AuthResult::Granted(_)
+        ));
+    }
+    #[test]
     fn concurrent_recovery_has_one_winner() {
         let (root, codes) = fixture();
-        let recover_once = || recover(&root, &codes[0], "replacement").unwrap().is_some();
+        let recover_once = || {
+            matches!(
+                recover(&root, "a", 1, &codes[0], "replacement").unwrap(),
+                AuthResult::Granted(_)
+            )
+        };
         std::thread::scope(|scope| {
             let other = scope.spawn(recover_once);
             assert_ne!(recover_once(), other.join().unwrap());
@@ -566,6 +621,21 @@ mod tests {
         assert!(Transaction::load(&root).is_err());
     }
 
+    #[test]
+    fn session_touch_is_throttled() {
+        let (root, _) = fixture();
+        let id = issue(&root);
+        let path = directory(&root).join(STORE);
+        let before = fs::read(&path).unwrap();
+        let due = 1 + SESSION_TOUCH_INTERVAL_SECS;
+        assert!(session(&root, "a", due - 1, Some(&id), false).unwrap().0);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(session(&root, "a", due, Some(&id), false).unwrap().0);
+        assert_eq!(
+            Transaction::load(&root).unwrap().state.sessions[0].last,
+            due
+        );
+    }
     #[test]
     fn idle_and_absolute_expiry() {
         let (root, _) = fixture();

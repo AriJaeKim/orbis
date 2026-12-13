@@ -13881,6 +13881,13 @@ pub(crate) mod tests {
             let pair = r.split_once("Set-Cookie: ").unwrap().1.split(';').next().unwrap();
             format!("Cookie: {pair}\r\n")
         };
+        for path in ["/v1/auth/login", "/v1/auth/reset", "/v1/auth/logout"] {
+            for origin in ["https://example.org", "http://127.0.0.1:7778", "null",
+                "http://127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777"] {
+                let r = send(http_post(path, b"", &format!("Origin: {origin}\r\n")));
+                assert!(r.starts_with("HTTP/1.1 403") && r.contains("origin_mismatch"));
+            }
+        }
         let first = login();
         assert!(status(&first).contains(r#""authenticated":true"#));
         assert!(api(&first).starts_with("HTTP/1.1 200"));
@@ -13888,11 +13895,12 @@ pub(crate) mod tests {
         assert!(api(&first).starts_with("HTTP/1.1 401"));
         let second = login();
         let reset = json!({"recovery_code":codes[0],"new_password":"replacement"}).to_string();
-        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), ""));
+        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), "Origin: https://127.0.0.1:7777\r\n"));
         let reply = request();
         let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["recovery_codes"].as_array().unwrap().len(), 10);
         assert!(request().starts_with("HTTP/1.1 401"));
+        assert!(request().starts_with("HTTP/1.1 429"));
         assert!(api(&second).starts_with("HTTP/1.1 401"));
         fs::write(dir.join("auth/auth.enc"), "broken").unwrap();
         assert!(api(&bearer).starts_with("HTTP/1.1 200"));
