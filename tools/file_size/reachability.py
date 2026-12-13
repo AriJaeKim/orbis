@@ -1,0 +1,69 @@
+"""Transitive production closure. No code from a candidate is imported or executed."""
+from posixpath import basename, dirname
+
+from . import reachability_rs as rust
+from .classify import classify
+from .constants import JS, require
+from .git_io import count, decode
+
+
+class Graph:
+    def __init__(self, tree, policy):
+        self.policy = policy
+        self.blobs = tree.blobs
+        self.roots, self.builds, cargo = rust.targets(self.blobs)
+        tests = rust.test_modules(self.blobs, self.roots)
+        self.caps, self.code, self.pending = classify(tree, policy, tests)
+        self.seen = set()
+        self.scripts = set()
+        self.aliases = {}
+        self.source = "manifest"
+        for name in cargo:
+            self.promote(name)
+
+    def promote(self, name, data=()):
+        require(name in self.blobs, f"{self.source}: missing {name}")
+        if data and name.endswith(data):
+            return
+        require(name in self.code, f"{self.source}: executable non-code {name}")
+        if name not in self.seen:
+            self.pending.add(name)
+
+    def resolve(self, candidates, data=()):
+        hits = set(candidates).intersection(self.blobs)
+        require(hits, f"{self.source}: unresolved {candidates[:2]}")
+        for hit in hits:
+            self.promote(hit, data)
+
+    def dynamic(self, action):
+        mapping = self.policy["dynamic_loads"].get(self.source)
+        require(mapping is not None, f"{self.source}: unmapped dynamic {action}")
+        for target in mapping["targets"]:
+            self.promote(target)
+
+    def walk(self):
+        from . import reachability_js as js, reachability_py as py, reachability_shell as shell
+
+        for name in self.blobs:
+            self.source = name
+            if basename(name) in {"package.json", "tauri.conf.json", "tsconfig.json"}:
+                js.manifest(self, name, decode(self.blobs[name]))
+            if basename(name).startswith("vite.config.") and name.endswith(JS):
+                js.vite(self, name, decode(self.blobs[name]))
+        while self.pending:
+            name = self.source = self.pending.pop()
+            self.seen.add(name)
+            self.caps[name] = self.code[name]
+            source = decode(self.blobs[name])
+            if name.endswith(".rs"):
+                rust.scan(self, name, source)
+            elif name.endswith(".py"):
+                py.scan(self, name, source)
+            elif name.endswith(JS + (".css", ".html")):
+                js.scan(self, name, source)
+            elif name.endswith((".sh", ".cmd", ".ps1")):
+                shell.scan(self, name, source, dirname(name) or ".")
+            elif name in {".github/workflows/release.yml", ".github/workflows/preview-builds.yml"}:
+                shell.workflow(self, name, source)
+        self.lines = {p: count(decode(self.blobs[p])) for p in self.caps}
+        return self

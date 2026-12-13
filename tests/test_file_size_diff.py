@@ -1,0 +1,123 @@
+import contextlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from file_size_support import POLICY_DATA, NOW, ROOT
+from file_size import diff_check
+from file_size.constants import BASELINE, WAIVERS, POLICY
+from file_size.git_io import git, Tree, canonical
+from file_size.state import Snapshot, verify
+from file_size.release_check import release
+
+
+class AntiCramming(unittest.TestCase):
+    def test_validated_literals(self):
+        for data in ["data:image/png;base64," + "YWJj" * 100,
+                     '<path d="M' + "1 2 L" * 100 + '"/>', "https://example.org/" + "x" * 300]:
+            self.assertLess(len(diff_check.measured(data)), 30)
+        for code in ["data:image/png;base64," + "x" * 301, '<path d="' + "q" * 300 + '"/>',
+                     'a = "' + "x" * 300 + '"']:
+            self.assertGreater(len(diff_check.measured(code)), 200)
+
+    def test_nonblank_average_and_characters(self):
+        diff_check.enforce("x", ["é" * 200] * 9)
+        diff_check.enforce("x", ["é" * 90] * 10)
+        with self.assertRaisesRegex(ValueError, "average"):
+            diff_check.enforce("x", ["x" * 91] * 10 + ["  "] * 500)
+        with self.assertRaisesRegex(ValueError, "chars"):
+            diff_check.enforce("x", ["x" * 201])
+
+    def test_pairing(self):
+        old = "a" * 250
+        self.assertEqual(list(diff_check.unpaired([old], [old[:-1] + "b"])), [])
+        self.assertEqual(list(diff_check.unpaired([old], [old, old])), [old])
+        for new in ["b" * 250, old + "x"]:
+            self.assertEqual(list(diff_check.unpaired([old], [new])), [new])
+        for before, after in [([old] * 201, [old]), (["x" * 3000], ["x" * 2999])]:
+            self.assertEqual(list(diff_check.unpaired(before, after)), [])
+
+
+class ObjectChecks(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(contextlib.chdir(temp.name))
+        git("init", "--quiet")
+        Path("tools").mkdir()
+        Path(POLICY).write_bytes(canonical(POLICY_DATA))
+        Path(BASELINE).write_bytes(canonical(dict(files={}, retired_lineages={})))
+        Path(WAIVERS).write_bytes(canonical(dict(active={}, history={})))
+
+    def tree(self, files):
+        for name, data in files.items():
+            target = Path(name)
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_text(data, encoding="utf8", newline="\n")
+        git("-c", "core.autocrlf=false", "add", "-A")
+        oid = git("write-tree").decode().strip()
+        return Snapshot.read(Tree(oid), POLICY_DATA)
+
+    def test_uncommitted_tree_and_legacy_edit(self):
+        old = self.tree({"a.js": "x" * 230})
+        new = self.tree({"a.js": "x" * 229})
+        verify(old, new, NOW)
+        with self.assertRaisesRegex(ValueError, "chars"):
+            verify(new, self.tree({"a.js": "x" * 230}), NOW)
+
+    def test_excluded_to_capped_renamed(self):
+        old = self.tree({"docs/a.html": "x" * 220})
+        Path("docs/a.html").rename("a.html")
+        new = self.tree({})
+        self.assertEqual(new.tree.renames_from(old.tree), {"a.html": "docs/a.html"})
+        with self.assertRaisesRegex(ValueError, "chars"):
+            verify(old, new, NOW)
+        with self.assertRaisesRegex(ValueError, "excluded"):
+            verify(new, old, NOW)
+
+    def test_excluded_to_capped_untouched_and_modified(self):
+        old = self.tree({"docs/a.html": "x" * 220 + "\n"})
+        for suffix in ["", "short\n"]:
+            new = self.tree({"a.rs": 'include_str!("docs/a.html");',
+                             "docs/a.html": "x" * 220 + "\n" + suffix})
+            with self.assertRaisesRegex(ValueError, "chars"):
+                verify(old, new, NOW)
+
+    def test_dual_parent_renamed_main_cramming(self):
+        lines = "short\n" * 100
+        main = self.tree({"docs/a.html": lines + "x" * 220})
+        Path("docs/a.html").rename("a.html")
+        dev = self.tree({"a.html": lines})
+        merge = self.tree({"a.html": lines + "x" * 220})
+        with self.assertRaisesRegex(ValueError, "chars"):
+            release(dev, main, merge, NOW)
+
+    def test_promotion_of_untouched_test(self):
+        old = self.tree({"tests/x.js": "x\n" * 501})
+        new = self.tree({"a.js": 'import "./tests/x.js"'})
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            verify(old, new, NOW)
+
+    def test_cli_without_head_or_worktree(self):
+        original = self.tree({"one.js": "x\n"})
+        candidate = self.tree({"two.js": "y\n"})
+        Path("two.js").write_bytes(b"\xff")
+        command = [
+            sys.executable, "-I", "-X", "utf8", "-c",
+            "import sys,runpy; sys.path.insert(0,sys.argv.pop(1)); "
+            "runpy.run_module('file_size',run_name='__main__')",
+            str(ROOT / "tools"), "--candidate-tree", candidate.tree.oid,
+        ]
+        for mode in [
+            ["--base-sha", original.tree.oid, "--main-ref", original.tree.oid],
+            ["--release-mode", "--dev-sha", original.tree.oid, "--main-sha", original.tree.oid],
+        ]:
+            result = subprocess.run(command + mode, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("2 capped files", result.stdout)
+
+    def test_malformed_state(self):
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            self.tree({WAIVERS: '{"active":{},"history":{}}'})

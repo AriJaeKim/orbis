@@ -1,0 +1,135 @@
+"""Walk static shell, batch, PowerShell and workflow build commands."""
+import json
+import re
+import shlex
+from posixpath import dirname
+
+from .commands import command
+from .constants import require
+from .globs import path
+from .yaml_subset import loads
+
+INSTALL = (
+    "preinstall", "install", "postinstall", "prepublish", "prepublishOnly",
+    "preprepare", "prepare", "postprepare",
+)
+HEREDOC = re.compile(r"""<<-?\s*['"]?(\w+)['"]?[ \t]*\n(.*?)^[ \t]*\1[ \t]*$""", re.M | re.S)
+INLINE = re.compile(
+    r"""(?P<flag>-(?:c|e|-eval|Command))\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
+)
+WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
+
+
+def npm(g, cwd, script, required=True):
+    manifest = path(cwd, "package.json")
+    scripts = json.loads(g.blobs[manifest].decode("utf-8-sig")).get("scripts", {})
+    require(not required or script in scripts, f"{manifest}: unknown npm script {script}")
+    for label in ("pre" + script, script, "post" + script):
+        if label in scripts and (manifest, label) not in g.scripts:
+            g.scripts.add((manifest, label))
+            scan(g, manifest, scripts[label], cwd)
+
+
+def workflow(g, name, text):
+    document = loads(text)
+
+    def directory(obj, fallback):
+        return obj.get("defaults", {}).get("run", {}).get("working-directory", fallback)
+
+    for job in document["jobs"].values():
+        default = directory(job, directory(document, "."))
+        for step in job.get("steps", []):
+            if "run" in step:
+                cwd = step.get("working-directory", default)
+                scan(g, name, step["run"], WORKSPACE.sub(".", cwd))
+
+
+def scan(g, name, text, cwd):
+    bodies = {}
+    variables = {}
+    stack = []
+    folder = dirname(name) or "."
+
+    def save(body):
+        key = f"__BODY_{len(bodies)}__"
+        bodies[key] = body
+        return key
+
+    def inline(m):
+        body = m[2] if m[2] is not None else m[3].replace('\\"', '"')
+        if body.startswith("$"):
+            return m[1] + " $dynamic"
+        return m[1] + " " + save(body)
+
+    text = HEREDOC.sub(lambda m: " << " + save(m[2]), text)
+    text = INLINE.sub(inline, text)
+    text = WORKSPACE.sub("__ROOT__", text).replace("%~dp0", "__CALLER__/")
+    text = re.sub(r"[\\^\x60]\n", " ", text)
+    for line in text.split("\n"):
+        line = line.strip().lstrip("@")
+        if not line or line.startswith(("#", "rem ", "::", "echo ")):
+            continue
+        assignment = re.fullmatch(r'(?i:set)\s+"?(\w+)=([^"]*)"?', line)
+        if assignment:
+            variables[assignment[1].lower()] = assignment[2]
+            continue
+        line = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), line)
+        if name.endswith((".cmd", ".ps1")):
+            line = line.replace("\\", "/")
+        for piece in re.split(r"(&&|\|\||[;|()])", line):
+            if piece == "(":
+                stack.append(cwd)
+                continue
+            if piece == ")":
+                cwd = stack.pop() if stack else cwd
+                continue
+            if not piece.strip() or piece in {"&&", "||", "|", ";"}:
+                continue
+            try:
+                args = shlex.split(piece, comments=True)
+            except ValueError:
+                if re.search(r"\b(?:python3?|node|npm|pwsh|bash)\b", piece):
+                    g.dynamic("shell quoting")
+                continue
+            if not args:
+                continue
+            while len(args) > 1 and (args[0] in {"&", "then", "do", "env", "call"} or "=" in args[0]):
+                args.pop(0)
+            prog = args[0].lower()
+            if prog in {"cd", "pushd", "set-location"}:
+                if prog == "pushd":
+                    stack.append(cwd)
+                target = args[-1]
+                if target.startswith("__ROOT__"):
+                    cwd = target.replace("__ROOT__", ".")
+                elif "$" in target or "%" in target or not cwd:
+                    cwd = None
+                else:
+                    cwd = path(cwd, target)
+                continue
+            if prog == "popd":
+                cwd = stack.pop()
+                continue
+            if prog in {"npm", "pnpm", "yarn"} and len(args) > 1:
+                if not cwd:
+                    g.dynamic("npm cwd")
+                elif args[1] in {"ci", "install"}:
+                    for label in INSTALL:
+                        npm(g, cwd, label, required=False)
+                elif args[1] == "run" or prog == "yarn":
+                    npm(g, cwd, args[2] if args[1] == "run" else args[1])
+            stdin = None
+            if "<<" in args:
+                index = args.index("<<")
+                stdin = bodies.get(args[index+1])
+                args = args[:index]
+                if args[-1] != "-":
+                    args.append("-")
+            argv = []
+            for arg in args:
+                arg = arg.replace("__ROOT__", ".").replace("__CALLER__", folder)
+                if "$" in arg or "%" in arg:
+                    argv.append(None)
+                else:
+                    argv.append(bodies.get(arg, arg))
+            command(g, name, argv, cwd, stdin=stdin)

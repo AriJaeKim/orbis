@@ -1,0 +1,75 @@
+"""Priority 1. Validate the actual merge tree against both parents."""
+from . import diff_check, waivers
+from .constants import PACKAGE, RELEASE_FILES, require
+from .state import advisory
+
+
+def controls(tree):
+    return {p: v for p, v in tree.entries.items() if p.startswith(PACKAGE) or p in RELEASE_FILES}
+
+
+def reconcile(dev, main, origins):
+    for identity, last in main.retired.items():
+        require(dev.retired.get(identity) == last, f"{identity}: retired lineage lost")
+    dev_ids = dev.identities()
+    for old, entry in main.files.items():
+        identity = entry["lineage_id"]
+        require(identity in dev_ids or identity in dev.retired, f"{old}: lost lineage")
+    for name, entry in dev.files.items():
+        old = origins.get(name, name)
+        if old in main.caps:
+            require(old in main.files, f"{name}: resurrected baseline")
+            previous = main.files[old]
+            require(previous["lineage_id"] == entry["lineage_id"]
+                    and previous["initial_lines"] == entry["initial_lines"], "changed identity")
+            require(previous["mode"] != "strict" or entry["mode"] == "strict",
+                    f"{name}: strict downgrade")
+    destinations = {v: k for k, v in origins.items()}
+    for old, history in main.history.items():
+        name = destinations.get(old, old)
+        if old in main.files:
+            identity = main.files[old]["lineage_id"]
+            name = dev_ids.get(identity, dev.retired.get(identity, name))
+        events = iter(dev.history.get(name, []))
+        require(all(event in events for event in history), f"{old}: erased main history")
+
+
+def release(dev, main, candidate, now, *, main_has_state=True):
+    require(controls(dev.tree) == controls(candidate.tree), "release control/state mismatch")
+    dev_names = candidate.tree.renames_from(dev.tree)
+    main_names = candidate.tree.renames_from(main.tree)
+    if main_has_state:
+        identities = main.identities()
+        for name, entry in dev.files.items():
+            old = identities.get(entry["lineage_id"])
+            if old:
+                require(main_names.get(name, old) == old, f"{name}: conflicting rename")
+                main_names[name] = old
+        reconcile(dev, main, main_names)
+    diff_check.compare(dev, candidate, dev_names, (main, main_names))
+    for name in dev.files:
+        require(name in candidate.caps and candidate.lines[name] > candidate.caps[name],
+                f"{name}: reconcile deleted or compliant baseline on dev")
+    for name, cap in candidate.caps.items():
+        lines = candidate.lines[name]
+        entry = dev.files.get(name)
+        if not entry or cap < dev.caps[name]:
+            require(lines <= cap, f"{name}: release exceeds category cap {cap}")
+            continue
+        tip = dev.lines[name]
+        if entry["mode"] == "advisory":
+            advisory(entry, name, lines, tip, now)
+            continue
+        history = dev.history.get(name, [])
+        require(not history or lines >= waivers.minimum(history, float("inf")),
+                f"{name}: missing release ratchet")
+        limit = dev.effective(name)
+        old = main_names.get(name, name)
+        if main.files.get(old, {}).get("mode") == "strict":
+            limit = min(limit, main.effective(old))
+        extra = waivers.allowance(dev.active.get(name), now)
+        if lines > limit + extra:
+            expired = history and not extra and waivers.minimum(history, tip) < tip
+            require(expired and lines <= min(tip, main.lines.get(old, 0)),
+                    f"{name}: release exceeds strict ceiling {limit + extra}")
+            print(f"warning: {name}: existing waiver debt on both parents")

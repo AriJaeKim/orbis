@@ -1,0 +1,97 @@
+import unittest
+from file_size_support import graph
+
+
+class Rust(unittest.TestCase):
+    def test_roots_and_modules(self):
+        files = {"Cargo.toml": '[package]\nname="x"\n', "src/lib.rs": "mod rag_rebuild;",
+                 "src/rag_rebuild.rs": "mod nested;", "src/rag_rebuild/nested.rs": "",
+                 "tests/x.rs": "mod common;", "tests/common/mod.rs": "mod child;",
+                 "tests/common/child.rs": "", "src/main.rs": '#[path="../tests/x.rs"] mod demo;'}
+        self.assertEqual(graph(files).caps["tests/common/child.rs"], 800)
+
+    def test_cfg_is_item_scoped(self):
+        files = {"Cargo.toml": '[package]\nname="x"',
+                 "src/lib.rs": '#[cfg(test)]\n#[path="a.rs"]\nmod tests;\npub mod regression;',
+                 "src/a.rs": "mod unresolved;", "src/regression.rs": ""}
+        g = graph(files)
+        self.assertEqual(g.caps["src/a.rs"], 1000)
+        self.assertEqual(g.caps["src/regression.rs"], 800)
+
+    def test_cargo_targets(self):
+        manifest = ('[package]\nname="x"\nbuild="tests/custom.rs"\n[lib]\npath="tests/lib.rs"\n'
+                    '[[bin]]\npath="tests/bin.rs"\n[[bench]]\npath="tests/bench.rs"\n'
+                    '[[test]]\npath="tests/check.rs"')
+        files = {"Cargo.toml": manifest}
+        files.update({"tests/" + item + ".rs": "" for item in ["custom", "lib", "bin", "bench", "check"]})
+        self.assertEqual(graph(files).seen, set(files) - {"Cargo.toml", "tests/check.rs"})
+
+    def test_include_and_data(self):
+        for bad in ['include!("x.txt");', 'include_str!(concat!("x", ".txt"));',
+                    '#[path="x.txt"] mod bad;', "mod unknown;"]:
+            with self.assertRaises(ValueError):
+                graph({"src/lib.rs": bad, "src/x.txt": ""})
+        g = graph({"x.rs": 'include_str!("docs/a.html"); include_bytes!("x.pub");',
+                   "docs/a.html": "", "x.pub": ""})
+        self.assertEqual(g.caps["docs/a.html"], 500)
+        self.assertNotIn("x.pub", g.caps)
+
+    def test_build_and_runtime_commands(self):
+        helper = "tests/support/usage_lock.py"
+        build = "desktop/src-tauri/build.rs"
+        snippet = 'std::process::Command::new("python").arg("../../tests/support/usage_lock.py").status();'
+        self.assertIn(helper, graph({build: snippet, helper: ""}).seen)
+        for name in ["build.rs", "src/foo.rs"]:
+            code = 'tokio::process::Command::new(exe).args(["-m","tests.support.usage_lock"]).spawn();'
+            g = graph({name: code, helper: "", "tests/__init__.py": ""})
+            self.assertIn(helper, g.seen)
+            self.assertIn("tests/__init__.py", g.seen)
+        for code in ['Command::new("python").arg(script).spawn();',
+                     'Command::new("node").current_dir(dir).arg("x.js").spawn();']:
+            with self.assertRaises(ValueError):
+                graph({"build.rs": code})
+            graph({"src/rag_rebuild.rs": code})
+
+
+class Python(unittest.TestCase):
+    def test_modules(self):
+        for code in ["import tests.support.usage_lock", "from tests.support import usage_lock",
+                     'runpy.run_module("tests.support.usage_lock")',
+                     'importlib.import_module("tests.support.usage_lock")',
+                     '__import__("tests.support.usage_lock")',
+                     'subprocess.run(["python", "-m", "tests.support.usage_lock"])']:
+            with self.subTest(code=code):
+                files = {"entry.py": code, "tests/__init__.py": "", "tests/support/usage_lock.py": ""}
+                self.assertEqual(graph(files).seen, set(files))
+
+    def test_package_main(self):
+        files = {"entry.py": 'runpy.run_module("tests.a")', "tests/a/__init__.py": "",
+                 "tests/a/__main__.py": "", "tests/__init__.py": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
+    def test_static_paths_and_wrappers(self):
+        for code in [
+            'sys.path.insert(0, str(Path(__file__).resolve().parent / ".." / "tests"))\nimport helper',
+            'HERE=os.path.dirname(__file__)\nsubprocess.run(["python","helper.py"],'
+            'cwd=os.path.join(HERE,"..","tests"))',
+            'def run(cmd): subprocess.run(cmd)\nexe=sys.executable\nrun([exe,"tests/helper.py"])',
+            'def run(cmd): subprocess.Popen(cmd)\nrun([sys.executable,"tests/helper.py"])',
+            'def load(x): runpy.run_path(x)\nload("tests/helper.py")',
+            'def load(x): importlib.util.spec_from_file_location("a", x)\nload("tests/helper.py")',
+            'subprocess.check_call([exe, "--flag", "tests/helper.py"])',
+            'from subprocess import run as start\nstart(["python", "tests/helper.py"])',
+        ]:
+            with self.subTest(code=code):
+                self.assertIn("tests/helper.py", graph({"tools/a.py": code, "tests/helper.py": ""}).seen)
+
+    def test_dynamic_and_noncode(self):
+        for code in ["sys.path.append(dynamic)", "runpy.run_module(expr)", "runpy.run_path(expr)",
+                     "subprocess.Popen([sys.executable, script])", 'subprocess.call(["py", "-m", x])',
+                     'subprocess.run(["python","foo.py"],cwd=x)', 'runpy.run_path("x.txt")',
+                     'subprocess.check_output(["python","x.txt"])', "import tests.missing"]:
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                graph({"entry.py": code, "x.txt": "", "tests/foo.py": ""})
+        graph({"tests/a.py": "runpy.run_module(expr)"})
+        result = graph({"a.py": "runpy.run_module(expr)", "tests/lib.py": ""},
+                       dynamic_loads={"a.py": {"targets": ["tests/lib.py"]}})
+        self.assertIn("tests/lib.py", result.seen)

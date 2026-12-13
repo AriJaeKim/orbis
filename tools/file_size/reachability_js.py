@@ -1,0 +1,237 @@
+"""Conservative JS/TS, Vite, Node and HTML dependency resolution."""
+import json
+import re
+from html.parser import HTMLParser
+from posixpath import basename, dirname
+
+from .constants import JS, require
+from .globs import matches, path
+from .js_tokens import collection, group, literal, properties, tokens
+
+PLATFORMS = ("", ".ios", ".android", ".native")
+ENTRY_KEYS = {"main", "module", "exports", "bin", "browser"}
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from strings(item)
+
+
+def ancestors(folder):
+    while folder:
+        yield folder
+        folder = dirname(folder)
+    yield "."
+
+
+def resolve(g, target, data=(), glob=False):
+    if glob or "*" in target:
+        g.resolve([p for p in g.blobs if matches(p, target)], data)
+        return
+    candidates = [target]
+    if target.endswith(".js"):
+        candidates += [target.removesuffix(".js") + ext for ext in (".ts", ".tsx")]
+    if target not in g.blobs:
+        for prefix in (target, path(target, "index")):
+            candidates.extend(prefix + platform + ext for platform in PLATFORMS for ext in JS)
+    g.resolve(candidates, data)
+
+
+def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
+    if spec is None:
+        g.dynamic("JS dependency")
+        return
+    spec = spec.partition("?")[0]
+    if spec.startswith(("https:", "http:", "//", "data:", "blob:")):
+        return
+    folder = dirname(name) if folder is None else folder
+    if spec.startswith("/"):
+        root = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), folder)
+        resolve(g, path(root, spec.lstrip("/")), data)
+    elif direct or spec.startswith("."):
+        resolve(g, path(folder, spec), data)
+    else:
+        for base in ancestors(folder):
+            aliases = sorted(g.aliases.get(base, []),
+                             key=lambda alias: ("*" in alias[0], -len(alias[0])))
+            for key, targets, prefix in aliases:
+                before, star, after = key.partition("*")
+                if star and spec.startswith(before) and spec.endswith(after):
+                    sub = spec[len(before):len(spec)-len(after)]
+                elif spec == key or prefix and spec.startswith(key.rstrip("/") + "/"):
+                    sub = spec[len(key):]
+                else:
+                    continue
+                for target in targets:
+                    mapped = target.replace("*", sub) if star else target + sub
+                    if not mapped.startswith(("http:", "https:", "//")):
+                        resolve(g, path(base, mapped), data)
+                return
+            if spec.startswith("#") and path(base, "package.json") in g.blobs:
+                break
+        require(not spec.startswith("#"), f"{name}: unresolved {spec}")
+
+
+def manifest(g, name, source):
+    from . import reachability_shell as shell
+
+    base = dirname(name) or "."
+    obj = json.loads(source)
+    aliases = g.aliases.setdefault(base, [])
+    if basename(name) == "tsconfig.json":
+        opts = obj.get("compilerOptions", {})
+        for key, values in opts.get("paths", {}).items():
+            aliases.append((key, [path(opts.get("baseUrl", "."), v) for v in values], False))
+    elif basename(name) == "package.json":
+        for key, value in obj.get("imports", {}).items():
+            targets = [v for v in strings(value) if v.startswith(".")]
+            require(targets, f"{name}: unsupported imports target")
+            aliases.append((key, targets, False))
+        for key in ENTRY_KEYS:
+            for target in strings(obj.get(key)):
+                resolve(g, path(base, target))
+        for script in ("build", *shell.INSTALL):
+            shell.npm(g, base, script, required=False)
+    else:
+        build = obj.get("build", {})
+        for key in ("beforeBuildCommand", "beforeDevCommand"):
+            step = build.get(key)
+            if step:
+                cwd = dirname(base) or "."
+                if isinstance(step, dict):
+                    cwd = path(cwd, step.get("cwd", "."))
+                    step = step["script"]
+                shell.scan(g, name, step, cwd)
+
+
+def vite(g, name, source):
+    parts = tokens(source)
+    root = dirname(name) or "."
+    if "default" not in parts:
+        g.dynamic("Vite config")
+        return
+    start = parts.index("{", parts.index("default"))
+    _, end = group(parts, start)
+    config = properties(parts[start:end+1])
+    resolve_config = properties(config.get("resolve", ["{", "}"]))
+    if "alias" in resolve_config:
+        aliases = resolve_config["alias"]
+        if aliases[0] == "[":
+            entries = [(literal(obj["find"]), obj["replacement"])
+                       for obj in map(properties, collection(aliases))]
+        else:
+            entries = properties(aliases).items()
+        for key, expr in entries:
+            target = static_path(expr)
+            require(key and target, "non-literal Vite alias")
+            g.aliases.setdefault(root, []).append((key, [target], True))
+    build = properties(config.get("build", ["{", "}"]))
+    rollup = properties(build.get("rollupOptions", ["{", "}"]))
+    if "input" not in rollup:
+        index = path(root, "index.html")
+        if index in g.blobs:
+            g.promote(index)
+        return
+    inputs = rollup["input"]
+    if inputs[0] == "{":
+        values = properties(inputs).values()
+    elif inputs[0] == "[":
+        values = collection(inputs)
+    else:
+        values = [inputs]
+    for expr in values:
+        target = static_path(expr)
+        if not target:
+            g.dynamic("Vite input")
+        else:
+            resolve(g, path(root, target))
+
+
+def static_path(expr):
+    if (expr[:2] == ["path", "."] and expr[2:3] in (["resolve"], ["join"])
+            or expr[:2] in (["resolve", "("], ["join", "("])):
+        args, end = group(expr, expr.index("("))
+        if end == len(expr) - 1 and args[0] == ["__dirname"]:
+            pieces = list(map(literal, args[1:]))
+            if pieces and all(pieces):
+                return path(*pieces)
+    return literal(expr)
+
+
+def javascript(g, name, source, cwd=None):
+    from .node import processes
+
+    ts = tokens(source)
+    if basename(name).startswith("vite.config.") and "default" in ts:
+        # Vitest-only setup functions can contain executable imports of test helpers.
+        start = ts.index("{", ts.index("default"))
+        fields, end = group(ts, start)
+        keep = [field for field in fields if (literal(field[:1]) or field[0]) != "test"]
+        ts = ts[:start+1] + [t for field in keep for t in field + [","]] + ts[end:]
+    processes(g, name, ts)
+    for i, word in enumerate(ts):
+        following = ts[i+1:i+6]
+        if word in {"Worker", "SharedWorker"} and following[:1] == ["("]:
+            args, _ = group(ts, i + 1)
+            expr = args[0]
+            if expr[:3] == ["new", "URL", "("]:
+                expr = group(expr, 2)[0][0]
+            dependency(g, name, literal(expr), data=(), folder=cwd)
+        elif (word == "import" and following[:3] == [".", "meta", "."]
+              and following[3:4] in (["glob"], ["globEager"])):
+            args, _ = group(ts, i + 5)
+            for expr in collection(args[0]) if args[0][0] == "[" else [args[0]]:
+                spec = literal(expr)
+                if spec and spec.startswith("!"):
+                    continue
+                dependency(g, name, spec, data=(), folder=cwd)
+        elif word in {"import", "require"} and following[:1] == ["("]:
+            args, _ = group(ts, i + 1)
+            dependency(g, name, literal(args[0]), folder=cwd)
+        elif word in {"import", "from"} and literal(following[:1]):
+            dependency(g, name, literal(following[:1]), folder=cwd)
+
+
+class Page(HTMLParser):
+    def __init__(self, g, name):
+        super().__init__()
+        self.g, self.name = g, name
+        self.kind = None
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        if tag == "script":
+            self.kind = attr.get("type", "")
+            if attr.get("src"):
+                dependency(self.g, self.name, attr["src"], direct=True, data=())
+        if tag == "link" and ({"stylesheet", "modulepreload"} & set(attr.get("rel", "").split())
+                              or attr.get("as") in {"script", "style"}):
+            dependency(self.g, self.name, attr["href"], direct=True, data=())
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.kind = None
+
+    def handle_data(self, data):
+        if self.kind == "importmap":
+            base = dirname(self.name) or "."
+            for k, target in json.loads(data)["imports"].items():
+                self.g.aliases.setdefault(base, []).append((k, [target], k.endswith("/")))
+        elif self.kind in {"", "module", "text/javascript", "application/javascript"}:
+            javascript(self.g, self.name, data)
+
+
+def scan(g, name, source):
+    if name.endswith(".html"):
+        page = Page(g, name)
+        page.feed(source)
+        page.close()
+    elif name.endswith(".css"):
+        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        for target in re.findall(r"""@import\s+(?:url\(\s*)?['"]?([^'"\s);]+)""", source):
+            dependency(g, name, target, direct=True, data=())
+    else:
+        javascript(g, name, source)

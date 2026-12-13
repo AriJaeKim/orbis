@@ -1,0 +1,73 @@
+"""Git object interface shared by the PR workflow and the local merge guard."""
+import argparse
+from datetime import datetime, timezone
+import subprocess
+import sys
+
+from .constants import BOOTSTRAP_PRE_GATE_SHA, EXPECTED_SEED, POLICY, BASELINE, WAIVERS, require
+from .git_io import Tree
+from .release_check import release
+from .state import Snapshot, verify
+from .waivers import allowance
+
+
+def self_check(tree):
+    policy = tree.json(POLICY)
+    seed = Snapshot.read(Tree(BOOTSTRAP_PRE_GATE_SHA), policy, seed=True)
+    candidate = Snapshot.read(tree, policy)
+    require(len(seed.files) == EXPECTED_SEED and seed.files == candidate.files, "incorrect seed")
+    require(not (candidate.retired or candidate.active or candidate.history), "unexpected bootstrap state")
+    verify(seed, candidate, datetime.now(timezone.utc), bootstrap=True)
+    print(f"PASS: {len(seed.files)} seeded, {len(seed.caps)} original, "
+          f"{len(candidate.caps)} candidate capped files, whole tree and anti-cramming")
+
+
+def run(args):
+    now = datetime.now(timezone.utc)
+    tree = Tree(args.candidate_tree)
+    if args.self_check:
+        self_check(tree)
+        return
+    if args.audit:
+        snapshot = Snapshot.read(tree, tree.json(POLICY))
+        for p, event in snapshot.active.items():
+            if not allowance(event, now):
+                print(f"warning: {p}: expired waiver")
+        print(f"{len(snapshot.files)} legacy files, {len(snapshot.active)} active records")
+        return
+    base = Tree(args.dev_sha if args.release_mode else args.base_sha)
+    policy = base.json(POLICY)
+    trusted = Snapshot.read(base, policy)
+    candidate = Snapshot.read(tree, policy)
+    ref = args.main_sha if args.release_mode else args.main_ref
+    main = None
+    if ref:
+        parent = Tree(ref)
+        has_state = BASELINE in parent.entries
+        require(has_state or WAIVERS not in parent.entries, "incomplete main state")
+        main = Snapshot.read(parent, policy, pre_gate=not has_state)
+    if args.release_mode:
+        release(trusted, main, candidate, now, main_has_state=has_state)
+    else:
+        verify(trusted, candidate, now, main=main)
+    print(f"PASS: checked {len(candidate.caps)} capped files")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--self-check", action="store_true")
+    modes.add_argument("--audit", action="store_true")
+    modes.add_argument("--release-mode", action="store_true")
+    modes.add_argument("--base-sha")
+    parser.add_argument("--dev-sha")
+    parser.add_argument("--main-sha")
+    parser.add_argument("--main-ref")
+    parser.add_argument("--candidate-tree", default="HEAD")
+    args = parser.parse_args()
+    if args.release_mode and not (args.dev_sha and args.main_sha):
+        parser.error("release requires both --dev-sha and --main-sha")
+    try:
+        run(args)
+    except (ValueError, KeyError, SyntaxError, TypeError, IndexError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"file-size gate: {exc}")
