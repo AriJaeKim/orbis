@@ -73,7 +73,7 @@ pub(super) fn admit(
             && !p.is_self
             && decision
                 .eligible_peers
-                .contains(&AutoDelegatePeer::from(&*p).peer_id)
+                .contains(&AutoDelegatePeer::from(p).peer_id)
     });
     services.fleet_peers = Some(Arc::new(Eligible(peers)));
     Ok(services)
