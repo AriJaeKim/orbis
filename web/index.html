@@ -83065,7 +83065,8 @@ function openServerOrigin(raw) {
         { key: "name", label: "Schedule Name", type: "text", required: true, placeholder: "e.g. Morning Fleet Health Check" },
         { key: "cadence", label: "Cadence / Cron", type: "text", required: true, half: true, mono: true, defaultVal: "hourly", placeholder: "every 30m, hourly, daily, or 0 9 * * *" },
         { key: "provider", label: "Provider", type: "provider_select", required: true, half: true, defaultVal: "auto" },
-        { key: "execution_mode", label: "Execution Mode", type: "select", half: true, defaultVal: "console", options: ["console", "delegate", "direct"], labels: { console: "Main Console (uses target thread's provider and model)", delegate: "Subagent (Delegate)", direct: "Direct CLI" } },
+        { key: "execution_mode", label: "Execution Mode", type: "select", half: true, defaultVal: "console", options: ["console", "delegate", "direct"],
+          labels: { console: "Main Console (uses target thread's provider and model)", delegate: "Subagent (Delegate)", direct: "Direct CLI" } },
         { key: "target_thread_id", label: "Target Thread", type: "text", half: true, defaultVal: "main-console" },
         { key: "prompt", label: "Prompt", type: "textarea", required: true, mono: true, placeholder: "Exact prompt executed on each scheduled run…" }
       ],
@@ -83338,6 +83339,17 @@ function openServerOrigin(raw) {
       dlgFields.appendChild(wrap);
       activeFieldControls[f.key] = ctrl;
     });
+    if (domainKey === "schedules") {
+      const { execution_mode: mode, provider } = activeFieldControls;
+      function syncProviders() {
+        for (const option of provider.options) {
+          option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama"].includes(option.value.trim().toLowerCase());
+          if (option.disabled && option.value === provider.value) provider.value = "auto";
+        }
+      }
+      mode.addEventListener("change", syncProviders);
+      syncProviders();
+    }
   }
 
   function openCustomConfigModal(domainKey, entryId) {
@@ -83491,6 +83503,11 @@ function openServerOrigin(raw) {
           nextEntry.sync_target = "daemon";
           statusMsg = "Saved to daemon";
           statusTone = "is-ok";
+        } else if (res.status >= 400 && res.status < 500) {
+          const error = res.data?.error;
+          const detail = error?.message || res.data?.message || error?.code || (typeof error === "string" && error) || (typeof res.data === "string" && res.data);
+          setFeedback("Schedule rejected (HTTP " + res.status + ")" + (detail ? " ? " + detail : ""), "is-err");
+          return;
         } else {
           nextEntry.sync_target = "local";
           statusMsg = "Saved locally (daemon offline or unavailable)";

@@ -2347,15 +2347,34 @@ impl ScheduleService {
         if waiting > 0 && ram_blocked() {
             report.deferred_ram += waiting;
         } else if waiting > 0 {
-            if budget != Some(0) {
-                match self.store.tick_due_capped(now_ms, quota_windows, budget) {
-                    Ok(due) => {
-                        if let Some(b) = budget.as_mut() {
-                            *b = b.saturating_sub(due.len());
+            let mut spent = 0;
+            loop {
+                if budget != Some(0) {
+                    match self.store.tick_due_capped(now_ms, quota_windows, budget) {
+                        Ok(due) => {
+                            if let Some(b) = budget.as_mut() {
+                                *b = b.saturating_sub(due.len());
+                            }
+                            runs.extend(due);
                         }
-                        runs.extend(due);
+                        Err(err) => {
+                            report.store_error = Some(format_error_outcome(&err));
+                            break;
+                        }
                     }
-                    Err(err) => report.store_error = Some(format_error_outcome(&err)),
+                }
+                // A refused Console admission spends no dispatch slot. Only refill
+                // from fresh cadence work, never from this tick's retry queue.
+                if budget != Some(0) || !runs.iter().any(|r| r.execution_mode == ExecutionMode::Console) {
+                    break;
+                }
+                let before = report.deferred_busy;
+                let attempted = runs.len();
+                report = self.dispatch_runs(std::mem::take(&mut runs), now_ms, report);
+                spent += attempted - (report.deferred_busy - before);
+                budget = self.limits.max_dispatches_per_tick.map(|cap| cap.saturating_sub(spent));
+                if budget == Some(0) || report.deferred_busy == before {
+                    break;
                 }
             }
             if budget.is_some() {

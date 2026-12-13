@@ -77,3 +77,34 @@ test("native schedule editor sends console defaults and round-trips all modes",a
   assert.equal(calls[1][2].execution_mode,"direct");
   assert.equal(calls[1][2].target_thread_id,"another");
 });
+
+test("custom schedules filter Delegate providers and keep rejected edits open", async () => {
+  const fields = [{key:"provider",type:"provider_select"},
+    {key:"execution_mode",type:"select",options:["console","delegate","direct"]}];
+  const feedback = [];
+  const ctx = {
+    document:{...document,querySelector:()=>null}, dlgFields:el("div"), dlgSaveBtn:{},
+    DOMAIN_SCHEMAS:{schedules:{fields,supportsDaemonApi:true}}, activeDomain:"schedules",
+    activeEditingId:null, dlgEnabledToggle:null, readStore:()=>({}), slugify:s=>s,
+    getProviderOptions:()=>["auto","bonsai","ollama","codex"].map(value=>({value,label:value})),
+    parseScheduleCadence:()=>({every_secs:60}), setFeedback:(...args)=>feedback.push(args),
+    apiJson:async()=>({ok:false,status:400,data:{error:{message:"Unsupported provider"}}}),
+    writeStore:()=>assert.fail("rejected edits must not be saved locally"),
+    closeModal:()=>assert.fail("keep the modal open")
+  };
+  vm.runInNewContext(slice("function buildFormFields(domainKey,", "function openCustomConfigModal(")
+    + slice("async function saveActiveModalEntry(", "async function toggleCustomEntry("), ctx);
+  ctx.buildFormFields("schedules",{execution_mode:"delegate",provider:"bonsai"});
+  const {provider,execution_mode:mode} = ctx.activeFieldControls;
+  const choices = ()=>provider.options.filter(o=>!o.hidden && !o.disabled).map(o=>o.value);
+  assert.deepEqual(choices(),["auto","codex"]);
+  assert.equal(provider.value,"auto");
+  mode.value="direct"; mode.change();
+  assert.equal(choices().length,4);
+  provider.value="ollama"; mode.value="delegate"; mode.change();
+  assert.equal(provider.value,"auto");
+  await ctx.saveActiveModalEntry();
+  assert.match(feedback.at(-1)[0],/400.*Unsupported provider/);
+  assert.equal(feedback.at(-1)[1],"is-err");
+  assert.equal(ctx.dlgSaveBtn.disabled,false);
+});

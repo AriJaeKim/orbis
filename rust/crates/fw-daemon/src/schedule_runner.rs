@@ -82,6 +82,10 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_ascii_lowercase)
+                    .filter(|p| {
+                        run.execution_mode != crate::schedules::ExecutionMode::Delegate
+                            || !matches!(p.as_str(), "bonsai" | "ollama")
+                    })
             })
             .unwrap_or_else(|| "auto".to_owned());
         let model = if run.execution_mode == crate::schedules::ExecutionMode::Delegate {

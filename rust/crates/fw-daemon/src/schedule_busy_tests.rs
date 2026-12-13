@@ -1,0 +1,118 @@
+    #[test]
+    fn schedule_busy_console_releases_claim_then_posts_once_with_private_executor() {
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let reply = Arc::new(Reply("done".into()));
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(reply.clone());
+        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
+            .with_cloud_fallback_snapshot(Arc::new(|| {
+                Some((json!({"provider_pacing_modes":{"codex":"hold"}}), json!({})))
+            }));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("busy")).unwrap();
+        input["provider"] = json!("codex");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        let now = at(NOW).timestamp_millis();
+        let queued = service.request_run(id, now).unwrap();
+        let marker = dir.join("schedule-outputs").join(id).join("1.started");
+        let guard = web.hold_schedule_test_prompt("main-console");
+        for i in 0..3 {
+            if i == 2 {
+                server
+                    .active_web_prompts
+                    .store(MAX_CONCURRENT_WEB_PROMPTS, Ordering::Release);
+            }
+            let report = service.tick(now + i);
+            assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");
+            assert!(!marker.exists());
+            assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
+            assert_eq!(
+                service.store().get(id).unwrap().unwrap().run_history,
+                queued.run_history
+            );
+        }
+        drop(guard);
+        server.active_web_prompts.store(0, Ordering::Release);
+        assert_eq!(service.tick(now + 3).succeeded, 1);
+        assert_eq!(service.tick(now + 4).succeeded, 0);
+        assert!(marker.exists());
+        let messages = svc.get_thread("main-console").unwrap().messages;
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages[0]
+                .content
+                .contains(&queued.run_history[0].occurrence_id)
+        );
+        assert_eq!(messages[1].content, "done");
+    }
+
+    #[test]
+    fn schedule_busy_console_preserves_every_accepted_run_at_capacity() {
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let reply = Arc::new(Reply("done".into()));
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(reply.clone());
+        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
+            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let row = create_schedule(&access, &hourly_schedule("backlog"));
+        let id = row["id"].as_str().unwrap();
+        let guard = web.hold_schedule_test_prompt("main-console");
+        for i in 0..MAX_RUN_HISTORY {
+            service.request_run(id, i as i64).unwrap();
+        }
+        let queued = service.store().get(id).unwrap().unwrap();
+        let due = queued.next_run_at_ms.unwrap();
+        assert_eq!(service.tick(due).deferred_busy, MAX_RUN_HISTORY);
+        assert!(matches!(service.request_run(id, due), Err(crate::schedules::ScheduleError::Backlogged)));
+        assert_eq!(service.store().get(id).unwrap().unwrap(), queued);
+        drop(guard);
+        assert_eq!(service.tick(due + 1).succeeded, MAX_RUN_HISTORY);
+        let messages = svc.get_thread("main-console").unwrap().messages;
+        assert_eq!(messages.len(), MAX_RUN_HISTORY * 2);
+        for run in queued.run_history {
+            assert_eq!(messages.iter().filter(|m| m.content.contains(&run.occurrence_id)).count(), 1);
+        }
+        assert_eq!(service.tick(due + 2).succeeded, 1);
+    }
+
+    #[test]
+    fn schedule_busy_console_retry_leaves_one_dispatch_for_due_direct() {
+        let (dir, svc, _) = session_harness();
+        let reply = Arc::new(Reply("done".into()));
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(reply.clone());
+        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
+            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), Some(web.clone()));
+        let access = ScheduleAccess::open_with_limits(
+            &dir,
+            Box::new(dispatcher),
+            crate::schedules::ScheduleResourceLimits::daemon_default(),
+            Some(Arc::new(|| Some(50.0))),
+        );
+        let service = access.service().unwrap();
+        let console = create_schedule(&access, &hourly_schedule("busy"));
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("direct")).unwrap();
+        input["execution_mode"] = json!("direct");
+        input["provider"] = json!("codex");
+        input["cadence"]["interval_secs"] = json!(60);
+        let direct = create_schedule(&access, input.to_string().as_bytes());
+        let id = direct["id"].as_str().unwrap();
+        let due = service.store().get(id).unwrap().unwrap().next_run_at_ms.unwrap();
+        let _guard = web.hold_schedule_test_prompt("main-console");
+        service.request_run(console["id"].as_str().unwrap(), due - 1).unwrap();
+        assert_eq!(service.tick(due - 1).deferred_busy, 1);
+        for now in [due, due + 60_000] {
+            let report = service.tick(now);
+            assert_eq!((report.deferred_busy, report.succeeded, report.deferred_cap), (1, 1, 0), "{report:?}");
+        }
+        assert_eq!(service.store().get(id).unwrap().unwrap().run_count, 2);
+    }
