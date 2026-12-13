@@ -1,3 +1,4 @@
+export * from "./threadFilters";
 // Pure view-model logic for the standalone T3-style Threads Workspace drawer.
 // Mirrors fw-daemon's `GET /v1/threads` (and optional delegate lineage records)
 // plus live run status. Fail-closed on unknown/invalid timestamps, counts, and fields.
@@ -139,10 +140,6 @@ function asNonEmptyTrimmed(value: unknown): string | null {
 
 function asStringOrDefault(value: unknown, fallback: string): string {
   return asNonEmptyString(value) ?? fallback;
-}
-
-function safeLower(value: unknown): string {
-  return typeof value === "string" ? value.toLowerCase() : "";
 }
 
 function normalizeRunState(value: unknown): ThreadRunState {
@@ -419,47 +416,6 @@ export function groupThreadsByParent(threads: readonly ThreadSummaryView[]): Thr
     group.children.sort(compareThreadsDesc);
   }
   return groups;
-}
-
-function matchesFilter(thread: ThreadSummaryView, filter: ThreadFilter): boolean {
-  if (filter === "archived") return thread.archived === true;
-  if (thread.archived) return false;
-  switch (filter) {
-    case "all":
-      return true;
-    case "active":
-      return (
-        thread.runState === "starting" ||
-        thread.runState === "working" ||
-        thread.runState === "waiting"
-      );
-    case "completed":
-      return thread.runState === "completed";
-  }
-}
-
-function matchesSearch(thread: ThreadSummaryView, normalizedQuery: string): boolean {
-  if (normalizedQuery.length === 0) return true;
-  if (safeLower(thread.title).includes(normalizedQuery)) return true;
-  if (safeLower(thread.provider).includes(normalizedQuery)) return true;
-  if (safeLower(thread.model).includes(normalizedQuery)) return true;
-  if (safeLower(thread.category).includes(normalizedQuery)) return true;
-  return false;
-}
-
-/**
- * Filter threads by run-state filter (`all` | `active` | `completed`) and
- * case-insensitive substring match on `title`, `provider`, `model`, or `category`.
- */
-export function filterThreads(
-  threads: readonly ThreadSummaryView[],
-  filter: ThreadFilter,
-  searchQuery: string = "",
-): ThreadSummaryView[] {
-  const normalizedQuery = typeof searchQuery === "string" ? searchQuery.trim().toLowerCase() : "";
-  return threads.filter(
-    (thread) => matchesFilter(thread, filter) && matchesSearch(thread, normalizedQuery),
-  );
 }
 
 /** Compute live badge totals across all threads. */
