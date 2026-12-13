@@ -46,7 +46,7 @@ test("native schedule editor sends console defaults and round-trips all modes",a
   const fields={}, calls=[];
   const ctx={document,el,$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
     fwsField:(label,input)=>fields[label]=input,fwsToast(){},fwsRefresh(){},fwsEnabled:s=>s.status==="active",
-    fwsCall:(...args)=>calls.push(args),FWS:{presets:[],providers:["auto"],providerLabels:{},units:[["hours",3600]],promptMaxBytes:8192}};
+    fwsCall:(...args)=>calls.push(args),FWS:{presets:[],providers:["auto","bonsai","ollama","codex"],providerLabels:{},units:[["hours",3600]],promptMaxBytes:8192}};
   const dialog=vm.runInNewContext(slice("function fwsBuildDialog()", "function fwsOpenDialog(")+";fwsBuildDialog()",ctx);
   dialog.fwsLoad(null);
   const submit=()=>dialog.children[0].submit({preventDefault(){}});
@@ -60,6 +60,15 @@ test("native schedule editor sends console defaults and round-trips all modes",a
   assert.equal(calls[0][2].cadence.interval_secs,3600);
   dialog.fwsLoad({...calls[0][2],id:"daily",execution_mode:"delegate",target_thread_id:"team"});
   assert.equal(mode.value,"delegate");
+  const provider=fields.Provider;
+  const choices=()=>provider.options.filter(o=>!o.hidden && !o.disabled).map(o=>o.value);
+  assert.deepEqual(choices(),["auto","codex"]);
+  mode.value="console"; mode.change();
+  assert.deepEqual(choices(),["auto","bonsai","ollama","codex"]);
+  provider.value="ollama"; fields.Model.value="qwen4-35b";
+  mode.value="delegate"; mode.change();
+  assert.equal(provider.value,"auto");
+  assert.equal(fields.Model.value,"");
   assert.equal(fields["Target Thread"].value,"team");
   mode.value="direct"; fields["Target Thread"].value="another";
   await submit();

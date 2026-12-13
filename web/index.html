@@ -51171,6 +51171,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       option.value = value;
       mode.appendChild(option);
     }
+    function syncDelegateProviders() {
+      for (const option of provider.options) {
+        option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama"].includes(option.value);
+        if (option.disabled && option.value === provider.value) {
+          provider.value = "auto";
+          populateModels("auto", "");
+        }
+      }
+    }
+    mode.addEventListener("change", syncDelegateProviders);
     const targetThread = el("input", "fws-input");
     targetThread.placeholder = "main-console";
     targetThread.maxLength = 64;
@@ -51277,6 +51287,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       provider.value = s && FWS.providers.includes(s.provider) ? s.provider : "auto";
       populateModels(provider.value, s && s.model ? String(s.model) : "");
       mode.value = s?.execution_mode || "console";
+      syncDelegateProviders();
       targetThread.value = s?.target_thread_id || "main-console";
       enabled.checked = s ? fwsEnabled(s) : true;
       cron.value = s?.cadence?.expression || s?.cron || "0 9 * * *";

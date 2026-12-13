@@ -15768,14 +15768,15 @@ mod tests {
             .map(|s| s.id)
             .collect();
         let run = schedule_run(&ids[0]);
-        for _ in 0..MAX_PENDING_MANUAL_RUNS {
+        for id in ids.iter().take(MAX_PENDING_MANUAL_RUNS) {
+            let run = schedule_run(id);
             assert_eq!(send_schedules(&access, &post(&run, &hdr, b"")).status, 202);
         }
         let refused = send_schedules(&access, &post(&run, &hdr, b""));
         assert_eq!(refused.status, 429);
         assert_eq!(code(&refused), "schedule_run_backlog_full");
         let run_count = service.store().get(&ids[0]).unwrap().unwrap().run_count;
-        assert_eq!(usize::try_from(run_count).unwrap(), MAX_PENDING_MANUAL_RUNS);
+        assert_eq!(run_count, 1);
         // One tick drains the backlog and run-now works again.
         let report = service.tick(now_ms);
         assert_eq!(

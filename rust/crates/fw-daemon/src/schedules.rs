@@ -463,6 +463,28 @@ pub fn compact_prompt_preview(prompt: &str) -> String {
 }
 
 impl ScheduleRecord {
+    fn validate_delegate_provider(&self) -> Result<(), ScheduleError> {
+        if self.execution_mode == ExecutionMode::Delegate
+            && self.provider.as_deref().is_some_and(|p| {
+                p.eq_ignore_ascii_case("bonsai") || p.eq_ignore_ascii_case("ollama")
+            })
+        {
+            return Err(ScheduleError::InvalidInput("unsupported delegate provider".into()));
+        }
+        Ok(())
+    }
+
+    fn reserve_run_slot(&mut self) -> bool {
+        if self.run_history.len() < MAX_RUN_HISTORY {
+            return true;
+        }
+        let Some(index) = self.run_history.iter().position(|r| r.status != OccurrenceStatus::Pending) else {
+            return false;
+        };
+        self.run_history.remove(index);
+        true
+    }
+
     /// Project this record into a compact list row without serializing the full `prompt`.
     pub fn to_compact(&self) -> CompactScheduleRecord {
         CompactScheduleRecord {
@@ -515,7 +537,7 @@ pub struct DueScheduleRun {
     pub occurrence_id: String,
 }
 
-/// Fired occurrences retained per schedule; the oldest entry is evicted first.
+/// Fired occurrences retained per schedule; only the oldest terminal entry may be evicted.
 pub const MAX_RUN_HISTORY: usize = 10;
 /// Upper bound (bytes, cut at a char boundary) for stored outcome summaries.
 pub const MAX_OUTCOME_SUMMARY_LEN: usize = 256;
@@ -1238,6 +1260,7 @@ impl ScheduleStore {
                 last_outcome: None,
                 run_history: Vec::new(),
             };
+            record.validate_delegate_provider()?;
             staged.insert(id, record.clone());
             Ok((true, record))
         })
@@ -1405,6 +1428,7 @@ impl ScheduleStore {
                 record.category = category;
             }
             if record.category == ScheduleCategory::ModelCalibration { record.execution_mode = ExecutionMode::Direct; }
+            record.validate_delegate_provider()?;
             let resumed =
                 status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;
             if let Some(status) = status {
@@ -1438,6 +1462,9 @@ impl ScheduleStore {
                     "a completed schedule cannot be run".into(),
                 ));
             }
+            if !record.reserve_run_slot() {
+                return Err(ScheduleError::Backlogged);
+            }
             record.run_count = record.run_count.saturating_add(1);
             record.last_run_at_ms = Some(now_ms);
             if record
@@ -1448,10 +1475,6 @@ impl ScheduleStore {
                 record.next_run_at_ms = None;
             }
             let occurrence_id = occurrence_id_for(&record.id, record.run_count, now_ms);
-            if record.run_history.len() >= MAX_RUN_HISTORY {
-                let excess = record.run_history.len() + 1 - MAX_RUN_HISTORY;
-                record.run_history.drain(..excess);
-            }
             record.run_history.push(ScheduleRunRecord {
                 occurrence_id: occurrence_id.clone(),
                 run_number: record.run_count,
@@ -1647,16 +1670,16 @@ impl ScheduleStore {
                     }
                 };
 
+                // Leave the same occurrence due until a terminal slot is available.
+                if !record.reserve_run_slot() {
+                    continue;
+                }
                 record.run_count = next_run_count;
                 record.last_run_at_ms = Some(now_ms);
                 record.status = next_status;
                 record.next_run_at_ms = next_run_at_ms;
                 let occurrence_id =
                     occurrence_id_for(&record.id, next_run_count, scheduled_for_ms);
-                if record.run_history.len() >= MAX_RUN_HISTORY {
-                    let excess = record.run_history.len() + 1 - MAX_RUN_HISTORY;
-                    record.run_history.drain(..excess);
-                }
                 record.run_history.push(ScheduleRunRecord {
                     occurrence_id: occurrence_id.clone(),
                     run_number: next_run_count,
@@ -3866,6 +3889,10 @@ mod tests {
             assert_eq!(due.len(), 1);
             assert_eq!(due[0].run_number, run as u64);
             tokens.push(due[0].occurrence_id.clone());
+            if run <= evicted_runs {
+                store.record_occurrence_outcome(&created.id, &tokens[run - 1],
+                    outcome(OccurrenceStatus::Succeeded, now_ms, "done")).unwrap();
+            }
             let history_len = store.get(&created.id).unwrap().unwrap().run_history.len();
             assert_eq!(history_len, run.min(MAX_RUN_HISTORY));
         }
@@ -3882,7 +3909,7 @@ mod tests {
         let expected: Vec<&str> = tokens[evicted_runs..].iter().map(String::as_str).collect();
         assert_eq!(kept, expected);
 
-        // Evicted (never-reported) occurrences are stale and change nothing.
+        // Evicted terminal occurrences are stale and change nothing.
         for token in &tokens[..evicted_runs] {
             assert_eq!(
                 store
@@ -3920,6 +3947,11 @@ mod tests {
         assert_eq!(after.run_history[1].status, OccurrenceStatus::Pending);
         assert_eq!(after.run_count, record.run_count);
         assert_eq!(after.next_run_at_ms, record.next_run_at_ms);
+
+        // Once the first terminal run is gone, skip older pending runs to evict the other.
+        store.run_now(&created.id, 1).unwrap();
+        let (mixed, _) = store.run_now(&created.id, 2).unwrap();
+        assert_eq!(&mixed.run_history[..MAX_RUN_HISTORY - 2], &after.run_history[1..MAX_RUN_HISTORY - 1]);
     }
 
     #[test]
@@ -4664,8 +4696,12 @@ mod tests {
             .store()
             .create(interval_req("busy", 900), 0)
             .unwrap();
-        for _ in 0..MAX_PENDING_MANUAL_RUNS {
+        for _ in 0..MAX_RUN_HISTORY {
             service.request_run(&created.id, 1_000).unwrap();
+        }
+        for i in MAX_RUN_HISTORY..MAX_PENDING_MANUAL_RUNS {
+            let other = service.store().create(interval_req(&format!("other{i}"), 900), 0).unwrap();
+            service.request_run(&other.id, 1_000).unwrap();
         }
         assert_eq!(service.pending_runs(), MAX_PENDING_MANUAL_RUNS);
         assert!(matches!(
@@ -4673,7 +4709,7 @@ mod tests {
             Err(ScheduleError::Backlogged)
         ));
         // The refused run was never counted.
-        let full = u64::try_from(MAX_PENDING_MANUAL_RUNS).unwrap();
+        let full = u64::try_from(MAX_RUN_HISTORY).unwrap();
         assert_eq!(
             service.store().get(&created.id).unwrap().unwrap().run_count,
             full

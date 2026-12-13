@@ -88,7 +88,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             if provider == "auto" {
                 None
             } else {
-                explicit_model.filter(|m| m != "auto").or_else(|| {
+                explicit_model.filter(|m| !m.eq_ignore_ascii_case("auto")).or_else(|| {
                     let kind = SCHEDULE_TOOL_CAPABLE_PROVIDERS
                         .into_iter()
                         .find(|&kind| provider_aliases(kind).contains(&provider.as_str()))?;

@@ -127,6 +127,39 @@ mod schedule_routes {
     }
 
     #[test]
+    fn schedule_busy_console_preserves_every_accepted_run_at_capacity() {
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let reply = Arc::new(Reply("done".into()));
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(reply.clone());
+        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
+            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let row = create_schedule(&access, &hourly_schedule("backlog"));
+        let id = row["id"].as_str().unwrap();
+        let guard = web.hold_schedule_test_prompt("main-console");
+        for i in 0..MAX_RUN_HISTORY {
+            service.request_run(id, i as i64).unwrap();
+        }
+        let queued = service.store().get(id).unwrap().unwrap();
+        let due = queued.next_run_at_ms.unwrap();
+        assert_eq!(service.tick(due).deferred_busy, MAX_RUN_HISTORY);
+        assert!(matches!(service.request_run(id, due), Err(crate::schedules::ScheduleError::Backlogged)));
+        assert_eq!(service.store().get(id).unwrap().unwrap(), queued);
+        drop(guard);
+        assert_eq!(service.tick(due + 1).succeeded, MAX_RUN_HISTORY);
+        let messages = svc.get_thread("main-console").unwrap().messages;
+        assert_eq!(messages.len(), MAX_RUN_HISTORY * 2);
+        for run in queued.run_history {
+            assert_eq!(messages.iter().filter(|m| m.content.contains(&run.occurrence_id)).count(), 1);
+        }
+        assert_eq!(service.tick(due + 2).succeeded, 1);
+    }
+
+    #[test]
     fn schedule_legacy_foreign_targets_survive_store_writes_and_use_console() {
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);
@@ -205,6 +238,9 @@ mod schedule_routes {
             let mut create: Value = serde_json::from_slice(&hourly_schedule(provider)).unwrap();
             create["execution_mode"] = json!("delegate");
             create["provider"] = json!(provider);
+            if provider == "codex" {
+                create["model"] = json!("AuTo");
+            }
             let row = create_schedule(&access, create.to_string().as_bytes());
             let id = row["id"].as_str().unwrap();
             service.request_run(id, 1).unwrap();
@@ -307,6 +343,8 @@ mod schedule_routes {
             assert_eq!(send_schedules(&access, &raw).status, 401);
         }
         for change in [
+            json!({"execution_mode":"delegate","provider":"bonsai"}),
+            json!({"execution_mode":"delegate","provider":"OLLAMA"}),
             json!({"execution_mode":"unknown"}),
             json!({"execution_mode":null}),
             json!({"target_thread_id":"../other"}),
