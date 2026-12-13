@@ -125,6 +125,7 @@ pub(crate) struct ScheduleRoutes {
     sessions: Arc<SessionService>,
     web: WebHostConfig,
     policy: Option<AutoPolicyStore>,
+    live: Option<crate::live_routes::LiveServices>,
     eval: Option<ProviderEvalStore>,
     toggles: Option<ToggleStore>,
     slots: Arc<AtomicUsize>,
@@ -186,6 +187,7 @@ impl LoopbackServer {
             web,
             sessions: svc,
             policy: self.auto_policy.clone(),
+            live: self.live_services.clone(),
             eval: self.provider_eval.clone(),
             toggles: self.toggles.clone(),
             slots: self.active_web_prompts.clone(),
@@ -276,7 +278,7 @@ impl ScheduleRoutes {
             snap,
             self.toggles.as_ref(),
             self.policy.as_ref(),
-            BalanceContext::default(),
+            BalanceContext { live: self.live.as_ref(), ..Default::default() },
             Utc::now(),
         );
         let result = match placement {

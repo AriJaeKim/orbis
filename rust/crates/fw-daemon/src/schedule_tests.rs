@@ -137,6 +137,7 @@ mod schedule_routes {
         let reply = Arc::new(Reply("unused".into()));
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
+            .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
             .with_toggle_store(toggles)

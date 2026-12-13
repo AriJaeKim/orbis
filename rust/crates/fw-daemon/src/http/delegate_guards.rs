@@ -1,0 +1,114 @@
+use super::{Response, error};
+use crate::{
+    auto_policy::{AutoDelegateMode, AutoPolicy},
+    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_auto_delegate},
+    live_routes::*,
+    runner::SessionService,
+    web_host_routes::PromptExecutor,
+};
+use chrono::{DateTime, Utc};
+use std::sync::Arc;
+
+// Keep the role check and balancer on the same peer observation.
+struct Eligible(Vec<FleetPeer>);
+impl FleetPeersBackend for Eligible {
+    fn list_peers(&self) -> Vec<FleetPeer> {
+        self.0.clone()
+    }
+}
+
+pub(super) fn admit(
+    policy: &AutoPolicy,
+    prompt: &str,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    now: DateTime<Utc>,
+) -> Result<LiveServices, Response> {
+    let mut services = live.cloned().unwrap_or_default();
+    let hw = services
+        .hardware_prober
+        .as_ref()
+        .map(|p| p.probe_hardware())
+        .unwrap_or_default();
+    let open_prs_in_repo = services.pr_snapshot.as_ref().and_then(|p| {
+        let prs = p
+            .pr_snapshot(services.daemon_dir.as_deref(), now, false)
+            .open_prs;
+        if prs.ok {
+            u32::try_from(prs.count?).ok()
+        } else {
+            None
+        }
+    });
+    let resources = AutoDelegateResources {
+        ram_pct: hw.ram.used_pct,
+        disk_free_gb: hw.disk_c.free_gb,
+        open_prs_in_repo,
+    };
+    let mut peers = match (&services.fleet_peers, policy.auto_delegate_mode) {
+        (Some(source), AutoDelegateMode::FullFleet) => source.list_peers(),
+        _ => Vec::new(),
+    };
+    let observed: Vec<_> = peers.iter().map(AutoDelegatePeer::from).collect();
+    let decision = evaluate_auto_delegate(
+        policy,
+        &resources,
+        &policy.classify_prompt(prompt, &[]),
+        &observed,
+    );
+    if !decision.allow_delegate {
+        return Err(error(503, &decision.reason));
+    }
+    // A daemon without a loopback executor cannot launch local inference.
+    if let Some(exec) = &svc.loopback_executor {
+        let slots = exec
+            .provider_slot_snapshot()
+            .ok_or_else(|| error(503, "local_requests_unavailable"))?;
+        if slots.local_in_flight >= policy.resource_guards.max_concurrent_local_requests as usize {
+            return Err(error(503, "local_request_limit_reached"));
+        }
+    }
+    peers.retain(|p| {
+        p.online
+            && !p.is_self
+            && decision
+                .eligible_peers
+                .contains(&AutoDelegatePeer::from(&*p).peer_id)
+    });
+    services.fleet_peers = Some(Arc::new(Eligible(peers)));
+    Ok(services)
+}
+
+#[cfg(test)]
+pub(super) fn healthy() -> LiveServices {
+    sample(Some(20.), Some(200.), Some(0))
+}
+#[cfg(test)]
+pub(super) fn sample(ram: Option<f64>, disk: Option<f64>, count: Option<usize>) -> LiveServices {
+    struct Sample(Option<f64>, Option<f64>, Option<usize>);
+    impl HardwareProbeBackend for Sample {
+        fn probe_hardware(&self) -> HardwareReport {
+            let mut report = HardwareReport::default();
+            report.ram.used_pct = self.0;
+            report.disk_c.free_gb = self.1;
+            report
+        }
+    }
+    impl PrSnapshotBackend for Sample {
+        fn pr_snapshot(
+            &self,
+            _: Option<&std::path::Path>,
+            _: DateTime<Utc>,
+            _: bool,
+        ) -> PrSnapshots {
+            let mut snap = PrSnapshots::unavailable();
+            snap.open_prs.ok = self.2.is_some();
+            snap.open_prs.count = self.2;
+            snap
+        }
+    }
+    let backend = Arc::new(Sample(ram, disk, count));
+    LiveServices::new()
+        .with_hardware_prober(backend.clone())
+        .with_pr_snapshot(backend)
+}
