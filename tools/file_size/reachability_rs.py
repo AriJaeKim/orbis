@@ -15,9 +15,11 @@ ATTRIBUTES = re.compile(
     r"((?:#\s*\[[^\]]+\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;"
 )
 RUST_TEXT = re.compile(
-    r'//[^\n]*|/\*.*?\*/|[bc]?r(?P<hash>#*)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"'
+    r'[bc]?r(?P<hash>#*)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"'
     r"|b?'(?:[^'\\\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'", re.S
 )
+COMMENT_OR_LITERAL = re.compile(r"//[^\n]*|/\*|" + RUST_TEXT.pattern, re.S)
+BLOCK_EDGE = re.compile(r"/\*|\*/")
 INCLUDE = re.compile(
     RUST_TEXT.pattern + r"|\b(?P<kind>include(?:_str|_bytes)?)\s*!\s*[(\[{]\s*", re.S
 )
@@ -59,7 +61,25 @@ def targets(blobs):
 
 
 def clean(text):
-    return RUST_TEXT.sub(lambda m: " " if m[0].startswith("/") else m[0], text)
+    """Outside comments skip literals. Inside a block only nested delimiters count."""
+    parts = []
+    start = pos = 0
+    while token := COMMENT_OR_LITERAL.search(text, pos):
+        pos = token.end()
+        if not token[0].startswith("/"):
+            continue
+        parts.extend((text[start:token.start()], " "))
+        if token[0] == "/*":
+            depth = 1
+            while depth:
+                edge = BLOCK_EDGE.search(text, pos)
+                if not edge:
+                    raise ValueError("unterminated Rust block comment")
+                depth += 1 if edge[0] == "/*" else -1
+                pos = edge.end()
+        start = pos
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def modules(filename, text, roots):
@@ -86,9 +106,9 @@ def test_modules(blobs, roots):
 
 ENV_CALL = re.compile(
     RUST_TEXT.pattern + r"|\buse\s+(?:::)?(?:\w+\s*::\s*)+set_var\s*;"
-    r"|(?:(?:\.|(?P<ufcs>\bCommand\s*::))\s*(?:r#)?(?P<method>envs?)\b"
+    r"|(?:(?:\.|(?P<ufcs>(?P<command>\bCommand\s*)?::))\s*(?:r#)?(?P<method>envs?)\b"
     r"|\b(?P<setter>set_var)\b)"
-    r"(?:\s*(?:::\s*<[^;]*?>\s*)?(?P<open>\())?", re.S
+    r"(?:\s*(?:(?:::\s*)?<[^;]*?>\s*)?(?P<open>\())?", re.S
 )
 ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[][(){},]", re.S)
 SITE_TOKEN = re.compile(RUST_TEXT.pattern + r"|\w+|\S", re.S)
@@ -159,10 +179,10 @@ def environment_digest(text):
                 args = args[1:]  # explicit &mut Command receiver
             if safe_environment(call["method"], args):
                 continue
-        elif call["setter"] or call["ufcs"]:
+        elif call["setter"] or call["command"]:
             end = call.end()
         else:
-            continue  # a field read such as input.env.iter()
+            continue  # a field or module path such as input.env.iter() or std::env::var
         tokens = SITE_TOKEN.finditer(text[call.start():end])
         sites.append(" ".join(token[0] for token in tokens))
     if sites:

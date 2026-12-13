@@ -74,19 +74,23 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
     globals_by_scope = defaultdict(set)
     nonlocals_by_scope = defaultdict(set)
 
-    def check(key):
+    def text(expr):
+        key = expr.value if isinstance(expr, ast.Constant) else value(expr)
         if isinstance(key, bytes):
-            key = key.decode("ascii", errors="replace")
+            return key.decode("ascii", errors="replace")
+        return key
+
+    def check(key):
         if not isinstance(key, str) or key.upper() in ENV_PRELOAD:
             g.dynamic("environment preload")
 
     def check_expr(expr):
-        check(expr.value if isinstance(expr, ast.Constant) else value(expr))
+        check(text(expr))
 
     def check_github_key(expr):
         if isinstance(expr, ast.Constant):
             return  # Literal references are checked globally below.
-        key = value(expr)
+        key = text(expr)
         if isinstance(key, str) and GITHUB_ENV.fullmatch(key):
             g.dynamic("GITHUB_ENV write")
 
@@ -131,12 +135,7 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
         elif isinstance(node, ast.ClassDef):
             competing.add(node.name)
         if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
-            key = node.value if isinstance(node.value, str) else node.value.decode("ascii", "replace")
-            parent = parents.get(node)
-            if isinstance(parent, ast.keyword):
-                parent = parents[parent]
-            if GITHUB_ENV.fullmatch(key) or (ENV_PATH.search(key) and isinstance(parent, ast.Call)
-                                             and PATH_CALLS.intersection(resolve(parent.func))):
+            if GITHUB_ENV.fullmatch(text(node)):
                 g.dynamic("GITHUB_ENV write")
         if isinstance(node, SCOPES):
             locals_by_scope[node].update(parameters(node))
@@ -212,6 +211,11 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
 
     for call in calls:
         targets = resolve(call.func)
+        if PATH_CALLS.intersection(targets):
+            for arg in (*call.args, *(kw.value for kw in call.keywords)):
+                path = text(arg)
+                if isinstance(path, str) and ENV_PATH.search(path):
+                    g.dynamic("GITHUB_ENV write")
         if GETENV.intersection(targets):
             if call.args:
                 check_github_key(call.args[0])

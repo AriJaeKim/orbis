@@ -35,7 +35,9 @@ COMMAND_PREFIXES = {"&", "call", "if", "then", "elif", "else", "do", "while", "u
 
 
 def program_name(token):
-    return basename(token.replace("\\", "/")).lower().removesuffix(".exe") if isinstance(token, str) else ""
+    name = basename(token.replace("\\", "/")).lower() if isinstance(token, str) else ""
+    stem, ext = splitext(name)
+    return stem if ext in {".exe", ".cmd", ".bat"} else name
 
 
 def npx_command(g, args):

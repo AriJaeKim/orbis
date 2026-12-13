@@ -6,6 +6,50 @@ from file_size_support import graph
 
 
 class Environment(unittest.TestCase):
+    def test_nested_rust_comments_preserve_calls_and_includes(self):
+        comment = '/* /* */ " */'
+        self.reject("build.rs", comment + ' cmd.env("NODE_PATH", v);')
+        for literal in ('"/*"', 'b"*/ /*"', """'"'""", 'r##"/* " */ /*"##'):
+            source = f'let _ = {literal}; {comment} include!("tests/x.rs");'
+            with self.subTest(literal=literal):
+                self.assertIn("tests/x.rs", graph({"app.rs": source, "tests/x.rs": ""}).seen)
+        graph({"build.rs": '/* /* nested */ cmd.envs(vars); include!(unknown); */'})
+        self.reject("build.rs", "/* /* nested */", reason="unterminated Rust block comment")
+
+    def test_rust_qualified_command_calls(self):
+        self.reject("build.rs", "let setter = Command::env;")
+        for receiver in ("Cmd", "<Command>", "<std::process::Command>"):
+            for generic in ("", "::<_, _>", "<_, _>"):
+                self.reject("build.rs", f'{receiver} :: env {generic} (&mut c, "PYTHONPATH", v);',
+                            f'{receiver}::envs{generic}(&mut c, vars);')
+            graph({"build.rs": f'{receiver}::env(&mut c, "MODE", std::env::var("NODE_PATH"));'
+                               f'{receiver}::envs(&mut c, [("MODE", v)]);'})
+
+    def test_shell_declarations_and_windows_wrappers(self):
+        self.reject("build.sh", "export pythonPath=x", "declare -x node_options=x")
+        for ext in ("cmd", "bat"):
+            name = "build." + ext
+            prefix = f"npx.{ext} -y cross-env "
+            self.reject(name, prefix + "NODE_PATH=x node app.js")
+            files = {name: prefix + "MODE=ok python tests/helper.py", "tests/helper.py": ""}
+            self.assertIn("tests/helper.py", graph(files).seen)
+            for op in ("&&", "||"):
+                self.reject(name, f'set "key=PYTHONPATH"\nwhere missing {op} set "key=SAFE"\nset "%key%=x"')
+            graph({name: 'set "key=PYTHONPATH"\nwhere missing && echo ok & set "key=SAFE"\nset "%key%=x"'})
+
+    def test_folded_environment_paths(self):
+        self.reject("app.py", 'os.path.expandvars("$GITHUB_" + "ENV")',
+                    'from os.path import expandvars\nexpandvars(path="${GITHUB_" + "ENV}")',
+                    reason="GITHUB_ENV write")
+        graph({"app.py": 'os.path.expandvars("$GITHUB_" + "WORKSPACE")'})
+
+    def test_global_object_aliases(self):
+        for obj in ("globalThis", "global"):
+            prefix = f"const root = {obj}; "
+            self.reject("app.js", prefix + "root.process.env.PYTHONPATH = path",
+                        prefix + 'let alias = root; configure(alias["process"].env)')
+            graph({"app.js": prefix + "console.log(root.process.env.NODE_PATH)"})
+
     def test_general_dynamic_load_cannot_authorize_preload(self):
         name = "build.rs"
         mapping = {name: {"targets": []}}
@@ -199,6 +243,10 @@ if ({ref}.MODE != null) log({ref}["NODE_PATH"]);
                         run + 'cat data >> "${{github.env}}"',
                         script + "write('${{ github.env }}')", reason="GITHUB_ENV write")
             graph({name: run + 'echo "MODE=ok" >> "${{ github.env }}"'})
+            for target in ("${{ github['env'] }}", '${{ github["env"] }}'):
+                self.reject(name, run + "echo NODE_OPTIONS=x >> " + target,
+                            script + "write(" + target + ")", reason="GITHUB_ENV write")
+                graph({name: run + "echo MODE=ok >> " + target})
 
     def test_wrappers_and_windows_key_resolution(self):
         for flags in ("--yes", "-y", "--no", "-q", "--quiet", "--no-install", "--yes -q"):
@@ -233,6 +281,8 @@ cmd.envs([("MODE", make(x, y)), (r"TAG", "PYTHONPATH"),]);
         graph({name: source}, dynamic_loads=mappings)
         reordered = 'std::env::set_var(k,"a  b");\ncmd.envs( /* note */ &self.env );'
         graph({name: reordered}, dynamic_loads=mappings)
+        nested = reordered.replace("/* note */", '/* /* note */ " // /* nested */ */')
+        graph({name: nested}, dynamic_loads=mappings)
         for changed in (source + 'cmd.env("PYTHONPATH", path);', source.replace("a  b", "a b"),
                         source.replace("self.env", "self.other"), source + "let setter = env::set_var;"):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "environment preload"):

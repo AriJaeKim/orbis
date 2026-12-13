@@ -36,6 +36,7 @@ def member(ts, end):
 def bindings(g, ts):
     """Bind supported imports. Every other module reference needs review."""
     modules, environments = {"process"}, set()
+    roots = {"global", "globalThis"}
     bound, requires = set(), {}
     imports = {i for i, word in enumerate(ts) if literal([word]) in PROCESS}
     for pos in tuple(imports):
@@ -70,8 +71,13 @@ def bindings(g, ts):
             imports.remove(rhs)
             if default:
                 modules.add(ts[i+1])
-        elif ts[end+1:rhs] == ["="] and rhs < len(ts) and (rhs in requires or ts[rhs] in modules):
+        elif ts[end+1:rhs] == ["="] and rhs < len(ts):
             if not initializer_end(ts, requires.get(rhs, rhs + 1)):
+                continue
+            if fields is None and ts[rhs] in roots:
+                roots.add(ts[end])
+                continue
+            if rhs not in requires and ts[rhs] not in modules:
                 continue
             bound.add(rhs)
         else:
@@ -95,7 +101,7 @@ def bindings(g, ts):
                 modules.add(field[-1])
     if imports:
         g.dynamic("environment preload")
-    return modules, environments, bound, requires
+    return modules, environments, bound, requires, roots
 
 
 def contexts(ts):
@@ -160,13 +166,13 @@ def inherited_environment(g, ts):
                     g.dynamic("environment preload")
     if "process" not in ts and not any(literal([t]) in PROCESS for t in ts):
         return
-    modules, environments, bound, requires = bindings(g, ts)
+    modules, environments, bound, requires, roots = bindings(g, ts)
     objects, targets = contexts(ts)
     for i, word in enumerate(ts):
         if i in bound or i and ts[i-1] == ".":
             continue
         start = i
-        if word in {"global", "globalThis"}:
+        if word in roots:
             start, end = unwrap(ts, i, i + 1)
             key, end = member(ts, end)
             if key != "process":

@@ -36,7 +36,7 @@ WINDOWS_ENV = re.compile(
 # Skip quoted examples, but let a real command consume its quoted path operand.
 PS_WINDOWS_ENV = re.compile(r"""'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|""" + WINDOWS_ENV.pattern, re.I)
 PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
-ENV_CONTEXT = r"\$\{\{\s*github\.env\s*\}\}"
+ENV_CONTEXT = r"""\$\{\{\s*github(?:\.env|\[\s*(?:'env'|"env")\s*\])\s*\}\}"""
 ENV_REFERENCE = re.compile(GITHUB_ENV.pattern + "|" + ENV_CONTEXT, re.I)
 ENV_TARGET = r'(?:\$(?:env:)?GITHUB_ENV|\$\{(?:env:)?GITHUB_ENV\}|%GITHUB_ENV%|' + ENV_CONTEXT + ')'
 ENV_WRITE = re.compile(
@@ -214,6 +214,8 @@ def pieces(text, powershell=False, *, batch=False):
             double = char in "&|" and text.startswith(char, i)
             pipe = char == "|" and not double
             finish_stage(pipe)
+            if batch and double:
+                pending.append(None)  # The next command may never execute.
             piped = pipe
             continued = double or pipe
             if continued:
@@ -300,7 +302,12 @@ def scan(g, name, text, cwd, *, inline_command=False):
         text = text.replace("^\n", " ")
     if name.endswith((*BATCH, ".ps1")):
         text = text.replace("\\", "/")
+    conditional = False
     for piece in pieces(text, name.endswith(".ps1"), batch=name.endswith(BATCH)):
+        if piece is None:
+            conditional = True
+            continue
+        guarded, conditional = conditional, False
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
@@ -317,7 +324,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
                     g.dynamic("environment preload")
             if assignment := BATCH_SET.search(piece):
                 variable = assignment[1].lower()
-                if assignment.start() or stack:
+                if guarded or assignment.start() or stack:
                     variables.pop(variable, None)
                 else:
                     variables[variable] = assignment[2]
@@ -341,7 +348,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if prog in DECLARATIONS:
             for arg in args[1:]:
                 key = arg.partition("=")[0].removesuffix("+")
-                if "$" in key or key in ENV_PRELOAD:
+                if "$" in key or key.upper() in ENV_PRELOAD:
                     g.dynamic("environment preload")
         if inline_command and ("$" in prog or "%" in prog):
             g.dynamic("shell inline code")
