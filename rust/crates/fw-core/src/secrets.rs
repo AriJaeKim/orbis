@@ -19,8 +19,6 @@ static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?:^|[^A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}",
         &["-----BEGIN ", "[A-Z0-9 ]*PRIVATE ", "KEY-----"].concat(),
         r"(?i)\b(?:bearer\s+|authorization\s*:\s*)\S+",
-        // Outside an Authorization header, "basic" is also common in rule prose.
-        r"(?i:\bbasic)\s+[A-Za-z0-9+/=]{16,}",
         r"(?:^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{1,127}=\S+",
         r"(?i)(?:^|[^A-Za-z0-9])(?:(?:api[_-]?)?key|secret(?:[_-]?key)?|token|password|passwd|private[_-]?key|authorization)[ \t]*=[ \t]*\S+",
     ]
@@ -28,6 +26,10 @@ static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .map(|re| Regex::new(re).unwrap())
     .collect()
 });
+
+// Outside headers, distinguish base64 tokens from prose like "basic validation".
+static BASIC_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i:\bbasic)\s+([A-Za-z0-9+/]{6,}={0,2})").unwrap());
 
 // Prefix-only shapes, applied when a field must hold an env-var name, not a value.
 static ENV_FIELD_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -105,6 +107,15 @@ pub fn is_forbidden_secret_field(key: &str) -> bool {
 /// environment variable name.
 pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
     if RAW_SECRETS.iter().any(|r| r.is_match(value)) {
+        return true;
+    }
+    if BASIC_TOKEN.captures_iter(value).any(|caps| {
+        let token = &caps[1];
+        token.len() >= 8
+            && (token.bytes().any(|b| !b.is_ascii_alphabetic())
+                || (token.bytes().any(|b| b.is_ascii_uppercase())
+                    && token.bytes().any(|b| b.is_ascii_lowercase())))
+    }) {
         return true;
     }
     if strict_env_field {
@@ -191,11 +202,18 @@ mod tests {
 
     #[test]
     fn basic_prose_survives_credential_redaction() {
-        let rule = "Run basic checks before merging";
-        assert_eq!(redact_string(rule), rule);
+        for rule in [
+            "Run basic checks before merging",
+            "Use basic authentication",
+            "Run basic validation",
+        ] {
+            assert_eq!(redact_string(rule), rule);
+        }
         for credential in [
             "Use Authorization: Bearer exampleCredential123",
-            "Authorization: Basic dXNlcjpwYXNz",
+            "Use Authorization: Basic dXNlcjpwYXNz",
+            "Use Basic dXNlcjpwYXNz",
+            "Use Basic dTpwYQ==",
             "Use Basic dXNlcjpwYXNzd29yZA==",
         ] {
             assert_eq!(redact_string(credential), REDACTED);
