@@ -75,7 +75,7 @@ struct Document {
     attempts: Vec<DateTime<Utc>>,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && !id.ends_with(['.', '-'])
         && !id.contains("..")

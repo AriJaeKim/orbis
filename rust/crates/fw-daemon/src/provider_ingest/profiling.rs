@@ -107,7 +107,7 @@ pub(super) fn probe_single_model(
             Ok(resp) if (200..=299).contains(&resp.status) => {
                 speed_probed = true;
                 let (tokens, saw_thinking, observation) = inspect_speed_response(&resp.body);
-                if let Some(obs) = observation {
+                if let Some(obs) = observation.filter(|_| crate::model_registry::valid_id(&hint.id)) {
                     registry
                         .record(&hint.id, Some(&record.id), obs)
                         .map_err(|_| ProviderIngestError::StoreUnavailable)?;

@@ -2853,12 +2853,7 @@ mod tests {
         assert_eq!(report["sample_models_cap"], 2);
         assert_eq!(report["run_speed_probe"], true);
         let registered = store.registry.list().unwrap();
-        assert_eq!(registered.len(), 3);
-        assert_eq!(registered[0].efficiency_profile.output_to_input_ratio, Some(0.5));
-        assert_eq!(registered[0].efficiency_profile.ttft_ms_p50, None);
-        assert_eq!(registered[1].efficiency_profile.sample_count, 0);
-        assert_eq!(registered[2].family, "qwen");
-        assert_eq!(registered[2].capabilities.supports_tools, None);
+        assert!(registered.is_empty(), "slash IDs stay outside the registry");
         assert_eq!(report["discovered_count"], 3);
         assert_eq!(report["skipped_denied_count"], 1);
         assert_eq!(report["ingested_count"], 2);
@@ -3035,7 +3030,7 @@ mod tests {
                 let body = if req.starts_with("GET /v1/models ") {
                     r#"{"data":[{"id":"qwen3-8b","context_window":32768}]}"#
                 } else {
-                    r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}],"usage":{"completion_tokens":4}}"#
+                    r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":8,"completion_tokens":4}}"#
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3081,6 +3076,11 @@ mod tests {
         server.join().unwrap();
         assert_eq!(report.ingested_count, 1);
         let profile = &report.ingested_models[0];
+        let registered = store.registry.list().unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].efficiency_profile.output_to_input_ratio, Some(0.5));
+        assert_eq!(registered[0].efficiency_profile.ttft_ms_p50, None);
+        assert_eq!(registered[0].family, "qwen");
         assert_eq!(profile.id, "qwen3-8b");
         assert!(profile.speed_probed);
         assert!(profile.ttft_ms.is_some());
