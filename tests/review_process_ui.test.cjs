@@ -53,7 +53,7 @@ function mount({ host = "127.0.0.1", fail } = {}) {
   const doc = {
     schema_version: 1, revision: 0, enabled: false, default_profile: SEED_ID,
     scope_overrides: {}, profiles: [seed()], limits: LIMITS,
-    storage: { file: "review-process.json", persisted: false }
+    enabled_weights: { [SEED_ID]: 3.25 }, storage: { file: "review-process.json", persisted: false }
   };
   const resolve = () => {
     doc.resolved = Object.fromEntries(LIMITS.known_scopes.map(s => [s, doc.enabled
@@ -63,12 +63,21 @@ function mount({ host = "127.0.0.1", fail } = {}) {
   resolve();
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => JSON.parse(JSON.stringify(body)) });
   async function fetch(url, options) {
-    const body = options.body ? JSON.parse(options.body) : undefined;
-    calls.push([url, options.method, body]);
+    const payload = options.body ? JSON.parse(options.body) : undefined;
+    calls.push([url, options.method, payload]);
+    const { expected_revision, ...body } = payload || {};
     assert.equal(options.headers.Authorization, "Bearer fixture");
     assert.equal(options.redirect, "error");
     if (fail) return reply(fail.status, { error: fail.error });
-    const id = decodeURIComponent(url.split("/profiles/")[1] || "");
+    const [pathname, query] = url.split("?");
+    if (options.method !== "GET") {
+      const expected = options.method === "DELETE"
+        ? new URLSearchParams(query).get("expected_revision") : expected_revision;
+      if (String(expected) !== String(doc.revision)) {
+        return reply(409, { error: { code: "review_process_revision_conflict" }, revision: doc.revision });
+      }
+    }
+    const id = decodeURIComponent(pathname.split("/profiles/")[1] || "");
     if (options.method === "PUT" && url === "/v1/review-process") Object.assign(doc, body);
     if (options.method === "POST") {
       if (doc.profiles.some(p => p.id === body.id)) return reply(409, { error: { code: "review_profile_id_taken" } });
@@ -116,7 +125,7 @@ test("load, global on/off toggle and per-scope overrides use PUT /v1/review-proc
   ui.rpEnabled.checked = true;
   await ui.rpEnabled.onchange();
   assert.deepEqual(calls[1], ["/v1/review-process", "PUT",
-    { enabled: true, default_profile: SEED_ID, scope_overrides: {} }]);
+    { enabled: true, default_profile: SEED_ID, scope_overrides: {}, expected_revision: 0 }]);
   assert.equal(ui.rpEnabled.attrs["aria-checked"], "true");
   assert.equal(ui.rpStatus.textContent, "Saved (revision 1).");
   const lowRisk = find(ui.rpScopes, n => n.ariaLabel === "Override for pr_low_risk");
@@ -155,11 +164,12 @@ test("built-in profile is editable inline and can be reset", async () => {
   await byText(ui.rpEditor, "Save profile").onclick();
   assert.equal(calls[1][0], "/v1/review-process/profiles/" + SEED_ID);
   assert.equal(calls[1][1], "PUT");
+  assert.equal(calls[1][2].expected_revision, 0);
   assert.equal(calls[1][2].reviewers[2].weight, 2);
   assert.equal(calls[1][2].reviewers[2].model, "claude-opus-5-6");
   assert.equal(ui.rpEditor.hidden, false, "selection survives the save");
   await byText(ui.rpEditor, "Reset to built-in").onclick();
-  assert.deepEqual(calls[2].slice(0, 2), ["/v1/review-process/profiles/" + SEED_ID, "DELETE"]);
+  assert.deepEqual(calls[2].slice(0, 2), ["/v1/review-process/profiles/" + SEED_ID + "?expected_revision=1", "DELETE"]);
   assert.ok(find(ui.rpEditor, n => n.ariaLabel === "Model" && n.value === "claude-opus-5-5"));
 });
 
@@ -173,19 +183,21 @@ test("custom profiles can be created, conflict-checked and deleted", async () =>
   idInput.value = SEED_ID;
   idInput.oninput();
   await byText(ui.rpEditor, "Save profile").onclick();
-  assert.equal(ui.rpStatus.textContent, "review_profile_id_taken");
+  assert.match(ui.rpStatus.textContent, /review_profile_id_taken.*Loaded revision 0/);
+  assert.equal(calls.at(-1)[1], "GET");
   assert.equal(ui.rpEditor.hidden, false, "draft kept after a conflict");
   idInput.value = "solo";
   idInput.oninput();
   await byText(ui.rpEditor, "+ Reviewer").onclick();
   assert.equal(find(ui.rpEditor, n => n.value === "reviewer-4") !== null, true);
   await byText(ui.rpEditor, "Save profile").onclick();
-  assert.deepEqual(calls[2].slice(0, 2), ["/v1/review-process/profiles", "POST"]);
-  assert.equal(calls[2][2].built_in, false);
-  assert.equal(calls[2][2].reviewers.length, 4);
+  assert.deepEqual(calls.at(-1).slice(0, 2), ["/v1/review-process/profiles", "POST"]);
+  assert.equal(calls.at(-1)[2].expected_revision, 0);
+  assert.equal(calls.at(-1)[2].built_in, false);
+  assert.equal(calls.at(-1)[2].reviewers.length, 4);
   assert.equal(doc.profiles.length, 2);
   await byText(ui.rpEditor, "Delete profile").onclick();
-  assert.deepEqual(calls[3].slice(0, 2), ["/v1/review-process/profiles/solo", "DELETE"]);
+  assert.deepEqual(calls.at(-1).slice(0, 2), ["/v1/review-process/profiles/solo?expected_revision=1", "DELETE"]);
   assert.equal(ui.rpEditor.hidden, true);
 });
 
@@ -203,4 +215,84 @@ test("remote pages cannot manage the review process", () => {
   assert.equal(api, null);
   assert.equal(ui.rpLoad.disabled, true);
   assert.equal(calls.length, 0);
+});
+
+test("settings writes preserve existing and new drafts while raw JSON tracks only saved fields", async () => {
+  const { ui, api, doc, calls } = mount();
+  await ui.rpLoad.onclick();
+  ui.rpProfile.value = SEED_ID;
+  ui.rpProfile.onchange();
+  const model = find(ui.rpEditor, n => n.ariaLabel === "Model");
+  model.value = "unsaved model";
+  model.oninput();
+  ui.rpEnabled.checked = true;
+  await ui.rpEnabled.onchange();
+  const scope = find(ui.rpScopes, n => n.ariaLabel === "Override for plan");
+  scope.value = "__off__";
+  await scope.onchange();
+  assert.equal(calls[2][2].expected_revision, 1);
+  assert.equal(find(ui.rpEditor, n => n.ariaLabel === "Model").value, model.value);
+  const { schema_version, revision, enabled, default_profile, scope_overrides, profiles } = doc;
+  assert.deepEqual(JSON.parse(ui.rpJson.textContent),
+    { schema_version, revision, enabled, default_profile, scope_overrides, profiles });
+  assert.equal(profiles[0].reviewers[0].model, seed().reviewers[0].model);
+  await byText(ui.rpEditor, "Save profile").onclick();
+  assert.equal(calls[3][2].expected_revision, 2);
+  assert.equal(doc.profiles[0].reviewers[0].model, "unsaved model");
+
+  ui.rpNew.onclick();
+  const name = find(ui.rpEditor, n => n.value === "Custom profile");
+  name.value = "My draft";
+  name.oninput();
+  ui.rpDefault.value = SEED_ID;
+  await ui.rpDefault.onchange();
+  assert.equal(api.state().creating, true);
+  assert.ok(find(ui.rpEditor, n => n.value === "My draft"));
+  await byText(ui.rpEditor, "Save profile").onclick();
+  assert.equal(calls.at(-1)[1], "POST");
+  assert.equal(doc.profiles.at(-1).name, "My draft");
+});
+
+test("a stale write reloads the winner, reports the conflict and never retries the mutation", async () => {
+  const { ui, calls, doc, api } = mount();
+  await ui.rpLoad.onclick();
+  ui.rpProfile.value = SEED_ID;
+  ui.rpProfile.onchange();
+  doc.revision += 1;
+  doc.enabled = true;
+  doc.profiles[0].name = "Another editor";
+  await byText(ui.rpEditor, "Reset to built-in").onclick();
+  assert.deepEqual(calls.map(c => c[1]), ["GET", "DELETE", "GET"]);
+  assert.equal(calls[1][0], "/v1/review-process/profiles/" + SEED_ID + "?expected_revision=0");
+  assert.equal(calls[1][2], undefined);
+  assert.equal(ui.rpEnabled.checked, true);
+  assert.equal(api.state().draft.name, "Another editor");
+  assert.match(ui.rpStatus.textContent, /Revision conflict.*not saved.*Loaded revision 1/);
+  assert.equal(ui.reviewProcessPanel.inert, false);
+  ui.rpEnabled.checked = false;
+  await ui.rpEnabled.onchange();
+  assert.equal(calls.at(-1)[2].expected_revision, 1);
+  assert.equal(doc.enabled, false);
+});
+
+test("an unrelated revision conflict keeps the unsaved profile without replaying the toggle", async () => {
+  const { ui, calls, doc } = mount();
+  await ui.rpLoad.onclick();
+  ui.rpProfile.value = SEED_ID;
+  ui.rpProfile.onchange();
+  const input = find(ui.rpEditor, n => n.ariaLabel === "Model");
+  input.value = "draft";
+  input.oninput();
+  doc.revision += 1;
+  doc.scope_overrides.plan = { enabled: false };
+  ui.rpEnabled.checked = true;
+  await ui.rpEnabled.onchange();
+  assert.deepEqual(calls.map(c => c[1]), ["GET", "PUT", "GET"]);
+  assert.match(ui.rpStatus.textContent, /Revision conflict/);
+  assert.equal(ui.rpEnabled.checked, false);
+  assert.equal(find(ui.rpEditor, n => n.ariaLabel === "Model").value, "draft");
+  await byText(ui.rpEditor, "Save profile").onclick();
+  assert.equal(calls.at(-1)[2].expected_revision, 1);
+  assert.equal(doc.profiles[0].reviewers[0].model, "draft");
+  assert.equal(doc.scope_overrides.plan.enabled, false);
 });

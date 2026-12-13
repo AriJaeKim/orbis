@@ -22093,6 +22093,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const INHERIT = "";
   const OFF = "__off__";
   const NEW_ID = "custom-profile";
+  const HTTP_UNAUTHORIZED = 401;
+  const HTTP_CONFLICT = 409;
+  const JSON_INDENT = 2;
 
   function el(tag, props, children) {
     const node = document.createElement(tag);
@@ -22121,9 +22124,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     let doc = null, draft = null, creating = false, totals = null;
 
-    async function request(method, path, body) {
+    async function request(method, path, body, recovering = false) {
       panel.inert = true;
       try {
+        if (method !== "GET") {
+          if (!Number.isSafeInteger(doc.revision)) throw new Error("Cannot safely save this revision.");
+          if (method === "DELETE") path += "?expected_revision=" + doc.revision;
+          else body = { ...body, expected_revision: doc.revision };
+        }
         const response = await fetch(path, {
           method, headers: headers(), cache: "no-store", redirect: "error",
           body: body === undefined ? undefined : JSON.stringify(body)
@@ -22131,13 +22139,31 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const data = await response.json();
         if (!response.ok) {
           const err = data.error || {};
-          throw new Error(response.status === 401
+          if (method !== "GET" && response.status === HTTP_CONFLICT) {
+            const reason = err.code === "review_process_revision_conflict"
+              ? "Revision conflict" : "Conflict (" + (err.code || "request_failed") + ")";
+            const loaded = await request("GET", ROOT, undefined, true);
+            status.textContent = reason + ". Your change was not saved. " + (loaded
+              ? "Loaded revision " + doc.revision + ". Review the latest settings and try again."
+              : "Reload failed. " + status.textContent);
+            return false;
+          }
+          throw new Error(response.status === HTTP_UNAUTHORIZED
             ? "Connect with the private daemon bearer above, then retry."
             : [err.code || "request_failed", err.field].filter(Boolean).join(": "));
         }
+        // Never silently rebase a draft onto someone else's edits to the same profile.
+        const original = snapshot => snapshot.profiles.find(p => p.id === draft.id);
+        const keepDraft = recovering && draft &&
+          (creating || JSON.stringify(original(doc)) === JSON.stringify(original(data)));
         doc = data;
-        if (method !== "GET") creating = false;
-        render();
+        renderSettings();
+        if (keepDraft) renderProfileSelect();
+        else if (method !== "PUT" || path !== ROOT) select(draft?.id);
+        const { schema_version, revision, enabled, default_profile, scope_overrides, profiles } = doc;
+        $("rpJson").textContent = JSON.stringify({
+          schema_version, revision, enabled, default_profile, scope_overrides, profiles
+        }, null, JSON_INDENT);
         status.textContent = method === "GET" ? "Review process loaded."
           : "Saved (revision " + doc.revision + ").";
         return true;
@@ -22288,14 +22314,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       draft = found ? clone(found) : null;
       renderProfileSelect();
       renderEditor();
-    }
-
-    function render() {
-      renderSettings();
-      const keep = draft && !creating ? draft.id : null;
-      if (!creating) draft = null;
-      if (keep) select(keep); else { renderProfileSelect(); renderEditor(); }
-      $("rpJson").textContent = JSON.stringify(doc, null, 2);
     }
 
     $("rpLoad").onclick = () => request("GET", ROOT);

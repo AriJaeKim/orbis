@@ -216,6 +216,15 @@ fn has_duplicates<'a>(items: impl Iterator<Item = &'a str>) -> bool {
 }
 
 impl Document {
+    /// A revision must never be reused, including when the counter is exhausted.
+    pub(crate) fn advance_revision(&mut self) -> Result<(), Invalid> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| bad("review_process_revision_overflow", "revision"))?;
+        Ok(())
+    }
+
     /// Checks the whole document, including cross references.
     pub(crate) fn validate(&self) -> Result<(), Invalid> {
         if self.schema_version != SCHEMA_VERSION {

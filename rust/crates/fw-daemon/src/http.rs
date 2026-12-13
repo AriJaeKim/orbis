@@ -6318,7 +6318,7 @@ fn respond_preflighted(
         );
     }
     if let Resource::ReviewProcess(target) = res {
-        return crate::review_process_routes::respond(custom_providers, head.method, target, head.body);
+        return crate::review_process_routes::respond(custom_providers, head.method, target, head.query, head.body);
     }
     if let Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) = res {
         let id = match res {
