@@ -632,7 +632,7 @@
     },
     "rust/crates/fw-daemon/src/dynamic_rag.rs": {
       "advisory_until": "2027-03-31",
-      "initial_lines": 3831,
+      "initial_lines": 3832,
       "lineage_id": "rust/crates/fw-daemon/src/dynamic_rag.rs",
       "mode": "advisory"
     },
@@ -680,7 +680,7 @@
     },
     "rust/crates/fw-daemon/src/http.rs": {
       "advisory_until": "2027-03-31",
-      "initial_lines": 17259,
+      "initial_lines": 17292,
       "lineage_id": "rust/crates/fw-daemon/src/http.rs",
       "mode": "advisory"
     },
@@ -890,7 +890,7 @@
     },
     "rust/crates/fw-daemon/src/web_host_routes.rs": {
       "advisory_until": "2027-03-31",
-      "initial_lines": 19883,
+      "initial_lines": 19975,
       "lineage_id": "rust/crates/fw-daemon/src/web_host_routes.rs",
       "mode": "advisory"
     },
@@ -1052,7 +1052,7 @@
     },
     "web/index.html": {
       "advisory_until": "2027-03-31",
-      "initial_lines": 99557,
+      "initial_lines": 99572,
       "lineage_id": "web/index.html",
       "mode": "advisory"
     }

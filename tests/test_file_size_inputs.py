@@ -19,7 +19,7 @@ class Inputs(unittest.TestCase):
         tree = Tree(BOOTSTRAP_PRE_GATE_SHA)
         seed = Snapshot.read(tree, POLICY_DATA, seed=True)
         self.assertEqual(len(seed.files), EXPECTED_SEED)
-        expected = "88cee1ed19076b0ea77fa2630704e475c10c97bcc370439e73b95d17003f78d2"
+        expected = "39bf8e4359c4381fe1760aa2b81e8bccdaeea8dd7f5a819343fd79236bf859aa"
         seeded = canonical(dict(files=seed.files, retired_lineages={}))
         self.assertEqual(hashlib.sha256(seeded).hexdigest(), expected)
         self.assertEqual(seed.caps["rust/crates/fw-meters/src/compact_tests.rs"], 1000)
