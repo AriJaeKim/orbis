@@ -17359,7 +17359,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <!-- (b) 1 clean Safe / Fast toggle button (Default mode only) -->
         <div class="simple-tier-only simple-rocker-card" id="simpleTempoCard" data-overview-block="tempoCard" data-min-id="overview-simple-tempo">
           <div class="simple-rocker-meta">
-            <div class="simple-rocker-label">Build Tempo <span class="preview-pill">Preview</span></div>
+            <div class="simple-rocker-label">Build Tempo <span class="tag mono" id="buildTempoSyncTag">Synced</span></div>
             <div class="simple-rocker-desc" id="simplePaceDesc">Checks edits carefully before applying</div>
           </div>
           <div class="fw-head-right">
@@ -19535,7 +19535,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <!-- Pass #6: Pro Operator Envelope (Fleet, Resource Gates & Tailscale) -->
           <div class="setting-group" id="settingsProEnvGroup">
             <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Pro Operator Envelope <span class="preview-pill">Preview UI</span></div>
+              <div class="setting-group-label" style="margin:0;">Pro Operator Envelope</div>
               <span class="tag mono" id="settingsProEnvSummaryTag">3/5 fleet · RAM 90%</span>
             </div>
 
@@ -38664,17 +38664,44 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       btn.addEventListener("click", () => switchFleetSub(btn.getAttribute("data-fleet-sub")));
     });
 
-    // Simple Safe / Fast rocker
-    $("paceSafeBtn").addEventListener("click", () => {
-      state.simpleTempo = "safe";
+    // Simple Safe / Fast rocker (persisted via /api/toggles)
+    async function persistBuildTempo(nextTempo) {
+      state.simpleTempo = nextTempo;
       renderOverviewStatus();
-      showToast("Switched to Safe mode");
-    });
-    $("paceFastBtn").addEventListener("click", () => {
-      state.simpleTempo = "fast";
-      renderOverviewStatus();
-      showToast("Switched to Fast mode");
-    });
+      const tag = $("buildTempoSyncTag");
+      if (tag) tag.textContent = "Saving…";
+      try {
+        const res = await fetch("/api/toggles", {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ build_tempo: nextTempo })
+        });
+        if (!res.ok) throw new Error();
+        if (tag) { tag.textContent = "Synced"; tag.classList.add("ok"); }
+        showToast("Build Tempo saved: " + (nextTempo === "fast" ? "Fast" : "Safe"));
+      } catch (_) {
+        if (tag) { tag.textContent = "Local only"; tag.classList.remove("ok"); }
+        showToast("Switched to " + (nextTempo === "fast" ? "Fast" : "Safe") + " mode (local only)");
+      }
+    }
+    $("paceSafeBtn").addEventListener("click", () => { persistBuildTempo("safe"); });
+    $("paceFastBtn").addEventListener("click", () => { persistBuildTempo("fast"); });
+    fetch("/api/toggles", { cache: "no-store", credentials: "same-origin" })
+      .then(r => r.ok ? r.json() : null)
+      .then(body => {
+        const saved = body && body.toggles && body.toggles.build_tempo;
+        if (saved === "safe" || saved === "fast") {
+          state.simpleTempo = saved;
+          renderOverviewStatus();
+        }
+        const tag = $("buildTempoSyncTag");
+        if (tag) { tag.textContent = "Synced"; tag.classList.add("ok"); }
+      })
+      .catch(() => {
+        const tag = $("buildTempoSyncTag");
+        if (tag) { tag.textContent = "Local only"; tag.classList.remove("ok"); }
+      });
 
     // Pro Overview RAG trace (3D Orbit lives solely on its dedicated Orbit tab)
     if ($("openOrbitBtn")) {
@@ -39173,6 +39200,42 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         renderProEnvSettings();
       });
     }
+    let _proEnvPolicyCache = null;
+    async function hydrateProEnvFromDaemon() {
+      try {
+        const r = await fetch("/v1/delegation/balance", { cache: "no-store", credentials: "same-origin" });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (data && data.policy) {
+          _proEnvPolicyCache = data.policy;
+          if (Number.isFinite(data.policy.max_ram_pct)) state.proEnv.gates.ramGatePct = Math.round(data.policy.max_ram_pct);
+          if (Number.isFinite(data.policy.max_cpu_pct)) state.proEnv.gates.cpuGatePct = Math.round(data.policy.max_cpu_pct);
+          if (Number.isFinite(data.policy.max_heavy_jobs)) state.proEnv.gates.maxHeavyJobs = Math.round(data.policy.max_heavy_jobs);
+          saveProEnv();
+          renderProEnvSettings();
+        }
+        if (Array.isArray(data?.nodes) && $("settingsProEnvSummaryTag")) {
+          const online = data.nodes.filter(n => n.reachable).length;
+          $("settingsProEnvSummaryTag").textContent = online + "/" + data.nodes.length + " nodes · RAM " + state.proEnv.gates.ramGatePct + "%";
+        }
+      } catch (_) {}
+    }
+    async function persistProEnvPolicyToDaemon() {
+      try {
+        const base = _proEnvPolicyCache ? { ..._proEnvPolicyCache } : {};
+        base.max_ram_pct = Number(state.proEnv.gates.ramGatePct) || 90;
+        base.max_cpu_pct = state.proEnv.gates.cpuGatePct === "off" ? 100 : (Number(state.proEnv.gates.cpuGatePct) || 85);
+        base.max_heavy_jobs = Number(state.proEnv.gates.maxHeavyJobs) || 2;
+        const r = await fetch("/v1/delegation/balance/policy", {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(base)
+        });
+        if (r.ok) _proEnvPolicyCache = base;
+      } catch (_) {}
+    }
+    hydrateProEnvFromDaemon();
     const syncSettingsGateToOb = (key, val) => {
       state.proEnv.gates[key] = val;
       saveProEnv();
@@ -39183,6 +39246,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
       renderProEnvSettings();
+      if (key === "ramGatePct" || key === "cpuGatePct" || key === "maxHeavyJobs") {
+        persistProEnvPolicyToDaemon();
+      }
     };
     if ($("settingsRamGateInput")) {
       $("settingsRamGateInput").addEventListener("change", (e) => {
