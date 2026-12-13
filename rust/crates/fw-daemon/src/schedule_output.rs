@@ -134,12 +134,9 @@ impl ScheduleService {
                     Err(err) => {
                         let msg = format_error_outcome(&err);
                         report.store_error.get_or_insert_with(|| msg.clone());
-                        outputs.push(sanitize_full(&format!(
-                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
-                        )));
                         report.failed += 1;
                         self.lock_retries().attempted.remove(&run.occurrence_id);
-                        outcomes.push(DispatchedOccurrenceOutcome {
+                        let outcome = DispatchedOccurrenceOutcome {
                             schedule_id: run.schedule_id.clone(),
                             occurrence_id: run.occurrence_id.clone(),
                             status: OccurrenceStatus::Failed,
@@ -147,7 +144,16 @@ impl ScheduleService {
                             outcome: sanitize_outcome(&format!(
                                 "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
                             )),
-                        });
+                        };
+                        let output = sanitize_full(&format!(
+                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
+                        ));
+                        if let Err(rec_err) = self.store.record_with_outputs(&[outcome], &[output])
+                        {
+                            report
+                                .store_error
+                                .get_or_insert_with(|| format_error_outcome(&rec_err));
+                        }
                         continue;
                     }
                 }
@@ -244,22 +250,12 @@ impl ScheduleService {
                             continue;
                         }
                         if release_ok {
-                            let deferred = {
-                                let mut retries = self.lock_retries();
-                                if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
-                                    retries.waiting.push(RetryEntry {
-                                        run: run.clone(),
-                                        ready_at_ms: now_ms,
-                                    });
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if deferred {
-                                report.deferred_busy += 1;
-                                continue;
-                            }
+                            self.lock_retries().waiting.push(RetryEntry {
+                                run: run.clone(),
+                                ready_at_ms: now_ms,
+                            });
+                            report.deferred_busy += 1;
+                            continue;
                         }
                     }
                     if effective_mode == ExecutionMode::Direct

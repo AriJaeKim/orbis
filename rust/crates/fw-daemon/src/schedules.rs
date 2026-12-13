@@ -2152,7 +2152,7 @@ impl ScheduleService {
     /// backlog is full, before anything is recorded.
     pub fn request_run(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
         let mut pending = self.lock_pending();
-        if pending.len() >= MAX_PENDING_MANUAL_RUNS {
+        if pending.len().saturating_add(self.lock_retries().waiting.len()) >= MAX_PENDING_MANUAL_RUNS {
             return Err(ScheduleError::Backlogged);
         }
         let (record, run) = self.store.run_now(id, now_ms)?;

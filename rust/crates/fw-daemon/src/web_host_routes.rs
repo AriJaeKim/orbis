@@ -2994,7 +2994,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
             args.push(effective_prompt);
             Ok(("codex", args))
         }
-        "gemini" | "antigravity" => {
+        "gemini" | "antigravity" | "agy" => {
             let mut args = vec!["-p".to_owned(), effective_prompt];
             if let Some(model) = validated_model {
                 args.push("--model".to_owned());
@@ -3066,7 +3066,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             args.push("-".to_owned());
             Ok(("codex", args, stdin_prompt))
         }
-        "gemini" | "antigravity" => {
+        "gemini" | "antigravity" | "agy" => {
             let mut args = vec!["-p".to_owned(), String::new()];
             if let Some(model) = validated_model {
                 args.push("--model".to_owned());
