@@ -51284,7 +51284,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       err.textContent = "";
       name.value = s ? String(s.name || "") : "";
       prompt.value = s ? String(s.prompt || "") : "";
-      provider.value = s && FWS.providers.includes(s.provider) ? s.provider : "auto";
+      for (let i = provider.options.length - 1; i >= 0; i--) {
+        const o = provider.options[i];
+        if (o?.dataset?.customProvider === "1") {
+          o.remove ? o.remove() : provider.options.splice(i, 1);
+        }
+      }
+      const rawProv = s && typeof s.provider === "string" ? s.provider.trim() : "";
+      if (rawProv && !FWS.providers.includes(rawProv)) {
+        const o = el("option", "", rawProv);
+        o.value = rawProv; o.dataset.customProvider = "1"; provider.appendChild(o);
+      }
+      provider.value = rawProv || "auto";
       populateModels(provider.value, s && s.model ? String(s.model) : "");
       mode.value = s?.execution_mode || "console";
       syncDelegateProviders();

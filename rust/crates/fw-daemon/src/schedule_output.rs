@@ -122,7 +122,7 @@ impl ScheduleService {
                 output_path(path, &run.schedule_id, &run.occurrence_id)
                     .map(|p| p.with_extension("started"))
                     .and_then(|marker| crate::storage::regular_exists_no_follow(&marker))
-                    .unwrap_or(false)
+                    .unwrap_or(true)
             });
             let must_claim = (effective_mode != ExecutionMode::Direct || has_prior_claim)
                 && self.dispatcher.durable_claim()
@@ -135,6 +135,13 @@ impl ScheduleService {
                         report
                             .store_error
                             .get_or_insert_with(|| format_error_outcome(&err));
+                        let mut retries = self.lock_retries();
+                        if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
+                            retries.waiting.push(RetryEntry {
+                                run: run.clone(),
+                                ready_at_ms: now_ms,
+                            });
+                        }
                         continue;
                     }
                 }
@@ -189,6 +196,13 @@ impl ScheduleService {
                             });
                             if let Err(err) = released {
                                 report.store_error = Some(format_error_outcome(&err));
+                                let mut retries = self.lock_retries();
+                                if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
+                                    retries.waiting.push(RetryEntry {
+                                        run: run.clone(),
+                                        ready_at_ms: now_ms,
+                                    });
+                                }
                                 continue;
                             }
                         }

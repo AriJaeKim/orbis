@@ -2365,7 +2365,7 @@ impl ScheduleService {
                 }
                 // A refused Console admission spends no dispatch slot. Only refill
                 // from due schedules or catalog loops, never from the retry queue.
-                if budget != Some(0) || !runs.iter().any(|r| r.execution_mode == ExecutionMode::Console) {
+                if (budget != Some(0) && self.modular_choices.is_none()) || !runs.iter().any(|r| r.execution_mode == ExecutionMode::Console) {
                     break;
                 }
                 let before = report.deferred_busy;
