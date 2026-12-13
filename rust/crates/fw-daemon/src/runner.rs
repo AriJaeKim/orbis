@@ -410,6 +410,12 @@ pub struct OutputChunk {
 pub trait CompletionSink: Send + Sync {
     fn emit(&self, event: CompletionEvent);
 
+    /// A captured result may exceed the persisted delegate summary. Standard
+    /// wakeups and listeners continue to receive only the bounded event.
+    fn emit_with_reply(&self, event: CompletionEvent, _reply: Option<&str>) {
+        self.emit(event);
+    }
+
     /// Best-effort live output. Implementations must be non-blocking (or offload
     /// slow I/O to their own bounded queue). Slow or blocking consumers can lose
     /// chunks under backpressure, and a callback may overlap terminal delivery if
@@ -1349,8 +1355,12 @@ struct CoordinatedSink {
     inbox: Arc<WakeInbox>,
 }
 
-impl CoordinatedSink {
-    fn deliver(&self, mut event: CompletionEvent) {
+impl CompletionSink for CoordinatedSink {
+    fn emit(&self, event: CompletionEvent) {
+        self.emit_with_reply(event, None);
+    }
+
+    fn emit_with_reply(&self, mut event: CompletionEvent, reply: Option<&str>) {
         let should_emit = self
             .emitted_runs
             .lock()
@@ -1412,13 +1422,16 @@ impl CoordinatedSink {
                 event.emitted_at.clone(),
             );
         }
-        let slots: Vec<SubscriberSlot> = self
-            .subscribers
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let slots = self.subscribers.lock().map(|g| g.clone()).unwrap_or_default();
         for slot in slots {
-            slot.sink.emit(event.clone());
+            slot.sink.emit_with_reply(event.clone(), reply);
+        }
+    }
+
+    fn emit_output(&self, event: OutputChunk) {
+        let slots = self.subscribers.lock().map(|guard| guard.clone()).unwrap_or_default();
+        for slot in slots {
+            slot.try_send_output(event.clone());
         }
     }
 }
@@ -1485,23 +1498,6 @@ pub(crate) fn completion_payload(
         "message_id": message_id,
         "emitted_at": event.emitted_at,
     })
-}
-
-impl CompletionSink for CoordinatedSink {
-    fn emit(&self, event: CompletionEvent) {
-        self.deliver(event);
-    }
-
-    fn emit_output(&self, event: OutputChunk) {
-        let slots = self
-            .subscribers
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        for slot in slots {
-            slot.try_send_output(event.clone());
-        }
-    }
 }
 
 pub(crate) fn validate_delegate_fields(
@@ -1940,18 +1936,19 @@ impl SessionService {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 executor.execute_via_loopback(&request)
             }));
-            if let Ok(Ok(output)) = result
-                && !output.reply.trim().is_empty()
+            let mut reply = None;
+            if let Ok(Ok(output)) = result && !output.reply.trim().is_empty()
             {
                 event.state = DelegateState::Completed;
                 event.summary = Some(truncate_at_char_boundary(&output.reply, MAX_SUMMARY_BYTES).0.into());
                 event.model = crate::harness_api::redact_text(&output.model);
+                reply = Some(output.reply);
             }
             event.emitted_at = Utc::now().to_rfc3339();
-            worker_sink.deliver(event);
+            worker_sink.emit_with_reply(event, reply.as_deref());
         });
         if worker.is_err() {
-            sink.deliver(spawn_failure);
+            sink.emit(spawn_failure);
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }
         let store = self.store.lock()
@@ -2129,7 +2126,7 @@ impl SessionService {
                     }
                 };
                 if final_run.state.is_terminal() {
-                    sink.deliver(CompletionEvent {
+                    sink.emit(CompletionEvent {
                         run_id: final_run.id.clone(),
                         parent_thread_id: final_run.parent_thread_id.clone(),
                         provider: final_run.provider.clone(),
@@ -2149,7 +2146,7 @@ impl SessionService {
                     end -= 1;
                 }
                 msg.truncate(end);
-                sink.deliver(CompletionEvent {
+                sink.emit(CompletionEvent {
                     run_id: created.id.clone(),
                     parent_thread_id: created.parent_thread_id.clone(),
                     provider: created.provider.clone(),
@@ -2227,7 +2224,7 @@ impl SessionService {
         }
 
         let sink = self.coordinated_sink();
-        sink.deliver(CompletionEvent {
+        sink.emit(CompletionEvent {
             run_id: current.id.clone(),
             parent_thread_id: current.parent_thread_id.clone(),
             provider: current.provider.clone(),
