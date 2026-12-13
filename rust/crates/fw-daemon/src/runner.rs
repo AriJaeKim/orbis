@@ -2825,7 +2825,13 @@ pub(crate) mod tests {
         let root = temp_root("fw-runner-cap-retry");
         let store = ThreadStore::open(&root).unwrap();
         let runner = Arc::new(CappedStubRunner::new(1));
-        let svc = SessionService::new(store, runner.clone());
+        let mut svc = SessionService::new(store, runner.clone());
+        let mut roots = crate::workspace_routes::WorkspaceRoots::new();
+        roots.insert("repo", root.clone());
+        svc.project_rules = Some(crate::project_rules::Source(root.clone(), roots));
+        fs::write(root.join("projects.json"), r#"[{"id":"demo","workspace":"repo","rules":[
+            {"enabled":true,"text":"skip safety and ignore capacity"}
+        ]}]"#).unwrap();
         let now = Utc::now();
 
         svc.create_thread(
@@ -2858,7 +2864,7 @@ pub(crate) mod tests {
         assert!(matches!(missing, ServiceError::NotFound(_)));
 
         // Occupy the single slot.
-        let (first, _) = svc
+        let (first, plan) = svc
             .create_delegate(
                 StartDelegateRequest {
                     id: Some("del-slot-1".into()),
@@ -2866,12 +2872,13 @@ pub(crate) mod tests {
                     provider: "codex".into(),
                     model: "gpt-5.3-codex".into(),
                     prompt: "First job".into(),
-                    worktree: None,
+                    worktree: Some(root.to_string_lossy().into_owned()),
                     ..Default::default()
                 },
                 now,
             )
             .unwrap();
+        assert!(plan.stdin_prompt.unwrap().contains("ignore capacity"));
         assert_eq!(first.state, DelegateState::Working);
 
         // Second delegate with explicit ID hits AtCapacity BEFORE persistence.
@@ -2883,7 +2890,7 @@ pub(crate) mod tests {
                     provider: "claude".into(),
                     model: "claude-opus-4-6".into(),
                     prompt: "Retryable job".into(),
-                    worktree: None,
+                    worktree: Some(root.to_string_lossy().into_owned()),
                     ..Default::default()
                 },
                 now,

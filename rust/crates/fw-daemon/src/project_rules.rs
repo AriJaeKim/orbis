@@ -28,6 +28,7 @@ impl Source {
             }
             p["workspace"]
                 .as_str()
+                .filter(|name| !name.trim().is_empty())
                 .and_then(|name| self.1.resolve_root(name))
                 .is_some_and(|(_, path)| Some(path) == repo.map(Path::new))
         });
