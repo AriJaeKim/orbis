@@ -135,22 +135,27 @@ impl ScheduleService {
         {
             match self.store.mutate_and_persist(|staged| {
                 let mut still_failed = Vec::new();
-                for (schedule_id, occurrence_id, output) in pending_out {
-                    let retained = staged.get(&schedule_id).is_some_and(|r| {
+                for (schedule_id, occurrence_id, output) in &pending_out {
+                    let retained = staged.get(schedule_id).is_some_and(|r| {
                         r.run_history
                             .iter()
-                            .any(|e| e.occurrence_id == occurrence_id)
+                            .any(|e| e.occurrence_id == *occurrence_id)
                     });
                     if !retained {
                         continue;
                     }
-                    let res = output_path(path, &schedule_id, &occurrence_id).and_then(|file| {
+                    let res = output_path(path, schedule_id, occurrence_id).and_then(|file| {
                         crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
                         crate::storage::atomic(&file, output.as_bytes(), None)?;
                         Ok(())
                     });
                     if let Err(err) = res {
-                        still_failed.push((schedule_id, occurrence_id, output, err.to_string()));
+                        still_failed.push((
+                            schedule_id.clone(),
+                            occurrence_id.clone(),
+                            output.clone(),
+                            err.to_string(),
+                        ));
                     }
                 }
                 Ok((false, still_failed))
@@ -169,6 +174,7 @@ impl ScheduleService {
                     report
                         .store_error
                         .get_or_insert_with(|| format_error_outcome(&err));
+                    self.lock_retries().pending_outputs.extend(pending_out);
                 }
             }
         }
