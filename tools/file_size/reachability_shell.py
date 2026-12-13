@@ -13,7 +13,10 @@ INSTALL = (
     "preinstall", "install", "postinstall", "prepublish", "prepublishOnly",
     "preprepare", "prepare", "postprepare",
 )
-HEREDOC = re.compile(r"""<<-?\s*['"]?(\w+)['"]?[ \t]*\n(.*?)^[ \t]*\1[ \t]*$""", re.M | re.S)
+HEREDOC = re.compile(
+    r"""<<-?[ \t]*(?:(?P<quote>['"])|(?P<escaped>\\))?(?P<tag>\w+)(?(quote)(?P=quote))"""
+    r"[ \t]*\n(?P<body>.*?)^[ \t]*(?P=tag)[ \t]*$", re.M | re.S,
+)
 INLINE = re.compile(
     r"""(?<!\S)(?P<flag>-(?:c|e|-eval|Command))\s*(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
@@ -33,12 +36,19 @@ def npm(g, cwd, script, required=True):
 
 
 def package_command(g, prog, args, cwd):
-    if isinstance(args[0], str) and args[0].startswith("--prefix="):
-        args = ["--prefix", args[0].partition("=")[2], *args[1:]]
-    if args[0] == "--prefix":
-        require(len(args) > 1, "missing npm prefix")
-        _, prefix, *args = args
+    index = 0
+    while index < len(args) and isinstance(args[index], str) and args[index].startswith("-"):
+        option = args[index]
+        index += 1
+        flag, attached, prefix = option.partition("=")
+        if flag != "--prefix":
+            continue
+        if not attached:
+            require(index < len(args), "missing npm prefix")
+            prefix = args[index]
+            index += 1
         cwd = path(cwd, prefix) if cwd and isinstance(prefix, str) else None
+    args = args[index:]
     if not args or not isinstance(args[0], str):
         g.dynamic("npm command")
         return
@@ -90,16 +100,25 @@ def scan(g, name, text, cwd, *, inline_command=False):
         bodies[key] = body
         return key
 
+    def expands(body):
+        # Strip escaped pairs first so an even number of slashes still expands.
+        return re.search(r"[$`]", re.sub(r"\\.", "", body, flags=re.S))
+
+    def heredoc(m):
+        body = m["body"]
+        if not (m["quote"] or m["escaped"]) and expands(body):
+            body = None
+        return " << " + save(body)
+
     def inline(m):
         body = m[2]
         if body is None:
-            # Strip escaped pairs first so an even number of slashes still expands $.
-            if "$" in re.sub(r"\\.", "", m[3], flags=re.S):
+            if expands(m[3]) or (name.endswith(".cmd") and "%" in m[3]):
                 return m[1] + " $dynamic"
             body = re.sub(r'\\(["$\\`])', r"\1", m[3])
         return m[1] + " " + save(body)
 
-    text = HEREDOC.sub(lambda m: " << " + save(m[2]), text)
+    text = HEREDOC.sub(heredoc, text)
     text = INLINE.sub(inline, text)
     text = WORKSPACE.sub("__ROOT__", text).replace("%~dp0", "__CALLER__/")
     text = re.sub(r"[\\^\x60]\n", " ", text)

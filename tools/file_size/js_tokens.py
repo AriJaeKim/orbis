@@ -4,12 +4,15 @@ import re
 from .constants import require
 
 TOKEN = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[\w$]+|[^\s]""",
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[\w$]+|\.\.\.|[^\s]""",
     re.S,
 )
 REGEX = re.compile(r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+/[a-z]*")
-REGEX_AFTER = set("([{=,:;!?&|+-*%^~<>") | {"return", "throw", "case", "yield", "typeof", "void"}
-CONDITIONS = {"if", "while", "for", "with"}
+REGEX_AFTER = set("([{=,:;!?&|+-*%^~<>") | {
+    "return", "throw", "case", "yield", "typeof", "void", "else", "do", "await", "delete", "in", "of",
+}
+BLOCK_AFTER = {";", "else", "do", "try", "finally", "catch"}
+CONDITIONS = {"if", "while", "for", "with", "catch"}
 PAIRS = {"(": ")", "{": "}", "[": "]"}
 
 
@@ -47,7 +50,7 @@ def template(text, pos):
 def scan_tokens(text, pos, *, interpolation=False):
     result = []
     conditions = []
-    depth = 0
+    blocks = []
     previous = None
     while item := next_token(text, pos, previous):
         token, pos = item
@@ -56,14 +59,23 @@ def scan_tokens(text, pos, *, interpolation=False):
             result.extend(nested)
             previous = nested[-1]
             continue
-        if interpolation:
-            if token == "}" and not depth:
-                return result, pos
-            depth += (token == "{") - (token == "}")
+        if token == "}" and interpolation and not blocks:
+            return result, pos
+        if token == "{":
+            # A statement can start after a block. An object can be a division operand.
+            statement = previous is None and (bool(result) or not interpolation)
+            blocks.append(statement or previous in BLOCK_AFTER)
+        closes_block = token == "}" and blocks and blocks.pop()
         if token == "(":
-            conditions.append(previous in CONDITIONS and result[-2:-1] != ["."])
+            control = previous in CONDITIONS and result[-2:-1] != ["."]
+            declaration = result[-2:-1] == ["function"] and (
+                len(result) == 2 or result[-3] in {";", "{", "}", "export", "default"}
+            )
+            conditions.append(control or declaration)
         closes_condition = token == ")" and conditions and conditions.pop()
-        previous = None if closes_condition else token
+        previous = None if closes_condition or closes_block else token
+        if token in REGEX_AFTER and result[-1:] == ["."]:
+            previous = "property"
         result.append(token)
     require(not interpolation, "unterminated template interpolation")
     return result, pos

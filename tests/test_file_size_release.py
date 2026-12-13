@@ -101,6 +101,13 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "retired history"):
             verify(base, dev, NOW, main=main)
 
+    def test_same_path_different_lineage_cannot_supply_waiver(self):
+        main = issue(snapshot(identity="other.py"), grant())
+        dev = snapshot()
+        dev.history["a.py"] = [grant()]
+        with self.assertRaisesRegex(ValueError, "requires active strict entry"):
+            verify(snapshot(), dev, NOW, main=main)
+
     def test_retired_dev_imports_only_verified_main_history(self):
         main = issue(snapshot(630), grant())
         issue(main, grant(kind="renew"))

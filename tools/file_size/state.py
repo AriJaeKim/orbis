@@ -82,9 +82,16 @@ def verify(base, new, now, *, bootstrap=False, main=None):
     retired_sources = {}
     if main and main.history and base.retired:
         # A subsequent Git rename moves the journal, not the tombstone.
-        destinations = {old: p for p, old in base.tree.renames_from(main.tree).items()}
+        origins = base.tree.renames_from(main.tree)
+        destinations = {old: p for p, old in origins.items()}
         for identity, last in base.retired.items():
             origin = main_ids.get(identity, main.retired.get(identity))
+            if identity in main.retired and origin not in main.history:
+                # Main renamed the file after retirement. Only Git can link the
+                # dev path to a moved journal without a live lineage entry.
+                origin = origins.get(last)
+                if origin in main.files or origin in main.retired.values():
+                    continue
             if origin in main.history:
                 retired_sources[destinations.get(origin, last)] = main.history[origin]
     paths = new.caps.keys() | new.files.keys() | new.history.keys() | {
@@ -117,7 +124,7 @@ def verify(base, new, now, *, bootstrap=False, main=None):
             require(entry == prev or entry == dict(prev, mode="strict"), f"{p}: invalid baseline transition")
         ceiling = base.effective(old)
         strict = entry and entry["mode"] == "strict"
-        source = main.history.get(main_ids.get(prev["lineage_id"], p), []) if main else []
+        source = main.history.get(main_ids.get(prev["lineage_id"]), []) if main else []
         try:
             extra = waivers.transition(past, future, before, active, source, ceiling,
                                        lines, tip, now, strict)

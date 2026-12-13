@@ -178,14 +178,18 @@ def vite(g, name, source):
             target = static_path(expr)
             require(key and target, "non-literal Vite alias")
             g.aliases.setdefault(root, []).append((key, [target], True))
-    build = properties(config.get("build", ["{", "}"]))
-    rollup = properties(build.get("rollupOptions", ["{", "}"]))
-    if "input" not in rollup:
+    options = config
+    for key in ("build", "rollupOptions"):
+        options = properties(options.get(key, ["{", "}"]))
+        if "..." in options:
+            g.dynamic("Vite config")
+            return
+    if "input" not in options:
         index = path(root, "index.html")
         if index in g.blobs:
             g.promote(index)
         return
-    inputs = rollup["input"]
+    inputs = options["input"]
     if inputs[0] == "{":
         values = properties(inputs).values()
     elif inputs[0] == "[":
@@ -277,8 +281,10 @@ class Page(HTMLParser):
         if self.maps_only:
             if self.kind == "importmap":
                 base = dirname(self.name) or "."
-                for key, target in json.loads(data)["imports"].items():
-                    self.g.importmaps.setdefault(key, []).append((base, target))
+                mapping = json.loads(data)
+                for entries in (mapping.get("imports", {}), *mapping.get("scopes", {}).values()):
+                    for key, target in entries.items():
+                        self.g.importmaps.setdefault(key, []).append((base, target))
         elif self.kind in {"", "module", "text/javascript", "application/javascript"}:
             javascript(self.g, self.name, data)
 

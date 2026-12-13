@@ -94,6 +94,15 @@ class Python(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "dynamic sys.path"):
                 graph({"entry.py": "if True: import sys as s\n" + mutation})
 
+    def test_local_import_does_not_hide_module_search_path_alias(self):
+        for binding, target in (("import sys as s", "s.path"), ("from sys import path as s", "s")):
+            source = f"{binding}\ndef helper(): import string as s\n{target}.append"
+            with self.subTest(binding=binding):
+                files = {"entry.py": source + '("tests")\nimport leaf', "tests/leaf.py": ""}
+                self.assertEqual(graph(files).seen, set(files))
+                with self.assertRaisesRegex(ValueError, "dynamic sys.path"):
+                    graph({"entry.py": source + "(expr)"})
+
     def test_path_loaders_propagate_search_paths(self):
         for load in ('runpy.run_path("tests/entry.py")',
                      'importlib.util.spec_from_file_location("entry", "tests/entry.py")'):

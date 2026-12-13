@@ -3,22 +3,41 @@ from posixpath import dirname
 
 from .commands import command
 from .globs import path
-from .js_tokens import collection, group, literal, properties
+from .js_tokens import PAIRS, collection, group, literal, properties
 
 METHODS = {"spawn", "spawnSync", "execFile", "execFileSync", "fork", "exec", "execSync"}
 
 CHILD_PROCESS = {"child_process", "node:child_process"}
 
 
+def declarations(ts):
+    """Yield binding positions, ignoring commas nested inside initializers."""
+    declaring = [False]
+    for i, word in enumerate(ts):
+        if word in PAIRS:
+            declaring.append(False)
+        elif word in PAIRS.values() and len(declaring) > 1:
+            declaring.pop()
+        elif word == ";":
+            declaring[-1] = False
+        elif word in {"const", "let", "var"}:
+            declaring[-1] = True
+            yield i
+        elif word == "import" or (word == "," and declaring[-1]):
+            yield i
+
+
 def bindings(ts):
     modules, methods = set(), {}
+    executables = {}
     receivers = set()
     for i, word in enumerate(ts):
         if word == "require" and ts[i+1:i+2] == ["("] and literal(ts[i+2:i+3]) in CHILD_PROCESS:
             _, end = group(ts, i + 1)
             receivers.add(end)
-    for i, word in enumerate(ts):
-        if word not in {"import", "const", "let", "var"} or i + 1 == len(ts):
+    for i in declarations(ts):
+        word = ts[i]
+        if i + 1 == len(ts):
             continue
         start = i + 1
         default = None
@@ -41,6 +60,11 @@ def bindings(ts):
         else:
             if ts[end+1:rhs] != ["="] or rhs >= len(ts):
                 continue
+            if start == end:
+                expr = ts[rhs:rhs+3]
+                executable = "node" if expr == ["process", ".", "execPath"] else literal(expr[:1])
+                if executable:
+                    executables[ts[start]] = executable
             if start == end and ts[rhs] in methods and ts[rhs+1:rhs+2] not in (["("], ["."]):
                 methods[ts[start]] = methods[ts[rhs]]
                 continue
@@ -58,7 +82,7 @@ def bindings(ts):
         for field in names:
             if field[0] in METHODS:
                 methods[field[-1]] = field[0]
-    return modules, methods, receivers
+    return modules, methods, receivers, executables
 
 
 def processes(g, name, ts):
@@ -67,14 +91,7 @@ def processes(g, name, ts):
 
     if not any(literal([t]) in CHILD_PROCESS for t in ts):
         return
-    modules, methods, receivers = bindings(ts)
-    executables = {}
-    for i, word in enumerate(ts):
-        if word in {"const", "let", "var"} and ts[i+2:i+3] == ["="]:
-            expr = ts[i+3:i+6]
-            executable = "node" if expr == ["process", ".", "execPath"] else literal(expr[:1])
-            if executable:
-                executables[ts[i+1]] = executable
+    modules, methods, receivers, executables = bindings(ts)
     for i, word in enumerate(ts):
         if ts[i+1:i+2] != ["("]:
             continue

@@ -108,6 +108,26 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "destination.*history"):
             verify(base, candidate, NOW)
 
+    def test_import_journal_renamed_after_retirement_on_main(self):
+        baseline = dict(files={}, retired_lineages={"original.py": "a.py"})
+        base = self.tree({"a.py": "pass\n", BASELINE: canonical(baseline).decode()})
+
+        def journal(name):
+            return {WAIVERS: canonical(dict(active={}, history={name: [grant()]})).decode()}
+
+        dev = self.tree(journal("a.py"))
+        Path("a.py").rename("b.py")
+        main = self.tree(journal("b.py"))
+        self.assertEqual(base.tree.renames_from(main.tree), {"a.py": "b.py"})
+        verify(base, dev, NOW, main=main)
+        release(dev, main, dev, NOW)
+        unrelated = self.tree({"b.py": "print('other')\n"})
+        with self.assertRaisesRegex(ValueError, "invalid retired history"):
+            verify(base, dev, NOW, main=unrelated)
+        main.retired = {"other.py": "a.py"}
+        with self.assertRaisesRegex(ValueError, "invalid retired history"):
+            verify(base, dev, NOW, main=main)
+
     def test_dual_parent_renamed_main_cramming(self):
         lines = "short\n" * 100
         main = self.tree({"docs/a.html": lines + "x" * 220})

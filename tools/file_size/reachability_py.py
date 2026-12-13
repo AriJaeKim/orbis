@@ -101,6 +101,8 @@ def scan(g, name, source, cwd="."):
     tree = ast.parse(source, filename=name)
     inherited = g.python_roots.get(name, set()).copy()
     aliases = {}
+    # Imports in another scope cannot cancel a possible path mutation.
+    path_names = {"sys.path"}
 
     def resolve(node):
         first, dot, rest = symbol(node).partition(".")
@@ -112,11 +114,18 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                aliases[alias.asname or alias.name] = (node.module or "") + "." + alias.name
+                binding = alias.asname or alias.name
+                aliases[binding] = (node.module or "") + "." + alias.name
+                if aliases[binding] == "sys.path":
+                    path_names.add(binding)
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
                     aliases[alias.asname] = alias.name
+                    if alias.name == "sys":
+                        path_names.add(alias.asname + ".path")
+                    elif alias.name == "sys.path":
+                        path_names.add(alias.asname)
     # ast.walk is breadth-first. Nested imports can follow their uses in the walk.
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef):
@@ -126,16 +135,19 @@ def scan(g, name, source, cwd="."):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     env[target.id] = value(node.value, env)
-                if resolve(target) == "sys.path" or (
-                    isinstance(target, ast.Subscript) and resolve(target.value) == "sys.path"
+                if symbol(target) in path_names or (
+                    isinstance(target, ast.Subscript) and symbol(target.value) in path_names
                 ):
                     g.dynamic("sys.path")
         if isinstance(node, ast.Call):
             calls.append(node)
-        if isinstance(node, ast.AugAssign) and resolve(node.target) == "sys.path":
+        if isinstance(node, ast.AugAssign) and symbol(node.target) in path_names:
             g.dynamic("sys.path")
     for call in calls:
         target = resolve(call.func)
+        owner, _, method = symbol(call.func).rpartition(".")
+        if owner in path_names:
+            target = "sys.path." + method
         if target.startswith("sys.path."):
             directory = value(call.args[-1], env) if call.args else None
             if target in {"sys.path.insert", "sys.path.append"} and isinstance(directory, str):
