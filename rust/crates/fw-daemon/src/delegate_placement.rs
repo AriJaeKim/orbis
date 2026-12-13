@@ -40,20 +40,9 @@ fn place_delegate(
         && input.permission_mode <= crate::runner::PermissionMode::Supervised;
     let guarded;
     let mut live = balance.live;
-    let mut preferred_peer = None;
-    let mut prefer = false;
-    let mut loopback = match input.provider.as_str() {
-        "local" | "qwen4" => Some("qwen4"),
-        "colab" | "qwen4_colab" => Some("colab"),
-        _ => None,
-    };
-    let (provider, model, effort) = if let Some(provider) = loopback {
-        if !text_only {
-            return Err(error(400, "loopback_delegate_read_only"));
-        }
-        (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
-    } else if input.provider == "auto" {
-        if !matches!(input.model.as_deref(), None | Some("auto")) {
+    let mut local_limit = None;
+    let routing = if input.provider == "auto" || balance.inherited_auto {
+        if input.provider == "auto" && !matches!(input.model.as_deref(), None | Some("auto")) {
             return Err(error(400, "auto_delegate_requires_auto_model"));
         }
         if input.prompt.trim().is_empty()
@@ -62,14 +51,6 @@ fn place_delegate(
         {
             return Err(error(400, "invalid_prompt"));
         }
-        let rules = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => {
-                prefer = state.prefer_local_colab_mesh_delegates;
-                state.auto_routing_rules
-            }
-            Ok(None) => crate::auto_task_routing::default_rules(),
-            Err(_) => return Err(error(503, "auto_routing_unavailable")),
-        };
         let policy = auto_policy.ok_or_else(|| error(503, "auto_policy_unavailable"))?;
         let flags = policy.frozen_security_flags();
         input.permission_mode = input.permission_mode.min(flags.max_runtime_mode());
@@ -94,8 +75,36 @@ fn place_delegate(
                 Ok(())
             })
             .map_err(|(status, code)| error(status, code))?;
-        guarded = delegate_guards::admit(&admitted, &input.prompt, svc, live, now)?;
-        live = Some(&guarded);
+        if !balance.is_orchestrator {
+            guarded = delegate_guards::admit(&admitted, &input.prompt, svc, live, now)?;
+            live = Some(&guarded);
+            local_limit = Some(route_policy.max_concurrent_local_requests);
+        }
+        Some(route_policy)
+    } else {
+        None
+    };
+    let mut preferred_peer = None;
+    let mut prefer = false;
+    let mut loopback = match input.provider.as_str() {
+        "local" | "qwen4" => Some("qwen4"),
+        "colab" | "qwen4_colab" => Some("colab"),
+        _ => None,
+    };
+    let (provider, model, effort) = if let Some(provider) = loopback {
+        if !text_only {
+            return Err(error(400, "loopback_delegate_read_only"));
+        }
+        (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
+    } else if let Some(route_policy) = routing.filter(|_| input.provider == "auto") {
+        let rules = match toggles.map(ToggleStore::load).transpose() {
+            Ok(Some(state)) => {
+                prefer = state.prefer_local_colab_mesh_delegates;
+                state.auto_routing_rules
+            }
+            Ok(None) => crate::auto_task_routing::default_rules(),
+            Err(_) => return Err(error(503, "auto_routing_unavailable")),
+        };
         let rule = crate::auto_task_routing::resolve_rule(
             &rules,
             &input.prompt,
@@ -227,7 +236,7 @@ fn place_delegate(
             provider,
             model,
             worktree: None,
-        }, input.prompt, pinned, batch, now).map_err(map_service_error)?;
+        }, input.prompt, pinned, local_limit, batch, now).map_err(map_service_error)?;
         if let Some(balancer) = balance.balancer {
             balancer.record_dispatch("local");
         }

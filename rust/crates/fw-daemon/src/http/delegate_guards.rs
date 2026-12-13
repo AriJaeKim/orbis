@@ -34,11 +34,12 @@ pub(super) fn admit(
         let prs = p
             .pr_snapshot(services.daemon_dir.as_deref(), now, false)
             .open_prs;
-        if prs.ok {
-            u32::try_from(prs.count?).ok()
-        } else {
-            None
+        let fetched = DateTime::parse_from_rfc3339(prs.fetched_at.as_deref()?).ok()?;
+        let age = now.signed_duration_since(fetched).to_std().ok()?;
+        if !prs.ok || age >= PR_CACHE_TTL || prs.count? != prs.items.len() {
+            return None;
         }
+        u32::try_from(prs.count?).ok()
     });
     let resources = AutoDelegateResources {
         ram_pct: hw.ram.used_pct,
@@ -98,12 +99,18 @@ pub(super) fn sample(ram: Option<f64>, disk: Option<f64>, count: Option<usize>) 
         fn pr_snapshot(
             &self,
             _: Option<&std::path::Path>,
-            _: DateTime<Utc>,
+            now: DateTime<Utc>,
             _: bool,
         ) -> PrSnapshots {
             let mut snap = PrSnapshots::unavailable();
             snap.open_prs.ok = self.2.is_some();
+            snap.open_prs.fetched_at = Some(now.to_rfc3339());
             snap.open_prs.count = self.2;
+            for number in 1..=self.2.unwrap_or_default() {
+                snap.open_prs.items.push(serde_json::from_value(serde_json::json!({
+                    "number": number, "title": "test"
+                })).unwrap());
+            }
             snap
         }
     }

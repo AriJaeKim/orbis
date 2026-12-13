@@ -201,6 +201,8 @@ impl ScheduleRoutes {
         &self,
         run: &DueScheduleRun,
         req: &ResolvedPromptRequest,
+        requested_auto: bool,
+        is_orchestrator: bool,
         snap: &Snapshot<'_>,
     ) -> Result<String, String> {
         let mut thread = run
@@ -258,13 +260,18 @@ impl ScheduleRoutes {
             }
             ExecutionMode::Delegate => {
                 let body = json!({"id":id,"parent_thread_id":thread,"prompt":prompt,"provider":req.provider,"model":req.model});
-                self.delegate(&id, body, snap)
+                self.delegate(&id, body, snap, BalanceContext {
+                    live: self.live.as_ref(),
+                    inherited_auto: requested_auto && req.provider != "auto",
+                    is_orchestrator,
+                    ..Default::default()
+                })
             }
             ExecutionMode::Direct => unreachable!("direct CLI is handled before console routing"),
         }
     }
 
-    fn delegate(&self, id: &str, body: Value, snap: &Snapshot<'_>) -> Result<String, String> {
+    fn delegate(&self, id: &str, body: Value, snap: &Snapshot<'_>, balance: BalanceContext<'_>) -> Result<String, String> {
         // Register before placement because a runner may complete synchronously.
         let (tx, rx) = mpsc::channel();
         self.completions
@@ -278,7 +285,7 @@ impl ScheduleRoutes {
             snap,
             self.toggles.as_ref(),
             self.policy.as_ref(),
-            BalanceContext { live: self.live.as_ref(), ..Default::default() },
+            balance,
             Utc::now(),
         );
         let result = match placement {

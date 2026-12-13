@@ -225,6 +225,9 @@ impl PrCommandRunner for GhCliPrRunner {
             &github_repo(),
             "--state",
             "open",
+            // One extra row detects a truncated 64-item projection.
+            "--limit",
+            "65",
             "--json",
             "number,title,headRefName,headRefOid,mergeable,isDraft,updatedAt,url",
         ])
@@ -444,38 +447,43 @@ fn parse_open_prs_json_bytes(bytes: &[u8], now: DateTime<Utc>) -> Option<OpenPrs
         },
     )
     .ok()?;
-    parse_open_prs_value(&val, now)
+    parse_open_prs_value(&val, Some(now))
 }
 
-fn parse_open_prs_value(val: &Value, now: DateTime<Utc>) -> Option<OpenPrsSnapshot> {
+fn parse_open_prs_value(val: &Value, fetched: Option<DateTime<Utc>>) -> Option<OpenPrsSnapshot> {
     match val {
         Value::Array(arr) => {
             let items = parse_open_prs_items_array(arr)?;
             let count = items.len();
+            if count != arr.len() { return None; }
             Some(OpenPrsSnapshot {
                 ok: true,
                 items,
                 count: Some(count),
-                fetched_at: Some(now.to_rfc3339()),
+                fetched_at: fetched.map(|ts| ts.to_rfc3339()),
             })
         }
         Value::Object(map) => {
-            if let Some(inner) = map.get("open_prs") {
-                return parse_open_prs_value(inner, now);
-            }
-            if map.get("ok").and_then(Value::as_bool) == Some(false) {
+            if map.get("ok").is_some_and(|v| v != true)
+                || map.get("truncated").is_some_and(|v| v != false)
+            {
                 return Some(OpenPrsSnapshot::unavailable());
+            }
+            if let Some(inner) = map.get("open_prs") {
+                return parse_open_prs_value(inner, fetched);
             }
             let arr = map.get("items").and_then(Value::as_array)?;
             let items = parse_open_prs_items_array(arr)?;
             let count = items.len();
+            if count != arr.len() || map.get("count").is_some_and(|v| v.as_u64() != Some(count as u64)) {
+                return None;
+            }
             let fetched_at = map
                 .get("fetched_at")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(redact_string)
-                .or_else(|| Some(now.to_rfc3339()));
+                .map(redact_string);
             Some(OpenPrsSnapshot {
                 ok: true,
                 items,
@@ -558,7 +566,7 @@ pub(super) fn inspect_daemon_cache_file(daemon_dir: &Path, file_name: &str) -> C
 
 pub(super) fn read_pr_snapshots_from_cache_files(
     daemon_dir: &Path,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
 ) -> Option<PrSnapshots> {
     match inspect_daemon_cache_file(daemon_dir, "open_prs_cache.json") {
         CachePresence::Missing => None,
@@ -576,7 +584,7 @@ pub(super) fn read_pr_snapshots_from_cache_files(
             ) else {
                 return Some(PrSnapshots::unavailable());
             };
-            let Some(open_prs) = parse_open_prs_value(&val, now) else {
+            let Some(open_prs) = parse_open_prs_value(&val, None) else {
                 return Some(PrSnapshots::unavailable());
             };
             let embedded_merged = val
@@ -646,16 +654,12 @@ impl PrSnapshotBackend for LocalPrSnapshotBackend {
                     let mut guard = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if open_prs.ok || guard.snapshot.is_none() {
-                        guard.snapshot = Some(PrSnapshots {
-                            open_prs,
-                            merged_prs,
-                        });
-                    }
+                    guard.snapshot = Some(PrSnapshots { open_prs, merged_prs });
                     guard.cached_at = Some(Instant::now());
                     guard.in_flight = false;
                 });
             if spawn_res.is_err() {
+                guard.snapshot = None;
                 guard.in_flight = false;
             }
         }
@@ -702,5 +706,50 @@ mod tests {
         assert_eq!(item["headRefName"], "fix/drawer");
         let parsed: OpenPrItem = serde_json::from_value(item).unwrap();
         assert_eq!(parsed.head_ref_name.as_deref(), Some("fix/drawer"));
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn pr_snapshot_rejects_truncation_and_does_not_redate_disk_data() {
+        let row = serde_json::json!({"number": 1, "title": "test"});
+        let oversized = Value::Array(vec![row; 65]);
+        assert!(parse_open_prs_value(&oversized, Some(Utc::now())).is_none());
+        for value in [
+            serde_json::json!({"items": [], "count": 1}),
+            serde_json::json!({"items": [], "truncated": true}),
+            serde_json::json!({"ok": false, "open_prs": []}),
+        ] {
+            assert!(!parse_open_prs_value(&value, Some(Utc::now())).is_some_and(|s| s.ok));
+        }
+        let disk = parse_open_prs_value(&serde_json::json!([]), None).unwrap();
+        assert!(disk.fetched_at.is_none());
+    }
+
+    #[test]
+    fn pr_snapshot_failed_refresh_invalidates_previous_success() {
+        struct Failing;
+        impl PrCommandRunner for Failing {
+            fn fetch_open_prs_json(&self) -> Option<Vec<u8>> { None }
+            fn fetch_merged_prs_json(&self) -> Option<Vec<u8>> { None }
+        }
+        let backend = LocalPrSnapshotBackend::with_runner_and_ttl(Some(Arc::new(Failing)), PR_CACHE_TTL);
+        let now = Utc::now();
+        let mut previous = PrSnapshots::unavailable();
+        previous.open_prs = parse_open_prs_json_bytes(b"[]", now).unwrap();
+        assert!(previous.open_prs.ok);
+        backend.state.lock().unwrap().snapshot = Some(previous);
+        backend.pr_snapshot(None, now, true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while backend.state.lock().unwrap().in_flight {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let refreshed = backend.pr_snapshot(None, now, false);
+        assert!(!refreshed.open_prs.ok);
+        assert_eq!(refreshed.open_prs.count, None);
     }
 }

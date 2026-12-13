@@ -3961,6 +3961,9 @@ fn legacy_thread_id_query(query: Option<&str>) -> Result<String, &'static str> {
 
 #[derive(Default)]
 struct BalanceContext<'a> {
+    // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
+    inherited_auto: bool,
+    is_orchestrator: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
     authenticated: bool,
@@ -7583,6 +7586,7 @@ impl LoopbackServer {
                             live: self.live_services.as_ref(),
                             telemetry: self.resource_telemetry.as_ref(),
                             authenticated: self.token.is_some(),
+                            ..Default::default()
                         },
                         Utc::now(),
                     ),
@@ -10504,10 +10508,12 @@ mod tests {
             let response = dispatch(delegate_guards::sample(ram, disk, count));
             assert_eq!(response.status, 503);
             assert_eq!(code(&response), reason);
+            assert!(stub.recorded_runs().is_empty());
             assert!(matches!(svc.get_delegate("del_guard"), Err(ServiceError::NotFound(_))));
         }
         let permit = tracker.try_acquire("http://127.0.0.1:8096").unwrap();
         assert_eq!(code(&dispatch(delegate_guards::healthy())), "local_request_limit_reached");
+        assert!(stub.recorded_runs().is_empty());
         drop(permit);
         assert_eq!(dispatch(delegate_guards::healthy()).status, 201);
         stub.finish_success("del_guard", "done").unwrap();
@@ -10522,8 +10528,10 @@ mod tests {
         let local_live = delegate_guards::healthy();
         let mut live = delegate_guards::healthy();
         live.fleet_peers = balancer.simulated_peer().fleet_peers;
-        let mut fleet = crate::auto_policy::AutoPolicy::default();
-        fleet.auto_delegate_mode = crate::auto_policy::AutoDelegateMode::FullFleet;
+        let mut fleet = crate::auto_policy::AutoPolicy {
+            auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+            ..Default::default()
+        };
         fleet.peer_roles.insert("first".into(), crate::auto_policy::PeerRole::FullWorker);
         std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
         let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -10553,7 +10561,7 @@ mod tests {
                 &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
                     authenticated: true, balancer: Some(&balancer), live: Some(if peer { &live } else { &local_live }),
-                    telemetry: None,
+                    telemetry: None, ..Default::default()
                 }, at(NOW),
             ).unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
             match result {
