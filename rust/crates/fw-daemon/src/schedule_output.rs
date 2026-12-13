@@ -132,14 +132,34 @@ impl ScheduleService {
                     Ok(Some(lock)) => claims.push(lock),
                     Ok(None) => continue,
                     Err(err) => {
-                        report
-                            .store_error
-                            .get_or_insert_with(|| format_error_outcome(&err));
-                        let mut retries = self.lock_retries();
-                        if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
-                            retries.waiting.push(RetryEntry {
-                                run: run.clone(),
-                                ready_at_ms: now_ms,
+                        let msg = format_error_outcome(&err);
+                        report.store_error.get_or_insert_with(|| msg.clone());
+                        let requeued = {
+                            let mut retries = self.lock_retries();
+                            if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
+                                retries.waiting.push(RetryEntry {
+                                    run: run.clone(),
+                                    ready_at_ms: now_ms,
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !requeued {
+                            outputs.push(sanitize_full(&format!(
+                                "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
+                            )));
+                            report.failed += 1;
+                            self.lock_retries().attempted.remove(&run.occurrence_id);
+                            outcomes.push(DispatchedOccurrenceOutcome {
+                                schedule_id: run.schedule_id.clone(),
+                                occurrence_id: run.occurrence_id.clone(),
+                                status: OccurrenceStatus::Failed,
+                                finished_at_ms: Utc::now().timestamp_millis().max(now_ms),
+                                outcome: sanitize_outcome(&format!(
+                                    "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
+                                )),
                             });
                         }
                         continue;
@@ -182,6 +202,7 @@ impl ScheduleService {
                 Ok(Err(reason)) => {
                     if effective_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {
                         // Admission failed before recording or submitting a turn.
+                        let mut release_ok = true;
                         if must_claim && let Some(path) = self.store.path.as_deref() {
                             let lock = claims.pop().expect("claimed before dispatch");
                             let released = self.store.mutate_and_persist(|_| {
@@ -196,31 +217,26 @@ impl ScheduleService {
                             });
                             if let Err(err) = released {
                                 report.store_error = Some(format_error_outcome(&err));
+                                release_ok = false;
+                            }
+                        }
+                        if release_ok {
+                            let deferred = {
                                 let mut retries = self.lock_retries();
                                 if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
                                     retries.waiting.push(RetryEntry {
                                         run: run.clone(),
                                         ready_at_ms: now_ms,
                                     });
+                                    true
+                                } else {
+                                    false
                                 }
+                            };
+                            if deferred {
+                                report.deferred_busy += 1;
                                 continue;
                             }
-                        }
-                        let deferred = {
-                            let mut retries = self.lock_retries();
-                            if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
-                                retries.waiting.push(RetryEntry {
-                                    run: run.clone(),
-                                    ready_at_ms: now_ms,
-                                });
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if deferred {
-                            report.deferred_busy += 1;
-                            continue;
                         }
                     }
                     if effective_mode == ExecutionMode::Direct

@@ -5331,7 +5331,7 @@ impl HarnessPromptExecutor {
 
         if matches!(
             request.provider.as_str(),
-            "claude" | "codex" | "gemini" | "antigravity"
+            "claude" | "codex" | "gemini" | "antigravity" | "agy"
         ) && let Some(cli_runner) = self.cli_runner.as_ref()
         {
             return cli_runner.run_prompt_with_trace(request, trace_store);
