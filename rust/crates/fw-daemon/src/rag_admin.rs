@@ -82,9 +82,6 @@ pub(crate) fn respond_query(
     if project_id.is_some_and(|id| !validate_rag_project_id(id)) {
         return error(400, "invalid_project_id");
     }
-    let Ok(policy) = crate::file_policy::load(policy_dir) else {
-        return error(503, "rag_query_unavailable");
-    };
     let terms = extract_query_terms(query);
     let Some(raw) = services
         .and_then(|live| live.rag.as_deref())
@@ -93,6 +90,12 @@ pub(crate) fn respond_query(
         return error(503, "rag_query_unavailable");
     };
 
+    let db = services
+        .and_then(|s| s.rag.as_deref())
+        .and_then(|b| b.symbol_rebuild_path());
+    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
+        return error(503, "rag_query_unavailable");
+    };
     let home = default_home_dir();
     let home = home.as_ref().map(|path| path.to_string_lossy());
     let clean = |field: &str| {
@@ -103,10 +106,7 @@ pub(crate) fn respond_query(
     };
     let hits: Vec<_> = raw
         .into_iter()
-        .filter(|hit| {
-            crate::file_policy::visible_hit(&hit.path, &policy)
-                && !crate::personal_rag::blocked(Path::new(&hit.path), &[])
-        })
+        .filter(|hit| policy.allows(&hit.source, &hit.path))
         .take(input.limit)
         .map(|hit| {
             json!({

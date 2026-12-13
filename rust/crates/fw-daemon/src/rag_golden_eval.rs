@@ -301,13 +301,13 @@ fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
         // Source-file chunks are findable through the symbol index; only prose and config
         // are full-text indexed, so exact-symbol queries exercise the symbol path.
         conn.execute(
-            "INSERT INTO files VALUES ('docs', ?1, 4000, 1)",
-            params![c.file],
+            "INSERT INTO files VALUES (?2, ?1, 4000, 1)",
+            params![c.file, c.project],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO chunks VALUES (?1,'docs',?2,1,20,?3,80,?4)",
-            params![id, c.file, c.body, digest(i)],
+            "INSERT INTO chunks VALUES (?1,?5,?2,1,20,?3,80,?4)",
+            params![id, c.file, c.body, digest(i), c.project],
         )
         .unwrap();
         if c.domain == "docs" {
@@ -762,6 +762,7 @@ fn trace_timings_keep_legacy_fields_and_add_mode_and_total() {
         total_ms: Some(6),
         vector_mode: Some(VectorMode::HybridRrf),
         vector_fallback_reason: None,
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_value(times).unwrap(),

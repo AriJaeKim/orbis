@@ -524,27 +524,37 @@ impl CompactCollectionVectorProvider {
         self
     }
 
-    fn previews(&self, digests: &[String], deadline: Instant) -> HashMap<String, ChunkPreview> {
+    fn previews(
+        &self,
+        digests: &[String],
+        project: Option<&str>,
+        deadline: Instant,
+    ) -> HashMap<String, ChunkPreview> {
         let mut found = HashMap::new();
         let marks = vec!["?"; digests.len()].join(",");
-        let sql = format!(
-            "SELECT embed_digest, file, start_line, end_line, token_estimate
-             FROM chunks WHERE embed_digest IN ({marks})"
-        );
+
         for db in &self.chunk_dbs {
             let Some(conn) = rag_sqlite::open_readonly_sqlite(db, deadline) else {
                 continue;
             };
-            let source = db
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("index")
-                .to_owned();
+            let Some(scope) = ["repo", "root", "source"].into_iter().find(|name| {
+                conn.prepare(&format!("SELECT chunks.{name} FROM chunks LIMIT 0"))
+                    .is_ok()
+            }) else {
+                continue;
+            };
+            let sql = format!(
+                "SELECT embed_digest, file, start_line, end_line, token_estimate, {scope}
+                 FROM chunks WHERE embed_digest IN ({marks}) AND (?{param} IS NULL OR {scope} COLLATE BINARY = ?{param})",
+                param = digests.len() + 1
+            );
             // A database without a digest-bearing chunks table simply contributes nothing.
             let Ok(mut stmt) = conn.prepare(&sql) else {
                 continue;
             };
-            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(digests.iter())) else {
+            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(
+                digests.iter().map(|d| Some(d.as_str())).chain([project]),
+            )) else {
                 continue;
             };
             while let Ok(Some(row)) = rows.next() {
@@ -561,7 +571,7 @@ impl CompactCollectionVectorProvider {
                     .flatten()
                     .unwrap_or_else(|| lines.saturating_mul(FALLBACK_TOKENS_PER_LINE));
                 found.entry(digest).or_insert(ChunkPreview {
-                    source: source.clone(),
+                    source: row.get(5).unwrap_or_default(),
                     file,
                     lines,
                     tokens_est,
@@ -620,8 +630,12 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             HashMap::new()
         } else {
             let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-            self.previews(&digests, deadline)
+            self.previews(&digests, project.filter(|_| !self.cross_project), deadline)
         };
+        let stale = shard_hits
+            .iter()
+            .filter(|h| !previews.contains_key(&h.digest))
+            .count();
         let terms = extract_query_terms(text);
         let mut hits: Vec<RagHitItem> = shard_hits
             .into_iter()
@@ -643,7 +657,11 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
                 .then_with(|| a.path_or_id.cmp(&b.path_or_id))
         });
         hits.truncate(top_k);
-        VectorSearch::Hits(hits)
+        if stale == 0 {
+            VectorSearch::Hits(hits)
+        } else {
+            VectorSearch::Partial { hits, stale }
+        }
     }
 }
 
@@ -1133,8 +1151,8 @@ mod tests {
         .enumerate()
         {
             conn.execute(
-                "INSERT INTO chunks VALUES (?1,'docs',?2,1,20,'text',80,?3)",
-                params![i as i64 + 1, file, digest],
+                "INSERT INTO chunks VALUES (?1,?4,?2,1,20,'text',80,?3)",
+                params![i as i64 + 1, file, digest, PROJECT],
             )
             .unwrap();
             put_for_test(&vectors, Some(PROJECT), "docs", MODEL, digest, &vector);
@@ -1151,6 +1169,46 @@ mod tests {
             Some(&fw_dir.join("symbols.sqlite3")),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn dynamic_rag_excludes_stale_embeddings_and_reports_remaining_matches() {
+        let root = temp_root("vector-receipt");
+        fixture(&root);
+        let db = Connection::open(root.join("docs.sqlite3")).unwrap();
+        let server = MockServer::start(vec![ok_reply(&[1.0, 0.0, 0.0, 0.0])], Duration::ZERO);
+        let retriever = CompositeLocalRagRetriever::new()
+            .with_vectors(Arc::new(provider(&root, server.embedder())))
+            .with_vector_stage_timeout(OK_BUDGET);
+        let run = || {
+            retriever.retrieve_timed(
+                RagEngineKind::Hybrid,
+                QUERY,
+                Some(PROJECT),
+                5,
+                false,
+                OK_BUDGET,
+            )
+        };
+        assert_eq!(run().1.retrieval.embedding_fresh, Some(true));
+        db.execute(
+            "UPDATE chunks SET embed_digest='replacement' WHERE file='docs/auth.md'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chunks VALUES (3,'other','private.md',1,20,'text',80,'d-auth')",
+            [],
+        )
+        .unwrap();
+        let (outcome, times) = run();
+        let RagRetrievalOutcome::Hits(hits) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path_or_id, "docs/billing.md");
+        assert_eq!(times.retrieval.embedding_fresh, Some(false));
+        assert_eq!(times.retrieval.stale_excluded_count, 1);
     }
 
     #[test]
