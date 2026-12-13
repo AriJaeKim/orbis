@@ -193,17 +193,40 @@ fn run_bounded_gh(args: &[&str]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+const DEFAULT_GITHUB_REPO: &str = "AriJaeKim/orbis";
+
+fn resolve_github_repo(get: impl Fn(&str) -> Option<String>) -> String {
+    ["ORBIS_GITHUB_REPO", "FW_GITHUB_REPO"]
+        .into_iter()
+        .filter_map(get)
+        .find(|repo| {
+            let valid = |part: &str| {
+                part.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            };
+            repo.split_once('/')
+                .is_some_and(|(owner, name)| valid(owner) && valid(name))
+        })
+        .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_owned())
+}
+
+fn github_repo() -> String {
+    resolve_github_repo(|key| std::env::var(key).ok())
+}
+
 impl PrCommandRunner for GhCliPrRunner {
     fn fetch_open_prs_json(&self) -> Option<Vec<u8>> {
         run_bounded_gh(&[
             "pr",
             "list",
             "-R",
-            "AriJaeKim/fleet-watch",
+            &github_repo(),
             "--state",
             "open",
             "--json",
-            "number,title,headRefOid,mergeable,isDraft,updatedAt,url",
+            "number,title,headRefName,headRefOid,mergeable,isDraft,updatedAt,url",
         ])
     }
 
@@ -212,7 +235,7 @@ impl PrCommandRunner for GhCliPrRunner {
             "pr",
             "list",
             "-R",
-            "AriJaeKim/fleet-watch",
+            &github_repo(),
             "--state",
             "merged",
             "--limit",
@@ -278,7 +301,7 @@ impl LocalPrSnapshotBackend {
 fn sanitize_pr_url(raw: Option<&str>, number: u64) -> String {
     let trimmed = raw.map(str::trim).unwrap_or_default();
     if trimmed.is_empty() {
-        format!("https://github.com/AriJaeKim/fleet-watch/pull/{number}")
+        format!("https://github.com/{}/pull/{number}", github_repo())
     } else {
         redact_string(trimmed)
     }
@@ -640,5 +663,44 @@ impl PrSnapshotBackend for LocalPrSnapshotBackend {
             .snapshot
             .clone()
             .unwrap_or_else(PrSnapshots::unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_repo_uses_first_valid_override_or_orbis() {
+        assert_eq!(resolve_github_repo(|_| None), "AriJaeKim/orbis");
+        let resolve = |primary: &str| {
+            resolve_github_repo(|key| match key {
+                "ORBIS_GITHUB_REPO" => Some(primary.to_owned()),
+                "FW_GITHUB_REPO" => Some("legacy/repo".to_owned()),
+                _ => None,
+            })
+        };
+        assert_eq!(resolve("org_1/project.v2-rc"), "org_1/project.v2-rc");
+        assert_eq!(resolve("9Org/2project_v1"), "9Org/2project_v1");
+        for bad in [
+            "--help/repo", "../repo", "owner/..", "./repo", "owner/-flag", "_org/repo", "a/.git",
+            "", "owner", "/repo", "org/", "a/b/c", "a/b c", "a/b?", "a/\u{e9}", "a/b\n",
+        ] {
+            assert_eq!(resolve(bad), "legacy/repo");
+            assert_eq!(
+                resolve_github_repo(|_| Some(bad.to_owned())),
+                DEFAULT_GITHUB_REPO
+            );
+        }
+    }
+
+    #[test]
+    fn open_pr_branch_survives_live_projection_and_deserialization() {
+        let data = br#"[{"number":7,"title":"Fix","headRefName":"fix/drawer"}]"#;
+        let snapshot = parse_open_prs_json_bytes(data, Utc::now()).unwrap();
+        let item = serde_json::to_value(&snapshot.items[0]).unwrap();
+        assert_eq!(item["headRefName"], "fix/drawer");
+        let parsed: OpenPrItem = serde_json::from_value(item).unwrap();
+        assert_eq!(parsed.head_ref_name.as_deref(), Some("fix/drawer"));
     }
 }
