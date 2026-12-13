@@ -48,10 +48,12 @@ fn slot_refill_runs_through_local_placement() {
     )
     .unwrap();
     tick(false);
-    assert_eq!(
-        slot_refill_producer::projection(Some(&dir))["blocked_reason"],
-        "repo_unresolved"
-    );
+    let held = slot_refill_producer::projection(Some(&dir));
+    assert_eq!(held["blocked_reason"], "repo_unresolved");
+    assert_eq!(held["available_slots"], 0);
+    let hook: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("slot_refill.json")).unwrap()).unwrap();
+    assert_eq!(hook["snapshot"]["provider_gates"]["auto"], "hold");
     let config = std::fs::read_to_string(skill.join("config.json")).unwrap();
     for (field, value) in [
         ("max_heavy_local", 0),

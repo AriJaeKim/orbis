@@ -366,7 +366,9 @@ impl LoopbackServer {
                 {
                     return Err("refill_policy".into());
                 }
-                Ok(())
+                resolve_repo()
+                    .and_then(Path::to_str)
+                    .ok_or_else(|| "repo_unresolved".to_owned())
             });
             if check.is_err() {
                 admission
@@ -386,10 +388,7 @@ impl LoopbackServer {
             if !auto {
                 return Err("dispatch_disabled".into());
             }
-            check?;
-            let repo = resolve_repo()
-                .and_then(Path::to_str)
-                .ok_or("repo_unresolved")?;
+            let repo = check?;
             let dispatch = slot_refill_dispatcher(
                 dir,
                 &mut status,
