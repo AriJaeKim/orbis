@@ -570,12 +570,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/auto_router.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/coach_lessons.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 3325,
-      "lineage_id": "rust/crates/fw-daemon/src/coach_lessons.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/colab_keepwarm.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1020,
@@ -992,6 +986,7 @@
     }
   },
   "retired_lineages": {
+    "rust/crates/fw-daemon/src/coach_lessons.rs": "rust/crates/fw-daemon/src/coach_lessons.rs",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",

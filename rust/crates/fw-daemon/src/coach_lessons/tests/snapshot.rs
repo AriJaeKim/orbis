@@ -1,0 +1,246 @@
+use super::*;
+
+#[test]
+fn missing_store_returns_unavailable_with_null_counts_never_fake_zeros() {
+    let root = temp_root("fw-coach-missing");
+    let daemon = root.join("daemon");
+    let skill = root.join("skill");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::create_dir_all(&skill).unwrap();
+
+    let snap = load_snapshot_for_dirs(&daemon, &skill, None).unwrap();
+    assert_eq!(snap, CoachLessonsSnapshot::unavailable());
+    assert!(!snap.available);
+    assert_eq!(snap.active_count, None);
+    assert_eq!(snap.approved_count, None);
+    assert_eq!(snap.pending_l2_count, None);
+    assert!(snap.lessons.is_empty());
+    assert!(snap.pending_l2.is_empty());
+
+    let val = serde_json::to_value(&snap).unwrap();
+    assert_eq!(val["schema_version"], 1);
+    assert_eq!(val["available"], false);
+    assert!(val["active_count"].is_null());
+    assert!(val["approved_count"].is_null());
+    assert!(val["pending_l2_count"].is_null());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn projects_active_approved_l2_pending_filters_and_redacts_secrets() {
+    let root = temp_root("fw-coach-project");
+    let path = root.join("coach-lessons.json");
+    let long_claim = "a".repeat(MAX_CLAIM_CHARS + 100);
+    let long_note = "n".repeat(MAX_NOTE_CHARS + 80);
+    let payload = json!({
+        "lessons": [
+            {
+                "id": "L000001",
+                "title": "Run clippy before PR",
+                "claim": "Always run cargo clippy with sk-ant-secret1234567890abcdef and https://alice:hunter2@example.com/hook",
+                "category": "engineering",
+                "level": "L3",
+                "state": "active",
+                "node_ids": ["gate-core", "review"],
+                "verdict": { "note": "Verified on Bearer my_super_secret_token_xyz" }
+            },
+            {
+                "id": "L000002",
+                "claim": long_claim,
+                "category": "review",
+                "tier": "L2",
+                "state": "approved",
+                "nodes": ["pr-review"],
+                "note": long_note
+            },
+            {
+                "id": "L000003",
+                "claim": "Owner review needed for api_key=topsecretvalue123",
+                "category": "tool-op",
+                "state": "l2_pending",
+                "node_ids": ["l2-approval"],
+                "reasons": ["protected target node", "manual check"]
+            },
+            {
+                "id": "L000004",
+                "claim": "Proposed item waiting on verification",
+                "category": "test-hygiene",
+                "state": "proposed",
+                "node_ids": ["unit-tests"]
+            }
+        ]
+    });
+    fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+    let all = load_snapshot_from_path(&path, None).unwrap();
+    assert!(all.available);
+    assert_eq!(all.active_count, Some(1));
+    assert_eq!(all.approved_count, Some(1));
+    assert_eq!(all.pending_l2_count, Some(1));
+    assert_eq!(all.lessons.len(), 4);
+    assert_eq!(all.pending_l2.len(), 1);
+    assert_eq!(all.pending_l2[0].id, "L000003");
+    assert_eq!(all.pending_l2[0].tier, "L2");
+    assert!(all.pending_l2[0].claim.contains("<redacted>"));
+    assert!(!all.pending_l2[0].claim.contains("topsecretvalue123"));
+    assert_eq!(
+        all.pending_l2[0].note.as_deref(),
+        Some("protected target node; manual check")
+    );
+
+    // Secret redaction on L000001 claim and note.
+    let l1 = &all.lessons[0];
+    assert!(!l1.claim.contains("sk-ant-secret1234567890abcdef"));
+    assert!(!l1.claim.contains("hunter2"));
+    assert!(l1.claim.contains("<redacted>"));
+    let l1_note = l1.note.as_deref().unwrap();
+    assert!(!l1_note.contains("my_super_secret_token_xyz"));
+    assert!(l1_note.contains("<redacted>"));
+
+    // Bounds on claim and note on L000002.
+    let l2 = &all.lessons[1];
+    assert_eq!(l2.claim.chars().count(), MAX_CLAIM_CHARS);
+    assert!(l2.claim.ends_with("..."));
+    assert_eq!(l2.note.as_deref().unwrap().chars().count(), MAX_NOTE_CHARS);
+    assert!(l2.note.as_deref().unwrap().ends_with("..."));
+
+    // State filters keep store counts intact while filtering `lessons`.
+    let active_only = load_snapshot_from_path(&path, Some(LessonStateFilter::Active)).unwrap();
+    assert_eq!(active_only.active_count, Some(1));
+    assert_eq!(active_only.approved_count, Some(1));
+    assert_eq!(active_only.pending_l2_count, Some(1));
+    assert_eq!(active_only.lessons.len(), 1);
+    assert_eq!(active_only.lessons[0].id, "L000001");
+
+    let approved_only = load_snapshot_from_path(&path, Some(LessonStateFilter::Approved)).unwrap();
+    assert_eq!(approved_only.lessons.len(), 1);
+    assert_eq!(approved_only.lessons[0].id, "L000002");
+
+    let pending_only = load_snapshot_from_path(&path, Some(LessonStateFilter::L2Pending)).unwrap();
+    assert_eq!(pending_only.lessons.len(), 1);
+    assert_eq!(pending_only.lessons[0].id, "L000003");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn jsonl_event_log_replay_and_lesson_cap_work_fail_closed() {
+    let root = temp_root("fw-coach-jsonl");
+    let path = root.join("coach-lessons.jsonl");
+    let mut lines = vec![
+            json!({"id": 1, "lesson_id": "L000001", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "First claim", "category": "engineering", "node_ids": ["n1"]}}).to_string(),
+            json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "M", "payload": {"verdict": {"note": "Looks good"}}}).to_string(),
+            json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L3", "reasons": []}}).to_string(),
+            json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "active", "actor": "coach", "payload": {"pruned": []}}).to_string(),
+            json!({"id": 5, "lesson_id": "L000002", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Legacy L2 claim", "category": "review", "node_ids": ["owner"]}}).to_string(),
+            json!({"id": 6, "lesson_id": "L000002", "seq": 2, "kind": "verified", "actor": "M", "payload": {"verdict": {"note": "Needs owner"}}}).to_string(),
+            json!({"id": 7, "lesson_id": "L000002", "seq": 3, "kind": "l2_pending", "actor": "coach", "payload": {"reasons": ["protected node"]}}).to_string(),
+        ];
+    fs::write(&path, lines.join("\n")).unwrap();
+
+    let snap = load_snapshot_from_path(&path, None).unwrap();
+    assert!(snap.available);
+    assert_eq!(snap.active_count, Some(1));
+    assert_eq!(snap.approved_count, Some(0));
+    assert_eq!(snap.pending_l2_count, Some(1));
+    assert_eq!(snap.lessons.len(), 2);
+    assert_eq!(snap.lessons[0].state, "active");
+    assert_eq!(snap.lessons[0].tier, "L3");
+    assert_eq!(snap.lessons[0].note.as_deref(), Some("Looks good"));
+    assert_eq!(snap.pending_l2.len(), 1);
+    assert_eq!(snap.pending_l2[0].id, "L000002");
+
+    // Corrupt transition fails closed.
+    lines.push(
+            json!({"id": 8, "lesson_id": "L000002", "seq": 4, "kind": "active", "actor": "coach", "payload": {"pruned": []}}).to_string(),
+        );
+    fs::write(&path, lines.join("\n")).unwrap();
+    assert!(load_snapshot_from_path(&path, None).is_err());
+
+    // Cap enforcement at MAX_LESSONS (200) keeps newest 200 while reporting full counts.
+    let capped_path = root.join("capped.json");
+    let many: Vec<Value> = (1..=205)
+        .map(|i| {
+            json!({
+                "id": format!("L{i:06}"),
+                "claim": format!("Lesson claim {i}"),
+                "category": "engineering",
+                "state": "active",
+                "nodes": ["n1"]
+            })
+        })
+        .collect();
+    fs::write(&capped_path, serde_json::to_vec(&many).unwrap()).unwrap();
+    let capped = load_snapshot_from_path(&capped_path, None).unwrap();
+    assert_eq!(capped.active_count, Some(205));
+    assert_eq!(capped.lessons.len(), MAX_LESSONS);
+    assert_eq!(capped.lessons.first().unwrap().id, "L000006");
+    assert_eq!(capped.lessons.last().unwrap().id, "L000205");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn corrupt_and_reparse_paths_fail_closed() {
+    let root = temp_root("fw-coach-fail-closed");
+    let daemon = root.join("daemon");
+    let skill = root.join("skill");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::create_dir_all(&skill).unwrap();
+
+    // Corrupt JSON fails closed.
+    let json_path = daemon.join("coach-lessons.json");
+    fs::write(&json_path, b"{not valid json").unwrap();
+    assert!(load_snapshot_for_dirs(&daemon, &skill, None).is_err());
+
+    // Unknown state fails closed.
+    fs::write(
+        &json_path,
+        br#"{"lessons":[{"id":"L1","claim":"c","state":"bogus"}]}"#,
+    )
+    .unwrap();
+    assert!(load_snapshot_for_dirs(&daemon, &skill, None).is_err());
+    fs::remove_file(&json_path).unwrap();
+
+    // Reparse point / directory in place of store file fails closed.
+    let target = root.join("target-dir");
+    fs::create_dir_all(&target).unwrap();
+    let redirect = RedirectGuard::new(daemon.join("coach-lessons.json"), &target);
+    assert!(load_snapshot_for_dirs(&daemon, &skill, None).is_err());
+    drop(redirect);
+
+    // Redirected daemon directory fails closed.
+    let link_daemon = root.join("link-daemon");
+    let dir_redirect = RedirectGuard::new(link_daemon.clone(), &target);
+    assert!(load_snapshot_for_dirs(&link_daemon, &skill, None).is_err());
+    drop(dir_redirect);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn query_parser_rejects_invalid_and_duplicate_parameters() {
+    assert_eq!(parse_query(None), Ok(None));
+    assert_eq!(parse_query(Some("")), Ok(None));
+    assert_eq!(
+        parse_query(Some("state=active")),
+        Ok(Some(LessonStateFilter::Active))
+    );
+    assert_eq!(
+        parse_query(Some("state=approved")),
+        Ok(Some(LessonStateFilter::Approved))
+    );
+    assert_eq!(
+        parse_query(Some("state=l2_pending")),
+        Ok(Some(LessonStateFilter::L2Pending))
+    );
+    assert_eq!(parse_query(Some("state=proposed")), Err("invalid_state"));
+    assert_eq!(parse_query(Some("state=")), Err("invalid_state"));
+    assert_eq!(
+        parse_query(Some("other=active")),
+        Err("unknown_query_parameter")
+    );
+    assert_eq!(
+        parse_query(Some("state=active&state=approved")),
+        Err("duplicate_query_parameter")
+    );
+    assert_eq!(parse_query(Some("state")), Err("invalid_query"));
+}
