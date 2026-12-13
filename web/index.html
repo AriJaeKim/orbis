@@ -14275,7 +14275,40 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
 .fw-chats-sb-search[hidden],
 #fwChatsSearchWrap[hidden],
 .fw-chats-search-wrap[hidden],
+.fw-chats-sched-sort[hidden],
+#chatsScheduledSortBar[hidden],
 .fw-sb-workers-pane[hidden] { display: none !important; }
+.fw-chats-sched-sort {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px 6px;
+  box-sizing: border-box;
+}
+.fw-chats-sched-sort-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--u-ink-2, var(--ink-2));
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.fw-chats-sched-sort-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--u-r-control, 10px);
+  border: 1px solid var(--u-line-strong, var(--line-strong));
+  background: var(--u-card, var(--bg-raised));
+  color: var(--u-ink, var(--ink));
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+  cursor: pointer;
+}
+.fw-chats-sched-sort-select:focus-visible {
+  border-color: var(--u-accent, var(--accent));
+}
 .fw-chats-sb-filters {
   display: flex;
   gap: 4px;
@@ -15563,6 +15596,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <button class="fw-chats-chip" type="button" data-chat-filter="completed">Completed</button>
             <button class="fw-chats-chip" type="button" data-chat-filter="scheduled">Scheduled</button>
             <button class="fw-chats-chip" type="button" data-chat-filter="archived">Archived</button>
+          </div>
+          <div class="fw-chats-sched-sort" id="chatsScheduledSortBar" hidden>
+            <label class="fw-chats-sched-sort-label" for="chatsScheduledSortSelect">Sort</label>
+            <select class="fw-chats-sched-sort-select" id="chatsScheduledSortSelect" aria-label="Sort scheduled tasks">
+              <option value="next_run">Next run (soonest)</option>
+              <option value="last_run">Last run (newest)</option>
+              <option value="status">Status</option>
+              <option value="name_asc">Name (A-Z)</option>
+              <option value="runs_desc">Most runs</option>
+            </select>
           </div>
           <div class="fw-chats-thread-list" id="chatsThreadList" role="list">
             <div class="live-empty-note" style="padding:12px;">Loading threads…</div>
@@ -69269,6 +69312,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const closeBtn = document.getElementById("chatsCloseSidebarBtn");
   const searchInput = document.getElementById("chatsRagSearchInput");
   const filterWrap = document.getElementById("chatsFilterChips");
+  const schedSortBar = document.getElementById("chatsScheduledSortBar");
+  const schedSortSelect = document.getElementById("chatsScheduledSortSelect");
   const listEl = document.getElementById("chatsThreadList");
   const streamEl = document.getElementById("chatsMessageStream");
   const titleEl = document.getElementById("chatsActiveTitle");
@@ -70067,6 +70112,196 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return /\b(schedul|cron|wakeup|15-?min|overnight|morning review|heartbeat)\b/i.test(hay);
   }
 
+  const SCHEDULED_SORT_STORAGE_KEY = "fw.drawerScheduledSort";
+  const SCHEDULED_SORT_DEFAULT = "next_run";
+  const SCHEDULED_SORT_MODES = Object.freeze(["next_run", "last_run", "status", "name_asc", "runs_desc"]);
+  const SCHEDULED_STATUS_RANK = { running: 0, failed: 1, scheduled: 2, paused: 3 };
+
+  function normalizeScheduledSortMode(mode) {
+    return typeof mode === "string" && SCHEDULED_SORT_MODES.includes(mode) ? mode : SCHEDULED_SORT_DEFAULT;
+  }
+
+  function readSavedScheduledSortMode() {
+    try {
+      return normalizeScheduledSortMode(localStorage.getItem(SCHEDULED_SORT_STORAGE_KEY));
+    } catch (_) {
+      return SCHEDULED_SORT_DEFAULT;
+    }
+  }
+
+  let scheduledSortMode = readSavedScheduledSortMode();
+
+  function parseScheduledTimestampMs(value) {
+    if (value == null || value === "") return null;
+    if (typeof value === "number") {
+      if (!Number.isFinite(value) || value <= 0) return null;
+      return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+    }
+    if (value instanceof Date) {
+      const ms = value.getTime();
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      if (/^\d+(\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (!Number.isFinite(num) || num <= 0) return null;
+        return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+      }
+      const parsed = Date.parse(trimmed);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    }
+    return null;
+  }
+
+  function firstScheduledTimestampMs() {
+    for (let i = 0; i < arguments.length; i++) {
+      const ms = parseScheduledTimestampMs(arguments[i]);
+      if (ms !== null) return ms;
+    }
+    return null;
+  }
+
+  function parseScheduledRunCount(obj, hist) {
+    if (obj && typeof obj.run_count === "number" && Number.isFinite(obj.run_count) && obj.run_count >= 0) {
+      return Math.floor(obj.run_count);
+    }
+    if (obj && typeof obj.run_count === "string" && /^\d+$/.test(obj.run_count.trim())) {
+      return Number(obj.run_count.trim());
+    }
+    if (Array.isArray(hist)) return hist.length;
+    if (obj && Array.isArray(obj.run_history)) return obj.run_history.length;
+    if (obj && Array.isArray(obj.history)) return obj.history.length;
+    return null;
+  }
+
+  function getScheduledItemTitle(item) {
+    return String((item && (item.title || item.name || item.thread_id || item.id || item.schedule_id)) || "");
+  }
+
+  function compareScheduledTitles(a, b) {
+    return getScheduledItemTitle(a).localeCompare(getScheduledItemTitle(b), undefined, { sensitivity: "base" });
+  }
+
+  function getScheduledItemNextRunMs(item) {
+    if (!item || typeof item !== "object") return null;
+    if (typeof item._nextRunMs === "number" && Number.isFinite(item._nextRunMs) && item._nextRunMs > 0) return item._nextRunMs;
+    if (item._nextRunMs === null) return null;
+    return firstScheduledTimestampMs(item.next_run_at, item.next_run_ms, item.next_fire_at, item.next_at);
+  }
+
+  function getScheduledItemLastRunMs(item) {
+    if (!item || typeof item !== "object") return null;
+    if (typeof item._lastRunMs === "number" && Number.isFinite(item._lastRunMs) && item._lastRunMs > 0) return item._lastRunMs;
+    if (item._lastRunMs === null) return null;
+    const lr = item.lastRun && typeof item.lastRun === "object" ? item.lastRun : null;
+    return firstScheduledTimestampMs(item.last_run_at, item.last_run_ms, lr && lr.finished_at, lr && lr.started_at, item.updated_at);
+  }
+
+  function getScheduledItemRunCount(item) {
+    if (!item || typeof item !== "object") return null;
+    if (typeof item._runCount === "number" && Number.isFinite(item._runCount) && item._runCount >= 0) return Math.floor(item._runCount);
+    if (item._runCount === null) return null;
+    return parseScheduledRunCount(item, null);
+  }
+
+  function getScheduledItemStatus(item) {
+    return String((item && (item.status || item.state)) || "").toLowerCase();
+  }
+
+  function isScheduledItemPaused(item) {
+    return getScheduledItemStatus(item) === "paused" || Boolean(item && (item.paused === true || item.enabled === false));
+  }
+
+  function compareScheduledItems(a, b, mode) {
+    const m = normalizeScheduledSortMode(mode);
+    if (m === "name_asc") {
+      return compareScheduledTitles(a, b);
+    }
+    if (m === "status") {
+      const sa = getScheduledItemStatus(a);
+      const sb = getScheduledItemStatus(b);
+      const ra = Object.prototype.hasOwnProperty.call(SCHEDULED_STATUS_RANK, sa) ? SCHEDULED_STATUS_RANK[sa] : 4;
+      const rb = Object.prototype.hasOwnProperty.call(SCHEDULED_STATUS_RANK, sb) ? SCHEDULED_STATUS_RANK[sb] : 4;
+      if (ra !== rb) return ra - rb;
+      return compareScheduledTitles(a, b);
+    }
+    if (m === "last_run") {
+      const la = getScheduledItemLastRunMs(a);
+      const lb = getScheduledItemLastRunMs(b);
+      if (la === null && lb !== null) return 1;
+      if (la !== null && lb === null) return -1;
+      if (la !== null && lb !== null && la !== lb) return lb - la;
+      return compareScheduledTitles(a, b);
+    }
+    if (m === "runs_desc") {
+      const ca = getScheduledItemRunCount(a);
+      const cb = getScheduledItemRunCount(b);
+      if (ca === null && cb !== null) return 1;
+      if (ca !== null && cb === null) return -1;
+      if (ca !== null && cb !== null && ca !== cb) return cb - ca;
+      return compareScheduledTitles(a, b);
+    }
+    // Default: "next_run" (active before paused; soonest next run first; unknown/missing last)
+    const pa = isScheduledItemPaused(a) ? 1 : 0;
+    const pb = isScheduledItemPaused(b) ? 1 : 0;
+    if (pa !== pb) return pa - pb;
+    const na = getScheduledItemNextRunMs(a);
+    const nb = getScheduledItemNextRunMs(b);
+    if (na === null && nb !== null) return 1;
+    if (na !== null && nb === null) return -1;
+    if (na !== null && nb !== null && na !== nb) return na - nb;
+    return compareScheduledTitles(a, b);
+  }
+
+  function sortScheduledItems(items, mode) {
+    const resolvedMode = normalizeScheduledSortMode(mode === undefined ? scheduledSortMode : mode);
+    return (Array.isArray(items) ? items.slice() : []).sort((a, b) => {
+      const pinDiff = Number(Boolean(b && b.pinned)) - Number(Boolean(a && a.pinned));
+      if (pinDiff !== 0) return pinDiff;
+      return compareScheduledItems(a, b, resolvedMode);
+    });
+  }
+
+  function syncScheduledSortBarVisibility(isSearch) {
+    if (!schedSortBar) return;
+    const searching = typeof isSearch === "boolean"
+      ? isSearch
+      : Boolean(searchInput && String(searchInput.value || "").trim());
+    const isWorkers = typeof activeSidebarTab !== "undefined" && activeSidebarTab === "workers";
+    schedSortBar.hidden = isWorkers || searching || activeFilter !== "scheduled";
+  }
+
+  function setScheduledSortMode(mode) {
+    scheduledSortMode = normalizeScheduledSortMode(mode);
+    try {
+      localStorage.setItem(SCHEDULED_SORT_STORAGE_KEY, scheduledSortMode);
+    } catch (_) {}
+    if (schedSortSelect && schedSortSelect.value !== scheduledSortMode) {
+      schedSortSelect.value = scheduledSortMode;
+    }
+    if (activeFilter === "scheduled") {
+      renderThreadList(allThreads, false);
+    }
+    return scheduledSortMode;
+  }
+
+  if (schedSortSelect) {
+    schedSortSelect.value = scheduledSortMode;
+    schedSortSelect.addEventListener("change", () => {
+      setScheduledSortMode(schedSortSelect.value);
+    });
+  }
+  syncScheduledSortBarVisibility(false);
+
+  window.__fwDrawerScheduledSort = {
+    MODES: SCHEDULED_SORT_MODES,
+    get: () => scheduledSortMode,
+    set: (mode) => setScheduledSortMode(mode),
+    sortItems: (items, mode) => sortScheduledItems(items, mode)
+  };
+
   function collectScheduledItems() {
     const out = [];
     const seen = new Set();
@@ -70077,7 +70312,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const key = "thr:" + (tid || String(t.title || ""));
       if (seen.has(key)) return;
       seen.add(key);
-      out.push(t);
+      const tLastRun = t.lastRun && typeof t.lastRun === "object" ? t.lastRun : null;
+      out.push(Object.assign({}, t, {
+        _nextRunMs: firstScheduledTimestampMs(t._nextRunMs, t.next_run_at, t.next_run_ms, t.next_fire_at, t.next_at),
+        _lastRunMs: firstScheduledTimestampMs(t._lastRunMs, t.last_run_at, t.last_run_ms, tLastRun && tLastRun.finished_at, tLastRun && tLastRun.started_at, t.updated_at),
+        _runCount: parseScheduledRunCount(t, null)
+      }));
     });
     // 2. Native /v1/schedules records (daemon returns { items: [...] })
     const nativeList = Array.isArray(allSchedules) ? allSchedules : [];
@@ -70089,8 +70329,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       seen.add(key);
       const rawStatus = String(s.status || "").toLowerCase();
       const paused = rawStatus === "paused" || s.enabled === false || s.paused === true;
-      const hist = Array.isArray(s.run_history) ? s.run_history : [];
-      const lastRun = hist.length ? hist[hist.length - 1] : null;
+      const hasHist = Array.isArray(s.run_history);
+      const hist = hasHist ? s.run_history : [];
+      const lastRun = hist.length ? hist[hist.length - 1] : (s.lastRun && typeof s.lastRun === "object" ? s.lastRun : null);
       const lastSt = lastRun ? String(lastRun.status || "").toLowerCase() : "";
       const isRunningNow = lastSt === "pending" || lastSt === "running";
       const cadenceObj = s.cadence;
@@ -70105,7 +70346,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         cadence = cadenceObj;
       }
       if (!cadence) cadence = "scheduled";
-      const runCount = typeof s.run_count === "number" ? s.run_count : hist.length;
+      const runCount = parseScheduledRunCount(s, hasHist ? hist : null);
+      const runCountDisplay = runCount !== null ? runCount : 0;
       const targetTid = String(s.thread_id || s.output_thread_id || s.target_thread_id || "");
       out.push({
         id: targetTid || ("schedule:" + sid),
@@ -70114,9 +70356,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         _isScheduleEntry: true,
         _scheduleObj: s,
         _targetThreadId: targetTid,
+        _nextRunMs: firstScheduledTimestampMs(s.next_run_at, s.next_run_ms, s.next_fire_at, s.next_at),
+        _lastRunMs: firstScheduledTimestampMs(s.last_run_at, s.last_run_ms, lastRun && lastRun.finished_at, lastRun && lastRun.started_at, s.updated_at),
+        _runCount: runCount,
         title: String(s.name || s.title || sid),
         status: isRunningNow ? "running" : (paused ? "paused" : (lastSt === "failed" ? "failed" : "scheduled")),
-        source: (s.provider ? (s.provider + " · ") : "") + cadence + " · " + runCount + " runs",
+        source: (s.provider ? (s.provider + " · ") : "") + cadence + " · " + runCountDisplay + " runs",
         snippet: String((lastRun && lastRun.summary) || s.last_outcome || s.prompt || "").slice(0, 120)
       });
     });
@@ -70134,12 +70379,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const enabled = s.enabled !== false && s.paused !== true;
       const cadence = String(s.cron || s.schedule || s.expression || "scheduled");
       const targetTid = String(s.thread_id || s.output_thread_id || s.target_thread_id || "");
+      const liveHist = Array.isArray(s.run_history) ? s.run_history : (Array.isArray(s.history) ? s.history : null);
+      const liveLastRun = liveHist && liveHist.length ? liveHist[liveHist.length - 1] : (s.lastRun && typeof s.lastRun === "object" ? s.lastRun : null);
       out.push({
         id: targetTid || ("schedule:" + sid),
         thread_id: targetTid || ("schedule:" + sid),
         schedule_id: sid,
         _isScheduleEntry: true,
         _targetThreadId: targetTid,
+        _nextRunMs: firstScheduledTimestampMs(s.next_run_at, s.next_run_ms, s.next_fire_at, s.next_at),
+        _lastRunMs: firstScheduledTimestampMs(s.last_run_at, s.last_run_ms, liveLastRun && liveLastRun.finished_at, liveLastRun && liveLastRun.started_at, s.updated_at),
+        _runCount: parseScheduledRunCount(s, liveHist),
         title: String(s.name || s.title || sid),
         status: enabled ? "scheduled" : "paused",
         source: "Schedule · " + cadence,
@@ -70413,6 +70663,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   let lastThreadMarkup = "";
   function renderThreadList(items, isSearch) {
+    if (typeof syncScheduledSortBarVisibility === "function") syncScheduledSortBarVisibility(Boolean(isSearch));
     if (activeFilter === "t3") return;
     if (pendingThreadPress) return;
     renderedThreads.clear();
@@ -70469,11 +70720,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         });
       }
     }
+    const useScheduledSort = !isSearch && activeFilter === "scheduled";
     filtered.sort((a, b) => {
       const pinned = (item) => Boolean((persistedById.get(String(item.thread_id || item.id || "")) || item).pinned);
       const isSubs = (item) => String(item.thread_id || item.id || "") === "subs-console";
       const rank = (item) => (isMainConsoleThread(item) ? 3 : isSubs(item) ? 2 : Number(pinned(item)));
-      return rank(b) - rank(a);
+      const rankDiff = rank(b) - rank(a);
+      if (rankDiff !== 0) return rankDiff;
+      if (useScheduledSort && typeof compareScheduledItems === "function") return compareScheduledItems(a, b, scheduledSortMode);
+      return 0;
     });
     const EPHEMERAL_THREAD_WINDOW_MS = 2 * 60 * 60 * 1000;
     const SIDEBAR_EPHEMERAL_VISIBLE_CAP = 10;
@@ -72293,6 +72548,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         activeFilter = btn.getAttribute("data-chat-filter") || "all";
         clearTimeout(searchTimer);
         if (searchInput) searchInput.value = "";
+        syncScheduledSortBarVisibility(false);
         filterWrap.querySelectorAll("[data-chat-filter]").forEach((b) => b.classList.toggle("is-active", b === btn));
         if (activeFilter === "t3") return t3Load();
         renderThreadList(allThreads, false);
@@ -72306,8 +72562,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   if (searchInput) {
     searchInput.addEventListener("input", () => {
       clearTimeout(searchTimer);
-      if (activeFilter === "t3") return t3Render();
       const q = searchInput.value.trim();
+      syncScheduledSortBarVisibility(Boolean(q));
+      if (activeFilter === "t3") return t3Render();
       if (!q) {
         renderThreadList(allThreads, false);
         return;
@@ -72383,6 +72640,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const isWorkers = activeSidebarTab === "workers";
     if (sbSearchWrap) sbSearchWrap.hidden = isWorkers;
     if (filterWrap) filterWrap.hidden = isWorkers;
+    syncScheduledSortBarVisibility();
     if (listEl) listEl.hidden = isWorkers;
     if (sbWorkersPane) sbWorkersPane.hidden = !isWorkers;
     if (isWorkers) {
@@ -82475,9 +82733,16 @@ dialog[open] {
   }
   .fw-chats-sb-filters[hidden],
 .fw-chats-sb-search[hidden],
+.fw-chats-sched-sort[hidden],
+#chatsScheduledSortBar[hidden],
 #fwChatsSearchWrap[hidden],
 .fw-chats-search-wrap[hidden],
 .fw-sb-workers-pane[hidden] { display: none !important; }
+  .fw-chats-sched-sort-select {
+    min-height: 40px;
+    font-size: 13px;
+    padding: 6px 10px;
+  }
 .fw-chats-sb-filters {
     gap: 6px;
     padding-block: 6px;
