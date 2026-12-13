@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
-const start = html.indexOf("  function currentColabReading(");
+const start = html.indexOf("  let colabAuthoritativeEpoch");
 const end = html.indexOf("  function buildLiveProviders(", start);
 assert.ok(start > 0 && end > start);
 const window = {};
@@ -98,4 +98,31 @@ test("deferred hydration clears cached success before returning", () => {
   assert.equal(colabProvider(currentColabReading({})).pace, "Hold");
   hydrate({ colab: { ok: false } });
   assert.equal(currentColabReading({}), null);
+});
+
+test("late fallback cannot replace a deferred live Hold after an empty update", async () => {
+  const a = html.indexOf("  function hydrateFromLive(");
+  const b = html.indexOf("    try { if (window.fwUx5", a);
+  const c = html.indexOf("    const colabReading = currentColabReading(data);", end);
+  const d = html.indexOf("      if (!window.__fwColabControlsInit)", c);
+  assert.ok(a > 0 && b > a && c > end && d > c);
+  const window = {};
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  const hydrate = vm.runInNewContext(html.slice(start, end) + html.slice(a, b) +
+    "} function launch(data) {" + html.slice(c, d) + "} launch({}); hydrateFromLive", {
+    window, fetch: () => pending, hydrateDelegatePreference() {}, renderFallbackModels() {},
+    shouldSkipBackgroundHydrate: () => true, updateLiveHeaderStatus() {}
+  });
+  assert.equal(window.__fwColabPacingFetching, true);
+  const catchUp = { ok: true, used_pct: 8, pace_level: "under_pace",
+    available_headroom_cu: 10, dispatch_recommended: true };
+  const hold = { ...catchUp, available_headroom_cu: 0, dispatch_recommended: false };
+  hydrate({ providers: { colab: hold } });
+  hydrate({});
+  assert.equal(window.__fwColabPacingCache, hold);
+  resolve({ ok: true, json: async () => catchUp });
+  await new Promise(setImmediate);
+  assert.equal(window.__fwColabPacingFetching, false);
+  assert.equal(colabProvider(window.__fwColabPacingCache).pace, "Hold");
 });

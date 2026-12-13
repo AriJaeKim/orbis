@@ -41412,10 +41412,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return Number(val).toFixed(1).replace(/\.0$/, "") + "%";
   }
 
+  let colabAuthoritativeEpoch = 0;
   function currentColabReading(data) {
     // Keep each snapshot intact. A fresh hold supersedes cached success.
     for (const live of [data?.colab, data?.providers?.colab]) {
       if (live && typeof live.ok === "boolean") {
+        colabAuthoritativeEpoch++;
         window.__fwColabPacingCache = live.ok ? live : null;
         window.__fwColabPacingAt = live.ok ? Date.now() : 0;
         return live;
@@ -41535,8 +41537,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     const colabReading = currentColabReading(data);
     if (!colabReading && !window.__fwColabPacingFetching) {
+      const capturedEpoch = colabAuthoritativeEpoch;
       window.__fwColabPacingFetching = true;
       fetch("/v1/colab/pacing").then(r => r.ok ? r.json() : null).then(j => {
+        if (capturedEpoch !== colabAuthoritativeEpoch) return;
         const reading = j && (j.colab || j);
         if (!reading || typeof reading.ok !== "boolean") return;
         window.__fwColabPacingCache = reading;
