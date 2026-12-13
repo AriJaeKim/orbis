@@ -69,7 +69,7 @@ pub use hardware::{
 };
 #[allow(unused_imports)]
 pub(crate) use hardware::hardware_ram_from_samples;
-pub(crate) use helpers::{default_home_dir, system_time_to_rfc3339};
+pub(crate) use helpers::{read_bounded_json_object, default_home_dir, system_time_to_rfc3339};
 pub(crate) use live_handler::{respond_fleet_peers, respond_live};
 pub use probes::{
     ALLOWED_PROVIDERS, DEFAULT_BONSAI_PORT, DEFAULT_LOCAL_LLM_PORT, DEFAULT_OLLAMA_PORT,

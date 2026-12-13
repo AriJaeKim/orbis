@@ -200,6 +200,10 @@ All UI elements bind strictly to Rust `fw-daemon` routes (cookie `fw_session` on
 | Code/Doc RAG Probe | `/v1/rag/contents`, `/v1/rag/probe` | `GET` |
 | Live SSE Stream | `/v1/events/stream` | `GET` (SSE) |
 
+The Colab card and both pacing routes use the same UTC month. Each installed warm profile needs a readable budget ledger with a YYYY-MM period_id (or period) and nonnegative spent CUs. A previous month contributes no spend. An unresolved active reservation, a failed read or no current ledger holds dispatch. Only dated daily_date and daily_spent pairs establish daily use. The bar shows consumption and its label can exceed 100%.
+
+Bank is the monthly planning allowance. Available shows the provider balance when present, otherwise the remaining planning allowance. Spent comes from current ledgers and reservations come from active commitments. Dispatch headroom subtracts reservations from the lower of available and remaining planning CUs. Unknown amounts stay blank or display ?unknown?.
+
 ---
 
 ## 7. Pre-Flight Checklist for Creating or Modifying Any UI Element

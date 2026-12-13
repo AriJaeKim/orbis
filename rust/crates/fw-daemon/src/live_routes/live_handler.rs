@@ -1,7 +1,7 @@
 //! HTTP handlers for `/v1/live` and `/v1/fleet/peers` (and legacy `/api/*` aliases).
 use super::backlog_schedules::{read_backlog_summary, read_scheduled_tasks};
 use super::coach_stores::{build_coach_loop_projection, read_local_stores};
-use super::colab::{build_live_colab_pacing, scan_colab_profiles};
+use super::colab::scan_colab_profiles;
 use super::fleet_peers::effective_peer_local_llms;
 use super::gate_queue::{GateQueueSummary, read_gate_queue_summary, read_team_gate};
 use super::hardware::{HardwareProbeBackend, LocalHardwareProber};
@@ -244,7 +244,7 @@ pub(crate) fn respond_live(
     let colab_profiles = effective_fw_dir
         .map(scan_colab_profiles)
         .unwrap_or_default();
-    let colab_pacing = build_live_colab_pacing(effective_fw_dir, effective_daemon_dir, now);
+    let colab_pacing = crate::colab_pacing::pacing_for_routes(effective_fw_dir, effective_daemon_dir, None, now);
     let mut providers_val = snap.providers.clone();
     if let Some(map) = providers_val.as_object_mut()
         && (!map.contains_key("colab") || map.get("colab").is_some_and(Value::is_null))

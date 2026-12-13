@@ -347,14 +347,11 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
     use chrono::TimeZone;
     let now = Utc.with_ymd_and_hms(2026, 12, 8, 18, 0, 0).unwrap();
     let fw_dir = crate::storage::tests::temp_root("fw-live-colab-pacing");
-    let warm_dir = fw_dir.join("qwen4-colab-l4-warm");
-    // Note: `default_budget_paths_in` checks `qwen4-colab-warm`, `qwen4-abliterated-colab-l4-warm`, etc.
     let warm_dir_alt = fw_dir.join("qwen4-abliterated-colab-l4-warm");
-    std::fs::create_dir_all(&warm_dir).unwrap();
     std::fs::create_dir_all(&warm_dir_alt).unwrap();
     std::fs::write(
         warm_dir_alt.join("budget.json"),
-        r#"{"spent": 24.5, "active": {"id": "l4", "committed_cu": 5.0}}"#,
+        r#"{"period_id":"2026-12","spent": 24.5, "active": {"id": "l4", "committed_cu": 5.0}}"#,
     )
     .unwrap();
 
@@ -384,7 +381,12 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
         assert_eq!(p_colab["provider"], "colab");
         assert_eq!(p_colab["used_cu"], 24.5);
         assert_eq!(p_colab["active_runtimes"], 1);
-        assert_eq!(p_colab["total_cu"], p_colab["remaining_cu"]);
+        assert_eq!(p_colab["total_cu"], p_colab["banked_cu"]);
+        assert_eq!(p_colab["committed_cu"], 5.0);
+        let direct = route_with_live_services(
+            &http_get("/v1/colab/pacing", &auth_hdr()), &snap, Some(&services), Some(&token), now,
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&direct.body).unwrap(), *p_colab);
         assert!(p_colab["used_pct"].as_f64().is_some());
         assert!(p_colab["daily_target_cu"].as_f64().is_some());
         assert!(p_colab["day_elapsed_pct"].as_f64().is_some());
@@ -397,7 +399,7 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
 }
 
 #[test]
-fn live_colab_pacing_prefers_verified_colab_balance_json_over_stale_budgets() {
+fn live_colab_pacing_balance_alone_does_not_verify_spend_or_reservations() {
     use chrono::TimeZone;
 
     let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 30, 0).unwrap();
@@ -405,10 +407,10 @@ fn live_colab_pacing_prefers_verified_colab_balance_json_over_stale_budgets() {
     let daemon_dir = crate::storage::tests::temp_root("fw-live-colab-verified-bal-daemon");
     let warm_dir = fw_dir.join("qwen4-abliterated-colab-l4-warm");
     std::fs::create_dir_all(&warm_dir).unwrap();
-    // Inflated/stale cap-hit local ledger would otherwise report 2974 - 472.25 = 2501.75.
+    // The previous month cannot establish current spending or runtime counts.
     std::fs::write(
         warm_dir.join("budget.json"),
-        r#"{"spent": 472.25, "active": null}"#,
+        r#"{"period_id":"2026-11","spent": 472.25, "active": null}"#,
     )
     .unwrap();
     std::fs::write(
@@ -439,12 +441,18 @@ fn live_colab_pacing_prefers_verified_colab_balance_json_over_stale_budgets() {
     assert_eq!(resp.status, 200);
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
     let p_colab = &body["providers"]["colab"];
-    assert_eq!(p_colab["ok"], true);
-    assert_eq!(p_colab["total_cu"], 2895.99);
-    assert_eq!(p_colab["remaining_cu"], 2895.99);
+    let direct = route_with_live_services(
+        &http_get("/v1/colab/pacing", &auth_hdr()), &snap, Some(&services), Some(&token), now,
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&direct.body).unwrap(), *p_colab);
+    assert_eq!(p_colab["ok"], false);
+    assert_eq!(p_colab["total_cu"], 2974.0);
+    assert_eq!(p_colab["available_cu"], 2895.99);
+    assert!(p_colab["remaining_cu"].is_null());
     assert_eq!(p_colab["verified_provider_balance_cu"], 2895.99);
     assert_eq!(p_colab["balance_source"], "colab_balance_json");
-    assert_eq!(p_colab["used_cu"], 78.01);
+    assert!(p_colab["used_cu"].is_null());
+    assert!(p_colab["active_runtimes"].is_null());
 
     let _ = std::fs::remove_dir_all(&fw_dir);
     let _ = std::fs::remove_dir_all(&daemon_dir);

@@ -26608,14 +26608,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const has7 = p.win7d != null && isFinite(Number(p.win7d));
       const fill5 = !has5 ? "is-unknown" : (p.win5h >= 95 ? "danger" : (p.win5h > 80 ? "amber" : (p.color || "ok")));
       const fill7 = !has7 ? "is-unknown" : (p.win7d >= 95 ? "danger" : (p.win7d > 75 ? "amber" : (p.color || "ok")));
-      const isDrain = String(p.category || "").toLowerCase() === "cloud";
+      const isDrain = p.id !== "colab" && String(p.category || "").toLowerCase() === "cloud";
       const disp5 = has5 ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.win5h))) * 10) / 10 : Number(p.win5h)) : null;
       const disp7 = has7 ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.win7d))) * 10) / 10 : Number(p.win7d)) : null;
       const exp5 = p.expected5h != null ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.expected5h))) * 10) / 10 : Number(p.expected5h)) : null;
       const exp7 = p.expected7d != null ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.expected7d))) * 10) / 10 : Number(p.expected7d)) : null;
       const pct5 = has5 ? Math.max(3, Math.min(100, disp5)) : 100;
       const pct7 = has7 ? Math.max(3, Math.min(100, disp7)) : 100;
-      const suffix = isDrain ? " left" : "";
+      const suffix = isDrain ? " left" : p.id === "colab" ? " used" : "";
       const hasGap5 = has5 && p.expected5h != null;
       const hasGap7 = has7 && p.expected7d != null;
       const gapVal = hasGap7 ? Math.round((p.win7d - p.expected7d) * 10) / 10 : (hasGap5 ? Math.round((p.win5h - p.expected5h) * 10) / 10 : null);
@@ -28550,10 +28550,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const card = document.createElement("div");
       const has5 = p.win5h != null && isFinite(Number(p.win5h));
       const has7 = p.win7d != null && isFinite(Number(p.win7d));
-      const isDrain = String(p.category || "").toLowerCase() === "cloud";
+      const isDrain = p.id !== "colab" && String(p.category || "").toLowerCase() === "cloud";
       const disp5 = has5 ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.win5h))) * 10) / 10 : Number(p.win5h)) : null;
       const disp7 = has7 ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.win7d))) * 10) / 10 : Number(p.win7d)) : null;
-      const suffix = isDrain ? " left" : "";
+      const suffix = isDrain ? " left" : p.id === "colab" ? " used" : "";
       const fill5 = !has5 ? "is-unknown" : (p.win5h >= 95 ? "danger" : (p.win5h > 80 ? "amber" : (p.color || "ok")));
       const fill7 = !has7 ? "is-unknown" : (p.win7d >= 95 ? "danger" : (p.win7d > 75 ? "amber" : (p.color || "ok")));
       const w5 = has5 ? Math.max(3, Math.min(100, disp5)) : 100;
@@ -41410,6 +41410,47 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return Number(val).toFixed(1).replace(/\.0$/, "") + "%";
   }
 
+  function currentColabReading(data) {
+    // Keep each snapshot intact. A fresh hold supersedes cached success.
+    for (const live of [data?.colab, data?.providers?.colab]) {
+      if (live && typeof live.ok === "boolean") return live;
+    }
+    return Date.now() - window.__fwColabPacingAt < 25000 ? window.__fwColabPacingCache : null;
+  }
+
+  function colabProvider(clb) {
+    const number = value => Number.isFinite(value) && value >= 0 ? value : null;
+    const fmt = value => number(value)?.toLocaleString(undefined, { maximumFractionDigits: 2 }) ?? "unknown";
+    const ok = clb.ok === true && number(clb.used_pct) != null;
+    const level = clb.pace_level;
+    const hold = !ok || level === "at_cap" || level === "unavailable" ||
+      (level === "under_pace" && clb.dispatch_recommended === false);
+    const totals = "Bank " + fmt(clb.banked_cu) + " CU ? Available " + fmt(clb.available_cu) +
+      " CU ? Spent " + fmt(clb.used_cu) + " CU ? Reservations " + fmt(clb.committed_cu) + " CU";
+    const daily = "Today " + fmt(clb.daily_used_cu) + " CU ? Target " + fmt(clb.daily_target_cu) +
+      " CU/day ? " + fmt(clb.days_remaining) + "d left";
+    return {
+      id: "colab",
+      name: "Colab (CLB)",
+      category: "Cloud",
+      short: "Daily CUs",
+      bar1NaText: "Unknown",
+      bar2Label: "Monthly Pace (Google AI Plan)",
+      pace: hold ? "Hold" : level === "under_pace" ? "Catch Up" : level === "over_pace" ? "Step Down" : "Auto",
+      win5h: ok ? number(clb.daily_used_pct) : null,
+      expected5h: ok ? number(clb.day_elapsed_pct) : null,
+      win7d: ok ? number(clb.used_pct) : null,
+      expected7d: ok ? number(clb.month_elapsed_pct) : null,
+      unknown: !ok,
+      liveOnline: ok,
+      remainingText: totals,
+      simpleNote: totals + " ? " + (clb.recommended_action || (ok ? daily : "Colab CU telemetry unavailable")),
+      resetText: daily,
+      color: level === "at_cap" ? "danger" : hold || level === "over_pace" ? "amber" : "ok",
+      enabledOnOverview: true
+    };
+  }
+
   function buildLiveProviders(data) {
     // Normalize native Rust fw-daemon /api/live (status.meters.*) into UI providers shape.
     // Note: /api/live also includes provider config entries under data.providers.{claude,codex,...}
@@ -41433,9 +41474,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const cm = m.claude || {};
       const xm = m.codex || {};
       const gm = m.gemini || {};
-      const topColab = (data.colab && typeof data.colab === "object" && (data.colab.ok || data.colab.remaining_cu != null || data.colab.banked_cu != null))
-        ? Object.assign({ ok: true, total_cu: data.colab.total_cu != null ? data.colab.total_cu : (data.colab.banked_cu != null ? data.colab.banked_cu : data.colab.remaining_cu) }, data.colab)
-        : null;
       data.providers = Object.assign({}, existingProvs, {
         status_available: true,
         snapshot_at: st.snapshot_at,
@@ -41487,41 +41525,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           weekly_left_s: gm.secondary && gm.secondary.resets_at_epoch ? Math.max(0, Math.round(gm.secondary.resets_at_epoch - nowEpoch)) : null,
           weekly_elapsed_pct: gm.secondary ? elapsedPct(gm.secondary.resets_at_epoch, (gm.secondary.window_min || 10080) * 60) : null
         }),
-        colab: Object.assign({}, existingProvs.colab || {}, topColab || {}, window.__fwColabPacingCache || {})
       });
     }
-    if (data && window.__fwColabPacingCache && (!data.providers || !data.providers.colab || !data.providers.colab.ok)) {
-      data.providers = Object.assign({}, data.providers || {}, { colab: window.__fwColabPacingCache });
+    const colabReading = currentColabReading(data);
+    if (!colabReading && !window.__fwColabPacingFetching) {
+      window.__fwColabPacingFetching = true;
+      fetch("/v1/colab/pacing").then(r => r.ok ? r.json() : null).then(j => {
+        const reading = j && (j.colab || j);
+        if (!reading || typeof reading.ok !== "boolean") return;
+        window.__fwColabPacingCache = reading;
+        window.__fwColabPacingAt = Date.now();
+        if (window.liveData) {
+          state.providers = buildLiveProviders(window.liveData);
+          if (typeof renderOverviewProviders === "function") renderOverviewProviders();
+          if (typeof renderCustomizeProviders === "function") renderCustomizeProviders();
+        }
+      }).catch(() => {}).finally(() => { window.__fwColabPacingFetching = false; });
     }
-    if (!window.__fwColabPacingFetching && (!window.__fwColabPacingCache || (Date.now() - (window.__fwColabPacingAt || 0)) > 25000)) {
-        window.__fwColabPacingFetching = true;
-        fetch("/v1/colab/pacing").then((r) => (r.ok ? r.json() : null)).then((j) => {
-          if (j && typeof j === "object") {
-            const c = j.colab || j;
-            if (c && (c.ok || c.remaining_cu != null || c.total_cu != null)) {
-              const nowD = new Date();
-              const dayElap = ((nowD.getHours() * 3600 + nowD.getMinutes() * 60 + nowD.getSeconds()) / 86400) * 100;
-              const dailyTarget = Number(c.daily_target_cu || 100);
-              const dailyUsed = Number(c.daily_used_cu != null ? c.daily_used_cu : 0);
-              window.__fwColabPacingCache = Object.assign({
-                ok: true,
-                total_cu: c.total_cu != null ? c.total_cu : c.remaining_cu,
-                day_elapsed_pct: c.day_elapsed_pct != null ? c.day_elapsed_pct : Number(dayElap.toFixed(1)),
-                daily_used_pct: c.daily_used_pct != null ? c.daily_used_pct : (dailyTarget > 0 ? Number(((dailyUsed / dailyTarget) * 100).toFixed(1)) : 0)
-              }, c);
-              window.__fwColabPacingAt = Date.now();
-              if (window.liveData && typeof buildLiveProviders === "function") {
-                try {
-                  window.liveData.providers.colab = window.__fwColabPacingCache;
-                  state.providers = buildLiveProviders(window.liveData);
-                  if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                  if (typeof renderCustomizeProviders === "function") renderCustomizeProviders();
-                } catch (_) {}
-              }
-            }
-          }
-        }).catch(() => {}).finally(() => { window.__fwColabPacingFetching = false; });
-      }
       if (!window.__fwColabControlsInit) {
         window.__fwColabControlsInit = true;
         window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
@@ -41852,47 +41872,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         color: gColor,
         enabledOnOverview: true
       },
-      (() => {
-        const clb = provs.colab || {};
-        const clbOk = !!clb.ok && clb.used_pct != null;
-        const clbDailyPct = clbOk && clb.daily_used_pct != null ? Number(clb.daily_used_pct) : null;
-        const clbDayExpPct = clbOk && clb.day_elapsed_pct != null ? Number(clb.day_elapsed_pct) : null;
-        const clbUsedPct = clbOk ? Number(clb.used_pct) : null;
-        const clbExpPct = clbOk && clb.month_elapsed_pct != null ? Number(clb.month_elapsed_pct) : null;
-        const clbLevel = String(clb.pace_level || "unknown");
-        const clbPace = !clbOk ? "Hold"
-          : (clbLevel === "at_cap" ? "Hold"
-          : (clbLevel === "under_pace" ? "Catch Up"
-          : (clbLevel === "over_pace" ? "Step Down" : "Auto")));
-        const clbColor = !clbOk ? "amber"
-          : (clbLevel === "at_cap" ? "danger"
-          : (clbLevel === "over_pace" ? "amber" : "ok"));
-        const clbTotal = clbOk
-          ? ("Total CUs: " + Math.round(Number(clb.total_cu != null ? clb.total_cu : (clb.remaining_cu || 0))).toLocaleString() + " / " + Math.round(Number(clb.banked_cu || 0)).toLocaleString())
-          : "Total CUs: unknown";
-        const clbDaily = clbOk
-          ? ("~" + Math.round(Number(clb.daily_target_cu || 0)) + " CU/day · " + Math.round(Number(clb.days_remaining || 0)) + "d left")
-          : "Check Colab ledger";
-        return {
-          id: "colab",
-          name: "Colab (CLB)",
-          category: "Cloud",
-          short: "Daily CUs",
-          bar2Label: "Monthly Pace (Google AI Plan)",
-          pace: clbPace,
-          win5h: clbDailyPct,
-          expected5h: clbDayExpPct,
-          win7d: clbUsedPct,
-          expected7d: clbExpPct,
-          unknown: !clbOk,
-          liveOnline: clbOk,
-          remainingText: clbTotal,
-          simpleNote: clbOk ? (clbTotal + " · " + (clb.recommended_action || clbDaily)) : "Colab CU telemetry unavailable",
-          resetText: clbDaily,
-          color: clbColor,
-          enabledOnOverview: true
-        };
-      })(),
+      colabProvider(colabReading || {}),
       {
         id: "bonsai",
         name: "Local Bonsai",

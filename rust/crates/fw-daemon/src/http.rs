@@ -6391,8 +6391,8 @@ fn respond_preflighted(
         return t3_quota_response(head.query, snap, t3_quota, now);
     }
     if res == Resource::ColabPacing {
-        let report = crate::colab_pacing::evaluate_colab_pacing_from_paths(colab_budget_paths, now);
-        let value = serde_json::to_value(&report).expect("serializable colab pacing report");
+        let fw = live_services.and_then(|s| s.fw_dir.as_deref());
+        let value = crate::colab_pacing::pacing_for_routes(fw, effective_daemon_dir, colab_budget_paths, now);
         return json_response(200, &value);
     }
     if res == Resource::RegressionSummary {
@@ -13311,8 +13311,9 @@ mod tests {
         let dir = crate::storage::tests::temp_root("fw-colab-pacing-http");
         let b1 = dir.join("qwen4-budget.json");
         let b2 = dir.join("qwen-budget.json");
-        std::fs::write(&b1, r#"{"spent": 0.92, "active": null}"#).unwrap();
-        std::fs::write(&b2, r#"{"spent": 0.66, "active": {"id": "t4"}}"#).unwrap();
+        let period = crate::colab_pacing::period_id_utc(Utc::now());
+        std::fs::write(&b1, serde_json::json!({"period_id":period,"spent":0.92}).to_string()).unwrap();
+        std::fs::write(&b2, serde_json::json!({"period_id":period,"spent":0.66,"active":{"reserved_cu":1}}).to_string()).unwrap();
 
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()

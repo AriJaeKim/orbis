@@ -52,7 +52,7 @@ pub(super) fn round_dp(val: f64, decimals: i32) -> Option<f64> {
     Some(if rounded == 0.0 { 0.0 } else { rounded })
 }
 
-pub(super) fn read_bounded_json_object(path: &Path, max_bytes: usize, max_depth: usize) -> Option<Value> {
+pub(crate) fn read_bounded_json_object(path: &Path, max_bytes: usize, max_depth: usize) -> Option<Value> {
     if path.as_os_str().is_empty() || has_parent_dir(path) {
         return None;
     }

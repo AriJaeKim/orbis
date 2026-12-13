@@ -1,0 +1,70 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const start = html.indexOf("  function currentColabReading(");
+const end = html.indexOf("  function buildLiveProviders(", start);
+assert.ok(start > 0 && end > start);
+const window = {};
+const { currentColabReading, colabProvider } = vm.runInNewContext(
+  html.slice(start, end) + "\n({ currentColabReading, colabProvider })", { window }
+);
+
+test("unknown accounting holds and leaves both bars empty", () => {
+  const card = colabProvider({ ok: false, available_cu: 125, used_pct: null });
+  assert.equal(card.pace, "Hold");
+  assert.equal(card.unknown, true);
+  assert.equal(card.win5h, null);
+  assert.equal(card.win7d, null);
+  assert.match(card.remainingText, /Bank unknown CU .* Available 125 CU .* Spent unknown CU .* Reservations unknown CU/);
+  assert.doesNotMatch(card.resetText, /\b0\b/);
+});
+
+test("zero monthly use does not manufacture missing daily readings or reservations", () => {
+  const card = colabProvider({ ok: true, used_pct: 0, used_cu: 0, daily_used_pct: null,
+    banked_cu: 90, available_cu: 120, remaining_cu: 90, committed_cu: null });
+  assert.equal(card.win7d, 0);
+  assert.equal(card.win5h, null);
+  assert.equal(card.expected5h, null);
+  assert.match(card.remainingText, /Bank 90 CU .* Available 120 CU .* Spent 0 CU .* Reservations unknown CU/);
+  assert.match(card.resetText, /Today unknown CU .* Target unknown CU\/day .* unknown/);
+});
+
+test("overage stays visible and a blocked under-pace report holds", () => {
+  const card = colabProvider({ ok: true, used_pct: 8, daily_used_pct: 200, daily_used_cu: 20,
+    committed_cu: 0, pace_level: "under_pace", dispatch_recommended: false });
+  assert.equal(card.win5h, 200);
+  assert.match(card.resetText, /Today 20 CU/);
+  assert.match(card.remainingText, /Reservations 0 CU/);
+  assert.equal(card.pace, "Hold");
+});
+
+test("live unavailable replaces cached success without mixing sources", () => {
+  const cached = { ok: true, used_pct: 40 };
+  window.__fwColabPacingCache = cached;
+  window.__fwColabPacingAt = Date.now();
+  const hold = { ok: false };
+  assert.equal(currentColabReading({ providers: { colab: hold } }), hold);
+  assert.equal(currentColabReading({ colab: hold }), hold);
+  assert.equal(currentColabReading({}), cached);
+  window.__fwColabPacingAt -= 26000;
+  assert.equal(currentColabReading({}), null);
+});
+
+test("rendered daily labels distinguish missing, zero and twice target", () => {
+  const a = html.indexOf("    const simpleList = state.providers.filter");
+  const b = html.indexOf("    if (typeof window.__fwBindColabControls", a);
+  assert.ok(a > 0 && b > a);
+  const script = new vm.Script(html.slice(html.indexOf("  function fmtPctOrUnknown("), start) + html.slice(a, b));
+  for (const [value, label] of [[null, "Unknown"], [0, "0% used"], [200, "200% used"]]) {
+    const provider = colabProvider({ ok: true, used_pct: 4, daily_used_pct: value });
+    let markup;
+    script.runInNewContext({
+      state: { mode: "default", providers: [provider] },
+      window: {}, document: { createElement: () => ({}) }, escapeHtml: String,
+      simpleMount: { appendChild: card => { markup = card.innerHTML; } }
+    });
+    assert.ok(markup.includes('class="meter-nums">' + label + '</span>'));
+    assert.ok(markup.includes("Reservations unknown CU"));
+  }
+});

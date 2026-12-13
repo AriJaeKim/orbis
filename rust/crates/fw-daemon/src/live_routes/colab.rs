@@ -1,18 +1,11 @@
 //! Colab warm-server profile scanning and live Colab pacing projections.
 use super::helpers::{KIB_BYTES, has_parent_dir, read_bounded_json_object, round_dp};
-use crate::{
-    colab_keepwarm::read_colab_balance_for_dir,
-    colab_pacing::{
-        ColabPacingConfig, default_budget_paths_in, evaluate_colab_pacing, read_budget_files,
-    },
-    storage::{regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse},
-};
-use chrono::{DateTime, Timelike, Utc};
+use crate::storage::verify_dir_no_reparse;
 use fw_core::secrets::redact_string;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Maximum byte size read for each Colab warm-server `last-result.json` (64 KiB).
 pub const MAX_COLAB_PROFILE_FILE_BYTES: usize = 64 * KIB_BYTES;
@@ -118,70 +111,4 @@ pub fn scan_colab_profiles(fw_dir: &Path) -> BTreeMap<String, ColabProfileSummar
         }
     }
     out
-}
-
-pub(super) fn build_live_colab_pacing(
-    fw_dir: Option<&Path>,
-    daemon_dir: Option<&Path>,
-    now: DateTime<Utc>,
-) -> Value {
-    let mut verified_paths = Vec::new();
-    if let Some(dir) = fw_dir
-        && !dir.as_os_str().is_empty()
-        && !has_parent_dir(dir)
-        && verify_dir_no_reparse(dir).is_ok()
-    {
-        for candidate in default_budget_paths_in(dir) {
-            if verify_parent_no_reparse(&candidate).is_ok()
-                && regular_exists_no_follow(&candidate).unwrap_or(false)
-                && std::fs::symlink_metadata(&candidate)
-                    .is_ok_and(|m| m.len() <= MAX_COLAB_PROFILE_FILE_BYTES as u64)
-            {
-                verified_paths.push(candidate);
-            }
-        }
-    }
-    let refs: Vec<&Path> = verified_paths.iter().map(PathBuf::as_path).collect();
-    let (ledger_used_cu, active_runtimes) = if refs.is_empty() {
-        (0.0, 0)
-    } else {
-        read_budget_files(&refs)
-    };
-    let verified_balance_cu = daemon_dir.and_then(read_colab_balance_for_dir);
-    let mut config = ColabPacingConfig::default();
-    let (effective_used_cu, balance_source) = if let Some(bal) = verified_balance_cu {
-        if bal > config.monthly_banked_cu {
-            config.monthly_banked_cu = bal;
-        }
-        ((config.monthly_banked_cu - bal).max(0.0), "colab_balance_json")
-    } else {
-        (ledger_used_cu, "local_budget_ledgers")
-    };
-    let report = evaluate_colab_pacing(effective_used_cu, active_runtimes, &config, now);
-    let day_elapsed_pct =
-        round_dp((f64::from(now.num_seconds_from_midnight()) / 86_400.0) * 100.0, 1)
-            .unwrap_or(0.0);
-    let daily_used_cu = if report.used_cu > 0.0 {
-        round_dp(report.used_cu.min(report.daily_target_cu), 2).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let daily_used_pct = if report.daily_target_cu > 0.0 {
-        round_dp(((daily_used_cu / report.daily_target_cu) * 100.0).min(100.0), 1).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("ok".into(), json!(true));
-        obj.insert("total_cu".into(), json!(report.remaining_cu));
-        obj.insert("day_elapsed_pct".into(), json!(day_elapsed_pct));
-        obj.insert("daily_used_cu".into(), json!(daily_used_cu));
-        obj.insert("daily_used_pct".into(), json!(daily_used_pct));
-        obj.insert("balance_source".into(), json!(balance_source));
-        if let Some(bal) = verified_balance_cu {
-            obj.insert("verified_provider_balance_cu".into(), json!(bal));
-        }
-    }
-    val
 }
