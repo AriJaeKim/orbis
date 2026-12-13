@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import importlib.util
 import json
 import os
+from pathlib import Path as _Path
 import stat
 import sys
 import tempfile
@@ -23,19 +24,23 @@ DEFAULT_OUT = os.path.join(PKG, 'releases')
 RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
                 'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md')
 
-# Also support isolated (-I) execution and callers loading this file by path.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
-        DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
-        archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
-    from release_archives import (write_text, utc_now, zip_entries, build_patch, file_entry,
-        load_old_manifest, check_archive_identity, promote_release, verify_archive_set)
-    from release_license import (LICENSE_SCHEMA_VERSION, MAX_LICENSE_BYTES, read_seed,
-        _parse_utc_timestamp, _valid_license_pubkey, _write_license_file)
-    from release_cli import (build_parser)
-finally:
-    del sys.path[0]
+# Resolve split modules under a private package, including for -I and file imports.
+from types import ModuleType as _ModuleType
+_folder = _Path(__file__).resolve().parent
+__package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
+__spec__ = importlib.util.spec_from_file_location(f"{__package__}.{_Path(__file__).stem}", __file__)
+_package = _ModuleType(__package__)
+_package.__path__ = [str(_folder)]
+sys.modules.setdefault(__package__, _package)
+
+from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
+    DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
+    archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
+from .release_archives import (write_text, utc_now, zip_entries, build_patch, file_entry,
+    load_old_manifest, check_archive_identity, promote_release, verify_archive_set)
+from .release_license import (LICENSE_SCHEMA_VERSION, MAX_LICENSE_BYTES, read_seed,
+    _parse_utc_timestamp, _valid_license_pubkey, _write_license_file)
+from .release_cli import (build_parser)
 
 
 def _load(name, path):

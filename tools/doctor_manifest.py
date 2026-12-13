@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 from typing import Any
-from doctor_common import (HEX64_RE, redact_text, _read_json_file)
+from .doctor_common import (HEX64_RE, redact_text, _read_json_file)
 
 
 def _sha256_file(path: Path) -> str:

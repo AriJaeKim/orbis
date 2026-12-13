@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import shlex
 from typing import Any
-from doctor_common import (REQUIRED_BINARIES, MCP_SERVER_NAMES, _PYTHON_EXECUTABLES, redact_text,
+from .doctor_common import (REQUIRED_BINARIES, MCP_SERVER_NAMES, _PYTHON_EXECUTABLES, redact_text,
     _read_json_file)
 
 

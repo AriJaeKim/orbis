@@ -1,8 +1,8 @@
 """Receipt identity and sidecar binding rules."""
 import hashlib
-from receipt_input import (SIDECAR_SCHEMA_VERSION, FULL_SHA, HEX, DIGEST, MIN_HEAD_PREFIX,
+from .receipt_input import (SIDECAR_SCHEMA_VERSION, FULL_SHA, HEX, DIGEST, MIN_HEAD_PREFIX,
     IDENTITY_KEYS, BINDING_DEFAULTS, InputError, _valid_repo, _valid_slot, _valid_sha_prefix)
-from receipt_scope import (required_suite_scope, _valid_required_scope)
+from .receipt_scope import (required_suite_scope, _valid_required_scope)
 
 
 # ---------------------------------------------------------------- receipt binding

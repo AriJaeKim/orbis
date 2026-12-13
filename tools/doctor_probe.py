@@ -6,7 +6,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
-from doctor_common import (MAX_DAEMON_TIMEOUT_S, MAX_PROBE_BODY_BYTES, SUPPORTED_READY_SCHEMA_VERSIONS,
+from .doctor_common import (MAX_DAEMON_TIMEOUT_S, MAX_PROBE_BODY_BYTES, SUPPORTED_READY_SCHEMA_VERSIONS,
     PROBE_FAILURE_HTTP_STATUS, PROBE_FAILURE_READINESS_PAYLOAD, PROBE_FAILURE_CONNECTION,
     PROBE_EXCERPT_CHARS, ConfigError, redact_text)
 

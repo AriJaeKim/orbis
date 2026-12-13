@@ -1,7 +1,7 @@
 """Validate receipt rows, suite totals and execution scope."""
 import ntpath
 import re
-from receipt_input import (SHA, SUITES, COUNT_KEYS, FIXED_MODULES, FULL_CORE, FAST_CORE_TESTS,
+from .receipt_input import (SHA, SUITES, COUNT_KEYS, FIXED_MODULES, FULL_CORE, FAST_CORE_TESTS,
     FAST_CORE_COMMANDS, CORE_LANE_FIELDS, GUI_MODULE, MODULE_STATUS, TEST_ID, RUNNER_LINE, FULL_SHA,
     InputError, clean_text, safe_path, _strict_loads, _positive)
 

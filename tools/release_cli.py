@@ -1,6 +1,6 @@
 """Command line options shared by the release commands."""
 import argparse
-from release_profiles import (PROFILE_ORDER, DEFAULT_PROFILE)
+from .release_profiles import (PROFILE_ORDER, DEFAULT_PROFILE)
 
 
 def build_parser(default_out, license_pubkey):

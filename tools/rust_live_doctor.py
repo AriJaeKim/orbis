@@ -30,22 +30,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Also support isolated (-I) execution and callers loading this file by path.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-try:
-    from doctor_common import (SCHEMA_VERSION, REQUIRED_BINARIES, MCP_SERVER_NAMES,
-        ALLOWED_LOOPBACK_HOSTS, DEFAULT_DAEMON_URL, MAX_DAEMON_TIMEOUT_S, MAX_PROBE_BODY_BYTES,
-        SUPPORTED_READY_SCHEMA_VERSIONS, PROBE_FAILURE_HTTP_STATUS, PROBE_FAILURE_READINESS_PAYLOAD,
-        PROBE_FAILURE_CONNECTION, PROBE_EXCERPT_CHARS, MAX_JSON_FILE_BYTES, HEX64_RE, REDACTED,
-        _SENSITIVE_KEY_TOKENS, _REDACT_PATTERNS, _PYTHON_EXECUTABLES, ConfigError, redact_text,
-        _is_sensitive_key, redact_obj, _read_json_file)
-    from doctor_install import (_tokenize_command, _token_basename, _is_python_command,
-        _references_binary, check_binaries, check_claude_hooks, check_claude_mcp)
-    from doctor_manifest import (_sha256_file, _parse_manifest_entries, check_manifest)
-    from doctor_probe import (validate_loopback_daemon_url, _NoRedirectHandler, check_daemon_probe,
-        _reject_duplicate_keys, _reject_json_constant, validate_readiness_body)
-finally:
-    del sys.path[0]
+# Resolve split modules under a private package, including for -I and file imports.
+from importlib.util import spec_from_file_location as _file_spec
+from types import ModuleType as _ModuleType
+_folder = Path(__file__).resolve().parent
+__package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
+__spec__ = _file_spec(f"{__package__}.{Path(__file__).stem}", __file__)
+_package = _ModuleType(__package__)
+_package.__path__ = [str(_folder)]
+sys.modules.setdefault(__package__, _package)
+
+from .doctor_common import (SCHEMA_VERSION, REQUIRED_BINARIES, MCP_SERVER_NAMES,
+    ALLOWED_LOOPBACK_HOSTS, DEFAULT_DAEMON_URL, MAX_DAEMON_TIMEOUT_S, MAX_PROBE_BODY_BYTES,
+    SUPPORTED_READY_SCHEMA_VERSIONS, PROBE_FAILURE_HTTP_STATUS, PROBE_FAILURE_READINESS_PAYLOAD,
+    PROBE_FAILURE_CONNECTION, PROBE_EXCERPT_CHARS, MAX_JSON_FILE_BYTES, HEX64_RE, REDACTED,
+    _SENSITIVE_KEY_TOKENS, _REDACT_PATTERNS, _PYTHON_EXECUTABLES, ConfigError, redact_text,
+    _is_sensitive_key, redact_obj, _read_json_file)
+from .doctor_install import (_tokenize_command, _token_basename, _is_python_command,
+    _references_binary, check_binaries, check_claude_hooks, check_claude_mcp)
+from .doctor_manifest import (_sha256_file, _parse_manifest_entries, check_manifest)
+from .doctor_probe import (validate_loopback_daemon_url, _NoRedirectHandler, check_daemon_probe,
+    _reject_duplicate_keys, _reject_json_constant, validate_readiness_body)
 
 
 def run_doctor(

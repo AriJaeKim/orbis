@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 import os
 import tempfile
-from release_profiles import (ED, Stop)
+from .release_profiles import (ED, Stop)
 
 
 LICENSE_SCHEMA_VERSION = 1

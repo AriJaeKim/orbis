@@ -3,7 +3,7 @@ import json
 import os
 import time
 import zipfile
-from release_profiles import (UU, TOP, BINARIES, DEFAULT_PROFILE, RELEASE_PROFILES, Stop,
+from .release_profiles import (UU, TOP, BINARIES, DEFAULT_PROFILE, RELEASE_PROFILES, Stop,
     manifest_filename, archive_filename, patch_filename)
 
 
