@@ -98,6 +98,7 @@ pub mod telemetry_sqlite;
 pub mod text_generation_prompts;
 pub mod thread_rag;
 pub mod threads;
+pub mod tree_index;
 mod token_economics;
 mod resource_telemetry;
 mod tailnet_dispatch;
