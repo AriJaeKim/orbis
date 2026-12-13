@@ -37,7 +37,7 @@ Line counts include inline tests.
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 17 | `lib.rs (1095)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (974)` |
 | fw-core | `lib fw_core` | 50 | `lib.rs (52)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1895)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon` | 165 | `lib.rs (127)`, `main.rs (401)`, `web_host_routes.rs (19883)`, `http.rs (17207)`, `schedules.rs (6151)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon` | 182 | `lib.rs (127)`, `main.rs (401)`, `web_host_routes.rs (19883)`, `http.rs (17207)`, `schedules.rs (6151)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 18 | `lib.rs (22)`, `main.rs (236)`, `team_gate.rs (2496)`, `handoff_snapshot.rs (2226)`, `core_compat/storage.rs (1585)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 27 | `lib.rs (46)`, `main.rs (273)`, `tools/lesson_tools.rs (4221)`, `tools/collab_tools.rs (3205)`, `tools/team_gate.rs (1798)` |
 | fw-meters | `lib fw_meters` | 17 | `lib.rs (36)`, `process.rs (811)`, `ledger.rs (684)`, `meter.rs (638)` |
