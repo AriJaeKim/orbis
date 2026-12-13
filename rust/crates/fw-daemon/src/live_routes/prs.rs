@@ -647,6 +647,15 @@ impl PrSnapshotBackend for LocalPrSnapshotBackend {
                         .fetch_open_prs_json()
                         .and_then(|b| parse_open_prs_json_bytes(&b, fetched_at))
                         .unwrap_or_else(OpenPrsSnapshot::unavailable);
+                    if !open_prs.ok {
+                        // Admission must fail closed even if the merged PR fetch stalls.
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(previous) = &mut guard.snapshot {
+                            previous.open_prs = OpenPrsSnapshot::unavailable();
+                        }
+                    }
                     let merged_prs = runner
                         .fetch_merged_prs_json()
                         .and_then(|b| parse_merged_prs_json_bytes(&b))

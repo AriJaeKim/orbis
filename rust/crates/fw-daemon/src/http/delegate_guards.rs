@@ -119,3 +119,81 @@ pub(super) fn sample(ram: Option<f64>, disk: Option<f64>, count: Option<usize>) 
         .with_hardware_prober(backend.clone())
         .with_pr_snapshot(backend)
 }
+
+#[test]
+fn admission_denied_during_merged_fetch_after_open_pr_failure() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    struct Runner {
+        first_fetch: AtomicBool,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl PrCommandRunner for Runner {
+        fn fetch_open_prs_json(&self) -> Option<Vec<u8>> {
+            self.first_fetch.swap(false, Ordering::SeqCst).then(|| b"[]".to_vec())
+        }
+
+        fn fetch_merged_prs_json(&self) -> Option<Vec<u8>> {
+            self.entered.send(()).ok()?;
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .ok()?;
+            Some(b"[]".to_vec())
+        }
+    }
+
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::sync_channel(0);
+    let runner = Runner {
+        first_fetch: AtomicBool::new(true),
+        entered,
+        release: Mutex::new(resume),
+    };
+    let backend = Arc::new(LocalPrSnapshotBackend::with_runner_and_ttl(
+        Some(Arc::new(runner)),
+        PR_CACHE_TTL,
+    ));
+    let live = healthy().with_pr_snapshot(backend.clone());
+    let root = crate::storage::tests::temp_root("failed-pr-refresh");
+    let store = crate::threads::ThreadStore::open(&root).unwrap();
+    let svc = SessionService::new(store, Arc::new(crate::runner::StubAgentRunner::new()));
+    let check = || {
+        admit(
+            &AutoPolicy::default(),
+            "Adjust the palette",
+            &svc,
+            Some(&live),
+            Utc::now(),
+        )
+    };
+
+    backend.pr_snapshot(None, Utc::now(), true);
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while backend.pr_snapshot(None, Utc::now(), false).open_prs.count != Some(0) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(check().is_ok());
+
+    backend.pr_snapshot(None, Utc::now(), true);
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let result = check();
+    release.send(()).unwrap();
+    let denial = result
+        .err()
+        .expect("failed open PR refresh must block admission");
+    assert_eq!(denial.status, 503);
+    let body: serde_json::Value = serde_json::from_slice(&denial.body).unwrap();
+    assert_eq!(body["error"]["code"], "open_prs_unavailable");
+    let _ = std::fs::remove_dir_all(root);
+}
