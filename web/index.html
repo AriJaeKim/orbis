@@ -18180,6 +18180,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="settings-page-tab" id="settingsTabEngine" type="button" role="tab" aria-selected="false" aria-controls="settingsPageEngine" data-settings-page="engine">Engine</button>
         <button class="settings-page-tab" id="settingsTabAbout" type="button" role="tab" aria-selected="false" aria-controls="settingsPageAbout" data-settings-page="about">About</button>
       </div>
+      <div class="settings-search-bar" id="settingsSearchBar">
+        <input class="settings-search-input" id="settingsSearchInput" type="search" placeholder="Filter settings across all tabs…" aria-label="Filter settings across all tabs">
+        <span class="settings-search-count mono" id="settingsSearchCount" hidden></span>
+      </div>
       <div class="sheet-body" id="settingsSheetBody">
 
         <!-- ══════════════════════════════════════════════════
@@ -18954,38 +18958,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <div id="packStatus" class="setting-desc" role="status"></div>
             </section>
-            <section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
-              <div class="setting-group-label">Hook Timers &amp; Custom Scripts</div>
-              <div class="setting-desc">Connect with the private daemon bearer above, then refresh. Only run trusted files. Arguments and settings are stored in plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
-              <div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
-              <div id="scriptRows"></div>
-              <div id="timerRows"></div>
-              <form id="automationEdit" hidden>
-                <div style="display:grid;gap:8px">
-                  <strong id="automationTitle"></strong>
-                  <label>Name <input name="title" required></label>
-                  <label>Description <input name="description"></label>
-                  <label>Executable or script path <input name="path" required></label>
-                  <label>Arguments (JSON array) <input name="args" required value="[]"></label>
-                  <label>Working directory <input name="directory"></label>
-                  <label>Timeout (ms) <input name="timeout" type="number" min="1" placeholder="Daemon default"></label>
-                  <fieldset id="scriptOptions">
-                    <label>Run with <select name="invocation"><option>direct</option><option>python</option><option>node</option><option>deno</option><option>ruby</option></select></label>
-                    <label>Permission <select name="policy"><option value="confirm">Confirm each run within allowlist</option><option value="allowlist">Allowlisted directories</option><option value="unrestricted">Unrestricted directories</option></select></label>
-                    <label><input name="enabled" type="checkbox" checked> Enabled</label>
-                  </fieldset>
-                  <fieldset id="timerOptions">
-                    <label>Schedule <select name="kind"><option value="interval">Every (seconds)</option><option value="once">Once after (seconds)</option><option value="cron">Cron (UTC)</option></select></label>
-                    <label>Seconds or five-field cron <input name="schedule" required></label>
-                    <label>Maximum runs <input name="limit" type="number" min="1" placeholder="Unlimited"></label>
-                    <label>Status <select name="lifecycle"><option>paused</option><option>active</option></select></label>
-                  </fieldset>
-                  <div><button class="mini-btn is-accent" type="submit">Save</button>
-                  <button class="mini-btn" type="button" id="automationCancel">Cancel</button></div>
-                </div>
-              </form>
-              <pre id="automationOutput" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre>
-            </section>
             <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
             <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Custom providers"></div>
             <form class="custom-prov-form" id="settingsAddCustomProviderForm" novalidate>
@@ -19484,6 +19456,46 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Wave E: Transparent Live JSON Inspector (Settings -> Engine) -->
+          <div class="setting-group" id="settingsAutomationGroup">
+            <details class="settings-fold">
+              <summary>Hook Timers &amp; Custom Scripts</summary>
+              <div class="settings-fold-body">
+            <section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
+              <div class="setting-group-label">Hook Timers &amp; Custom Scripts</div>
+              <div class="setting-desc">Connect with the private daemon bearer above, then refresh. Only run trusted files. Arguments and settings are stored in plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
+              <div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
+              <div id="scriptRows"></div>
+              <div id="timerRows"></div>
+              <form id="automationEdit" hidden>
+                <div style="display:grid;gap:8px">
+                  <strong id="automationTitle"></strong>
+                  <label>Name <input name="title" required></label>
+                  <label>Description <input name="description"></label>
+                  <label>Executable or script path <input name="path" required></label>
+                  <label>Arguments (JSON array) <input name="args" required value="[]"></label>
+                  <label>Working directory <input name="directory"></label>
+                  <label>Timeout (ms) <input name="timeout" type="number" min="1" placeholder="Daemon default"></label>
+                  <fieldset id="scriptOptions">
+                    <label>Run with <select name="invocation"><option>direct</option><option>python</option><option>node</option><option>deno</option><option>ruby</option></select></label>
+                    <label>Permission <select name="policy"><option value="confirm">Confirm each run within allowlist</option><option value="allowlist">Allowlisted directories</option><option value="unrestricted">Unrestricted directories</option></select></label>
+                    <label><input name="enabled" type="checkbox" checked> Enabled</label>
+                  </fieldset>
+                  <fieldset id="timerOptions">
+                    <label>Schedule <select name="kind"><option value="interval">Every (seconds)</option><option value="once">Once after (seconds)</option><option value="cron">Cron (UTC)</option></select></label>
+                    <label>Seconds or five-field cron <input name="schedule" required></label>
+                    <label>Maximum runs <input name="limit" type="number" min="1" placeholder="Unlimited"></label>
+                    <label>Status <select name="lifecycle"><option>paused</option><option>active</option></select></label>
+                  </fieldset>
+                  <div><button class="mini-btn is-accent" type="submit">Save</button>
+                  <button class="mini-btn" type="button" id="automationCancel">Cancel</button></div>
+                </div>
+              </form>
+              <pre id="automationOutput" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre>
+            </section>
+              </div>
+            </details>
+          </div>
+
           <div class="setting-group" id="fwEngineJsonGroup">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div class="setting-group-label" style="margin:0;">Live Subsystem JSON Inspector</div>
@@ -19834,7 +19846,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div id="customizeBlocksList" class="setting-stack"></div>
         </div>
 
-        <!-- Section 2: Provider & Compute Blocks -->
+        <!-- Section 2: Provider & Compute Blocks (canonical editor in Settings -> Providers) -->
+        <details class="settings-fold" id="customizeProvidersFold">
+          <summary>Provider &amp; Compute Blocks <span class="tag mono">Also in Settings → Providers</span></summary>
+          <div class="settings-fold-body">
         <div class="setting-group" id="customizeProvidersGroup">
           <div class="setting-row" style="padding-bottom:2px;">
             <div class="setting-group-label" style="margin:0;">Provider &amp; Compute Blocks</div>
@@ -19890,8 +19905,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="customize-prov-list" id="customizeProvidersList"></div>
         </div>
+          </div>
+        </details>
 
-        <!-- Section 2b: (8) Install / Connect Your Own Core -->
+        <!-- Section 2b: (8) Install / Connect Your Own Core (canonical editor in Settings -> Engine) -->
+        <details class="settings-fold" id="customizeCoreFold">
+          <summary>Install / Connect Your Own Core <span class="tag mono">Also in Settings → Engine</span></summary>
+          <div class="settings-fold-body">
         <div class="setting-group" id="customizeCoreGroup">
           <div class="setting-row" style="padding-bottom:2px;">
             <div class="setting-group-label" style="margin:0;">Install / Connect Your Own Core</div>
@@ -19933,7 +19953,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
         </div>
 
-        <!-- Section 3: Quick Instruments & Commands -->
+          </div>
+        </details>
+
+        <!-- Section 3: Quick Instruments & Commands (canonical shortcuts in Settings -> General) -->
+        <details class="settings-fold" id="customizeQuickJumpFold">
+          <summary>Quick Jump &amp; Live Commands <span class="tag mono">Also in Settings → General</span></summary>
+          <div class="settings-fold-body">
         <div class="setting-group">
           <div class="setting-group-label">Quick Jump &amp; Live Commands</div>
           <div class="quick-chips">
@@ -19945,6 +19971,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
           </div>
         </div>
+          </div>
+        </details>
 
       </div>
       <div class="customize-footer-bar">
@@ -48375,6 +48403,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   @media (prefers-reduced-motion: reduce) { .fwx-rag-pipe.is-live li { animation: none; } .fwx-gl, .fwx-gn { transition: none; } }
   @media (max-width: 560px) { .fwx-rag-pipe li + li::before { content: "↓"; } .fwx-rag-pipe { flex-direction: column; align-items: stretch; } }
 
+  .settings-search-bar { display: flex; align-items: center; gap: 6px; padding: 6px 14px 8px; border-bottom: 1px solid var(--line); }
+  .settings-search-input { flex: 1; min-width: 0; background: var(--bg-well); border: 1px solid var(--line-strong); border-radius: var(--radius-xs); padding: 6px 9px; font-size: 12.5px; color: var(--ink); }
+  .settings-search-count { font-size: 11px; color: var(--ink-3); white-space: nowrap; }
+  .settings-sheet.is-searching .settings-page { display: block !important; }
+  .settings-sheet.is-searching .setting-group.is-search-hidden { display: none !important; }
+  details.settings-fold { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-shell); }
+  details.settings-fold > summary { cursor: pointer; list-style: none; padding: 9px 11px; font-size: 12.5px; font-weight: 600; color: var(--ink); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  details.settings-fold > summary::-webkit-details-marker { display: none; }
+  details.settings-fold > summary::after { content: "▸"; font-size: 11px; color: var(--ink-3); transition: transform 140ms ease; }
+  details.settings-fold[open] > summary::after { transform: rotate(90deg); }
+  details.settings-fold > .settings-fold-body { padding: 0 11px 11px; display: flex; flex-direction: column; gap: 10px; }
   #tokenEconomicsDetails [hidden] { display: none !important; }
   #tokenEconomicsBody .tok-kpi-val { overflow-wrap: anywhere; }
   #tokenEconomicsBody .tok-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
@@ -98557,5 +98596,36 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
 })();
 </script>
 
+<script id="fwSettingsSearchScript">
+(function () {
+  "use strict";
+  const sheet = document.getElementById("settingsSheet");
+  const input = document.getElementById("settingsSearchInput");
+  const count = document.getElementById("settingsSearchCount");
+  if (!sheet || !input) return;
+  function applyFilter() {
+    const q = String(input.value || "").trim().toLowerCase();
+    const groups = Array.from(sheet.querySelectorAll(".settings-page .setting-group"));
+    if (!q) {
+      sheet.classList.remove("is-searching");
+      for (const g of groups) g.classList.remove("is-search-hidden");
+      if (count) { count.hidden = true; count.textContent = ""; }
+      return;
+    }
+    sheet.classList.add("is-searching");
+    let shown = 0;
+    for (const g of groups) {
+      const match = (g.textContent || "").toLowerCase().includes(q);
+      g.classList.toggle("is-search-hidden", !match);
+      if (match) shown++;
+    }
+    if (count) {
+      count.hidden = false;
+      count.textContent = shown + (shown === 1 ? " match" : " matches");
+    }
+  }
+  input.addEventListener("input", applyFilter);
+})();
+</script>
 </body>
 </html>
