@@ -17174,7 +17174,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   </div>
                   <div class="maxu-readout-foot">
                     <span id="maxuReadoutSummary">5 / 5 levers ON · target 90–98% · Unknown ≠ 0% fail-closed per provider</span>
-                    <button class="mini-btn" id="maxuTelemetryToggle" type="button" aria-pressed="false" title="Simulate all cloud readings unknown to verify global Unknown ≠ 0% lockout">Sim All-Unknown: OFF</button>
                   </div>
                 </div>
 
@@ -23843,7 +23842,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     maximizeUsage: {
       enabled: true,         // Master ON/OFF switch
       telemetryUnknown: false,
-      manualUnknownSim: false,
       modules: {
         kickoff: true,
         glidePath: true,
@@ -25419,7 +25417,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   // Use the displayed meters for both the quota pill and the pacing decision.
   function cloudQuota(id) {
     const meter = state.providers.find(p => p.id === id && !p.custom);
-    if (!meter || meter.unknown || state.maximizeUsage.manualUnknownSim) return null;
+    if (!meter || meter.unknown) return null;
     const pct = id === "claude" ? meter.win5h : meter.win7d;
     if (Number.isFinite(pct)) return pct;
     return id === "gemini" && Number.isFinite(meter.win5h) ? meter.win5h : null;
@@ -25427,7 +25425,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function getMaximizeProviderStates(data) {
     const mu = state.maximizeUsage;
-    const simAllUnknown = !!mu.manualUnknownSim;
     const provs = (data && data.providers) || {};
     const svcs = (data && data.services) || {};
     const claudeMeter = state.providers.find(p => p.id === "claude");
@@ -25440,10 +25437,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // 1. Codex
     const xUnknown = codex.weekly_pct == null;
     let codexEntry;
-    if (!data && !simAllUnknown && xUnknown) {
-      codexEntry = { id: "codex", name: "Codex", stateLabel: "Loading…", detail: "Reading 7d quota", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Codex loading" };
+    if (!data && xUnknown) {
+      codexEntry = { id: "codex", name: "Codex", stateLabel: "Loading…", detail: "Reading 7d quota", tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Codex loading" };
     } else if (xUnknown) {
-      codexEntry = { id: "codex", name: "Codex", stateLabel: "HOLD (Unknown ≠ 0%)", detail: simAllUnknown ? "Simulated unknown" : (codex.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Codex HOLD (Unknown ≠ 0%)" };
+      codexEntry = { id: "codex", name: "Codex", stateLabel: "HOLD (Unknown ≠ 0%)", detail: (codex.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Codex HOLD (Unknown ≠ 0%)" };
     } else if (Number(codex.weekly_pct) >= 95) {
       codexEntry = { id: "codex", name: "Codex", stateLabel: "Waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")", detail: "Resets " + fmtDateTimeShort(codex.weekly_resets_at), tone: "danger", led: "danger", unknown: false, eligible: false, shortSummary: "Codex waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")" };
     } else {
@@ -25466,10 +25463,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const cLevel = claudeMeter?.liveLevel;
     const cUnknown = claude.session_pct == null;
     let claudeEntry;
-    if (!data && !simAllUnknown && cUnknown) {
-      claudeEntry = { id: "claude", name: "Claude", stateLabel: "Loading…", detail: "Reading 5h/7d", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Claude loading" };
+    if (!data && cUnknown) {
+      claudeEntry = { id: "claude", name: "Claude", stateLabel: "Loading…", detail: "Reading 5h/7d", tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Claude loading" };
     } else if (cUnknown) {
-      claudeEntry = { id: "claude", name: "Claude", stateLabel: "HOLD (Unknown ≠ 0%)", detail: simAllUnknown ? "Simulated unknown" : (claude.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Claude HOLD (Unknown ≠ 0%)" };
+      claudeEntry = { id: "claude", name: "Claude", stateLabel: "HOLD (Unknown ≠ 0%)", detail: (claude.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Claude HOLD (Unknown ≠ 0%)" };
     } else if (cLevel === "STOP" || Number(claude.session_pct) >= 95) {
       const resetAt = fmtClockAmPm(claude.session_resets_at);
       claudeEntry = {
@@ -25502,14 +25499,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // 3. Gemini (strictly fail-closed when unknown)
     const gUnknown = gPct == null;
     let geminiEntry;
-    if (!data && !simAllUnknown && gUnknown) {
-      geminiEntry = { id: "gemini", name: "Gemini", stateLabel: "Loading…", detail: "Checking agy_cli", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Gemini loading" };
+    if (!data && gUnknown) {
+      geminiEntry = { id: "gemini", name: "Gemini", stateLabel: "Loading…", detail: "Checking agy_cli", tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Gemini loading" };
     } else if (gUnknown) {
       geminiEntry = {
         id: "gemini",
         name: "Gemini",
         stateLabel: "HOLD (Unknown ≠ 0%)",
-        detail: simAllUnknown ? "Simulated unknown" : (gemini.error || "account_unverified"),
+        detail: (gemini.error || "account_unverified"),
         tone: "amber",
         led: "amber",
         unknown: true,
@@ -25646,7 +25643,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const unknownProviders = providers.filter((p) => p.unknown);
     const knownCloudProviders = providers.filter((p) => p.id !== "bonsai" && !p.unknown);
     const eligibleProviders = providers.filter((p) => p.eligible);
-    const allUnknown = !!mu.manualUnknownSim || (!!liveData && knownCloudProviders.length === 0);
+    const allUnknown = knownCloudProviders.length === 0;
     const partialUnknown = !allUnknown && unknownProviders.length > 0;
     const baseline = 40;
     const projected = mu.enabled ? Math.min(98, baseline + gain) : baseline;
@@ -25698,17 +25695,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
-  function setMaxUsageTelemetryUnknown(isUnknown, silent) {
-    state.maximizeUsage.manualUnknownSim = !!isUnknown;
-    state.maximizeUsage.telemetryUnknown = computeMaxUsageProjection().telemetryUnknown;
-    renderMaximizeUsage();
-    renderOverviewStatus();
-    if (!silent) {
-      showToast(state.maximizeUsage.manualUnknownSim
-        ? "Simulated All-Unknown (≠ 0%) — global escalation held"
-        : "Restored live per-provider telemetry (Unknown ≠ 0% still enforced per provider)");
-    }
-  }
 
   function renderMaximizeUsage() {
     const mu = state.maximizeUsage;
@@ -25777,16 +25763,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const statusBadge = $("maxuStatusBadge");
     const fill = $("maxuProgressFill");
     const summary = $("maxuReadoutSummary");
-    const telBtn = $("maxuTelemetryToggle");
     const modList = $("maxuModulesList");
 
     if (modList) modList.classList.toggle("is-muted", !mu.enabled);
 
-    if (telBtn) {
-      telBtn.textContent = mu.manualUnknownSim ? "Sim All-Unknown: ON" : "Sim All-Unknown: OFF";
-      telBtn.classList.toggle("is-active", !!mu.manualUnknownSim);
-      telBtn.setAttribute("aria-pressed", String(!!mu.manualUnknownSim));
-    }
 
     if (readout) readout.classList.toggle("is-unknown", proj.telemetryUnknown);
 
@@ -34470,7 +34450,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     mobile: "(width <= 720px)",
     streamLimit: 160,
     bottomGap: 32,
-    demoReplyMs: 450
   };
   let syncOrchInlineDraft;
   let refreshOrchLiveStatus;
@@ -34480,8 +34459,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const pageEl = $("orchPage");
     const isOrchVisible = () => Boolean((dialog && dialog.open) || (pageEl && pageEl.classList.contains("is-docked-main") && document.getElementById("tab-overview")?.classList.contains("is-active")));
     const mode = dialog?.dataset.orchestratorPage;
-    if (mode !== "live" && mode !== "demo") return;
-    const demo = mode === "demo";
+    if (mode !== "live") return;
     const inline = $("composerTextarea");
     const trigger = $("orchOpen");
     const back = $("orchBack");
@@ -34544,8 +34522,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     const mobile = matchMedia(ORCH_PAGE.mobile);
     let hasNew = false;
-    let demoRunning = false;
-    let demoTimerId = null;
     let awaitingClarification = false;
     let previousLiveStatus;
 
@@ -35901,7 +35877,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     function syncRunningComposerButtons() {
       const t3 = window.__fwCurrentT3?.();
-      const stopping = liveRunning() || demoRunning;
+      const stopping = liveRunning();
       if (t3 || !stopping) {
         send.classList.remove("is-stop", "is-steer");
         send.type = "submit";
@@ -35935,7 +35911,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
-    // `threadId` names the thread whose turn starts or ends; the demo has no turn and uses the viewed thread.
+    // `threadId` names the thread whose turn starts or ends.
     function setOrchSendRunning(running, promptId, threadId = window.__fwActiveChatThreadId) {
       const key = fwTurnKey(threadId);
       if (running) fwBeginTurn(threadId, promptId, new AbortController());
@@ -35947,7 +35923,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } else if (promptId) {
         syncOrchWorkingBubble(false, promptId, threadId);
       } else {
-        syncOrchWorkingBubble(demoRunning, undefined, threadId);
+        syncOrchWorkingBubble(false, undefined, threadId);
       }
     }
 
@@ -36107,7 +36083,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     let statusPending = null;
     let chatPromptId = "";
     refreshOrchLiveStatus = async (reason = "poll") => {
-      if (demo || (reason === "poll" && !isOrchVisible())) return;
+      if (reason === "poll" && !isOrchVisible()) return;
       if (statusPending) {
         if (reason === "reconnect" && !statusPending.followUp) statusPending.queued = true;
         return;
@@ -36276,27 +36252,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
-    function simulateReply() {
-      if (getAskClarify() && !awaitingClarification) {
-        awaitingClarification = true;
-        addEntry("clarify", "Clarify", "What outcome should the demo team verify before calling this done?");
-        return;
-      }
-      awaitingClarification = false;
-      demoRunning = true;
-      setOrchSendRunning(false);
-      setStatus("Demo running", "running", "Demo model", "42%");
-      if (state.delegation.enabled && state.delegation.mode !== "off") {
-        addEntry("delegate", "Delegate", "Demo reviewer · queued · " + getDelegationSummary().dispatchText);
-      }
-      demoTimerId = window.setTimeout(() => {
-        demoTimerId = null;
-        addEntry("assistant", "Orchestrator", "Simulation complete. The demo recorded your goal and generated a sample run.");
-        demoRunning = false;
-        setStatus("Demo idle", "ok", "Demo model", "42%");
-        setOrchSendRunning(false);
-      }, ORCH_PAGE.demoReplyMs);
-    }
 
     trigger.hidden = false;
     trigger.addEventListener("click", openPage);
@@ -36346,7 +36301,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     draft.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
-        if (!window.__fwCurrentT3?.() && (liveRunning() || demoRunning)) {
+        if (!window.__fwCurrentT3?.() && (liveRunning())) {
           if (draft.value.trim()) form.requestSubmit();
           return;
         }
@@ -36363,12 +36318,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } catch (_) {}
       if (turn) {
         stopActivePrompt(turn);
-      } else if (demoRunning) {
-        if (demoTimerId) { window.clearTimeout(demoTimerId); demoTimerId = null; }
-        demoRunning = false;
-        setOrchSendRunning(false);
-        addEntry("system", "Demo", "Prompt stopped.");
-        setStatus("Stopped", "", "Demo model", "42%");
       }
     }
     send.addEventListener("click", () => {
@@ -36616,8 +36565,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     window.__fwOrchAddEntry = addEntry;
     window.__fwOrchDispatchPrompt = dispatchLiveOrchPrompt;
     // Any thread busy (background pollers back off) vs. the thread on screen (composer, follow-up queue).
-    window.__fwOrchIsRunning = () => Boolean(window.__fwWorkingTurns?.size || demoRunning || liveDispatchKeys.size);
-    window.__fwOrchIsRunningHere = () => Boolean((typeof liveRunning === "function" ? liveRunning() : liveRunning) || demoRunning || liveDispatchKeys.has(_fwViewedTurnKey()));
+    window.__fwOrchIsRunning = () => Boolean(window.__fwWorkingTurns?.size || liveDispatchKeys.size);
+    window.__fwOrchIsRunningHere = () => Boolean((typeof liveRunning === "function" ? liveRunning() : liveRunning) || liveDispatchKeys.has(_fwViewedTurnKey()));
 
     const STEER_STATE_WAITING = "waiting to be read";
     const STEER_STATE_FOLLOW_UP = "turn ended · sent next";
@@ -36645,7 +36594,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         setSteerState(label);
         if (sq) sq.addFollowUp(threadKey, text, { front: true, steerId: steerId || "" });
       };
-      if (demo) return true;
+
       if (!promptId) {
         keepAsFollowUp(STEER_STATE_UNSENT, "");
         return true;
@@ -36685,8 +36634,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
       const isLiveRunningHere = typeof liveRunning === "function" ? liveRunning() : Boolean(liveRunning);
-      const adhocWhileRunning = isLiveRunningHere && !demo && isAdhocRoutingActive();
-      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning) {
+      const adhocWhileRunning = isLiveRunningHere && isAdhocRoutingActive();
+      if ((isLiveRunningHere) && !adhocWhileRunning) {
         if (!message) return;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
@@ -36723,30 +36672,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           message = routed.trailingPrompt;
         }
       }
-      if (demo) {
-        if (typeof window.__fwEnsureConversationThread === "function") {
-          try {
-            if ((await window.__fwEnsureConversationThread(message))?.routedToSideChat) {
-              inline.value = draft.value = "";
-              updateGoalClarity();
-              return;
-            }
-          } catch (err) {
-            if (window.__fwMainConsoleRoute && window.__fwMainConsoleRoute.get() !== "new_thread") {
-              window.showToast?.(err.message);
-              return;
-            }
-          }
-        }
-        addEntry("user", "You", message);
-        if (typeof window.__fwRecordLocalThreadMessage === "function" && window.__fwActiveChatThreadId) {
-          window.__fwRecordLocalThreadMessage(window.__fwActiveChatThreadId, "user", message);
-        }
-        inline.value = "";
-        draft.value = "";
-        updateGoalClarity();
-        simulateReply();
-      } else if (typeof navigator !== "undefined" && navigator.onLine === false && typeof window.__fwQueueOfflinePrompt === "function") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false && typeof window.__fwQueueOfflinePrompt === "function") {
         draft.value = "";
         inline.value = "";
         updateGoalClarity();
@@ -36808,11 +36734,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     delegateMode.addEventListener("change", () => { setDelegationMode(delegateMode.value, true); renderOptions(); });
     delegateStreams.addEventListener("change", () => { setDelegationStreams(delegateStreams.value, true); renderOptions(); });
     delegateAgents.addEventListener("change", () => { setDelegationAgentCount(delegateAgents.value, true); renderOptions(); });
-
-    if (demo) {
-      setStatus("Demo idle", "ok", "Demo model", "42%");
-      addEntry("system", "Demo", "Try a goal to see a simulated conversation. Prompts stay in this browser tab.");
-    } else if (!document.querySelector("#tab-overview .fw-chats-main")) {
+    if (!document.querySelector("#tab-overview .fw-chats-main")) {
       addEntry("system", "Fleet Watch", "Live Prompter connected over Tailscale. Ask about fleet status, quotas, PRs, or run UI commands.");
     }
     syncRoute();
@@ -37205,9 +37127,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const cw = provs.codex.weekly_pct != null ? Math.round(provs.codex.weekly_pct) + "%" : "?";
       parts.push("Codex " + cw + " 7d");
     }
-    if (hw.ram && hw.ram.used_pct != null) {
-      parts.push("RAM " + Math.round(hw.ram.used_pct) + "% (commit " + Math.round(hw.ram.commit_pct || 0) + "%)");
-    }
+    const percent = value => Number.isFinite(value) ? Math.round(value) + "%" : "Unknown";
+    parts.push("RAM " + percent(hw.ram?.used_pct) + " (commit " + percent(hw.ram?.commit_pct) + ")");
     if (provs.level) {
       parts.push("Pace: " + String(provs.level));
     }
@@ -37344,7 +37265,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       queued.length,
       provs.claude && provs.claude.weekly_pct,
       provs.codex && provs.codex.weekly_pct,
-      hw.ram && Math.round(hw.ram.used_pct || 0)
+      Number.isFinite(hw.ram?.used_pct) ? Math.round(hw.ram.used_pct) : "Unknown"
     ].join("|");
   }
 
@@ -39528,9 +39449,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       btn.addEventListener("click", () => {
         toggleMaxUsageModule(btn.getAttribute("data-maxu-mod"));
       });
-    });
-    $("maxuTelemetryToggle").addEventListener("click", () => {
-      setMaxUsageTelemetryUnknown(!state.maximizeUsage.manualUnknownSim);
     });
     $("settingsOpenQuotasBtn").addEventListener("click", () => {
       $("settingsBackdrop").classList.remove("is-open");
@@ -54911,10 +54829,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const te = d.token_economics;
     const r24 = te && te.by_range && te.by_range["24h"];
     const mix = r24 && r24.by_provider && typeof r24.by_provider === "object"
-      ? Object.keys(r24.by_provider).map((k) => ({ id: k, share: numOrNull(r24.by_provider[k] && r24.by_provider[k].processed_tokens) || 0 }))
+      ? Object.entries(r24.by_provider).map(([id, row]) => ({ id, share: numOrNull(row?.processed_tokens) }))
       : null;
     const agents = m.agents != null ? m.agents : (countOf(d.active_agents) != null ? countOf(d.active_agents) : numOrNull(d.active_agents));
-    return { activeAgents: agents, tokensPerMin: m.throughput, cacheHitPct: m.cacheHit, burnMode: burn, gateQueueDepth: m.gateQueued, providerMix: mix };
+    return { activeAgents: agents, tokensPerMin: m.throughput, cacheHitPct: m.cacheHit, burnMode: burn, gateQueueDepth: m.gateQueued, providerMix: mix?.every(item => item.share != null) ? mix : null };
   }
 
   /* ── Persistence ── */
@@ -59248,18 +59166,16 @@ function subsCardPreview(item) {
       const [res, delRes, adhocRes] = await Promise.all([
         fetch("/api/threads?limit=20", { credentials: "same-origin", cache: "no-store" }).catch(() => null),
         fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" })
-          .then((r) => (r && r.ok ? r : fetch("/api/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)))
-          .catch(() => null),
+          .catch(error => ({ ok: false, error: String(error) })),
         fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
       ]);
       const data = res && res.ok ? await res.json().catch(() => null) : null;
       const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
       const adhocData = adhocRes && adhocRes.ok ? await adhocRes.json().catch(() => null) : null;
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
-      const delList = delData
-        ? (Array.isArray(delData.delegates) ? delData.delegates : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : [])))
-        : (Array.isArray(window.__fwAllDelegates) ? window.__fwAllDelegates : []);
-      if (delData) window.__fwAllDelegates = delList;
+      const delegates = delData?.delegates ?? delData?.items ?? delData;
+      const delList = Array.isArray(delegates) ? delegates : null;
+      window.__fwAllDelegates = delList;
       const adhocList = adhocData && Array.isArray(adhocData.threads)
         ? adhocData.threads
         : (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
@@ -59289,7 +59205,7 @@ function subsCardPreview(item) {
           pushSub(Object.assign({}, c, { status: normSubStatus(c.status || c.state) }));
         });
       });
-      delList.forEach((d) => {
+      delList?.forEach((d) => {
         if (!d || typeof d !== "object") return;
         const did = String(d.id || d.delegate_id || d.subagent_id || d.thread_id || "");
         pushSub({
@@ -59333,12 +59249,13 @@ function subsCardPreview(item) {
       orchThreadsLastActive = running.length;
       orchThreadsLastCount = running.length + recentFinished.length;
       window.__fwOrchSubagents = {
-        loaded: Array.isArray(delData?.delegates ?? delData?.items ?? delData),
+        loaded: delList !== null,
+        error: delList ? null : delRes.error || (delRes.ok ? "Invalid delegate response" : "Delegates unavailable (HTTP " + delRes.status + ")"),
         subs: allSubs,
-        runningCount: running.length,
-        recentFinishedCount: recentFinished.length,
+        runningCount: delList ? running.length : null,
+        recentFinishedCount: delList ? recentFinished.length : null,
         threadCount: threads.length,
-        totalSubagents: Math.max(Number((data && data.subagent_count) || 0), Number((delData && (delData.total || delData.total_count)) || 0), allSubs.length),
+        totalSubagents: !delList ? null : Math.max(Number((data && data.subagent_count) || 0), Number((delData && (delData.total || delData.total_count)) || 0), allSubs.length),
         fetchedAt: nowMs
       };
       try {
@@ -59373,7 +59290,7 @@ function subsCardPreview(item) {
       if (typeof window.__fwSyncFloatingAgentPill === "function") {
         try { window.__fwSyncFloatingAgentPill(); } catch (_) {}
       } else {
-        if (orchFloatAgents) orchFloatAgents.textContent = "Subagents " + running.length + "/" + Math.max(Number((data && data.subagent_count) || 0), allSubs.length);
+        if (orchFloatAgents) orchFloatAgents.textContent = !delList ? "Subagents Unknown" : "Subagents " + running.length + "/" + Math.max(Number((data && data.subagent_count) || 0), allSubs.length);
         if (orchFloatQueue && window.liveData && window.liveData.gate_queue) {
           const gq = window.liveData.gate_queue;
           const runN = Array.isArray(gq.running) ? gq.running.length : Number(gq.running || (gq.counts && gq.counts.running) || 0);

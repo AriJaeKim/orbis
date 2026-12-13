@@ -170,7 +170,7 @@ export function TeamCloudCollaborationPanelView({
                   className={`cloud-hud-tag ${hasHostRoleCallback ? "allowed" : "restricted"}`}
                   data-testid="team-roster-mode-badge"
                 >
-                  {hasHostRoleCallback ? "Host Callback Connected" : "Demo / Draft Preview"}
+                  {hasHostRoleCallback ? "Host Callback Connected" : "Host unavailable"}
                 </span>
                 {hasHostRoleCallback ? (
                   <span
@@ -186,7 +186,7 @@ export function TeamCloudCollaborationPanelView({
 
             {!hasHostRoleCallback ? (
               <p className="cloud-hud-subtitle" data-testid="team-roster-preview-note">
-                Demo / Draft Preview: approval-role changes stay local until an authenticated host callback confirms them.
+                Approval changes require an authenticated host.
               </p>
             ) : !hostAuthenticated ? (
               <p className="cloud-hud-subtitle" data-testid="team-roster-auth-note">
@@ -225,7 +225,7 @@ export function TeamCloudCollaborationPanelView({
                         </span>
                         {member.syncStatus !== "host_effective" ? (
                           <span className="cloud-hud-tag restricted" data-testid={`member-draft-${member.id}`}>
-                            Demo / Draft Preview
+                            Unverified
                           </span>
                         ) : null}
                       </div>
@@ -236,7 +236,7 @@ export function TeamCloudCollaborationPanelView({
 
                     <div className="cloud-hud-role-control">
                       <label htmlFor={selectId}>Approval role</label>
-                      <select
+                      <select disabled={!hasHostRoleCallback}
                         id={selectId}
                         value={member.role}
                         aria-label={`Role for ${member.name}`}
@@ -331,7 +331,7 @@ export function TeamCloudCollaborationPanelView({
                   className={`cloud-hud-tag ${hasHostInviteCallback ? "allowed" : "restricted"}`}
                   data-testid="team-invite-mode-badge"
                 >
-                  {hasHostInviteCallback ? "Host Callback Connected" : "Demo / Draft Preview"}
+                  {hasHostInviteCallback ? "Host Callback Connected" : "Host unavailable"}
                 </span>
                 {hasHostInviteCallback ? (
                   <span
@@ -346,7 +346,7 @@ export function TeamCloudCollaborationPanelView({
 
             {!hasHostInviteCallback ? (
               <p className="cloud-hud-subtitle" data-testid="team-invite-preview-note">
-                Demo / Draft Preview: no authenticated host callback connected; entries are draft previews only and no invitation is sent.
+                Invitations require an authenticated host.
               </p>
             ) : !hostAuthenticated ? (
               <p className="cloud-hud-subtitle" data-testid="team-invite-auth-note">
@@ -404,8 +404,8 @@ export function TeamCloudCollaborationPanelView({
               ) : null}
 
               <div>
-                <button type="submit" className="cloud-hud-btn primary">
-                  {hasHostInviteCallback ? "Send Team Invite" : "Add Draft Invite (Demo / Draft Preview)"}
+                <button disabled={!hasHostInviteCallback} type="submit" className="cloud-hud-btn primary">
+                  Send Team Invite
                 </button>
               </div>
             </form>

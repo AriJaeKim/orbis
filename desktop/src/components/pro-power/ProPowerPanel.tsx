@@ -2,12 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AirGapAndRollbackCard } from "./AirGapAndRollbackCard";
 import {
   buildRollbackDryRun,
-  buildSweeperDryRun,
   createNextSnapshot,
   DEMO_ROLLBACK_SNAPSHOT,
-  DEMO_SWEEPER_TELEMETRY,
   DEMO_TOKEN_TELEMETRY,
-  executeSafePrune,
   isPruneConfirmationValid,
   isValidAirGapReceipt,
   isNonNegativeCount,
@@ -199,7 +196,10 @@ export interface ProPowerPanelProps {
 }
 
 export function ProPowerPanel({
-  initialSweeperTelemetry = DEMO_SWEEPER_TELEMETRY,
+  initialSweeperTelemetry = {
+    diskFreeGb: null, staleMergedWorktreesCount: null, idleBuildCacheGb: null,
+    candidates: [], asOfIso: null,
+  },
   initialTokenTelemetry = DEMO_TOKEN_TELEMETRY,
   initialSnapshot = DEMO_ROLLBACK_SNAPSHOT,
   initialAirGapReceipt = null,
@@ -301,15 +301,14 @@ export function ProPowerPanel({
 
   const handleDryRunScan = useCallback(async () => {
     if (sweeperPrunePendingRef.current) return;
-    const nowIso = new Date(nowMs).toISOString();
     const generation = ++sweeperScanReqSeqRef.current;
     sweeperConfirmationRef.current = null;
     setScan(null);
     setConfirmedPreviewHash(null);
     setLastPruneOutcome(null);
     setSweeperError(null);
-    if (!onHostSweeperScan) {
-      setScan({ generation, preview: buildSweeperDryRun(sweeperTelemetry.candidates, nowIso) });
+    if (!onHostSweeperScan || !hasHostSweeper) {
+      setSweeperError("Storage sweeper unavailable without host scan and prune callbacks.");
       return;
     }
     try {
@@ -332,7 +331,7 @@ export function ProPowerPanel({
         setSweeperError("Host scan failed. Run a new scan.");
       }
     }
-  }, [nowMs, onHostSweeperScan, sweeperTelemetry.candidates]);
+  }, [hasHostSweeper, onHostSweeperScan, sweeperTelemetry.candidates]);
 
   const handleConfirmPreview = useCallback((previewHash: string | null) => {
     if (scan?.generation !== sweeperScanReqSeqRef.current) return;
@@ -349,72 +348,59 @@ export function ProPowerPanel({
     ) return;
     const { preview } = scan;
     const hostPreview = preview.executionMode === "host";
-    if (hostPreview ? !hasHostSweeper : Boolean(onHostSweeperPrune)) return;
+    if (!hostPreview || !hasHostSweeper || !onHostSweeperPrune) return;
 
     // Invalidate the generation before invoking any callback, including reentrant host callbacks.
     sweeperScanReqSeqRef.current += 1;
     sweeperConfirmationRef.current = null;
     setScan(null);
     setConfirmedPreviewHash(null);
-    if (hostPreview && !isValidHostSweeperPreview(preview, sweeperTelemetry.candidates)) {
+    if (!isValidHostSweeperPreview(preview, sweeperTelemetry.candidates)) {
       setSweeperError("Candidate protection or identity changed. Run a new scan before pruning.");
       return;
     }
-    if (hostPreview && onHostSweeperPrune) {
-      const request: HostSweeperPruneRequest = {
-        previewId: preview.previewId,
-        previewHash: preview.previewHash,
-        safeItemIds: preview.safeToPruneItems.map((item) => item.id),
-      };
-      const approvedIds = new Set(request.safeItemIds);
-      sweeperPrunePendingRef.current = true;
-      setSweeperPrunePending(true);
-      try {
-        const { nextTelemetry, outcome } = await onHostSweeperPrune({
-          ...request,
-          safeItemIds: [...request.safeItemIds],
-        });
-        if (outcome.junctionGuardPassed !== true) {
-          setSweeperError("Host prune unverified: junction guard failed.");
-          return;
-        }
-        if (
-          outcome.executionMode !== "host" ||
-          outcome.previewId !== request.previewId || outcome.previewHash !== request.previewHash ||
-          !isNonNegativeCount(outcome.protectedPreservedCount) ||
-          !Array.isArray(outcome.prunedIds) ||
-          outcome.prunedCount !== approvedIds.size || outcome.prunedIds.length !== approvedIds.size ||
-          new Set(outcome.prunedIds).size !== approvedIds.size ||
-          !outcome.prunedIds.every((id) => approvedIds.has(id))
-        ) {
-          setSweeperError("Host prune unverified: receipt does not match the approved preview and items.");
-          return;
-        }
-        if (!isValidHostSweeperTelemetry(nextTelemetry)) {
-          setSweeperError("Host prune unverified: no valid receipt was returned.");
-          return;
-        }
-        setSweeperTelemetry(nextTelemetry);
-        setLastPruneOutcome(outcome);
-      } catch {
-        setSweeperError("Host prune unverified: no valid receipt was returned.");
-      } finally {
-        sweeperPrunePendingRef.current = false;
-        setSweeperPrunePending(false);
+    const request: HostSweeperPruneRequest = {
+      previewId: preview.previewId,
+      previewHash: preview.previewHash,
+      safeItemIds: preview.safeToPruneItems.map((item) => item.id),
+    };
+    const approvedIds = new Set(request.safeItemIds);
+    sweeperPrunePendingRef.current = true;
+    setSweeperPrunePending(true);
+    try {
+      const { nextTelemetry, outcome } = await onHostSweeperPrune({
+        ...request,
+        safeItemIds: [...request.safeItemIds],
+      });
+      if (outcome.junctionGuardPassed !== true) {
+        setSweeperError("Host prune unverified: junction guard failed.");
+        return;
       }
-      return;
+      if (
+        outcome.executionMode !== "host" ||
+        outcome.previewId !== request.previewId || outcome.previewHash !== request.previewHash ||
+        !isNonNegativeCount(outcome.protectedPreservedCount) ||
+        !Array.isArray(outcome.prunedIds) ||
+        outcome.prunedCount !== approvedIds.size || outcome.prunedIds.length !== approvedIds.size ||
+        new Set(outcome.prunedIds).size !== approvedIds.size ||
+        !outcome.prunedIds.every((id) => approvedIds.has(id))
+      ) {
+        setSweeperError("Host prune unverified: receipt does not match the approved preview and items.");
+        return;
+      }
+      if (!isValidHostSweeperTelemetry(nextTelemetry)) {
+        setSweeperError("Host prune unverified: no valid receipt was returned.");
+        return;
+      }
+      setSweeperTelemetry(nextTelemetry);
+      setLastPruneOutcome(outcome);
+    } catch {
+      setSweeperError("Host prune unverified: no valid receipt was returned.");
+    } finally {
+      sweeperPrunePendingRef.current = false;
+      setSweeperPrunePending(false);
     }
-    const res = executeSafePrune(
-      sweeperTelemetry,
-      new Date(nowMs).toISOString(),
-      preview,
-      confirmedPreviewHash,
-      "simulated_preview",
-    );
-    if (!res.ok) return;
-    setSweeperTelemetry(res.nextTelemetry);
-    setLastPruneOutcome(res.outcome);
-  }, [confirmedPreviewHash, hasHostSweeper, nowMs, onHostSweeperPrune, scan, sweeperTelemetry]);
+  }, [confirmedPreviewHash, hasHostSweeper, onHostSweeperPrune, scan, sweeperTelemetry]);
 
   const handleUpdateQuietHours = useCallback(
     (patch: Partial<QuietHoursConfig>) => {

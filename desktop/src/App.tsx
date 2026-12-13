@@ -39,7 +39,7 @@ import {
 } from "./daemonApi";
 import { DEMO_PROVIDERS, DEMO_PROVIDERS_PACING, demoSnapshot } from "./demo";
 import {
-  AUTH_LABEL, BURN_LABEL, BURN_POLICIES, HEALTH_LABEL, LICENSE_LABEL, PACE_LABEL,
+  AUTH_LABEL, BURN_LABEL, HEALTH_LABEL, LICENSE_LABEL, PACE_LABEL,
   UNAVAILABLE, UNKNOWN, age, barWidth, countdown, errorCode, errorText, millions, paceOf, pct, reasonText,
 } from "./format";
 import { ModeSwitcher } from "./ModeSwitcher";
@@ -1919,7 +1919,6 @@ export function Providers({
   busy?: boolean;
   onRefresh?: () => void;
 }) {
-  const [draft, setDraft] = useState<Record<string, BurnPolicy>>({});
   const data = loaded?.data ?? null;
   const offline = loaded?.offline ?? null;
   const error = loaded?.error ?? null;
@@ -1945,7 +1944,6 @@ export function Providers({
         <div className="table">
           <div className="tr th"><span>Provider</span><span>Auth</span><span>Meter</span><span>Burn policy</span></div>
           {data.providers.map((p) => {
-            const value = draft[p.id] ?? p.burn_policy;
             return (
               <div className="tr" key={p.id}>
                 <span className="strong">{p.name}</span>
@@ -1955,11 +1953,7 @@ export function Providers({
                 </span>
                 <span>{p.metered ? "Live meter" : "—"}</span>
                 <span>
-                  <select value={value} aria-label={`Burn policy for ${p.name}`}
-                          onChange={(e) => setDraft({ ...draft, [p.id]: e.target.value as BurnPolicy })}>
-                    {BURN_POLICIES.map((b) => <option key={b} value={b}>{BURN_LABEL[b]}</option>)}
-                  </select>
-                  {value !== p.burn_policy && <span className="muted small"> Preview only; not saved</span>}
+                  {BURN_LABEL[p.burn_policy]} (read-only)
                 </span>
               </div>
             );

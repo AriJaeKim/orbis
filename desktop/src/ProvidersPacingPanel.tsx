@@ -63,7 +63,7 @@ export function ProvidersPacing(props: ProvidersPacingProps) {
         </div>
       )}
       {data && rows.length > 0 && !data.overrides_persisted && (
-        <p className="muted small">Session preview only: pacing overrides are not yet applied to dispatch and config.json is not changed.</p>
+        <p className="muted small">Configured pacing is read-only. This host cannot persist changes.</p>
       )}
       {registry?.ok && rows.length > 0 && (
         <div className="grid">
@@ -78,7 +78,7 @@ export function ProvidersPacing(props: ProvidersPacingProps) {
                 meter={usageFor(row.meter_source, meters)}
                 disabled={busy || pendingId !== null}
                 pending={pendingId === row.provider_id}
-                onSetMode={onSetMode}
+                onSetMode={data?.overrides_persisted ? onSetMode : undefined}
               />
             );
           })}
@@ -107,7 +107,7 @@ function ProviderCard(props: {
         <div className="chips">
           <span className={`chip auth-${p.auth_mode}`}>{REGISTRY_AUTH_LABEL[p.auth_mode]}</span>
           {!p.enabled && <span className="chip">Disabled</span>}
-          <span className={`chip pacing-${row.mode}`}>{PACING_LABEL[row.mode]}</span>
+          <span className={`chip pacing-${row.configured_mode}`}>{PACING_LABEL[row.configured_mode]}</span>
         </div>
       </div>
       <dl className="facts">
@@ -125,8 +125,8 @@ function ProviderCard(props: {
               key={m}
               type="button"
               role="radio"
-              aria-checked={row.mode === m}
-              className={`seg-btn${row.mode === m ? " active" : ""}`}
+              aria-checked={row.configured_mode === m}
+              className={`seg-btn${row.configured_mode === m ? " active" : ""}`}
               title={PACING_HINT[m]}
               disabled={disabled || !onSetMode}
               onClick={() => onSetMode?.(p.id, m)}
@@ -136,7 +136,7 @@ function ProviderCard(props: {
           ))}
         </div>
         <p className="muted small">
-          {pending ? "Applying…" : PACING_HINT[row.mode]}
+          {pending ? "Applying…" : PACING_HINT[row.configured_mode]}
           {row.session_override && ` Session preview override (not yet applied to dispatch); config.json says ${PACING_LABEL[row.configured_mode]}.`}
         </p>
       </div>

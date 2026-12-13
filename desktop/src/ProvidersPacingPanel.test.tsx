@@ -37,7 +37,7 @@ describe("ProvidersPacing panel", () => {
     expect(html).toContain("$MINIMAX_API_KEY · not set");
     expect(html).toContain("Subscription sign-in (no key)");
     expect(html).toContain("Unmetered (local compute)");
-    expect(html).toContain("config.json is not changed");
+    expect(html).toContain("Configured pacing is read-only");
     expect(html).toContain("$150 monthly cap · spend not tracked");
   });
 

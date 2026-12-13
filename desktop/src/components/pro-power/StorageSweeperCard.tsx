@@ -31,17 +31,18 @@ export function StorageSweeperCard({
   onSafePrune,
 }: StorageSweeperCardProps) {
   const safeCount = dryRunPreview ? dryRunPreview.safeToPruneItems.length : 0;
-  const canConfirm = dryRunPreview !== null && !prunePending && (
-    hasHostSweeper
-      ? isValidHostSweeperPreview(dryRunPreview, telemetry.candidates)
-      : dryRunPreview.executionMode === "simulated_preview"
-  );
+  const canConfirm = dryRunPreview !== null && !prunePending && isValidHostSweeperPreview(dryRunPreview, telemetry.candidates);
   const confirmationValid =
     canConfirm && isPruneConfirmationValid(dryRunPreview, confirmedPreviewHash);
   const pruneError = error ?? (lastPruneOutcome && lastPruneOutcome.junctionGuardPassed !== true
     ? "Safe Prune unverified: junction guard failed."
     : null);
-
+  if (!hasHostSweeper) return (
+    <article className="card pp-card" data-testid="storage-sweeper-card">
+      <h2>Worktree &amp; Cache Sweeper</h2>
+      <p role="status">Storage sweeper unavailable. Host scan and prune callbacks required.</p>
+    </article>
+  );
   return (
     <article className="card pp-card" data-testid="storage-sweeper-card" aria-labelledby="pp-sweeper-heading">
       <div className="pp-card-head">
@@ -56,7 +57,7 @@ export function StorageSweeperCard({
             className={`badge ${hasHostSweeper ? "pp-badge-info" : "pp-badge-warn"}`}
             data-testid="sweeper-mode-badge"
           >
-            {hasHostSweeper ? "Host Sweeper Connected" : "Simulated Preview"}
+            Host Sweeper Connected
           </span>
           <span className="badge pp-badge-safe" data-testid="sweeper-safety-badge">
             Junction &amp; Active-Worktree Safe
@@ -71,7 +72,7 @@ export function StorageSweeperCard({
             {formatGb(telemetry.diskFreeGb)}
           </span>
           <span className="pp-metric-hint">
-            {hasHostSweeper ? "Live host volume" : "Simulated Preview volume"}
+            Host volume
           </span>
         </div>
         <div className="pp-metric" role="listitem">
@@ -107,7 +108,7 @@ export function StorageSweeperCard({
           disabled={!confirmationValid}
           onClick={onSafePrune}
         >
-          {hasHostSweeper ? "Safe Prune" : "Safe Prune (Simulated Preview)"}
+          Safe Prune
           {dryRunPreview && safeCount > 0 ? ` (${safeCount})` : ""}
         </button>
         <span className="chip pp-chip-guard">
@@ -121,12 +122,12 @@ export function StorageSweeperCard({
         </p>
       )}
 
-      {dryRunPreview && (
+      {dryRunPreview?.executionMode === "host" && (
         <div className="pp-preview" data-testid="sweeper-dry-run-preview" role="region" aria-label="Dry-run scan preview">
           <div className="pp-preview-head">
             <span className="strong">
               Dry-Run Preview{" "}
-              {dryRunPreview.executionMode === "simulated_preview" ? "(Simulated Preview)" : "(Host Scan)"}
+              (Host Scan)
             </span>
             <span className="muted small">
               Preview ID <code data-testid="sweeper-preview-id">{dryRunPreview.previewId}</code> · Hash{" "}
@@ -203,7 +204,6 @@ export function StorageSweeperCard({
                 I confirm pruning {dryRunPreview.safeToPruneItems.length} previewed item
                 {dryRunPreview.safeToPruneItems.length === 1 ? "" : "s"} bound to{" "}
                 <code>{dryRunPreview.previewId}</code> ({dryRunPreview.previewHash})
-                {dryRunPreview.executionMode === "simulated_preview" ? " — Simulated Preview only" : ""}
               </span>
             </label>
           )}
@@ -216,28 +216,16 @@ export function StorageSweeperCard({
         </div>
       )}
 
-      {lastPruneOutcome && !pruneError && (
+      {lastPruneOutcome?.executionMode === "host" && !pruneError && (
         <div
           className={`pp-status-banner ${lastPruneOutcome.executionMode === "host" ? "pp-status-ok" : "pp-status-info"}`}
           role="status"
           data-testid="sweeper-prune-outcome"
         >
-          {lastPruneOutcome.executionMode === "host" ? (
-            <>
               Safe Prune complete ({lastPruneOutcome.previewId}): removed {lastPruneOutcome.prunedCount} item
               {lastPruneOutcome.prunedCount === 1 ? "" : "s"} ({formatGb(lastPruneOutcome.reclaimedGb)} reclaimed).{" "}
               {formatCount(lastPruneOutcome.protectedPreservedCount)} protected item
               {lastPruneOutcome.protectedPreservedCount === 1 ? "" : "s"} preserved (junction guard passed).
-            </>
-          ) : (
-            <>
-              Simulated Preview — Safe Prune simulated ({lastPruneOutcome.previewId} / {lastPruneOutcome.previewHash}):
-              no host files modified; would remove {lastPruneOutcome.prunedCount} item
-              {lastPruneOutcome.prunedCount === 1 ? "" : "s"} ({formatGb(lastPruneOutcome.reclaimedGb)} estimated).{" "}
-              {formatCount(lastPruneOutcome.protectedPreservedCount)} protected item
-              {lastPruneOutcome.protectedPreservedCount === 1 ? "" : "s"} preserved (junction guard passed).
-            </>
-          )}
         </div>
       )}
     </article>

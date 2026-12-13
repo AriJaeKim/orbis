@@ -77,7 +77,7 @@ function makeValidHostReceipt(
 const noop = () => undefined;
 
 describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
-  it("disables Safe Prune before a Dry-Run Scan preview completes and labels unwired sweeper as Simulated Preview", () => {
+  it("hides storage telemetry and actions without host callbacks", () => {
     const html = renderToStaticMarkup(
       <StorageSweeperCard
         telemetry={DEMO_SWEEPER_TELEMETRY}
@@ -90,19 +90,13 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
       />,
     );
     expect(html).toContain("Worktree &amp; Cache Sweeper");
-    expect(html).toContain("84.6 GB");
-    expect(html).toContain("3");
-    expect(html).toContain("11.4 GB");
-    expect(html).toContain("Simulated Preview");
-    expect(html).toContain("Junction &amp; Active-Worktree Safe");
-    expect(html).toContain("Dry-Run Scan");
-    expect(html).toMatch(/data-testid="sweeper-safe-prune-btn"[^>]*disabled=""/);
-    expect(html).toContain("Run Dry-Run Scan and confirm the resulting preview ID/hash before pruning.");
+    expect(html).toContain("unavailable");
+    expect(html).not.toContain("84.6 GB");
+    expect(html).not.toContain("Safe Prune");
   });
 
   it("keeps Safe Prune disabled after scan until explicit confirmation matches the exact preview ID/hash", () => {
-    const preview = buildSweeperDryRun(DEMO_SWEEPER_TELEMETRY.candidates, FIXED_NOW_ISO);
-    expect(preview.executionMode).toBe("simulated_preview");
+    const preview = buildSweeperDryRun(DEMO_SWEEPER_TELEMETRY.candidates, FIXED_NOW_ISO, "host");
     expect(preview.previewId).toMatch(/^sweep-[0-9a-f]{8}$/);
     expect(preview.previewHash).toMatch(/^[0-9a-f]{16}$/);
     expect(preview.safeToPruneItems.map((i) => i.id)).toEqual([
@@ -125,7 +119,7 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
     const unconfirmedHtml = renderToStaticMarkup(
       <StorageSweeperCard
         telemetry={DEMO_SWEEPER_TELEMETRY}
-        dryRunPreview={preview}
+        hasHostSweeper dryRunPreview={preview}
         confirmedPreviewHash={null}
         lastPruneOutcome={null}
         onDryRunScan={noop}
@@ -133,7 +127,7 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
         onSafePrune={noop}
       />,
     );
-    expect(unconfirmedHtml).toContain("Dry-Run Preview (Simulated Preview)");
+    expect(unconfirmedHtml).toContain("Dry-Run Preview (Host Scan)");
     expect(unconfirmedHtml).toContain(preview.previewId);
     expect(unconfirmedHtml).toContain(preview.previewHash);
     expect(unconfirmedHtml).toContain("Safe to Prune (3)");
@@ -149,7 +143,7 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
     const staleConfirmedHtml = renderToStaticMarkup(
       <StorageSweeperCard
         telemetry={DEMO_SWEEPER_TELEMETRY}
-        dryRunPreview={preview}
+        hasHostSweeper dryRunPreview={preview}
         confirmedPreviewHash="deadbeefdeadbeef"
         lastPruneOutcome={null}
         onDryRunScan={noop}
@@ -164,7 +158,7 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
     const confirmedHtml = renderToStaticMarkup(
       <StorageSweeperCard
         telemetry={DEMO_SWEEPER_TELEMETRY}
-        dryRunPreview={preview}
+        hasHostSweeper dryRunPreview={preview}
         confirmedPreviewHash={preview.previewHash}
         lastPruneOutcome={null}
         onDryRunScan={noop}
@@ -173,7 +167,7 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
       />,
     );
     expect(confirmedHtml).not.toMatch(/data-testid="sweeper-safe-prune-btn"[^>]*disabled=""/);
-    expect(confirmedHtml).toContain("Safe Prune (Simulated Preview) (3)");
+    expect(confirmedHtml).toContain("Safe Prune (3)");
   });
 
   it("never marks junctions or active worktrees safe even if protected flag is false", () => {
@@ -251,10 +245,8 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
         onSafePrune={noop}
       />,
     );
-    expect(simHtml).toContain("Simulated Preview — Safe Prune simulated");
-    expect(simHtml).toContain("no host files modified");
-    expect(simHtml).toContain("3 protected items preserved");
-    expect(simHtml).toMatch(/data-testid="sweeper-safe-prune-btn"[^>]*disabled=""/);
+    expect(simHtml).toContain("unavailable");
+    expect(simHtml).not.toContain("reclaimed");
 
     const hostHtml = renderToStaticMarkup(
       <StorageSweeperCard
@@ -282,7 +274,7 @@ describe("Slice 7: StorageSweeperCard & sweeper safety", () => {
       asOfIso: null,
     };
     const html = renderToStaticMarkup(
-      <StorageSweeperCard
+      <StorageSweeperCard hasHostSweeper
         telemetry={unknownTelemetry}
         dryRunPreview={null}
         confirmedPreviewHash={null}

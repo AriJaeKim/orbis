@@ -156,7 +156,7 @@ const VALID_MANIFEST_SHA256 = "f0e1d2c3b4a5968778695a4b3c2d1e0f10213243546576879
 
 function renderPanel(props: ProPowerPanelProps): ProPowerPanelViewProps {
   hookHarness.beginRender();
-  const el = ProPowerPanel(props) as ReactElement<ProPowerPanelViewProps>;
+  const el = ProPowerPanel({ initialSweeperTelemetry: DEMO_SWEEPER_TELEMETRY, ...props }) as ReactElement<ProPowerPanelViewProps>;
   hookHarness.flushEffects();
   return el.props;
 }
@@ -204,7 +204,7 @@ describe("Slice 7: ProPowerPanel stateful lifecycle (preview-gated prune, rollba
     hookHarness.reset();
   });
 
-  it("blocks prune before scan and without matching preview hash, then runs Simulated Preview prune once confirmed", () => {
+  it("leaves storage unchanged without a host", () => {
     const props: ProPowerPanelProps = { nowMs: FIXED_NOW_MS, storage: null };
 
     // Before scan: prune does nothing
@@ -215,31 +215,12 @@ describe("Slice 7: ProPowerPanel stateful lifecycle (preview-gated prune, rollba
     expect(view.lastPruneOutcome).toBeNull();
     expect(view.sweeperTelemetry.candidates).toHaveLength(DEMO_SWEEPER_TELEMETRY.candidates.length);
 
-    // Run scan -> preview generated, still unconfirmed
     view.onDryRunScan();
     view = renderPanel(props);
-    expect(view.dryRunPreview).not.toBeNull();
-    expect(view.dryRunPreview?.executionMode).toBe("simulated_preview");
-    expect(view.confirmedPreviewHash).toBeNull();
-
-    // Wrong hash confirmation -> prune still blocked
-    view.onConfirmPreview?.("wrong-hash");
-    view = renderPanel(props);
-    view.onSafePrune();
-    view = renderPanel(props);
-    expect(view.lastPruneOutcome).toBeNull();
-
-    // Matching preview hash confirmation -> simulated prune succeeds and resets preview/confirmation
-    const previewHash = view.dryRunPreview!.previewHash;
-    view.onConfirmPreview?.(previewHash);
-    view = renderPanel(props);
-    view.onSafePrune();
-    view = renderPanel(props);
-    expect(view.lastPruneOutcome?.executionMode).toBe("simulated_preview");
-    expect(view.lastPruneOutcome?.previewHash).toBe(previewHash);
-    expect(view.lastPruneOutcome?.prunedCount).toBe(3);
-    expect(view.confirmedPreviewHash).toBeNull();
     expect(view.dryRunPreview).toBeNull();
+    expect(view.sweeperError).toContain("unavailable");
+    expect(view.lastPruneOutcome).toBeNull();
+    expect(view.sweeperTelemetry).toEqual(DEMO_SWEEPER_TELEMETRY);
   });
 
   it("keeps Air-Gap in draft_pending until host dispatcher callback confirms enforcement", async () => {
@@ -423,8 +404,7 @@ describe("Slice 7: ProPowerPanel stateful lifecycle (preview-gated prune, rollba
     view = renderPanel(mismatchedProps);
     view.onDryRunScan();
     view = renderPanel(mismatchedProps);
-    expect(view.dryRunPreview?.executionMode).toBe("simulated_preview");
-    view.onConfirmPreview?.(view.dryRunPreview!.previewHash);
+    expect(view.dryRunPreview).toBeNull();
     view = renderPanel(mismatchedProps);
     view.onSafePrune();
     await flushMicrotasks();

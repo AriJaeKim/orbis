@@ -90,7 +90,7 @@ export interface HostRoleChangeResult {
 export interface TeamMutationOutcome {
   state: TeamCloudState;
   effective: boolean;
-  mode: "host_authenticated" | "demo_draft_preview";
+  mode: "host_authenticated" | "unavailable";
   status: string | null;
   error: string | null;
 }
@@ -292,25 +292,14 @@ export function applyRoleChangeOutcome(
     return {
       state,
       effective: false,
-      mode: hostResult !== undefined ? "host_authenticated" : "demo_draft_preview",
+      mode: hostResult !== undefined ? "host_authenticated" : "unavailable",
       status: null,
       error: "Select a valid teammate and approval role.",
     };
   }
 
   if (hostResult === undefined) {
-    const roster = state.roster.map((member) =>
-      member.id === teammateId
-        ? { ...member, role, syncStatus: "demo_draft_preview" as const }
-        : member,
-    );
-    return {
-      state: { ...state, roster },
-      effective: false,
-      mode: "demo_draft_preview",
-      status: `Demo / Draft Preview: approval role for ${target.name} set to ${role} locally only — not applied without an authenticated host callback.`,
-      error: null,
-    };
+    return { state, effective: false, mode: "unavailable", status: null, error: "Authenticated host unavailable." };
   }
 
   if (hostResult && hostResult.ok && isValidHostAuthReceipt(hostResult.receipt)) {
@@ -344,7 +333,7 @@ export function applyInviteOutcome(
   hostResult?: HostInviteResult | null,
   idFactory: () => string = () => `tm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
 ): TeamMutationOutcome {
-  const mode = hostResult !== undefined ? "host_authenticated" : "demo_draft_preview";
+  const mode = hostResult !== undefined ? "host_authenticated" : "unavailable";
   const validation = validateInviteDraft(draft, state.roster);
   if (!validation.ok) {
     return { state, effective: false, mode, status: null, error: validation.error };
@@ -354,22 +343,7 @@ export function applyInviteOutcome(
   const normalizedHandle = draft.handle.trim().toLowerCase();
 
   if (hostResult === undefined) {
-    const draftRecord: TeammateRecord = {
-      id: idFactory(),
-      name: trimmedName,
-      handle: normalizedHandle,
-      role: draft.role,
-      presence: "unknown",
-      lastSeenLabel: "Demo / Draft Preview (not sent)",
-      syncStatus: "demo_draft_preview",
-    };
-    return {
-      state: { ...state, roster: [...state.roster, draftRecord] },
-      effective: false,
-      mode: "demo_draft_preview",
-      status: `Demo / Draft Preview: ${trimmedName} (${draft.role}) saved in local draft only — invitation not sent without an authenticated host callback.`,
-      error: null,
-    };
+    return { state, effective: false, mode: "unavailable", status: null, error: "Authenticated host unavailable." };
   }
 
   if (hostResult && hostResult.ok && isValidHostAuthReceipt(hostResult.receipt)) {

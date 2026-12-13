@@ -117,7 +117,7 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
     expect(cloudHtml).toContain("Guided Tailscale Team");
     expect(cloudHtml).toContain("Role-Based Approval Policies");
     expect(cloudHtml).toContain("Pooled Provider Quotas");
-    expect(cloudHtml).toContain("Demo / Draft Preview");
+    expect(cloudHtml).toContain("Host unavailable");
     expect(cloudHtml).not.toContain("tailscale serve --https=8444");
 
     const switched = setTeamCollabMode(initial, "tailscale_team");
@@ -136,10 +136,9 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
     expect(tailscaleHtml).toContain("tailscale funnel status");
   });
 
-  it("gates invites and approval-role changes behind an authenticated host callback and labels unwired edits as Demo / Draft Preview", () => {
+  it("requires authenticated receipts for invites and approval roles", () => {
     const initial = defaultTeamCloudState();
 
-    // Without host callback: invite is Demo / Draft Preview only, never reported as "Invited"
     const draftInvite = applyInviteOutcome(
       initial,
       { name: "Alex Rivera", handle: "alex@fleet-watch.team", role: "Viewer" },
@@ -147,19 +146,12 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
       () => "tm-alex-draft",
     );
     expect(draftInvite.effective).toBe(false);
-    expect(draftInvite.mode).toBe("demo_draft_preview");
-    expect(draftInvite.status).toContain("Demo / Draft Preview");
-    expect(draftInvite.status).not.toContain("Invited Alex");
-    expect(draftInvite.state.roster.find((m) => m.id === "tm-alex-draft")?.syncStatus).toBe(
-      "demo_draft_preview",
-    );
-
-    // Without host callback: role edit is Demo / Draft Preview only, never reported as applied
+    expect(draftInvite.state).toBe(initial);
+    expect(draftInvite.error).toContain("unavailable");
     const draftRole = applyRoleChangeOutcome(initial, "tm-ops", "Reviewer");
     expect(draftRole.effective).toBe(false);
-    expect(draftRole.mode).toBe("demo_draft_preview");
-    expect(draftRole.status).toContain("Demo / Draft Preview");
-    expect(draftRole.status).toContain("not applied");
+    expect(draftRole.state).toBe(initial);
+    expect(draftRole.error).toContain("unavailable");
 
     // Unauthenticated or missing host receipt: rejected, roster unchanged
     expect(isValidHostAuthReceipt({ ...VALID_AUTH_RECEIPT, authenticated: false })).toBe(false);
@@ -203,7 +195,7 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
     expect(authRole.status).toContain("Applied: Alex Rivera approval role updated to Maintainer");
     expect(authRole.state.roster.find((m) => m.id === "tm-alex-host")?.role).toBe("Maintainer");
 
-    // View explicitly shows Demo / Draft Preview when unwired, labels callback availability
+    // View explicitly shows Host unavailable when unwired, labels callback availability
     // separately from Host Authenticated, and shows Host Authenticated only with a valid receipt.
     const previewHtml = renderTeamView(draftInvite.state, {
       hasHostInviteCallback: false,
@@ -211,8 +203,8 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
       inviteStatus: draftInvite.status,
       roleStatus: draftRole.status,
     });
-    expect(previewHtml).toContain("Demo / Draft Preview");
-    expect(previewHtml).toContain("Add Draft Invite (Demo / Draft Preview)");
+    expect(previewHtml).toContain("Host unavailable");
+    expect(previewHtml).toContain("disabled");
     expect(previewHtml).not.toContain("Host Authenticated");
 
     const callbackOnlyHtml = renderTeamView(authRole.state, {
@@ -240,7 +232,7 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
     expect(authHtml).toContain("Send Team Invite");
   });
 
-  it("loads legacy local roster/invite rows as Demo / Draft Preview until reconciled with the host", () => {
+  it("loads legacy local roster/invite rows as Host unavailable until reconciled with the host", () => {
     const storage = new MemoryStorage();
     // Simulate legacy localStorage payload with no syncStatus field and a spoofed host_effective row
     storage.setItem(

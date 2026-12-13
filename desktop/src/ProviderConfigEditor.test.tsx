@@ -43,7 +43,7 @@ describe("ProviderConfigEditor", () => {
 
   it("shows a valid entry's redacted preview with a copy button and polite status", () => {
     const html = view({ drafts: [valid], rejected: [] }, { onCopy: () => undefined, copy: "copied" });
-    expect(html).toContain("config.json preview");
+    expect(html).toContain("config.json preview (draft only, not applied)");
     expect(html).toContain("&quot;api_key_env&quot;: &quot;OPENROUTER_API_KEY&quot;");
     expect(html).toContain("&quot;auth_mode&quot;: &quot;api_key&quot;");
     expect(html).toContain("Copy snippet");

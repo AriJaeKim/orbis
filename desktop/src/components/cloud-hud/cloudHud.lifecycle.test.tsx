@@ -118,30 +118,24 @@ describe("Slice 8: TeamCloudCollaborationPanel lifecycle (live pooledQuotas sync
     expect(view.state.pooledQuotas.every((q) => !q.verified && q.usedPct === null)).toBe(true);
   });
 
-  it("labels unwired invites and role edits as Demo / Draft Preview instead of Invited / Applied", () => {
+  it("leaves the roster unchanged without host callbacks", () => {
     const props: TeamCloudCollaborationPanelProps = { storage: null };
 
     let view = renderTeamPanel(props);
     expect(view.hasHostInviteCallback).toBe(false);
     expect(view.hasHostRoleCallback).toBe(false);
-
+    const roster = view.state.roster;
     // Role edit without host callback
     view.onRoleChange("tm-ops", "Reviewer");
     view = renderTeamPanel(props);
-    expect(view.roleStatus).toContain("Demo / Draft Preview");
-    expect(view.roleStatus).toContain("not applied");
-    expect(view.state.roster.find((m) => m.id === "tm-ops")?.syncStatus).toBe("demo_draft_preview");
+    expect(view.state.roster).toEqual(roster);
 
     // Invite submit without host callback
     view.onInviteDraftChange({ name: "Jordan Lee", handle: "jordan@fleet-watch.team", role: "Viewer" });
     view = renderTeamPanel(props);
     view.onInviteSubmit(fakeSubmitEvent);
     view = renderTeamPanel(props);
-    expect(view.inviteStatus).toContain("Demo / Draft Preview");
-    expect(view.inviteStatus).not.toContain("Invited Jordan");
-    expect(view.state.roster.find((m) => m.handle === "jordan@fleet-watch.team")?.syncStatus).toBe(
-      "demo_draft_preview",
-    );
+    expect(view.state.roster).toEqual(roster);
   });
 
   it("applies invites and role changes only after an authenticated host callback confirms them", async () => {

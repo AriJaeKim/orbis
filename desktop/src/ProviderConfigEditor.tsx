@@ -93,7 +93,7 @@ export function ProviderConfigEditorView({ state, dispatch, validation, copy = "
       ))}
       {drafts.length > 0 && (
         <div className="config-preview">
-          <h3 id={`${previewId}-label`}>config.json preview</h3>
+          <h3 id={`${previewId}-label`}>config.json preview (draft only, not applied)</h3>
           {validation.preview !== null ? (
             <>
               <pre id={previewId} aria-labelledby={`${previewId}-label`} tabIndex={0} className="preview-code">{validation.preview}</pre>
