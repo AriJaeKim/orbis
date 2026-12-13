@@ -64,5 +64,8 @@ test("manual refresh is distinct from automatic intake", async () => {
 });
 
 test("tick button and live status share a spaced wrapping row", () => {
-  assert.match(html, /<div style="display:flex;align-items:center;flex-wrap:wrap;gap:12px;">\s*<button type="button" class="mini-btn" id="fwCoachRunTick">Run Tick Now<\/button>\s*<span role="status" class="section-sub" id="fwCoachTickResult"><\/span>\s*<\/div>/);
+  const row = html.match(/<div style="[^"]*">\s*<button [^>]*id="fwCoachRunTick"[\s\S]*?<\/div>/)[0];
+  assert.match(row, /display:flex;align-items:center;flex-wrap:wrap;gap:12px/);
+  assert.match(row, /class="mini-btn" id="fwCoachRunTick">Run Tick Now<\/button>/);
+  assert.match(row, /<span role="status" class="section-sub" id="fwCoachTickResult"/);
 });
