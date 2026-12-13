@@ -106,11 +106,13 @@ def test_modules(blobs, roots):
 
 ENV_CALL = re.compile(
     RUST_TEXT.pattern + r"|\buse\s+(?:::)?(?:\w+\s*::\s*)+set_var\s*;"
-    r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))|(?P<boundary>[;)\]={},])"
+    r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))"
+    r"|(?P<macro>(?:macro_rules!\s*\w+|!)\s*[(\[{])|(?P<boundary>[;()[\]={},])"
     r"|(?:(?:\.|(?P<ufcs>(?:\bCommand\s*)?::))\s*(?:r#)?(?P<method>envs?)\b"
     r"|\b(?P<setter>set_var)\b)", re.S
 )
 PATH_OR_MACRO = re.compile(r"\s*(?:::(?!\s*<)|!)")
+ADJACENT_WORDS = re.compile(r"\b(?!as\b)\w+\s+(?!as\b)\w+")
 GENERIC = re.compile(r"\s*(?:::\s*)?<")
 OPEN = re.compile(r"\s*\(")
 ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[][(){},]", re.S)
@@ -196,17 +198,35 @@ def environment_digest(text):
     sites = []
     in_use = False
     use_depth = 0
+    macro_depth = 0
     # Scan receivers independently of construction: helpers also take &mut Command.
     for call in ENV_CALL.finditer(text):
+        boundary = call["boundary"]
+        if call["macro"]:
+            macro_depth += 1
+            in_use = False
+        elif macro_depth and boundary:
+            if boundary in CLOSE:
+                macro_depth += 1
+            elif boundary in CLOSE.values():
+                macro_depth -= 1
         if call["use"]:
-            in_use = True
+            # A macro's token tree need not obey Rust import syntax.
+            in_use = not macro_depth
+            use_start = call.end()
             use_depth = 0
             continue
-        if in_use and (boundary := call["boundary"]):
+        if in_use:
+            if ADJACENT_WORDS.search(text, use_start, call.end()):
+                in_use = False
+            use_start = call.start()
+        if in_use and boundary:
             if boundary == "{":
                 use_depth += 1
             elif use_depth and boundary == "}":
                 use_depth -= 1
+                if not use_depth:
+                    in_use = False
             elif boundary != "," or not use_depth:
                 in_use = False
             continue

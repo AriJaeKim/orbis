@@ -18,6 +18,32 @@ class Environment(unittest.TestCase):
                     "$result = iex 'code'", "$result=iex 'code'", reason="shell eval")
         graph({"build.ps1": "$result = Write-Output 'iex'"})
 
+    def test_eval_in_powershell_expressions_and_named_bash_redirects(self):
+        self.reject("build.sh", '{fd}>log eval "$code"', '{out_2}>> log eval "$code"', reason="shell eval")
+        self.reject("build.sh", "pwsh -Command '. iex $code'", reason="shell eval")
+        self.reject("build.ps1", "& 'iex'", "& 'Invoke-Expression' $code", reason="shell eval")
+        self.reject(".github/workflows/release.yml",
+                    "jobs:\n  ship:\n    steps:\n      - shell: pwsh\n        run: . iex $code", reason="shell eval")
+        for prefix in (". ", "$x += ", "$script:x = ", "${x} = ", "[string]$x = ", "$a, $b = "):
+            self.reject("build.ps1", prefix + "iEx $code",
+                        prefix + r"Microsoft.PowerShell.Utility\Invoke-Expression $code", reason="shell eval")
+        graph({"build.ps1": """Write-Output 'don''t use iex' "Invoke-Expression" myiex iexample
+$message = 'iex' # Invoke-Expression
+"iex"
+"""})
+
+    def test_batch_scope_spelling_and_control_flow(self):
+        for name in ("build.bat", "build.cmd"):
+            for suffix in (",", ";", "=", "<nul", ">nul", ""):
+                block = f"\nset^local{suffix}\nset key=MODE\nend^local{suffix}\nset %key%=x"
+                self.reject(name, "set key=NODE_PATH" + block)
+                graph({name: "set key=SAFE" + block})
+                self.reject(name, "set key=NODE_PATH" + block.replace("^", ""))
+            for prefix in ("for %%i in (1) do", "for/l %%i in (1,1,1) do", "if/i a==b",
+                           "if defined X (echo ok) else", "for/f %%i in ('echo ok') do"):
+                for scope in ("endlocal", "set^local"):
+                    self.reject(name, f"set key=SAFE\nsetlocal\nset key=MODE\n{prefix} {scope},\nset %key%=x")
+
     def test_redirected_and_conditional_batch_scopes(self):
         for name in ("build.cmd", "build.bat"):
             for enter, leave in (("setlocal>nul", "endlocal"), ("setlocal", "endlocal>nul"),
@@ -43,6 +69,23 @@ class Environment(unittest.TestCase):
                 graph({"app.py": expr + '.get("GITHUB_" + "WORKSPACE")'})
         graph({"app.py": 'data = {}\ndata.get("GITHUB_" + "ENV")'})
         graph({"app.py": 'env = os.environ.copy()\ndef other(env, key): return env.get(key)'})
+
+    def test_dynamic_keys_on_environment_copies(self):
+        for copied in ("os.environ.copy()", "dict(os.environ)", "{**os.environ}", "os.environ.copy() | {}",
+                       "{} | dict(os.environ)", "os.environ.copy() if flag else {}", "{} if flag else {**os.environ}"):
+            source = f"child = {copied}\nother = child\n"
+            for lookup in ("[key]", ".get(key)", ".setdefault(key, '')", ".pop(key)", ".__getitem__(key)"):
+                self.reject("app.py", source + "other" + lookup, f"({copied})" + lookup, reason="GITHUB_ENV write")
+            graph({"app.py": source + 'safe = {k: other[k] for k in ("MODE", "PATH")}\nother.pop("MODE")'})
+        graph({"app.py": "data = {}\ndata[key]\ndata.pop(key)\ndata.__getitem__(key)"})
+
+    def test_rust_use_cannot_hide_environment_setters(self):
+        for path in ("Cmd::env", "Command::envs"):
+            self.reject("build.rs", f"consume!(use x then {path});", f"m!(use {path});",
+                        f"m!(use x::{{y}} {path});", f"m!(use x {path});", f"m!{{use {path};}}",
+                        f"use x::{{y}} {path};", f"use x then {path};", f"m!([{{use {path}}}]);",
+                        f"macro_rules! m {{ () => {{ use {path}; }} }}")
+        graph({"build.rs": "use crate::{a::{b as c, d}, e::env as f, g::envs}; use std::env as process_env;"})
 
     def test_rust_use_inside_macro_ends_at_brace_or_comma(self):
         self.reject("build.rs", "consume!(stringify!{use x} then Cmd::env);",

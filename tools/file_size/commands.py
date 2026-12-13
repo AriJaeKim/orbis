@@ -217,7 +217,7 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
                 js.javascript(g, name, body, cwd)
             else:
                 from .reachability_shell import scan
-                scan(g, name, body, cwd, inline_command=strict)
+                scan(g, name, body, cwd, inline_command=strict, powershell=program in POWERSHELL)
             return
         if program == "node" and arg.partition("=")[0] in NODE_PRELOAD:
             index = node_preload(g, name, argv, index, cwd, strict=strict)

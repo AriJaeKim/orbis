@@ -24,6 +24,14 @@ def literal_keys(generator):
                     for item in generator.iter.elts))
 
 
+def literal_subscript(node, parents):
+    key, comp = node.slice, parents[node]
+    if isinstance(key, ast.Name) and isinstance(comp, ast.DictComp) and len(comp.generators) == 1:
+        generator = comp.generators[0]
+        return literal_keys(generator) and generator.target.id == key.id
+    return False
+
+
 def known_use(node, parents, pending, value, shadowed):
     """Allow only consumers whose effects on the inherited mapping we understand."""
     parent = parents.get(node)
@@ -43,14 +51,7 @@ def known_use(node, parents, pending, value, shadowed):
         if isinstance(parent.ctx, ast.Store):
             return True  # checked by follow()
         if isinstance(parent.ctx, ast.Load):
-            key = parent.slice
-            if isinstance(key, ast.Constant):
-                return isinstance(key.value, (str, bytes))
-            comp = parents[parent]
-            if isinstance(key, ast.Name) and isinstance(comp, ast.DictComp) and len(comp.generators) == 1:
-                generator = comp.generators[0]
-                return literal_keys(generator) and generator.target.id == key.id
-            return isinstance(value(key), (str, bytes))
+            return literal_subscript(parent, parents) or isinstance(value(parent.slice), (str, bytes))
     if isinstance(parent, ast.Compare) and parent.comparators[-1] is node:
         return isinstance(parent.ops[-1], (ast.In, ast.NotIn))
     if isinstance(parent, ast.Dict) and any(k is None and v is node for k, v in zip(parent.keys, parent.values)):
@@ -201,6 +202,10 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
                 return True
             if isinstance(item, ast.Name):
                 todo.extend(definitions.get(slot(item), ()))
+            elif isinstance(item, ast.BinOp) and isinstance(item.op, ast.BitOr):
+                todo.extend((item.left, item.right))
+            elif isinstance(item, ast.IfExp):
+                todo.extend((item.body, item.orelse))
             elif isinstance(item, ast.Dict):
                 todo.extend(v for k, v in zip(item.keys, item.values) if k is None)
             elif isinstance(item, ast.Call):
@@ -213,16 +218,20 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
     # Inspect lexical bindings before recording arguments passed to local helpers.
     for node in ast.walk(tree):
         if isinstance(node, ast.Subscript) and from_environment(node.value):
-            check_github_key(node.slice)
+            check_github_key(node.slice, require_known=isinstance(node.ctx, ast.Load)
+                             and not literal_subscript(node, parents))
+    defaults = []
     for call in calls:
         func = call.func
         targets = resolve(func)
-        lookup = isinstance(func, ast.Attribute) and func.attr in {"get", "setdefault"}
+        lookup = isinstance(func, ast.Attribute) and func.attr in {"get", "setdefault", "pop", "__getitem__"}
         if GETENV.intersection(targets) or SETDEFAULT.intersection(targets) or (
                 lookup and from_environment(func.value)):
             key = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "key"), None)
-            # Unresolved setdefault keys on inherited or child mappings are writes checked by follow().
-            check_github_key(key, require_known=not GETENV.isdisjoint(targets) or (lookup and func.attr == "get"))
+            if lookup and func.attr == "setdefault":
+                defaults.append(key)  # Diagnose inherited and child writes first in follow().
+            else:
+                check_github_key(key, require_known=True)
 
     def arguments(call):
         pending.extend(call.args)
@@ -337,6 +346,9 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             pending.extend(returns[local])
         elif not (isinstance(expr, ast.Constant) and expr.value is None):
             g.dynamic("environment preload")
+
+    for key in defaults:
+        check_github_key(key, require_known=True)
 
     # Only reject escapes of mappings that actually reach a child, including
     # aliases carried in a container supplied later through **kwargs.

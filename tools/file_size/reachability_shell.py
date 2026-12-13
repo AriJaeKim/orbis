@@ -4,7 +4,7 @@ import re
 import shlex
 from posixpath import dirname
 
-from .commands import COMMAND_PREFIXES, ENV_PRELOAD, GITHUB_ENV, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
+from .commands import COMMAND_PREFIXES, ENV_PRELOAD, GITHUB_ENV, INLINE_FLAGS, POWERSHELL, PYTHON_ENTRY, command, unwrap
 from .constants import require
 from .globs import path
 from .yaml_subset import loads
@@ -28,8 +28,9 @@ PS_SET = re.compile(r"(?i)\[(?:System\.)?Environment\]::SetEnvironmentVariable\s
 BATCH = (".cmd", ".bat")
 BATCH_SET = re.compile(r'(?i)\bset\s+"?(\w+)=([^"]*)"?$')
 BATCH_KEY = re.compile(r'(?i)\bset(?:\s+|(?=/))(?:/([pa])\s*)?"?([^"=]+)=')
-REDIRECTION = re.compile(r"(?:\d*|\*)(?:&>>?|>>?|<>|<{1,3})[&|]?")
-BATCH_SCOPE = re.compile(r"(?i)(?<!\S)@?(setlocal|endlocal)(?=\s|[<>]|$)")
+REDIRECTION = re.compile(r"(?:\d*|\*|\{\w+\})(?:&>>?|>>?|<>|<{1,3})[&|]?")
+BATCH_SCOPE = re.compile(r"(?i)(?<!\S)@?(setlocal|endlocal)(?=[\s,;=<>]|$)")
+BATCH_CONDITION = re.compile(r"(?i)(?:(?:if|for)(?=[/\s])|(?:do|else)(?=\s))")
 PS_ASSIGNMENT = re.compile(r"^\$\w+\s*=\s*")
 EVAL = re.compile(rf"(?:eval|invoke-expression|iex)(?=$|{REDIRECTION.pattern})", re.I)
 WINDOWS_ENV = re.compile(
@@ -38,7 +39,9 @@ WINDOWS_ENV = re.compile(
     r"""([^\s"']*))""", re.I,
 )
 # Skip quoted examples, but let a real command consume its quoted path operand.
-PS_WINDOWS_ENV = re.compile(r"""'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|""" + WINDOWS_ENV.pattern, re.I)
+PS_LITERAL = re.compile(r"'(?:''|[^'])*'|" r'"(?:\\.|[^"\\])*"')
+PS_WINDOWS_ENV = re.compile(PS_LITERAL.pattern + "|" + WINDOWS_ENV.pattern, re.I)
+PS_EVAL = re.compile(r"\b(?:invoke-expression|iex)\b", re.I)
 PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
 ENV_CONTEXT = r"""\$\{\{\s*github(?:\.env|\[\s*(?:'env'|"env")\s*\])\s*\}\}"""
 ENV_REFERENCE = re.compile(GITHUB_ENV.pattern + "|" + ENV_CONTEXT, re.I)
@@ -125,13 +128,13 @@ def persistent_environment(g, text):
 def workflow(g, name, text):
     document = loads(text)
 
-    def directory(obj, fallback):
-        return obj.get("defaults", {}).get("run", {}).get("working-directory", fallback)
+    def defaults(obj):
+        return obj.get("defaults", {}).get("run", {})
 
     workflow_env(g, document)
     for job in document["jobs"].values():
         workflow_env(g, job)
-        default = directory(job, directory(document, "."))
+        run = {**defaults(document), **defaults(job)}
         for step in job.get("steps", []):
             workflow_env(g, step)
             inputs = step.get("with")
@@ -143,8 +146,9 @@ def workflow(g, name, text):
                     g.dynamic("environment preload")
             # Only shipping workflows contribute production script roots.
             if "run" in step and name in {".github/workflows/release.yml", ".github/workflows/preview-builds.yml"}:
-                cwd = step.get("working-directory", default)
-                scan(g, name, step["run"], WORKSPACE.sub(".", cwd))
+                cwd = step.get("working-directory", run.get("working-directory", "."))
+                shell = step.get("shell", run.get("shell", "")).lower().partition(" ")[0]
+                scan(g, name, step["run"], WORKSPACE.sub(".", cwd), powershell=shell in POWERSHELL)
             elif "run" in step:
                 persistent_environment(g, step["run"])
 
@@ -224,6 +228,8 @@ def pieces(text, powershell=False, *, batch=False):
             double = char in "&|" and text.startswith(char, i)
             pipe = char == "|" and not double
             finish_stage(pipe)
+            if powershell and char == "&" and not double:
+                buf.append("& ")  # A following quoted string names a command, not a literal expression.
             if batch and double:
                 pending.append(None)  # The next command may never execute.
             piped = pipe
@@ -266,7 +272,10 @@ def pieces(text, powershell=False, *, batch=False):
     yield from pending
 
 
-def scan(g, name, text, cwd, *, inline_command=False):
+def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
+    batch = powershell is None and name.endswith(BATCH)
+    if powershell is None:
+        powershell = name.endswith(".ps1")
     bodies = {}
     variables = {}
     local_scopes = []
@@ -281,7 +290,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         return key
 
     def expands(body):
-        if name.endswith(".ps1"):
+        if powershell:
             return re.search(r"[$`]", body)
         # Strip escaped pairs first so an even number of slashes still expands.
         return re.search(r"[$`]", re.sub(r"\\.", "", body, flags=re.S))
@@ -297,7 +306,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if body is None:
             # Leave substitutions visible to pieces(), even for flags such
             # as echo -e that do not introduce interpreter code.
-            if expands(m[3]) or (name.endswith(BATCH) and "%" in m[3]):
+            if expands(m[3]) or (batch and "%" in m[3]):
                 if "$(" in m[3] or "`" in m[3]:
                     return m[1] + ' "' + m[3] + '"'
                 return m[1] + " $dynamic"
@@ -312,12 +321,12 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not key.isidentifier() or key.upper() in ENV_PRELOAD:
             g.dynamic("environment preload")
     text = WORKSPACE.sub("__ROOT__", text).replace("%~dp0", "__CALLER__/")
-    if name.endswith(BATCH):
+    if batch:
         text = text.replace("^\n", " ")
-    if name.endswith((*BATCH, ".ps1")):
+    if batch or powershell:
         text = text.replace("\\", "/")
     conditional = False
-    for piece in pieces(text, name.endswith(".ps1"), batch=name.endswith(BATCH)):
+    for piece in pieces(text, powershell, batch=batch):
         if piece == "\n":
             # cmd expands every %name% on a logical line before executing any SET.
             line_variables = variables.copy()
@@ -330,20 +339,21 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
         expanded = re.sub(r"%(\w+)%", lambda m: line_variables.get(m[1].lower(), m[0]), piece)
-        windows = PS_WINDOWS_ENV if name.endswith(".ps1") else WINDOWS_ENV
+        windows = PS_WINDOWS_ENV if powershell else WINDOWS_ENV
         if any(key is not None and (not key.isidentifier() or key.upper() in ENV_PRELOAD)
                for match in windows.finditer(expanded) for key in match.groups()):
             g.dynamic("environment preload")
             continue
         piece = expanded
-        if name.endswith(BATCH):
+        if batch:
             if not piece.strip():
                 continue
-            command_text = piece
+            # After path normalization, only unquoted carets produce shlex escapes.
+            command_text = re.sub(r"\\(.)", r"\1", piece)
             while redirect := REDIRECTION.match(command_text):
                 command_text = re.sub(r'^\s*(?:"[^"]*"|\S+)\s*', "", command_text[redirect.end():])
             scope = BATCH_SCOPE.match(command_text)
-            if not scope and re.match(r"(?i)(?:if|for)\s", command_text):
+            if not scope and BATCH_CONDITION.match(command_text):
                 scope = BATCH_SCOPE.search(command_text)
             if scope:
                 if guarded or stack or scope.start():
@@ -374,9 +384,12 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if piece == ")":
             cwd, directories = stack.pop()
             continue
-        powershell = name.endswith(".ps1")
         if powershell:
+            if PS_EVAL.search(PS_LITERAL.sub(" ", piece)):
+                g.dynamic("shell eval")
             piece = PS_ASSIGNMENT.sub("", piece)
+            if PS_LITERAL.fullmatch(piece):
+                continue
         try:
             args = shlex.split(piece, comments=True)
         except ValueError:
