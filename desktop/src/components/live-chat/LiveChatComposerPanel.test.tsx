@@ -1,3 +1,4 @@
+import { readCss } from "../../__tests__/readCss";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -16,10 +17,6 @@ import {
   type LiveChatState,
   type ToolCallCard,
 } from "./index";
-
-interface FsReadSync {
-  readFileSync: (path: URL, encoding: "utf8") => string;
-}
 
 function renderView(state: LiveChatState): string {
   return renderToStaticMarkup(
@@ -58,9 +55,7 @@ describe("Tools popover: Clarify and Save to Backlog", () => {
   });
 
   it("places the Tools popover above sibling controls (z-index, upward)", async () => {
-    const mod = "node:fs";
-    const fs = (await import(/* @vite-ignore */ mod)) as FsReadSync;
-    const css = fs.readFileSync(new URL("./live-chat.css", import.meta.url), "utf8");
+    const css = await readCss("components/live-chat/live-chat.css");
     expect(css).toMatch(/\.lc-tools-popover\s*\{[^}]*z-index:\s*30/);
     expect(css).toMatch(/\.lc-tools-popover\s*\{[^}]*bottom:\s*calc\(100% \+ 6px\)/);
   });
@@ -397,9 +392,7 @@ describe("LiveChatComposerPanel & liveChatState", () => {
   });
 
   it("enforces mobile-first stacked layout and forced-colors safety in live-chat.css", async () => {
-    const mod = "node:fs";
-    const fs = (await import(/* @vite-ignore */ mod)) as FsReadSync;
-    const css = fs.readFileSync(new URL("./live-chat.css", import.meta.url), "utf8");
+    const css = await readCss("components/live-chat/live-chat.css");
 
     expect(css).toContain("flex-direction: column;");
     expect(css).toContain("min-width: 0;");
