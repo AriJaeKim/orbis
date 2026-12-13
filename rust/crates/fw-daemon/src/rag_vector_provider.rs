@@ -514,6 +514,8 @@ impl CompactCollectionVectorProvider {
                 dbs.push(parent.join("docs.sqlite3"));
             }
         }
+        // Either sibling may be absent. Once configured, a failed open is an error.
+        dbs.retain(|db| db.try_exists().unwrap_or(true));
         Some(Self::new(root, embedder, dbs))
     }
 
@@ -529,56 +531,60 @@ impl CompactCollectionVectorProvider {
         digests: &[String],
         project: Option<&str>,
         deadline: Instant,
-    ) -> HashMap<String, ChunkPreview> {
+    ) -> Option<HashMap<String, ChunkPreview>> {
         let mut found = HashMap::new();
         let marks = vec!["?"; digests.len()].join(",");
-
+        let mut checked = false;
         for db in &self.chunk_dbs {
-            let Some(conn) = rag_sqlite::open_readonly_sqlite(db, deadline) else {
+            let conn = rag_sqlite::open_readonly_sqlite(db, deadline)?;
+            // A symbols-only index has no chunks table.
+            let mut schema = conn
+                .prepare("SELECT name FROM pragma_table_info('chunks')")
+                .ok()?;
+            let columns = schema
+                .query_map([], |row| row.get::<_, String>(0))
+                .ok()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .ok()?;
+            if columns.is_empty() {
                 continue;
-            };
-            let Some(scope) = ["repo", "root", "source"].into_iter().find(|name| {
-                conn.prepare(&format!("SELECT chunks.{name} FROM chunks LIMIT 0"))
-                    .is_ok()
-            }) else {
-                continue;
-            };
+            }
+            let scope = ["repo", "root", "source"].into_iter().find(|name| {
+                columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(name))
+            })?;
             let sql = format!(
                 "SELECT embed_digest, file, start_line, end_line, token_estimate, {scope}
                  FROM chunks WHERE embed_digest IN ({marks}) AND (?{param} IS NULL OR {scope} COLLATE BINARY = ?{param})",
                 param = digests.len() + 1
             );
-            // A database without a digest-bearing chunks table simply contributes nothing.
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                continue;
-            };
-            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(
-                digests.iter().map(|d| Some(d.as_str())).chain([project]),
-            )) else {
-                continue;
-            };
-            while let Ok(Some(row)) = rows.next() {
-                let (Ok(digest), Ok(file)) = (row.get::<_, String>(0), row.get::<_, String>(1))
-                else {
-                    continue;
-                };
-                let start: i64 = row.get(2).unwrap_or(1);
-                let end: i64 = row.get(3).unwrap_or(start);
+            let mut stmt = conn.prepare(&sql).ok()?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(
+                    digests.iter().map(|d| Some(d.as_str())).chain([project]),
+                ))
+                .ok()?;
+            while let Some(row) = rows.next().ok()? {
+                let digest = row.get::<_, String>(0).ok()?;
+                let file = row.get::<_, String>(1).ok()?;
+                let start = row.get::<_, Option<i64>>(2).ok()?.unwrap_or(1);
+                let end = row.get::<_, Option<i64>>(3).ok()?.unwrap_or(start);
                 let lines = end.saturating_sub(start).saturating_add(1).max(1);
                 let tokens_est = row
                     .get::<_, Option<i64>>(4)
-                    .ok()
-                    .flatten()
+                    .ok()?
                     .unwrap_or_else(|| lines.saturating_mul(FALLBACK_TOKENS_PER_LINE));
                 found.entry(digest).or_insert(ChunkPreview {
-                    source: row.get(5).unwrap_or_default(),
+                    source: row.get(5).ok()?,
                     file,
                     lines,
                     tokens_est,
                 });
             }
+            checked = true;
         }
-        found
+        checked.then_some(found)
     }
 }
 
@@ -626,11 +632,14 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             Err(ShardSearchError::Failed) => return VectorSearch::Fallback(Reason::SearchFailed),
         };
         let digests: Vec<String> = shard_hits.iter().map(|hit| hit.digest.clone()).collect();
-        let previews = if digests.is_empty() {
-            HashMap::new()
-        } else {
-            let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+        if digests.is_empty() {
+            return VectorSearch::Hits(Vec::new());
+        }
+        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+        let Some(previews) =
             self.previews(&digests, project.filter(|_| !self.cross_project), deadline)
+        else {
+            return VectorSearch::Fallback(Reason::SearchFailed);
         };
         let stale = shard_hits
             .iter()
@@ -657,11 +666,7 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
                 .then_with(|| a.path_or_id.cmp(&b.path_or_id))
         });
         hits.truncate(top_k);
-        if stale == 0 {
-            VectorSearch::Hits(hits)
-        } else {
-            VectorSearch::Partial { hits, stale }
-        }
+        VectorSearch::Verified { hits, stale }
     }
 }
 
@@ -1209,6 +1214,17 @@ mod tests {
         assert_eq!(hits[0].path_or_id, "docs/billing.md");
         assert_eq!(times.retrieval.embedding_fresh, Some(false));
         assert_eq!(times.retrieval.stale_excluded_count, 1);
+
+        // An unreadable preview query cannot establish that any digest is stale.
+        db.execute("ALTER TABLE chunks RENAME COLUMN file TO unavailable", [])
+            .unwrap();
+        let (_, failed) = run();
+        assert_eq!(
+            failed.vector_fallback_reason,
+            Some(VectorFallbackReason::SearchFailed)
+        );
+        assert_eq!(failed.retrieval.stale_excluded_count, 0);
+        assert_eq!(failed.retrieval.embedding_fresh, None);
     }
 
     #[test]

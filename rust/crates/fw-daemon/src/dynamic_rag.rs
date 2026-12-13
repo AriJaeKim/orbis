@@ -1517,9 +1517,10 @@ pub use receipt::{ProjectScope, RetrievalReceipt};
 /// Result of one vector-stage search.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VectorSearch {
-    /// The vector index was searched (the list may be empty).
+    /// Ranked hits without chunk digest verification.
     Hits(Vec<RagHitItem>),
-    Partial {
+    /// Completed digest lookup, including any unmatched candidates.
+    Verified {
         hits: Vec<RagHitItem>,
         stale: usize,
     },
@@ -1951,19 +1952,20 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     let top_k = max_hits.max(1);
                     let result =
                         run_vector_stage(provider, query, project, metadata_only, top_k, budget);
-                    if let VectorSearch::Partial { stale, .. } = &result {
+                    if let VectorSearch::Verified { hits, stale } = &result {
                         times.retrieval.stale_excluded_count = *stale;
-                        times.retrieval.embedding_fresh = Some(false);
-                        times.retrieval.indexed_present = true;
+                        if *stale > 0 || !hits.is_empty() {
+                            times.retrieval.embedding_fresh = Some(*stale == 0);
+                            times.retrieval.indexed_present = true;
+                        }
                     }
                     match result {
                         VectorSearch::Hits(vectors)
-                        | VectorSearch::Partial { hits: vectors, .. } => {
+                        | VectorSearch::Verified { hits: vectors, .. } => {
                             times.vector_ms = Some(elapsed_ms(vector_start));
                             times.vector_mode = Some(VectorMode::HybridRrf);
                             if !vectors.is_empty() {
                                 times.retrieval.indexed_present = true;
-                                times.retrieval.embedding_fresh.get_or_insert(true);
                                 let fusion_start = Instant::now();
                                 hits = fuse(hits, vectors);
                                 times.fusion_ms = Some(elapsed_ms(fusion_start));
@@ -2800,6 +2802,11 @@ mod tests {
         assert_eq!(hits[0].score, 2.0 / 62.0);
         assert!(
             times.lexical_ms.is_some() && times.vector_ms.is_some() && times.fusion_ms.is_some()
+        );
+        let receipt = serde_json::to_value(times.retrieval).unwrap();
+        assert_eq!(
+            receipt.get("embedding_fresh"),
+            Some(&serde_json::Value::Null)
         );
         let (fallback, absent) = run("missing");
         let (empty, searched) = run("empty");
