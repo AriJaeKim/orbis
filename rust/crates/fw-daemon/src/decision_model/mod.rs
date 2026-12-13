@@ -72,6 +72,9 @@ impl<B: Backend> DecisionClassifier for B {
         batch: &[Question],
         policy: &DecisionPolicy,
     ) -> Result<Vec<Decision>, &'static str> {
+        if batch.is_empty() {
+            return Err("empty decision batch");
+        }
         if batch.len() > MAX_DECISION_QUESTIONS
             || batch.iter().any(|q| {
                 q.allowed_labels.is_empty()

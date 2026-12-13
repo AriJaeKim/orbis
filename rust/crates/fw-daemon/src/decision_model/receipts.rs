@@ -1,7 +1,8 @@
 use super::*;
+use crate::storage;
 use fw_core::secrets::redact_string;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::PathBuf,
 };
@@ -16,9 +17,11 @@ impl ReceiptStore {
     }
     pub(super) fn write(&self, d: &Decision, outcome: Option<&str>, limit: u64) -> io::Result<()> {
         let clean = |s: &str| {
-            if s.len() > MAX_LABEL_BYTES
-                || s.chars().any(char::is_whitespace)
-                || s.contains(['=', ':'])
+            if s.is_empty()
+                || s.len() > MAX_LABEL_BYTES
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
                 "[REDACTED]".to_owned()
             } else {
@@ -34,19 +37,37 @@ impl ReceiptStore {
         if row.len() as u64 > limit {
             return Err(io::Error::other("oversize receipt"));
         }
-        fs::create_dir_all(&self.0)?;
-        let lock = File::options()
-            .read(true)
-            .create(true)
-            .append(true)
-            .open(self.0.join("decision_receipts.lock"))?;
+        if self
+            .0
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(storage::invalid(
+                "receipt directory contains parent traversal",
+            ));
+        }
+        storage::ensure_dir_no_reparse(&self.0)?;
+        let lock_path = self.0.join("decision_receipts.lock");
+        storage::regular_exists_no_follow(&lock_path)?;
+        let (lock, _) = storage::regular(
+            &lock_path,
+            OpenOptions::new().read(true).create(true).append(true),
+        )?;
         lock.lock()?;
         let path = self.0.join(NAME);
-        let open = || OpenOptions::new().create(true).append(true).open(&path);
+        let backup = self.0.join("decision_receipts.1.jsonl");
+        storage::regular_exists_no_follow(&backup)?;
+        let open = || {
+            storage::regular_exists_no_follow(&path)?;
+            storage::regular(&path, OpenOptions::new().create(true).append(true))
+                .map(|(file, _)| file)
+        };
         let mut file = open()?;
         if file.metadata()?.len() > limit - row.len() as u64 {
             drop(file);
-            fs::rename(&path, self.0.join("decision_receipts.1.jsonl"))?;
+            storage::verify_file_no_reparse(&path)?;
+            storage::regular_exists_no_follow(&backup)?;
+            fs::rename(&path, &backup)?;
             file = open()?;
         }
         file.write_all(&row)

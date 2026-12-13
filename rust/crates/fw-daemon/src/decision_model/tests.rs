@@ -24,6 +24,7 @@ fn one(c: &dyn DecisionClassifier) -> Decision {
 fn batch_bounds() {
     let c = DeterministicHeuristicClassifier::default();
     let p = DecisionPolicy::default();
+    assert_eq!(c.classify(&[], &p).unwrap_err(), "empty decision batch");
     let batch = vec![question(); MAX_DECISION_QUESTIONS + 1];
     let results = c.classify(&batch[..MAX_DECISION_QUESTIONS], &p).unwrap();
     assert_eq!(results.len(), MAX_DECISION_QUESTIONS);
@@ -146,4 +147,40 @@ fn loopback_schema_and_malformed_response() {
         server.join().unwrap();
         assert_eq!(result.label, if valid { "light" } else { "review" });
     }
+}
+
+#[test]
+fn receipt_paths_reject_redirects_and_traversal() {
+    use crate::storage::tests::{RedirectFixture, RedirectGuard};
+    let f = RedirectFixture::new("receipt-path");
+    let d = one(&Fake(0.9, "light"));
+    for dir in [f.target.join("../escape"), f.link.join("child")] {
+        assert!(ReceiptStore(dir).append(&d, None).is_err());
+    }
+    assert!(!f.root.join("escape").exists());
+    for name in [
+        "decision_receipts.lock",
+        "decision_receipts.jsonl",
+        "decision_receipts.1.jsonl",
+    ] {
+        let dir = f.root.join(format!("case-{name}"));
+        std::fs::create_dir(&dir).unwrap();
+        let _guard = RedirectGuard::new(dir.join(name), &f.target);
+        assert!(ReceiptStore(dir).append(&d, None).is_err());
+    }
+    assert_eq!(f.target.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn receipt_identifiers_reject_freeform_values() {
+    let dir = crate::storage::tests::temp_root("receipt-slug");
+    let mut d = one(&Fake(0.9, "light"));
+    d.question_id = "opaque/xyz".into();
+    d.predicted_label = Some("opaque+xyz".into());
+    ReceiptStore(dir.clone())
+        .append(&d, Some("opaque@xyz"))
+        .unwrap();
+    let row = std::fs::read_to_string(dir.join("decision_receipts.jsonl")).unwrap();
+    assert_eq!(row.matches("[REDACTED]").count(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
 }
