@@ -206,13 +206,20 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
                 todo.extend((item.left, item.right))
             elif isinstance(item, ast.IfExp):
                 todo.extend((item.body, item.orelse))
+            elif isinstance(item, ast.NamedExpr):
+                todo.append(item.value)
+            elif isinstance(item, ast.BoolOp):
+                todo.extend(item.values)
+            elif isinstance(item, ast.DictComp):
+                todo.extend(generator.iter for generator in item.generators)
             elif isinstance(item, ast.Dict):
                 todo.extend(v for k, v in zip(item.keys, item.values) if k is None)
             elif isinstance(item, ast.Call):
-                if isinstance(item.func, ast.Attribute) and item.func.attr == "copy":
+                if isinstance(item.func, ast.Attribute) and item.func.attr in {"copy", "items"}:
                     todo.append(item.func.value)
                 elif "dict" in resolve(item.func):
                     todo.extend(item.args)
+                    todo.extend(kw.value for kw in item.keywords if kw.arg is None)
         return False
 
     # Inspect lexical bindings before recording arguments passed to local helpers.

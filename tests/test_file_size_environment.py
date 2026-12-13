@@ -32,9 +32,35 @@ $message = 'iex' # Invoke-Expression
 "iex"
 """})
 
+    def test_quoted_and_escaped_eval(self):
+        self.reject("build.ps1", "$script:x = i`ex $code", ". Invoke-`Expression $code",
+                    ". 'iex' $code", '. "Invoke-Expression" $code', "$x += . 'iex' $code",
+                    "$x=. 'Invoke-Expression' $code", reason="shell eval")
+        self.reject("build.sh", "$'eval' code", 'builtin $"eval" code', "$'eval'>log code", reason="shell eval")
+        graph({"build.ps1": """Write-Output ". 'iex' $code" 'i`ex'""", "build.sh": "echo $'eval'"})
+
+    def test_batch_jumps_invalidate_current_and_saved_bindings(self):
+        for name in ("build.cmd", "build.bat"):
+            for jump in (":target", "@goto target", "goto:target", "call goto target",
+                         "if defined X goto target", "call :target"):
+                block = f"set key=SAFE\nsetlocal\nset key=MODE\n{jump}\n"
+                self.reject(name, block + "set %key%=x", block + "endlocal\nset %key%=x")
+            self.reject(name, "set key=NODE_PATH\ngoto target\nset key=MODE\n:target\nset %key%=x",
+                        "set key=NODE_PATH\nsetlocal\nset key=MODE\ncall endlocal\nset %key%=x")
+
+    def test_batch_guard_only_preserves_the_next_checked_file(self):
+        guard = 'set "dir=%~dp0"\nif not exist "%dir%tests/run.ps1" goto :missing\n'
+        run = 'powershell -File "%dir%tests/run.ps1"'
+        files = {"tests/run.ps1": "", "tests/other.ps1": ""}
+        self.assertIn("tests/run.ps1", graph({**files, "build.cmd": guard + run}).seen)
+        for command in (run.replace("run", "other"), ":missing\n" + run, "echo ok\n" + run):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, "dynamic script"):
+                graph({**files, "build.cmd": guard + command})
+        self.reject("build.cmd", 'set key=MODE\nif not exist "%key%" goto :missing\nset %key%=x')
+
     def test_batch_scope_spelling_and_control_flow(self):
         for name in ("build.bat", "build.cmd"):
-            for suffix in (",", ";", "=", "<nul", ">nul", ""):
+            for suffix in (",", ";", "=", "<nul", ">nul", ".", "/", "+", "[", ":", "\\", ""):
                 block = f"\nset^local{suffix}\nset key=MODE\nend^local{suffix}\nset %key%=x"
                 self.reject(name, "set key=NODE_PATH" + block)
                 graph({name: "set key=SAFE" + block})
@@ -78,6 +104,21 @@ $message = 'iex' # Invoke-Expression
                 self.reject("app.py", source + "other" + lookup, f"({copied})" + lookup, reason="GITHUB_ENV write")
             graph({"app.py": source + 'safe = {k: other[k] for k in ("MODE", "PATH")}\nother.pop("MODE")'})
         graph({"app.py": "data = {}\ndata[key]\ndata.pop(key)\ndata.__getitem__(key)"})
+
+    def test_derived_environment_lookups(self):
+        for expr in ("dict(os.environ.items())", "dict(**os.environ.copy())",
+                     "{k: v for k, v in os.environ.items()}", "(c := os.environ.copy())",
+                     "os.environ.copy() or {}", "flag and os.environ.copy()"):
+            self.reject("app.py", f"({expr}).get(key)", f'child = {expr}\nchild["GITHUB_" + "ENV"]',
+                        reason="GITHUB_ENV write")
+            graph({"app.py": f"({expr}).get('MODE')"})
+        graph({"app.py": "data = {}\n{k: v for k, v in data.items()}.get(key)"})
+
+    def test_rust_imports_in_token_trees(self):
+        self.reject("build.rs", "apply!(use std::env::set_var;)", "apply!{use ::std::env::set_var;}",
+                    "#[m(use Command::env)] fn f() {}", "#![m(use std::env::set_var;)]",
+                    "#[m([use Command::envs])] fn f() {}")
+        graph({"build.rs": "#[cfg(unix)] use std::env::set_var; set_var(\"MODE\", value);"})
 
     def test_rust_use_cannot_hide_environment_setters(self):
         for path in ("Cmd::env", "Command::envs"):
