@@ -13373,6 +13373,7 @@ mod tests {
         assert!(head_headers.contains("Content-Type: application/json"));
         assert!(head_payload.is_empty());
 
+        std::fs::remove_file(dir.join("colab_balance.json")).unwrap();
         std::fs::remove_file(b1).unwrap();
         std::fs::remove_file(b2).unwrap();
         std::fs::remove_dir(dir).unwrap();

@@ -26635,8 +26635,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         : (isPro && exp7 != null
             ? (escapeHtml(fmtPctOrUnknown(disp7)) + suffix + ' <span style="color:var(--ink-3);">/ exp ' + escapeHtml(fmtPctOrUnknown(exp7)) + '</span>')
             : (escapeHtml(fmtPctOrUnknown(disp7)) + suffix));
-      const tick1 = (isPro && has5 && exp5 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp5) + '%" title="' + (p.id === "colab" ? "Expected daily consumption" : "Expected remaining") + '"></span>' : '';
-      const tick2 = (isPro && has7 && exp7 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp7) + '%" title="' + (p.id === "colab" ? "Expected monthly consumption" : "Expected weekly remaining") + '"></span>' : '';
+      const tick1 = (isPro && has5 && exp5 != null) ?
+        '<span class="meter-tick" style="left:' + escapeHtml(exp5) + '%" title="' + (p.id === "colab" ? "Expected daily consumption" : "Expected remaining") + '"></span>' : '';
+      const tick2 = (isPro && has7 && exp7 != null) ?
+        '<span class="meter-tick" style="left:' + escapeHtml(exp7) + '%" title="' + (p.id === "colab" ? "Expected monthly consumption" : "Expected weekly remaining") + '"></span>' : '';
 
       const curPace = (p.pace === "Catch Up") ? "Catch-Up" : (p.pace === "Step Down" ? "Slow" : (p.pace || "Auto"));
       const isAutoPace = p.paceIsAuto === true || (p.paceIsAuto !== false && curPace === "Auto");
