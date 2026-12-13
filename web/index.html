@@ -71809,7 +71809,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const FINISHED_PREVIEW_CHARS = 400;
   const finishedThreads = [];
   const finishedClip = (value) => {
-    const text = String(value == null ? "" : value).replace(/\r\n/g, "\n").trim();
+    const raw = typeof redactAgentPreview === "function" ? redactAgentPreview(value) : String(value == null ? "" : value);
+    const text = String(raw == null ? "" : raw).replace(/\r\n/g, "\n").trim();
     return text.length > FINISHED_PREVIEW_CHARS ? text.slice(0, FINISHED_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : text;
   };
   const finishedAgo = (ms) => {
