@@ -4,7 +4,7 @@ use crate::{
     provider_ingest::CustomProviderStore,
     storage::tests::temp_root,
 };
-const ID: &str = "gpt-future";
+const ID: &str = "gpt-6.3-astra";
 const PROVIDER: &str = "codex";
 const TOKEN: &str = "test-secret-token-0123456789abcdef01";
 fn now() -> DateTime<Utc> {
@@ -13,7 +13,7 @@ fn now() -> DateTime<Utc> {
 fn store() -> CustomProviderStore {
     CustomProviderStore::new(temp_root("model-registry"))
 }
-fn seed(r: &ModelRegistry) -> usize {
+fn seed_astra(r: &ModelRegistry) -> usize {
     r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
         .unwrap()
 }
@@ -79,15 +79,15 @@ fn request(s: &CustomProviderStore, method: &str, path: &str, body: &str, status
 }
 const ROOT: &str = "/v1/models/registry";
 const PROBE: &str = "/v1/models/registry/probe";
-const SELECT: &str = r#"{"model_id":"gpt-future"}"#;
+const SELECT: &str = r#"{"model_id":"gpt-6.3-astra"}"#;
 
 #[test]
 fn discovery_is_idempotent_scoped_and_conservative() {
     let r = store().registry;
-    assert_eq!(seed(&r), 1);
+    assert_eq!(seed_astra(&r), 1);
     let path = r.dir.join(FILE);
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(seed(&r), 0);
+    assert_eq!(seed_astra(&r), 0);
     assert_eq!(std::fs::read(path).unwrap(), bytes);
     let m = r.list().unwrap().remove(0);
     assert_eq!(m.family, "openai");
@@ -119,7 +119,7 @@ fn discovery_is_idempotent_scoped_and_conservative() {
 #[test]
 fn injected_probe_requires_evidence_and_refreshes_recommendations() {
     let mut s = store();
-    seed(&s.registry);
+    seed_astra(&s.registry);
     request(&s, "POST", PROBE, SELECT, 503);
     assert_eq!(s.registry.list().unwrap()[0].probe_status, Status::Pending);
     s.registry = s.registry.with_runner(Arc::new(Runner(sample())));
@@ -148,7 +148,7 @@ fn budget_survives_restart_and_failures() {
     let mut obs = sample();
     obs.output_tokens = Some(MAX_PROBE_TOKENS);
     let r = store().registry.with_runner(Arc::new(Runner(obs)));
-    seed(&r);
+    seed_astra(&r);
     for _ in 0..MAX_PROBES_PER_HOUR {
         assert_eq!(r.probe(ID, None, now()).unwrap_err(), Error::Budget)
     }
@@ -165,7 +165,7 @@ fn budget_survives_restart_and_failures() {
 #[test]
 fn pinned_edits_survive_live_updates_and_rediscovery() {
     let s = store();
-    seed(&s.registry);
+    seed_astra(&s.registry);
     let path = format!("{ROOT}/{ID}");
     request(
         &s,
@@ -177,7 +177,7 @@ fn pinned_edits_survive_live_updates_and_rediscovery() {
     for _ in 0..MIN_SAMPLES {
         s.registry.record_live_observation(ID, sample()).unwrap();
     }
-    seed(&s.registry);
+    seed_astra(&s.registry);
     let m = s.registry.list().unwrap().remove(0);
     assert_eq!(m.capabilities.supports_tools, Some(false));
     assert_eq!(m.efficiency_profile.sample_count, MIN_SAMPLES);
@@ -295,7 +295,7 @@ fn evidence_is_required_and_unknown_billing_stays_unknown() {
     let r = store()
         .registry
         .with_runner(Arc::new(Runner(Observation::default())));
-    seed(&r);
+    seed_astra(&r);
     assert_eq!(r.probe(ID, None, now()).unwrap_err(), Error::Failed);
     assert_eq!(r.list().unwrap()[0].probe_status, Status::Pending);
     for (p, preset) in [
@@ -310,4 +310,82 @@ fn evidence_is_required_and_unknown_billing_stays_unknown() {
             preset
         );
     }
+}
+
+#[test]
+fn rejects_unsafe_ids() {
+    for id in [
+        "../x",
+        "a/b",
+        r"a\b",
+        "%2e%2e%2f",
+        "a%20b",
+        "a..b",
+        ".a",
+        "-a",
+        "a-",
+        "a.",
+        "_a",
+        ":a",
+        "é",
+    ] {
+        assert!(!valid_id(id), "{id}");
+    }
+    assert!(valid_id("a_b:1.0-test"));
+}
+
+#[test]
+fn positional_requests_are_bad_requests() {
+    let s = store();
+    seed_astra(&s.registry);
+    request(&s, "POST", ROOT, r#"["other","codex"]"#, 400);
+    request(&s, "POST", PROBE, r#"["gpt-6.3-astra","codex"]"#, 400);
+    request(&s, "PUT", &format!("{ROOT}/{ID}"), "[]", 400);
+}
+
+#[test]
+fn noop_capability_edits_preserve_observations() {
+    let s = store();
+    seed_astra(&s.registry);
+    s.registry.record_live_observation(ID, sample()).unwrap();
+    let before = s.registry.list().unwrap().remove(0);
+    assert_eq!(before.provenance, Provenance::Observed);
+    for body in [
+        r#"{"capabilities":{}}"#,
+        r#"{"capabilities":{"supports_tools":true}}"#,
+    ] {
+        request(&s, "PUT", &format!("{ROOT}/{ID}"), body, 200);
+        assert_eq!(json!(s.registry.list().unwrap()[0]), json!(before));
+    }
+}
+
+#[test]
+fn astra_discovery_to_bounded_profile() {
+    let mut s = store();
+    s.registry = s.registry.with_runner(Arc::new(Runner(sample())));
+    assert_eq!(seed_astra(&s.registry), 1);
+    let pending = s.registry.list().unwrap().remove(0);
+    assert_eq!(pending.source, Source::AutoIngested);
+    assert_eq!(pending.family, "openai");
+    assert_eq!(pending.probe_status, Status::Pending);
+    assert_eq!(pending.capabilities, Capabilities::default());
+    assert!(pending.efficiency_profile.recommended_roles.is_empty());
+    for n in 0..MIN_SAMPLES {
+        let response = request(&s, "POST", PROBE, if n == 0 { "{}" } else { SELECT }, 200);
+        if n + 1 < MIN_SAMPLES {
+            assert_eq!(
+                response["efficiency_profile"]["recommended_roles"],
+                json!([])
+            );
+        }
+    }
+    let observed = s.registry.list().unwrap().remove(0);
+    assert_eq!(observed.provenance, Provenance::Observed);
+    assert_eq!(observed.probe_status, Status::Observed);
+    assert_eq!(observed.capabilities, sample().capabilities);
+    assert!(observed.efficiency_profile.recommended_roles.starts_with(&[
+        Role::Review,
+        Role::Coding,
+        Role::Research
+    ]));
 }

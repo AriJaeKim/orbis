@@ -21,6 +21,9 @@ struct Selection {
 
 fn body<T: serde::de::DeserializeOwned>(head: &Head) -> Result<T> {
     let value = parse_strict(head.body, Limits::default()).map_err(|_| Error::Invalid)?;
+    if !value.is_object() {
+        return Err(Error::Invalid);
+    }
     serde_json::from_value(value).map_err(|_| Error::Invalid)
 }
 fn apply(m: &mut Model, c: Change) -> Result<()> {
@@ -38,10 +41,13 @@ fn apply(m: &mut Model, c: Change) -> Result<()> {
         let mut raw = json!(m.capabilities);
         for (k, v) in caps.as_object().ok_or(Error::Invalid)? {
             raw[k] = v.clone();
-            edited = true
         }
-        m.capabilities = serde_json::from_value(raw).map_err(|_| Error::Invalid)?;
-        m.provenance = Provenance::Unknown;
+        let updated: Capabilities = serde_json::from_value(raw).map_err(|_| Error::Invalid)?;
+        if updated != m.capabilities {
+            m.capabilities = updated;
+            m.provenance = Provenance::Unknown;
+            edited = true;
+        }
     }
     let mut profile = json!(m.efficiency_profile);
     let mut pin = c.pinned_by_user;
@@ -74,7 +80,7 @@ fn handle(head: &Head, registry: &ModelRegistry, now: DateTime<Utc>) -> Result<V
         None => None,
         Some(q) => Some(
             q.strip_prefix("provider_id=")
-                .filter(|p| valid_label(p))
+                .filter(|p| valid_id(p))
                 .ok_or(Error::Invalid)?,
         ),
     };
@@ -92,7 +98,7 @@ fn handle(head: &Head, registry: &ModelRegistry, now: DateTime<Utc>) -> Result<V
             let s: Selection = body(head)?;
             if s.provider_id
                 .as_deref()
-                .is_some_and(|p| !valid_label(p) || provider.is_some_and(|q| q != p))
+                .is_some_and(|p| !valid_id(p) || provider.is_some_and(|q| q != p))
             {
                 return Err(Error::Invalid);
             }
@@ -108,8 +114,7 @@ fn handle(head: &Head, registry: &ModelRegistry, now: DateTime<Utc>) -> Result<V
             let c: Change = body(head)?;
             let id = c.model_id.as_deref().ok_or(Error::Invalid)?;
             let p = c.provider_id.as_deref().ok_or(Error::Invalid)?;
-            if id == "probe" || !valid_label(p) || !valid_id(id) || provider.is_some_and(|q| q != p)
-            {
+            if id == "probe" || !valid_id(p) || !valid_id(id) || provider.is_some_and(|q| q != p) {
                 return Err(Error::Invalid);
             }
             let mut m = Model::new(p, id, now);

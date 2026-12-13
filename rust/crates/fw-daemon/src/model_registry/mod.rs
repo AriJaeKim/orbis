@@ -76,11 +76,12 @@ struct Document {
 }
 
 fn valid_id(id: &str) -> bool {
-    id.trim() == id && !id.contains(['?', '#', '\\']) && validate_model_id(id).is_ok()
-}
-fn valid_label(s: &str) -> bool {
-    valid_id(s)
-        && s.bytes()
+    id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && !id.ends_with(['.', '-'])
+        && !id.contains("..")
+        && validate_model_id(id).is_ok()
+        && id
+            .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
@@ -134,8 +135,8 @@ impl Model {
     }
     fn valid(&self) -> bool {
         valid_id(&self.model_id)
-            && valid_label(&self.provider_id)
-            && valid_label(&self.family)
+            && valid_id(&self.provider_id)
+            && valid_id(&self.family)
             && self.capabilities.valid()
             && self.samples.len() <= WINDOW
             && self.samples.iter().all(Observation::valid)
@@ -250,7 +251,7 @@ impl ModelRegistry {
         models: impl IntoIterator<Item = (&'a str, Capabilities)>,
         now: DateTime<Utc>,
     ) -> Result<usize> {
-        if !valid_label(provider) {
+        if !valid_id(provider) {
             return Err(Error::Invalid);
         }
         self.edit(|doc| {

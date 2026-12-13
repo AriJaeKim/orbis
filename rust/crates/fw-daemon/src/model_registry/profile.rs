@@ -189,12 +189,12 @@ impl Model {
             && p.first_pass_accept_rate
                 .is_some_and(|r| r >= ACCEPT_THRESHOLD);
         if reliable {
-            p.recommended_roles.push(Role::Research);
+            // Prioritize advisory review. Auto Policy controls adversarial review eligibility.
+            p.recommended_roles.push(Role::Review);
             if self.capabilities.supports_tools == Some(true) {
                 p.recommended_roles.push(Role::Coding)
             }
-            // Advisory role only. Security review eligibility remains with Auto Policy.
-            p.recommended_roles.push(Role::Review);
+            p.recommended_roles.push(Role::Research);
         }
         if times.len() >= MIN_SAMPLES && p.ttft_ms_p50.is_some_and(|v| v <= FAST_TTFT_MS) {
             p.recommended_roles.push(Role::Fast)
