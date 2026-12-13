@@ -1057,6 +1057,11 @@ fn default_concurrency_cap_answers_429_to_the_third_prompt() {
     for h in held {
         assert!(h.join().unwrap().starts_with("HTTP/1.1 504"));
     }
+    // Client EOF can precede the server worker dropping its slot guard.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while daemon.service.in_flight() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(daemon.service.in_flight(), 0);
 }
 

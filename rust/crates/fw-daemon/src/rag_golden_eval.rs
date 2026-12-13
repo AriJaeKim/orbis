@@ -755,7 +755,13 @@ fn crashing_embedder_degrades_to_lexical_instead_of_failing_the_turn() {
 #[test]
 fn trace_timings_keep_legacy_fields_and_add_mode_and_total() {
     let fx = fixture_with(synthetic(), false);
-    let (_, times) = run(&fx.hybrid, "rag_auto_inject", RETRIEVE_TIMEOUT);
+    // Exercise hybrid serialization even when CI delays the vector worker.
+    let hybrid = fx.hybrid.with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT);
+    let (_, times) = run(
+        &hybrid,
+        "rag_auto_inject",
+        RETRIEVE_TIMEOUT + GOLDEN_EVAL_VECTOR_TIMEOUT,
+    );
     let wire = serde_json::to_value(times).unwrap();
     assert_eq!(wire["vector_mode"], json!("hybrid_rrf"));
     for key in ["lexical_ms", "vector_ms", "fusion_ms", "total_ms"] {
