@@ -28,24 +28,22 @@ final class PageBubbles {
 
     private PageBubbles() {}
 
-    static boolean allowed(Activity activity, String channelId, String shortcutId) {
-        boolean messages = MessageBubbles.CHANNEL_ID.equals(channelId);
-        if (activity.getSystemService(ActivityManager.class).isLowRamDevice()) return false;
+    /**
+     * True when this channel may post notifications at all. This is the gate for conversation notifications:
+     * it deliberately ignores the per-app bubble preference, because Android 12+ and One UI default to
+     * "Selected conversations can bubble" and a conversation can only be selected after its first notification.
+     */
+    static boolean notificationsAllowed(Activity activity, String channelId, String shortcutId) {
+        return resolveChannels(activity, channelId, shortcutId) != null;
+    }
+
+    /** True when Android will float this conversation as a bubble without the user selecting it first. */
+    static boolean canAutoBubble(Activity activity, String channelId, String shortcutId) {
+        NotificationChannel[] resolved = resolveChannels(activity, channelId, shortcutId);
+        if (resolved == null) return false;
         NotificationManager manager = activity.getSystemService(NotificationManager.class);
-        if (!manager.areNotificationsEnabled() || manager.areNotificationsPaused()) return false;
-        NotificationChannel parent = manager.getNotificationChannel(channelId);
-        if (parent == null) {
-            parent = messages
-                    ? new NotificationChannel(channelId, "Orbis Messages", NotificationManager.IMPORTANCE_HIGH)
-                    : new NotificationChannel(channelId, "Fleet Watch pages", NotificationManager.IMPORTANCE_DEFAULT);
-            parent.setAllowBubbles(true);
-            manager.createNotificationChannel(parent);
-        }
-        if (parent.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
-        NotificationChannel channel = shortcutId == null ? parent
-                : manager.getNotificationChannel(channelId, shortcutId);
-        if (channel == null) channel = parent;
-        if (channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
+        NotificationChannel parent = resolved[0];
+        NotificationChannel channel = resolved[1];
         // A channel customized for this conversation can opt out even when the app allows all pages.
         if (channel.getConversationId() != null && !channel.canBubble()) return false;
         boolean all;
@@ -68,6 +66,69 @@ final class PageBubbles {
                     && selected.getImportance() != NotificationManager.IMPORTANCE_NONE) return true;
         }
         return false;
+    }
+
+    /** Page bubbles only post when Android will float them right away. */
+    static boolean allowed(Activity activity, String channelId, String shortcutId) {
+        return canAutoBubble(activity, channelId, shortcutId);
+    }
+
+    /** True only when the app-wide preference is "all conversations can bubble" for this conversation. */
+    static boolean bubblesAllAllowed(Activity activity, String channelId, String shortcutId) {
+        NotificationChannel[] resolved = resolveChannels(activity, channelId, shortcutId);
+        if (resolved == null) return false;
+        NotificationManager manager = activity.getSystemService(NotificationManager.class);
+        if (resolved[1].getConversationId() != null && !resolved[1].canBubble()) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (!manager.areBubblesEnabled()
+                    || manager.getBubblePreference() != NotificationManager.BUBBLE_PREFERENCE_ALL) return false;
+        } else if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0
+                || !manager.areBubblesAllowed()) {
+            return false;
+        }
+        return resolved[0].canBubble();
+    }
+
+    static boolean bubblesAllAllowed(Activity activity, String channelId) {
+        return bubblesAllAllowed(activity, channelId, null);
+    }
+
+    /** True when the user turned Android bubbles off for this app or for the whole device. */
+    static boolean bubblesDisabled(Activity activity) {
+        NotificationManager manager = activity.getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return !manager.areBubblesEnabled()
+                    || manager.getBubblePreference() == NotificationManager.BUBBLE_PREFERENCE_NONE;
+        }
+        return Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0
+                || !manager.areBubblesAllowed();
+    }
+
+    /** Creates the parent channel when needed so Android can later derive per-conversation channels from it. */
+    static void ensureChannel(Activity activity, String channelId) {
+        resolveChannels(activity, channelId, null);
+    }
+
+    /** Returns {parent, conversation-or-parent} or null when notifications cannot be posted. */
+    private static NotificationChannel[] resolveChannels(Activity activity, String channelId, String shortcutId) {
+        boolean messages = MessageBubbles.CHANNEL_ID.equals(channelId);
+        if (activity.getSystemService(ActivityManager.class).isLowRamDevice()) return null;
+        NotificationManager manager = activity.getSystemService(NotificationManager.class);
+        if (!manager.areNotificationsEnabled() || manager.areNotificationsPaused()) return null;
+        NotificationChannel parent = manager.getNotificationChannel(channelId);
+        if (parent == null) {
+            parent = messages
+                    ? new NotificationChannel(channelId, "Orbis Messages", NotificationManager.IMPORTANCE_HIGH)
+                    : new NotificationChannel(channelId, "Fleet Watch pages", NotificationManager.IMPORTANCE_DEFAULT);
+            parent.setAllowBubbles(true);
+            manager.createNotificationChannel(parent);
+        }
+        if (parent.getImportance() == NotificationManager.IMPORTANCE_NONE) return null;
+        NotificationChannel channel = shortcutId == null ? parent
+                : manager.getNotificationChannel(channelId, shortcutId);
+        if (channel == null) channel = parent;
+        if (channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return null;
+        return new NotificationChannel[]{parent, channel};
     }
 
     static boolean handle(Activity activity, boolean probe, String key) {
