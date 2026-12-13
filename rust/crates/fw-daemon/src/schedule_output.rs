@@ -96,6 +96,22 @@ impl ScheduleStore {
     }
 }
 impl ScheduleService {
+    pub(super) fn flush_pending_commits(&self, report: &mut ScheduleTickReport) {
+        let pending = std::mem::take(&mut self.lock_retries().pending_commits);
+        if pending.is_empty() {
+            return;
+        }
+        let (outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+        if let Err(err) = self.store.record_with_outputs(&outcomes, &outputs) {
+            report
+                .store_error
+                .get_or_insert_with(|| format_error_outcome(&err));
+            self.lock_retries()
+                .pending_commits
+                .extend(outcomes.into_iter().zip(outputs));
+        }
+    }
+
     pub(super) fn dispatch_runs(
         &self,
         runs: Vec<DueScheduleRun>,
@@ -112,7 +128,6 @@ impl ScheduleService {
         let mut claims = Vec::new();
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
-        let mut outcome_runs = Vec::with_capacity(runs.len());
         for run in &runs {
             let effective_mode = if run.core_id.is_some() {
                 ExecutionMode::Direct
@@ -149,16 +164,14 @@ impl ScheduleService {
                         let output = sanitize_full(&format!(
                             "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
                         ));
-                        if let Err(rec_err) = self.store.record_with_outputs(&[outcome], &[output])
-                        {
+                        if let Err(rec_err) = self.store.record_with_outputs(
+                            std::slice::from_ref(&outcome),
+                            std::slice::from_ref(&output),
+                        ) {
                             report
                                 .store_error
                                 .get_or_insert_with(|| format_error_outcome(&rec_err));
-                            self.lock_retries().waiting.push(RetryEntry {
-                                run: run.clone(),
-                                ready_at_ms: now_ms
-                                    .saturating_add(self.limits.transient_retry_backoff_ms.max(1)),
-                            });
+                            self.lock_retries().pending_commits.push((outcome, output));
                         }
                         continue;
                     }
@@ -301,7 +314,6 @@ impl ScheduleService {
                 finished_at_ms,
                 outcome,
             });
-            outcome_runs.push(run.clone());
         }
         if !outcomes.is_empty()
             && let Err(err) = self.store.record_with_outputs(&outcomes, &outputs)
@@ -309,14 +321,9 @@ impl ScheduleService {
             report
                 .store_error
                 .get_or_insert_with(|| format_error_outcome(&err));
-            let retry_at = now_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(1));
-            let mut retries = self.lock_retries();
-            for run in outcome_runs {
-                retries.waiting.push(RetryEntry {
-                    run,
-                    ready_at_ms: retry_at,
-                });
-            }
+            self.lock_retries()
+                .pending_commits
+                .extend(outcomes.into_iter().zip(outputs));
         }
         self.record_last_tick(report.clone());
         report

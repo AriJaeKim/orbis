@@ -466,7 +466,9 @@ impl ScheduleRecord {
     fn validate_delegate_provider(&self) -> Result<(), ScheduleError> {
         if self.execution_mode == ExecutionMode::Delegate
             && self.provider.as_deref().is_some_and(|p| {
-                p.eq_ignore_ascii_case("bonsai") || p.eq_ignore_ascii_case("ollama")
+                p.eq_ignore_ascii_case("bonsai")
+                    || p.eq_ignore_ascii_case("ollama")
+                    || p.eq_ignore_ascii_case("freehand")
             })
         {
             return Err(ScheduleError::InvalidInput("unsupported delegate provider".into()));
@@ -1937,6 +1939,8 @@ struct RetryState {
     waiting: Vec<RetryEntry>,
     /// Occurrences that already used their retry.
     attempted: BTreeSet<String>,
+    /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
+    pending_commits: Vec<(DispatchedOccurrenceOutcome, String)>,
 }
 
 struct RetryEntry {
@@ -2331,6 +2335,7 @@ impl ScheduleService {
     /// all occurrence outcomes in a single batched store write.
     pub fn tick(&self, now_ms: i64) -> ScheduleTickReport {
         let mut report = ScheduleTickReport::default();
+        self.flush_pending_commits(&mut report);
         // Manual runs go first and bypass the RAM guard, but spend the tick's budget.
         let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
         let mut budget = self
@@ -2417,6 +2422,7 @@ impl ScheduleService {
     pub fn drain_pending(&self, now_ms: i64) -> ScheduleTickReport {
         let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
         let mut report = ScheduleTickReport::default();
+        self.flush_pending_commits(&mut report);
         let ram_blocked = || self.ram_above_ceiling();
         let retry_budget = self
             .limits
