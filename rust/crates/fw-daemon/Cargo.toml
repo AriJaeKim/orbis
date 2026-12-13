@@ -1,10 +1,23 @@
 [package]
 name = "fw-daemon"
+default-run = "fw-daemon"
 version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 rust-version = "1.89"
+
+[[bin]]
+name = "fw-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "fw-golden"
+path = "src/bin/fw-golden.rs"
+
+[[bin]]
+name = "fw-golden-worker"
+path = "src/bin/fw-golden-worker.rs"
 
 [dependencies]
 blake3 = "=1.8.9"
@@ -34,7 +47,7 @@ toml_edit = "=0.25.21"
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_IO", "Win32_Security", "Win32_Security_Cryptography"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_IO", "Win32_Security", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Diagnostics_Etw", "Win32_System_Time", "Win32_NetworkManagement_WindowsFirewall"] }
 
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }

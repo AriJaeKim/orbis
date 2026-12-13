@@ -39,7 +39,7 @@ def _load(name, path):
 UU = _load('release_manifest', os.path.join(os.path.dirname(__file__), 'release_manifest.py'))
 ED = UU.ED
 TOP = 'fleet-watch'
-BINARIES = ('fleet-watch', 'fw-daemon', 'fw-hook-shim', 'fw-mcp')
+BINARIES = ('fleet-watch', 'fw-daemon', 'fw-hook-shim', 'fw-mcp') + UU.GOLDEN_BINS[1:]
 PROFILE_ORDER = ('headless', 'barebones', 'essential', 'full')
 DEFAULT_PROFILE = 'full'
 
@@ -47,7 +47,7 @@ RELEASE_PROFILES = {
     'headless': {
         'id': 'headless',
         'label': 'Headless Server',
-        'binaries': ('fleet-watch', 'fw-daemon', 'fw-mcp'),
+        'binaries': ('fleet-watch', 'fw-daemon', 'fw-mcp') + UU.GOLDEN_BINS[1:],
         'components': (
             'fw-daemon (8.27 MB)',
             'fleet-watch CLI (2.49 MB)',
@@ -79,7 +79,7 @@ RELEASE_PROFILES = {
     'barebones': {
         'id': 'barebones',
         'label': 'Barebones',
-        'binaries': ('fleet-watch', 'fw-daemon', 'fw-hook-shim', 'fw-mcp'),
+        'binaries': BINARIES,
         'components': (
             'fw-daemon (8.27 MB)',
             'fleet-watch CLI (2.49 MB)',
@@ -117,7 +117,7 @@ RELEASE_PROFILES = {
     'essential': {
         'id': 'essential',
         'label': 'Pared Down (Essential)',
-        'binaries': ('fleet-watch', 'fw-daemon', 'fw-hook-shim', 'fw-mcp'),
+        'binaries': BINARIES,
         'components': (
             'fw-daemon (8.27 MB)',
             'fleet-watch CLI (2.49 MB)',
@@ -160,7 +160,7 @@ RELEASE_PROFILES = {
     'full': {
         'id': 'full',
         'label': 'Full',
-        'binaries': ('fleet-watch', 'fw-daemon', 'fw-hook-shim', 'fw-mcp'),
+        'binaries': BINARIES,
         'components': (
             'fw-daemon (8.27 MB)',
             'fleet-watch CLI (2.49 MB)',
@@ -210,7 +210,7 @@ class Stop(Exception):
     pass
 
 
-def get_profile(profile=DEFAULT_PROFILE):
+def get_profile(profile=DEFAULT_PROFILE, entries=None, zip_bytes=None):
     """Return a JSON-serializable manifest copy for one named release profile."""
     spec = RELEASE_PROFILES.get(profile)
     if spec is None:
@@ -218,14 +218,14 @@ def get_profile(profile=DEFAULT_PROFILE):
     fp = dict(spec['footprint'])
     fp['binary_sizes_mb'] = dict(fp['binary_sizes_mb'])
     fp['addons_mb'] = dict(fp['addons_mb'])
-    return {
+    return UU.golden_profile({
         'id': spec['id'],
         'label': spec['label'],
         'binaries': list(spec['binaries']),
         'components': list(spec['components']),
         'addons': list(spec['addons']),
         'footprint': fp,
-    }
+    }, entries, zip_bytes)
 
 
 def profiles_manifest():
@@ -294,8 +294,6 @@ def utc_now():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
-# ----- keygen ---------------------------------------------------------------------------------------------------
-
 def _write_seed_file(out, seed):
     out = os.path.abspath(out)
     if os.path.lexists(out):
@@ -339,15 +337,14 @@ def cmd_keygen(a):
     return 0
 
 
-# ----- build ----------------------------------------------------------------------------------------------------
-
-def build_full_zip(stage, version, root, profile=DEFAULT_PROFILE):
+def build_full_zip(stage, version, root, profile, sidecar):
     """Archive the native executables for the selected profile, public verification keys and OSS notices."""
     spec = get_profile(profile)
     dest = os.path.join(stage, archive_filename(version, profile))
     suffix = '.exe' if os.path.isfile(os.path.join(root, 'fleet-watch.exe')) else ''
     with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(zipfile.ZipInfo(TOP + '/VERSION'), version + '\n')
+        archive.writestr(zipfile.ZipInfo(TOP + '/' + UU.GOLDEN_FILE), sidecar)
         files = [(name, os.path.join(PKG, name), 0o644) for name in RELEASE_DOCS]
         files.append(('update_key.pub', PUBKEY_FILE, 0o644))
         if os.path.lexists(LICENSE_PUBKEY_FILE):
@@ -377,6 +374,8 @@ def zip_entries(path):
             if not info.filename.startswith(prefix):
                 raise Stop('%s: entry outside %s/: %s' % (path, TOP, info.filename))
             rel = UU.safe_rel(info.filename[len(prefix):])
+            if rel in out:
+                raise Stop('duplicate archive entry: ' + rel)
             data = zf.read(info)
             out[rel] = (UU.sha256_bytes(data), data, info)
     if 'VERSION' not in out:
@@ -548,13 +547,14 @@ def cmd_build(a):
 
 
 def build_signed(a, out, old, version, oldest, kept, froms, seed, root, profile=DEFAULT_PROFILE):
-    profile_info = get_profile(profile)
     manifest_name = manifest_filename(profile)
     old_patches = old.get('patches') if isinstance(old.get('patches'), list) else []
     with tempfile.TemporaryDirectory(prefix='release-', dir=out) as stage:
-        full_zip = build_full_zip(stage, version, root, profile=profile)
+        sidecar = UU.sign_golden(root, profile, seed, UU.load_public_key(PUBKEY_FILE), a.commit)
+        full_zip = build_full_zip(stage, version, root, profile, sidecar)
         new_entries = zip_entries(full_zip)
         full = file_entry(full_zip)
+        profile_info = get_profile(profile, new_entries, full["size"])
         print('full   %s  (%d files, %s bytes)' % (full['file'], len(new_entries), format(full['size'], ',')))
         new_patches = []
         for prev in froms:
@@ -581,8 +581,6 @@ def build_signed(a, out, old, version, oldest, kept, froms, seed, root, profile=
     print('next: copy %s to the repo\'s releases/ folder and push (docs/UPDATES.md)' % out)
     return 0
 
-
-# ----- verify ---------------------------------------------------------------------------------------------------
 
 def verify_releases(out, *, retained_out=None, profile=DEFAULT_PROFILE):
     """Check a signed manifest and its archives, using retained_out for unstaged archives during a build."""
@@ -614,6 +612,7 @@ def verify_releases(out, *, retained_out=None, profile=DEFAULT_PROFILE):
         if label == 'full':
             try:
                 ents = zip_entries(fpath)
+                UU.verify_golden({k: v[1] for k, v in ents.items()}, profile, pub)
                 v = ents['VERSION'][1].decode('utf-8', 'replace').strip()
                 if v != m['latest']:
                     problems.append('full: VERSION inside is %s, manifest says %s' % (v, m['latest']))
@@ -675,8 +674,6 @@ def cmd_profiles(a):
         print('  live RAM:   %s (min recommended: %s)' % (fp['live_ram'], fp['recommended_min_ram']))
     return 0
 
-
-# ----- license --------------------------------------------------------------------------------------------------
 
 def _parse_utc_timestamp(value, label='--expiry', *, allow_strip=True):
     if not isinstance(value, str) or not value.strip():
@@ -889,8 +886,8 @@ def main(argv=None):
     p.add_argument('--out', help='releases folder (default %s)' % DEFAULT_OUT)
     p.add_argument('--min-supported', help='oldest installed version the channel still updates (default: unchanged)')
     p.add_argument('--artifacts', required=True, help='directory holding the native executables for the selected profile')
-    p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE,
-                   help='release profile to package (default: %s)' % DEFAULT_PROFILE)
+    p.add_argument('--commit', required=True, help='expected 40-char git commit SHA embedded in golden binaries')
+    p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE, help='release profile to package (default: %s)' % DEFAULT_PROFILE)
     p = sub.add_parser('verify', help='check a releases folder with the public key only')
     p.add_argument('--out', help='releases folder (default %s)' % DEFAULT_OUT)
     p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE,
@@ -926,7 +923,7 @@ def main(argv=None):
     try:
         return {'keygen': cmd_keygen, 'build': cmd_build, 'verify': cmd_verify,
                 'profiles': cmd_profiles, 'license': cmd_license}[a.cmd](a)
-    except Stop as e:
+    except (Stop, UU.UpdateError) as e:
         print('release.py: %s' % e, file=sys.stderr)
         return 1
 

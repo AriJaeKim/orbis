@@ -29,6 +29,11 @@ class ReleaseAtomicTests(unittest.TestCase):
             path = self.package / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"fixture for {name}\n", encoding="utf-8")
+        identity = release.UU.canonical_json(dict(clean=True, commit_sha="a"*40,
+                                                  protocol=1, target="x86_64-unknown-linux-gnu"))
+        (self.package / release.UU.BUILD_RECORD).write_bytes(identity)
+        for binary in release.UU.GOLDEN_BINS:
+            (self.package / binary).write_bytes(binary.encode() + release.UU.FRAME_START + identity + release.UU.FRAME_END)
         for doc in release.RELEASE_DOCS:
             (self.package / doc).write_bytes((ROOT / doc).read_bytes())
         package_paths = patch.multiple(
@@ -51,7 +56,7 @@ class ReleaseAtomicTests(unittest.TestCase):
         return log
 
     def build(self, version, *from_versions, expected=0):
-        args = ["build", "--out", str(self.out), "--key", str(self.seed), "--version", version, "--artifacts", str(self.package)]
+        args = ["build", "--out", str(self.out), "--key", str(self.seed), "--version", version, "--artifacts", str(self.package), "--commit", "a" * 40]
         for previous in from_versions:
             args.extend(("--from", previous))
         return self.assert_command(expected, *args)
@@ -60,7 +65,7 @@ class ReleaseAtomicTests(unittest.TestCase):
         (self.package / "local-settings.json").write_text("{}", encoding="utf-8")
         self.build("1.0.0")
         entries = release.zip_entries(self.out / "fleet-watch-1.0.0.zip")
-        self.assertEqual(set(entries), {*release.BINARIES, *release.RELEASE_DOCS, "VERSION", "update_key.pub"})
+        self.assertEqual(set(entries), {*release.BINARIES, release.UU.GOLDEN_FILE, *release.RELEASE_DOCS, "VERSION", "update_key.pub"})
         for name in ("LICENSE", "NOTICE"):
             self.assertEqual(entries[name][1], (ROOT / name).read_bytes())
             with self.subTest(missing=name):

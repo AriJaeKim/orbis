@@ -6,7 +6,11 @@ import math
 import os
 import re
 import sys
-from pathlib import PureWindowsPath
+import stat
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path, PureWindowsPath
 
 MAX_MANIFEST_BYTES = 1 << 20
 
@@ -255,3 +259,234 @@ def verify_release_file(path, entry):
     if h != entry['sha256']:
         raise Refused('sha256 of %s does not match the signed manifest (%s != %s): the file was altered or corrupted'
                       % (os.path.basename(path), h, entry['sha256']))
+
+
+# Golden artifact identity is read as data. Never execute a staged image.
+GOLDEN_BINS = ('fw-daemon', 'fw-golden', 'fw-golden-worker')
+GOLDEN_FILE = 'golden-artifacts.json'
+BUILD_RECORD = 'golden-build.json'
+FRAME_START = b'ORBIS_GOLDEN_V1_BEGIN'
+FRAME_END = b'ORBIS_GOLDEN_V1_END'
+MAX_IMAGE_BYTES = 512 << 20
+MAX_FRAME_BYTES = 1024
+MAX_SIDECAR_BYTES = 128 << 10
+
+
+def golden_identity(raw):
+    try:
+        doc = decode_json(raw)
+        if (isinstance(doc, dict) and len(raw) <= MAX_FRAME_BYTES
+                and set(doc) == {'clean', 'commit_sha', 'protocol', 'target'}
+                and doc['clean'] is True and type(doc['protocol']) is int and doc['protocol'] == 1
+                and re.fullmatch('[0-9a-f]{40}', doc['commit_sha'])
+                and re.fullmatch('[a-z0-9_]+(-[a-z0-9_.]+){2,}', doc['target'])
+                and canonical_json(doc) == raw):
+            return doc
+    except (ValueError, TypeError):
+        pass
+    raise Refused('invalid golden build identity')
+
+
+def golden_fields(files, profile, identity):
+    if profile not in ('headless', 'barebones', 'essential', 'full'):
+        raise Refused('invalid golden profile')
+    doc = golden_identity(identity)
+    suffix = '.exe' if '-windows-' in doc['target'] else ''
+    artifacts = {}
+    for name in GOLDEN_BINS:
+        file = name + suffix
+        data = files.get(file)
+        if (not data or len(data) > MAX_IMAGE_BYTES or (name if suffix else name + '.exe') in files
+                or data.count(FRAME_START) != 1 or data.count(FRAME_END) != 1
+                or FRAME_START + identity + FRAME_END not in data):
+            raise Refused('missing, duplicate or mismatched build frame in ' + name)
+        artifacts[name] = dict(file=file, bytes=len(data), sha256=sha256_bytes(data))
+    return dict(doc, version=1, kind='orbis-golden', profile=profile, artifacts=artifacts)
+
+
+def verify_golden(files, profile, pub):
+    try:
+        raw = files[GOLDEN_FILE]
+        if len(raw) > MAX_SIDECAR_BYTES:
+            raise Refused('oversized golden sidecar')
+        signed = decode_json(raw)
+        identity = canonical_json({k: signed[k] for k in ('clean', 'commit_sha', 'protocol', 'target')})
+        expected = golden_fields(files, profile, identity)
+        sig = ED.from_hex(signed['signature'], ED.SIGNATURE_LEN)
+        if (canonical_json(dict(expected, signature=ED.to_hex(sig))) == raw
+                and ED.verify(pub, canonical_json(expected), sig)):
+            return
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise Refused('invalid golden sidecar')
+
+
+def regular(path, directory=False):
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise Refused('missing golden input ' + path.name) from exc
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise Refused('invalid or linked golden input ' + path.name)
+    return path
+
+
+def sign_golden(root, profile, seed, pub, expected_commit):
+    root = regular(Path(root), directory=True)
+    identity = read_bytes(regular(root / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES)
+    doc = golden_identity(identity)
+    if doc['target'] not in NATIVE_TARGETS:
+        raise Refused('unsupported golden target ' + doc['target'])
+    if (not isinstance(expected_commit, str) or not re.fullmatch('[0-9a-f]{40}', expected_commit)
+            or doc['commit_sha'] != expected_commit):
+        raise Refused('golden build commit does not match expected commit')
+    files = {n: read_bytes(regular(root / n), n, MAX_IMAGE_BYTES)
+             for b in GOLDEN_BINS for n in (b, b + '.exe') if os.path.lexists(root / n)}
+    return sign_images(files, profile, seed, pub, identity)
+
+
+def sign_images(files, profile, seed, pub, identity):
+    doc = golden_fields(files, profile, identity)
+    doc['signature'] = ED.to_hex(ED.sign(seed, canonical_json(doc)))
+    files[GOLDEN_FILE] = canonical_json(doc)
+    verify_golden(files, profile, pub)
+    return files[GOLDEN_FILE]
+
+
+def golden_profile(spec, entries=None, zip_bytes=None):
+    # Keep the old reference sizes separate from measured per-release sizes.
+    fp = spec['footprint']
+    spec['components'].extend(GOLDEN_BINS[1:])
+    fp['reference_before_golden'] = {key: fp.pop(key) for key in (
+        'uncompressed_mb', 'exact_core_mb', 'zip_mb', 'total_with_addons_mb',
+        'uncompressed', 'binary_sizes_mb')}
+    fp['uncompressed'] = 'See signed release for measured core binary sizes'
+    fp['binary_sizes_bytes'] = {b: None for b in spec['binaries']}
+    fp['zip_bytes'] = zip_bytes
+    if entries is not None:
+        for b in spec['binaries']:
+            name = b if b in entries else b + '.exe'
+            fp['binary_sizes_bytes'][b] = len(entries[name][1])
+        fp['uncompressed'] = '%d bytes of core binaries' % sum(fp['binary_sizes_bytes'].values())
+    return spec
+
+
+NATIVE_TARGETS = {
+    'x86_64-unknown-linux-gnu': 'linux-x86_64',
+    'x86_64-pc-windows-msvc': 'windows-x86_64',
+    'aarch64-apple-darwin': 'macos-arm64',
+    'x86_64-apple-darwin': 'macos-x86_64',
+}
+
+
+def clean_export(targets=None):
+    """Create a fresh build tree, or recheck it against git before signing."""
+    sha = os.environ['GITHUB_SHA']
+    status = subprocess.check_output(['git', 'status', '--porcelain', '-z', '--untracked-files=all'])
+    allowed = (b'?? staging/', b'?? release-out/') if targets is None else ()
+    if (not re.fullmatch('[0-9a-f]{40}', sha)
+            or subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() != sha
+            or any(line and not line.startswith(allowed) for line in status.split(b'\0'))):
+        raise Refused('release requires a clean pinned checkout')
+    export = Path(os.environ['RUNNER_TEMP']) / 'orbis-native'
+    output = export.with_name('orbis-native-target')
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(['git', 'archive', '--format=tar', sha], stdout=archive, check=True)
+        archive.seek(0)
+        with tarfile.open(fileobj=archive) as bundle:
+            if targets is not None:
+                if not targets or not set(targets) <= NATIVE_TARGETS.keys():
+                    raise Refused('invalid native build targets')
+                export.mkdir(mode=0o700)
+                bundle.extractall(export, filter='data')
+                output.mkdir(mode=0o700)
+                for target in targets:
+                    (output / target).mkdir()
+                    (output / target / BUILD_RECORD).write_bytes(canonical_json(
+                        dict(clean=True, commit_sha=sha, target=target, protocol=1)))
+                return
+            regular(export, directory=True)
+            expected = set()
+            for member in bundle:
+                path = regular(export / member.name, directory=member.isdir())
+                expected.add(path)
+                if not member.isdir() and (not member.isfile() or
+                        read_bytes(path, member.name, member.size) != bundle.extractfile(member).read()):
+                    raise Refused('modified native build source')
+            if set(export.rglob('*')) != expected:
+                raise Refused('unexpected native build source')
+    return regular(output, directory=True)
+
+
+def native_archive(root, output, seed):
+    """Sign staged final bytes only, then independently read back the archive."""
+    import zipfile
+    regular(root, directory=True)
+    raw = read_bytes(regular(root / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES)
+    doc = golden_identity(raw)
+    target = doc['target']
+    if (doc['commit_sha'] != os.environ['GITHUB_SHA'] or target not in NATIVE_TARGETS
+            or root.name != f"fleet-watch-{os.environ['RELEASE_TAG']}-{NATIVE_TARGETS[target]}"):
+        raise Refused('native build identity does not match pinned release')
+    build = regular(output / target, directory=True)
+    if read_bytes(regular(build / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES) != raw:
+        raise Refused('native build record differs from clean export')
+    binaries = regular(build / 'release', directory=True)
+    suffix = '.exe' if '-windows-' in target else ''
+    names = [b + suffix for b in (*GOLDEN_BINS, 'fleet-watch', 'fw-hook-shim', 'fw-mcp')]
+    files = {}
+    for name in names:
+        staged = read_bytes(regular(root / name), name, MAX_IMAGE_BYTES)
+        if not staged or staged != read_bytes(regular(binaries / name), name, MAX_IMAGE_BYTES):
+            raise Refused('staged binary differs from build output')
+        if name.removesuffix('.exe') in GOLDEN_BINS:
+            files[name] = staged
+    for name in ('LICENSE', 'NOTICE'):
+        regular(root / name)
+    pub = load_public_key(os.path.join(PKG, 'rust', 'assets', 'update_key.pub'))
+    sidecar = sign_images(files, 'full', seed, pub, raw)
+    del files, staged
+    with (root / GOLDEN_FILE).open('xb') as stream:
+        stream.write(sidecar)
+    names.extend([GOLDEN_FILE, 'LICENSE', 'NOTICE'])
+    dest = Path('release-out') / (root.name + ('.zip' if suffix else '.tar.gz'))
+    dest.parent.mkdir(exist_ok=True)
+    regular(dest.parent, directory=True)
+    if suffix:
+        with zipfile.ZipFile(dest, 'x', zipfile.ZIP_DEFLATED) as z:
+            for name in names:
+                z.write(root / name, root.name + '/' + name)
+        with zipfile.ZipFile(dest) as z:
+            files = {n: z.read(root.name + '/' + n) for n in names}
+    else:
+        with tarfile.open(dest, 'x:gz') as tar:
+            for name in names:
+                tar.add(root / name, root.name + '/' + name, recursive=False)
+        with tarfile.open(dest) as tar:
+            files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
+    verify_golden(files, 'full', pub)
+    with Path(str(dest) + '.sha256').open('x', encoding='ascii') as checksum:
+        checksum.write(sha256_file(dest) + '  ' + dest.name + '\n')
+
+
+def sign_native():
+    try:
+        key = ED.from_hex(os.environ.pop('ORBIS_GOLDEN_RELEASE_SEED', ''), ED.SEED_LEN)
+    except ValueError:
+        raise SystemExit('missing or invalid release signing key') from None
+    stages = list(regular(Path('staging'), directory=True).glob('fleet-watch-*'))
+    if not stages:
+        raise Refused('missing native staging directory')
+    output = clean_export()
+    for directory in stages:
+        native_archive(directory, output, key)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['export']:
+        clean_export(sys.argv[2:])
+    elif sys.argv[1:] == ['sign-native']:
+        sign_native()
+    else:
+        raise SystemExit('expected export TARGET... or sign-native')
