@@ -88,12 +88,15 @@ pub(crate) fn inventory(live: Option<&LiveServices>) -> Result<Value, InventoryE
 
 fn read_inventory(db: &Connection) -> Result<Value, InventoryError> {
     let mut projects=rows(db,
- "SELECT json_object('id',project_id,'title',substr(title,1,?1),'root',workspace_root,'source','t3') FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title,project_id LIMIT ?2",
+ "SELECT json_object('id',project_id,'title',substr(title,1,?1),'root',workspace_root,'source','t3')
+ FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title,project_id LIMIT ?2",
  [MAX_TITLE_CHARS, MAX_PROJECTS as i64 + 1],
  )?;
     let mut leases=rows(db,
  "SELECT json_object('source','t3','thread_id',r.thread_id,'run_id',r.run_id,'status',r.status,'root',coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root))
- FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id LEFT JOIN projection_projects p ON p.project_id=t.project_id WHERE r.completed_at IS NULL ORDER BY r.run_id LIMIT ?1",
+ FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+ LEFT JOIN projection_projects p ON p.project_id=t.project_id
+ WHERE r.completed_at IS NULL ORDER BY r.run_id LIMIT ?1",
  [MAX_OPEN_RUNS as i64 + 1],
  )?;
     let count: i64 = db
