@@ -822,12 +822,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/standalone_cutover_route.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/subprocess_runner.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 5095,
-      "lineage_id": "rust/crates/fw-daemon/src/subprocess_runner.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/t3_quota.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1029,
@@ -1036,6 +1030,7 @@
   "retired_lineages": {
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
+    "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py"
   }
