@@ -26613,8 +26613,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const disp7 = has7 ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.win7d))) * 10) / 10 : Number(p.win7d)) : null;
       const exp5 = p.expected5h != null ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.expected5h))) * 10) / 10 : Number(p.expected5h)) : null;
       const exp7 = p.expected7d != null ? (isDrain ? Math.round(Math.max(0, Math.min(100, 100 - Number(p.expected7d))) * 10) / 10 : Number(p.expected7d)) : null;
-      const pct5 = has5 ? Math.max(3, Math.min(100, disp5)) : 100;
-      const pct7 = has7 ? Math.max(3, Math.min(100, disp7)) : 100;
+      const pct5 = has5 ? (p.id === "colab" && disp5 === 0 ? 0 : Math.max(3, Math.min(100, disp5))) : 100;
+      const pct7 = has7 ? (p.id === "colab" && disp7 === 0 ? 0 : Math.max(3, Math.min(100, disp7))) : 100;
       const suffix = isDrain ? " left" : p.id === "colab" ? " used" : "";
       const hasGap5 = has5 && p.expected5h != null;
       const hasGap7 = has7 && p.expected7d != null;
@@ -26635,8 +26635,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         : (isPro && exp7 != null
             ? (escapeHtml(fmtPctOrUnknown(disp7)) + suffix + ' <span style="color:var(--ink-3);">/ exp ' + escapeHtml(fmtPctOrUnknown(exp7)) + '</span>')
             : (escapeHtml(fmtPctOrUnknown(disp7)) + suffix));
-      const tick1 = (isPro && has5 && exp5 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp5) + '%" title="Expected remaining"></span>' : '';
-      const tick2 = (isPro && has7 && exp7 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp7) + '%" title="Expected weekly remaining"></span>' : '';
+      const tick1 = (isPro && has5 && exp5 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp5) + '%" title="' + (p.id === "colab" ? "Expected daily consumption" : "Expected remaining") + '"></span>' : '';
+      const tick2 = (isPro && has7 && exp7 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp7) + '%" title="' + (p.id === "colab" ? "Expected monthly consumption" : "Expected weekly remaining") + '"></span>' : '';
 
       const curPace = (p.pace === "Catch Up") ? "Catch-Up" : (p.pace === "Step Down" ? "Slow" : (p.pace || "Auto"));
       const isAutoPace = p.paceIsAuto === true || (p.paceIsAuto !== false && curPace === "Auto");
@@ -28556,8 +28556,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const suffix = isDrain ? " left" : p.id === "colab" ? " used" : "";
       const fill5 = !has5 ? "is-unknown" : (p.win5h >= 95 ? "danger" : (p.win5h > 80 ? "amber" : (p.color || "ok")));
       const fill7 = !has7 ? "is-unknown" : (p.win7d >= 95 ? "danger" : (p.win7d > 75 ? "amber" : (p.color || "ok")));
-      const w5 = has5 ? Math.max(3, Math.min(100, disp5)) : 100;
-      const w7 = has7 ? Math.max(3, Math.min(100, disp7)) : 100;
+      const w5 = has5 ? (p.id === "colab" && disp5 === 0 ? 0 : Math.max(3, Math.min(100, disp5))) : 100;
+      const w7 = has7 ? (p.id === "colab" && disp7 === 0 ? 0 : Math.max(3, Math.min(100, disp7))) : 100;
 
       if (state.mode === "default" || state.mode === "vibe") {
         card.className = "quota-card";
@@ -28584,7 +28584,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           (p.id === "colab" && typeof window.__fwRenderColabControlsHtml === "function" ? window.__fwRenderColabControlsHtml() : '');
       } else {
         const primaryPct = has7 ? disp7 : (has5 ? disp5 : null);
-        const barPct = primaryPct != null ? Math.max(3, Math.min(100, primaryPct)) : 100;
+        const barPct = primaryPct != null ? (p.id === "colab" && primaryPct === 0 ? 0 : Math.max(3, Math.min(100, primaryPct))) : 100;
         card.className = "simple-quota-row";
         card.innerHTML =
           '<div class="simple-quota-top">' +
@@ -43066,6 +43066,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function hydrateFromLive(data, opts) {
+    currentColabReading(data); // Invalidate cached success even when rendering is deferred.
     hydrateDelegatePreference(data?.toggles);
     renderFallbackModels(data);
     const forceRender = !!(opts && opts.force);

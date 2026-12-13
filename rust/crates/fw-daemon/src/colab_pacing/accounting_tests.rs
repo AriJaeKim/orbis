@@ -117,8 +117,9 @@ fn missing_empty_corrupt_redirected_and_oversized_are_not_zero() {
 #[test]
 fn utc_day_and_month_rollover_preserve_real_overage() {
     let dir = temp_root("colab-accounting-utc");
+    fs::write(dir.join("colab_balance.json"), r#"{"balance_cu":4000}"#).unwrap();
     let paths = [dir.join("budget.json")];
-    let read = |t| pacing_for_routes(None, None, Some(&paths), at(t));
+    let read = |t| pacing_for_routes(None, Some(&dir), Some(&paths), at(t));
     // At Dec 30 midnight 2774 settled leaves 200 CU over two days.
     fs::write(
         &paths[0],
@@ -152,6 +153,13 @@ fn balance_top_up_and_broken_balance_do_not_rewrite_the_bank() {
     .unwrap();
     let read = || pacing_for_routes(None, Some(&dir), Some(&paths), at("2026-12-15T12:00:00Z"));
     fs::write(&balance, r#"{"balance_cu":4000}"#).unwrap();
+    // A valid ledger alone cannot authorize dispatch without daemon storage.
+    held(&pacing_for_routes(
+        None,
+        None,
+        Some(&paths),
+        at("2026-12-15T12:00:00Z"),
+    ));
     let v = read();
     assert_eq!(v["banked_cu"], 2974.0);
     assert_eq!(v["total_cu"], 2974.0);
@@ -177,6 +185,7 @@ fn balance_top_up_and_broken_balance_do_not_rewrite_the_bank() {
 #[test]
 fn unknown_commitments_and_overflow_block_dispatch() {
     let dir = temp_root("colab-accounting-overflow");
+    fs::write(dir.join("colab_balance.json"), r#"{"balance_cu":4000}"#).unwrap();
     let paths = [dir.join("a"), dir.join("b")];
     for ledger in [
         json!({"period":"2026-12","spent":1e308}),
@@ -186,7 +195,7 @@ fn unknown_commitments_and_overflow_block_dispatch() {
         for p in &paths {
             fs::write(p, ledger.to_string()).unwrap();
         }
-        let v = pacing_for_routes(None, None, Some(&paths), at("2026-12-15T12:00:00Z"));
+        let v = pacing_for_routes(None, Some(&dir), Some(&paths), at("2026-12-15T12:00:00Z"));
         held(&v);
         if ledger.get("active").is_some() {
             assert_eq!(v["active_runtimes"], 2);
@@ -206,8 +215,9 @@ fn unknown_commitments_and_overflow_block_dispatch() {
 #[test]
 fn prior_month_active_reservation_and_missing_daily_coverage() {
     let dir = temp_root("colab-accounting-mixed");
+    fs::write(dir.join("colab_balance.json"), r#"{"balance_cu":4000}"#).unwrap();
     let paths = [dir.join("one"), dir.join("two")];
-    let read = || pacing_for_routes(None, None, Some(&paths), at("2027-01-15T00:00:00Z"));
+    let read = || pacing_for_routes(None, Some(&dir), Some(&paths), at("2027-01-15T00:00:00Z"));
     fs::write(
         &paths[0],
         r#"{"period":"2027-01","spent":1,"daily_date":"2027-01-15","daily_spent":1}"#,

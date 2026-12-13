@@ -67,7 +67,7 @@ test("rendered daily labels distinguish missing, zero and twice target", () => {
   assert.ok(a > 0 && b > a);
   const script = new vm.Script(html.slice(html.indexOf("  function fmtPctOrUnknown("), start) + html.slice(a, b));
   for (const [value, label] of [[null, "Unknown"], [0, "0% used"], [200, "200% used"]]) {
-    const provider = colabProvider({ ok: true, used_pct: 4, daily_used_pct: value });
+    const provider = colabProvider({ ok: true, used_pct: 0, daily_used_pct: value });
     let markup;
     script.runInNewContext({
       state: { mode: "default", providers: [provider] },
@@ -75,6 +75,20 @@ test("rendered daily labels distinguish missing, zero and twice target", () => {
       simpleMount: { appendChild: card => { markup = card.innerHTML; } }
     });
     assert.ok(markup.includes('class="meter-nums">' + label + '</span>'));
+    if (value === 0) assert.equal(markup.match(/width:0%/g)?.length, 2);
     assert.ok(markup.includes("Reservations unknown CU"));
   }
+});
+
+test("deferred hydration clears cached success before returning", () => {
+  const a = html.indexOf("  function hydrateFromLive(");
+  const b = html.indexOf("    try { if (window.fwUx5", a);
+  assert.ok(a > 0 && b > a);
+  window.__fwColabPacingCache = { ok: true };
+  window.__fwColabPacingAt = Date.now();
+  vm.runInNewContext(html.slice(a, b) + "} hydrateFromLive({ colab: { ok: false } });", {
+    window, currentColabReading, hydrateDelegatePreference() {}, renderFallbackModels() {},
+    shouldSkipBackgroundHydrate: () => true, updateLiveHeaderStatus() {}
+  });
+  assert.equal(currentColabReading({}), null);
 });

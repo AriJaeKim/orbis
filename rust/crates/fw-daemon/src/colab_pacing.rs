@@ -184,15 +184,13 @@ pub(crate) fn pacing_for_routes(
     };
     let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
     let mut snapshot = read_budget_snapshot(&refs, now);
-    if let Some(dir) = daemon_dir {
-        match read_balance(dir, now) {
-            Ok(balance) => snapshot.verified_provider_balance_cu = balance,
-            Err(()) => {
-                snapshot
-                    .sources_missing_or_unreadable
-                    .push(crate::colab_keepwarm::COLAB_BALANCE_FILE_NAME.into());
-                snapshot.coverage_complete = false;
-            }
+    match daemon_dir.ok_or(()).and_then(|dir| read_balance(dir, now)) {
+        Ok(balance) => snapshot.verified_provider_balance_cu = balance,
+        Err(()) => {
+            snapshot
+                .sources_missing_or_unreadable
+                .push(crate::colab_keepwarm::COLAB_BALANCE_FILE_NAME.into());
+            snapshot.coverage_complete = false;
         }
     }
     serde_json::json!(evaluate_colab_pacing_snapshot(
@@ -900,7 +898,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            2
         );
 
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
