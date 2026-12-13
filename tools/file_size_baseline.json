@@ -588,18 +588,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/colab_pacing.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/colab_routes.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 3150,
-      "lineage_id": "rust/crates/fw-daemon/src/colab_routes.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/context_policy.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2937,
-      "lineage_id": "rust/crates/fw-daemon/src/context_policy.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/custom_scripts.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 2412,
@@ -992,6 +980,8 @@
     }
   },
   "retired_lineages": {
+    "rust/crates/fw-daemon/src/colab_routes.rs": "rust/crates/fw-daemon/src/colab_routes.rs",
+    "rust/crates/fw-daemon/src/context_policy.rs": "rust/crates/fw-daemon/src/context_policy.rs",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
