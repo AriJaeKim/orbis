@@ -60,12 +60,17 @@ pub fn descriptor() -> Value {
     })
 }
 
-fn plan_windows(provider: &str, plan: &str) -> Option<&'static [(&'static str, f64)]> {
+fn plan_windows(
+    provider: &str,
+    plan: &str,
+    five_hour: Option<bool>,
+) -> Option<&'static [(&'static str, f64)]> {
     match (provider, plan) {
         ("anthropic", "pro") | ("anthropic", "team-premium") => {
             Some(&[("five_hour", 300.0), ("weekly", 10080.0)])
         }
-        ("openai", "plus") => Some(&[("five_hour", 300.0), ("weekly", 10080.0)]),
+        ("openai", "pro") if five_hour == Some(false) => Some(&[("weekly", 10080.0)]),
+        ("openai", "plus" | "pro") => Some(&[("five_hour", 300.0), ("weekly", 10080.0)]),
         ("openai", "prolite") => Some(&[("weekly", 10080.0)]),
         ("gemini", "antigravity") | ("antigravity_claude", "antigravity") => {
             Some(&[("five_hour", 300.0), ("weekly", 10080.0)])
@@ -95,7 +100,8 @@ fn has_valid_plan_windows(candidate: &Map<String, Value>, required_provider: &st
     let Some(plan) = candidate.get("plan").and_then(Value::as_str) else {
         return false;
     };
-    let Some(expected) = plan_windows(required_provider, plan) else {
+    let five_hour = candidate.get("five_hour_applicable").and_then(Value::as_bool);
+    let Some(expected) = plan_windows(required_provider, plan, five_hour) else {
         return false;
     };
     let Some(meters) = candidate.get("meters").and_then(Value::as_array) else {

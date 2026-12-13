@@ -497,7 +497,9 @@ where
     while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
         if Instant::now() >= next {
             let started = Instant::now();
-            match poll() {
+            let sample = poll();
+            let valid = matches!(sample, Ok(Value::Object(_)));
+            match sample {
                 Ok(Value::Object(mut s)) => {
                     s.entry("error").or_insert(Value::Null);
                     status = Value::Object(s);
@@ -518,6 +520,7 @@ where
             // Only the primary publishes its PID and heartbeat to the shared file.
             if !options.shared_state {
                 atomic(&path, &bytes, None)?;
+                let _ = crate::balance_input::publish(dir, &status, valid);
             }
             if let Some(store) = &mut telemetry {
                 store.record_heartbeat(
