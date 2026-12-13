@@ -778,6 +778,8 @@ pub struct ToggleState {
     pub pace_goal: Option<PaceGoal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_delegation: Option<AutoDelegationSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_tempo: Option<String>,
     #[serde(default)]
     pub pq_tls: crate::tls::Mode,
     #[serde(default)]
@@ -814,6 +816,7 @@ impl Default for ToggleState {
             providers: BTreeMap::new(),
             pace_goal: None,
             auto_delegation: None,
+            build_tempo: None,
             pq_tls: Default::default(),
             provider_pacing: BTreeMap::new(),
             burn_mode_models: BTreeMap::new(),
@@ -836,6 +839,11 @@ impl ToggleState {
         }
         if let Some(delegation) = &self.auto_delegation {
             delegation.validate()?;
+        }
+        if let Some(tempo) = &self.build_tempo
+            && !matches!(tempo.as_str(), "safe" | "fast")
+        {
+            return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
         if self.schema_version != TOGGLES_SCHEMA_VERSION {
             return Err(ToggleError::StoreUnavailable);
@@ -1088,6 +1096,8 @@ pub struct TogglePatch {
     pub pace_goal: Option<PaceGoal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_delegation: Option<AutoDelegationSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_tempo: Option<String>,
     #[serde(default)]
     pub provider_pacing: Option<BTreeMap<String, Option<ProviderPacingPatch>>>,
     #[serde(default)]
@@ -1129,6 +1139,11 @@ impl TogglePatch {
         }
         if let Some(delegation) = &self.auto_delegation {
             delegation.validate()?;
+        }
+        if let Some(tempo) = &self.build_tempo
+            && !matches!(tempo.as_str(), "safe" | "fast")
+        {
+            return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
         if let Some(rules) = &self.auto_routing_rules {
             validate_rules(rules).map_err(ToggleError::InvalidInput)?;
@@ -1422,6 +1437,9 @@ impl ToggleStore {
         if let Some(delegation) = &patch.auto_delegation {
             next.auto_delegation = Some(delegation.clone());
         }
+        if let Some(tempo) = &patch.build_tempo {
+            next.build_tempo = Some(tempo.clone());
+        }
         if let Some(pacing) = &patch.provider_pacing {
             for (key, maybe_patch) in pacing {
                 match maybe_patch {
@@ -1657,6 +1675,17 @@ mod tests {
         ] {
             assert!(parse_toggle_patch(invalid.to_string().as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn build_tempo_round_trip_and_bounds() {
+        let store = ToggleStore::new(temp_root("fw-build-tempo"));
+        for tempo in ["safe", "fast"] {
+            let patch = parse_toggle_patch(json!({"build_tempo": tempo}).to_string().as_bytes()).unwrap();
+            store.apply_patch(&patch, 1).unwrap();
+            assert_eq!(store.load().unwrap().build_tempo.as_deref(), Some(tempo));
+        }
+        assert!(parse_toggle_patch(json!({"build_tempo": "turbo"}).to_string().as_bytes()).is_err());
     }
 
     #[test]
