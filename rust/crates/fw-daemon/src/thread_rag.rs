@@ -41,40 +41,15 @@ pub const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_SNIPPET_CHARS: usize = 280;
 /// Minimum character length for a query token to be treated as substantive.
 pub const MIN_SUBSTANTIVE_TERM_CHARS: usize = 3;
-/// BM25 tuning constants.
-const BM25_K1: f64 = 1.2;
-const BM25_B: f64 = 0.75;
-/// Title match multiplier applied to BM25 term contribution.
-pub(crate) const TITLE_MATCH_BOOST: f64 = 1.35;
-/// Bonus added when an exact multi-term phrase appears in a lexically eligible document.
-pub(crate) const EXACT_PHRASE_BONUS: f64 = 2.0;
-/// Minimum character-trigram overlap ratio required before awarding a trigram bonus.
-const MIN_TRIGRAM_OVERLAP_RATIO: f64 = 0.35;
-/// Multiplier applied to qualifying character-trigram overlap ratios.
-pub(crate) const TRIGRAM_BONUS_WEIGHT: f64 = 1.25;
-/// Decimal rounding factor for serialized hit scores (3 decimal places).
-const SCORE_ROUND_SCALE: f64 = 1000.0;
-/// Minimum distinct substantive terms that must match when a query has 2+ substantive terms.
-pub const MIN_MULTI_TERM_MATCHES: usize = 2;
-/// Minimum fraction of substantive query terms that must match for multi-term queries.
-pub const MIN_MULTI_TERM_COVERAGE_RATIO: f64 = 0.50;
-/// Alternate match count threshold for long queries (5+ terms) with strong BM25 signal.
-const MIN_LONG_QUERY_STRONG_MATCHES: usize = 3;
-/// Minimum total relevance score required for a document to be returned as a hit.
-pub const MIN_BM25_RELEVANCE_SCORE: f64 = 0.25;
-/// Strong BM25 score threshold for long-query multi-term hits below the default coverage ratio.
-const MIN_STRONG_BM25_SCORE: f64 = 1.50;
+use crate::thread_rank::{Doc, Inputs, Params, rank};
+pub use crate::thread_rank::{MIN_MULTI_TERM_MATCHES, MIN_MULTI_TERM_COVERAGE_RATIO, MIN_BM25_RELEVANCE_SCORE};
+pub(crate) use crate::thread_rank::{TITLE_MATCH_BOOST, EXACT_PHRASE_BONUS, TRIGRAM_BONUS_WEIGHT};
 /// Minimum byte length of an identifier sub-part emitted alongside a compound token.
 const MIN_TOKEN_PART_BYTES: usize = 2;
 /// Maximum leading UTF-8 characters scanned when computing character-trigram overlap.
-const MAX_TRIGRAM_CHARS: usize = 4_096;
+pub(crate) const MAX_TRIGRAM_CHARS: usize = 4_096;
 /// Fixed width of a character trigram window.
 const TRIGRAM_WINDOW_LEN: usize = 3;
-/// Minimum indexed document count before corpus-wide single-term frequency suppression applies.
-const MIN_CORPUS_FOR_DF_FILTER: usize = 5;
-/// Maximum document-frequency ratio allowed for a single-term query in a multi-doc corpus.
-const MAX_SINGLE_TERM_DOC_FREQ_RATIO: f64 = 0.60;
-
 /// Sorted English stopwords and meta-conversation fillers stripped before thread RAG retrieval.
 /// Tokens shorter than [`MIN_SUBSTANTIVE_TERM_CHARS`] are also filtered out automatically.
 pub const RAG_QUERY_STOPWORDS: &[&str] = &[
@@ -544,19 +519,18 @@ fn build_query_trigram_index(text: &str) -> HashMap<[char; TRIGRAM_WINDOW_LEN], 
 }
 
 /// Streams `[char; 3]` windows over the leading [`MAX_TRIGRAM_CHARS`] characters of `lower_text`
-/// and computes the overlap bonus against `query_trigrams` without allocating per-document sets.
-fn compute_trigram_bonus(
+/// and counts the overlap against `query_trigrams` without allocating per-document sets.
+fn trigram_overlap(
     lower_text: &str,
     query_trigrams: &HashMap<[char; TRIGRAM_WINDOW_LEN], usize>,
     seen_query_trigrams: &mut [bool],
-) -> f64 {
+) -> usize {
     if query_trigrams.is_empty() {
-        return 0.0;
+        return 0;
     }
     seen_query_trigrams.fill(false);
     let target = query_trigrams.len();
     let mut overlap = 0_usize;
-    let mut has_doc_trigram = false;
     let mut window = ['\0'; TRIGRAM_WINDOW_LEN];
     let mut filled = 0_usize;
     for ch in lower_text.chars().take(MAX_TRIGRAM_CHARS) {
@@ -572,7 +546,6 @@ fn compute_trigram_bonus(
             window[2] = ch;
         }
         if !window[0].is_whitespace() && !window[1].is_whitespace() && !window[2].is_whitespace() {
-            has_doc_trigram = true;
             if let Some(&id) = query_trigrams.get(&window)
                 && !seen_query_trigrams[id]
             {
@@ -584,15 +557,7 @@ fn compute_trigram_bonus(
             }
         }
     }
-    if !has_doc_trigram {
-        return 0.0;
-    }
-    let ratio = overlap as f64 / target as f64;
-    if ratio >= MIN_TRIGRAM_OVERLAP_RATIO {
-        ratio * TRIGRAM_BONUS_WEIGHT
-    } else {
-        0.0
-    }
+    overlap
 }
 
 fn extract_snippet(scrubbed: &str, matched_terms: &[String]) -> String {
@@ -629,6 +594,15 @@ pub fn search_records(
     threads: &[ThreadRecord],
     delegates: &[DelegateRun],
     req: &ThreadRagQuery,
+) -> Result<ThreadRagSearchResult, &'static str> {
+    search_projected(threads, delegates, req, |_| {})
+}
+
+pub(crate) fn search_projected(
+    threads: &[ThreadRecord],
+    delegates: &[DelegateRun],
+    req: &ThreadRagQuery,
+    inspect: impl FnOnce(&Inputs),
 ) -> Result<ThreadRagSearchResult, &'static str> {
     let trimmed_query = req.query.trim();
     if trimmed_query.is_empty() || trimmed_query.len() > MAX_QUERY_BYTES {
@@ -805,83 +779,46 @@ pub fn search_records(
         }
     }
 
-    let n_docs = total_docs as f64;
-    let avg_dl = if total_docs == 0 {
-        1.0
-    } else {
-        total_doc_len as f64 / n_docs
-    };
-
-    let idfs: Vec<f64> = df
-        .iter()
-        .map(|&doc_freq| {
-            let df_f = doc_freq as f64;
-            ((n_docs - df_f + 0.5) / (df_f + 0.5) + 1.0).ln()
-        })
-        .collect();
-
-    let mut seen_query_trigrams = vec![false; query_trigrams.len()];
-    let mut scored: Vec<ThreadRagHit> = Vec::new();
-    for doc in &candidates {
+    // Stable sort keeps original position as the last tie breaker, including delegates.
+    let mut order: Vec<_> = (0..candidates.len()).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (&candidates[i], &candidates[j]);
+        b.created_at.cmp(a.created_at)
+            .then_with(|| a.thread_id.cmp(b.thread_id))
+            .then_with(|| a.message_id.cmp(&b.message_id))
+    });
+    let mut ties = vec![0; candidates.len()];
+    for (ordinal, index) in order.into_iter().enumerate() {
+        ties[index] = ordinal;
+    }
+    let mut seen = vec![false; query_trigrams.len()];
+    let docs = candidates.iter_mut().enumerate().map(|(index, doc)| {
+        let lower = doc.scrubbed_text.to_lowercase();
+        Doc {
+            alias: format!("d-{:06}", index + 1),
+            len: doc.doc_len,
+            tf: std::mem::take(&mut doc.term_counts),
+            title_hit: thread_meta[doc.thread_id].title_term_counts.iter().map(|&n| n > 0).collect(),
+            phrase_hit: total_query_terms > 1 && lower.contains(&query_lower),
+            trigram_overlap: trigram_overlap(&lower, &query_trigrams, &mut seen),
+            trigram_total: query_trigrams.len(),
+            tie_order: ties[index],
+        }
+    }).collect();
+    let input = Inputs { doc_count: total_docs, total_doc_len, df, docs };
+    inspect(&input);
+    let ranked = rank(&input, &Params { search_limit: limit, ..Params::default() });
+    let total_matches = ranked.total;
+    let mut scored = Vec::with_capacity(ranked.hits.len());
+    for (index, rounded_score) in ranked.hits {
+        let doc = &candidates[index];
         let entry = &thread_meta[doc.thread_id];
-        let mut bm25 = 0.0_f64;
-        let mut matched_count = 0_usize;
-        for (idx, &freq) in doc.term_counts.iter().enumerate() {
-            if freq > 0 {
-                matched_count += 1;
-                let tf_f = freq as f64;
-                let denom = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc.doc_len as f64 / avg_dl));
-                let mut contrib = idfs[idx] * (tf_f * (BM25_K1 + 1.0)) / denom;
-                if entry.title_term_counts[idx] > 0 {
-                    contrib *= TITLE_MATCH_BOOST;
-                }
-                bm25 += contrib;
-            }
-        }
-
-        if matched_count == 0 {
-            continue;
-        }
-        if total_query_terms == 1 {
-            if total_docs >= MIN_CORPUS_FOR_DF_FILTER {
-                let doc_freq = df[0] as f64;
-                if doc_freq / n_docs > MAX_SINGLE_TERM_DOC_FREQ_RATIO {
-                    continue;
-                }
-            }
-        } else {
-            let coverage = matched_count as f64 / total_query_terms as f64;
-            let meets_multi_term_gate = matched_count >= MIN_MULTI_TERM_MATCHES
-                && (coverage >= MIN_MULTI_TERM_COVERAGE_RATIO
-                    || (matched_count >= MIN_LONG_QUERY_STRONG_MATCHES
-                        && bm25 >= MIN_STRONG_BM25_SCORE));
-            if !meets_multi_term_gate {
-                continue;
-            }
-        }
-
-        let lower_text = doc.scrubbed_text.to_lowercase();
-        let phrase_bonus = if total_query_terms > 1 && lower_text.contains(&query_lower) {
-            EXACT_PHRASE_BONUS
-        } else {
-            0.0
-        };
-
-        let trigram_bonus =
-            compute_trigram_bonus(&lower_text, &query_trigrams, &mut seen_query_trigrams);
-
-        let total_score = bm25 + phrase_bonus + trigram_bonus;
-        if total_score < MIN_BM25_RELEVANCE_SCORE {
-            continue;
-        }
-        let matched_terms: Vec<String> = doc
-            .term_counts
+        let matched_terms: Vec<String> = input.docs[index].tf
             .iter()
             .enumerate()
             .filter(|&(_, &freq)| freq > 0)
             .map(|(idx, _)| query_terms[idx].clone())
             .collect();
-        let rounded_score = (total_score * SCORE_ROUND_SCALE).round() / SCORE_ROUND_SCALE;
         let snippet = extract_snippet(&doc.scrubbed_text, &matched_terms);
         let thread = entry.thread;
         scored.push(ThreadRagHit {
@@ -901,17 +838,6 @@ pub fn search_records(
             snippet,
         });
     }
-
-    scored.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| b.created_at.cmp(&a.created_at))
-            .then_with(|| a.thread_id.cmp(&b.thread_id))
-            .then_with(|| a.message_id.cmp(&b.message_id))
-    });
-
-    let total_matches = scored.len();
-    scored.truncate(limit);
 
     Ok(ThreadRagSearchResult {
         schema_version: SCHEMA_VERSION,
@@ -1608,11 +1534,8 @@ mod tests {
         // Trigram bonus direct check: identical strings achieve full overlap, whitespace-only returns 0.
         let q_idx = build_query_trigram_index("rag_sqlite tuning");
         let mut seen = vec![false; q_idx.len()];
-        assert!(
-            compute_trigram_bonus("rag_sqlite tuning", &q_idx, &mut seen)
-                >= MIN_TRIGRAM_OVERLAP_RATIO * TRIGRAM_BONUS_WEIGHT
-        );
-        assert_eq!(compute_trigram_bonus("   \t\n  ", &q_idx, &mut seen), 0.0);
+        assert_eq!(trigram_overlap("rag_sqlite tuning", &q_idx, &mut seen), q_idx.len());
+        assert_eq!(trigram_overlap("   \t\n  ", &q_idx, &mut seen), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

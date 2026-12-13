@@ -3,7 +3,7 @@ use super::*;
 const MAX_ID_BYTES: usize = 64;
 const MAX_NAME_BYTES: usize = 120;
 const MAX_EVAL_FIELD_BYTES: usize = 1_024;
-const MAX_PARAMS_BYTES: usize = 16 << 10;
+pub(crate) const MAX_PARAMS_BYTES: usize = 16 << 10;
 /// Upper bound on `max_epochs`, which also bounds the append-only history.
 pub const MAX_EPOCHS_LIMIT: u32 = 500;
 const MAX_BUDGET_CAP_USD: f64 = 10_000.0;

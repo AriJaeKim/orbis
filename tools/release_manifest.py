@@ -255,3 +255,170 @@ def verify_release_file(path, entry):
     if h != entry['sha256']:
         raise Refused('sha256 of %s does not match the signed manifest (%s != %s): the file was altered or corrupted'
                       % (os.path.basename(path), h, entry['sha256']))
+
+
+# Golden artifact identity is read as data. Never execute a staged image.
+GOLDEN_BINS = ('fw-daemon', 'fw-golden', 'fw-golden-worker')
+GOLDEN_FILE = 'golden-artifacts.json'
+BUILD_RECORD = 'golden-build.json'
+FRAME_START = b'ORBIS_GOLDEN_V1_BEGIN'
+FRAME_END = b'ORBIS_GOLDEN_V1_END'
+MAX_IMAGE_BYTES = 512 << 20
+MAX_FRAME_BYTES = 1024
+MAX_SIDECAR_BYTES = 128 << 10
+
+
+def golden_identity(raw):
+    try:
+        doc = decode_json(raw)
+        if (isinstance(doc, dict) and len(raw) <= MAX_FRAME_BYTES
+                and set(doc) == {'clean', 'commit_sha', 'protocol', 'target'}
+                and doc['clean'] is True and type(doc['protocol']) is int and doc['protocol'] == 1
+                and re.fullmatch('[0-9a-f]{40}', doc['commit_sha'])
+                and re.fullmatch('[a-z0-9_]+(-[a-z0-9_.]+){2,}', doc['target'])
+                and canonical_json(doc) == raw):
+            return doc
+    except (ValueError, TypeError):
+        pass
+    raise Refused('invalid golden build identity')
+
+
+def golden_fields(files, profile, identity):
+    if profile not in ('headless', 'barebones', 'essential', 'full'):
+        raise Refused('invalid golden profile')
+    doc = golden_identity(identity)
+    suffix = '.exe' if '-windows-' in doc['target'] else ''
+    artifacts = {}
+    for name in GOLDEN_BINS:
+        file = name + suffix
+        data = files.get(file)
+        if (not data or len(data) > MAX_IMAGE_BYTES or (name if suffix else name + '.exe') in files
+                or data.count(FRAME_START) != 1 or data.count(FRAME_END) != 1
+                or FRAME_START + identity + FRAME_END not in data):
+            raise Refused('missing, duplicate or mismatched build frame in ' + name)
+        artifacts[name] = dict(file=file, bytes=len(data), sha256=sha256_bytes(data))
+    return dict(doc, version=1, kind='orbis-golden', profile=profile, artifacts=artifacts)
+
+
+def verify_golden(files, profile, pub):
+    try:
+        raw = files[GOLDEN_FILE]
+        if len(raw) > MAX_SIDECAR_BYTES:
+            raise Refused('oversized golden sidecar')
+        signed = decode_json(raw)
+        identity = canonical_json({k: signed[k] for k in ('clean', 'commit_sha', 'protocol', 'target')})
+        expected = golden_fields(files, profile, identity)
+        sig = ED.from_hex(signed['signature'], ED.SIGNATURE_LEN)
+        if (canonical_json(dict(expected, signature=ED.to_hex(sig))) == raw
+                and ED.verify(pub, canonical_json(expected), sig)):
+            return
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise Refused('invalid golden sidecar')
+
+
+def sign_golden(root, profile, seed, pub, record=None):
+    def read(name, limit):
+        path = os.path.join(root, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise Refused('missing or linked golden input ' + name)
+        return read_bytes(path, name, limit)
+
+    identity = record if record is not None else read(BUILD_RECORD, MAX_FRAME_BYTES)
+    files = {n: read(n, MAX_IMAGE_BYTES) for b in GOLDEN_BINS for n in (b, b + '.exe')
+             if os.path.lexists(os.path.join(root, n))}
+    doc = golden_fields(files, profile, identity)
+    doc['signature'] = ED.to_hex(ED.sign(seed, canonical_json(doc)))
+    files[GOLDEN_FILE] = canonical_json(doc)
+    verify_golden(files, profile, pub)
+    return files[GOLDEN_FILE]
+
+
+def golden_profile(spec, entries=None, zip_bytes=None):
+    # Keep the old reference sizes separate from measured per-release sizes.
+    fp = spec['footprint']
+    spec['components'].extend(GOLDEN_BINS[1:])
+    fp['reference_before_golden'] = {key: fp.pop(key) for key in (
+        'uncompressed_mb', 'exact_core_mb', 'zip_mb', 'total_with_addons_mb',
+        'uncompressed', 'binary_sizes_mb')}
+    fp['uncompressed'] = 'See signed release for measured core binary sizes'
+    fp['binary_sizes_bytes'] = {b: None for b in spec['binaries']}
+    fp['zip_bytes'] = zip_bytes
+    if entries is not None:
+        for b in spec['binaries']:
+            name = b if b in entries else b + '.exe'
+            fp['binary_sizes_bytes'][b] = len(entries[name][1])
+        fp['uncompressed'] = '%d bytes of core binaries' % sum(fp['binary_sizes_bytes'].values())
+    return spec
+
+
+def clean_export():
+    """Export the pinned commit for a locked build, excluding ignored local files."""
+    import subprocess
+    import tarfile
+    import tempfile
+    from pathlib import Path
+    sha = os.environ['GITHUB_SHA']
+    if (not re.fullmatch('[0-9a-f]{40}', sha)
+            or subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() != sha
+            or subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'])):
+        raise Refused('release requires a clean pinned checkout')
+    export = Path(os.environ['RUNNER_TEMP']) / 'orbis-native'
+    export.mkdir(mode=0o700)
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(['git', 'archive', '--format=tar', sha], stdout=archive, check=True)
+        archive.seek(0)
+        with tarfile.open(fileobj=archive) as bundle:
+            bundle.extractall(export, filter='data')
+
+
+def native_archive(root, target, seed):
+    """Sign staged final bytes only, then independently read back the archive."""
+    import tarfile
+    import zipfile
+    from pathlib import Path
+    root = Path(root)
+    pub = load_public_key(os.path.join(PKG, 'rust', 'assets', 'update_key.pub'))
+    record = canonical_json(dict(clean=True, commit_sha=os.environ['GITHUB_SHA'], target=target, protocol=1))
+    sidecar = sign_golden(root, 'full', seed, pub, record)
+    with (root / GOLDEN_FILE).open('xb') as stream:
+        stream.write(sidecar)
+    suffix = '.exe' if '-windows-' in target else ''
+    names = [b + suffix for b in (*GOLDEN_BINS, 'fleet-watch', 'fw-hook-shim', 'fw-mcp')]
+    names.extend([GOLDEN_FILE, 'LICENSE', 'NOTICE'])
+    if any((root / n).is_symlink() or not (root / n).is_file() for n in names):
+        raise Refused('unexpected native stage')
+    dest = Path('release-out') / (root.name + ('.zip' if suffix else '.tar.gz'))
+    dest.parent.mkdir(exist_ok=True)
+    if suffix:
+        with zipfile.ZipFile(dest, 'x', zipfile.ZIP_DEFLATED) as z:
+            for name in names:
+                z.write(root / name, root.name + '/' + name)
+        with zipfile.ZipFile(dest) as z:
+            files = {n: z.read(root.name + '/' + n) for n in names}
+    else:
+        with tarfile.open(dest, 'x:gz') as tar:
+            for name in names:
+                tar.add(root / name, root.name + '/' + name, recursive=False)
+        with tarfile.open(dest) as tar:
+            files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
+    verify_golden(files, 'full', pub)
+    Path(str(dest) + '.sha256').write_text(sha256_file(dest) + '  ' + dest.name + '\n', encoding='ascii')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['export']:
+        clean_export()
+    elif sys.argv[1:] == ['sign-native']:
+        from pathlib import Path
+        try:
+            key = ED.from_hex(os.environ.pop('ORBIS_GOLDEN_RELEASE_SEED', ''), ED.SEED_LEN)
+        except ValueError:
+            raise SystemExit('missing or invalid release signing key') from None
+        stages = list(Path('staging').glob('fleet-watch-*'))
+        if not stages:
+            raise Refused('missing native staging directory')
+        for directory in stages:
+            native_archive(directory, (directory / BUILD_RECORD).read_text(encoding='ascii').strip(), key)
+    else:
+        raise SystemExit('expected export or sign-native')

@@ -297,6 +297,7 @@ fn execute() -> io::Result<Value> {
     Ok(json!({"ok":true,"action":cli.action.trim_start_matches("--")}))
 }
 fn main() -> ExitCode {
+    fw_daemon::golden::retain_build_identity();
     #[cfg(windows)]
     release_background_console();
     let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));

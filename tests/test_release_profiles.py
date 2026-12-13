@@ -30,6 +30,11 @@ class ReleaseProfileTests(unittest.TestCase):
         self.package.mkdir(parents=True, exist_ok=True)
         for name in release.BINARIES:
             (self.package / name).write_text(f"fixture for {name}\n", encoding="utf-8")
+        identity = release.UU.canonical_json(dict(clean=True, commit_sha="a"*40,
+                                                  protocol=1, target="x86_64-unknown-linux-gnu"))
+        (self.package / release.UU.BUILD_RECORD).write_bytes(identity)
+        for binary in release.UU.GOLDEN_BINS:
+            (self.package / binary).write_bytes(binary.encode() + release.UU.FRAME_START + identity + release.UU.FRAME_END)
         for doc in release.RELEASE_DOCS:
             (self.package / doc).write_bytes((ROOT / doc).read_bytes())
         package_paths = patch.multiple(
@@ -58,49 +63,49 @@ class ReleaseProfileTests(unittest.TestCase):
 
         headless = manifest["profiles"]["headless"]
         self.assertEqual(headless["label"], "Headless Server")
-        self.assertEqual(headless["binaries"], ["fleet-watch", "fw-daemon", "fw-mcp"])
-        self.assertEqual(headless["footprint"]["uncompressed_mb"], 14.2)
-        self.assertEqual(headless["footprint"]["exact_core_mb"], 14.21)
-        self.assertEqual(headless["footprint"]["zip_mb"], 5.5)
+        self.assertEqual(headless["binaries"], ["fleet-watch", "fw-daemon", "fw-mcp", "fw-golden", "fw-golden-worker"])
+        self.assertEqual(headless["footprint"]["reference_before_golden"]["uncompressed_mb"], 14.2)
+        self.assertEqual(headless["footprint"]["reference_before_golden"]["exact_core_mb"], 14.21)
+        self.assertEqual(headless["footprint"]["reference_before_golden"]["zip_mb"], 5.5)
         self.assertEqual(headless["footprint"]["addons_total_mb"], 0.0)
-        self.assertEqual(headless["footprint"]["total_with_addons_mb"], 14.2)
+        self.assertEqual(headless["footprint"]["reference_before_golden"]["total_with_addons_mb"], 14.2)
         self.assertEqual(headless["footprint"]["recommended_min_ram"], "128 MB")
         self.assertEqual(
-            headless["footprint"]["binary_sizes_mb"],
+            headless["footprint"]["reference_before_golden"]["binary_sizes_mb"],
             {"fw-daemon": 8.27, "fleet-watch": 2.49, "fw-mcp": 3.45},
         )
         self.assertEqual(headless["footprint"]["addons_mb"], {})
 
         barebones = manifest["profiles"]["barebones"]
         self.assertEqual(barebones["label"], "Barebones")
-        self.assertEqual(barebones["binaries"], ["fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp"])
-        self.assertEqual(barebones["footprint"]["uncompressed_mb"], 16.6)
-        self.assertEqual(barebones["footprint"]["exact_core_mb"], 16.58)
-        self.assertEqual(barebones["footprint"]["zip_mb"], 6.4)
+        self.assertEqual(barebones["binaries"], ["fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp", "fw-golden", "fw-golden-worker"])
+        self.assertEqual(barebones["footprint"]["reference_before_golden"]["uncompressed_mb"], 16.6)
+        self.assertEqual(barebones["footprint"]["reference_before_golden"]["exact_core_mb"], 16.58)
+        self.assertEqual(barebones["footprint"]["reference_before_golden"]["zip_mb"], 6.4)
         self.assertEqual(barebones["footprint"]["addons_total_mb"], 3.34)
-        self.assertEqual(barebones["footprint"]["total_with_addons_mb"], 19.9)
+        self.assertEqual(barebones["footprint"]["reference_before_golden"]["total_with_addons_mb"], 19.9)
         self.assertEqual(barebones["footprint"]["recommended_min_ram"], "256 MB")
         self.assertEqual(barebones["footprint"]["addons_mb"], {"web-ui": 3.34})
 
         essential = manifest["profiles"]["essential"]
         self.assertEqual(essential["label"], "Pared Down (Essential)")
-        self.assertEqual(essential["binaries"], ["fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp"])
-        self.assertEqual(essential["footprint"]["uncompressed_mb"], 16.6)
-        self.assertEqual(essential["footprint"]["exact_core_mb"], 16.58)
-        self.assertEqual(essential["footprint"]["zip_mb"], 6.4)
+        self.assertEqual(essential["binaries"], ["fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp", "fw-golden", "fw-golden-worker"])
+        self.assertEqual(essential["footprint"]["reference_before_golden"]["uncompressed_mb"], 16.6)
+        self.assertEqual(essential["footprint"]["reference_before_golden"]["exact_core_mb"], 16.58)
+        self.assertEqual(essential["footprint"]["reference_before_golden"]["zip_mb"], 6.4)
         self.assertEqual(essential["footprint"]["addons_total_mb"], 3.46)
-        self.assertEqual(essential["footprint"]["total_with_addons_mb"], 20.0)
+        self.assertEqual(essential["footprint"]["reference_before_golden"]["total_with_addons_mb"], 20.0)
         self.assertEqual(essential["footprint"]["recommended_min_ram"], "256-512 MB")
         self.assertEqual(essential["footprint"]["addons_mb"], {"web-ui": 3.34, "android-apk": 0.12})
 
         full = manifest["profiles"]["full"]
         self.assertEqual(full["label"], "Full")
-        self.assertEqual(full["binaries"], ["fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp"])
-        self.assertEqual(full["footprint"]["uncompressed_mb"], 16.6)
-        self.assertEqual(full["footprint"]["exact_core_mb"], 16.58)
-        self.assertEqual(full["footprint"]["zip_mb"], 6.4)
+        self.assertEqual(full["binaries"], ["fleet-watch", "fw-daemon", "fw-hook-shim", "fw-mcp", "fw-golden", "fw-golden-worker"])
+        self.assertEqual(full["footprint"]["reference_before_golden"]["uncompressed_mb"], 16.6)
+        self.assertEqual(full["footprint"]["reference_before_golden"]["exact_core_mb"], 16.58)
+        self.assertEqual(full["footprint"]["reference_before_golden"]["zip_mb"], 6.4)
         self.assertEqual(full["footprint"]["addons_total_mb"], 6.91)
-        self.assertEqual(full["footprint"]["total_with_addons_mb"], 23.5)
+        self.assertEqual(full["footprint"]["reference_before_golden"]["total_with_addons_mb"], 23.5)
         self.assertEqual(full["footprint"]["recommended_min_ram"], "512 MB")
         self.assertEqual(
             full["footprint"]["addons_mb"],
@@ -111,13 +116,15 @@ class ReleaseProfileTests(unittest.TestCase):
         for name, spec in manifest["profiles"].items():
             with self.subTest(arithmetic=name):
                 fp = spec["footprint"]
-                core_sum = round(sum(fp["binary_sizes_mb"].values()), 2)
+                self.assertEqual(fp["binary_sizes_bytes"], dict.fromkeys(spec["binaries"]))
+                reference = fp["reference_before_golden"]
+                core_sum = round(sum(reference["binary_sizes_mb"].values()), 2)
                 addons_sum = round(sum(fp["addons_mb"].values()), 2)
-                self.assertEqual(core_sum, fp["exact_core_mb"])
-                self.assertEqual(round(core_sum, 1), fp["uncompressed_mb"])
+                self.assertEqual(core_sum, reference["exact_core_mb"])
+                self.assertEqual(round(core_sum, 1), reference["uncompressed_mb"])
                 self.assertEqual(addons_sum, fp["addons_total_mb"])
-                self.assertEqual(round(core_sum + addons_sum, 1), fp["total_with_addons_mb"])
-                self.assertEqual(set(fp["binary_sizes_mb"]), set(spec["binaries"]))
+                self.assertEqual(round(core_sum + addons_sum, 1), reference["total_with_addons_mb"])
+                self.assertEqual(set(reference["binary_sizes_mb"]) | {"fw-golden", "fw-golden-worker"}, set(spec["binaries"]))
 
     def test_manifest_filename_mapping(self):
         self.assertEqual(release.manifest_filename("full"), "manifest.json")
@@ -165,13 +172,13 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertNotIn("fw-hook-shim", entries)
         self.assertEqual(
             set(entries),
-            {"fleet-watch", "fw-daemon", "fw-mcp", *release.RELEASE_DOCS, "VERSION", "update_key.pub"},
+            {"fleet-watch", "fw-daemon", "fw-mcp", "fw-golden", "fw-golden-worker", release.UU.GOLDEN_FILE, *release.RELEASE_DOCS, "VERSION", "update_key.pub"},
         )
         manifest_path = out_dir / "manifest-headless.json"
         self.assertFalse((out_dir / "manifest.json").exists())
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["profile"]["id"], "headless")
-        self.assertEqual(manifest["profile"]["footprint"]["uncompressed_mb"], 14.2)
+        self.assertEqual(manifest["profile"]["footprint"]["reference_before_golden"]["uncompressed_mb"], 14.2)
         self.run_cli(0, "verify", "--out", str(out_dir), "--profile", "headless")
 
         # Remove fw-hook-shim from artifacts: headless still succeeds, barebones/essential/full fail.
@@ -252,6 +259,11 @@ class ReleaseProfileTests(unittest.TestCase):
         for name in release.BINARIES:
             (win_pkg / f"{name}.exe").write_text(f"exe fixture for {name}\n", encoding="utf-8")
 
+        identity = release.UU.canonical_json(dict(clean=True, commit_sha="a"*40,
+                                                  protocol=1, target="x86_64-pc-windows-msvc"))
+        (win_pkg / release.UU.BUILD_RECORD).write_bytes(identity)
+        for binary in release.UU.GOLDEN_BINS:
+            (win_pkg / (binary + ".exe")).write_bytes(binary.encode() + release.UU.FRAME_START + identity + release.UU.FRAME_END)
         for profile in ("headless", "barebones", "essential", "full"):
             with self.subTest(profile=profile):
                 out_dir = self.root / f"win-{profile}"
@@ -264,12 +276,62 @@ class ReleaseProfileTests(unittest.TestCase):
                 expected_zip = release.archive_filename("0.1.0", profile)
                 self.assertEqual(manifest["full"]["file"], expected_zip)
                 entries = release.zip_entries(out_dir / expected_zip)
-                expected_bins = {f"{b}.exe" for b in release.RELEASE_PROFILES[profile]["binaries"]}
+                fp = manifest["profile"]["footprint"]
+                self.assertEqual(fp["zip_bytes"], (out_dir / expected_zip).stat().st_size)
+                expected_bins = {f"{b}.exe" for b in manifest["profile"]["binaries"]}
+                for name, size in fp["binary_sizes_bytes"].items():
+                    self.assertEqual(size, len(entries[name + ".exe"][1]))
                 for b in expected_bins:
                     self.assertIn(b, entries)
                 if profile == "headless":
                     self.assertNotIn("fw-hook-shim.exe", entries)
                 self.run_cli(0, "verify", "--out", str(out_dir), "--profile", profile)
+
+    def test_golden_frames_and_sidecar_reject_drift_without_executing_binaries(self):
+        uu = release.UU
+        seed = release.read_seed(str(self.seed))
+        pub = uu.ED.public_key(seed)
+        files = {name: (self.package / name).read_bytes() for name in uu.GOLDEN_BINS}
+        raw = uu.sign_golden(self.package, "full", seed, pub)
+        files[uu.GOLDEN_FILE] = raw
+        uu.verify_golden(files, "full", pub)
+        image = files["fw-golden-worker"]
+        for mutated in [b"", image + image, image[:-1], image.replace(b"a"*40, b"b"*40),
+                        image.replace(b"true", b"false"), image.replace(b"{", b"{ "),
+                        image.replace(b"{", b'{"other":0,')]:
+            (self.package / "fw-golden-worker").write_bytes(mutated)
+            with self.assertRaises(uu.Refused):
+                uu.sign_golden(self.package, "full", seed, pub)
+        for key, changed in [("fw-daemon", files["fw-daemon"] + b"!"),
+                             ("fw-golden", files["fw-golden-worker"]),
+                             (uu.GOLDEN_FILE, raw + b" "), (uu.GOLDEN_FILE, b"{}")]:
+            with self.assertRaises(uu.Refused):
+                uu.verify_golden({**files, key: changed}, "full", pub)
+
+    def test_native_archives_use_staged_bytes_and_exclude_build_control(self):
+        import os
+        import tarfile
+        import zipfile
+        uu = release.UU
+        seed = release.read_seed(str(self.seed))
+        pub = uu.ED.public_key(seed)
+        with contextlib.chdir(self.root), patch.dict(os.environ, GITHUB_SHA="a"*40), \
+                patch.object(uu, "load_public_key", return_value=pub):
+            for suffix, target in [(".exe", "x86_64-pc-windows-msvc"), ("", "aarch64-apple-darwin")]:
+                root = self.root / target
+                root.mkdir()
+                identity = uu.canonical_json(dict(clean=True, commit_sha="a"*40, protocol=1, target=target))
+                for name in release.BINARIES:
+                    (root / (name + suffix)).write_bytes(name.encode() + uu.FRAME_START + identity + uu.FRAME_END)
+                for name in ["LICENSE", "NOTICE", uu.BUILD_RECORD]:
+                    (root / name).write_text("test")
+                uu.native_archive(root, target, seed)
+                archive = self.root / "release-out" / (target + (".zip" if suffix else ".tar.gz"))
+                with (zipfile.ZipFile(archive) if suffix else tarfile.open(archive)) as z:
+                    names = z.namelist() if suffix else z.getnames()
+                    self.assertIn(target + "/" + uu.GOLDEN_FILE, names)
+                    self.assertNotIn(target + "/" + uu.BUILD_RECORD, names)
+                self.assertEqual(Path(str(archive) + ".sha256").read_text().split()[0], uu.sha256_file(archive))
 
     def test_unknown_profile_rejected(self):
         with self.assertRaises(release.Stop):

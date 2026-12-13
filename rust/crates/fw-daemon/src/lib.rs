@@ -103,6 +103,8 @@ pub mod tailscale;
 pub mod telemetry_sqlite;
 pub mod text_generation_prompts;
 pub mod thread_rag;
+mod thread_rank;
+pub mod golden;
 pub mod threads;
 pub mod tree_index;
 mod token_economics;
