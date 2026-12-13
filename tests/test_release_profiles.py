@@ -294,9 +294,21 @@ class ReleaseProfileTests(unittest.TestCase):
         seed = release.read_seed(str(self.seed))
         pub = uu.ED.public_key(seed)
         files = {name: (self.package / name).read_bytes() for name in uu.GOLDEN_BINS}
-        raw = uu.sign_golden(self.package, "full", seed, pub)
+        raw = uu.sign_golden(self.package, "full", seed, pub, expected_commit="a" * 40)
         files[uu.GOLDEN_FILE] = raw
         uu.verify_golden(files, "full", pub)
+        with self.assertRaises(uu.Refused):
+            uu.sign_golden(self.package, "full", seed, pub, expected_commit="b" * 40)
+        with self.assertRaises(uu.Refused):
+            uu.sign_golden(self.package, "full", seed, pub, expected_commit="not-a-sha")
+        bad_id = uu.canonical_json(dict(clean=True, commit_sha="a" * 40, protocol=1, target="riscv64-unknown-linux-gnu"))
+        bad_pkg = self.root / "bad-target-pkg"
+        bad_pkg.mkdir()
+        (bad_pkg / uu.BUILD_RECORD).write_bytes(bad_id)
+        for binary in uu.GOLDEN_BINS:
+            (bad_pkg / binary).write_bytes(binary.encode() + uu.FRAME_START + bad_id + uu.FRAME_END)
+        with self.assertRaises(uu.Refused):
+            uu.sign_golden(bad_pkg, "full", seed, pub)
         image = files["fw-golden-worker"]
         for mutated in [b"", image + image, image[:-1], image.replace(b"a"*40, b"b"*40),
                         image.replace(b"true", b"false"), image.replace(b"{", b"{ "),
