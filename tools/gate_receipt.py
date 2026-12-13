@@ -29,35 +29,28 @@ import math
 import ntpath
 import os
 from pathlib import Path, PureWindowsPath
+from runpy import run_path as _run_path
 import re
 import stat
 import time
 
-# Standalone scripts and bare file imports need a checkout-local package.
-if not (__package__ and getattr(__spec__, "parent", None)):
-    from importlib.util import spec_from_file_location as _file_spec
-    from types import ModuleType as _ModuleType
-    _folder = Path(__file__).resolve().parent
-    __package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
-    __spec__ = _file_spec(f"{__package__}.{Path(__file__).stem}", __file__)
-    _package = _ModuleType(__package__)
-    _package.__path__ = [str(_folder)]
-    sys.modules.setdefault(__package__, _package)
-
-from .receipt_input import (MAX_RECEIPT_BYTES, MAX_PROGRESS_TAIL_BYTES, DEFAULT_MAX_STALE_S, SHA,
-    SUITES, COUNT_KEYS, FIXED_MODULES, FULL_CORE, CORE_UNITTEST, PRIVACY_CHECK,
-    TAURI_COMMERCIAL_CHECK, ANDROID_STATIC_CHECK, FAST_CORE_TESTS, FAST_CORE_COMMANDS,
-    CORE_LANE_FIELDS, GUI_MODULE, MODULE_STATUS, TEST_ID, RUNNER_LINE, SIDECAR_SUFFIX,
-    SIDECAR_SCHEMA_VERSION, MAX_SIDECAR_BYTES, FULL_SHA, HEX, DIGEST, MIN_HEAD_PREFIX,
-    IDENTITY_KEYS, BINDING_DEFAULTS, InputError, clean_text, positive_decimal, safe_path,
-    _windows_reserved, _valid_repo, _valid_slot, _valid_sha_prefix, _is_link, _plain_file,
-    _directory_chain, _check_path, _read_file, _reject_constant, _finite_float, _unique_object,
-    _strict_loads, _positive)
-from .receipt_scope import (_receipt_row, _validated_receipt, _receipt, _bytecode_failed, _counts,
-    _module_counts, _valid_seconds, _suite_scope, _receipt_last_test, _last_test,
-    required_suite_scope, _valid_required_scope, executed, passed_scenarios, scope_problem)
-from .receipt_binding import (receipt_digest, binding_options, build_sidecar, _identity, sha_matches,
-    _bound)
+# Load the guard by filename so it cannot come from another checkout.
+_sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
+with _sibling_imports(globals(), 'receipt_input', 'receipt_scope', 'receipt_binding'):
+    from .receipt_input import (MAX_RECEIPT_BYTES, MAX_PROGRESS_TAIL_BYTES, DEFAULT_MAX_STALE_S, SHA,
+        SUITES, COUNT_KEYS, FIXED_MODULES, FULL_CORE, CORE_UNITTEST, PRIVACY_CHECK,
+        TAURI_COMMERCIAL_CHECK, ANDROID_STATIC_CHECK, FAST_CORE_TESTS, FAST_CORE_COMMANDS,
+        CORE_LANE_FIELDS, GUI_MODULE, MODULE_STATUS, TEST_ID, RUNNER_LINE, SIDECAR_SUFFIX,
+        SIDECAR_SCHEMA_VERSION, MAX_SIDECAR_BYTES, FULL_SHA, HEX, DIGEST, MIN_HEAD_PREFIX,
+        IDENTITY_KEYS, BINDING_DEFAULTS, InputError, clean_text, positive_decimal, safe_path,
+        _windows_reserved, _valid_repo, _valid_slot, _valid_sha_prefix, _is_link, _plain_file,
+        _directory_chain, _check_path, _read_file, _reject_constant, _finite_float, _unique_object,
+        _strict_loads, _positive)
+    from .receipt_scope import (_receipt_row, _validated_receipt, _receipt, _bytecode_failed, _counts,
+        _module_counts, _valid_seconds, _suite_scope, _receipt_last_test, _last_test,
+        required_suite_scope, _valid_required_scope, executed, passed_scenarios, scope_problem)
+    from .receipt_binding import (receipt_digest, binding_options, build_sidecar, _identity, sha_matches,
+        _bound)
 
 
 def read_failed_receipt(receipt_file, *, expect_merge=None):

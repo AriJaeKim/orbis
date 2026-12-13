@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 import importlib.util
 import json
 import os
-from pathlib import Path as _Path
+from pathlib import Path
+from runpy import run_path as _run_path
 import stat
 import sys
 import tempfile
@@ -24,24 +25,18 @@ DEFAULT_OUT = os.path.join(PKG, 'releases')
 RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
                 'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md')
 
-# Standalone scripts and bare file imports need a checkout-local package.
-if not (__package__ and getattr(__spec__, "parent", None)):
-    from types import ModuleType as _ModuleType
-    _folder = _Path(__file__).resolve().parent
-    __package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
-    __spec__ = importlib.util.spec_from_file_location(f"{__package__}.{_Path(__file__).stem}", __file__)
-    _package = _ModuleType(__package__)
-    _package.__path__ = [str(_folder)]
-    sys.modules.setdefault(__package__, _package)
-
-from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
-    DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
-    archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
-from .release_archives import (write_text, utc_now, zip_entries, build_patch, file_entry,
-    load_old_manifest, check_archive_identity, promote_release, verify_archive_set)
-from .release_license import (LICENSE_SCHEMA_VERSION, MAX_LICENSE_BYTES, read_seed,
-    _parse_utc_timestamp, _valid_license_pubkey, _write_license_file)
-from .release_cli import (build_parser)
+# Load the guard by filename so it cannot come from another checkout.
+_sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
+with _sibling_imports(globals(),
+                      'release_profiles', 'release_manifest', 'release_archives', 'release_license', 'release_cli'):
+    from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
+        DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
+        archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
+    from .release_archives import (write_text, utc_now, zip_entries, build_patch, file_entry,
+        load_old_manifest, check_archive_identity, promote_release, verify_archive_set)
+    from .release_license import (LICENSE_SCHEMA_VERSION, MAX_LICENSE_BYTES, read_seed,
+        _parse_utc_timestamp, _valid_license_pubkey, _write_license_file)
+    from .release_cli import (build_parser)
 
 
 def _load(name, path):

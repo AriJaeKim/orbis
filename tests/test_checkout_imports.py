@@ -18,6 +18,16 @@ def load_script(folder, name):
     return module
 
 
+def copy_tools(root):
+    folder = root / "tools"
+    folder.mkdir(parents=True)
+    for pattern in ("checkout_imports.py", "release*.py", "ed25519.py", "gate_receipt.py",
+                    "receipt_*.py", "rust_live_doctor.py", "doctor_*.py"):
+        for path in TOOLS.glob(pattern):
+            shutil.copyfile(path, folder / path.name)
+    return folder
+
+
 class CheckoutImports(unittest.TestCase):
     def test_package_identity(self):
         with patch.object(sys, "path", [str(TOOLS.parent), *sys.path]):
@@ -34,6 +44,28 @@ class CheckoutImports(unittest.TestCase):
                     module = importlib.import_module(f"tools.{name}")
                     self.assertIs(importlib.reload(module), module)
 
+    def test_preloaded_foreign_manifest(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules),
+              patch.object(sys, "path", sys.path.copy()),
+              patch.object(sys, "dont_write_bytecode", True)):
+            for name in list(sys.modules):
+                if name == "tools" or name.startswith("tools."):
+                    del sys.modules[name]
+            a, b = (Path(tmp).resolve() / name for name in ("A", "B"))
+            copy_tools(a)
+            copy_tools(b)
+
+            sys.path.insert(0, str(a))
+            manifest = importlib.import_module("tools.release_manifest")
+            self.assertEqual(Path(manifest.PKG), a)
+            sys.path.insert(0, str(b))
+            release = importlib.import_module("tools.release")
+            self.assertEqual(Path(release.PKG), b)
+            self.assertEqual(release.UU.PKG, release.PKG)
+            self.assertIs(importlib.reload(release), release)
+            self.assertEqual(Path(release.UU.PKG), b)
+            self.assertIs(sys.modules["tools.release_manifest"], manifest)
+
     def test_siblings_follow_the_loaded_checkout(self):
         entries = {
             "release": ("get_profile", "verify_archive_set", "read_seed", "build_parser"),
@@ -44,12 +76,7 @@ class CheckoutImports(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules),
               patch.object(sys, "dont_write_bytecode", True)):
             for checkout in ("A", "B"):
-                folder = Path(tmp).resolve() / checkout / "tools"
-                folder.mkdir(parents=True)
-                for pattern in ("release*.py", "ed25519.py", "gate_receipt.py", "receipt_*.py",
-                                "rust_live_doctor.py", "doctor_*.py"):
-                    for path in TOOLS.glob(pattern):
-                        shutil.copyfile(path, folder / path.name)
+                folder = copy_tools(Path(tmp).resolve() / checkout)
                 for name, helpers in entries.items():
                     module = load_script(folder, name)
                     with self.subTest(checkout=checkout, tool=name):

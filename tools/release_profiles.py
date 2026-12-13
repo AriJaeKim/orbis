@@ -1,21 +1,12 @@
 """Release profiles, footprint metadata and distribution filenames."""
 import json
-import os
-import sys
+from pathlib import Path
+from runpy import run_path as _run_path
 
-from pathlib import Path as _Path
-# Standalone scripts and bare file imports need a checkout-local package.
-if not (__package__ and getattr(__spec__, "parent", None)):
-    from importlib.util import spec_from_file_location as _file_spec
-    from types import ModuleType as _ModuleType
-    _folder = _Path(__file__).resolve().parent
-    __package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
-    __spec__ = _file_spec(f"{__package__}.{_Path(__file__).stem}", __file__)
-    _package = _ModuleType(__package__)
-    _package.__path__ = [str(_folder)]
-    sys.modules.setdefault(__package__, _package)
-
-from . import release_manifest as UU
+# Load the guard by filename so it cannot come from another checkout.
+_sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
+with _sibling_imports(globals(), 'release_manifest'):
+    from . import release_manifest as UU
 
 
 MANIFEST = 'manifest.json'
