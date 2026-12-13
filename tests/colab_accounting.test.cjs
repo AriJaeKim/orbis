@@ -39,15 +39,25 @@ test("overage stays visible and a blocked under-pace report holds", () => {
   assert.equal(card.pace, "Hold");
 });
 
+test("zero headroom overrides steady and reduced pacing", () => {
+  for (const [pace_level, pace] of [["on_pace", "Auto"], ["over_pace", "Step Down"]]) {
+    const reading = { ok: true, used_pct: 50, pace_level, dispatch_recommended: false };
+    assert.equal(colabProvider({ ...reading, available_headroom_cu: 0 }).pace, "Hold");
+    assert.equal(colabProvider({ ...reading, available_headroom_cu: 1 }).pace, pace);
+  }
+});
+
 test("live unavailable replaces cached success without mixing sources", () => {
   const cached = { ok: true, used_pct: 40 };
   window.__fwColabPacingCache = cached;
   window.__fwColabPacingAt = Date.now();
+  assert.equal(currentColabReading({}), cached);
   const hold = { ok: false };
   assert.equal(currentColabReading({ providers: { colab: hold } }), hold);
   assert.equal(currentColabReading({ colab: hold }), hold);
-  assert.equal(currentColabReading({}), cached);
-  window.__fwColabPacingAt -= 26000;
+  assert.equal(currentColabReading({}), null);
+  window.__fwColabPacingCache = cached;
+  window.__fwColabPacingAt = Date.now() - 26000;
   assert.equal(currentColabReading({}), null);
 });
 

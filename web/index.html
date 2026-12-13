@@ -41413,7 +41413,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function currentColabReading(data) {
     // Keep each snapshot intact. A fresh hold supersedes cached success.
     for (const live of [data?.colab, data?.providers?.colab]) {
-      if (live && typeof live.ok === "boolean") return live;
+      if (live && typeof live.ok === "boolean") {
+        if (!live.ok) {
+          window.__fwColabPacingCache = null;
+          window.__fwColabPacingAt = 0;
+        }
+        return live;
+      }
     }
     return Date.now() - window.__fwColabPacingAt < 25000 ? window.__fwColabPacingCache : null;
   }
@@ -41423,7 +41429,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const fmt = value => number(value)?.toLocaleString(undefined, { maximumFractionDigits: 2 }) ?? "unknown";
     const ok = clb.ok === true && number(clb.used_pct) != null;
     const level = clb.pace_level;
-    const hold = !ok || level === "at_cap" || level === "unavailable" ||
+    const hold = !ok || clb.available_headroom_cu === 0 || level === "at_cap" || level === "unavailable" ||
       (level === "under_pace" && clb.dispatch_recommended === false);
     const totals = "Bank " + fmt(clb.banked_cu) + " CU ? Available " + fmt(clb.available_cu) +
       " CU ? Spent " + fmt(clb.used_cu) + " CU ? Reservations " + fmt(clb.committed_cu) + " CU";

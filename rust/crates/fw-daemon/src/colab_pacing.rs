@@ -123,11 +123,13 @@ pub fn period_id_utc(now: DateTime<Utc>) -> String {
     format!("{:04}-{:02}", now.year(), now.month())
 }
 
-const COLAB_WARM_DIRS: [&str; 10] = [
+const COLAB_WARM_DIRS: [&str; 12] = [
     "qwen4-colab-warm",
     "qwen4-colab-l4-warm",
     "qwen4-colab-a100-warm",
     "qwen4-colab-t4-warm",
+    "qwen4-colab-h100-warm",
+    "qwen4-colab-g4-warm",
     "qwen-colab-t4-warm",
     "qwen4-abliterated-colab-a100-warm",
     "qwen4-abliterated-colab-l4-warm",
@@ -200,7 +202,7 @@ pub(crate) fn pacing_for_routes(
     ))
 }
 
-// A missing optional provider reading permits ledger-only pacing. A broken primary
+// Require a balance when reading from daemon storage. A broken primary
 // reading must not silently fall back to a potentially older copy.
 fn read_balance(dir: &Path, now: DateTime<Utc>) -> Result<Option<f64>, ()> {
     for root in [Some(dir), dir.parent()].into_iter().flatten() {
@@ -234,7 +236,7 @@ fn read_balance(dir: &Path, now: DateTime<Utc>) -> Result<Option<f64>, ()> {
             .map(Some)
             .ok_or(());
     }
-    Ok(None)
+    Err(())
 }
 
 fn read_ledger(path: &Path, today: NaiveDate) -> Option<BudgetFile> {

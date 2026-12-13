@@ -16,6 +16,37 @@ fn held(value: &Value) {
 }
 
 #[test]
+fn warm_gpu_ledgers_require_balance_and_count_reservations() {
+    let root = temp_root("colab-gpu-balance");
+    let daemon = root.join("daemon");
+    fs::create_dir(&daemon).unwrap();
+    let read = || pacing_for_routes(Some(&root), Some(&daemon), None, at("2026-12-15T12:00:00Z"));
+    for gpu in ["h100", "g4"] {
+        let dir = root.join(format!("qwen4-colab-{gpu}-warm"));
+        fs::create_dir(&dir).unwrap();
+        let ledger = dir.join("budget.json");
+        let balance = daemon.join("colab_balance.json");
+        fs::write(&ledger, r#"{"period":"2026-12","spent":0}"#).unwrap();
+        held(&read());
+        fs::write(&balance, r#"{"balance_cu":100}"#).unwrap();
+        assert_eq!(read()["ok"], true);
+        fs::write(
+            &ledger,
+            r#"{"period":"2026-12","spent":7,"active":{"reserved_cu":3}}"#,
+        )
+        .unwrap();
+        let report = read();
+        assert_eq!(report["used_cu"], 7.0);
+        assert_eq!(report["committed_cu"], 3.0);
+        fs::write(&ledger, "{").unwrap();
+        held(&read());
+        fs::remove_file(balance).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn missing_empty_corrupt_redirected_and_oversized_are_not_zero() {
     let dir = temp_root("colab-accounting-invalid");
     let path = dir.join("budget.json");
