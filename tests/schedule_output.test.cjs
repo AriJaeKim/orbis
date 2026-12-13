@@ -14,13 +14,14 @@ const document = { createElement:el, body:el("body") };
 test("schedule detail renders complete replies and preserves collapse data and legacy fallback",async()=>{
   const streamEl = el("div");
   const full = "First line\n\t東京🪐\n".repeat(250);
-  const legacy = { id:"daily", run_history:[{run_number:1,summary:"old"}] };
+  const legacy = { id:"daily" };
+  const firstRun = {run_number:1,summary:"old",output:""};
   const context = { document,streamEl,window:{},activeThreadId:"other",MAIN_CONSOLE_ID:"main-console",
     allSchedules:[legacy],allThreads:[],renderThreadList(){},setDrawerOpen(){},
     titleEl:null,orchTitleEl:null,srcTagEl:null,isDockedOrch:false,
     fetchChatList:async url=>{
       assert.equal(url,"/v1/schedules/daily");
-      return {schedule:{run_history:[...legacy.run_history,{run_number:2,occurrence_id:"occ:daily:2:1",summary:"preview",output:full}]}};
+      return {schedule:{run_history:[firstRun,{run_number:2,occurrence_id:"occ:daily:2:1",summary:"preview",output:full}]}};
     }};
   const open=vm.runInNewContext(slice("function openScheduleAsThread(", "function collectSubagentEntries(")+";openScheduleAsThread",context);
   await open("daily","");
@@ -31,9 +32,15 @@ test("schedule detail renders complete replies and preserves collapse data and l
   assert.equal(last.dataset.replyId,"occ:daily:2:1");
   assert.match(last.children[0].textContent,/Run #2/);
   streamEl.replaceChildren();
+  legacy.run_history=[firstRun];
   context.fetchChatList=async()=>{throw Error("legacy daemon");};
   await open("daily","");
   assert.equal(streamEl.children[0].dataset.rawMessage,"old");
+});
+test("console and delegate labels default to the main thread",()=>{
+  const label=vm.runInNewContext(slice("function fwsOutputLabel(", "function openScheduleActionMenu(")+";fwsOutputLabel");
+  assert.equal(label({execution_mode:"console"}),"main-console");
+  assert.equal(label({execution_mode:"delegate",target_thread_id:""}),"Delegate \u00b7 main-console");
 });
 test("native schedule editor sends console defaults and round-trips all modes",async()=>{
   const fields={}, calls=[];

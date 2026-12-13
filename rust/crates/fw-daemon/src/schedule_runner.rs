@@ -84,14 +84,31 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                     .map(str::to_ascii_lowercase)
             })
             .unwrap_or_else(|| "auto".to_owned());
-        let model = explicit_model.or_else(|| {
-            toggle_defaults
-                .as_ref()
-                .and_then(|t| t.default_schedule_model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+        let model = if run.execution_mode == crate::schedules::ExecutionMode::Delegate {
+            if provider == "auto" {
+                None
+            } else {
+                explicit_model.filter(|m| m != "auto").or_else(|| {
+                    let kind = SCHEDULE_TOOL_CAPABLE_PROVIDERS
+                        .into_iter()
+                        .find(|&kind| provider_aliases(kind).contains(&provider.as_str()))?;
+                    crate::dispatch_eval::model_for(
+                        kind,
+                        crate::dispatch_eval::ModelTier::MidWeight,
+                    )
+                    .map(|(model, _)| model.to_owned())
+                })
+            }
+        } else {
+            explicit_model.or_else(|| {
+                toggle_defaults
+                    .as_ref()
+                    .and_then(|t| t.default_schedule_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        };
         let req = ResolvedPromptRequest {
             prompt: if calibration {
                 format!("{}\n{}", run.prompt, crate::calibration::OUTPUT_CONTRACT)
@@ -124,31 +141,24 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         } else {
             None
         };
-        if !is_auto
+        if run.execution_mode != crate::schedules::ExecutionMode::Console
+            && !is_auto
             && !is_orchestrator
             && let Some((status, providers)) = snapshot.as_ref()
         {
             check_provider(status, providers, &req.provider, (self.now_fn)())?;
         }
-        if run.execution_mode != crate::schedules::ExecutionMode::Direct {
+        if !calibration && run.execution_mode != crate::schedules::ExecutionMode::Direct {
             let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
             let (status, providers) = snapshot.ok_or("schedule_snapshot_unavailable")?;
-            let reply = route.dispatch(
+            return route.dispatch(
                 run,
                 &req,
                 &Snapshot {
                     status: &status,
                     providers: &providers,
                 },
-            )?;
-            if calibration {
-                let store = self
-                    .toggles
-                    .as_ref()
-                    .ok_or("calibration_store_unavailable")?;
-                crate::calibration::record(store.state_dir(), &reply, (self.now_fn)())?;
-            }
-            return Ok(reply);
+            );
         }
         let result = if is_auto {
             self.execute_auto_on_tool_capable_cli(&req, is_orchestrator)
@@ -161,7 +171,8 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                     .toggles
                     .as_ref()
                     .ok_or("calibration_store_unavailable")?;
-                crate::calibration::record(store.state_dir(), &out.reply, (self.now_fn)())
+                crate::calibration::record(store.state_dir(), &out.reply, (self.now_fn)())?;
+                Ok(out.reply)
             }
             Ok(out) => Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply)),
             Err(err) => Err(err.to_string()),

@@ -75,6 +75,225 @@ mod schedule_routes {
     }
 
     #[test]
+    fn schedule_busy_console_releases_claim_then_posts_once_with_private_executor() {
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let reply = Arc::new(Reply("done".into()));
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(reply.clone());
+        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
+            .with_cloud_fallback_snapshot(Arc::new(|| {
+                Some((json!({"provider_pacing_modes":{"codex":"hold"}}), json!({})))
+            }));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("busy")).unwrap();
+        input["provider"] = json!("codex");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        let now = at(NOW).timestamp_millis();
+        let queued = service.request_run(id, now).unwrap();
+        let marker = dir.join("schedule-outputs").join(id).join("1.started");
+        let guard = web.hold_schedule_test_prompt("main-console");
+        for i in 0..3 {
+            if i == 2 {
+                server
+                    .active_web_prompts
+                    .store(MAX_CONCURRENT_WEB_PROMPTS, Ordering::Release);
+            }
+            let report = service.tick(now + i);
+            assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");
+            assert!(!marker.exists());
+            assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
+            assert_eq!(
+                service.store().get(id).unwrap().unwrap().run_history,
+                queued.run_history
+            );
+        }
+        drop(guard);
+        server.active_web_prompts.store(0, Ordering::Release);
+        assert_eq!(service.tick(now + 3).succeeded, 1);
+        assert_eq!(service.tick(now + 4).succeeded, 0);
+        assert!(marker.exists());
+        let messages = svc.get_thread("main-console").unwrap().messages;
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages[0]
+                .content
+                .contains(&queued.run_history[0].occurrence_id)
+        );
+        assert_eq!(messages[1].content, "done");
+    }
+
+    #[test]
+    fn schedule_legacy_foreign_targets_survive_store_writes_and_use_console() {
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let reply = Arc::new(Reply("done".into()));
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_prompt_executor(reply.clone());
+        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
+            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let file = dir.join("schedules.json");
+        for target in ["collab.md", "mcp:launch:other", "non-local"] {
+            let row = create_schedule(&access, &hourly_schedule(target));
+            let id = row["id"].as_str().unwrap();
+            let mut data: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let item = data["items"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|v| v["id"] == id)
+                .unwrap();
+            item.as_object_mut().unwrap().remove("execution_mode");
+            item["target_thread_id"] = json!(target);
+            std::fs::write(&file, data.to_string()).unwrap();
+            let updated = patch(&access, id, json!({"name":"updated"}));
+            assert_eq!(updated.status, 200);
+            if target != "non-local" {
+                assert_eq!(
+                    body(&updated)["schedule"]["target_thread_id"],
+                    "main-console"
+                );
+            }
+            service.request_run(id, 1).unwrap();
+            assert_eq!(service.drain_pending(1).succeeded, 1);
+        }
+        assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 6);
+    }
+
+    #[test]
+    fn schedule_delegate_auto_and_provider_defaults_reach_runner() {
+        let (dir, svc, stub) = session_harness();
+        stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately {
+            summary: "done".into(),
+        });
+        let toggles = ToggleStore::new(&dir);
+        toggles
+            .apply_patch(
+                &crate::toggles::TogglePatch {
+                    default_schedule_model: Some("claude-opus-5-5".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        let reply = Arc::new(Reply("unused".into()));
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_auto_policy(AutoPolicyStore::new(&dir));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
+            .with_toggle_store(toggles)
+            .with_cloud_fallback_snapshot(Arc::new(|| {
+                let mut status = dispatch_status(15.0, 20.0, 10.0);
+                let now = json!(Utc::now().to_rfc3339());
+                status["snapshot_at"] = now.clone();
+                for meter in status["meters"].as_object_mut().unwrap().values_mut() {
+                    meter["as_of"] = now.clone();
+                }
+                Some((status, json!({})))
+            }));
+        server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        for provider in ["auto", "codex", "claude", "gemini"] {
+            let mut create: Value = serde_json::from_slice(&hourly_schedule(provider)).unwrap();
+            create["execution_mode"] = json!("delegate");
+            create["provider"] = json!(provider);
+            let row = create_schedule(&access, create.to_string().as_bytes());
+            let id = row["id"].as_str().unwrap();
+            service.request_run(id, 1).unwrap();
+            let report = service.drain_pending(1);
+            assert_eq!(
+                report.succeeded,
+                1,
+                "{provider}: {:?}",
+                service.store().get(id).unwrap().unwrap().last_outcome
+            );
+            let runs = stub.recorded_runs();
+            let model = &runs.last().unwrap().model;
+            assert!(!model.is_empty());
+            match provider {
+                "codex" => assert_eq!(model, "gpt-6.2-sol"),
+                "claude" => assert_eq!(model, "claude-sonnet-5-5"),
+                "gemini" => assert_eq!(model, "gemini-4-neon"),
+                _ => assert_ne!(model, "claude-opus-5-5"),
+            }
+        }
+        assert_eq!(stub.recorded_runs().len(), 4);
+    }
+
+    #[test]
+    fn schedule_calibration_forces_direct_and_retains_report() {
+        let dir = crate::storage::tests::temp_root("schedule-calibration");
+        let report = json!({"stall_count":0, "models":[{"provider":"codex","model":"gpt-6.2-sol","tier":"standard","samples":10,"passed":8,"tool_calling":true}]}).to_string();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply(report.clone())))
+            .with_toggle_store(ToggleStore::new(&dir));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let mut create: Value = serde_json::from_slice(&hourly_schedule("calibration")).unwrap();
+        create["category"] = json!("model_calibration");
+        create["provider"] = json!("codex");
+        let row = create_schedule(&access, create.to_string().as_bytes());
+        assert_eq!(row["execution_mode"], "direct");
+        let id = row["id"].as_str().unwrap();
+        let updated = patch(&access, id, json!({"execution_mode":"console"}));
+        assert_eq!(body(&updated)["schedule"]["execution_mode"], "direct");
+        let service = access.service().unwrap();
+        service.request_run(id, 1).unwrap();
+        assert_eq!(service.drain_pending(1).succeeded, 1);
+        assert_eq!(
+            service.store().detail(id).unwrap()["run_history"][0]["output"],
+            report
+        );
+    }
+
+    #[test]
+    fn schedule_direct_retries_transient_failure_without_claim() {
+        struct Transient(AtomicUsize);
+        impl PromptExecutor for Transient {
+            fn execute(
+                &self,
+                req: &ResolvedPromptRequest,
+            ) -> Result<PromptExecutionOutput, PromptError> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(PromptError::Backend("cli_failed exit 101".into()));
+                }
+                Reply("recovered".into()).execute(req)
+            }
+        }
+        let dir = crate::storage::tests::temp_root("schedule-direct-retry");
+        let dispatcher =
+            PromptExecutorScheduleDispatcher::new(Arc::new(Transient(AtomicUsize::new(0))));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let row = create_schedule(&access, &hourly_schedule("retry"));
+        let id = row["id"].as_str().unwrap();
+        assert_eq!(
+            patch(
+                &access,
+                id,
+                json!({"execution_mode":"direct","provider":"codex"})
+            )
+            .status,
+            200
+        );
+        let service = access.service().unwrap();
+        service.request_run(id, 1).unwrap();
+        assert_eq!(service.tick(1).retried, 1);
+        assert_eq!(service.tick(60001).succeeded, 1);
+        assert!(
+            !dir.join("schedule-outputs")
+                .join(id)
+                .join("1.started")
+                .exists()
+        );
+    }
+
+    #[test]
     fn schedule_modes_validate_and_require_auth() {
         let (access, _) = ready_schedules();
         let initial = create_schedule(&access, &hourly_schedule("news"));
@@ -178,7 +397,7 @@ mod schedule_routes {
         let open = || {
             let dispatcher = PromptExecutorScheduleDispatcher::new(reply.clone())
                 .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
-            server.attach_schedule_routes(&dispatcher.routes, svc.clone());
+            server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
             ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher))
         };
         let access = open();

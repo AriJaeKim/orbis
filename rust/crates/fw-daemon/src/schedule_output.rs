@@ -1,5 +1,26 @@
 use super::*;
 
+// Keep migration provenance across writes until the user chooses a target.
+pub(super) fn read_items<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ScheduleRecord>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default, deserialize_with = "present")]
+        execution_mode: Option<ExecutionMode>,
+        #[serde(flatten)]
+        record: ScheduleRecord,
+    }
+    Ok(Vec::<Stored>::deserialize(d)?
+        .into_iter()
+        .map(|mut item| {
+            item.record.legacy_target |= item.execution_mode.is_none();
+            item.record.execution_mode = item.execution_mode.unwrap_or_default();
+            item.record
+        })
+        .collect())
+}
+
 impl ScheduleStore {
     /// Apply a batch of dispatched occurrence outcomes (`last_outcome` plus the
     /// matching `run_history` entry's terminal `status`, `finished_at_ms`, and
@@ -84,7 +105,8 @@ impl ScheduleService {
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
         for run in &runs {
-            let must_claim = self.dispatcher.durable_claim()
+            let must_claim = run.execution_mode != ExecutionMode::Direct
+                && self.dispatcher.durable_claim()
                 && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
             if must_claim && self.store.path.is_some() {
                 match self.store.claim(run, now_ms) {
@@ -131,7 +153,35 @@ impl ScheduleService {
                     (OccurrenceStatus::Succeeded, text)
                 }
                 Ok(Err(reason)) => {
-                    if !must_claim && self.schedule_transient_retry(run, &reason, now_ms) {
+                    if run.execution_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {
+                        // Admission failed before recording or submitting a turn.
+                        if must_claim && let Some(path) = self.store.path.as_deref() {
+                            let lock = claims.pop().expect("claimed before dispatch");
+                            let released = self.store.mutate_and_persist(|_| {
+                                let marker =
+                                    output_path(path, &run.schedule_id, &run.occurrence_id)?
+                                        .with_extension("started");
+                                drop(lock);
+                                if crate::storage::regular_exists_no_follow(&marker)? {
+                                    std::fs::remove_file(marker)?;
+                                }
+                                Ok((false, ()))
+                            });
+                            if let Err(err) = released {
+                                report.store_error = Some(format_error_outcome(&err));
+                                continue;
+                            }
+                        }
+                        self.lock_retries().waiting.push(RetryEntry {
+                            run: run.clone(),
+                            ready_at_ms: now_ms,
+                        });
+                        report.deferred_busy += 1;
+                        continue;
+                    }
+                    if run.execution_mode == ExecutionMode::Direct
+                        && self.schedule_transient_retry(run, &reason, now_ms)
+                    {
                         // The occurrence stays Pending until its retry finishes.
                         report.retried += 1;
                         continue;

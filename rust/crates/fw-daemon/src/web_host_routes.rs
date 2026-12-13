@@ -5622,6 +5622,11 @@ impl fmt::Debug for WebHostConfig {
 }
 
 impl WebHostConfig {
+    #[cfg(test)]
+    pub(crate) fn hold_schedule_test_prompt<'a>(&'a self, id: &'a str) -> impl Drop + 'a {
+        self.begin_thread_prompt(id).unwrap()
+    }
+
     fn begin_thread_prompt<'a>(&'a self, id: &'a str) -> Option<ActiveThreadPrompt<'a>> {
         use std::collections::btree_map::Entry;
 
@@ -15216,7 +15221,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "audit".into(),
             prompt: "Run audit".into(),
-            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: None,
             model: None,
             reasoning_effort: Some("low".into()),
@@ -15368,7 +15373,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "nightly".into(),
             prompt: "Run nightly check".into(),
-            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: provider.map(str::to_owned),
             model: model.map(str::to_owned),
             reasoning_effort: None,
@@ -17188,7 +17193,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-fb".into(),
             name: "fallback".into(),
             prompt: "Inspect repo and summarise".into(),
-            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("auto".into()),
             model: None,
             reasoning_effort: None,
@@ -19071,7 +19076,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-local-slot".into(),
             name: "local-autopilot".into(),
             prompt: "Run scheduled local turn".into(),
-            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("local".into()),
             model: None,
             reasoning_effort: None,

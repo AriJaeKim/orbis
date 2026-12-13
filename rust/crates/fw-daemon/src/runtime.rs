@@ -1489,6 +1489,7 @@ where
         })
     });
     let mut rag_auto_sync_plan = None;
+    let mut schedule_web = None;
     let http = http.map(|server| {
         let license = options
             .license
@@ -1568,19 +1569,20 @@ where
             crate::dynamic_rag::RagPolicyStore::new(dir),
             Some(Arc::new(composite_rag)),
         ));
-        let web_host_config = web_host_config.map(|mut web_host| {
+        let configure = |mut web_host: WebHostConfig| {
             web_host.task_routing_toggles = Some(ToggleStore::new(dir));
             let web_host = if let Some(ref executor) = shared_prompt_executor {
                 web_host.with_prompt_executor(Arc::clone(executor))
             } else {
                 web_host
             };
-            let web_host = if options.usage_limit_recovery {
-                web_host.with_usage_limit_recovery()
-            } else {
-                web_host
-            };
             web_host.with_dynamic_rag(Arc::clone(&dynamic_rag_stage))
+        };
+        if web_host_config.is_none() && shared_prompt_executor.is_some() {
+            schedule_web = Some(configure(WebHostConfig::default()));
+        }
+        let web_host_config = web_host_config.map(configure).map(|web| {
+            if options.usage_limit_recovery { web.with_usage_limit_recovery() } else { web }
         });
         let wake_router = match crate::wake_router::WakeRouter::open(options.wake_router.clone(), dir) {
             Ok(router) => router,
@@ -1607,9 +1609,7 @@ where
             .with_colab_controller(colab);
         let server = if let Some(ref store) = feature_requests_store {
             server.with_feature_requests(Arc::clone(store))
-        } else {
-            server
-        };
+        } else { server };
         let server = if let Some(ref dispatcher) = fr_dispatcher {
             server.with_feature_request_dispatcher(Arc::clone(dispatcher))
         } else {
@@ -1719,7 +1719,7 @@ where
             pr_watcher = Some(watcher);
         }
         let sessions = Arc::new(sessions);
-        if let Some(server) = &http { server.attach_schedule_routes(&schedule_routes, sessions.clone()); }
+        if let Some(server) = &http { server.attach_schedule_routes(&schedule_routes, sessions.clone(), schedule_web); }
         Some(sessions)
     } else {
         None

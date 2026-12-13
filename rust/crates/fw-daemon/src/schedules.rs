@@ -353,6 +353,8 @@ pub struct UpdateScheduleRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_target: bool,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,6 +493,8 @@ impl ScheduleRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DueScheduleRun {
+    #[serde(skip)]
+    pub legacy_target: bool,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -570,6 +574,7 @@ pub enum OccurrenceOutcomeDisposition {
 
 #[path = "schedule_output.rs"]
 mod schedule_output;
+pub(crate) const CONSOLE_BUSY: &str = "console_admission_busy";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -638,6 +643,7 @@ fn bounded_summary(raw: &str) -> String {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct PersistedSchedules {
     version: u32,
+    #[serde(deserialize_with = "schedule_output::read_items")]
     items: Vec<ScheduleRecord>,
 }
 
@@ -1073,7 +1079,13 @@ impl ScheduleStore {
                 return Err(ScheduleError::CapacityExceeded);
             }
             for mut item in parsed.items {
-                if item.execution_mode != ExecutionMode::Direct && item.target_thread_id.as_deref().is_none_or(str::is_empty) {
+                if item.category == ScheduleCategory::ModelCalibration {
+                    item.execution_mode = ExecutionMode::Direct;
+                }
+                let target = item.target_thread_id.as_deref().unwrap_or_default();
+                if (item.execution_mode != ExecutionMode::Direct && target.is_empty())
+                    || (item.legacy_target && crate::threads::validate_id(target).is_err())
+                {
                     item.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
                 }
                 if item.id.trim().is_empty() {
@@ -1211,7 +1223,8 @@ impl ScheduleStore {
                 cadence: req.cadence,
                 status,
                 category,
-                execution_mode: req.execution_mode,
+                legacy_target: false,
+                execution_mode: if category == ScheduleCategory::ModelCalibration { ExecutionMode::Direct } else { req.execution_mode },
                 target_thread_id,
                 provider,
                 model,
@@ -1357,6 +1370,11 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let before = record.clone();
             if let Some(model) = model { record.model = model; }
+            if execution_mode.is_some_and(|mode| mode != record.execution_mode)
+                || (target.is_some() && target != record.target_thread_id)
+            {
+                record.legacy_target = false;
+            }
             if let Some(mode) = execution_mode { record.execution_mode = mode; }
             if let Some(id) = target { record.target_thread_id = Some(id); }
             if record.status == ScheduleStatus::Completed && (status.is_some() || cadence.is_some())
@@ -1386,6 +1404,7 @@ impl ScheduleStore {
             if let Some(category) = category {
                 record.category = category;
             }
+            if record.category == ScheduleCategory::ModelCalibration { record.execution_mode = ExecutionMode::Direct; }
             let resumed =
                 status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;
             if let Some(status) = status {
@@ -1448,7 +1467,7 @@ impl ScheduleStore {
                 schedule_id: record.id.clone(),
                 name: record.name.clone(),
                 prompt: record.prompt.clone(),
-                execution_mode: record.execution_mode,
+                legacy_target: record.legacy_target, execution_mode: record.execution_mode,
                 target_thread_id: record.target_thread_id.clone(),
                 provider: record.provider.clone(),
                 model: record.model.clone(),
@@ -1601,7 +1620,7 @@ impl ScheduleStore {
                     &record.cadence,
                     scheduled_for_ms,
                     now_ms,
-                    quota_windows.reset_at_ms(record.provider.as_deref()),
+                    if record.execution_mode == ExecutionMode::Console { None } else { quota_windows.reset_at_ms(record.provider.as_deref()) },
                     is_orchestrator(&record.name, record.target_thread_id.as_deref()),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
@@ -1654,7 +1673,7 @@ impl ScheduleStore {
                     schedule_id: record.id.clone(),
                     name: record.name.clone(),
                     prompt: record.prompt.clone(),
-                    execution_mode: record.execution_mode,
+                    legacy_target: record.legacy_target, execution_mode: record.execution_mode,
                     target_thread_id: record.target_thread_id.clone(),
                     provider: record.provider.clone(),
                     model: record.model.clone(),
@@ -1851,6 +1870,8 @@ pub struct ScheduleTickReport {
     pub deferred_ram: usize,
     /// Cadence-due schedules over `max_dispatches_per_tick`, left due for the next tick.
     pub deferred_cap: usize,
+    /// Console turns waiting for a free thread or prompt slot.
+    pub deferred_busy: usize,
     /// Runs that hit a transient CLI failure and were queued for their one retry.
     pub retried: usize,
     /// First store error of the tick (collect or outcome write), if any.
@@ -1887,7 +1908,7 @@ pub struct ScheduleService {
     retries: Mutex<RetryState>,
 }
 
-/// One-shot transient-failure retries waiting out their backoff.
+/// Deferred Console admissions and one-shot CLI retries waiting for backoff.
 #[derive(Default)]
 struct RetryState {
     waiting: Vec<RetryEntry>,
@@ -1927,7 +1948,7 @@ impl ScheduleService {
                         schedule_id: record.id.clone(),
                         name: record.name.clone(),
                         prompt: record.prompt.clone(),
-                        execution_mode: record.execution_mode,
+                        legacy_target: record.legacy_target, execution_mode: record.execution_mode,
                         target_thread_id: record.target_thread_id.clone(),
                         provider: record.provider.clone(),
                         model: record.model.clone(),
@@ -2260,7 +2281,7 @@ impl ScheduleService {
                             entry.prompt.as_deref().unwrap_or(&entry.description),
                             BUILTIN_LOOP_PROMPT_GUARDRAIL
                         ),
-                        execution_mode: ExecutionMode::Direct,
+                        legacy_target: false, execution_mode: ExecutionMode::Direct,
                         target_thread_id: None,
                         provider,
                         model: None,
@@ -3188,7 +3209,7 @@ mod tests {
             },
             status: ScheduleStatus::Active,
             category: ScheduleCategory::Custom,
-            execution_mode: ExecutionMode::Direct,
+            legacy_target: false, execution_mode: ExecutionMode::Direct,
             target_thread_id: None,
             provider: None,
             model: None,
@@ -3341,7 +3362,7 @@ mod tests {
                     cadence: ScheduleCadence::Interval { interval_secs: 60 },
                     status: ScheduleStatus::Active,
                     category: ScheduleCategory::Custom,
-                    execution_mode: ExecutionMode::Direct,
+                    legacy_target: false, execution_mode: ExecutionMode::Direct,
                     target_thread_id: None,
                     provider: None,
                     model: None,
@@ -4197,7 +4218,7 @@ mod tests {
                 },
                 status: ScheduleStatus::Active,
                 category: ScheduleCategory::Custom,
-                execution_mode: ExecutionMode::Direct,
+                legacy_target: false, execution_mode: ExecutionMode::Direct,
                 target_thread_id: None,
                 provider: None,
                 model: None,

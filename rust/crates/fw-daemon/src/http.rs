@@ -4226,6 +4226,11 @@ fn place_delegate(
             "target_node": "local",
         }))));
     }
+    // The task router and schedule editor use the service name, the runner uses the CLI name.
+    let provider = match provider.as_str() {
+        "antigravity" | "gemini" => "agy".to_owned(),
+        _ => provider,
+    };
     match svc.create_delegate_isolated(
         StartDelegateRequest {
             id: input.id,

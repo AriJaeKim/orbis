@@ -50907,7 +50907,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return ["ok", "ACTIVE"];
   }
   function fwsOutputLabel(s) {
-    if (s.execution_mode) return s.execution_mode === "direct" ? "Direct CLI" : (s.execution_mode === "delegate" ? "Delegate · " : "") + s.target_thread_id;
+    if (s.execution_mode) return s.execution_mode === "direct" ? "Direct CLI" : (s.execution_mode === "delegate" ? "Delegate · " : "") + (s.target_thread_id || "main-console");
     if (s.output_thread) return s.output_thread;
     const p = String(s.prompt || "");
     if (/t3_thread_send|2915274ba83b0f4af5c9ccfeeee0060a7c88d1e2a213321ba4801b5ddab895d7/i.test(p)) return "Main Orchestrator (queued)";
@@ -51194,7 +51194,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       fwsField("Prompt", prompt, promptHint),
       fwsField("Provider", provider),
       fwsField("Model", modelSel),
-      fwsField("Execution Mode", mode), fwsField("Target Thread", targetThread),
+      fwsField("Execution Mode", mode, el("span", "fws-hint", "Console uses the target thread's provider and model.")), fwsField("Target Thread", targetThread),
       enWrap, err, foot);
     dlg.appendChild(form);
     document.body.appendChild(dlg);
@@ -71948,7 +71948,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const render = data => {
       if (activeThreadId === "schedule:" + schedId) renderScheduleHistory(targetStream, data?.schedule || sched);
     };
-    if (Array.isArray(sched.run_history)) {
+    if (Array.isArray(allSchedules) && allSchedules.includes(sched)) {
       return fetchChatList("/v1/schedules/" + encodeURIComponent(schedId)).then(render, () => render());
     }
     render();
@@ -71990,7 +71990,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         heading.textContent = rNum + " · " + rSt + (tsStr ? (" · " + tsStr) : "");
         const body = document.createElement("div");
         body.className = "fw-md";
-        const summaryText = String(run.output ?? (run.summary || (rSt === "pending" ? "Currently running…" : "(no output recorded)")));
+        const summaryText = String(run.output && run.output.length ? run.output : (run.summary || (rSt === "pending" ? "Currently running…" : "(no output recorded)")));
         if (typeof window.fwRenderRichText === "function") {
           window.fwRenderRichText(body, summaryText);
         } else {
@@ -83054,7 +83054,7 @@ function openServerOrigin(raw) {
         { key: "name", label: "Schedule Name", type: "text", required: true, placeholder: "e.g. Morning Fleet Health Check" },
         { key: "cadence", label: "Cadence / Cron", type: "text", required: true, half: true, mono: true, defaultVal: "hourly", placeholder: "every 30m, hourly, daily, or 0 9 * * *" },
         { key: "provider", label: "Provider", type: "provider_select", required: true, half: true, defaultVal: "auto" },
-        { key: "execution_mode", label: "Execution Mode", type: "select", half: true, defaultVal: "console", options: ["console", "delegate", "direct"], labels: { console: "Main Console", delegate: "Subagent (Delegate)", direct: "Direct CLI" } },
+        { key: "execution_mode", label: "Execution Mode", type: "select", half: true, defaultVal: "console", options: ["console", "delegate", "direct"], labels: { console: "Main Console (uses target thread's provider and model)", delegate: "Subagent (Delegate)", direct: "Direct CLI" } },
         { key: "target_thread_id", label: "Target Thread", type: "text", half: true, defaultVal: "main-console" },
         { key: "prompt", label: "Prompt", type: "textarea", required: true, mono: true, placeholder: "Exact prompt executed on each scheduled run…" }
       ],

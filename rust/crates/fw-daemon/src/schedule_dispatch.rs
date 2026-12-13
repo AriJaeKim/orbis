@@ -165,16 +165,20 @@ fn failure(response: Response) -> String {
 
 impl LoopbackServer {
     // Bind only in-process services. Never copy a bearer token into a task or log.
-    pub(crate) fn attach_schedule_routes(&self, routes: &Routes, svc: Arc<SessionService>) {
+    pub(crate) fn attach_schedule_routes(
+        &self,
+        routes: &Routes,
+        svc: Arc<SessionService>,
+        private_web: Option<WebHostConfig>,
+    ) {
         if self.token.is_none() {
             return;
         }
         let completions = Arc::new(Completions::default());
         svc.subscribe(completions.clone());
         let _ = routes.set(ScheduleRoutes {
-            web: self
-                .web_host
-                .clone()
+            web: private_web
+                .unwrap_or_else(|| self.web_host.clone())
                 .for_schedule()
                 .with_prompt_threads(svc.thread_store())
                 .with_prompt_wake_inbox(svc.wake_inbox()),
@@ -195,11 +199,19 @@ impl ScheduleRoutes {
         req: &ResolvedPromptRequest,
         snap: &Snapshot<'_>,
     ) -> Result<String, String> {
-        let thread = run
+        let mut thread = run
             .target_thread_id
             .as_deref()
             .filter(|t| !t.is_empty())
             .unwrap_or(crate::threads::MAIN_CONSOLE_THREAD_ID);
+        if run.legacy_target
+            && matches!(
+                self.sessions.get_thread(thread),
+                Err(ServiceError::NotFound(_))
+            )
+        {
+            thread = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        }
         crate::threads::validate_id(thread).map_err(|_| "invalid_target_thread")?;
         let prompt = format!(
             "[Scheduled: {} | {}]\n{}",
@@ -212,7 +224,7 @@ impl ScheduleRoutes {
         match run.execution_mode {
             ExecutionMode::Console => {
                 let _slot = try_acquire_slot(&self.slots, MAX_CONCURRENT_WEB_PROMPTS)
-                    .ok_or("prompt_busy")?;
+                    .ok_or(crate::schedules::CONSOLE_BUSY)?;
                 let body = json!({"thread_id":thread,"prompt":prompt,"record_in_thread":true,
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let response = crate::web_host_routes::respond_api_prompt_with_stores(
@@ -225,6 +237,12 @@ impl ScheduleRoutes {
                     Utc::now(),
                 );
                 if response.status != 200 {
+                    if response.status == 409
+                        && serde_json::from_slice::<Value>(&response.body)
+                            .is_ok_and(|v| v["error"]["code"] == "thread_prompt_already_running")
+                    {
+                        return Err(crate::schedules::CONSOLE_BUSY.into());
+                    }
                     return Err(failure(response));
                 }
                 let value = serde_json::from_slice::<Value>(&response.body)
