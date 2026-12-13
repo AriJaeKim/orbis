@@ -945,6 +945,18 @@ fn upstream_http_errors_map_to_fixed_codes_without_provider_text() {
     }
 }
 
+const SLOT_RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const SLOT_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+// Client EOF can precede the server worker dropping its slot guard.
+fn wait_for_zero_active_slots(daemon: &Daemon) {
+    let deadline = Instant::now() + SLOT_RELEASE_WAIT_TIMEOUT;
+    while daemon.service.in_flight() != 0 && Instant::now() < deadline {
+        thread::sleep(SLOT_RELEASE_POLL_INTERVAL);
+    }
+    assert_eq!(daemon.service.in_flight(), 0);
+}
+
 #[test]
 fn silent_upstream_times_out_with_504_and_frees_the_slot() {
     let upstream = spawn_upstream(Upstream::Hang);
@@ -964,12 +976,7 @@ fn silent_upstream_times_out_with_504_and_frees_the_slot() {
         waited < Duration::from_secs(5),
         "timeout not enforced: {waited:?}"
     );
-    // The worker released its slot once the deadline passed.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while daemon.service.in_flight() != 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(daemon.service.in_flight(), 0);
+    wait_for_zero_active_slots(&daemon);
     match harness_events(&daemon).last() {
         Some(LiveEvent::HarnessPromptFinished { outcome, .. }) => {
             assert_eq!(outcome, "upstream_timeout");
@@ -1057,7 +1064,7 @@ fn default_concurrency_cap_answers_429_to_the_third_prompt() {
     for h in held {
         assert!(h.join().unwrap().starts_with("HTTP/1.1 504"));
     }
-    assert_eq!(daemon.service.in_flight(), 0);
+    wait_for_zero_active_slots(&daemon);
 }
 
 #[test]
