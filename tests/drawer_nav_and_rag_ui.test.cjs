@@ -71,13 +71,13 @@ test("Vector collections become stacked mobile cards without horizontal clipping
   assert.match(mobile, /attr\(data-label\)/);
   assert.match(css, /\.fw-vc-actions \{ display: flex; flex-wrap: wrap/);
   assert.match(html, /<div class="fw-vc-wrap">/);
-  assert.match(html, /cell\.dataset\.label = label/);
+  assert.match(html, /cell\.dataset\.label = info\.label/);
 });
 
 test("Context windows card is never an empty shell", async () => {
   const card = section('<details class="panel" id="fwWindows">', "</details>");
-  assert.match(card, /<fieldset disabled hidden>/);
-  assert.match(card, /<output role="status"[^>]*>Open this card to load context window settings\./);
+  assert.match(card, /<fieldset class="fw-cw-fields" disabled hidden>/);
+  assert.match(card, /<output [^>]*role="status"[^>]*>Open this card to load context window settings\./);
   assert.match(card, /Auto-Clear &gt; Auto-Compact/);
   const src = section("  function bindContextWindows(", "  function bindPersonalRagSettings(");
   assert.match(src, /fields\.hidden = !data/);
