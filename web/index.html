@@ -35150,8 +35150,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const res = await fetch(tracePath + "&after=" + traceCursor, { cache: "no-store", signal: AbortSignal.timeout(TRACE_TIMEOUT_MS) });
         if (!res.ok) return;
         const snap = await res.json();
-        if (!current() || snap.prompt_id !== promptId || !Array.isArray(snap.events)) return;
-        if (!snap.found) return snap;
+        if (!current() || snap.prompt_id !== promptId) return;
+        if (snap.found === false) return snap;
+        if (!snap.found || !Array.isArray(snap.events)) return;
         const base = snap.next_index - snap.events.length;
         if (!Number.isSafeInteger(base) || base < 0) return;
         snap.events.forEach((item, i) => acceptTrace(item, base + i + 1));
@@ -35166,28 +35167,78 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const SAVE_GRACE_MS = 5000;
         let lastSeen = Date.now();
         let finished = 0;
-        const read = async path => {
-          const res = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(TRACE_TIMEOUT_MS) });
-          return res.ok ? res.json() : null;
-        };
-        while (current() && !signal.aborted && Date.now() - lastSeen < DISCONNECT_LIMIT_MS) {
-          const snap = await pollPromptTrace(true).catch(() => null);
-          if (snap?.found) {
-            lastSeen = Date.now();
-            if (snap.done) {
-              finished ||= lastSeen;
-              const data = await read("/v1/threads/" + encodeURIComponent(threadId)).catch(() => null);
-              const msgs = data?.messages || data?.thread?.messages || [];
-              const reply = msgs.at(-1);
-              const user = msgs.at(-2);
-              if (user?.role === "user" && user.content === prompt && reply?.role === "assistant"
-                  && Date.parse(reply.created_at) >= turn.startedAt && !signal.aborted) {
-                return { ok: true, reply: reply.content, message_id: reply.id, thread_id: threadId };
-              }
-              if (lastSeen - finished >= SAVE_GRACE_MS) break;
+        async function findSavedReply() {
+          try {
+            const res = await fetch("/v1/threads/" + encodeURIComponent(threadId),
+              { cache: "no-store", signal: AbortSignal.timeout(TRACE_TIMEOUT_MS) });
+            if (!res.ok) return null;
+            const data = await res.json();
+            const msgs = data?.messages || data?.thread?.messages;
+            if (!Array.isArray(msgs) || signal.aborted || !current()) return null;
+            const index = msgs.findLastIndex(msg => msg?.role === "user" && msg.content === prompt);
+            const reply = index >= 0 && msgs[index + 1];
+            // Allow for clock skew and second-resolution daemon timestamps.
+            if (reply?.role === "assistant" && Date.parse(reply.created_at) >= turn.startedAt - 15_000) {
+              return { ok: true, reply: reply.content, message_id: reply.id, thread_id: threadId };
             }
-          } else if (snap && !snap.found) break;
-          await new Promise(resolve => setTimeout(resolve, RETRY_MS));
+          } catch (_) { /* The thread may also be temporarily unreachable. */ }
+          return null;
+        }
+
+        // A hide/show can happen entirely while the browser has suspended the retry timer.
+        const page = typeof document !== "undefined" ? document : null;
+        let resumed = false;
+        let wake;
+        const visibilityChanged = () => {
+          if (!page.hidden) {
+            resumed = true;
+            lastSeen = Date.now();
+            finished = 0;
+          }
+          wake?.();
+        };
+        const wait = () => new Promise(resolve => {
+          const timer = page?.hidden ? null : setTimeout(done, RETRY_MS);
+          function done() {
+            if (timer !== null) clearTimeout(timer);
+            signal.removeEventListener("abort", done);
+            wake = null;
+            resolve();
+          }
+          wake = done;
+          signal.addEventListener("abort", done, { once: true });
+        });
+        page?.addEventListener("visibilitychange", visibilityChanged);
+        try {
+          while (current() && !signal.aborted) {
+            if (page?.hidden) {
+              await wait();
+              continue;
+            }
+            const justResumed = resumed;
+            resumed = false;
+            const expired = Date.now() - lastSeen >= DISCONNECT_LIMIT_MS;
+            const snap = expired ? null : await pollPromptTrace(true).catch(() => null);
+            if (!current() || signal.aborted) break;
+            if (page?.hidden || resumed) continue;
+            if (snap?.found) lastSeen = Date.now();
+            if (snap?.found && snap.done) finished ||= lastSeen;
+            if (justResumed || (snap && (!snap.found || snap.done))) {
+              const saved = await findSavedReply();
+              if (saved) return saved;
+              if (!current() || signal.aborted) break;
+              if (page?.hidden || resumed) continue;
+            }
+            if (expired || (snap && !snap.found) || (finished && lastSeen - finished >= SAVE_GRACE_MS)) {
+              const saved = await findSavedReply();
+              if (saved) return saved;
+              if (page?.hidden || resumed) continue;
+              break;
+            }
+            await wait();
+          }
+        } finally {
+          page?.removeEventListener("visibilitychange", visibilityChanged);
         }
         return { ok: false, error: "Lost connection to the running turn. Check the thread before retrying." };
       };

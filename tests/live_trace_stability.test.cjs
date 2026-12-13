@@ -137,6 +137,7 @@ test("an acknowledged turn recovers its saved reply without resending the prompt
       : { messages: [{ role: "user", content: "Hello" },
           { role: "assistant", content: "Answer", id: "reply", created_at: new Date(15000).toISOString() }] } };
   };
+  ctx.document = Object.assign(new EventTarget(), ctx.document, { hidden: false });
   const reply = await turn.recoverReply("Hello", new AbortController().signal);
   assert.equal(reply.message_id, "reply");
   assert.equal(reply.reply, "Answer");
