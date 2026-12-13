@@ -882,12 +882,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/workspace_routes.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/worktrees.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 4827,
-      "lineage_id": "rust/crates/fw-daemon/src/worktrees.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-hooks/src/core_compat/storage.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1585,
@@ -1032,6 +1026,7 @@
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
     "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
+    "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py"
   }
 }
