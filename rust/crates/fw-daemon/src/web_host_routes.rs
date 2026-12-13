@@ -232,8 +232,8 @@ pub const MAX_PROMPT_HISTORY_TEXT_CHARS: usize = 4_000;
 /// Engine identifier reported by `GET /healthz`.
 pub const ENGINE_NAME: &str = "fw-daemon-rust";
 
-/// Default upper bound for the single-file web UI `index.html` (4 MiB).
-pub const DEFAULT_MAX_WEB_UI_BYTES: usize = 4 * 1024 * 1024;
+/// Default upper bound for the single-file web UI `index.html` (8 MiB).
+pub const DEFAULT_MAX_WEB_UI_BYTES: usize = 8 * 1024 * 1024;
 /// Default upper bound for a single static bundle asset under `/assets/*` (8 MiB).
 pub const DEFAULT_MAX_WEB_UI_ASSET_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum byte length accepted for the relative path suffix under `/assets/*`.
