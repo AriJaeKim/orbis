@@ -582,6 +582,7 @@ mod tests {
             daily_cu_cap: Some(200.0),
             idle_timeout_s: Some(3600),
             always_active: true,
+            last_error: None,
         }
     }
 
@@ -767,6 +768,7 @@ mod tests {
             daily_cu_cap: Some(500.0),
             idle_timeout_s: Some(3600),
             always_active: true,
+            last_error: None,
         };
         assert_eq!(
             evaluate_keepwarm(&st, Some(2891.27), &[GpuTier::L4, GpuTier::T4], 25.0),
