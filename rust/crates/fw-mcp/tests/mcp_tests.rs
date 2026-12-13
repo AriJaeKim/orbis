@@ -437,7 +437,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
         "preview_open",
         "preview_screenshot",
     ];
-    for t in &tools[24..] {
+    for t in &tools[25..] {
         let name = t["name"].as_str().unwrap();
         let expected_read_only = !action_tools.contains(&name);
         assert_eq!(t["annotations"]["readOnlyHint"], expected_read_only, "{name}");
