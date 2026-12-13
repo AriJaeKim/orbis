@@ -6,6 +6,103 @@ from file_size_support import graph
 
 
 class Environment(unittest.TestCase):
+    def test_general_dynamic_load_cannot_authorize_preload(self):
+        name = "build.rs"
+        mapping = {name: {"targets": []}}
+        graph({name: "include!(unknown);"}, dynamic_loads=mapping)
+        with self.assertRaisesRegex(ValueError, "environment preload"):
+            graph({name: 'cmd.env("NODE_OPTIONS", x);'}, dynamic_loads=mapping)
+
+    def test_putenv_references_and_expanded_paths(self):
+        for module in ("os", "posix", "nt"):
+            self.reject("app.py", f"f = {module}.putenv", f"apply({module}.putenv)",
+                        f"from {module} import putenv as put\napply(put)")
+        self.reject("app.py", 'open(os.path.expandvars("$GITHUB_ENV"), "a")',
+                    'open("dir/$GITHUB_ENV", "a")', 'Path("${GITHUB_ENV}").write_text(data)',
+                    'Path("prefix_GITHUB_ENV_suffix")',
+                    reason="GITHUB_ENV write")
+
+    def test_child_mapping_escapes_and_ambiguous_helpers(self):
+        for use in ("def configure(*args): pass\nconfigure(child)",
+                    "def configure(**kw): pass\nconfigure(env=child)",
+                    "def configure(e): pass\nfrom other import configure\nconfigure(child)",
+                    "def outer():\n def configure(e): pass\nconfigure(child)",
+                    "def configure(e): pass\ndef outer(configure): configure(child)",
+                    "def configure(e): pass\ndef configure(e): pass\nconfigure(child)",
+                    "box = [child]", "box = {'env': child}", "b.e = child", "box[0] = child",
+                    "box = [child for _ in items]"):
+            self.reject("app.py", f'child = os.environ.copy()\n{use}\nsubprocess.run(["echo"], env=child)')
+        graph({"app.py": """
+def configure(*, env): env["MODE"] = "ok"
+child, mode = os.environ.copy(), "ok"
+configure(env=child)
+subprocess.run(["echo"], env=child)
+"""})
+
+    def test_node_process_paths_and_exports(self):
+        for ref in ("global.process", "(globalThis).process", 'module.require("process")',
+                    'module.require("node:process")'):
+            self.reject("app.js", f"{ref}.env.NODE_OPTIONS = opts", f"configure({ref}.env)")
+            graph({"app.js": f"console.log({ref}.env.MODE)"})
+        self.reject("app.js", "export const { env } = process", "export const { env: shared } = process",
+                    "export { env }", "const { env } = process; export { env }",
+                    "const { env } = module.require('process'); export { env }",
+                    "import { env as e } from 'process'; export { e as shared }")
+
+    def test_node_destructuring_targets(self):
+        for prefix in ("if (cond)", "if (cond) foo(); else", "cond ?", "cond ? x :", "() =>"):
+            suffix = " : x" if prefix.endswith("?") else ""
+            self.reject("app.js", f"{prefix} [process.env.NODE_OPTIONS] = values{suffix}")
+        for op in ("of", "in"):
+            for pattern in ("[process.env.NODE_OPTIONS]", "{path: process.env.NODE_PATH}"):
+                self.reject("app.js", f"for ({pattern} {op} values) {{}}")
+        graph({"app.js": "table[process.env.MODE] = values; lookup()[process.env.MODE] = value"})
+
+    def test_rust_setters_and_ufcs(self):
+        self.reject("build.rs", 'use std::env::set_var; set_var("NODE_PATH", v);',
+                    'use std::env::set_var as set; set(key, v);', 'e::set_var(key, v);',
+                    '(std::env::set_var)("PYTHONPATH", v);', 'let s = std::env::set_var;',
+                    'std::env::set_var::<(&str), &str>("BASH_ENV", v);',
+                    'Command::env(&mut cmd, "NODE_PATH", v);', 'Command::envs(&mut cmd, vars);',
+                    'Command::envs(&mut cmd, [("BASH_ENV", v)]);')
+        graph({"build.rs": """
+Command::env(&mut cmd, "MODE", v);
+Command::envs(&mut cmd, [("MODE", value)]);
+let keys = input.env.iter();
+use std::env::set_var;
+set_var("MODE", v);
+std::env::set_var::<(&str), &str>("MODE", v);
+"""})
+
+    def test_npx_option_operands_and_versioned_commands(self):
+        for flags in ("--", "--yes=true", "-yq", "-p cross-env", "--package cross-env",
+                      "--package=cross-env@7 --", "--unknown value"):
+            self.reject("build.sh", f"npx {flags} cross-env@7 NODE_PATH=bad node -e 0")
+        self.reject("build.sh", 'npx -p cross-env -c "cross-env NODE_OPTIONS=x node -e 0"',
+                    "npx -c 'cross-env-shell BASH_ENV=x echo ok'")
+        self.reject("app.py", 'subprocess.run(["npx", option, "cross-env", "NODE_OPTIONS=x", "echo"])')
+        for cmd in ("npx -yq cross-env@7", "npx --package=cross-env -- cross-env-shell"):
+            files = {"build.sh": cmd + " MODE=ok python tests/helper.py", "tests/helper.py": ""}
+            self.assertIn("tests/helper.py", graph(files).seen)
+
+    def test_dynamic_shell_keys_and_quoted_powershell(self):
+        self.reject("build.cmd", 'set "key=PYTHONPATH"\nif defined X set "key=SAFE"\nset "%key%=x"',
+                    'setx "%1" val')
+        self.reject("build.ps1", "setx $key val")
+        self.reject("build.sh", 'export "$k=x"', 'declare -x "${k}=x"')
+        graph({"build.sh": 'export MODE="$value"', "build.cmd": 'set "key=SAFE"\nsetx "%key%" val'})
+        for quote in ("'", '"'):
+            graph({"build.ps1": f"if ($line -match {quote}Set-Item Env:PYTHONPATH tests{quote}) {{ echo ok }}"})
+        self.reject("build.ps1", """if ($line -match 'ok') { Set-Item "Env:PYTHONPATH" tests }""")
+
+    def test_github_script_persistent_environment(self):
+        name = ".github/workflows/ci.yml"
+        prefix = ("jobs:\n  build:\n    steps:\n      - uses: actions/github-script@v7\n"
+                  "        with:\n          script: |\n            ")
+        self.reject(name, prefix + "fs.appendFileSync(process.env.GITHUB_ENV, data)", reason="GITHUB_ENV write")
+        self.reject(name, prefix + "core.exportVariable('NODE_OPTIONS', value)")
+        graph({name: prefix + "core.exportVariable('MODE', 'ok')"})
+
     def reject(self, name, *sources, reason="environment preload"):
         for source in sources:
             with self.subTest(name=name, source=source), self.assertRaisesRegex(ValueError, reason):

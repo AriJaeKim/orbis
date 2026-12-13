@@ -38,6 +38,40 @@ def program_name(token):
     return basename(token.replace("\\", "/")).lower().removesuffix(".exe") if isinstance(token, str) else ""
 
 
+def npx_command(g, args):
+    """Expose cross-env's argv, or route an npx call string through the shell scanner."""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if not isinstance(token, str):
+            if any(program_name(arg).partition("@")[0] in CROSS_ENV for arg in args[index+1:]):
+                g.dynamic("environment preload")
+            return None
+        option, attached, value = token.partition("=")
+        if token == "--":
+            index += 1
+            break
+        if not token.startswith("-"):
+            break
+        index += 1
+        if option in WRAPPER_FLAGS["npx"] or re.fullmatch("-[yq]+", token):
+            continue
+        if option in {"-p", "--package"}:
+            if not attached:
+                index += 1
+            continue
+        if option in {"-c", "--call"}:
+            return ["sh", "-c", value] if attached else ["sh", "-c", *args[index:]]
+        if any(isinstance(arg, str) and "cross-env" in arg.lower() for arg in args):
+            g.dynamic("environment preload")
+        return None
+    if index < len(args):
+        program = program_name(args[index]).partition("@")[0]
+        if program in CROSS_ENV:
+            return [program, *args[index+1:]]
+    return None
+
+
 def unwrap(g, args):
     """Stop at the executable. Lookups and opaque split strings have no argv to scan."""
     index = 0
@@ -56,11 +90,11 @@ def unwrap(g, args):
         if word not in WRAPPER_FLAGS:
             break
         if word == "npx":
-            executable = index + 1
-            while executable < len(args) and args[executable] in WRAPPER_FLAGS[word]:
-                executable += 1
-            if executable == len(args) or program_name(args[executable]) not in CROSS_ENV:
+            nested = npx_command(g, args[index+1:])
+            if nested is None:
                 break
+            args, index, wrapped = nested, 0, True
+            continue
         index += 1
         wrapped = True
         values = WRAPPER_VALUES.get(word, ())

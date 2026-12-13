@@ -84,8 +84,10 @@ def test_modules(blobs, roots):
 
 
 ENV_CALL = re.compile(
-    RUST_TEXT.pattern + r"|(?:\.\s*(?:r#)?(?P<method>envs?)|\benv\s*::\s*(?:r#)?(?P<setter>set_var))"
-    r"\s*(?:::\s*<[^;()]*?>\s*)?\(", re.S
+    RUST_TEXT.pattern + r"|\buse\s+(?:::)?(?:\w+\s*::\s*)+set_var\s*;"
+    r"|(?:(?:\.|(?P<ufcs>\bCommand\s*::))\s*(?:r#)?(?P<method>envs?)\b"
+    r"|\b(?P<setter>set_var)\b)"
+    r"(?:\s*(?:::\s*<[^;]*?>\s*)?(?P<open>\())?", re.S
 )
 ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[][(){},]", re.S)
 ENV_KEY = re.compile(r'(?:r(?P<marks>#*))?"(?P<key>[^"\\]*)"(?(marks)(?P=marks))')
@@ -131,7 +133,14 @@ def environment_preload(text):
     for call in ENV_CALL.finditer(text):
         if not (call["method"] or call["setter"]):
             continue
-        args, _ = fields(text, call.end() - 1)
+        # Renamed imports and function pointers can escape without a visible key.
+        if not call["open"]:
+            if call["setter"] or call["ufcs"]:
+                return True
+            continue  # a field read such as input.env.iter()
+        args, _ = fields(text, call.start("open"))
+        if args and call["ufcs"]:
+            args = args[1:]  # explicit &mut Command receiver
         if not args:
             return True
         if call["method"] != "envs":

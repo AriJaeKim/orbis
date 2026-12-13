@@ -4,7 +4,7 @@ import re
 import shlex
 from posixpath import dirname
 
-from .commands import ASSIGNMENT, COMMAND_PREFIXES, ENV_PRELOAD, GITHUB_ENV, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
+from .commands import COMMAND_PREFIXES, ENV_PRELOAD, GITHUB_ENV, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
 from .constants import require
 from .globs import path
 from .yaml_subset import loads
@@ -29,10 +29,12 @@ BATCH = (".cmd", ".bat")
 BATCH_SET = re.compile(r'(?i)\bset\s+"?(\w+)=([^"]*)"?$')
 BATCH_KEY = re.compile(r'(?i)\bset\s+"?([^"=]+)=')
 WINDOWS_ENV = re.compile(
-    r"""(?:\bsetx\s+(?:/m\s+)?"?(\w+)"?\s+|\$\{?env:(\w+)\}?\s*\+?="""
+    r"""(?:\bsetx(?:\.exe)?\s+(?:/m\s+)?["']?([^\s"']+)["']?\s+|\$\{?env:(\w+)\}?\s*\+?="""
     r"""|\b(?:Set-Item|New-Item|Set-Content)\s+.*?(?<![\w${])env:[\\/]*(?:["']?\s+-Name\s+["']?)?"""
     r"""([^\s"']*))""", re.I,
 )
+# Skip quoted examples, but let a real command consume its quoted path operand.
+PS_WINDOWS_ENV = re.compile(r"""'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|""" + WINDOWS_ENV.pattern, re.I)
 PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
 ENV_TARGET = r'(?:\$(?:env:)?GITHUB_ENV|\$\{(?:env:)?GITHUB_ENV\}|%GITHUB_ENV%)'
 ENV_WRITE = re.compile(
@@ -126,6 +128,13 @@ def workflow(g, name, text):
         default = directory(job, directory(document, "."))
         for step in job.get("steps", []):
             workflow_env(g, step)
+            inputs = step.get("with")
+            script = inputs.get("script") if isinstance(inputs, dict) else None
+            if isinstance(script, str):
+                if GITHUB_ENV.search(script):
+                    g.dynamic("GITHUB_ENV write")
+                if ENV_PRELOAD.intersection(re.findall(r"\w+", script.upper())):
+                    g.dynamic("environment preload")
             # Only shipping workflows contribute production script roots.
             if "run" in step and name in {".github/workflows/release.yml", ".github/workflows/preview-builds.yml"}:
                 cwd = step.get("working-directory", default)
@@ -294,9 +303,9 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
         expanded = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), piece)
+        windows = PS_WINDOWS_ENV if name.endswith(".ps1") else WINDOWS_ENV
         if any(key is not None and (not key.isidentifier() or key.upper() in ENV_PRELOAD)
-               for source in {piece, expanded}
-               for match in WINDOWS_ENV.finditer(source) for key in match.groups()):
+               for match in windows.finditer(expanded) for key in match.groups()):
             g.dynamic("environment preload")
             continue
         piece = expanded
@@ -305,7 +314,11 @@ def scan(g, name, text, cwd, *, inline_command=False):
                 if not key.strip().isidentifier() or key.strip().upper() in ENV_PRELOAD:
                     g.dynamic("environment preload")
             if assignment := BATCH_SET.search(piece):
-                variables[assignment[1].lower()] = assignment[2]
+                variable = assignment[1].lower()
+                if assignment.start() or stack:
+                    variables.pop(variable, None)
+                else:
+                    variables[variable] = assignment[2]
                 continue
         if piece == "(":
             stack.append((cwd, directories.copy()))
@@ -325,8 +338,8 @@ def scan(g, name, text, cwd, *, inline_command=False):
         prog = args[0].lower()
         if prog in DECLARATIONS:
             for arg in args[1:]:
-                assignment = ASSIGNMENT.match(arg)
-                if (assignment[1] if assignment else arg) in ENV_PRELOAD:
+                key = arg.partition("=")[0].removesuffix("+")
+                if "$" in key or key in ENV_PRELOAD:
                     g.dynamic("environment preload")
         if inline_command and ("$" in prog or "%" in prog):
             g.dynamic("shell inline code")

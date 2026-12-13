@@ -1,12 +1,15 @@
 """Trace only mappings that can affect inherited or explicit child environments."""
 import ast
+import re
 from collections import defaultdict
 
 from .commands import ENV_PRELOAD, GITHUB_ENV
-from .py_scope import FUNCTIONS, PROCESS, SCOPES, parameters
+from .py_scope import FUNCTIONS, PROCESS, SCOPES, parameters, rebindings
 
 ENVIRON = {"os.environ", "os.environb", "posix.environ", "nt.environ"}
 PUTENV = {"os.putenv", "posix.putenv", "nt.putenv"}
+PATH_CALLS = {"os.path.expandvars", "expandvars", "open", "builtins.open", "Path", "pathlib.Path"}
+ENV_PATH = re.compile(r"(?i)GITHUB_ENV")
 MERGE = {"update", "__ior__"}
 MUTATORS = MERGE | {"setdefault", "__setitem__"}
 READS = {"get", "copy", "items", "keys", "values"}
@@ -108,28 +111,56 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
                 bind(dest, item)
         elif isinstance(target, ast.Name) and expr is not None:
             record(slot(target), expr)
+        elif isinstance(target, (ast.Attribute, ast.Subscript)):
+            escapes.append(expr)
 
     functions = defaultdict(list)
+    competing = set()
     for node in ast.walk(tree):
+        competing.update(rebindings(node))
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            competing.update(a.asname or a.name.partition(".")[0] for a in node.names)
+        elif isinstance(node, ast.ClassDef):
+            competing.add(node.name)
         if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
             key = node.value if isinstance(node.value, str) else node.value.decode("ascii", "replace")
-            if GITHUB_ENV.fullmatch(key):
+            parent = parents.get(node)
+            if isinstance(parent, ast.keyword):
+                parent = parents[parent]
+            if GITHUB_ENV.fullmatch(key) or (ENV_PATH.search(key) and isinstance(parent, ast.Call)
+                                             and PATH_CALLS.intersection(resolve(parent.func))):
                 g.dynamic("GITHUB_ENV write")
         if isinstance(node, SCOPES):
             locals_by_scope[node].update(parameters(node))
+            competing.update(parameters(node))
         elif isinstance(node, ast.Global):
             globals_by_scope[owners.get(node)].update(node.names)
         elif isinstance(node, ast.Nonlocal):
             nonlocals_by_scope[owners.get(node)].update(node.names)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             locals_by_scope[owners.get(node)].add(node.id)
+            competing.add(node.id)
         elif isinstance(node, ast.Return):
             returns[owners.get(node)].append(node.value)
 
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Name, ast.Attribute)) and ENVIRON.intersection(resolve(node)):
-            if not known_use(node, parents, pending, value, shadowed):
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            targets = resolve(node)
+            if ENVIRON.intersection(targets) and not known_use(node, parents, pending, value, shadowed):
                 g.dynamic("environment preload")
+            parent = parents[node]
+            if PUTENV.intersection(targets) and not (isinstance(parent, ast.Call) and parent.func is node):
+                g.dynamic("environment preload")
+        # Storing the object exposes it through another access path. Unpacking
+        # a mapping copies its entries, and assignment targets hold no values.
+        if isinstance(node, ast.Dict):
+            escapes.extend(v for k, v in zip(node.keys, node.values) if k is not None)
+        elif isinstance(node, ast.Set) or (isinstance(node, (ast.List, ast.Tuple)) and isinstance(node.ctx, ast.Load)):
+            escapes.extend(node.elts)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            escapes.append(node.elt)
+        elif isinstance(node, ast.DictComp):
+            escapes.append(node.value)
         if isinstance(node, FUNCTIONS):
             functions[node.name].append(node)
             args = node.args
@@ -156,6 +187,19 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             else:
                 check(kw.arg)
 
+    def local_helper(func):
+        if not isinstance(func, ast.Name) or func.id in competing or len(functions.get(func.id, ())) != 1:
+            return None
+        definition = functions[func.id][0]
+        if definition.args.vararg or definition.args.kwarg or definition.decorator_list:
+            return None
+        scope = owners.get(func)
+        while scope is not owners.get(definition):
+            if scope is None:
+                return None
+            scope = owners.get(scope)
+        return definition if not isinstance(scope, ast.ClassDef) else None
+
     for call in calls:
         targets = resolve(call.func)
         if PUTENV.intersection(targets):
@@ -167,7 +211,7 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             writes[slot(func.value)].append(call)
         # A local function with named parameters is followed below. Unknown
         # callees and unpacked arguments can retain or mutate a child mapping.
-        local = isinstance(func, ast.Name) and func.id in functions
+        local = local_helper(func)
         if not local:
             escapes.extend(call.args)
         else:
@@ -175,13 +219,12 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
         for kw in call.keywords:
             if kw.arg is None or not (local or kw.arg == "env" and targets <= PROCESS):
                 escapes.append(kw.value)
-        if isinstance(func, ast.Name):
-            for definition in functions.get(func.id, ()):
-                params = [a.arg for a in (*definition.args.posonlyargs, *definition.args.args)]
-                for key, arg in zip(params, call.args):
-                    record((definition, key), arg)
-                for kw in call.keywords:
-                    record((definition, kw.arg), kw.value)
+        if local:
+            params = [a.arg for a in (*local.args.posonlyargs, *local.args.args)]
+            for key, arg in zip(params, call.args):
+                record((local, key), arg)
+            for kw in call.keywords:
+                record((local, kw.arg), kw.value)
 
     seen = set()
 
@@ -240,9 +283,8 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             arguments(expr)
         elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy":
             pending.append(expr.func.value)
-        elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in functions:
-            for definition in functions[expr.func.id]:
-                pending.extend(returns[definition])
+        elif isinstance(expr, ast.Call) and (local := local_helper(expr.func)):
+            pending.extend(returns[local])
         elif not (isinstance(expr, ast.Constant) and expr.value is None):
             g.dynamic("environment preload")
 

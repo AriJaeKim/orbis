@@ -1,6 +1,6 @@
 """Classify uses of Node's process module and its shared environment object."""
 from .commands import ENV_PRELOAD, GITHUB_ENV
-from .js_tokens import PAIRS, assignment_at, declarations, group, grouping, initializer_end, literal
+from .js_tokens import CONDITIONS, PAIRS, assignment_at, declarations, group, grouping, initializer_end, literal
 
 PROCESS = {"process", "node:process"}
 UPDATES = {"++", "--", "delete"}
@@ -40,9 +40,17 @@ def bindings(g, ts):
     imports = {i for i, word in enumerate(ts) if literal([word]) in PROCESS}
     for pos in tuple(imports):
         if pos >= 2 and ts[pos-2:pos] == ["require", "("] and ts[pos+1:pos+2] == [")"]:
-            requires[pos-2] = pos + 2
+            start = pos - 2
+            if start >= 2 and ts[start-2:start] == ["module", "."]:
+                start -= 2
+            elif start and ts[start-1] == ".":
+                continue
+            requires[start] = pos + 2
             imports.remove(pos)
+    exported = False
     for i in declarations(ts):
+        if ts[i] != ",":
+            exported = i > 0 and ts[i-1] == "export"
         start = i + 1
         if start >= len(ts):
             continue
@@ -70,6 +78,8 @@ def bindings(g, ts):
             continue
         bound.update(range(i+1, end + 1))
         if fields is None:
+            if exported:
+                g.dynamic("environment preload")
             modules.add(ts[end])
             continue
         for field in fields:
@@ -77,6 +87,8 @@ def bindings(g, ts):
                 g.dynamic("environment preload")
                 continue
             key = literal(field[:1]) or field[0]
+            if exported and key in {"env", "default"}:
+                g.dynamic("environment preload")
             if key == "env":
                 environments.add(field[-1])
             elif key == "default":
@@ -89,6 +101,7 @@ def bindings(g, ts):
 def contexts(ts):
     """Index object spreads and assignment patterns without treating index reads as writes."""
     stack, objects, targets = [], {}, set()
+    statements = set()
     for i, word in enumerate(ts):
         if word in PAIRS:
             stack.append(i)
@@ -96,8 +109,13 @@ def contexts(ts):
             start = stack.pop()
             if word == "}":
                 objects[i] = start
-            pattern = not start or ts[start-1] in {";", "(", "{", "}", "=", ",", "let", "const", "var"}
-            if pattern and word in {"}", "]"} and assignment_at(ts, i + 1):
+            if word == ")" and start and ts[start-1] in CONDITIONS:
+                statements.add(i + 1)
+            pattern = not start or start in statements or ts[start-2:start] == ["=", ">"] or ts[start-1] in {
+                ";", "(", "{", "}", "=", ",", "let", "const", "var", "else", "?", ":", "do",
+            }
+            write = assignment_at(ts, i + 1) or ts[i+1:i+2] in (["of"], ["in"])
+            if pattern and word in {"}", "]"} and write:
                 targets.update(pos for pos in range(start + 1, i) if ts[pos-1] in {"[", ",", ":", "..."})
         elif word == "..." and stack and ts[stack[-1]] == "{":
             objects[i] = stack[-1]
@@ -133,6 +151,13 @@ def read_only(ts, start, end, objects, targets):
 def inherited_environment(g, ts):
     if any(GITHUB_ENV.fullmatch(literal([t]) or t) for t in ts):
         g.dynamic("GITHUB_ENV write")
+    # A named export can precede the binding or come from a re-export.
+    if "env" in ts and "export" in ts:
+        for i, word in enumerate(ts):
+            if word == "export" and ts[i+1:i+2] == ["{"]:
+                fields, _ = group(ts, i + 1)
+                if any(field[:1] == ["env"] for field in fields):
+                    g.dynamic("environment preload")
     if "process" not in ts and not any(literal([t]) in PROCESS for t in ts):
         return
     modules, environments, bound, requires = bindings(g, ts)
@@ -140,15 +165,17 @@ def inherited_environment(g, ts):
     for i, word in enumerate(ts):
         if i in bound or i and ts[i-1] == ".":
             continue
-        if word == "globalThis":
-            key, end = member(ts, i + 1)
+        start = i
+        if word in {"global", "globalThis"}:
+            start, end = unwrap(ts, i, i + 1)
+            key, end = member(ts, end)
             if key != "process":
                 continue
         elif i in requires or word in modules or word in environments:
             end = requires.get(i, i + 1)
         else:
             continue
-        start, end = unwrap(ts, i, end)
+        start, end = unwrap(ts, start, end)
         if word not in environments:
             key, end = member(ts, end)
             if key == "default":

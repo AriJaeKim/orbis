@@ -47,13 +47,14 @@ class Graph:
 
     def dynamic(self, action):
         mapping = self.policy["dynamic_loads"].get(self.source)
-        # A pre-existing runtime environment is not a blanket exception for
-        # the module. Changed blobs and other dynamic operations need review.
-        if mapping is not None and "environment_sha256" in mapping:
-            digest = sha256(self.blobs[self.source]).hexdigest()
-            if action != "environment preload" or digest not in mapping["environment_sha256"]:
-                mapping = None
-        require(mapping is not None, f"{self.source}: unmapped dynamic {action}")
+        error = f"{self.source}: unmapped dynamic {action}"
+        require(mapping is not None, error)
+        # Environment exceptions and general dynamic loads are disjoint.
+        if action == "environment preload":
+            pins = mapping.get("environment_sha256")
+            require(isinstance(pins, list) and sha256(self.blobs[self.source]).hexdigest() in pins, error)
+        else:
+            require("environment_sha256" not in mapping, error)
         for target in mapping["targets"]:
             self.promote(target)
 
