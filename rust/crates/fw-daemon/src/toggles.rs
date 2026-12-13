@@ -18,7 +18,7 @@ use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -56,6 +56,10 @@ pub const MAX_SCHEDULE_MODEL_LEN: usize = 128;
 pub const MAX_BURN_MODE_MODELS: usize = 64;
 /// Maximum length of a validated model ID in [`ToggleState::burn_mode_models`].
 pub const MAX_MODEL_ID_LEN: usize = 128;
+/// Minimum allowed distinct agent family count for multi-family adversarial approval (`2..=5`).
+pub const MIN_MULTI_FAMILY_DISTINCT_FAMILIES: u8 = 2;
+/// Maximum allowed distinct agent family count for multi-family adversarial approval (`2..=5`).
+pub const MAX_MULTI_FAMILY_DISTINCT_FAMILIES: u8 = 5;
 
 /// Validate a provider key against `[a-z0-9_-]{1,32}`.
 #[must_use]
@@ -246,6 +250,230 @@ fn validate_pre_reset_burn_window(window_mins: Option<u64>) -> Result<(), Toggle
 
 fn default_true() -> bool {
     true
+}
+
+fn default_min_distinct_families() -> u8 {
+    MIN_MULTI_FAMILY_DISTINCT_FAMILIES
+}
+
+/// Opt-in governance rule: auto-approve when multiple distinct agent families sign off
+/// with adversarial reviews that fix found flaws.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiFamilyApprovalConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_min_distinct_families")]
+    pub min_distinct_families: u8,
+    #[serde(default = "default_true")]
+    pub require_adversarial: bool,
+    #[serde(default = "default_true")]
+    pub require_flaws_fixed: bool,
+}
+
+impl Default for MultiFamilyApprovalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_distinct_families: MIN_MULTI_FAMILY_DISTINCT_FAMILIES,
+            require_adversarial: true,
+            require_flaws_fixed: true,
+        }
+    }
+}
+
+impl MultiFamilyApprovalConfig {
+    /// Validate `min_distinct_families` is within `2..=5`.
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        if !(MIN_MULTI_FAMILY_DISTINCT_FAMILIES..=MAX_MULTI_FAMILY_DISTINCT_FAMILIES)
+            .contains(&self.min_distinct_families)
+        {
+            return Err(ToggleError::InvalidInput("invalid_min_distinct_families"));
+        }
+        Ok(())
+    }
+}
+
+/// Partial update payload for `multi_family_approval` in `POST` / `PATCH /v1/toggles`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiFamilyApprovalPatch {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub min_distinct_families: Option<u8>,
+    #[serde(default)]
+    pub require_adversarial: Option<bool>,
+    #[serde(default)]
+    pub require_flaws_fixed: Option<bool>,
+}
+
+impl MultiFamilyApprovalPatch {
+    /// Validate supplied `min_distinct_families` (`2..=5`).
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(min_families) = self.min_distinct_families
+            && !(MIN_MULTI_FAMILY_DISTINCT_FAMILIES..=MAX_MULTI_FAMILY_DISTINCT_FAMILIES)
+                .contains(&min_families)
+        {
+            return Err(ToggleError::InvalidInput("invalid_min_distinct_families"));
+        }
+        Ok(())
+    }
+}
+
+/// Single adversarial review sign-off for a specific commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdversarialReviewSignOff {
+    pub reviewer_family: String,
+    pub head_sha: String,
+    pub verdict_accept: bool,
+    pub adversarial: bool,
+    pub flaws_found: u32,
+    pub flaws_fixed: u32,
+    pub unresolved_blocking_flaws: u32,
+}
+
+/// Deterministic fail-closed decision from [`evaluate_multi_family_approval`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiFamilyApprovalDecision {
+    pub approved: bool,
+    pub distinct_families: Vec<String>,
+    pub reason: &'static str,
+}
+
+/// Map a raw provider or model identifier to its canonical agent family.
+///
+/// Unknown, empty, or ambiguous multi-family identifiers return `None` and are never counted.
+#[must_use]
+pub fn canonical_agent_family(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mut matched: Option<&'static str> = None;
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        let family = if token.starts_with("claude")
+            || token.starts_with("anthropic")
+            || token.starts_with("opus")
+            || token.starts_with("sonnet")
+            || token.starts_with("haiku")
+        {
+            Some("claude")
+        } else if token.starts_with("codex")
+            || token.starts_with("openai")
+            || token.starts_with("gpt")
+            || matches!(token, "o1" | "o3" | "o4")
+        {
+            Some("codex")
+        } else if token.starts_with("gemini")
+            || token.starts_with("antigravity")
+            || token.starts_with("neon")
+            || token.starts_with("hydrogen")
+            || token.starts_with("google")
+        {
+            Some("gemini")
+        } else if token.starts_with("qwen")
+            || token.starts_with("llama")
+            || token.starts_with("local")
+            || token.starts_with("colab")
+            || token.starts_with("ollama")
+            || token.starts_with("bonsai")
+        {
+            Some("local_open")
+        } else {
+            None
+        };
+        if let Some(fam) = family {
+            match matched {
+                None => matched = Some(fam),
+                Some(prev) if prev == fam => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    matched
+}
+
+/// Evaluate whether `signoffs` satisfy the opt-in multi-family adversarial approval policy
+/// for `target_head_sha`. Always fails closed.
+#[must_use]
+pub fn evaluate_multi_family_approval(
+    cfg: &MultiFamilyApprovalConfig,
+    target_head_sha: &str,
+    signoffs: &[AdversarialReviewSignOff],
+) -> MultiFamilyApprovalDecision {
+    if !cfg.enabled {
+        return MultiFamilyApprovalDecision {
+            approved: false,
+            distinct_families: Vec::new(),
+            reason: "option_disabled",
+        };
+    }
+    if !(MIN_MULTI_FAMILY_DISTINCT_FAMILIES..=MAX_MULTI_FAMILY_DISTINCT_FAMILIES)
+        .contains(&cfg.min_distinct_families)
+    {
+        return MultiFamilyApprovalDecision {
+            approved: false,
+            distinct_families: Vec::new(),
+            reason: "invalid_min_distinct_families",
+        };
+    }
+    let target = target_head_sha.trim();
+    if target.is_empty() {
+        return MultiFamilyApprovalDecision {
+            approved: false,
+            distinct_families: Vec::new(),
+            reason: "missing_head_sha",
+        };
+    }
+
+    let mut families: BTreeSet<&'static str> = BTreeSet::new();
+    let mut has_unresolved_blocking = false;
+    for signoff in signoffs {
+        if signoff.head_sha.trim() != target {
+            continue;
+        }
+        if cfg.require_flaws_fixed && signoff.unresolved_blocking_flaws > 0 {
+            has_unresolved_blocking = true;
+            continue;
+        }
+        if !signoff.verdict_accept {
+            continue;
+        }
+        if cfg.require_adversarial && !signoff.adversarial {
+            continue;
+        }
+        if cfg.require_flaws_fixed && signoff.flaws_fixed < signoff.flaws_found {
+            continue;
+        }
+        if let Some(family) = canonical_agent_family(&signoff.reviewer_family) {
+            families.insert(family);
+        }
+    }
+
+    let distinct_families: Vec<String> = families.into_iter().map(str::to_owned).collect();
+    if has_unresolved_blocking {
+        return MultiFamilyApprovalDecision {
+            approved: false,
+            distinct_families,
+            reason: "unresolved_blocking_flaws",
+        };
+    }
+    if distinct_families.len() < usize::from(cfg.min_distinct_families) {
+        return MultiFamilyApprovalDecision {
+            approved: false,
+            distinct_families,
+            reason: "insufficient_distinct_families",
+        };
+    }
+    MultiFamilyApprovalDecision {
+        approved: true,
+        distinct_families,
+        reason: "approved_multi_family_adversarial",
+    }
 }
 
 /// Capabilities governed by the per-machine Tailscale fleet sharing matrix.
@@ -519,6 +747,8 @@ pub struct ToggleState {
     pub default_schedule_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_schedule_model: Option<String>,
+    #[serde(default)]
+    pub multi_family_approval: MultiFamilyApprovalConfig,
     pub updated_at_ms: i64,
 }
 
@@ -544,6 +774,7 @@ impl Default for ToggleState {
             auto_routing_rules: default_rules(),
             default_schedule_provider: None,
             default_schedule_model: None,
+            multi_family_approval: MultiFamilyApprovalConfig::default(),
             updated_at_ms: 0,
         }
     }
@@ -597,6 +828,7 @@ impl ToggleState {
         {
             return Err(ToggleError::InvalidInput("invalid_default_schedule_model"));
         }
+        self.multi_family_approval.validate()?;
         Ok(())
     }
 
@@ -823,6 +1055,8 @@ pub struct TogglePatch {
     pub default_schedule_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_schedule_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_family_approval: Option<MultiFamilyApprovalPatch>,
 }
 
 fn deserialize_routing_rules_patch<'de, D>(
@@ -912,6 +1146,9 @@ impl TogglePatch {
             && !validate_schedule_model(model)
         {
             return Err(ToggleError::InvalidInput("invalid_default_schedule_model"));
+        }
+        if let Some(ref mfa_patch) = self.multi_family_approval {
+            mfa_patch.validate()?;
         }
         Ok(())
     }
@@ -1196,6 +1433,20 @@ impl ToggleStore {
             } else {
                 Some(model.clone())
             };
+        }
+        if let Some(ref mfa_patch) = patch.multi_family_approval {
+            if let Some(v) = mfa_patch.enabled {
+                next.multi_family_approval.enabled = v;
+            }
+            if let Some(v) = mfa_patch.min_distinct_families {
+                next.multi_family_approval.min_distinct_families = v;
+            }
+            if let Some(v) = mfa_patch.require_adversarial {
+                next.multi_family_approval.require_adversarial = v;
+            }
+            if let Some(v) = mfa_patch.require_flaws_fixed {
+                next.multi_family_approval.require_flaws_fixed = v;
+            }
         }
         if next.providers.len() > MAX_TOGGLE_PROVIDERS
             || next.provider_pacing.len() > MAX_TOGGLE_PROVIDERS
@@ -3014,6 +3265,228 @@ mod tests {
         fs::write(store.path(), corrupt).unwrap();
         assert_eq!(store.load().unwrap_err(), ToggleError::StoreUnavailable);
         assert_eq!(fs::read(store.path()).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn sample_signoff(family: &str, head_sha: &str) -> AdversarialReviewSignOff {
+        AdversarialReviewSignOff {
+            reviewer_family: family.to_owned(),
+            head_sha: head_sha.to_owned(),
+            verdict_accept: true,
+            adversarial: true,
+            flaws_found: 2,
+            flaws_fixed: 2,
+            unresolved_blocking_flaws: 0,
+        }
+    }
+
+    #[test]
+    fn canonical_agent_family_maps_known_and_rejects_unknown() {
+        assert_eq!(canonical_agent_family("claude"), Some("claude"));
+        assert_eq!(canonical_agent_family("Anthropic/Claude-Opus-5-5"), Some("claude"));
+        assert_eq!(canonical_agent_family("sonnet-4"), Some("claude"));
+        assert_eq!(canonical_agent_family("haiku"), Some("claude"));
+
+        assert_eq!(canonical_agent_family("codex"), Some("codex"));
+        assert_eq!(canonical_agent_family("openai/gpt-6.3-astra"), Some("codex"));
+        assert_eq!(canonical_agent_family("o1"), Some("codex"));
+        assert_eq!(canonical_agent_family("o3-mini"), Some("codex"));
+        assert_eq!(canonical_agent_family("o4-mini"), Some("codex"));
+
+        assert_eq!(canonical_agent_family("gemini-4-neon"), Some("gemini"));
+        assert_eq!(canonical_agent_family("antigravity"), Some("gemini"));
+        assert_eq!(canonical_agent_family("hydrogen"), Some("gemini"));
+        assert_eq!(canonical_agent_family("google"), Some("gemini"));
+
+        assert_eq!(canonical_agent_family("qwen2.5-coder"), Some("local_open"));
+        assert_eq!(canonical_agent_family("ollama:llama3"), Some("local_open"));
+        assert_eq!(canonical_agent_family("local_open"), Some("local_open"));
+        assert_eq!(canonical_agent_family("colab-bonsai"), Some("local_open"));
+
+        assert_eq!(canonical_agent_family(""), None);
+        assert_eq!(canonical_agent_family("   "), None);
+        assert_eq!(canonical_agent_family("unknown-model"), None);
+        assert_eq!(canonical_agent_family("foo1"), None);
+        assert_eq!(canonical_agent_family("claude-gemini"), None);
+    }
+
+    #[test]
+    fn multi_family_approval_policy_enforces_fail_closed_rules() {
+        let sha = "abcdef1234567890";
+        let default_cfg = MultiFamilyApprovalConfig::default();
+        assert!(!default_cfg.enabled);
+        assert_eq!(default_cfg.min_distinct_families, 2);
+        assert!(default_cfg.require_adversarial);
+        assert!(default_cfg.require_flaws_fixed);
+
+        // 1. Default disabled fails closed.
+        let cross_family = vec![
+            sample_signoff("claude-opus", sha),
+            sample_signoff("gemini-4-neon", sha),
+        ];
+        let disabled = evaluate_multi_family_approval(&default_cfg, sha, &cross_family);
+        assert!(!disabled.approved);
+        assert_eq!(disabled.reason, "option_disabled");
+        assert!(disabled.distinct_families.is_empty());
+
+        let enabled_cfg = MultiFamilyApprovalConfig {
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 2. Empty head SHA fails closed.
+        let missing_sha = evaluate_multi_family_approval(&enabled_cfg, "   ", &cross_family);
+        assert!(!missing_sha.approved);
+        assert_eq!(missing_sha.reason, "missing_head_sha");
+
+        // 3. Same-family duplicates count as 1 family and fail closed for min_distinct_families=2.
+        let same_family = vec![
+            sample_signoff("claude-opus", sha),
+            sample_signoff("claude-sonnet", sha),
+        ];
+        let same_decision = evaluate_multi_family_approval(&enabled_cfg, sha, &same_family);
+        assert!(!same_decision.approved);
+        assert_eq!(same_decision.reason, "insufficient_distinct_families");
+        assert_eq!(same_decision.distinct_families, vec!["claude".to_owned()]);
+
+        // 4. Cross-family adversarial reviews with flaws found & fixed -> approved: true.
+        let ok = evaluate_multi_family_approval(&enabled_cfg, sha, &cross_family);
+        assert!(ok.approved);
+        assert_eq!(ok.reason, "approved_multi_family_adversarial");
+        assert_eq!(
+            ok.distinct_families,
+            vec!["claude".to_owned(), "gemini".to_owned()]
+        );
+
+        // 5. Non-adversarial review rejected when require_adversarial=true.
+        let mut non_adversarial = cross_family.clone();
+        non_adversarial[1].adversarial = false;
+        let non_adv_decision = evaluate_multi_family_approval(&enabled_cfg, sha, &non_adversarial);
+        assert!(!non_adv_decision.approved);
+        assert_eq!(non_adv_decision.reason, "insufficient_distinct_families");
+        assert_eq!(
+            non_adv_decision.distinct_families,
+            vec!["claude".to_owned()]
+        );
+
+        // 6. Unresolved blocking flaw from ANY reviewer blocks approval even if 2 other families accept.
+        let mut blocked = cross_family.clone();
+        blocked.push(AdversarialReviewSignOff {
+            reviewer_family: "codex".to_owned(),
+            head_sha: sha.to_owned(),
+            verdict_accept: false,
+            adversarial: true,
+            flaws_found: 1,
+            flaws_fixed: 0,
+            unresolved_blocking_flaws: 1,
+        });
+        let blocked_decision = evaluate_multi_family_approval(&enabled_cfg, sha, &blocked);
+        assert!(!blocked_decision.approved);
+        assert_eq!(blocked_decision.reason, "unresolved_blocking_flaws");
+
+        // 7. Unfixed non-blocking flaws (flaws_fixed < flaws_found) disqualify that signoff.
+        let mut unfixed = cross_family.clone();
+        unfixed[0].flaws_found = 3;
+        unfixed[0].flaws_fixed = 2;
+        let unfixed_decision = evaluate_multi_family_approval(&enabled_cfg, sha, &unfixed);
+        assert!(!unfixed_decision.approved);
+        assert_eq!(unfixed_decision.reason, "insufficient_distinct_families");
+
+        // 8. Stale/mismatched head_sha rejected.
+        let mut stale = cross_family;
+        stale[1].head_sha = "0000000000000000".to_owned();
+        let stale_decision = evaluate_multi_family_approval(&enabled_cfg, sha, &stale);
+        assert!(!stale_decision.approved);
+        assert_eq!(stale_decision.reason, "insufficient_distinct_families");
+        assert_eq!(stale_decision.distinct_families, vec!["claude".to_owned()]);
+    }
+
+    #[test]
+    fn multi_family_approval_toggles_http_round_trip_and_validation() {
+        let root = temp_root("fw-multi-family-approval");
+        let store = ToggleStore::new(&root);
+        let (status, providers) = snap_values();
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let bearer = bearer();
+
+        // Backward compatibility: legacy toggles.json without multi_family_approval loads defaults.
+        let legacy = br#"{"schema_version":1,"auto_clear":false,"auto_restore":false,"ad_hoc_mode":false,"gate_queue_enabled":false,"providers":{},"updated_at_ms":0}"#;
+        fs::write(store.path(), legacy).unwrap();
+
+        let get_req = req_bytes("GET", TOGGLES_PATH, &auth_hdr(), b"");
+        let get_resp = route_with_toggles(&get_req, &snap, Some(&store), Some(&bearer), at_now());
+        assert_eq!(get_resp.status, 200);
+        assert_eq!(
+            parsed_body(&get_resp)["toggles"]["multi_family_approval"],
+            json!({
+                "enabled": false,
+                "min_distinct_families": 2,
+                "require_adversarial": true,
+                "require_flaws_fixed": true
+            })
+        );
+
+        // PATCH updates config and persists.
+        let patch_body = json!({
+            "multi_family_approval": {
+                "enabled": true,
+                "min_distinct_families": 3,
+                "require_adversarial": true,
+                "require_flaws_fixed": true
+            }
+        })
+        .to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), patch_body.len());
+        let patch_req = req_bytes("PATCH", TOGGLES_PATH, &headers, patch_body.as_bytes());
+        let patch_resp =
+            route_with_toggles(&patch_req, &snap, Some(&store), Some(&bearer), at_now());
+        assert_eq!(patch_resp.status, 200);
+        assert_eq!(
+            parsed_body(&patch_resp)["toggles"]["multi_family_approval"],
+            json!({
+                "enabled": true,
+                "min_distinct_families": 3,
+                "require_adversarial": true,
+                "require_flaws_fixed": true
+            })
+        );
+
+        // Reopen store and verify GET returns persisted config.
+        let reopened = ToggleStore::new(&root);
+        let get_resp2 =
+            route_with_toggles(&get_req, &snap, Some(&reopened), Some(&bearer), at_now());
+        assert_eq!(get_resp2.status, 200);
+        assert_eq!(
+            parsed_body(&get_resp2)["toggles"]["multi_family_approval"]["min_distinct_families"],
+            3
+        );
+        assert_eq!(
+            parsed_body(&get_resp2)["toggles"]["multi_family_approval"]["enabled"],
+            true
+        );
+
+        // Invalid min_distinct_families (1 or 6) -> HTTP 400.
+        for bad_min in [1u8, 6u8] {
+            let bad_body = json!({
+                "multi_family_approval": {
+                    "min_distinct_families": bad_min
+                }
+            })
+            .to_string();
+            let bad_headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bad_body.len());
+            let bad_req = req_bytes("PATCH", TOGGLES_PATH, &bad_headers, bad_body.as_bytes());
+            let bad_resp =
+                route_with_toggles(&bad_req, &snap, Some(&reopened), Some(&bearer), at_now());
+            assert_eq!(bad_resp.status, 400, "min_distinct_families={bad_min}");
+            assert_eq!(
+                parsed_body(&bad_resp)["error"]["code"],
+                "invalid_min_distinct_families"
+            );
+        }
 
         let _ = fs::remove_dir_all(root);
     }

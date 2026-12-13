@@ -17621,6 +17621,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <details class="panel" id="fwStandingGrants">
             <summary class="panel-head">Standing Grants <span class="tag mono" id="fwStandingGrantsBadge">Unknown</span></summary>
             <form class="panel-body" id="fwStandingGrantsForm">
+              <div id="fwMultiFamilyApprovalCard" style="margin-bottom:12px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg-raised)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                  <label for="fwMultiFamilyApprovalToggle" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;margin:0">
+                    <input type="checkbox" id="fwMultiFamilyApprovalToggle">
+                    <span>Auto-approve on multi-family adversarial sign-off</span>
+                  </label>
+                  <select class="settings-input" id="fwMultiFamilyApprovalMin" aria-label="Minimum distinct agent families" style="width:auto;min-width:110px" disabled>
+                    <option value="2">2 families</option>
+                    <option value="3">3 families</option>
+                    <option value="4">4 families</option>
+                  </select>
+                </div>
+                <p style="margin:6px 0 4px;font-size:12px;color:var(--ink-2)">When enabled, any eligible change signed off by independent adversarial reviews from multiple distinct agent families (e.g., Claude + Gemini + Codex) with all found flaws fixed can be auto-approved.</p>
+                <span id="fwMultiFamilyApprovalStatus" class="fw-wave-status" role="status"></span>
+              </div>
               <label for="fwStandingGrantsContent">Standing grants (Markdown)</label>
               <textarea class="settings-input mono" id="fwStandingGrantsContent" rows="10" style="display:block;width:100%;box-sizing:border-box" disabled></textarea>
               <div class="fw-wave-action-row">
@@ -79228,6 +79243,118 @@ function openServerOrigin(raw) {
     });
   }
 
+  function bindMultiFamilyApproval() {
+    const panel = document.getElementById("fwStandingGrants");
+    const card = document.getElementById("fwMultiFamilyApprovalCard");
+    const toggle = document.getElementById("fwMultiFamilyApprovalToggle");
+    const minSelect = document.getElementById("fwMultiFamilyApprovalMin");
+    const status = document.getElementById("fwMultiFamilyApprovalStatus");
+    if (!card || !toggle || !minSelect) return;
+    let current = { enabled: false, min_distinct_families: 2 };
+    let loaded = false;
+    let busy = false;
+    let revision = 0;
+
+    function syncControls() {
+      toggle.checked = Boolean(current.enabled);
+      minSelect.value = String(current.min_distinct_families);
+      toggle.disabled = busy;
+      minSelect.disabled = busy || !current.enabled;
+    }
+
+    function applyConfig(cfg) {
+      const minRaw = Number(cfg && cfg.min_distinct_families);
+      const validMin = Number.isInteger(minRaw) && minRaw >= 2 && minRaw <= 4 ? minRaw : 2;
+      current = { enabled: Boolean(cfg && cfg.enabled), min_distinct_families: validMin };
+      syncControls();
+    }
+
+    async function load() {
+      if (busy) return;
+      const reqRev = revision;
+      try {
+        const res = await fetch("/v1/toggles", {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: window.AbortSignal?.timeout?.(4000)
+        });
+        if (reqRev !== revision) return;
+        if (!res.ok) {
+          setStatus(status, "Could not load multi-family approval setting.", "is-warn");
+          return;
+        }
+        const body = await res.json();
+        const cfg = body && body.toggles && body.toggles.multi_family_approval;
+        if (!cfg || typeof cfg.enabled !== "boolean") {
+          setStatus(status, "Connected daemon does not support multi-family approval yet.", "is-warn");
+          return;
+        }
+        loaded = true;
+        applyConfig(cfg);
+        setStatus(status, "", "");
+      } catch (_) {
+        if (reqRev === revision) setStatus(status, "Could not load multi-family approval setting.", "is-warn");
+      }
+    }
+
+    async function save() {
+      if (busy) return;
+      const prev = { enabled: current.enabled, min_distinct_families: current.min_distinct_families };
+      const nextEnabled = Boolean(toggle.checked);
+      const parsedMin = Number.parseInt(minSelect.value, 10);
+      const nextMin = Number.isInteger(parsedMin) && parsedMin >= 2 && parsedMin <= 4 ? parsedMin : 2;
+      current = { enabled: nextEnabled, min_distinct_families: nextMin };
+      revision += 1;
+      busy = true;
+      syncControls();
+      setStatus(status, "Saving...", "");
+      try {
+        const res = await fetch("/v1/toggles", {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            multi_family_approval: {
+              enabled: nextEnabled,
+              min_distinct_families: nextMin,
+              require_adversarial: true,
+              require_flaws_fixed: true
+            }
+          }),
+          signal: window.AbortSignal?.timeout?.(4000)
+        });
+        const body = res.ok ? await res.json() : null;
+        const saved = body && body.toggles && body.toggles.multi_family_approval;
+        if (!res.ok || !saved || saved.enabled !== nextEnabled || saved.min_distinct_families !== nextMin) {
+          current = prev;
+          setStatus(
+            status,
+            res.status === 400
+              ? "Connected daemon rejected multi-family approval (older daemon or invalid setting)."
+              : "Could not save multi-family approval setting.",
+            "is-err"
+          );
+        } else {
+          loaded = true;
+          applyConfig(saved);
+          setStatus(status, saved.enabled ? `Enabled (min ${saved.min_distinct_families} families).` : "Disabled.", "is-ok");
+        }
+      } catch (_) {
+        current = prev;
+        setStatus(status, "Could not save multi-family approval setting.", "is-err");
+      } finally {
+        busy = false;
+        syncControls();
+      }
+    }
+
+    toggle.addEventListener("change", save);
+    minSelect.addEventListener("change", save);
+    if (panel) panel.addEventListener("toggle", () => { if (panel.open && !loaded) load(); });
+    syncControls();
+    load();
+  }
+
   bindVectorCatalog();
   function bindFileVisibility() {
     const card = document.getElementById("fileVisibility");
@@ -79374,6 +79501,7 @@ function openServerOrigin(raw) {
   bindContextWindows();
   bindPersonalRagSettings();
   bindStandingGrants();
+  bindMultiFamilyApproval();
 
   // Curated Improvement Loops & 24/7 Autopilot Loops — Full In-App Editable
   const LOOP_OVERRIDES_STORAGE_KEY = "fw_loop_overrides_v1";
