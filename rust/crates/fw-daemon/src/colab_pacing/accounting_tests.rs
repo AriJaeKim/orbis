@@ -51,7 +51,7 @@ fn missing_empty_corrupt_redirected_and_oversized_are_not_zero() {
     let dir = temp_root("colab-accounting-invalid");
     let path = dir.join("budget.json");
     let now = at("2026-12-15T12:00:00Z");
-    let read = |paths: &[PathBuf]| pacing_for_routes(None, None, Some(paths), now);
+    let read = |paths: &[PathBuf]| pacing_for_routes(None, Some(&dir), Some(paths), now);
     let check = |value: Value| {
         held(&value);
         assert_eq!(value["balance_source"], "unavailable");
@@ -95,7 +95,7 @@ fn missing_empty_corrupt_redirected_and_oversized_are_not_zero() {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            2
         );
         check(mixed);
     }
@@ -106,6 +106,7 @@ fn missing_empty_corrupt_redirected_and_oversized_are_not_zero() {
     check(read(&[redirect.0.join("budget.json")]));
     drop(redirect);
     fs::write(&path, valid).unwrap();
+    fs::write(dir.join("colab_balance.json"), r#"{"balance_cu":4000}"#).unwrap();
     let zero = read(paths);
     assert_eq!(zero["ok"], true);
     assert_eq!(zero["used_cu"], 0.0);

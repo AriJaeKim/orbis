@@ -347,6 +347,7 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
     use chrono::TimeZone;
     let now = Utc.with_ymd_and_hms(2026, 12, 8, 18, 0, 0).unwrap();
     let fw_dir = crate::storage::tests::temp_root("fw-live-colab-pacing");
+    std::fs::write(fw_dir.join("colab_balance.json"), r#"{"balance_cu":4000}"#).unwrap();
     let warm_dir_alt = fw_dir.join("qwen4-abliterated-colab-l4-warm");
     std::fs::create_dir_all(&warm_dir_alt).unwrap();
     std::fs::write(
@@ -363,6 +364,7 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
     };
     let token = BearerToken::new(TOKEN).unwrap();
     let services = LiveServices::new()
+        .with_daemon_dir(&fw_dir)
         .with_fw_dir(&fw_dir)
         .with_service_prober(Arc::new(StubServiceProber));
 

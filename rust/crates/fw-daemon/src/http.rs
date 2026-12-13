@@ -13309,6 +13309,7 @@ mod tests {
         );
 
         let dir = crate::storage::tests::temp_root("fw-colab-pacing-http");
+        std::fs::write(dir.join("colab_balance.json"), r#"{"balance_cu":4000}"#).unwrap();
         let b1 = dir.join("qwen4-budget.json");
         let b2 = dir.join("qwen-budget.json");
         let period = crate::colab_pacing::period_id_utc(Utc::now());
@@ -13317,6 +13318,7 @@ mod tests {
 
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
+            .with_live_services(crate::live_routes::LiveServices::new().with_daemon_dir(&dir))
             .with_colab_budget_paths(Some(vec![b1.clone(), b2.clone()]));
         let status = status();
         let providers = providers();
