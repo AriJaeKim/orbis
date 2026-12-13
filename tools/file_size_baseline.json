@@ -714,12 +714,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/modular_choices.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/native_harness.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 5311,
-      "lineage_id": "rust/crates/fw-daemon/src/native_harness.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/pace.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 2260,
@@ -1041,6 +1035,7 @@
   },
   "retired_lineages": {
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
+    "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py"
   }
