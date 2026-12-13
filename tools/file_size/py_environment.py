@@ -160,8 +160,6 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             if not (isinstance(parent, ast.Call) and parent.func is node) and (
                     PUTENV.intersection(targets) or GETENV.intersection(targets)):
                 g.dynamic("environment preload")
-        if isinstance(node, ast.Subscript) and ENVIRON.intersection(resolve(node.value)):
-            check_github_key(node.slice)
         # Storing the object exposes it through another access path. Unpacking
         # a mapping copies its entries, and assignment targets hold no values.
         if isinstance(node, ast.Dict):
@@ -189,6 +187,42 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
         elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
             if reference(node.target):
                 definitions[slot(node.target)].append(node.value)
+
+    def from_environment(expr):
+        # Copies can expose GITHUB_ENV without sharing writes with the parent.
+        todo = [expr]
+        visited = set()
+        while todo:
+            item = todo.pop()
+            if item in visited:
+                continue
+            visited.add(item)
+            if ENVIRON.intersection(resolve(item)):
+                return True
+            if isinstance(item, ast.Name):
+                todo.extend(definitions.get(slot(item), ()))
+            elif isinstance(item, ast.Dict):
+                todo.extend(v for k, v in zip(item.keys, item.values) if k is None)
+            elif isinstance(item, ast.Call):
+                if isinstance(item.func, ast.Attribute) and item.func.attr == "copy":
+                    todo.append(item.func.value)
+                elif "dict" in resolve(item.func):
+                    todo.extend(item.args)
+        return False
+
+    # Inspect lexical bindings before recording arguments passed to local helpers.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and from_environment(node.value):
+            check_github_key(node.slice)
+    for call in calls:
+        func = call.func
+        targets = resolve(func)
+        lookup = isinstance(func, ast.Attribute) and func.attr in {"get", "setdefault"}
+        if GETENV.intersection(targets) or SETDEFAULT.intersection(targets) or (
+                lookup and from_environment(func.value)):
+            key = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "key"), None)
+            # Unresolved setdefault keys on inherited or child mappings are writes checked by follow().
+            check_github_key(key, require_known=not GETENV.isdisjoint(targets) or (lookup and func.attr == "get"))
 
     def arguments(call):
         pending.extend(call.args)
@@ -218,10 +252,6 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
                 path = text(arg)
                 if isinstance(path, str) and ENV_PATH.search(path):
                     g.dynamic("GITHUB_ENV write")
-        if GETENV.intersection(targets) or SETDEFAULT.intersection(targets):
-            key = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "key"), None)
-            # Unresolved setdefault keys are also checked as writes by follow().
-            check_github_key(key, require_known=not GETENV.isdisjoint(targets))
         if PUTENV.intersection(targets):
             check_expr(call.args[0] if call.args else None)
         if any(target.startswith("subprocess.") for target in targets):

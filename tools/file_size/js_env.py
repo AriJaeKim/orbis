@@ -174,7 +174,8 @@ def inherited_environment(g, ts):
                 fields, _ = group(ts, i + 1)
                 if any(field[:1] == ["env"] for field in fields):
                     g.dynamic("environment preload")
-    if "process" not in ts and not any(literal([t]) in PROCESS for t in ts):
+    has_process = "process" in ts or any(literal([t]) in PROCESS for t in ts)
+    if not has_process and not any(t == "valueOf" or literal([t]) == "valueOf" for t in ts):
         return
     modules, environments, bound, requires, imports = bindings(g, ts)
     objects, targets = contexts(ts)
@@ -187,7 +188,8 @@ def inherited_environment(g, ts):
             while key in ROOTS:
                 start, end = unwrap(ts, start, end)
                 key, after = member(ts, end)
-                if key is None and (after != end or not root_test(ts, start, end)):
+                if key == "valueOf" or (has_process and key is None and (
+                        after != end or not root_test(ts, start, end))):
                     g.dynamic("environment preload")
                 end = after
             if key != "process":

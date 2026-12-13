@@ -106,7 +106,7 @@ def test_modules(blobs, roots):
 
 ENV_CALL = re.compile(
     RUST_TEXT.pattern + r"|\buse\s+(?:::)?(?:\w+\s*::\s*)+set_var\s*;"
-    r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))|(?P<boundary>[;)\]=])"
+    r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))|(?P<boundary>[;)\]={},])"
     r"|(?:(?:\.|(?P<ufcs>(?:\bCommand\s*)?::))\s*(?:r#)?(?P<method>envs?)\b"
     r"|\b(?P<setter>set_var)\b)", re.S
 )
@@ -195,10 +195,20 @@ def environment_digest(text):
     """Pin a multiset of dynamic calls in comment-free Rust, preserving literal contents."""
     sites = []
     in_use = False
+    use_depth = 0
     # Scan receivers independently of construction: helpers also take &mut Command.
     for call in ENV_CALL.finditer(text):
-        if call["use"] or call["boundary"]:
-            in_use = bool(call["use"])
+        if call["use"]:
+            in_use = True
+            use_depth = 0
+            continue
+        if in_use and (boundary := call["boundary"]):
+            if boundary == "{":
+                use_depth += 1
+            elif use_depth and boundary == "}":
+                use_depth -= 1
+            elif boundary != "," or not use_depth:
+                in_use = False
             continue
         if not (call["method"] or call["setter"]):
             continue

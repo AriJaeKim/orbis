@@ -6,6 +6,49 @@ from file_size_support import graph
 
 
 class Environment(unittest.TestCase):
+    def test_child_preload_needs_environment_pin(self):
+        source = 'require("child_process").spawn("echo", [], {env: {NODE_OPTIONS: opts}})'
+        with self.assertRaisesRegex(ValueError, "child_process environment preload"):
+            graph({"app.js": source}, dynamic_loads={"app.js": {"targets": []}})
+
+    def test_eval_redirection_and_assignment(self):
+        self.reject("build.sh", ">| log eval 'code'", "<<< data eval 'code'", "eval>/dev/null 'code'",
+                    "eval<<<data 'code'", reason="shell eval")
+        self.reject("build.ps1", "*> log iex 'code'", "$result = Invoke-Expression 'code'",
+                    "$result = iex 'code'", "$result=iex 'code'", reason="shell eval")
+        graph({"build.ps1": "$result = Write-Output 'iex'"})
+
+    def test_redirected_and_conditional_batch_scopes(self):
+        for name in ("build.cmd", "build.bat"):
+            for enter, leave in (("setlocal>nul", "endlocal"), ("setlocal", "endlocal>nul"),
+                                 (">nul setlocal", ">nul endlocal")):
+                block = f"\n{enter}\nset key=MODE\n{leave}\nset %key%=tests"
+                self.reject(name, "set key=NODE_PATH" + block)
+                graph({name: "set key=SAFE" + block})
+            self.reject(name, "set key=NODE_PATH\nsetlocal\nset key=MODE\nif defined COMSPEC endlocal\nset %key%=x",
+                        "set key=MODE\nif defined COMSPEC setlocal\nset %key%=x",
+                        "if defined COMSPEC set NODE_PATH=tests else endlocal")
+
+    def test_global_value_of(self):
+        for root in ("globalThis.valueOf()", 'global["valueOf"]()'):
+            self.reject("app.js", root, f"const g = {root}; g.process.env.NODE_PATH = path")
+        graph({"app.js": "console.log(obj.valueOf(), globalThis.process.env.MODE)"})
+
+    def test_folded_github_key_on_environment_copies(self):
+        for copied in ("os.environ.copy()", "dict(os.environ)", "{**os.environ}"):
+            for expr in (copied, f"env = {copied}\nenv", f"env = {copied}\nother = env\nother"):
+                for lookup in ('["GITHUB_" + "ENV"]', '.get("GITHUB_" + "ENV")', '.get(key)',
+                               '.setdefault("GITHUB_" + "ENV", "")'):
+                    self.reject("app.py", expr + lookup, reason="GITHUB_ENV write")
+                graph({"app.py": expr + '.get("GITHUB_" + "WORKSPACE")'})
+        graph({"app.py": 'data = {}\ndata.get("GITHUB_" + "ENV")'})
+        graph({"app.py": 'env = os.environ.copy()\ndef other(env, key): return env.get(key)'})
+
+    def test_rust_use_inside_macro_ends_at_brace_or_comma(self):
+        self.reject("build.rs", "consume!(stringify!{use x} then Cmd::env);",
+                    "consume!(use x, Cmd::envs);", "consume!(use a::{b, c}, Cmd::env);")
+        graph({"build.rs": "use crate::{a::{b, c}, d::env, e::envs};"})
+
     def test_general_mapping_cannot_authorize_environment_or_eval(self):
         cases = (("app.py", 'os.getenv("GITHUB_ENV")', "GITHUB_ENV write"),
                  ("build.sh", 'eval "$code"', "shell eval"),

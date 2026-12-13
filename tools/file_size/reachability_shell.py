@@ -28,7 +28,10 @@ PS_SET = re.compile(r"(?i)\[(?:System\.)?Environment\]::SetEnvironmentVariable\s
 BATCH = (".cmd", ".bat")
 BATCH_SET = re.compile(r'(?i)\bset\s+"?(\w+)=([^"]*)"?$')
 BATCH_KEY = re.compile(r'(?i)\bset(?:\s+|(?=/))(?:/([pa])\s*)?"?([^"=]+)=')
-REDIRECTION = re.compile(r"\d*(?:&>>?|>>?|<>|<<?)[&|]?")
+REDIRECTION = re.compile(r"(?:\d*|\*)(?:&>>?|>>?|<>|<{1,3})[&|]?")
+BATCH_SCOPE = re.compile(r"(?i)(?<!\S)@?(setlocal|endlocal)(?=\s|[<>]|$)")
+PS_ASSIGNMENT = re.compile(r"^\$\w+\s*=\s*")
+EVAL = re.compile(rf"(?:eval|invoke-expression|iex)(?=$|{REDIRECTION.pattern})", re.I)
 WINDOWS_ENV = re.compile(
     r"""(?:\bsetx(?:\.exe)?\s+(?:/m\s+)?["']?([^\s"']+)["']?\s+|\$\{?env:(\w+)\}?\s*\+?="""
     r"""|\b(?:Set-Item|New-Item|Set-Content)\s+.*?(?<![\w${])env:[\\/]*(?:["']?\s+-Name\s+["']?)?"""
@@ -214,8 +217,8 @@ def pieces(text, powershell=False, *, batch=False):
             continued = piped = False
             pending, stage, buf, end = [], [], [], "}"
             continue
-        elif char in ";\n|" or (char == "&" and not text.startswith(">", i)
-                                and (not buf or buf[-1] not in {"<", ">"})):
+        elif (char in ";\n" or char == "|" and (not buf or buf[-1] != ">")
+              or char == "&" and not text.startswith(">", i) and (not buf or buf[-1] not in {"<", ">"})):
             if char == "\n" and continued and not "".join(buf).strip():
                 continue
             double = char in "&|" and text.startswith(char, i)
@@ -336,17 +339,23 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if name.endswith(BATCH):
             if not piece.strip():
                 continue
-            verb = piece.split(maxsplit=1)[0].lower()
-            if verb in {"setlocal", "endlocal"}:
-                if guarded or stack:
+            command_text = piece
+            while redirect := REDIRECTION.match(command_text):
+                command_text = re.sub(r'^\s*(?:"[^"]*"|\S+)\s*', "", command_text[redirect.end():])
+            scope = BATCH_SCOPE.match(command_text)
+            if not scope and re.match(r"(?i)(?:if|for)\s", command_text):
+                scope = BATCH_SCOPE.search(command_text)
+            if scope:
+                if guarded or stack or scope.start():
                     # A conditional scope change makes later restores ambiguous.
                     variables.clear()
                     local_scopes.clear()
-                elif verb == "setlocal":
+                elif scope[1].lower() == "setlocal":
                     local_scopes.append(variables.copy())
                 else:
                     variables = local_scopes.pop() if local_scopes else {}
-                continue
+                if not scope.start():
+                    continue
             for match in BATCH_KEY.finditer(piece):
                 mode, key = match[1], match[2].strip()
                 if not key.isidentifier() or key.upper() in ENV_PRELOAD:
@@ -365,6 +374,9 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if piece == ")":
             cwd, directories = stack.pop()
             continue
+        powershell = name.endswith(".ps1")
+        if powershell:
+            piece = PS_ASSIGNMENT.sub("", piece)
         try:
             args = shlex.split(piece, comments=True)
         except ValueError:
@@ -380,7 +392,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not args:
             continue
         prog = args[0].lower()
-        if prog in {"eval", "invoke-expression", "iex"}:
+        if EVAL.match(prog):
             g.dynamic("shell eval")
         if prog in DECLARATIONS:
             for arg in args[1:]:
@@ -421,7 +433,6 @@ def scan(g, name, text, cwd, *, inline_command=False):
                 argv.append(bodies.get(arg, arg))
         # Shell pieces also include variable expressions and PowerShell comparisons.
         # Require a known program for wrappers and inline code even in those contexts.
-        powershell = name.endswith(".ps1")
         assignment = powershell and args[1:2] == ["="]
         strict = argv[0] is not None or wrapped or inline_command or any(
             a in INLINE_FLAGS or (not assignment and PYTHON_ENTRY.match(a)
