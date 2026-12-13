@@ -139,20 +139,22 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         }
         let is_orchestrator = !calibration
             && crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
-        let snapshot = if !is_auto || run.execution_mode != crate::schedules::ExecutionMode::Direct
+        let force_direct = calibration || run.core_id.is_some();
+        let snapshot = if !is_auto
+            || (!force_direct && run.execution_mode != crate::schedules::ExecutionMode::Direct)
         {
             self.cloud_snapshot.as_ref().and_then(|f| f())
         } else {
             None
         };
-        if run.execution_mode != crate::schedules::ExecutionMode::Console
+        if (force_direct || run.execution_mode != crate::schedules::ExecutionMode::Console)
             && !is_auto
             && !is_orchestrator
             && let Some((status, providers)) = snapshot.as_ref()
         {
             check_provider(status, providers, &req.provider, (self.now_fn)())?;
         }
-        if !calibration && run.execution_mode != crate::schedules::ExecutionMode::Direct {
+        if !force_direct && run.execution_mode != crate::schedules::ExecutionMode::Direct {
             let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
             let (status, providers) = snapshot.ok_or("schedule_snapshot_unavailable")?;
             return route.dispatch(

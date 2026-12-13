@@ -278,19 +278,28 @@ impl ScheduleRoutes {
             Utc::now(),
         );
         let result = match placement {
-            Ok(DelegatePlacement::Local(_)) => rx
-                .recv_timeout(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT)
-                .map_err(|_| format!("delegate {id} completion timeout"))
-                .and_then(|event| {
-                    let text = event
-                        .summary
-                        .unwrap_or_else(|| format!("delegate {id}: {}", event.state.as_str()));
-                    if event.state == crate::threads::DelegateState::Completed {
-                        Ok(text)
-                    } else {
-                        Err(text)
+            Ok(DelegatePlacement::Local(_)) => {
+                match rx.recv_timeout(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT) {
+                    Ok(event) => {
+                        let text = event
+                            .summary
+                            .unwrap_or_else(|| format!("delegate {id}: {}", event.state.as_str()));
+                        if event.state == crate::threads::DelegateState::Completed {
+                            Ok(text)
+                        } else {
+                            Err(text)
+                        }
                     }
-                }),
+                    Err(_) => {
+                        let _ = self.sessions.cancel_delegate(
+                            id,
+                            Some("scheduled run timeout".into()),
+                            Utc::now(),
+                        );
+                        Err(format!("delegate {id} completion timeout"))
+                    }
+                }
+            }
             Ok(DelegatePlacement::Remote { .. }) => {
                 Err("remote schedule placement unavailable".into())
             }
