@@ -1,5 +1,6 @@
 //! Headless runtime and local control API. All paths refer to the installation's daemon directory.
 mod api;
+pub mod auth_store;
 pub mod ad_hoc;
 pub mod auto_policy;
 pub mod auto_router;

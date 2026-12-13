@@ -10,7 +10,12 @@ description = "Standalone headless Fleet Watch CLI binary (zero Python, zero GUI
 name = "fleet-watch"
 path = "src/main.rs"
 
+[features]
+default = ["host-auth"]
+host-auth = ["dep:fw-daemon"]
+
 [dependencies]
+fw-daemon = { path = "../fw-daemon", optional = true }
 caseless.workspace = true
 chrono = "=0.4.45"
 crc32fast = "=1.5.6"

@@ -21,7 +21,14 @@
 //! on a worker thread so the poll loop remains responsive.
 #![forbid(unsafe_code)]
 
+mod auth;
 mod projects;
+
+const AUTH_STATUS: &str = "/v1/auth/status";
+const AUTH_LOGIN: &str = "/v1/auth/login";
+const AUTH_LOGOUT: &str = "/v1/auth/logout";
+const AUTH_RESET: &str = "/v1/auth/reset";
+
 use crate::{
     ad_hoc::{
         ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore, LEGACY_ADHOC_THREAD_ITEM_PREFIX,
@@ -2035,6 +2042,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub struct BearerToken {
     digest: [u8; 32],
     secret: String,
+    browser: auth::Browser,
 }
 impl BearerToken {
     /// Accept a token68 secret of [`MIN_TOKEN_LEN`]..=[`MAX_TOKEN_LEN`] characters.
@@ -2049,6 +2057,7 @@ impl BearerToken {
         Ok(Self {
             digest: Sha256::digest(token.as_bytes()).into(),
             secret: token.to_owned(),
+            browser: auth::Browser::Legacy,
         })
     }
     /// Raw token string for crate-internal `Set-Cookie` emission on `GET /`.
@@ -2074,28 +2083,20 @@ impl BearerToken {
     /// Check a `Cookie` header value for a single `fw_session=<token68>` pair.
     /// Missing, malformed, or duplicate `fw_session` entries never match.
     pub fn authorizes_cookie(&self, header: Option<&str>) -> bool {
-        let Some(header) = header else {
-            return false;
-        };
-        let mut session_value: Option<&str> = None;
-        for pair in header.split(';') {
-            let pair = pair.trim_matches([' ', '\t']);
-            if pair.is_empty() {
-                continue;
-            }
-            let Some((name, value)) = pair.split_once('=') else {
-                return false;
-            };
-            if name == "fw_session" && session_value.replace(value).is_some() {
-                return false;
-            }
-        }
-        let Some(credential) = session_value else {
+        let Some(credential) = auth::credential(header) else {
             return false;
         };
         credential.len() <= MAX_TOKEN_LEN
             && is_token68(credential)
-            && self.matches(credential)
+            && match &self.browser {
+                auth::Browser::Legacy => self.matches(credential),
+                auth::Browser::Denied => false,
+                auth::Browser::Session(hash) => digest_eq(hash, credential.as_bytes()),
+            }
+    }
+
+    pub(crate) fn issues_browser_bearer(&self) -> bool {
+        self.browser == auth::Browser::Legacy
     }
 }
 impl fmt::Debug for BearerToken {
@@ -5782,6 +5783,14 @@ fn route_full(
         Ok(h) => h,
         Err(r) => return r,
     };
+    let root = services.rag_policy.map(RagPolicyStore::state_dir)
+        .or_else(|| services.web_host?.core_dir.as_deref());
+    let seconds = now.timestamp().max(0) as u64;
+    if auth::is_route(head.path) {
+        return auth::respond(raw, root, "loopback", seconds, false);
+    }
+    let scoped = token.and_then(|t| auth::scoped(t, root, &head, "loopback", seconds));
+    let token = scoped.as_ref().or(token);
     let web_host_uploads = services
         .web_host
         .and_then(|cfg| cfg.uploads_dir.as_ref())
@@ -7436,10 +7445,34 @@ impl LoopbackServer {
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(true);
         };
-        let (need_body, body_start, is_head) = match parse_head(&raw) {
+        let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
+            .or_else(|| self.web_host.core_dir.as_deref());
+        let source = peer.ip().to_string();
+        let seconds = Utc::now().timestamp().max(0) as u64;
+        let parsed = parse_head(&raw);
+        if let Ok(head) = &parsed && auth::is_route(head.path) {
+            let length = match auth::preflight(head) {
+                Ok(n) => n,
+                Err(response) => {
+                    reject_from_head(&mut stream, &response);
+                    return Ok(true);
+                }
+            };
+            let start = head.body_start;
+            if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
+                let response = auth::respond(&raw, root, &source, seconds, tls.is_some());
+                write_response(&mut stream, response);
+            }
+            return Ok(true);
+        }
+        let scoped = self.token.as_ref().and_then(|token| {
+            auth::scoped(token, root, parsed.as_ref().ok()?, &source, seconds)
+        });
+        let request_token = scoped.as_ref().or(self.token.as_ref());
+        let (need_body, body_start, is_head) = match parsed {
             Ok(head) => match preflight_head(
                 &head,
-                self.token.as_ref(),
+                request_token,
                 self.harness.is_some(),
                 self.web_host.uploads_dir.is_some(),
                 self.web_host.has_web_ui(),
@@ -7590,7 +7623,7 @@ impl LoopbackServer {
                 };
                 let web_host = self.web_host.clone();
                 let live = self.live_services.clone();
-                let token = self.token.clone();
+                let token = request_token.cloned();
                 if std::thread::Builder::new()
                     .name("fw-local-llm".into())
                     .spawn(move || {
@@ -7619,7 +7652,7 @@ impl LoopbackServer {
                 return Ok(true);
             }
             if res == Resource::HarnessPrompt {
-                self.serve_harness(stream, &head, sessions, conn_slot);
+                self.serve_harness(stream, &head, sessions, conn_slot, request_token);
                 return Ok(true);
             }
             if res == Resource::WebPrompt {
@@ -7632,7 +7665,7 @@ impl LoopbackServer {
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
                 web_host_owned.core_dir = self.modular_choices.as_ref().map(|s|s.state_dir().to_owned());
-                if self.token.as_ref().is_some_and(|t| t.authorizes(head.authorization)) {
+                if request_token.is_some_and(|t| t.authorizes(head.authorization)) {
                     web_host_owned.harness_dir = self.custom_providers.as_ref()
                         .map(|store| store.state_dir().to_owned());
                 }
@@ -7969,7 +8002,7 @@ impl LoopbackServer {
                     self.live_services.as_ref(),
                     None,
                     None,
-                    self.token.as_ref(),
+                    request_token,
                     &self.t3_quota,
                     Some(self.token_economics.as_ref()),
                     self.colab_budget_paths.as_deref(),
@@ -8066,12 +8099,13 @@ impl LoopbackServer {
         head: &Head<'_>,
         sessions: Option<&SessionService>,
         conn_slot: ActiveSlotGuard,
+        token: Option<&BearerToken>,
     ) {
         let ready = harness_preflight(
             head,
             self.harness.as_ref(),
             sessions,
-            self.token.as_ref(),
+            token,
             self.web_host.has_web_ui(),
         )
         .and_then(|(service, prepared)| match service.try_acquire() {

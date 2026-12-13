@@ -590,6 +590,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fw-core",
+ "fw-daemon",
  "hex",
  "libc",
  "regex",

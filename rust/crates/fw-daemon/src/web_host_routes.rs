@@ -7290,7 +7290,7 @@ fn serve_web_ui_index_response(
             ("Vary", "Accept-Encoding".into()),
             ("ETag", tag.clone()),
         ];
-        if let Some(tok) = token {
+        if let Some(tok) = token.filter(|t| t.issues_browser_bearer()) {
             headers.push((
                 "Set-Cookie",
                 format!(
@@ -7318,7 +7318,7 @@ fn serve_web_ui_index_response(
     if let Some(coding) = coding {
         headers.push(("Content-Encoding", coding.name().into()));
     }
-    if let Some(tok) = token {
+    if let Some(tok) = token.filter(|t| t.issues_browser_bearer()) {
         headers.push((
             "Set-Cookie",
             format!(
@@ -13849,6 +13849,56 @@ pub(crate) mod tests {
         ) -> std::collections::BTreeMap<String, crate::live_routes::LocalServiceStatus> {
             std::collections::BTreeMap::new()
         }
+    }
+
+    #[test]
+    fn auth_store_loopback_login_reset_logout_and_break_glass() {
+        let dir = temp_dir("browser-auth");
+        let index = dir.join("index.html");
+        fs::write(&index, "Welcome").unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let server = LoopbackServer::bind(0, Some(BearerToken::new(secret).unwrap()))
+            .unwrap()
+            .with_rw_options(dir.clone(), dir.clone())
+            .with_web_ui_index_path(index);
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+        let send = |req: Vec<u8>| send_loopback_request(&server, &snap, &req);
+        let status = |headers: &str| send(http_get("/v1/auth/status", headers));
+        assert!(status("").contains(r#""enabled":false"#));
+        let codes = crate::auth_store::init(&dir, "owner", "test").unwrap();
+        assert!(!send(http_get("/", "")).contains("Set-Cookie:"));
+        let legacy = format!("Cookie: fw_session={secret}\r\n");
+        let bearer = format!("Authorization: Bearer {secret}\r\n");
+        let api = |headers: &str| send(http_get("/v1/status", headers));
+        assert!(api(&legacy).starts_with("HTTP/1.1 401"));
+        assert!(api(&bearer).starts_with("HTTP/1.1 200"));
+        let login = || {
+            let r = send(http_post("/v1/auth/login", br#"{"username":"owner","password":"test"}"#,
+                "X-Forwarded-Proto: https\r\n"));
+            assert!(r.contains("HttpOnly; SameSite=Strict; Secure"));
+            assert!(!r.contains(secret));
+            let pair = r.split_once("Set-Cookie: ").unwrap().1.split(';').next().unwrap();
+            format!("Cookie: {pair}\r\n")
+        };
+        let first = login();
+        assert!(status(&first).contains(r#""authenticated":true"#));
+        assert!(api(&first).starts_with("HTTP/1.1 200"));
+        assert!(send(http_post("/v1/auth/logout", b"", &first)).contains("Max-Age=0"));
+        assert!(api(&first).starts_with("HTTP/1.1 401"));
+        let second = login();
+        let reset = json!({"recovery_code":codes[0],"new_password":"replacement"}).to_string();
+        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), ""));
+        let reply = request();
+        let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["recovery_codes"].as_array().unwrap().len(), 10);
+        assert!(request().starts_with("HTTP/1.1 401"));
+        assert!(api(&second).starts_with("HTTP/1.1 401"));
+        fs::write(dir.join("auth/auth.enc"), "broken").unwrap();
+        assert!(api(&bearer).starts_with("HTTP/1.1 200"));
+        assert!(api(&legacy).starts_with("HTTP/1.1 401"));
+        crate::auth_store::disable(&dir).unwrap();
+        assert!(api(&legacy).starts_with("HTTP/1.1 200"));
     }
 
     #[test]
