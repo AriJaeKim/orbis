@@ -1,0 +1,305 @@
+//! Provider-scoped model evidence. Advisory only: never changes Auto Mode routing.
+mod probe;
+mod profile;
+mod routes;
+#[cfg(test)]
+mod tests;
+
+use crate::{provider_ingest::validate_model_id, storage};
+use chrono::{DateTime, Utc};
+pub use probe::*;
+pub use profile::*;
+pub(crate) use routes::respond;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
+
+const VERSION: u32 = 1;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const FILE: &str = "model_registry.json";
+const RECENT_HOURS: i64 = 24;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Missing,
+    Conflict,
+    Unavailable,
+    NoRunner,
+    Budget,
+    Failed,
+}
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    AutoIngested,
+    UserCustom,
+    Builtin,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    Observed,
+    InferredFromFamily,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Pending,
+    Observed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    pub model_id: String,
+    pub provider_id: String,
+    pub family: String,
+    pub discovered_at: DateTime<Utc>,
+    pub source: Source,
+    pub provenance: Provenance,
+    pub probe_status: Status,
+    pub capabilities: Capabilities,
+    pub efficiency_profile: Profile,
+    samples: Vec<Observation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    schema_version: u32,
+    models: Vec<Model>,
+    attempts: Vec<DateTime<Utc>>,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.trim() == id && !id.contains(['?', '#', '\\']) && validate_model_id(id).is_ok()
+}
+fn valid_label(s: &str) -> bool {
+    valid_id(s)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn family(provider: &str, id: &str) -> String {
+    let name = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    for (label, prefixes) in [
+        ("openai", &["gpt-", "o1", "o3", "o4", "codex-"][..]),
+        ("anthropic", &["claude"]),
+        ("google", &["gemini", "gemma"]),
+        ("qwen", &["qwen"]),
+    ] {
+        if prefixes.iter().any(|p| name.starts_with(p)) {
+            return label.into();
+        }
+    }
+    if fw_core::providers::codex_api_id(provider).is_some() {
+        return "openai".into();
+    }
+    match provider {
+        "codex" | "codex_api" | "codex_2" | "openai" => "openai",
+        "claude" | "claudeAgent" | "anthropic" => "anthropic",
+        "gemini" | "agy" | "antigravity" | "google" => "google",
+        other => other,
+    }
+    .into()
+}
+
+impl Model {
+    fn new(provider: &str, id: &str, now: DateTime<Utc>) -> Self {
+        let family = family(provider, id);
+        let known = matches!(family.as_str(), "openai" | "anthropic" | "google" | "qwen");
+        Self {
+            model_id: id.into(),
+            provider_id: provider.into(),
+            family,
+            discovered_at: now,
+            source: Source::AutoIngested,
+            provenance: if known {
+                Provenance::InferredFromFamily
+            } else {
+                Provenance::Unknown
+            },
+            probe_status: Status::Pending,
+            capabilities: Capabilities::default(),
+            efficiency_profile: Profile {
+                recommended_cost_ratio_preset: billing_default(provider),
+                ..Default::default()
+            },
+            samples: vec![],
+        }
+    }
+    fn valid(&self) -> bool {
+        valid_id(&self.model_id)
+            && valid_label(&self.provider_id)
+            && valid_label(&self.family)
+            && self.capabilities.valid()
+            && self.samples.len() <= WINDOW
+            && self.samples.iter().all(Observation::valid)
+            && self.efficiency_profile.valid(&self.capabilities)
+            && self.efficiency_profile.sample_count == self.samples.len()
+    }
+    fn view(&self) -> Value {
+        let mut v = json!(self);
+        v.as_object_mut().unwrap().remove("samples");
+        v
+    }
+}
+impl Document {
+    fn index(&self, id: &str, provider: Option<&str>) -> Result<usize> {
+        let mut found = self
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.model_id == id && provider.is_none_or(|p| p == m.provider_id));
+        let (i, _) = found.next().ok_or(Error::Missing)?;
+        if found.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(i)
+    }
+    fn validate(&self) -> Result<()> {
+        let mut keys = std::collections::HashSet::new();
+        if self.schema_version != VERSION
+            || self.attempts.len() > MAX_PROBES_PER_HOUR
+            || !self
+                .models
+                .iter()
+                .all(|m| m.valid() && keys.insert((&m.provider_id, &m.model_id)))
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelRegistry {
+    dir: PathBuf,
+    runner: Option<Arc<dyn ModelProbeRunner>>,
+}
+impl ModelRegistry {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            runner: None,
+        }
+    }
+    pub fn with_runner(mut self, runner: Arc<dyn ModelProbeRunner>) -> Self {
+        self.runner = Some(runner);
+        self
+    }
+    fn load(&self) -> Result<Document> {
+        let path = self.dir.join(FILE);
+        storage::verify_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
+        if !storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
+            return Ok(Document {
+                schema_version: VERSION,
+                models: vec![],
+                attempts: vec![],
+            });
+        }
+        let bytes = storage::read(&path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
+        let doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        doc.validate()?;
+        Ok(doc)
+    }
+    fn edit<T>(&self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
+        storage::ensure_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
+        let _lock = storage::lock(&self.dir.join("model_registry.lock"))
+            .map_err(|_| Error::Unavailable)?
+            .ok_or(Error::Unavailable)?;
+        let mut doc = self.load()?;
+        let encode = |d: &Document| serde_json::to_vec(d).map_err(|_| Error::Unavailable);
+        let prior = encode(&doc)?;
+        let result = change(&mut doc)?;
+        doc.validate()?;
+        let bytes = encode(&doc)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::Unavailable);
+        }
+        if bytes != prior {
+            storage::atomic(&self.dir.join(FILE), &bytes, None).map_err(|_| Error::Unavailable)?
+        }
+        Ok(result)
+    }
+    pub fn list(&self) -> Result<Vec<Model>> {
+        Ok(self.load()?.models)
+    }
+    pub(crate) fn summary(&self, now: DateTime<Utc>) -> Option<Value> {
+        let models = self.list().ok()?;
+        let recent = models
+            .iter()
+            .filter(|m| {
+                m.discovered_at <= now
+                    && now - m.discovered_at < chrono::Duration::hours(RECENT_HOURS)
+            })
+            .count();
+        Some(json!({
+            "total_models": models.len(),
+            "pending_probes": models.iter().filter(|m| m.probe_status == Status::Pending).count(),
+            "recently_discovered": recent
+        }))
+    }
+    pub fn ingest_discovered_models<'a>(
+        &self,
+        provider: &str,
+        models: impl IntoIterator<Item = (&'a str, Capabilities)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        if !valid_label(provider) {
+            return Err(Error::Invalid);
+        }
+        self.edit(|doc| {
+            let before = doc.models.len();
+            let mut positions: std::collections::HashMap<_, _> = doc
+                .models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.provider_id == provider)
+                .map(|(i, m)| (m.model_id.clone(), i))
+                .collect();
+            for (id, caps) in models {
+                if !valid_id(id) || !caps.valid() {
+                    continue;
+                }
+                let i = *positions.entry(id.into()).or_insert_with(|| {
+                    doc.models.push(Model::new(provider, id, now));
+                    doc.models.len() - 1
+                });
+                let m = &mut doc.models[i];
+                if !m.efficiency_profile.pinned_by_user && m.source != Source::UserCustom {
+                    m.capabilities.fill(caps);
+                    m.refresh();
+                }
+            }
+            Ok(doc.models.len() - before)
+        })
+    }
+    pub fn record_live_observation(
+        &self,
+        model_id: &str,
+        observation: Observation,
+    ) -> Result<Model> {
+        self.record(model_id, None, observation)
+    }
+    pub(crate) fn record(
+        &self,
+        id: &str,
+        provider: Option<&str>,
+        obs: Observation,
+    ) -> Result<Model> {
+        if !obs.valid() {
+            return Err(Error::Invalid);
+        }
+        self.edit(|doc| {
+            let i = doc.index(id, provider)?;
+            let m = &mut doc.models[i];
+            m.observe(obs);
+            Ok(m.clone())
+        })
+    }
+}
