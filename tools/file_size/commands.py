@@ -16,6 +16,7 @@ NODE_INLINE = {"-e", "--eval", "-p", "-pe", "--print"}
 PYTHON_ENTRY = re.compile(r"-[bBdEhiIOPqRsStuVvx]*[cm]")
 INLINE_FLAGS = {"-c", "-Command", "-", *NODE_INLINE, *ENCODED}
 WRAPPER_FLAGS = {
+    "cross-env": set(), "npx": set(),
     "time": {"-p"}, "exec": set(), "command": {"-p", "-v", "-V"}, "builtin": set(),
     "nohup": set(), "env": {"-i", "--ignore-environment"}, "sudo": {"-n"},
     "timeout": {"--foreground", "--preserve-status", "--verbose"}, "xargs": {"-0", "-r"},
@@ -42,7 +43,7 @@ def unwrap(g, args):
         token = args[index]
         word = program_name(token)
         if assignment := ASSIGNMENT.match(token):
-            if assignment[1] in ENV_PRELOAD:
+            if assignment[1].upper() in ENV_PRELOAD:
                 g.dynamic("environment preload")
             index += 1
             continue
@@ -50,6 +51,8 @@ def unwrap(g, args):
             index += 1
             continue
         if word not in WRAPPER_FLAGS:
+            break
+        if word == "npx" and (index + 1 == len(args) or program_name(args[index + 1]) != "cross-env"):
             break
         index += 1
         wrapped = True

@@ -23,14 +23,20 @@ INLINE = re.compile(
     r"""(?:=|\s*)(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
-DECLARATIONS = {"export", "declare", "typeset", "readonly", "local", "cross-env"}
-PS_SET = re.compile(r"(?im)(?:^|[;{(=])\s*\[(?:System\.)?Environment\]::SetEnvironmentVariable\s*\(\s*([^,]*)")
-PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
-GITHUB_ENV = r"""\$(?:\{GITHUB_ENV\}|(?:env:)?GITHUB_ENV\b)"""
-ENV_OUTPUT = re.compile(
-    rf"""(?:>>?\s*["']?|(?:\b(?:tee|Out-File|Add-Content|Set-Content)\b).*?){GITHUB_ENV}""", re.I
+DECLARATIONS = {"export", "declare", "typeset", "readonly", "local"}
+PS_SET = re.compile(r"(?i)\[(?:System\.)?Environment\]::SetEnvironmentVariable\s*\(\s*([^,]*)")
+WINDOWS_ENV = re.compile(
+    r"""(?:\bset\s+"?(\w+)\s*=|\bsetx\s+(?:/m\s+)?"?(\w+)"?\s+|\$\{?env:(\w+)\}?\s*\+?="""
+    r"""|\b(?:Set-Item|New-Item|Set-Content)\s+.*?(?<![\w${])env:[\\/]*(?:["']?\s+-Name\s+["']?)?(\w+))""",
+    re.I,
 )
-ENV_LINE = re.compile(r"""(?:(?:echo|Write-Output)\s+)?["']?(\w+)=[^"';&|]*["']?""", re.I)
+PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
+ENV_REFERENCE = re.compile(r"\$\{?(?:env:)?(\w+)\b\}?|%(\w+)%", re.I)
+ENV_ALIAS = re.compile(r"""(?:^|[\s;"{])\$?(\w+)\s*=\s*["']?$""")
+ENV_OUTPUT = re.compile(
+    r"""(?:>>?\s*["']?|\b(?:tee|Out-File|Add-Content|Set-Content)\b.*?)$""", re.I
+)
+ENV_LINE = re.compile(r"""(?:(?:echo|Write-Output)\s+)?(["']?)(\w+)=[^"';&|`]*\1""", re.I)
 
 
 def npm(g, cwd, script, required=True):
@@ -92,15 +98,27 @@ def workflow_env(g, obj):
     env = obj.get("env", {})
     if not isinstance(env, dict) or any(key.upper() in ENV_PRELOAD for key in env):
         g.dynamic("environment preload")
-    # Only a known output key is safe. Values such as RELEASE_TAG=$TAG
-    # may vary, but a computed key or an opaque producer can set any key.
-    for line in obj.get("run", "").splitlines():
+
+
+def persistent_environment(g, text):
+    # Only a single known output key is safe. The value may vary (RELEASE_TAG=$TAG).
+    aliases = {"github_env"}
+    for line in re.sub(r"[\\`^]\n", "", text).splitlines():
         if line.lstrip().startswith("#"):
             continue
-        for output in ENV_OUTPUT.finditer(line):
+        for ref in ENV_REFERENCE.finditer(line):
+            target = (ref[1] or ref[2]).lower()
+            if target not in aliases:
+                continue
+            prefix = line[:ref.start()]
+            if alias := ENV_ALIAS.search(prefix):
+                aliases.add(alias[1].lower())
+            output = ENV_OUTPUT.search(prefix)
+            if not output:
+                continue
             producer = line[:output.start()].strip().removesuffix("|").strip()
             key = ENV_LINE.fullmatch(producer)
-            if not key or key[1].upper() in ENV_PRELOAD:
+            if not key or key[2].upper() in ENV_PRELOAD or target != "github_env" or "`" in line:
                 g.dynamic("environment preload")
 
 
@@ -120,6 +138,8 @@ def workflow(g, name, text):
             if "run" in step and name in {".github/workflows/release.yml", ".github/workflows/preview-builds.yml"}:
                 cwd = step.get("working-directory", default)
                 scan(g, name, step["run"], WORKSPACE.sub(".", cwd))
+            elif "run" in step:
+                persistent_environment(g, step["run"])
 
 
 def pieces(text, powershell=False, *, batch=False):
@@ -265,6 +285,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
             body = re.sub(r'\\(["$\\`])', r"\1", m[3])
         return m[1] + " " + save(body)
 
+    persistent_environment(g, text)
     text = HEREDOC.sub(heredoc, text)
     text = INLINE.sub(inline, text)
     for match in PS_SET.finditer(text):
@@ -280,15 +301,16 @@ def scan(g, name, text, cwd, *, inline_command=False):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
-        windows_env = re.match(r'(?i)(?:set\s+"?|\$env:)(\w+)\s*\+?=', piece)
-        if windows_env and windows_env[1].upper() in ENV_PRELOAD:
+        expanded = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), piece)
+        if any(key and key.upper() in ENV_PRELOAD for source in {piece, expanded}
+               for match in WINDOWS_ENV.finditer(source) for key in match.groups()):
             g.dynamic("environment preload")
             continue
+        piece = expanded
         assignment = re.fullmatch(r'(?i:set)\s+"?(\w+)=([^"]*)"?', piece)
         if assignment:
             variables[assignment[1].lower()] = assignment[2]
             continue
-        piece = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), piece)
         if piece == "(":
             stack.append((cwd, directories.copy()))
             continue
@@ -308,13 +330,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if prog in DECLARATIONS:
             for arg in args[1:]:
                 assignment = ASSIGNMENT.match(arg)
-                if prog == "cross-env" and not assignment:
-                    break
                 if (assignment[1] if assignment else arg) in ENV_PRELOAD:
-                    g.dynamic("environment preload")
-        if prog == "set-item":
-            for arg in args[1:]:
-                if arg.lower().startswith("env:") and arg.split(":", 1)[1].lstrip("/").upper() in ENV_PRELOAD:
                     g.dynamic("environment preload")
         if inline_command and ("$" in prog or "%" in prog):
             g.dynamic("shell inline code")
@@ -350,8 +366,10 @@ def scan(g, name, text, cwd, *, inline_command=False):
                 argv.append(bodies.get(arg, arg))
         # Shell pieces also include variable expressions and PowerShell comparisons.
         # Require a known program for wrappers and inline code even in those contexts.
-        comparison = name.endswith(".ps1") and len(args) > 1 and PS_COMPARISON.fullmatch(args[1])
+        powershell = name.endswith(".ps1")
+        assignment = powershell and args[1:2] == ["="]
         strict = argv[0] is not None or wrapped or inline_command or any(
-            a in INLINE_FLAGS or (not comparison and PYTHON_ENTRY.match(a)) for a in args[1:]
+            a in INLINE_FLAGS or (not assignment and PYTHON_ENTRY.match(a)
+                                  and not (powershell and PS_COMPARISON.fullmatch(a))) for a in args[1:]
         )
         command(g, name, argv, cwd, stdin=stdin, strict=strict)

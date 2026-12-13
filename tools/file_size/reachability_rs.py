@@ -3,6 +3,7 @@ import re
 import tomllib
 from posixpath import basename, dirname, splitext
 
+from .commands import ENV_PRELOAD, command
 from .git_io import decode
 from .globs import path, matches
 
@@ -82,9 +83,32 @@ def test_modules(blobs, roots):
     }
 
 
-def scan(g, name, source):
-    from .commands import command
+ENV_CALL = re.compile(RUST_TEXT.pattern + r"|\.\s*(?P<method>envs?)\s*\(", re.S)
+ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[()]", re.S)
 
+
+def environment_preload(chain):
+    for call in ENV_CALL.finditer(chain):
+        if not call["method"]:
+            continue
+        # env takes one key, while envs can contain several nested key/value pairs.
+        depth = 1
+        for token in ENV_TOKEN.finditer(chain, call.end()):
+            if token[0] == "(":
+                depth += 1
+            elif token[0] == ")":
+                depth -= 1
+                if not depth:
+                    break
+            elif literal := re.fullmatch(r'(?:r#*)?"(\w+)"#*', token[0]):
+                before = chain[call.end():token.start()].rstrip()
+                key = not before if call["method"] == "env" else not before.endswith(",")
+                if key and literal[1].upper() in ENV_PRELOAD:
+                    return True
+    return False
+
+
+def scan(g, name, source):
     text = clean(source)
     folder = dirname(name)
     for test, candidates in modules(name, text, g.roots):
@@ -108,13 +132,15 @@ def scan(g, name, source):
                 if candidate in g.code:
                     g.promote(candidate)
     build = name in g.builds or name == "build.rs"
-    for match in re.finditer(r'\bCommand::new\s*\(([^)]*)\)([^;]*);', text):
+    for match in re.finditer(r'\bCommand::new\s*\(([^)]*)\)([^;]*)(?:;|$)', text):
         program, chain = match.groups()
-        assignment = re.search(r"let\s+(?:mut\s+)?(\w+)\s*=\s*$", text[:match.start()])
+        assignment = re.search(r"let\s+(?:mut\s+)?(\w+)\s*=\s*(?:\w+::)*$", text[:match.start()])
         if assignment:
             variable = assignment[1]
             following = text[match.end():].split("\n}", 1)[0]
             chain += "".join(re.findall(rf"\b{variable}\s*(\.[^;]+);", following))
+        if environment_preload(chain):
+            g.dynamic("environment preload")
         args = [literal_arg(program)]
         cwd = folder or "."
         for action, value in re.findall(r"\.(arg|args|current_dir)\s*\(([^)]*)\)", chain):

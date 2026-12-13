@@ -87,6 +87,44 @@ class EnvironmentPreloads(unittest.TestCase):
         self.reject("app.py", 'def launch(e): subprocess.run(["echo"], env=e)\nlaunch(dict(NODE_PATH=x))')
         self.reject("app.py", 'def launch(e=dict(BASH_ENV=x)): subprocess.run(["echo"], env=e)\nlaunch()')
 
+    def test_python_environment_call_aliases(self):
+        configure = 'def configure(env): env["NODE_PATH"] = value\n'
+        self.reject("app.py", configure + "configure(os.environ)",
+                    configure + "configure(env=os.environ)",
+                    configure + 'child = {}\nconfigure(child)\nsubprocess.run(["echo"], env=child)',
+                    configure + 'def outer(e): configure(e)\nouter(os.environ)',
+                    'def configure(env=os.environ): env.update(BASH_ENV=x)\nconfigure()')
+        graph({"app.py": configure + "configure(os.environ.copy())"})
+
+    def test_python_platform_mapping_writes(self):
+        self.reject("app.py", 'os.environb[b"PYTHONPATH"] = b"x"',
+                    'from os import environb as env\nenv.__ior__({b"BASH_ENV": b"x"})',
+                    'os.environ.__setitem__("NODE_OPTIONS", value)',
+                    'child = {}\nchild.__ior__({"NODE_PATH": x})\nsubprocess.run(["echo"], env=child)')
+        for module in ("posix", "nt"):
+            self.reject("app.py", f'import {module} as m\nm.environ["NODE_OPTIONS"] = x',
+                        f'from {module} import putenv as put\nput("PYTHONSTARTUP", x)')
+        graph({"app.py": 'os.environb[b"MODE"] = b"NODE_PATH"\nnt.putenv("MODE", x)'})
+
+    def test_python_scope_rebindings(self):
+        self.reject("app.py", """
+child = {}
+def change():
+    global child
+    child = {"PYTHONPATH": x}
+change()
+subprocess.run(["echo"], env=child)
+""", """
+def launch():
+    child = {}
+    def change():
+        nonlocal child
+        child = {"NODE_OPTIONS": x}
+    change()
+    subprocess.run(["echo"], env=child)
+launch()
+""")
+
     def test_python_safe_environment(self):
         graph({"app.py": """
 import os, subprocess
@@ -118,6 +156,28 @@ if (process.env["PYTHONPATH"] === x) Object.assign(process.env, {PATH: path})
 Object.assign({}, process.env, {BASH_ENV: x})
 """})
 
+    def test_node_alias_writes_and_mutators(self):
+        for setup, target in (("", 'process["env"]'), ("const env = process.env;", "env"),
+                              ("let env; env = process['env'];", "env"), ("const { env } = process;", "env"),
+                              ("const { env: e } = process; const alias = e;", "alias")):
+            for write in ('.NODE_OPTIONS = flag', '["BASH_ENV"] ||= x', '[key] = x'):
+                self.reject("app.js", setup + target + write)
+            self.reject("app.js", setup + f'[{target}.NODE_PATH] = list',
+                        setup + f'Reflect.set({target}, "PYTHONPATH", path)',
+                        setup + f'Object.defineProperty({target}, "PYTHONSTARTUP", desc)',
+                        setup + f'Object.assign({target}, {{NODE_OPTIONS: flag}})')
+        self.reject("app.js", '[process.env.NODE_OPTIONS] = values', 'Reflect.set(process.env, key, x)',
+                    'process.env.NODE_PATH++', '++process.env.BASH_ENV',
+                    'Object.defineProperty(process.env, "BASH_ENV", desc)')
+        graph({"app.js": """const {env} = process;
+const flags = [env.NODE_OPTIONS];
+table[env.NODE_PATH] = flags;
+Reflect.set(env, "MODE", env.NODE_PATH);
+Object.assign(env, {TAG: flags});
+Object.defineProperty(env, "HOME", desc);
+const copy = {...env}; copy.NODE_PATH = path;
+"""})
+
     def test_shell_declarations_and_windows(self):
         for cmd in ("export", "declare -x", "typeset", "readonly", "local", "cross-env"):
             self.reject("build.sh", f"{cmd} MODE=ok NODE_PATH=x", f"{cmd} PYTHONPATH+=tests")
@@ -129,6 +189,42 @@ Object.assign({}, process.env, {BASH_ENV: x})
         graph({"build.ps1": """Set-Item env:MODE $env:NODE_OPTIONS
 [Environment]::SetEnvironmentVariable("MODE", "PYTHONPATH")
 """})
+
+    def test_conditional_windows_writes_and_expanded_keys(self):
+        self.reject("build.cmd", 'if defined COMSPEC set "NODE_OPTIONS=x"', 'if exist f setx NODE_PATH x',
+                    'set "key=PYTHONPATH"\nset "%key%=tests"', 'set key=BASH_ENV\nsetx "%key%" file')
+        self.reject("build.ps1", "if ($true) { $env:NODE_OPTIONS = 'x' }",
+                    "if ($true) { ${env:PYTHONPATH} += 'x' }",
+                    "return [System.Environment]::SetEnvironmentVariable('NODE_PATH', $options)")
+        for cmd in ("Set-Item", "New-Item", "Set-Content"):
+            self.reject("build.ps1", f'if ($true) {{ {cmd} -Path "Env:\\BASH_ENV" -Value x }}')
+        self.reject("build.ps1", 'New-Item -Force -Path Env: -Name NODE_OPTIONS -Value x')
+        graph({"build.ps1": '$ok = $line -match "pattern"\n$line -match "pattern"',
+               "build.cmd": 'if defined COMSPEC set "MODE=NODE_OPTIONS"'})
+
+    def test_cross_env_commands(self):
+        for wrapper in ("cross-env", "npx cross-env", "/bin/npx ./node_modules/.bin/cross-env"):
+            self.reject("build.sh", f'{wrapper} MODE=ok NODE_OPTIONS=x node -e 0')
+            with self.subTest(wrapper=wrapper), self.assertRaisesRegex(ValueError, "dynamic executable"):
+                graph({"build.sh": f'{wrapper} MODE=ok "$PYTHON" -Bm tests.hook'})
+            target = "tests/hook.py"
+            self.assertIn(target, graph({"build.sh": f"{wrapper} MODE=ok python -Bm tests.hook", target: ""}).seen)
+        graph({"build.sh": "npx eslint --version"})
+
+    def test_persistent_environment_writes_in_scripts_and_workflows(self):
+        for name, target in (("build.sh", "$GITHUB_ENV"), ("build.sh", "${GITHUB_ENV}"),
+                             ("build.ps1", "$env:GITHUB_ENV"), ("build.ps1", "${env:GITHUB_ENV}"),
+                             ("build.cmd", "%GITHUB_ENV%")):
+            bad = f'echo "NODE_OPTIONS=x" >> "{target}"'
+            self.reject(name, bad)
+            run = "jobs:\n  build:\n    steps:\n      - run: |\n          "
+            self.reject(".github/workflows/ci.yml", run + bad)
+        self.reject("build.sh", 'out="$GITHUB_ENV"\necho "NODE_PATH=x" >> "$out"',
+                    'echo "MODE=ok\nOTHER=x" >> "$GITHUB_ENV"', 'echo "$line" >> "$GITHUB_ENV"')
+        self.reject("build.ps1", '"MODE=ok`nBASH_ENV=x" | Out-File $env:GITHUB_ENV',
+                    '$out = ${env:GITHUB_ENV}\nAdd-Content $out "BASH_ENV=x"')
+        self.reject("build.cmd", 'set "out=%GITHUB_ENV%"\necho NODE_PATH=x>>"%out%"')
+        graph({"build.sh": 'echo "MODE=$TAG" >> "$GITHUB_ENV"', "build.cmd": "echo MODE=ok>>%GITHUB_ENV%"})
 
     def test_variable_executable_python_entry_flags(self):
         graph({"build.ps1": "if ($line -match 'pattern' -and $line -contains $key) { echo ok }"})
@@ -155,6 +251,16 @@ Object.assign({}, process.env, {BASH_ENV: x})
 
 
 class Rust(unittest.TestCase):
+    def test_command_environment(self):
+        for key in ("NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "NODE_PATH", "BASH_ENV"):
+            for source in (f'Command::new("echo").env("{key}", x).spawn();',
+                           f'let mut cmd = Command::new("echo"); cmd.envs([("MODE", x), ("{key}", y)]);'):
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, "environment preload"):
+                    graph({"build.rs": source})
+        self.assertRaisesRegex(ValueError, "environment preload", graph,
+                               {"build.rs": 'Command::new("echo").env(r#"NODE_PATH"#, x).spawn()'})
+        graph({"build.rs": 'Command::new("echo").env("MODE", "NODE_PATH").envs([("TAG", "BASH_ENV")]).spawn();'})
+
     def test_roots_and_modules(self):
         files = {"Cargo.toml": '[package]\nname="x"\n', "src/lib.rs": "mod rag_rebuild;",
                  "src/rag_rebuild.rs": "mod nested;", "src/rag_rebuild/nested.rs": "",
