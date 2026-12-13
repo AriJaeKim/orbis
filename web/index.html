@@ -20348,7 +20348,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-floating-pill" id="orchFloatingPill" type="button" title="Inspect active and recent subagents">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span id="orchFloatingAgents">Subagents</span>
-          <span style="opacity:.35;">|</span>
+          <span id="orchFloatingBadge" class="orch-floating-badge"></span>
+          <span class="orch-floating-sep" style="opacity:.35;">|</span>
           <span id="orchFloatingQueue">CORE idle</span>
         </button>
         <button class="orch-floating-pill orch-pipeline-pill" id="orchPipelineTogglePill" type="button" aria-expanded="false" aria-controls="orchPipelineCard" title="Toggle 5-stage live pipeline tracker">
@@ -22897,7 +22898,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const comp = $("composerEnv") ? $("composerEnv").value : composerComputerSelection;
     // Default / Vibe Coders use Auto unless the user explicitly picked a target via #fwModelSheet or NL routing.
     const routing = window.FW_AI_ROUTING || null;
-    const manualPickers = !routing || routing.isManualMode() || Boolean(window.__fwExplicitComposerTarget);
+    // Default and Vibe are all-Auto: the picker is hidden, so never honour a saved/explicit manual target there.
+    // The saved selection stays in the hidden selects, so Engineer/Complex still restore it.
+    const simpleMode = (function () {
+      try {
+        const m = String(document.documentElement.getAttribute("data-mode") || "default").trim().toLowerCase();
+        return m === "default" || m === "vibe";
+      } catch (_) { return true; }
+    })();
+    const manualPickers = !simpleMode && (!routing || routing.isManualMode() || Boolean(window.__fwExplicitComposerTarget));
     const prov = manualPickers && $("composerFamily") ? $("composerFamily").value : "Auto";
     const mod = manualPickers && $("composerModel") ? $("composerModel").value : "Auto";
     const eff = manualPickers && $("composerEffort") ? $("composerEffort").value : "Auto";
@@ -71194,6 +71203,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   let lastMainFeedSig = "";
   let lastMainFeedStructSig = "";
+  // Default/Vibe start with the live feed folded to a one-line summary (CSS-gated); Engineer/Complex always show it open.
+  const MAIN_FEED_EXPANDED_KEY = "fw.mainFeedExpanded.v1";
+  let mainFeedExpanded = false;
+  try { mainFeedExpanded = localStorage.getItem(MAIN_FEED_EXPANDED_KEY) === "1"; } catch (_) {}
   const FINISHED_THREADS_CAP = 12;
   const FINISHED_RENDER_CAP = 6;
   const FINISHED_RECENT_MS = 15 * 60 * 1000;
@@ -71340,6 +71353,38 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     box.style.cssText = "margin:4px 0 8px;padding:10px 12px;border-radius:10px;border:1px solid var(--line,rgba(148,163,184,0.18));background:var(--bg-inset,rgba(15,23,42,0.42));display:flex;flex-direction:column;gap:8px;";
     const restoreToggleFocus = box.querySelector(".orch-outputs-header > :focus") !== null;
     box.replaceChildren();
+    box.setAttribute("data-collapsed", mainFeedExpanded ? "0" : "1");
+
+    // One-line summary bar (visible only in Default/Vibe via CSS); tapping it folds/unfolds the whole feed.
+    const summary = document.createElement("button");
+    summary.type = "button";
+    summary.className = "orch-feed-summary";
+    summary.setAttribute("aria-controls", "fwMainConsoleLiveFeed");
+    const sumDot = document.createElement("span");
+    sumDot.className = "fw-gem-dot " + (runningItems.length ? "is-working" : "is-idle");
+    sumDot.setAttribute("aria-hidden", "true");
+    const sumText = document.createElement("span");
+    sumText.className = "orch-feed-summary-text";
+    sumText.textContent = [
+      runningItems.length ? (runningItems.length + " running") : "",
+      finishedItems.length ? (finishedItems.length + " finished") : "",
+      orchItems.length ? (orchItems.length + (orchItems.length === 1 ? " output" : " outputs")) : ""
+    ].filter(Boolean).join(" \u00b7 ");
+    const sumAction = document.createElement("span");
+    sumAction.className = "orch-feed-summary-action";
+    const syncSummary = () => {
+      summary.setAttribute("aria-expanded", String(mainFeedExpanded));
+      summary.setAttribute("aria-label", (mainFeedExpanded ? "Hide" : "Show") + " live activity");
+      sumAction.textContent = mainFeedExpanded ? "Hide \u25be" : "Show \u25b8";
+      box.setAttribute("data-collapsed", mainFeedExpanded ? "0" : "1");
+    };
+    summary.addEventListener("click", () => {
+      mainFeedExpanded = !mainFeedExpanded;
+      syncSummary();
+      try { localStorage.setItem(MAIN_FEED_EXPANDED_KEY, mainFeedExpanded ? "1" : "0"); } catch (_) {}
+    });
+    syncSummary();
+    summary.append(sumDot, sumText, sumAction);
 
     if (runningItems.length) {
       const runHead = document.createElement("div");
@@ -71490,6 +71535,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     }
 
+    // Appended last so existing row order is unchanged; CSS `order:-1` shows it first in Default/Vibe.
+    box.appendChild(summary);
     if (ts.lastChild !== box) ts.appendChild(box);
   }
   window.addEventListener("fw:orch-prompt-finished", (ev) => {
@@ -76367,6 +76414,12 @@ html, body {
     const floatQueueEl = document.getElementById("orchFloatingQueue");
     const floatPillEl = document.getElementById("orchFloatingPill");
     if (floatAgentsEl) floatAgentsEl.textContent = info.floatAgentsText;
+    // Compact badge for Default/Vibe: shows only while agents run, hidden by CSS otherwise.
+    const runMatch = /^Agents (\d+) run/.exec(String(info.floatAgentsText || ""));
+    const badgeEl = document.getElementById("orchFloatingBadge");
+    if (badgeEl) badgeEl.textContent = runMatch ? (runMatch[1] + " running") : "";
+    const badgePill = document.getElementById("orchFloatingPill");
+    if (badgePill) badgePill.dataset.active = runMatch ? "1" : "0";
     if (floatQueueEl) floatQueueEl.textContent = info.floatQueueText;
     if (floatPillEl && info.agentSummary && info.agentSummary.allActiveNamesTitle) {
       floatPillEl.title = "Active: " + info.agentSummary.allActiveNamesTitle + " · " + info.floatQueueText;
@@ -91088,29 +91141,29 @@ body.fw-on-chats-tab .app-header #openSettingsBtn,
   background: var(--gem-accent, #8ab4f8);
   color: #0b0e14;
 }
-/* Default mode locks routing to Auto — hide manual model picker only in Default mode;
-   keep it visible and clickable in Creative (vibe), Engineer, and Complex on both Desktop and Mobile. */
+/* Default and Vibe lock routing to Auto — hide the manual model picker in both;
+   keep it visible and clickable in Engineer and Complex on both Desktop and Mobile. */
 :root[data-mode="default"] #orchTargetBtn,
+:root[data-mode="vibe"] #orchTargetBtn,
 :root[data-mode="simple"] #orchTargetBtn,
 :root:not([data-mode]) #orchTargetBtn,
 :root[data-mode="default"] #orbitModelSheetBtn,
+:root[data-mode="vibe"] #orbitModelSheetBtn,
 :root[data-mode="simple"] #orbitModelSheetBtn,
 :root:not([data-mode]) #orbitModelSheetBtn,
 :root[data-mode="default"] #promptTargetBtn,
+:root[data-mode="vibe"] #promptTargetBtn,
 :root[data-mode="simple"] #promptTargetBtn,
 :root:not([data-mode]) #promptTargetBtn {
   display: none !important;
   pointer-events: none !important;
 }
-:root[data-mode="vibe"] #orchTargetBtn,
 :root[data-mode="creative"] #orchTargetBtn,
 :root[data-mode="engineer"] #orchTargetBtn,
 :root[data-mode="complex"] #orchTargetBtn,
-:root[data-mode="vibe"] #orbitModelSheetBtn,
 :root[data-mode="creative"] #orbitModelSheetBtn,
 :root[data-mode="engineer"] #orbitModelSheetBtn,
 :root[data-mode="complex"] #orbitModelSheetBtn,
-:root[data-mode="vibe"] #promptTargetBtn,
 :root[data-mode="creative"] #promptTargetBtn,
 :root[data-mode="engineer"] #promptTargetBtn,
 :root[data-mode="complex"] #promptTargetBtn {
@@ -97464,6 +97517,69 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     max-width: 100%;
   }
 }
+</style>
+<style id="fwSimpleDefaultVibeCss">
+/* Default + Vibe are calm: all-Auto routing (no model picker) and collapsed live activity.
+   Engineer + Complex are untouched. Ids/classes stay in the DOM so scripts and tests keep working. */
+.orch-feed-summary { display: none; order: -1; }
+.orch-floating-badge { display: none; }
+:root[data-mode="default"] .orch-feed-summary,
+:root[data-mode="vibe"] .orch-feed-summary {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px;
+  padding: 4px 6px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--ink, #e6ebf5); font: 600 12px/1.2 var(--font-sans, system-ui, sans-serif);
+  text-align: left; cursor: pointer;
+}
+:root[data-mode="default"] .orch-feed-summary:hover,
+:root[data-mode="vibe"] .orch-feed-summary:hover { background: var(--bg-hover, rgba(148, 163, 184, 0.12)); }
+:root[data-mode="default"] .orch-feed-summary:focus-visible,
+:root[data-mode="vibe"] .orch-feed-summary:focus-visible { outline: 2px solid var(--accent, #5a8dee); outline-offset: 1px; }
+.orch-feed-summary-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orch-feed-summary-action { flex: 0 0 auto; color: var(--ink-2, var(--muted, #9aa4b2)); font-weight: 500; }
+:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary),
+:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary) { display: none !important; }
+:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"],
+:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] { gap: 0 !important; padding: 4px 8px !important; }
+
+/* Composer: no model/provider picker in Default or Vibe (phone rules force it visible, so out-rank them). */
+html:root[data-mode="default"] body #orchTargetBtn.orch-pill-target,
+html:root[data-mode="vibe"] body #orchTargetBtn.orch-pill-target,
+html:root[data-mode="default"] body #promptComposer #composerTargetWrap.composer-target-wrap,
+html:root[data-mode="vibe"] body #promptComposer #composerTargetWrap.composer-target-wrap,
+html:root[data-mode="default"] body #composerTargetPill,
+html:root[data-mode="vibe"] body #composerTargetPill,
+html:root[data-mode="default"] body #orbitModelSheetBtn,
+html:root[data-mode="vibe"] body #orbitModelSheetBtn,
+:root[data-mode="vibe"] .composer-row.row-selects {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+/* Calm chrome: hide technical telemetry in Default + Vibe. */
+html:root[data-mode="default"] body #orchPage #orchDevicesBtn.orch-devices-btn,
+html:root[data-mode="vibe"] body #orchPage #orchDevicesBtn.orch-devices-btn,
+html:root[data-mode="default"] body #orchToggleAll,
+html:root[data-mode="vibe"] body #orchToggleAll,
+html:root[data-mode="default"] body #orchPipelineTogglePill,
+html:root[data-mode="vibe"] body #orchPipelineTogglePill,
+html:root[data-mode="default"] body #orchPipelineCard,
+html:root[data-mode="vibe"] body #orchPipelineCard,
+html:root[data-mode="default"] body #orchFloatingQueue,
+html:root[data-mode="vibe"] body #orchFloatingQueue,
+html:root[data-mode="default"] body #orchFloatingAgents,
+html:root[data-mode="vibe"] body #orchFloatingAgents,
+html:root[data-mode="default"] body .orch-floating-sep,
+html:root[data-mode="vibe"] body .orch-floating-sep,
+html:root[data-mode="default"] body #sideToggle {
+  display: none !important;
+}
+/* Active-work badge: only while agents are running. */
+html:root[data-mode="default"] body #orchFloatingPill[data-active="0"],
+html:root[data-mode="vibe"] body #orchFloatingPill[data-active="0"],
+html:root[data-mode="default"] body #orchFloatingPill:not([data-active]),
+html:root[data-mode="vibe"] body #orchFloatingPill:not([data-active]) { display: none !important; }
+html:root[data-mode="default"] body #orchFloatingPill .orch-floating-badge,
+html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { display: inline; }
 </style>
 <dialog id="environmentEditor" aria-labelledby="environmentTitle">
   <form>
