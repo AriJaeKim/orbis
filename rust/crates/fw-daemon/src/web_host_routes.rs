@@ -7363,8 +7363,11 @@ pub(crate) fn respond_web_ui_asset_conditional(
         return error(404, "not_found");
     };
     // Single-file dashboard installs have no assets directory. Ship the editor with its API.
-    if rel_path == "review_process_ui.js" && cfg.has_web_ui() {
-        let script = include_bytes!("../../../../web/assets/review_process_ui.js");
+    if matches!(rel_path, "review_process_ui.js" | "auto_policy_ui.js") && cfg.has_web_ui() {
+        let script: &[u8] = match rel_path {
+            "auto_policy_ui.js" => include_bytes!("../../../../web/assets/auto_policy_ui.js"),
+            _ => include_bytes!("../../../../web/assets/review_process_ui.js"),
+        };
         if script.len() > cfg.max_web_ui_asset_bytes {
             return error(503, "web_ui_asset_too_large");
         }
@@ -18189,6 +18192,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                     auto_adjust_capabilities: base_policy.auto_adjust_capabilities,
                     auto_delegate_mode: base_policy.auto_delegate_mode,
                     peer_roles: base_policy.peer_roles,
+                    review_options: None,
                     auto_route_to_backlog: base_policy.auto_route_to_backlog,
                     updated_at_ms: None,
                 },
