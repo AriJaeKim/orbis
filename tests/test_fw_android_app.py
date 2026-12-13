@@ -143,6 +143,8 @@ class FwAndroidVerifierTests(unittest.TestCase):
                 str(VERIFIER.with_name("BubblePage.java")),
                 str(VERIFIER.with_name("BubbleMessage.java")),
                 str(VERIFIER.with_name("ConnectionStateDecider.java")),
+                str(VERIFIER.with_name("ServerHistory.java")),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "ServerHistoryTest.java"),
                 str(VERIFIER.with_name("MicBridge.java")),
                 str(VERIFIER.with_name("PhoneSettingsBridge.java")),
                 str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "BubblePageTest.java"),
@@ -171,6 +173,9 @@ class FwAndroidVerifierTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_server_history(self) -> None:
+        subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.ServerHistoryTest"], check=True)
 
     def test_sha256_match(self) -> None:
         self.run_scenario("sha256-match")
@@ -561,6 +566,24 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
                      "int bubbleRequestCode = requestCode ^ BUBBLE_REQUEST_CODE_SALT;",
                      "PendingIntent.getActivity(activity, bubbleRequestCode, target,"]:
             self.assertIn(call, messages)
+        # Main Console must post under BUBBLE_PREFERENCE_SELECTED: the notification gate ignores the bubble
+        # preference, and the shade notification is only suppressed when Android will definitely expand a bubble.
+        self.assertIn("PageBubbles.notificationsAllowed(activity, CHANNEL_ID, id)", messages)
+        self.assertNotIn("PageBubbles.allowed(", messages)
+        self.assertNotIn("hasWindowFocus()", messages)
+        self.assertIn(".setSuppressNotification(message.autoExpand", messages)
+        self.assertIn("PageBubbles.bubblesAllAllowed(activity, CHANNEL_ID, id)", messages)
+        for name in ["static boolean notificationsAllowed(", "static boolean canAutoBubble(",
+                     "static boolean bubblesAllAllowed(", "static boolean bubblesDisabled("]:
+            self.assertIn(name, notifications)
+        gate = notifications[notifications.index("static boolean notificationsAllowed("):
+                             notifications.index("static boolean canAutoBubble(")]
+        self.assertNotIn("getBubblePreference", gate)
+        main_src = VERIFIER.with_name("MainActivity.java").read_text(encoding="utf-8")
+        for call in ["requestNotificationsOnFirstLaunch();", "PREF_ASKED_POST_NOTIFICATIONS",
+                     "REQUEST_STARTUP_NOTIFICATIONS", "PageBubbles.ensureChannel(this, MessageBubbles.CHANNEL_ID)",
+                     "pendingFloatBubble"]:
+            self.assertIn(call, main_src)
         bubble = VERIFIER.with_name("PageBubbleActivity.java").read_text(encoding="utf-8")
         self.assertIn("BubblePage.find(getIntent().getStringExtra(PageBubbles.EXTRA_PAGE))", bubble)
         self.assertIn("BubblePage.isDocument(server, url)", bubble)

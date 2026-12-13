@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{http::SCHEMA_VERSION, storage};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
     secrets,
@@ -32,6 +33,12 @@ const CATEGORY_COST_TOLERANCE_USD: f64 = 1e-6;
 #[serde(rename_all = "camelCase")]
 struct UsageSummary {
     contract_version: u32,
+    #[serde(default)]
+    read_at: Option<String>,
+    #[serde(default)]
+    since_day: Option<String>,
+    #[serde(default)]
+    until_day: Option<String>,
     buckets: Vec<Bucket>,
 }
 
@@ -77,6 +84,8 @@ enum CostSource {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Bucket {
+    #[serde(default)]
+    day: Option<String>,
     provider: Provider,
     model: String,
     totals: Tokens,
@@ -202,7 +211,9 @@ fn add_usd(total: f64, amount: f64) -> Option<f64> {
 #[derive(Default)]
 struct Aggregate {
     tokens: Tokens,
+    has_priced_bucket: bool,
     has_unpriced_bucket: bool,
+    has_known_savings: bool,
     has_unknown_savings: bool,
     unpriced_tokens: u64,
     cost_usd: f64,
@@ -218,19 +229,26 @@ struct Economics {
     cache_hit_pct: Option<f64>,
     cost_complete: bool,
     unpriced_tokens: u64,
+    unpriced_pct: Option<f64>,
     total_cost_usd: Option<f64>,
     cache_savings_usd: Option<f64>,
+    priced_cost_usd: Option<f64>,
+    priced_cache_savings_usd: Option<f64>,
 }
 
 #[derive(Serialize)]
 struct Payload {
     schema_version: u8,
     available: bool,
+    window: Value,
     #[serde(flatten)]
     totals: Economics,
     cost_by_type: Option<Value>,
+    priced_cost_by_type: Option<Value>,
     by_provider: Vec<Value>,
     by_model: Vec<Value>,
+    daily: Vec<Value>,
+    by_range: BTreeMap<&'static str, Value>,
 }
 
 impl Aggregate {
@@ -246,8 +264,10 @@ impl Aggregate {
                 .checked_add(bucket.totals.processed()?)?;
             return Some(());
         };
+        self.has_priced_bucket = true;
         self.cost_usd = add_usd(self.cost_usd, cost_usd)?;
         if let Some(savings) = bucket.cache_savings_usd {
+            self.has_known_savings = true;
             self.cache_savings_usd = add_usd(self.cache_savings_usd, savings)?;
         } else {
             self.has_unknown_savings = true;
@@ -261,19 +281,35 @@ impl Aggregate {
         Some(())
     }
 
+    fn cost_by_type_json(&self) -> Value {
+        let cost = &self.category_cost;
+        json!({
+            "input": cost.input,
+            "cache_read": cost.cache_read,
+            "cache_write": cost.cache_write,
+            "output": cost.output,
+            "unsplit": (self.cost_usd - cost.input - cost.cache_read - cost.cache_write - cost.output).max(0.0),
+        })
+    }
+
     fn finish(self) -> Option<Economics> {
         let input = self.tokens.input()?;
+        let processed = self.tokens.processed()?;
         let cost_complete = !self.has_unpriced_bucket;
         Some(Economics {
-            processed_tokens: self.tokens.processed()?,
+            processed_tokens: processed,
             cache_hit_pct: (input > 0)
                 .then(|| self.tokens.cached_input_tokens as f64 / input as f64 * 100.0),
             tokens: self.tokens,
             cost_complete,
             unpriced_tokens: self.unpriced_tokens,
+            unpriced_pct: (processed > 0)
+                .then(|| self.unpriced_tokens as f64 / processed as f64 * 100.0),
             total_cost_usd: cost_complete.then_some(self.cost_usd),
             cache_savings_usd: (cost_complete && !self.has_unknown_savings)
                 .then_some(self.cache_savings_usd),
+            priced_cost_usd: self.has_priced_bucket.then_some(self.cost_usd),
+            priced_cache_savings_usd: self.has_known_savings.then_some(self.cache_savings_usd),
         })
     }
 }
@@ -302,8 +338,132 @@ fn model_label(model: &str) -> &str {
     }
 }
 
+fn valid_day(day: &str) -> Option<NaiveDate> {
+    (day.len() == 10)
+        .then(|| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok())
+        .flatten()
+}
+
+fn valid_timestamp(ts: &str) -> Option<&str> {
+    DateTime::parse_from_rfc3339(ts).ok().map(|_| ts)
+}
+
+fn unwrap_summary_value(value: Value) -> Option<Value> {
+    if value.get("buckets").is_some() {
+        return Some(value);
+    }
+    let entries = value.get("entries")?.as_array()?;
+    let mut best: Option<(Option<DateTime<Utc>>, &Value)> = None;
+    for entry in entries {
+        let Some(summary) = entry.get("summary").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let stamp = summary
+            .get("readAt")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        let replace = match &best {
+            None => true,
+            Some((prev, _)) => match (prev, stamp) {
+                (Some(p), Some(cur)) => cur >= *p,
+                (None, Some(_)) => true,
+                (None, None) => true,
+                (Some(_), None) => false,
+            },
+        };
+        if replace {
+            best = Some((stamp, summary));
+        }
+    }
+    best.map(|(_, s)| s.clone())
+}
+
+struct Rollup {
+    totals: Economics,
+    cost_by_type: Option<Value>,
+    priced_cost_by_type: Option<Value>,
+    by_provider: Vec<Value>,
+    by_model: Vec<Value>,
+    daily: Vec<Value>,
+}
+
+fn build_rollup(buckets: &[&Bucket]) -> Option<Rollup> {
+    let mut total = Aggregate::default();
+    let mut providers = BTreeMap::<&str, Aggregate>::new();
+    let mut models = BTreeMap::<(&str, &str), Aggregate>::new();
+    let mut days = BTreeMap::<String, Aggregate>::new();
+    for bucket in buckets {
+        total.add(bucket)?;
+        let provider = bucket.provider.label();
+        providers.entry(provider).or_default().add(bucket)?;
+        models
+            .entry((provider, model_label(&bucket.model)))
+            .or_default()
+            .add(bucket)?;
+        if let Some(day) = bucket.day.as_deref().filter(|d| valid_day(d).is_some()) {
+            days.entry(day.to_owned()).or_default().add(bucket)?;
+        }
+    }
+    let cost_by_type = (!total.has_unpriced_bucket).then(|| total.cost_by_type_json());
+    let priced_cost_by_type = total.has_priced_bucket.then(|| total.cost_by_type_json());
+    let by_provider = providers
+        .into_iter()
+        .map(|(provider, aggregate)| {
+            Some(json!({ "provider": provider, "totals": aggregate.finish()? }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let by_model = models
+        .into_iter()
+        .map(|((provider, model), aggregate)| {
+            Some(json!({ "provider": provider, "model": model, "totals": aggregate.finish()? }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let daily = days
+        .into_iter()
+        .map(|(day, aggregate)| {
+            let totals = aggregate.finish()?;
+            Some(json!({
+                "day": day,
+                "processed_tokens": totals.processed_tokens,
+                "cached_input_tokens": totals.tokens.cached_input_tokens,
+                "uncached_input_tokens": totals.tokens.uncached_input_tokens,
+                "cache_write_tokens": totals.tokens.cache_write_tokens,
+                "output_tokens": totals.tokens.output_tokens,
+                "reasoning_tokens": totals.tokens.reasoning_tokens,
+                "cache_hit_pct": totals.cache_hit_pct,
+                "cost_complete": totals.cost_complete,
+                "unpriced_tokens": totals.unpriced_tokens,
+                "unpriced_pct": totals.unpriced_pct,
+                "total_cost_usd": totals.total_cost_usd,
+                "cache_savings_usd": totals.cache_savings_usd,
+                "priced_cost_usd": totals.priced_cost_usd,
+                "priced_cache_savings_usd": totals.priced_cache_savings_usd,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Rollup {
+        totals: total.finish()?,
+        cost_by_type,
+        priced_cost_by_type,
+        by_provider,
+        by_model,
+        daily,
+    })
+}
+
+fn rollup_value(r: &Rollup) -> Option<Value> {
+    Some(json!({
+        "totals": serde_json::to_value(&r.totals).ok()?,
+        "cost_by_type": r.cost_by_type,
+        "priced_cost_by_type": r.priced_cost_by_type,
+        "by_provider": r.by_provider,
+        "by_model": r.by_model,
+        "daily": r.daily,
+    }))
+}
+
 fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
-    let value = parse_strict(
+    let raw = parse_strict(
         bytes,
         Limits {
             max_bytes: MAX_SUMMARY_BYTES,
@@ -311,6 +471,7 @@ fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
         },
     )
     .ok()?;
+    let value = unwrap_summary_value(raw)?;
     // serde structs can also decode positional arrays. T3 carries named objects.
     for bucket in value.get("buckets")?.as_array()? {
         if !bucket.get("totals").is_some_and(Value::is_object)
@@ -328,51 +489,54 @@ fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
         return None;
     }
 
-    let mut total = Aggregate::default();
-    let mut providers = BTreeMap::<_, Aggregate>::new();
-    let mut models = BTreeMap::<_, Aggregate>::new();
     for bucket in &mut summary.buckets {
         if let Some(rates) = rates {
             bucket.fill_missing_cost(rates);
         }
-        total.add(bucket)?;
-        let provider = bucket.provider.label();
-        providers.entry(provider).or_default().add(bucket)?;
-        models
-            .entry((provider, model_label(&bucket.model)))
-            .or_default()
-            .add(bucket)?;
     }
 
-    let cost = &total.category_cost;
-    let cost_by_type = (!total.has_unpriced_bucket).then(|| {
-        json!({
-            "input": cost.input,
-            "cache_read": cost.cache_read,
-            "cache_write": cost.cache_write,
-            "output": cost.output,
-            "unsplit": (total.cost_usd - cost.input - cost.cache_read - cost.cache_write - cost.output).max(0.0),
-        })
+    let all_refs: Vec<&Bucket> = summary.buckets.iter().collect();
+    let all_rollup = build_rollup(&all_refs)?;
+    let mut by_range = BTreeMap::new();
+    by_range.insert("all", rollup_value(&all_rollup)?);
+
+    let anchor = summary
+        .buckets
+        .iter()
+        .filter_map(|b| b.day.as_deref().and_then(valid_day))
+        .max();
+    if let Some(anchor_day) = anchor {
+        for (label, span_days) in [("7d", 6i64), ("30d", 29i64)] {
+            let cutoff = anchor_day - Duration::days(span_days);
+            let slice: Vec<&Bucket> = summary
+                .buckets
+                .iter()
+                .filter(|b| b.day.as_deref().and_then(valid_day).is_some_and(|d| d >= cutoff))
+                .collect();
+            if !slice.is_empty() {
+                let r = build_rollup(&slice)?;
+                by_range.insert(label, rollup_value(&r)?);
+            }
+        }
+    }
+
+    let window = json!({
+        "since_day": summary.since_day.as_deref().filter(|d| valid_day(d).is_some()),
+        "until_day": summary.until_day.as_deref().filter(|d| valid_day(d).is_some()),
+        "read_at": summary.read_at.as_deref().and_then(valid_timestamp),
     });
-    let by_provider = providers
-        .into_iter()
-        .map(|(provider, aggregate)| {
-            Some(json!({ "provider": provider, "totals": aggregate.finish()? }))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let by_model = models
-        .into_iter()
-        .map(|((provider, model), aggregate)| {
-            Some(json!({ "provider": provider, "model": model, "totals": aggregate.finish()? }))
-        })
-        .collect::<Option<Vec<_>>>()?;
+
     serde_json::to_value(Payload {
         schema_version: SCHEMA_VERSION,
         available: true,
-        totals: total.finish()?,
-        cost_by_type,
-        by_provider,
-        by_model,
+        window,
+        totals: all_rollup.totals,
+        cost_by_type: all_rollup.cost_by_type,
+        priced_cost_by_type: all_rollup.priced_cost_by_type,
+        by_provider: all_rollup.by_provider,
+        by_model: all_rollup.by_model,
+        daily: all_rollup.daily,
+        by_range,
     })
     .ok()
 }
@@ -632,7 +796,13 @@ fn run_worker(
                     )
                     .ok()
                 })
-                .map(|document| RateTable::parse(&document));
+                .map(|document| {
+                    let table_doc = document
+                        .get("document")
+                        .filter(|v| v.is_object())
+                        .unwrap_or(&document);
+                    RateTable::parse(table_doc)
+                });
             last_rate_generation = rate_generation;
         }
 
@@ -909,5 +1079,75 @@ pub(crate) mod tests {
         assert!(projected["total_cost_usd"].is_null());
         assert!(projected["cache_savings_usd"].is_null());
         assert!(projected["cost_by_type"].is_null());
+        assert!(projected["priced_cost_usd"].is_null());
+        assert!(projected["priced_cost_by_type"].is_null());
+    }
+
+    #[test]
+    fn unwraps_t3_cache_wrapper_picking_latest_read_at() {
+        let mut older = summary_fixture();
+        older["readAt"] = json!("2026-12-10T00:00:00Z");
+        older["buckets"][0]["costUsd"] = json!(1.0);
+        let mut newer = summary_fixture();
+        newer["readAt"] = json!("2026-12-12T12:00:00Z");
+        newer["sinceDay"] = json!("2026-12-01");
+        newer["untilDay"] = json!("2026-12-12");
+        newer["buckets"][0]["costUsd"] = json!(9.5);
+
+        let wrapped = json!({
+            "version": 1,
+            "contractVersion": 6,
+            "entries": [
+                { "key": "old", "summary": older },
+                { "key": "new", "summary": newer }
+            ]
+        });
+        let projected = project_fixture(&wrapped).unwrap();
+        assert_eq!(projected["total_cost_usd"], 9.5);
+        assert_eq!(projected["window"]["read_at"], "2026-12-12T12:00:00Z");
+        assert_eq!(projected["window"]["since_day"], "2026-12-01");
+        assert_eq!(projected["window"]["until_day"], "2026-12-12");
+    }
+
+    #[test]
+    fn mixed_pricing_exposes_honest_priced_subset_alongside_null_complete_total() {
+        let mut summary = summary_fixture();
+        let mut unpriced = summary["buckets"][0].clone();
+        unpriced["model"] = json!("local/unpriced");
+        unpriced["costSource"] = json!("unpriced");
+        summary["buckets"].as_array_mut().unwrap().push(unpriced);
+
+        let projected = project_fixture(&summary).unwrap();
+        assert_eq!(projected["cost_complete"], false);
+        assert!(projected["total_cost_usd"].is_null());
+        assert!(projected["cache_savings_usd"].is_null());
+        assert!(projected["cost_by_type"].is_null());
+        assert_eq!(projected["priced_cost_usd"], 8.0);
+        assert_eq!(projected["priced_cache_savings_usd"], 3.0);
+        assert_eq!(projected["unpriced_tokens"], 140);
+        assert_eq!(projected["unpriced_pct"], 50.0);
+        assert_eq!(projected["priced_cost_by_type"]["output"], 4.0);
+    }
+
+    #[test]
+    fn emits_daily_series_and_range_rollups() {
+        let mut summary = summary_fixture();
+        summary["buckets"][0]["day"] = json!("2026-12-12");
+        let mut mid = summary["buckets"][0].clone();
+        mid["day"] = json!("2026-12-01");
+        mid["costUsd"] = json!(4.0);
+        let mut old = summary["buckets"][0].clone();
+        old["day"] = json!("2026-11-01");
+        old["costUsd"] = json!(2.0);
+        summary["buckets"].as_array_mut().unwrap().extend([mid, old]);
+
+        let projected = project_fixture(&summary).unwrap();
+        let daily = projected["daily"].as_array().unwrap();
+        assert_eq!(daily.len(), 3);
+        assert_eq!(daily[0]["day"], "2026-11-01");
+        assert_eq!(daily[2]["day"], "2026-12-12");
+        assert_eq!(projected["by_range"]["7d"]["totals"]["total_cost_usd"], 8.0);
+        assert_eq!(projected["by_range"]["30d"]["totals"]["total_cost_usd"], 12.0);
+        assert_eq!(projected["by_range"]["all"]["totals"]["total_cost_usd"], 14.0);
     }
 }

@@ -86,6 +86,11 @@ it("keeps display choices independent and restores them across reloads", async (
     ? { t3_leases: [] } : { threads: [thread, { id: "b", status: "idle" }] }));
   const { list, stream, open, refresh } = mountViews();
   await refresh();
+  // Running T3 threads default on; console outputs default off.
+  expect(list.children).toHaveLength(1);
+  expect(stream.textContent).toContain("Running now (1)");
+  expect(stream.querySelectorAll("article")).toHaveLength(0);
+  document.getElementById("t3Running")!.click();
   expect(list.children).toHaveLength(0);
   expect(stream.children).toHaveLength(0);
   document.getElementById("t3Console")!.click();
@@ -110,10 +115,12 @@ it("keeps display choices independent and restores them across reloads", async (
   expect(reloaded.stream.textContent).toContain("T3 · Build");
   expect(reloaded.list.children).toHaveLength(1);
   document.getElementById("t3Console")!.click();
-  expect(reloaded.stream.children).toHaveLength(0);
+  expect(reloaded.stream.querySelectorAll("article")).toHaveLength(0);
+  expect(reloaded.stream.textContent).toContain("Running now (1)");
   expect(reloaded.list.children).toHaveLength(1);
   document.getElementById("t3Running")!.click();
   expect(reloaded.list.children).toHaveLength(0);
+  expect(reloaded.stream.children).toHaveLength(0);
 });
 
 it("merges leases by thread, updates replies and clears stale activity", async () => {

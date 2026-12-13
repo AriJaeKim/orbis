@@ -1,0 +1,364 @@
+//! Recreate the FTS projection from the active local symbol inventory.
+use crate::{
+    http::{Head, Response, error, json_response},
+    live_routes::LiveServices,
+    rag_sqlite::{SQLITE_BUSY_TIMEOUT_MS, SQLITE_PROGRESS_VM_STEPS, validate_sidecars_no_reparse},
+};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::json;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub(crate) const MAX_BODY_BYTES: usize = 64;
+const REBUILD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound on post-commit maintenance (`PRAGMA optimize` + passive WAL checkpoint), in
+/// addition to the caller's own deadline. Maintenance is best-effort and never worth a long stall.
+const MAINTENANCE_BUDGET: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(crate) struct Rebuild(Mutex<Job>);
+
+#[derive(Default)]
+struct Job {
+    id: u64,
+    running: bool,
+    result: Option<Result<usize, &'static str>>,
+}
+
+pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response {
+    let Some(live) = live else {
+        return error(503, "rag_unavailable");
+    };
+    if head.query.is_some()
+        || (!head.body.is_empty() && serde_json::from_slice(head.body).ok() != Some(json!({})))
+    {
+        return error(400, "invalid_request");
+    }
+    let mut job = live.rebuild.0.lock().unwrap_or_else(|e| e.into_inner());
+    if head.method == "POST" && !job.running {
+        let Some(path) = live
+            .rag
+            .as_ref()
+            .and_then(|r| r.symbol_rebuild_path())
+            .map(Path::to_owned)
+        else {
+            return error(503, "symbol_index_unavailable");
+        };
+        let state = Arc::clone(&live.rebuild);
+        let worker = std::thread::Builder::new()
+            .name("rag-rebuild".into())
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(|| rebuild(&path)).unwrap_or(Err("worker_failed"));
+                let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                job.running = false;
+                job.result = Some(result);
+            });
+        if worker.is_err() {
+            return error(503, "worker_unavailable");
+        }
+        job.id += 1;
+        job.running = true;
+        job.result = None;
+    }
+    let state = match job.result {
+        Some(Ok(_)) => "complete",
+        Some(Err(_)) => "failed",
+        None if job.running => "running",
+        None => "idle",
+    };
+    json_response(
+        200,
+        &json!({"id":job.id,"state":state,
+        "symbols":job.result.and_then(Result::ok),"error":job.result.and_then(Result::err)}),
+    )
+}
+
+fn rebuild(path: &Path) -> Result<usize, &'static str> {
+    let deadline = Instant::now() + REBUILD_TIMEOUT;
+    write_index(path, deadline, "rebuild_timeout", |tx| {
+        // Keep the same rowids and token fields used by the symbol producer.
+        tx.execute("DELETE FROM symbols_fts", [])?;
+        let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
+        SELECT id,name_words || ' ' || alias_words,signature || ' ' || decorators,doc_summary,file FROM symbols", [])?;
+        if rows == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')",
+            [],
+        )?;
+        Ok(rows)
+    })
+}
+
+pub(crate) fn write_index<T>(
+    path: &Path,
+    deadline: Instant,
+    timeout: &'static str,
+    update: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, &'static str> {
+    if !validate_sidecars_no_reparse(path) {
+        return Err("unsafe_sidecar");
+    }
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "index_open_failed")?;
+    db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+        .map_err(|_| "index_setup_failed")?;
+    db.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| "index_setup_failed")?;
+    db.progress_handler(
+        SQLITE_PROGRESS_VM_STEPS,
+        Some(move || Instant::now() >= deadline),
+    )
+    .map_err(|_| "index_setup_failed")?;
+    let fail = |_: rusqlite::Error| {
+        if Instant::now() >= deadline {
+            timeout
+        } else {
+            "index_write_failed"
+        }
+    };
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "index_busy_or_unwritable")?;
+    let supported: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='symbols_fts'
+         AND replace(lower(sql),' ','')='createvirtualtablesymbols_ftsusingfts5(name,signature,doc_summary,path)')
+         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(fail)?;
+    if !supported {
+        return Err("unsupported_symbol_index");
+    }
+    let result = update(&tx).map_err(|err| match err {
+        rusqlite::Error::QueryReturnedNoRows => "empty_symbol_inventory",
+        other => fail(other),
+    })?;
+    if Instant::now() >= deadline {
+        return Err(timeout);
+    }
+    tx.commit().map_err(fail)?;
+    // The write is durable; maintenance can only help and must never fail the caller.
+    run_post_commit_maintenance(&mut db, deadline);
+    Ok(result)
+}
+
+/// Which best-effort maintenance steps completed after a commit.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct MaintenanceOutcome {
+    pub(crate) optimized: bool,
+    pub(crate) checkpointed: bool,
+}
+
+/// Refresh planner statistics (`PRAGMA optimize`) and passively checkpoint the WAL so `-wal`
+/// cannot grow without bound; PASSIVE never blocks concurrent readers or writers. Skipped when
+/// `deadline` has passed and capped by [`MAINTENANCE_BUDGET`]; every error (busy lock, interrupt)
+/// is swallowed because the committed rebuild/sync result must stand.
+pub(crate) fn run_post_commit_maintenance(
+    db: &mut Connection,
+    deadline: Instant,
+) -> MaintenanceOutcome {
+    let mut outcome = MaintenanceOutcome::default();
+    let now = Instant::now();
+    if now >= deadline {
+        return outcome;
+    }
+    let limit = deadline.min(now + MAINTENANCE_BUDGET);
+    if db
+        .progress_handler(
+            SQLITE_PROGRESS_VM_STEPS,
+            Some(move || Instant::now() >= limit),
+        )
+        .is_err()
+    {
+        return outcome;
+    }
+    outcome.optimized = db.execute_batch("PRAGMA optimize;").is_ok();
+    if Instant::now() < limit {
+        // Returns (busy, log frames, checkpointed frames); -1 frames outside WAL mode.
+        outcome.checkpointed = db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |_| Ok(()))
+            .is_ok();
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        rag_sqlite::{regular_file_bytes_no_follow, sqlite_db_and_wal_bytes},
+        storage::tests::{RedirectGuard, temp_root},
+    };
+
+    /// Minimal valid inventory: schema plus one symbol mirrored into the FTS table.
+    fn seeded_index(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("symbols.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
+            .unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;").ok();
+        path
+    }
+
+    fn fts_rows(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM symbols_fts", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn insert_fts(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
+        tx.execute(
+            "INSERT INTO symbols_fts(name,signature,doc_summary,path) VALUES('a','b','c','d')",
+            [],
+        )
+    }
+
+    #[test]
+    fn write_index_commits_then_maintains_without_locking_the_db() {
+        let dir = temp_root("rag-maintain-commit");
+        let path = seeded_index(&dir);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let wrote = write_index(&path, deadline, "t", insert_fts).unwrap();
+        assert_eq!(wrote, 1);
+        assert_eq!(fts_rows(&path), 1);
+        // A second writer must get the lock immediately after maintenance returned.
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(Duration::from_millis(0)).unwrap();
+        other
+            .execute_batch("BEGIN IMMEDIATE; COMMIT;")
+            .expect("db must not stay locked after maintenance");
+    }
+
+    #[test]
+    fn maintenance_runs_optimize_and_passive_checkpoint_on_wal_db() {
+        let dir = temp_root("rag-maintain-steps");
+        let path = seeded_index(&dir);
+        let mut db = Connection::open(&path).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        db.execute(
+            "INSERT INTO symbols_fts(name,signature,doc_summary,path) VALUES('a','b','c','d')",
+            [],
+        )
+        .unwrap();
+        let outcome =
+            run_post_commit_maintenance(&mut db, Instant::now() + Duration::from_secs(30));
+        assert_eq!(
+            outcome,
+            MaintenanceOutcome {
+                optimized: true,
+                checkpointed: true
+            }
+        );
+        let (busy, _log, _done): (i64, i64, i64) = db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0, "no reader should block a passive checkpoint");
+    }
+
+    #[test]
+    fn maintenance_is_skipped_once_the_deadline_has_passed() {
+        let dir = temp_root("rag-maintain-skip");
+        let path = seeded_index(&dir);
+        let mut db = Connection::open(&path).unwrap();
+        let outcome = run_post_commit_maintenance(&mut db, Instant::now());
+        assert_eq!(outcome, MaintenanceOutcome::default());
+    }
+
+    #[test]
+    fn write_index_succeeds_with_a_tight_deadline() {
+        let dir = temp_root("rag-maintain-tight");
+        let path = seeded_index(&dir);
+        // Plenty for the tiny write, but nowhere near the maintenance budget.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = write_index(&path, deadline, "t", insert_fts);
+        // Either the write finished (maintenance best-effort) or it hit its own timeout;
+        // maintenance itself must never turn a committed write into an error.
+        match result {
+            Ok(1) => assert_eq!(fts_rows(&path), 1),
+            Err("t") => assert_eq!(fts_rows(&path), 0),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn maintenance_tolerates_a_reader_holding_the_wal() {
+        let dir = temp_root("rag-maintain-reader");
+        let path = seeded_index(&dir);
+        let mut writer = Connection::open(&path).unwrap();
+        writer
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO symbols_fts(name,signature,doc_summary,path) VALUES('a','b','c','d')",
+                [],
+            )
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM symbols_fts;")
+            .unwrap();
+        // Passive checkpoint must return promptly and leave both connections usable.
+        let started = Instant::now();
+        run_post_commit_maintenance(&mut writer, Instant::now() + Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        reader.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
+    fn db_and_wal_bytes_report_real_sizes_and_none_when_unavailable() {
+        let dir = temp_root("rag-maintain-bytes");
+        let db = dir.join("symbols.sqlite3");
+        assert_eq!(
+            sqlite_db_and_wal_bytes(&db),
+            (None, None),
+            "missing is not 0"
+        );
+        std::fs::write(&db, b"0123456789").unwrap();
+        assert_eq!(sqlite_db_and_wal_bytes(&db), (Some(10), None));
+        let wal = dir.join("symbols.sqlite3-wal");
+        std::fs::write(&wal, b"").unwrap();
+        assert_eq!(
+            sqlite_db_and_wal_bytes(&db),
+            (Some(10), Some(0)),
+            "a real empty WAL is a genuine zero"
+        );
+        std::fs::write(&wal, vec![0u8; 4096]).unwrap();
+        assert_eq!(sqlite_db_and_wal_bytes(&db), (Some(10), Some(4096)));
+    }
+
+    #[test]
+    fn db_and_wal_bytes_ignore_redirects_and_non_files() {
+        let dir = temp_root("rag-maintain-redirect");
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.join("symbols.sqlite3");
+        let _guard = RedirectGuard::new(link.clone(), &target);
+        assert_eq!(regular_file_bytes_no_follow(&link), None);
+        assert_eq!(regular_file_bytes_no_follow(&target), None, "directory");
+        let wal_link = dir.join("other.sqlite3-wal");
+        let _wal_guard = RedirectGuard::new(wal_link, &target);
+        std::fs::write(dir.join("other.sqlite3"), b"abc").unwrap();
+        assert_eq!(
+            sqlite_db_and_wal_bytes(&dir.join("other.sqlite3")),
+            (Some(3), None)
+        );
+    }
+}

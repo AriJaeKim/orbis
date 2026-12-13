@@ -271,6 +271,13 @@ struct PeerCache {
     refreshing: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PlacementScope {
+    Local,
+    Peers,
+    Fleet,
+}
+
 pub(crate) struct WorkloadBalancer {
     state_dir: PathBuf,
     recent: Mutex<VecDeque<(Instant, String)>>,
@@ -288,6 +295,40 @@ impl WorkloadBalancer {
             policy_write: Mutex::default(),
             claim_write: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulated_peer(&self) -> LiveServices {
+        struct Peers;
+        impl crate::live_routes::FleetPeersBackend for Peers {
+            fn list_peers(&self) -> Vec<crate::live_routes::FleetPeer> {
+                crate::live_routes::parse_tailscale_status_json(br#"{"Peer":{"p":{
+                    "HostName":"first","DNSName":"first.net.ts.net.","Online":true,
+                    "TailscaleIPs":["100.64.0.10"]
+                }}}"#)
+            }
+        }
+        let name = "first.net.ts.net".to_string();
+        let config = PeerConfig { port: 9000 };
+        let mut policy = BalancePolicy::default();
+        policy.peers.insert(name.clone(), config.clone());
+        self.replace_policy(&policy).unwrap();
+        let mut cache = self.peers.lock().unwrap();
+        cache.refreshing = true; // Never contact the synthetic host.
+        cache.observations.insert(name.clone(), PeerObservation {
+            endpoint: PeerEndpoint { name, ip: "100.64.0.10".into(), config },
+            capacity: Capacity {
+                ram_pct: Some(20.0), cpu_pct: Some(20.0), active_heavy_jobs: Some(0),
+                capabilities: vec!["provider:codex".into()],
+            },
+            at: Instant::now(),
+        });
+        LiveServices::new().with_fleet_peers(Arc::new(Peers))
+    }
+
+    pub(crate) fn local_capabilities(&self) -> Result<Vec<String>, Response> {
+        self.policy().map(|policy| policy.local_capabilities)
+            .map_err(|_| error(503, "balance_policy_unavailable"))
     }
 
     fn policy(&self) -> io::Result<BalancePolicy> {
@@ -450,7 +491,7 @@ impl WorkloadBalancer {
         live: Option<&LiveServices>,
         sessions: Option<&SessionService>,
         telemetry: Option<&ResourceTelemetry>,
-        local_only: bool,
+        scope: PlacementScope,
         requirements: &[String],
     ) -> Result<Placement, Response> {
         let policy = self
@@ -461,7 +502,7 @@ impl WorkloadBalancer {
         let mut views = Vec::new();
         let mut endpoints = BTreeMap::new();
         let mut observed_peers = BTreeMap::new();
-        if !local_only {
+        if scope != PlacementScope::Local {
             if let Some(backend) = live.and_then(|live| live.fleet_peers.as_ref()) {
                 for peer in backend
                     .list_peers()
@@ -544,7 +585,9 @@ impl WorkloadBalancer {
                 "credential_env": policy.peers.get(id).map(|peer| crate::tailnet_dispatch::credential_env(id, peer.port)),
             }));
         };
-        add("local", true, Some(&local));
+        if scope != PlacementScope::Peers {
+            add("local", true, Some(&local));
+        }
         let cache = self
             .peers
             .lock()
@@ -621,7 +664,8 @@ pub(crate) fn respond(
         Some("scope=local") => true,
         _ => return error(400, "invalid_balance_query"),
     };
-    match balancer.snapshot(live, sessions, telemetry, local_only, &[]) {
+    let scope = if local_only { PlacementScope::Local } else { PlacementScope::Fleet };
+    match balancer.snapshot(live, sessions, telemetry, scope, &[]) {
         Ok(snapshot) if local_only => json_response(
             200,
             &json!({

@@ -17,7 +17,7 @@ use crate::{
         CommitSnapshot, MemorySnapshot, sample_commit_memory, sample_cpu_pct, sample_disk,
         sample_memory, sample_uptime_s,
     },
-    http::{Head, Response, SCHEMA_VERSION, Snapshot, error, json_bytes_response, json_response},
+    http::{Head, Response, SCHEMA_VERSION, Snapshot, error, json_response, tagged_json},
     schedules::{ScheduleAccess, ScheduleStatus},
     storage::{
         is_reparse_or_symlink, read as storage_read, regular_exists_no_follow,
@@ -407,6 +407,12 @@ pub struct RagContentsReport {
     pub available: bool,
     pub index_path: Option<String>,
     pub size_bytes: Option<u64>,
+    /// Main `symbols.sqlite3` bytes (lstat; `None` if missing or a symlink, never `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_bytes: Option<u64>,
+    /// `-wal` sidecar bytes (lstat; `None` if missing or a symlink, never `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_bytes: Option<u64>,
     pub total_files: Option<u64>,
     pub total_chunks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,6 +435,8 @@ impl RagContentsReport {
             available: false,
             index_path: None,
             size_bytes: None,
+            db_bytes: None,
+            wal_bytes: None,
             total_files: None,
             total_chunks: None,
             vectors: None,
@@ -487,6 +495,17 @@ pub trait RagBackend: Send + Sync {
     fn contents(&self, force_refresh: bool) -> RagContentsReport;
     fn probe(&self, terms: &[String]) -> RagProbeReport;
 
+    /// Query indexed text without a cache update, provider call, or index write.
+    fn search_local(&self, _terms: &[String], _project_id: Option<&str>, _limit: usize)
+        -> Option<Vec<RawRagProbeHit>>
+    {
+        None
+    }
+
+    fn symbol_rebuild_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Probe only the primary symbol index (`symbols.sqlite3`) without scanning sibling
     /// documentation stores (`docs.sqlite3`). Defaults to [`RagBackend::probe`].
     fn probe_symbols_only(&self, terms: &[String]) -> RagProbeReport {
@@ -532,6 +551,10 @@ pub trait RagSqliteProbeRunner: Send + Sync {
 pub struct RawRagProbeHit {
     pub path: String,
     #[serde(default)]
+    pub symbol: String,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
     pub source: String,
     #[serde(default)]
     pub kind: String,
@@ -572,68 +595,6 @@ impl RagSqliteProbeRunner for PythonSqliteRagProber {
     }
 }
 
-pub(crate) fn run_python_sqlite_ro(
-    script: &str,
-    args: &[&OsStr],
-    timeout: Duration,
-    max_bytes: usize,
-    max_depth: usize,
-) -> Option<Value> {
-    let exe = if cfg!(windows) { "python" } else { "python3" };
-    let mut cmd = Command::new(exe);
-    cmd.args(["-I", "-X", "utf8", "-c", script])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut stdout)
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    };
-    let buf = reader.join().ok()?;
-    if !status.success() || buf.len() > max_bytes {
-        return None;
-    }
-    parse_strict(
-        &buf,
-        Limits {
-            max_bytes,
-            max_depth,
-        },
-    )
-    .ok()
-}
-
 fn validate_sqlite_sidecars_no_reparse(db_path: &Path) -> bool {
     for suffix in ["-wal", "-shm"] {
         let mut sidecar_os = db_path.as_os_str().to_os_string();
@@ -646,7 +607,7 @@ fn validate_sqlite_sidecars_no_reparse(db_path: &Path) -> bool {
     true
 }
 
-fn scrub_rag_probe_field(raw: &str, home: Option<&str>) -> String {
+pub(crate) fn scrub_rag_probe_field(raw: &str, home: Option<&str>) -> String {
     let scrubbed = scrub_for_export(raw, home);
     redact_string(&scrubbed)
 }
@@ -754,6 +715,36 @@ impl LocalRagBackend {
         }
         guard.stats.clone()
     }
+    fn search_paths(&self, include_docs: bool) -> Option<(&Path, Option<PathBuf>)> {
+        let path = self.validated_path()?;
+        if !validate_sqlite_sidecars_no_reparse(path) {
+            return None;
+        }
+        let docs_path = if !include_docs || path.file_name() == Some(OsStr::new("docs.sqlite3")) {
+            None
+        } else {
+            match path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|parent| parent.join("docs.sqlite3"))
+                .filter(|p| p != path)
+            {
+                Some(dp) => match regular_exists_no_follow(&dp) {
+                    Ok(true) => {
+                        if !validate_sqlite_sidecars_no_reparse(&dp) {
+                            return None;
+                        }
+                        Some(dp)
+                    }
+                    Ok(false) => None,
+                    Err(_) => return None,
+                },
+                None => None,
+            }
+        };
+        Some((path, docs_path))
+    }
+
     fn probe_with_docs(&self, terms: &[String], include_docs: bool) -> RagProbeReport {
         let started = Instant::now();
         let bounded_terms: Vec<String> = terms
@@ -769,33 +760,8 @@ impl LocalRagBackend {
         let Some(prober) = self.prober.as_deref() else {
             return RagProbeReport::unavailable(terms.to_vec());
         };
-        let Some(path) = self.validated_path() else {
+        let Some((path, docs_path)) = self.search_paths(include_docs) else {
             return RagProbeReport::unavailable(terms.to_vec());
-        };
-        if !validate_sqlite_sidecars_no_reparse(path) {
-            return RagProbeReport::unavailable(terms.to_vec());
-        }
-        let docs_path = if !include_docs || path.file_name() == Some(OsStr::new("docs.sqlite3")) {
-            None
-        } else {
-            match path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|parent| parent.join("docs.sqlite3"))
-                .filter(|p| p != path)
-            {
-                Some(dp) => match regular_exists_no_follow(&dp) {
-                    Ok(true) => {
-                        if !validate_sqlite_sidecars_no_reparse(&dp) {
-                            return RagProbeReport::unavailable(terms.to_vec());
-                        }
-                        Some(dp)
-                    }
-                    Ok(false) => None,
-                    Err(_) => return RagProbeReport::unavailable(terms.to_vec()),
-                },
-                None => None,
-            }
         };
         let Some(raw_hits) =
             prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K)
@@ -901,6 +867,18 @@ impl LocalRagBackend {
 }
 
 impl RagBackend for LocalRagBackend {
+    fn search_local(&self, terms: &[String], project_id: Option<&str>, limit: usize)
+        -> Option<Vec<RawRagProbeHit>>
+    {
+        let (path, docs_path) = self.search_paths(true)?;
+        crate::rag_sqlite::query_scoped_terms(path, docs_path.as_deref(), terms, limit, project_id, true)
+    }
+
+    fn symbol_rebuild_path(&self) -> Option<&Path> {
+        self.validated_path()
+            .filter(|p| p.ends_with("symbols.sqlite3"))
+    }
+
     fn contents(&self, force_refresh: bool) -> RagContentsReport {
         let Some(path) = self.validated_path() else {
             return RagContentsReport::unavailable();
@@ -946,10 +924,13 @@ impl RagBackend for LocalRagBackend {
                 Some("sqlite-file-meta".to_owned()),
             ),
         };
+        let (db_bytes, wal_bytes) = crate::rag_sqlite::sqlite_db_and_wal_bytes(path);
         RagContentsReport {
             available: true,
             index_path: path.file_name().map(|n| n.to_string_lossy().into_owned()),
             size_bytes: Some(size_bytes),
+            db_bytes,
+            wal_bytes,
             total_files,
             total_chunks,
             vectors,
@@ -993,7 +974,7 @@ fn has_parent_dir(path: &Path) -> bool {
         .any(|c| matches!(c, Component::ParentDir))
 }
 
-fn default_home_dir() -> Option<PathBuf> {
+pub(crate) fn default_home_dir() -> Option<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home))
@@ -1083,7 +1064,7 @@ fn populate_vector_stats(report: &mut RagContentsReport, fw_dir: Option<&Path>) 
     }
 }
 
-fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
+pub(crate) fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
     if fw_dir.as_os_str().is_empty() || has_parent_dir(fw_dir) {
         return Vec::new();
     }
@@ -1101,48 +1082,49 @@ fn scan_vector_collections(fw_dir: &Path) -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir(&vectors_dir) else {
         return Vec::new();
     };
-    struct Candidate {
-        name: String,
-        path: PathBuf,
-        on_disk_bytes: u64,
-        updated_at: Option<String>,
-    }
-    let mut candidates = Vec::new();
+    // Preserve producer-owned legacy files outside the managed catalog.
+    let mut files = crate::rag_collections::shard_files(&vectors_dir);
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(fname) = path.file_name().and_then(OsStr::to_str) else {
+        let Some(stem) = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.strip_suffix(".vectors.sqlite3"))
+        else {
             continue;
         };
-        let Some(stem) = fname.strip_suffix(".vectors.sqlite3") else {
-            continue;
-        };
-        if stem.is_empty() || !regular_exists_no_follow(&path).unwrap_or(false) {
-            continue;
+        if !stem.is_empty()
+            && !files.iter().any(|(p, _, _)| p == &path)
+            && regular_exists_no_follow(&path).unwrap_or(false)
+        {
+            files.push((path.clone(), redact_string(stem), ""));
         }
-        let Some((size_bytes, latest_mtime)) = vector_file_stats(&path) else {
-            continue;
-        };
-        candidates.push(Candidate {
-            name: redact_string(stem),
-            path,
-            on_disk_bytes: size_bytes,
-            updated_at: latest_mtime.and_then(system_time_to_rfc3339),
-        });
     }
-    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut candidates = files
+        .into_iter()
+        .filter_map(|(path, name, domain)| {
+            let (size, mtime) = vector_file_stats(&path)?;
+            Some((redact_string(&name), path, domain, size, mtime))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
     candidates.truncate(MAX_VECTOR_COLLECTIONS);
     if candidates.is_empty() {
         return Vec::new();
     }
     candidates
         .into_iter()
-        .map(|c| {
-            let vectors = crate::rag_sqlite::count_vector_collection_rows(&c.path);
+        .map(|(name, path, domain, size, mtime)| {
+            let stats = crate::rag_sqlite::vector_stats(&path).unwrap_or_default();
             json!({
-                "name": c.name,
-                "vectors": vectors,
-                "on_disk_bytes": c.on_disk_bytes,
-                "updated_at": c.updated_at,
+                "domain": if domain.is_empty() { &name } else { domain },
+                "name": name,
+                "quantization": stats.quantization,
+                "vectors": stats.rows,
+                "model": stats.model,
+                "dimensions": stats.dimensions,
+                "on_disk_bytes": size,
+                "updated_at": mtime.and_then(system_time_to_rfc3339),
             })
         })
         .collect()
@@ -3597,7 +3579,81 @@ fn project_coach_lesson_live(view: &CoachLessonView) -> Value {
     })
 }
 
+// Three missed five-minute Coach intervals mean we no longer have evidence of activity.
+const COACH_TICK_STALE_SECS: f64 = 900.0;
+const COACH_TICK_VERSION: u8 = 1;
+const COACH_TICK_JSON_DEPTH: usize = 16;
+
+fn read_coach_tick(dir: &Path) -> Value {
+    read_bounded_json_object(
+        &dir.join("coach_tick.json"),
+        MAX_COACH_TICK_FILE_BYTES,
+        COACH_TICK_JSON_DEPTH,
+    )
+    .unwrap_or_default()
+}
+
+pub(crate) fn run_coach_tick(
+    daemon_dir: Option<&Path>,
+    fw_dir: Option<&Path>,
+    now: DateTime<Utc>,
+) -> Response {
+    let (Some(dir), Some(fw)) = (daemon_dir, fw_dir) else {
+        return error(503, "coach_unavailable");
+    };
+    if verify_dir_no_reparse(dir).is_err() {
+        return error(503, "coach_unavailable");
+    }
+    let _guard = match crate::storage::lock(&dir.join(".coach-tick.lock")) {
+        Ok(Some(file)) => file,
+        Ok(None) => return error(409, "coach_busy"),
+        Err(_) => return error(503, "coach_unavailable"),
+    };
+    let attempt = now.timestamp();
+    let previous = read_coach_tick(dir)["last_success_at"]
+        .as_f64()
+        .filter(|t| *t > 0.0 && *t <= attempt as f64);
+    let snapshot = read_coach_lessons_sqlite(fw);
+    let pending = snapshot.and_then(|s| s.pending_l2_count);
+    let ok = pending.is_some();
+    let tick = json!({
+        "version": COACH_TICK_VERSION,
+        "source": "manual",
+        "attempt_at": attempt,
+        "last_success_at": if ok { Some(attempt as f64) } else { previous },
+        "outcome": if ok { "success" } else { "error" },
+        "pending_l2_count": pending,
+    });
+    let path = dir.join("coach_tick.json");
+    if crate::storage::atomic(&path, tick.to_string().as_bytes(), None).is_err() {
+        return error(503, "coach_tick_write_failed");
+    }
+    json_response(if ok { 200 } else { 503 }, &tick)
+}
+
+fn coach_tick_state(tick: &Value, now: DateTime<Utc>, configured: bool) -> &'static str {
+    if tick["outcome"] == "off" {
+        return "off";
+    }
+    let fresh = |timestamp: &Value| {
+        timestamp.as_f64().is_some_and(|t| {
+            t > 0.0 && (0.0..COACH_TICK_STALE_SECS).contains(&(now.timestamp() as f64 - t))
+        })
+    };
+    if tick["outcome"] != "success" {
+        return "idle";
+    }
+    if !fresh(&tick["attempt_at"]) || !fresh(&tick["last_success_at"]) {
+        return "stale";
+    }
+    if tick["source"] == "manual" {
+        return "manual";
+    }
+    if configured { "active" } else { "idle" }
+}
+
 fn build_coach_loop_projection(
+    now: DateTime<Utc>,
     daemon_dir: Option<&Path>,
     skill_dir: Option<&Path>,
     fw_dir: Option<&Path>,
@@ -3616,11 +3672,8 @@ fn build_coach_loop_projection(
 
     if let Some(sdir) = effective_skill_dir.as_deref()
         && verify_dir_no_reparse(sdir).is_ok()
-        && let Some(cfg) = read_bounded_json_object(
-            &sdir.join("config.json"),
-            MAX_COACH_CONFIG_FILE_BYTES,
-            16,
-        )
+        && let Some(cfg) =
+            read_bounded_json_object(&sdir.join("config.json"), MAX_COACH_CONFIG_FILE_BYTES, 16)
         && let Some(wr) = cfg.get("workflow_rules").and_then(Value::as_object)
     {
         if let Some(coach) = wr.get("coach").and_then(Value::as_object) {
@@ -3649,22 +3702,15 @@ fn build_coach_loop_projection(
             .unwrap_or(false);
     }
 
-    let mut last_outcome = "unknown".to_owned();
-    if let Some(ddir) = daemon_dir
-        && verify_dir_no_reparse(ddir).is_ok()
-        && let Some(tick) = read_bounded_json_object(
-            &ddir.join("coach_tick.json"),
-            MAX_COACH_TICK_FILE_BYTES,
-            16,
-        )
-        && let Some(outcome) = tick
-            .get("outcome")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        last_outcome = truncate_chars(&redact_string(outcome), 64);
-    }
+    let tick = daemon_dir
+        .filter(|dir| verify_dir_no_reparse(dir).is_ok())
+        .map(read_coach_tick)
+        .unwrap_or_default();
+    let last_outcome = truncate_chars(
+        &redact_string(tick["outcome"].as_str().unwrap_or("unknown")),
+        64,
+    );
+    let tick_state = coach_tick_state(&tick, now, mode != "off" && tick_enabled && refresh_enabled);
 
     let lessons_snap = if let Some(path) = explicit_lessons_path {
         load_snapshot_from_path(path, None).unwrap_or_else(|_| CoachLessonsSnapshot::unavailable())
@@ -3698,7 +3744,9 @@ fn build_coach_loop_projection(
     json!({
         "enabled": enabled,
         "mode": mode,
-        "closed_loop": enabled && tick_enabled && refresh_enabled,
+        "closed_loop": tick_state == "active",
+        "tick_state": tick_state,
+        "last_success_at": tick["last_success_at"].as_f64(),
         "lessons_enabled": lessons_enabled,
         "tick_enabled": tick_enabled,
         "refresh_enabled": refresh_enabled,
@@ -4005,7 +4053,7 @@ fn build_live_snapshot_fingerprint(
         skill_dir: effective_skill_dir.map(Path::to_path_buf),
         fw_dir: effective_fw_dir.map(Path::to_path_buf),
         lessons_path: effective_lessons_path.map(Path::to_path_buf),
-        has_schedules: matches!(schedules, Some(ScheduleAccess::Ready(_))),
+        has_schedules: matches!(schedules, Some(ScheduleAccess::Ready(_) | ScheduleAccess::EditOnly(_))),
         toggles_stamp,
         team_gate_stamp,
         gate_queue_stamp,
@@ -4053,6 +4101,8 @@ pub struct LiveServices {
     pub skills_dirs: Vec<PathBuf>,
     pub worktree_roots: Vec<PathBuf>,
     pub collab_md_path: Option<PathBuf>,
+    pub(crate) sync: Arc<crate::rag_indexer::SyncJob>,
+    pub(crate) rebuild: Arc<crate::rag_rebuild::Rebuild>,
     snapshot_cache: Arc<Mutex<LiveSnapshotCacheState>>,
     snapshot_cache_ttl: Duration,
 }
@@ -4076,6 +4126,8 @@ impl Default for LiveServices {
             skills_dirs: Vec::new(),
             worktree_roots: Vec::new(),
             collab_md_path: None,
+            sync: Arc::default(),
+            rebuild: Arc::default(),
             snapshot_cache: Arc::new(Mutex::new(LiveSnapshotCacheState::default())),
             snapshot_cache_ttl: LIVE_SNAPSHOT_CACHE_TTL,
         }
@@ -4247,7 +4299,7 @@ pub(crate) fn respond_live(
         let end = body.pop();
         debug_assert_eq!(end, Some(b'}'));
         body.extend_from_slice(format!(r#","tls_group":"{}"}}"#, head.tls_group).as_bytes());
-        json_bytes_response(200, body)
+        tagged_json(head, body, "no-store")
     };
     let refresh = match parse_refresh_query(head.query) {
         Ok(v) => v,
@@ -4422,6 +4474,7 @@ pub(crate) fn respond_live(
     };
     let backlog = read_backlog_summary(effective_skill_dir);
     let coach_loop = build_coach_loop_projection(
+        now,
         effective_daemon_dir,
         effective_skill_dir,
         effective_fw_dir,
@@ -4461,7 +4514,7 @@ pub(crate) fn respond_live(
         Vec::new()
     };
     let fw_schedules = match schedules {
-        Some(ScheduleAccess::Ready(service)) => match service.store().list() {
+        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => match service.store().list() {
             Ok(items) => {
                 let with_status = |status| items.iter().filter(|s| s.status == status).count();
                 json!({
@@ -4959,6 +5012,8 @@ mod tests {
                 available: true,
                 index_path: Some("symbols.sqlite3".to_owned()),
                 size_bytes: Some(1024),
+                db_bytes: None,
+                wal_bytes: None,
                 total_files: Some(12),
                 total_chunks: Some(140),
                 vectors: Some(90),
@@ -4994,6 +5049,45 @@ mod tests {
                 savings_pct_est: Some(90.0),
             }
         }
+    }
+
+    #[test]
+    fn live_gzip_revalidates_only_after_authentication() {
+        let status = json!({"padding": "x".repeat(4096)});
+        let providers = json!({});
+        let snap = Snapshot { status: &status, providers: &providers };
+        let token = BearerToken::new(TOKEN).unwrap();
+        let services = LiveServices::new().with_rag(Arc::new(StubRag));
+        let now = Utc::now();
+        let poll = |headers: &str| {
+            route_with_live_services(
+                &http_get(LEGACY_LIVE_PATH, headers), &snap, Some(&services), Some(&token), now,
+            )
+        };
+        let gzip = format!("{}Accept-Encoding: gzip\r\n", auth_hdr());
+        let first = poll(&gzip);
+        assert_eq!(first.status, 200);
+        assert_eq!(first.header("Content-Encoding"), Some("gzip"));
+        let tag = first.header("ETag").unwrap();
+        assert_eq!(tag, crate::http::etag(&first.body));
+        let condition = format!("If-None-Match: {tag}\r\n");
+        assert_eq!(poll(&condition).status, 401);
+        let hit = poll(&format!("{gzip}{condition}"));
+        assert_eq!(hit.status, 304);
+        assert!(hit.body.is_empty());
+        assert_eq!(hit.header("ETag"), Some(tag));
+        assert_eq!(hit.header("Cache-Control"), Some("no-store"));
+        assert_eq!(hit.header("Vary"), Some("Accept-Encoding"));
+        assert_eq!(hit.header("Content-Encoding"), None);
+        let plain = poll(&format!("{}{condition}Accept-Encoding: gzip;q=0\r\n", auth_hdr()));
+        assert_eq!(plain.status, 200);
+        assert_eq!(plain.header("Content-Encoding"), None);
+        assert_ne!(plain.header("ETag"), Some(tag));
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(first.body.as_slice()), &mut decoded,
+        ).unwrap();
+        assert_eq!(decoded, plain.body);
     }
 
     #[test]
@@ -5208,6 +5302,11 @@ mod tests {
         let report = backend.contents(false);
         assert!(report.available);
         assert_eq!(report.size_bytes, Some(17));
+        assert_eq!(report.db_bytes, Some(17));
+        assert_eq!(report.wal_bytes, None, "missing -wal is unknown, not 0");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["db_bytes"], 17);
+        assert!(json.get("wal_bytes").is_none());
         assert_eq!(report.index_path.as_deref(), Some("symbols.sqlite3"));
         assert!(!backend.probe(&["foo".to_owned()]).available);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5949,7 +6048,7 @@ mod tests {
             assert_eq!(body["team_gate"]["pools"][0]["state"], "open");
 
             assert_eq!(body["coach_loop"]["enabled"], true);
-            assert_eq!(body["coach_loop"]["closed_loop"], true);
+            assert_eq!(body["coach_loop"]["closed_loop"], false);
             assert_eq!(body["coach_loop"]["last_outcome"], "ready");
             assert_eq!(body["coach_loop"]["lessons_available"], true);
             assert_eq!(body["coach_loop"]["active_count"], 1);
@@ -7043,6 +7142,81 @@ finally:
     }
 
     #[test]
+    fn coach_activity_requires_recent_success_and_configuration() {
+        let now = Utc::now();
+        let ts = now.timestamp();
+        let mut tick = json!({"outcome":"success","attempt_at":ts,"last_success_at":ts});
+        assert_eq!(coach_tick_state(&tick, now, true), "active");
+        assert_eq!(coach_tick_state(&tick, now, false), "idle");
+        tick["attempt_at"] = json!(ts as f64 - COACH_TICK_STALE_SECS);
+        assert_eq!(coach_tick_state(&tick, now, true), "stale");
+        tick["attempt_at"] = json!(ts);
+        tick["last_success_at"] = Value::Null;
+        assert_eq!(coach_tick_state(&tick, now, true), "stale");
+        tick["outcome"] = json!("off");
+        assert_eq!(coach_tick_state(&tick, now, true), "off");
+    }
+
+    #[test]
+    fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
+        let root = crate::storage::tests::temp_root("coach-tick");
+        let db_path = root.join("lessons.sqlite3");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
+            INSERT INTO events VALUES
+            (1,'L000001',1,'proposed','N','{"category":"build","claim":"Review changes"}',1.0),
+            (2,'L000001',2,'verified','TC','{}',2.0),
+            (3,'L000001',3,'l2_pending','coach','{}',3.0);"#).unwrap();
+        let services = LiveServices::new()
+            .with_fw_dir(&root)
+            .with_daemon_dir(&root);
+        let token = BearerToken::new(TOKEN).unwrap();
+        let now = Utc::now();
+        let send = |req: Vec<u8>| {
+            crate::http::route_with_toggles_and_live(
+                &req,
+                &Snapshot {
+                    status: &json!({}),
+                    providers: &json!({}),
+                },
+                None,
+                Some(&services),
+                Some(&token),
+                now,
+            )
+        };
+        let path = "/api/coach/tick";
+        let file = root.join("coach_tick.json");
+        assert_eq!(send(http_post(path, b"{}", "")).status, 401);
+        assert_eq!(send(http_get(path, &auth_hdr())).status, 405);
+        assert_eq!(
+            send(http_post(path, br#"{"approve":true}"#, &auth_hdr())).status,
+            400
+        );
+        assert!(!file.exists());
+        assert_eq!(send(http_post(path, b"{}", &auth_hdr())).status, 200);
+        let tick = read_coach_tick(&root);
+        assert_eq!(tick["pending_l2_count"], 1);
+        assert_eq!(tick["attempt_at"], now.timestamp());
+        assert_eq!(coach_tick_state(&tick, now, true), "manual");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        db.execute_batch("ALTER TABLE events RENAME TO unavailable")
+            .unwrap();
+        assert_eq!(
+            send(http_post("/v1/coach/tick", b"{}", &auth_hdr())).status,
+            503
+        );
+        let failed = read_coach_tick(&root);
+        assert_eq!(failed["outcome"], "error");
+        assert!(failed["pending_l2_count"].is_null());
+        assert_eq!(failed["last_success_at"], tick["last_success_at"]);
+    }
+
+    #[test]
     fn live_route_projects_coach_loop_from_sqlite_store_and_fails_closed() {
         let fw_dir = crate::storage::tests::temp_root("fw-live-coach-sqlite");
         let db_path = fw_dir.join("lessons").join("lessons.sqlite3");
@@ -7189,6 +7363,73 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
     }
 
     #[test]
+    fn rag_rebuild_authenticates_and_replaces_only_search_rows() {
+        const URL: &str = "/v1/rag/rebuild";
+        const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+        let root = crate::storage::tests::temp_root("rag-rebuild");
+        let path = root.join("symbols.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE symbols(id INTEGER PRIMARY KEY,name_words,alias_words,signature,decorators,doc_summary,file);
+            INSERT INTO symbols VALUES(42,'needle','alias','fn','attr','summary','example.rs');
+            CREATE VIRTUAL TABLE symbols_fts USING fts5(name,signature,doc_summary,path);
+            INSERT INTO symbols_fts(name) VALUES('obsolete');").unwrap();
+        let services = LiveServices::new().with_rag(Arc::new(LocalRagBackend::new(&path)));
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let token = BearerToken::new(TOKEN).unwrap();
+        let route = |raw: Vec<u8>| {
+            route_with_live_services(&raw, &snap, Some(&services), Some(&token), Utc::now())
+        };
+        assert_eq!(route(http_post(URL, b"{}", "")).status, 401);
+        assert_eq!(
+            route(http_post(URL, br#"{"path":"other"}"#, &auth_hdr())).status,
+            400
+        );
+        let status = || {
+            let resp = route(http_get("/api/rag/rebuild", &auth_hdr()));
+            assert_eq!(resp.status, 200);
+            serde_json::from_slice::<Value>(&resp.body).unwrap()
+        };
+        assert_eq!(status()["state"], "idle");
+        let run = || {
+            let resp = route(http_post(URL, b"{}", &auth_hdr()));
+            assert_eq!(resp.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&resp.body).unwrap()["state"],
+                "running"
+            );
+            let start = Instant::now();
+            loop {
+                let current = status();
+                if current["state"] != "running" {
+                    break current;
+                }
+                assert!(start.elapsed() < TEST_TIMEOUT);
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        };
+        let result = run();
+        assert_eq!(result["state"], "complete", "{result}");
+        assert_eq!(result["symbols"], 1);
+        let hits = || {
+            db.query_row(
+                "SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH 'alias'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(hits(), 42);
+        db.execute("DELETE FROM symbols", []).unwrap();
+        assert_eq!(run()["error"], "empty_symbol_inventory");
+        assert_eq!(hits(), 42, "failed rebuild rolls back");
+    }
+
+    #[test]
     fn rag_collections_authenticates_and_persists_project_settings() {
         let fw_dir = crate::storage::tests::temp_root("fw-vector-route");
         let services = LiveServices::new().with_fw_dir(&fw_dir);
@@ -7220,6 +7461,8 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
                     available: true,
                     index_path: Some("symbols.sqlite3".into()),
                     size_bytes: Some(128),
+                    db_bytes: None,
+                    wal_bytes: None,
                     total_files: Some(10),
                     total_chunks: Some(50),
                     vectors: None,
@@ -7241,6 +7484,8 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
         let lessons_vec = fw_dir.join("index").join("vectors").join("lessons.vectors.sqlite3");
         let symbols_vec = fw_dir.join("index").join("vectors").join("symbols.vectors.sqlite3");
         let sql_lessons = r#"
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta VALUES ('model_id','org/test-model'),('dimensions','384');
 CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(scope, digest));
 INSERT INTO vectors VALUES ('a', '1', X'00'), ('a', '2', X'01');
 "#;
@@ -7275,6 +7520,9 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
             assert_eq!(cols.len(), 2);
             assert_eq!(cols[0]["name"], "lessons");
             assert_eq!(cols[0]["vectors"], 2);
+            assert_eq!(cols[0]["model"], "org/test-model");
+            assert_eq!(cols[0]["dimensions"], 384);
+            assert!(cols[1]["model"].is_null() && cols[1]["dimensions"].is_null());
             assert!(cols[0]["on_disk_bytes"].as_u64().unwrap() > 0);
             assert!(cols[0]["updated_at"].is_string());
             assert_eq!(cols[1]["name"], "symbols");

@@ -1,7 +1,11 @@
 //! Bounded Coach event replay shared by MCP and the prompt hook.
 use rusqlite::{Connection, Error, OpenFlags, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const DEADLINE_CHECK_VM_STEPS: i32 = 2_000;
 
 pub fn is_database(path: &Path) -> bool {
     path.extension()
@@ -32,7 +36,13 @@ fn open(path: &Path, flags: OpenFlags) -> Result<Connection> {
 }
 
 pub fn read(path: &Path, limit: usize) -> Result<Value> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let mut db = open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(READ_TIMEOUT)?;
+    db.progress_handler(
+        DEADLINE_CHECK_VM_STEPS,
+        Some(move || Instant::now() >= deadline),
+    )?;
     let tx = db.transaction()?;
     snapshot(&tx, limit)
 }

@@ -1,5 +1,6 @@
 """Static and structural checks for .github/workflows/release.yml."""
 
+import os
 from pathlib import Path
 import re
 import unittest
@@ -89,6 +90,41 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(uses_refs), 10)
         for ref in uses_refs:
             self.assertRegex(ref, PINNED_ACTION_RE, f"Unpinned action reference: {ref}")
+
+    def test_portable_locked_release_builds(self):
+        for workspace in ("rust", "desktop/src-tauri"):
+            self.assertTrue((ROOT / workspace / "Cargo.lock").is_file(), workspace)
+
+        workflows = list((ROOT / ".github/workflows").glob("*.y*ml"))
+        paths = workflows + [ROOT / "tools/release-cargo.cjs"]
+        for directory, dirs, files in os.walk(ROOT):
+            dirs[:] = [d for d in dirs if d not in {"target", "node_modules", ".git"}]
+            base = Path(directory)
+            if "Cargo.toml" in files:
+                paths.append(base / "Cargo.toml")
+            if base.name == ".cargo":
+                paths.extend(base / name for name in ("config.toml", "config") if name in files)
+        for path in paths:
+            # Includes split TOML flags like ["-C", "target-cpu=native"].
+            self.assertNotRegex(path.read_text(encoding="utf-8"),
+                                r"(?i)target-cpu\s*=\s*native\b", str(path))
+
+        for path, native, desktop in ((WORKFLOW_PATH, 3, 3), (PREVIEW_WORKFLOW_PATH, 0, 1)):
+            text = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+            self.assertEqual(text.count("cargo install cargo-auditable --version '=0.7.8' --locked"),
+                             desktop)
+            self.assertEqual(text.count("node tools/release-cargo.cjs build"), native)
+            self.assertEqual(text.count("npm run tauri -- build"), desktop)
+            for line in text.splitlines():
+                command = line.partition("#")[0]
+                self.assertNotRegex(command, r"\bcargo\s+(?:auditable\s+)?build\b")
+                if "node tools/release-cargo.cjs build" in command:
+                    self.assertIn("--release", command.split())
+                    self.assertIn("--locked", command.split())
+                if "npm run tauri -- build" in command:
+                    runner = "cmd" if "msi,nsis" in command else "cjs"
+                    self.assertIn(f'--runner "$GITHUB_WORKSPACE/tools/release-cargo.{runner}" -- --locked',
+                                  command)
 
     def test_platform_build_commands_and_safety_invariants(self):
         text = WORKFLOW_PATH.read_text(encoding="utf-8")

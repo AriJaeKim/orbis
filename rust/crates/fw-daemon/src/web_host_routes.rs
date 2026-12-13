@@ -36,7 +36,7 @@ use crate::{
     },
     dynamic_rag::{
         DeviceTier, DynamicRagStage, RAG_TAIL_MARKER_BEGIN, RAG_TAIL_MARKER_END,
-        RAG_TRACE_EVENT_KIND, RagRouteInput, RagTraceRecord, truncate_utf8_bytes,
+        RAG_TRACE_EVENT_KIND, RagRouteInput, RagStageTimings, RagTraceRecord, truncate_utf8_bytes,
     },
     harness_api::HarnessService,
     html_render_safety::{
@@ -73,6 +73,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
+    managed_policy::{PolicyPlatform, RuntimeMode, managed_policy_path, read_managed_policy_file},
     redact::scrub_for_export,
     secrets,
 };
@@ -231,8 +232,8 @@ pub const MAX_PROMPT_HISTORY_TEXT_CHARS: usize = 4_000;
 /// Engine identifier reported by `GET /healthz`.
 pub const ENGINE_NAME: &str = "fw-daemon-rust";
 
-/// Default upper bound for the single-file web UI `index.html` (4 MiB).
-pub const DEFAULT_MAX_WEB_UI_BYTES: usize = 4 * 1024 * 1024;
+/// Default upper bound for the single-file web UI `index.html` (8 MiB).
+pub const DEFAULT_MAX_WEB_UI_BYTES: usize = 8 * 1024 * 1024;
 /// Default upper bound for a single static bundle asset under `/assets/*` (8 MiB).
 pub const DEFAULT_MAX_WEB_UI_ASSET_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum byte length accepted for the relative path suffix under `/assets/*`.
@@ -240,7 +241,9 @@ pub const MAX_WEB_UI_ASSET_PATH_LEN: usize = 256;
 /// `Cache-Control` header sent for unauthenticated `index.html` responses.
 pub const WEB_UI_INDEX_CACHE_CONTROL: &str = "no-cache";
 /// `Cache-Control` header sent for credentialed (`Set-Cookie`) `index.html` responses.
-pub const WEB_UI_INDEX_AUTH_CACHE_CONTROL: &str = "no-store";
+/// `private, no-cache` forbids shared/proxy caching while allowing private browser
+/// conditional revalidation (`ETag` / `If-None-Match` -> `304 Not Modified`) on reload.
+pub const WEB_UI_INDEX_AUTH_CACHE_CONTROL: &str = "private, no-cache";
 /// `Cache-Control` header sent for immutable hashed Vite `/assets/*` files.
 pub const WEB_UI_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const WEB_UI_CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
@@ -249,8 +252,8 @@ const WEB_UI_CONTENT_TYPE_CSS: &str = "text/css; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_WOFF2: &str = "font/woff2";
 const WEB_UI_CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
 const WEB_UI_CONTENT_TYPE_ICO: &str = "image/x-icon";
-/// Minimum `index.html` payload size in bytes before `GET /` applies gzip compression.
-pub const MIN_WEB_UI_GZIP_BYTES: usize = 1024;
+/// Minimum size for JSON, HTML and text asset compression.
+pub const MIN_COMPRESS_BYTES: usize = 1024;
 /// Default upper bound for the downloadable Android APK (16 MiB).
 pub const DEFAULT_MAX_APK_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound for the sibling `fleet-watch.json` APK update manifest (64 KiB).
@@ -289,6 +292,8 @@ pub const CLI_PROMPT_TIMEOUT_ENV: &str = "FW_CLI_PROMPT_TIMEOUT_SECS";
 /// Bounded inactivity (idle) timeout for interactive cloud CLI prompt execution (`claude`, `codex`, `gemini`, `agy`).
 /// Resets whenever stdout or stderr emits output/traces; active runs may continue up to [`cli_activity_hard_ceiling`].
 pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Interactive agy may stay silent during long reasoning and tool calls.
+const AGY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Extended bounded inactivity timeout for scheduled autopilot cloud CLI prompt runs.
 pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Multiplier mapping an idle timeout to its activity-extended hard safety ceiling.
@@ -316,6 +321,112 @@ pub const MAX_CLI_PROMPT_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 /// Environment variable overriding the default working directory for spawned CLI prompt runners.
 pub const CLI_WORKSPACE_DIR_ENV: &str = "FW_WORKSPACE_DIR";
+/// Optional daemon-wide default for native `claude -p` turns served by synchronous
+/// `/api/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It does not apply to ad-hoc, backlog or
+/// delegated runs, which never receive a `--permission-mode` flag from this path.
+/// Unset or not an exact allow-list value means no `--permission-mode` flag (fail closed), and a
+/// default above the managed policy's `limits.max_runtime_mode` is dropped (also no flag).
+pub const CLAUDE_PERMISSION_MODE_ENV: &str = "FW_CLAUDE_PERMISSION_MODE";
+/// Error code returned with HTTP 400 for a `permission_mode` outside the allow-list.
+const INVALID_PERMISSION_MODE_ERROR: &str = "invalid_permission_mode";
+
+/// Allow-listed Claude CLI permission modes for non-interactive native `claude -p` turns.
+/// `default` is the CLI's own behavior and never adds a flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudePermissionMode {
+    AcceptEdits,
+    DontAsk,
+    BypassPermissions,
+}
+
+impl ClaudePermissionMode {
+    /// Exact CLI spelling passed to `--permission-mode`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AcceptEdits => "acceptEdits",
+            Self::DontAsk => "dontAsk",
+            Self::BypassPermissions => "bypassPermissions",
+        }
+    }
+
+    /// Exact (case-sensitive, trimmed) parse. `Ok(None)` is the explicit `default` mode and
+    /// anything outside the allow-list is `Err`.
+    fn parse(raw: &str) -> Result<Option<Self>, ()> {
+        match raw.trim() {
+            "default" => Ok(None),
+            "acceptEdits" => Ok(Some(Self::AcceptEdits)),
+            "dontAsk" => Ok(Some(Self::DontAsk)),
+            "bypassPermissions" => Ok(Some(Self::BypassPermissions)),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Resolve the effective mode: an explicit request value wins (invalid is an error, `default`
+/// clears any daemon default); otherwise the daemon default applies only when it is valid.
+fn resolve_claude_permission_mode(
+    requested: Option<&str>,
+    env_default: Option<&str>,
+) -> Result<Option<ClaudePermissionMode>, ()> {
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return ClaudePermissionMode::parse(raw);
+    }
+    Ok(env_default
+        .and_then(|raw| ClaudePermissionMode::parse(raw).ok())
+        .flatten())
+}
+
+/// The runtime mode a Claude CLI permission mode grants; `None` (CLI default) is the narrowest.
+fn claude_permission_runtime_mode(mode: Option<ClaudePermissionMode>) -> RuntimeMode {
+    match mode {
+        None => RuntimeMode::ApprovalRequired,
+        Some(ClaudePermissionMode::AcceptEdits) => RuntimeMode::AutoAcceptEdits,
+        Some(ClaudePermissionMode::DontAsk) => RuntimeMode::Auto,
+        Some(ClaudePermissionMode::BypassPermissions) => RuntimeMode::FullAccess,
+    }
+}
+
+/// How the managed policy's `limits.max_runtime_mode` ceiling treats a resolved Claude mode.
+#[derive(Debug, PartialEq, Eq)]
+enum ClaudeModeCeiling {
+    Allowed(Option<ClaudePermissionMode>),
+    /// An explicit request mode above the ceiling.
+    Refused,
+    /// The managed policy cannot be read (fail closed).
+    PolicyUnavailable,
+}
+
+/// Apply the administrator's `limits.max_runtime_mode` ceiling to the resolved mode. A mode from
+/// the daemon-wide env default is dropped to `None` (no flag); an explicit request is refused.
+fn enforce_claude_mode_ceiling(
+    mode: Option<ClaudePermissionMode>,
+    explicit: bool,
+    policy_path: &Path,
+) -> ClaudeModeCeiling {
+    if mode.is_none() {
+        return ClaudeModeCeiling::Allowed(None);
+    }
+    let ceiling = match read_managed_policy_file(policy_path) {
+        Ok(policy) => policy.and_then(|p| p.limits.max_runtime_mode),
+        Err(_) => return ClaudeModeCeiling::PolicyUnavailable,
+    };
+    if !claude_permission_runtime_mode(mode).is_above(ceiling) {
+        ClaudeModeCeiling::Allowed(mode)
+    } else if explicit {
+        ClaudeModeCeiling::Refused
+    } else {
+        ClaudeModeCeiling::Allowed(None)
+    }
+}
+
+fn push_claude_permission_mode(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
+    if let Some(mode) = request.permission_mode {
+        args.push("--permission-mode".to_owned());
+        args.push(mode.as_str().to_owned());
+    }
+}
+
 /// Maximum number of prior conversation turns formatted into a CLI prompt invocation.
 pub const MAX_CLI_HISTORY_TURNS: usize = 16;
 /// Maximum total bytes of formatted conversation history prepended to a CLI prompt invocation.
@@ -347,6 +458,10 @@ pub struct PromptRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    /// Claude `--permission-mode` for native `claude -p` turns (`default`, `acceptEdits`,
+    /// `dontAsk`, `bypassPermissions`).
+    #[serde(default)]
+    pub permission_mode: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
@@ -397,6 +512,8 @@ pub struct ResolvedPromptRequest {
     pub attachments: Vec<Value>,
     pub history: Vec<ChatMessage>,
     pub prompt_id: Option<String>,
+    /// Validated non-default Claude permission mode; `None` adds no CLI flag.
+    pub permission_mode: Option<ClaudePermissionMode>,
 }
 
 /// Result returned by a [`PromptExecutor`] implementation.
@@ -929,6 +1046,8 @@ pub struct RagTracePayload {
     pub engine: String,
     pub status: String,
     pub hits: usize,
+    #[serde(default, skip_serializing_if = "RagStageTimings::is_empty")]
+    pub stage_timings: RagStageTimings,
     pub latency_ms: u64,
     pub injected_bytes: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1064,6 +1183,7 @@ fn sanitize_rag_trace_payload(payload: RagTracePayload) -> RagTracePayload {
         status: bound_redacted_text(&payload.status, MAX_TRACE_TITLE_CHARS),
         hits: payload.hits,
         latency_ms: payload.latency_ms,
+        stage_timings: payload.stage_timings,
         injected_bytes: payload.injected_bytes,
         sources: payload
             .sources
@@ -1096,6 +1216,7 @@ fn build_rag_trace_payload(
         status: record.rag_status.clone(),
         hits: record.rag_hits,
         latency_ms: record.rag_latency_ms,
+        stage_timings: record.stage_timings,
         injected_bytes: record.injected_bytes,
         sources: record.rag_sources.clone(),
         items,
@@ -1265,6 +1386,7 @@ impl PromptTraceStore {
             status: record.rag_status.clone(),
             hits: record.rag_hits,
             latency_ms: record.rag_latency_ms,
+            stage_timings: record.stage_timings,
             injected_bytes: record.injected_bytes,
             sources: record.rag_sources.clone(),
             items: Vec::new(),
@@ -1288,6 +1410,7 @@ impl PromptTraceStore {
             rag_engine: bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS),
             rag_hits: record.rag_hits,
             rag_latency_ms: record.rag_latency_ms,
+            stage_timings: record.stage_timings,
             rag_status: bound_redacted_text(&record.rag_status, MAX_TRACE_TITLE_CHARS),
             rag_sources: record
                 .rag_sources
@@ -1879,6 +2002,38 @@ fn extract_result_text_from_obj(obj: &Map<String, Value>) -> String {
         .unwrap_or_default()
 }
 
+/// Allow-listed trace text for a Claude `rate_limit_event`; `status == "allowed"` (or any
+/// missing/unusable status) is silently absorbed so the raw JSON never reaches `Output`.
+fn rate_limit_event_trace(obj: &Map<String, Value>, elapsed_ms: u64) -> Vec<PromptTraceEvent> {
+    const MAX_RATE_LIMIT_FIELD_CHARS: usize = 40;
+    let clean = |value: Option<&Value>| -> Option<String> {
+        let text: String = value?
+            .as_str()?
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(MAX_RATE_LIMIT_FIELD_CHARS)
+            .collect();
+        (!text.is_empty()).then_some(text)
+    };
+    let Some(info) = obj.get("rate_limit_info").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let Some(status) = clean(info.get("status")).filter(|s| s != "allowed") else {
+        return Vec::new();
+    };
+    let detail = match clean(info.get("rateLimitType").or_else(|| info.get("rate_limit_type"))) {
+        Some(kind) => format!("{kind} limit status: {status}"),
+        None => format!("Rate limit status: {status}"),
+    };
+    vec![PromptTraceEvent::new(
+        "status",
+        "Rate limit",
+        &detail,
+        "running",
+        elapsed_ms,
+    )]
+}
+
 fn parse_stream_json_object(obj: &Map<String, Value>, depth: u8) -> Vec<PromptTraceEvent> {
     let elapsed_ms = obj
         .get("duration_ms")
@@ -1905,6 +2060,9 @@ fn parse_stream_json_object(obj: &Map<String, Value>, depth: u8) -> Vec<PromptTr
                     elapsed_ms,
                 )];
             }
+            // Claude CLI quota telemetry: never raw output. Only a non-"allowed" status is
+            // surfaced, as one concise status line.
+            "rate_limit_event" => return rate_limit_event_trace(obj, elapsed_ms),
             "assistant" => {
                 let blocks = obj
                     .get("message")
@@ -2815,6 +2973,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
             if let Some(effort) = effort {
                 effort.append_cli_args("claude", &mut args);
             }
+            push_claude_permission_mode(request, &mut args);
             Ok(("claude", args))
         }
         "codex" => {
@@ -2886,6 +3045,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             if let Some(effort) = effort {
                 effort.append_cli_args("claude", &mut args);
             }
+            push_claude_permission_mode(request, &mut args);
             Ok(("claude", args, stdin_prompt))
         }
         "codex" => {
@@ -3496,6 +3656,7 @@ fn effective_cli_prompt_timeout(default: Duration) -> Duration {
 #[derive(Debug, Clone)]
 pub struct StdCliPromptRunner {
     timeout: Duration,
+    agy_timeout: Duration,
     max_output_bytes: usize,
     path_override: Option<OsString>,
     workspace_dir_override: Option<PathBuf>,
@@ -3515,6 +3676,7 @@ impl StdCliPromptRunner {
     pub fn new() -> Self {
         Self {
             timeout: effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT),
+            agy_timeout: effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
@@ -3535,6 +3697,7 @@ impl StdCliPromptRunner {
     pub fn for_scheduled() -> Self {
         Self {
             timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
+            agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
@@ -3553,6 +3716,7 @@ impl StdCliPromptRunner {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(MIN_CLI_RUNNER_TIMEOUT);
+        self.agy_timeout = self.timeout;
         self
     }
 
@@ -3577,31 +3741,38 @@ impl StdCliPromptRunner {
     }
 }
 
-fn read_bounded_pipe_with_activity<R: Read>(
-    mut reader: R,
-    limit: usize,
+// A capture limit must never close a live pipe. Even discarded bytes count as
+// activity, and a writer can panic on BrokenPipe if we return before EOF.
+fn drain_cli_pipe(
+    mut reader: impl Read,
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> Vec<u8> {
-    let mut out = Vec::new();
+    mut consume: impl FnMut(&[u8]),
+) {
     let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
-    let hard_cap = limit.saturating_add(1);
     loop {
-        let remaining = hard_cap.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
-        let to_read = remaining.min(chunk.len());
-        match reader.read(&mut chunk[..to_read]) {
+        match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
-                out.extend_from_slice(&chunk[..n]);
+                consume(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
+}
+
+fn read_bounded_pipe_with_activity(
+    reader: impl Read,
+    limit: usize,
+    started: Instant,
+    last_activity_ms: &std::sync::atomic::AtomicU64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(limit.min(MAX_CLI_STDERR_BYTES));
+    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        out.extend_from_slice(&bytes[..bytes.len().min(limit - out.len())]);
+    });
     out
 }
 
@@ -3634,70 +3805,93 @@ fn emit_stream_line_to_trace(
 
 type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
 
-/// Reads stdout up to `limit + 1` bytes, handing each complete line to `on_line` when set
-/// and updating `last_activity_ms` on every non-empty read chunk so the idle watchdog resets
-/// whenever the provider CLI is actively producing output.
-fn read_and_stream_stdout<R: Read>(
-    mut reader: R,
+// Keep the normal parser and overflow sentinel for short streams and plain
+// output. For verbose NDJSON, retain one complete reply frame independently
+// of the trace budget. Never parse the suffix of an oversized line.
+fn read_and_stream_stdout(
+    reader: impl Read,
     limit: usize,
+    stream_json: bool,
     mut on_line: Option<&mut LineSink<'_>>,
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
 ) -> Vec<u8> {
-    if on_line.is_none() {
-        return read_bounded_pipe_with_activity(reader, limit, started, last_activity_ms);
+    let hard_cap = limit.saturating_add(1);
+    if !stream_json {
+        return read_bounded_pipe_with_activity(reader, hard_cap, started, last_activity_ms);
     }
 
     let mut out = Vec::new();
-    let mut line_buf = Vec::new();
-    let mut line_overflowed = false;
-    let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
-    let hard_cap = limit.saturating_add(1);
-
-    loop {
-        let remaining = hard_cap.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
+    let mut line = Vec::new();
+    let mut overflowed = false;
+    let mut reply = Vec::new();
+    let mut trace_remaining = limit;
+    let mut finish_line = |line: &[u8], overflowed: bool| {
+        if overflowed {
+            reply.clear();
+            return;
         }
-        let to_read = remaining.min(chunk.len());
-        match reader.read(&mut chunk[..to_read]) {
-            Ok(0) => break,
-            Ok(n) => {
-                last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
-                let slice = &chunk[..n];
-                out.extend_from_slice(slice);
-                for &b in slice {
-                    if b == b'\n' {
-                        if !line_overflowed
-                            && !line_buf.is_empty()
-                            && let Some(f) = on_line.as_mut()
-                        {
-                            f(&line_buf);
-                        }
-                        line_buf.clear();
-                        line_overflowed = false;
-                    } else if !line_overflowed {
-                        if line_buf.len() < MAX_STREAM_LINE_BYTES {
-                            line_buf.push(b);
-                        } else {
-                            line_overflowed = true;
-                            line_buf.clear();
-                        }
-                    }
-                }
+        if line.is_empty() {
+            return;
+        }
+        // Bound the total queued trace data even when the child writes indefinitely.
+        if line.len() <= MAX_STREAM_LINE_BYTES
+            && line.len() <= trace_remaining
+            && let Some(send) = on_line.as_mut()
+        {
+            send(line);
+        }
+        trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
+        if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
+            let kind = obj
+                .get("type")
+                .or_else(|| obj.get("event"))
+                .and_then(Value::as_str);
+            if matches!(
+                kind,
+                Some(
+                    "result"
+                        | "done"
+                        | "complete"
+                        | "completed"
+                        | "error"
+                        | "turn.failed"
+                        | "assistant"
+                )
+            ) || (kind == Some("item.completed")
+                && obj
+                    .get("item")
+                    .and_then(|item| item.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("agent_message"))
+            {
+                reply.clear();
+                reply.extend_from_slice(line);
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
         }
+    };
+    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let content = part.strip_suffix(b"\n").unwrap_or(part);
+            if content.len() > limit - line.len() {
+                overflowed = true;
+            } else if !overflowed {
+                line.extend_from_slice(content);
+            }
+            if part.ends_with(b"\n") {
+                finish_line(&line, overflowed);
+                line.clear();
+                overflowed = false;
+            }
+        }
+    });
+    finish_line(&line, overflowed);
+    if out.len() > limit && !reply.is_empty() {
+        reply
+    } else {
+        out
     }
-
-    if !line_overflowed
-        && !line_buf.is_empty()
-        && let Some(f) = on_line.as_mut()
-    {
-        f(&line_buf);
-    }
-    out
 }
 
 enum StdoutMsg {
@@ -3959,7 +4153,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 .and_then(|_| find_agy_executable(path_var.as_deref(), self.path_override.is_none()));
             if let (Some(exe), Some(home_dir)) = (agy_exe, agy_home) {
                 let (agy_args, agy_model) =
-                    build_agy_command_args_for_mode(request, self.timeout, stream_json)?;
+                    build_agy_command_args_for_mode(request, self.agy_timeout, stream_json)?;
                 program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
@@ -4145,7 +4339,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             };
             let on_line: Option<&mut LineSink<'_>> =
                 if streaming { Some(&mut send_line) } else { None };
-            let bytes = read_and_stream_stdout(stdout, max_out, on_line, started, &out_activity);
+            let bytes = read_and_stream_stdout(stdout, max_out, stream_json, on_line, started, &out_activity);
             let _ = out_tx.send(StdoutMsg::Done(bytes));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
@@ -4163,8 +4357,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 emit_stream_line_to_trace(line, pid, store, started, &saw_terminal);
             }
         };
-        let idle_timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
-        let hard_deadline = started + cli_activity_hard_ceiling(self.timeout);
+        let idle_timeout = if is_agy_json { self.agy_timeout } else { self.timeout };
+        let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
+        let hard_deadline = started + cli_activity_hard_ceiling(idle_timeout);
         let timeout_err = |code: &'static str| {
             push_trace(PromptTraceEvent::new(
                 "error",
@@ -4639,7 +4834,50 @@ impl HarnessPromptExecutor {
         self.loopback_candidates(provider, model)
     }
 
-    fn execute_via_loopback(
+    /// Apply Auto policy before pinning a single healthy text endpoint.
+    pub(crate) fn preferred_text_delegate(
+        &self,
+        policy: &AutoRoutePolicy,
+        eligible: impl Fn(&str) -> bool,
+    ) -> Option<(&'static str, Self, String)> {
+        self.ordered_loopback_candidates("auto", None, Some(policy))
+            .into_iter()
+            .filter(|ep| eligible(&ep.provider))
+            .find_map(|ep| {
+                let provider = match ep.provider.as_str() {
+                    "qwen4" if self.local_concurrency.is_available_with_limit(
+                        &ep.base_url, policy.max_concurrent_local_requests,
+                    ) => "qwen4",
+                    "colab" if self.local_concurrency.is_colab_available() => "colab",
+                    _ => return None,
+                };
+                let (executor, model) = self.pin_delegate_endpoint(ep)?;
+                Some((provider, executor, model))
+            })
+    }
+
+    pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
+        self.loopback_endpoints.iter()
+            .filter(|ep| ep.provider == provider)
+            .find_map(|ep| self.pin_delegate_endpoint(ep))
+    }
+
+    fn pin_delegate_endpoint(&self, endpoint: &LoopbackPromptEndpoint) -> Option<(Self, String)> {
+        self.loopback_runner.as_ref()?;
+        if endpoint.provider == COLAB_PROVIDER
+            && self.colab_checker.as_ref().is_some_and(|checker| !checker.is_colab_available())
+        {
+            return None;
+        }
+        if !is_strict_ipv4_loopback_http_url(&endpoint.base_url)
+            || !self.health_probe.as_ref()?.is_healthy(&endpoint.base_url)
+        {
+            return None;
+        }
+        Some((self.clone().with_loopback_endpoints(vec![endpoint.clone()]), endpoint.model.clone()))
+    }
+
+    pub(crate) fn execute_via_loopback(
         &self,
         request: &ResolvedPromptRequest,
     ) -> Result<PromptExecutionOutput, PromptError> {
@@ -5190,7 +5428,8 @@ struct CachedWebUiIndex {
     mtime: SystemTime,
     len: u64,
     raw_bytes: Arc<[u8]>,
-    gzip_bytes: Option<Arc<[u8]>>,
+    gzip: OnceLock<Option<(Vec<u8>, String)>>,
+    zstd: OnceLock<Option<(Vec<u8>, String)>>,
     etag: String,
 }
 
@@ -5272,6 +5511,9 @@ pub struct WebHostConfig {
     pub(crate) task_routing_toggles: Option<ToggleStore>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
+    /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
+    /// modes; injectable for tests.
+    managed_policy_path: PathBuf,
 }
 
 const PROMPT_RUNNING: u8 = 0;
@@ -5506,7 +5748,15 @@ impl WebHostConfig {
             task_routing_toggles: None,
             local_llm: Arc::default(),
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
+            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
         }
+    }
+
+    /// Read the managed policy ceiling from `path` instead of the platform default.
+    #[must_use]
+    pub fn with_managed_policy_path(mut self, path: PathBuf) -> Self {
+        self.managed_policy_path = path;
+        self
     }
 
     #[cfg(test)]
@@ -6106,6 +6356,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let is_auto = req.provider == "auto";
         if calibration
@@ -6180,6 +6431,7 @@ impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink 
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         match self.executor.execute(&req) {
             Ok(_out) => Ok(crate::feature_requests::DispatchReceipt {
@@ -6740,51 +6992,90 @@ pub(crate) fn configured_task_route_with_rule(
     select_task_route(snap, &rule, Some(policy), now).map(|route| Some((route, rule)))
 }
 
-fn parse_qvalue(raw: &str) -> f64 {
-    let Ok(v) = raw.parse::<f64>() else {
-        return 0.0;
-    };
-    if !v.is_finite() || v <= 0.0 || v > 1.0 {
-        return 0.0;
-    }
-    v
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coding {
+    Gzip,
+    Zstd,
 }
 
-/// Parse `Accept-Encoding` per RFC 9110 and return `true` when `gzip` is accepted
-/// (case-insensitive exact token match, respecting `gzip;q=0` exclusion).
-fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
-    let Some(header) = accept_encoding else {
-        return false;
-    };
-    let mut accepted = false;
-    for item in header.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
+impl Coding {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
         }
-        let mut parts = trimmed.split(';');
-        let coding = parts.next().unwrap_or_default().trim();
-        if !coding.eq_ignore_ascii_case("gzip") {
-            continue;
-        }
-        for param in parts {
-            let param = param.trim();
-            if param.is_empty() {
-                continue;
-            }
-            if let Some((key, val)) = param.split_once('=')
-                && key.trim().eq_ignore_ascii_case("q")
-                && parse_qvalue(val.trim()) <= 0.0
-            {
-                return false;
-            }
-        }
-        accepted = true;
     }
-    accepted
+
+    pub(crate) fn compress(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Gzip => gzip_compress(bytes),
+            Self::Zstd => zstd_compress(bytes),
+        }
+    }
 }
 
-fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
+// RFC 9110 section 12.4.2: integer thousandths, no exponent or extra digits.
+fn parse_qvalue(param: &str) -> u16 {
+    let Some((key, value)) = param.trim().split_once('=') else {
+        return 0;
+    };
+    if !key.trim().eq_ignore_ascii_case("q") {
+        return 0;
+    }
+    let value = value.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match whole {
+        "1" if fraction.bytes().all(|b| b == b'0') => 1000,
+        "0" => fraction
+            .bytes()
+            .zip([100, 10, 1])
+            .map(|(b, weight)| u16::from(b - b'0') * weight)
+            .sum(),
+        _ => 0,
+    }
+}
+
+pub(crate) fn negotiate(header: Option<&str>, len: usize) -> Option<Coding> {
+    if len < MIN_COMPRESS_BYTES {
+        return None;
+    }
+    let (mut gzip, mut zstd, mut identity, mut wildcard) = (None, None, None, None);
+    for item in header?.split(',') {
+        let mut parts = item.splitn(2, ';');
+        let slot = match parts.next()?.trim() {
+            "*" => &mut wildcard,
+            name if name.eq_ignore_ascii_case("gzip") => &mut gzip,
+            name if name.eq_ignore_ascii_case("zstd") => &mut zstd,
+            name if name.eq_ignore_ascii_case("identity") => &mut identity,
+            _ => continue,
+        };
+        let q = parts.next().map_or(1000, parse_qvalue);
+        // Preserve explicit exclusions even across repeated header fields.
+        *slot = Some(slot.unwrap_or(q).min(q));
+    }
+    let gzip = gzip.or(wildcard).unwrap_or(0);
+    let zstd = zstd.or(wildcard).unwrap_or(0);
+    if gzip.max(zstd) == 0 || identity.unwrap_or(0) > gzip.max(zstd) {
+        None
+    } else if zstd >= gzip {
+        Some(Coding::Zstd)
+    } else {
+        Some(Coding::Gzip)
+    }
+}
+
+/// Exposed for the hot_paths benchmark.
+#[doc(hidden)]
+pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::bulk::compress(input, 3)
+}
+
+/// Exposed for the hot_paths benchmark.
+#[doc(hidden)]
+pub fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(input)?;
     encoder.finish()
@@ -6892,11 +7183,6 @@ fn load_or_cache_web_ui_index(
     }
 
     let tag = etag(&raw);
-    let gzip_bytes = if raw.len() >= MIN_WEB_UI_GZIP_BYTES {
-        gzip_compress(&raw).ok().map(Arc::<[u8]>::from)
-    } else {
-        None
-    };
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
     let cache_mtime = file_meta.modified().ok().or(disk_mtime);
     let entry = Arc::new(CachedWebUiIndex {
@@ -6904,7 +7190,8 @@ fn load_or_cache_web_ui_index(
         mtime: cache_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
         len: actual_len,
         raw_bytes,
-        gzip_bytes,
+        gzip: OnceLock::new(),
+        zstd: OnceLock::new(),
         etag: tag,
     });
     let mut guard = cfg
@@ -6967,6 +7254,7 @@ fn serve_web_ui_index_response(
     token: Option<&BearerToken>,
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
+    secure_cookie: bool,
 ) -> Response {
     let path = match resolve_web_ui_index_path(cfg) {
         Ok(p) => p,
@@ -6981,57 +7269,56 @@ fn serve_web_ui_index_response(
     } else {
         WEB_UI_INDEX_CACHE_CONTROL
     };
-    if if_none_match.is_some_and(|h| none_match(h, &cached.etag)) {
+    let variant = negotiate(accept_encoding, cached.raw_bytes.len()).and_then(|coding| {
+        let slot = match coding {
+            Coding::Gzip => &cached.gzip,
+            Coding::Zstd => &cached.zstd,
+        };
+        slot.get_or_init(|| {
+            let bytes = coding.compress(&cached.raw_bytes).ok()?;
+            let tag = etag(&bytes);
+            Some((bytes, tag))
+        })
+        .as_ref()
+        .map(|(bytes, tag)| (bytes.as_slice(), tag, Some(coding)))
+    });
+    let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
+    let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {
+        let secure = if secure_cookie { "; Secure" } else { "" };
+        ("Set-Cookie", format!(
+            "{}={}; HttpOnly; SameSite=Strict; Path=/{secure}",
+            tok.environment.session_cookie(), tok.raw_token()
+        ))
+    });
+    if if_none_match.is_some_and(|h| none_match(h, tag)) {
         let mut headers = vec![
             ("Cache-Control", cache_control.into()),
             ("X-Content-Type-Options", "nosniff".into()),
             ("Connection", "close".into()),
             ("Vary", "Accept-Encoding".into()),
-            ("ETag", cached.etag.clone()),
+            ("ETag", tag.clone()),
         ];
-        if let Some(tok) = token {
-            headers.push((
-                "Set-Cookie",
-                format!(
-                    "fw_session={}; HttpOnly; SameSite=Strict; Path=/",
-                    tok.raw_token()
-                ),
-            ));
-        }
+        headers.extend(session_cookie);
         return Response {
             status: 304,
             headers,
             body: Vec::new(),
         };
     }
-    let (body, compressed) = if accepts_gzip(accept_encoding)
-        && let Some(gz) = cached.gzip_bytes.as_ref()
-    {
-        (gz.to_vec(), true)
-    } else {
-        (cached.raw_bytes.to_vec(), false)
-    };
+    let body = bytes.to_vec();
     let mut headers = vec![
         ("Cache-Control", cache_control.into()),
         ("X-Content-Type-Options", "nosniff".into()),
         ("Connection", "close".into()),
         ("Content-Type", WEB_UI_CONTENT_TYPE_HTML.into()),
         ("Vary", "Accept-Encoding".into()),
-        ("ETag", cached.etag.clone()),
+        ("ETag", tag.clone()),
         ("Content-Length", body.len().to_string()),
     ];
-    if compressed {
-        headers.push(("Content-Encoding", "gzip".into()));
+    if let Some(coding) = coding {
+        headers.push(("Content-Encoding", coding.name().into()));
     }
-    if let Some(tok) = token {
-        headers.push((
-            "Set-Cookie",
-            format!(
-                "fw_session={}; HttpOnly; SameSite=Strict; Path=/",
-                tok.raw_token()
-            ),
-        ));
-    }
+    headers.extend(session_cookie);
     Response {
         status: 200,
         headers,
@@ -7046,18 +7333,17 @@ fn serve_web_ui_index_response(
 /// `ETag`, and `Cache-Control: no-cache`, enforcing strict regular-file, no-reparse,
 /// zero-traversal, and bounded-size checks. Returns `404` when unconfigured.
 pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
-    respond_web_ui_index_with_token(query, config, None, None, None)
+    respond_web_ui_index_with_token(query, config, None, None, None, false)
 }
 
 /// Handle `GET /` (or `HEAD /`) with optional daemon [`BearerToken`], `Accept-Encoding`,
 /// and `If-None-Match` conditional revalidation.
 ///
-/// Uses an mtime+size-keyed in-memory cache of raw + pre-compressed gzip bytes and SHA-256 `ETag`.
+/// Uses an mtime+size-keyed in-memory cache of raw bytes and lazily encoded variants with individual ETags.
 /// Returns `304 Not Modified` with an empty body when `if_none_match` matches the current `ETag`.
-/// When `token` is configured, attaches `Set-Cookie: fw_session=<token>; HttpOnly; SameSite=Strict; Path=/`
-/// and `Cache-Control: no-store` so same-origin browser requests authenticate cleanly without caching
-/// the credentialed response. When `accept_encoding` allows `gzip` and the payload is at least
-/// [`MIN_WEB_UI_GZIP_BYTES`] bytes, returns pre-compressed gzip bytes with `Content-Encoding: gzip`,
+/// When `token` is configured, sets the environment-specific HttpOnly session cookie
+/// and `Cache-Control: private, no-cache` so same-origin browser requests authenticate cleanly and
+/// revalidate via `ETag` / `304 Not Modified` without shared proxy caching. Eligible responses include
 /// `Vary: Accept-Encoding`, and updated `Content-Length`.
 pub(crate) fn respond_web_ui_index_with_token(
     query: Option<&str>,
@@ -7065,6 +7351,7 @@ pub(crate) fn respond_web_ui_index_with_token(
     token: Option<&BearerToken>,
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
+    secure_cookie: bool,
 ) -> Response {
     if query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
@@ -7072,17 +7359,18 @@ pub(crate) fn respond_web_ui_index_with_token(
     let Some(cfg) = config else {
         return error(404, "not_found");
     };
-    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match)
+    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match, secure_cookie)
 }
 
 /// Handle SPA client-side fallback routes (e.g. `GET /settings`, `GET /threads/abc`)
 /// when `ui_dir` is configured, serving `index.html` with `Cache-Control: no-cache`
-/// (or `no-store` when setting the session cookie).
+/// (or `private, no-cache` when setting the session cookie).
 pub(crate) fn respond_web_ui_spa_fallback_with_token(
     config: Option<&WebHostConfig>,
     token: Option<&BearerToken>,
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
+    secure_cookie: bool,
 ) -> Response {
     let Some(cfg) = config else {
         return error(404, "not_found");
@@ -7090,7 +7378,7 @@ pub(crate) fn respond_web_ui_spa_fallback_with_token(
     if cfg.ui_dir.is_none() {
         return error(404, "not_found");
     }
-    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match)
+    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match, secure_cookie)
 }
 
 /// Returns `true` when `path` is eligible for SPA `index.html` fallback while `ui_dir`
@@ -7125,7 +7413,7 @@ pub(crate) fn is_spa_fallback_path(path: &str) -> bool {
 }
 
 /// Map an asset filename extension to an allowlisted MIME type and whether gzip
-/// compression is beneficial for payloads at or above [`MIN_WEB_UI_GZIP_BYTES`].
+/// compression is beneficial for payloads at or above [`MIN_COMPRESS_BYTES`].
 fn web_ui_asset_mime_type(path: &Path) -> Option<(&'static str, bool)> {
     let ext = path.extension()?.to_str()?;
     match ext.to_ascii_lowercase().as_str() {
@@ -7267,7 +7555,15 @@ pub(crate) fn respond_web_ui_asset_conditional(
     {
         return error(400, "web_ui_asset_mime_mismatch");
     }
-    let tag = etag(&raw);
+    let (body, coding) = if compressible
+        && let Some(coding) = negotiate(accept_encoding, raw.len())
+        && let Ok(bytes) = coding.compress(&raw)
+    {
+        (bytes, Some(coding))
+    } else {
+        (raw, None)
+    };
+    let tag = etag(&body);
     let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
     let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
     if crate::http_guards::not_modified(&tag, modified, if_none_match, if_modified_since, chrono::Utc::now()) {
@@ -7289,15 +7585,6 @@ pub(crate) fn respond_web_ui_asset_conditional(
             body: Vec::new(),
         };
     }
-    let (body, compressed) = if compressible
-        && raw.len() >= MIN_WEB_UI_GZIP_BYTES
-        && accepts_gzip(accept_encoding)
-        && let Ok(gz) = gzip_compress(&raw)
-    {
-        (gz, true)
-    } else {
-        (raw, false)
-    };
     let mut headers = vec![
         ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
         ("X-Content-Type-Options", "nosniff".into()),
@@ -7312,8 +7599,8 @@ pub(crate) fn respond_web_ui_asset_conditional(
     if compressible {
         headers.push(("Vary", "Accept-Encoding".into()));
     }
-    if compressed {
-        headers.push(("Content-Encoding", "gzip".into()));
+    if let Some(coding) = coding {
+        headers.push(("Content-Encoding", coding.name().into()));
     }
     Response {
         status: 200,
@@ -8654,6 +8941,16 @@ fn respond_api_prompt_inner(
     }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
+    // Validate the explicit request mode before any branch so ad-hoc and backlog sends cannot
+    // smuggle an invalid value. Ad-hoc runs have no permission-mode plumbing, so a non-default
+    // mode there is refused instead of silently ignored.
+    match resolve_claude_permission_mode(req.permission_mode.as_deref(), None) {
+        Err(()) => return error(400, INVALID_PERMISSION_MODE_ERROR),
+        Ok(Some(_)) if wants_adhoc => {
+            return error(400, "permission_mode_unsupported_for_ad_hoc");
+        }
+        Ok(_) => {}
+    }
     if wants_adhoc && wants_backlog {
         return error(400, "invalid_request");
     }
@@ -8930,6 +9227,25 @@ fn respond_api_prompt_inner(
         None => None,
     };
 
+    let permission_mode = match resolve_claude_permission_mode(
+        req.permission_mode.as_deref(),
+        std::env::var(CLAUDE_PERMISSION_MODE_ENV).ok().as_deref(),
+    ) {
+        Ok(mode) => mode,
+        Err(()) => return error(400, INVALID_PERMISSION_MODE_ERROR),
+    };
+    let explicit_permission_mode = req
+        .permission_mode
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty());
+    let default_policy_path;
+    let policy_path = match config {
+        Some(cfg) => cfg.managed_policy_path.as_path(),
+        None => {
+            default_policy_path = managed_policy_path(PolicyPlatform::current());
+            default_policy_path.as_path()
+        }
+    };
     let raw_provider = req
         .provider
         .as_deref()
@@ -9148,6 +9464,20 @@ fn respond_api_prompt_inner(
         return error(400, "forbidden_model");
     }
 
+    // Permission modes are Claude-only: apply the managed-policy ceiling only once the provider is
+    // resolved to Claude, and drop the mode for every other provider so they never see a 403.
+    let permission_mode = if provider == "claude" {
+        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, policy_path) {
+            ClaudeModeCeiling::Allowed(mode) => mode,
+            ClaudeModeCeiling::Refused => return error(403, "runtime_mode_ceiling"),
+            ClaudeModeCeiling::PolicyUnavailable => {
+                return error(503, "managed_policy_unavailable");
+            }
+        }
+    } else {
+        None
+    };
+
     let Some(executor) = executor_opt else {
         return error(503, "prompt_executor_unavailable");
     };
@@ -9270,6 +9600,7 @@ fn respond_api_prompt_inner(
         attachments: processed_attachments,
         history: history_messages,
         prompt_id: prompt_id.clone(),
+        permission_mode,
     };
 
     let user_message = match recording {
@@ -10510,7 +10841,7 @@ pub(crate) fn respond_hooks_toggle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::http::{BearerToken, LoopbackServer, route_with_web_host};
     use chrono::TimeZone;
@@ -10913,7 +11244,7 @@ mod tests {
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
 
         // GET / stays accessible without a bearer token so browsers can load the UI shell,
-        // and sets the HttpOnly SameSite=Strict session cookie + Cache-Control: no-store
+        // and sets the HttpOnly SameSite=Strict session cookie + Cache-Control: private, no-cache
         // when a daemon BearerToken is configured.
         let resp = route_with_web_host(&http_get("/", ""), &snap, &cfg, Some(&token), fixed_now());
         assert_eq!(resp.status, 200);
@@ -10921,7 +11252,10 @@ mod tests {
             resp.header("Content-Type"),
             Some("text/html; charset=utf-8")
         );
-        assert_eq!(resp.header("Cache-Control"), Some("no-store"));
+        assert_eq!(
+            resp.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
         assert_eq!(
             resp.header("Set-Cookie"),
             Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
@@ -10967,12 +11301,40 @@ mod tests {
     }
 
     #[test]
+    fn negotiated_coding_respects_weights_and_exclusions() {
+        use Coding::{Gzip, Zstd};
+        for (header, expected) in [
+            ("", None),
+            ("gzip", Some(Gzip)),
+            ("gzip, ZSTD", Some(Zstd)),
+            ("zstd;q=0, gzip", Some(Gzip)),
+            ("zstd;q=0.999, gzip;Q=1.000", Some(Gzip)),
+            ("gzip;q=0.1, zstd;q=0.100", Some(Zstd)),
+            ("identity, zstd;q=0.9", None),
+            ("*;q=0", None),
+            ("*;q=0, zstd;q=0.001", Some(Zstd)),
+            ("zstd;q=0, *", Some(Gzip)),
+            ("*, gzip;q=0, zstd;q=0", None),
+            ("zstd, zstd;q=0, gzip", Some(Gzip)),
+            ("zstd;q=1.001, gzip;q=0.0001", None),
+            ("zstd;q=NaN, gzip;q=1e0", None),
+            ("zstd;q=1;q=0", None),
+        ] {
+            assert_eq!(
+                negotiate(Some(header), MIN_COMPRESS_BYTES),
+                expected,
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
     fn get_root_compresses_large_index_html_when_accept_encoding_includes_gzip() {
         let dir = temp_dir("index-gzip-ok");
         let index_path = dir.join("index.html");
         let section = "<section class=\"panel\"><h2>Fleet Watch Status</h2><p>Provider pacing and quota telemetry.</p></section>\n";
         let html = format!("<!doctype html><html><body>{}</body></html>", section.repeat(32));
-        assert!(html.len() >= MIN_WEB_UI_GZIP_BYTES);
+        assert!(html.len() >= MIN_COMPRESS_BYTES);
         fs::write(&index_path, &html).unwrap();
 
         let (status, providers) = (json!({}), json!({}));
@@ -11045,7 +11407,7 @@ mod tests {
         let html = "<!doctype html><html><body>".to_owned()
             + &"<span>Fleet Watch</span>".repeat(80)
             + "</body></html>";
-        assert!(html.len() >= MIN_WEB_UI_GZIP_BYTES);
+        assert!(html.len() >= MIN_COMPRESS_BYTES);
         fs::write(&index_path, &html).unwrap();
 
         let (status, providers) = (json!({}), json!({}));
@@ -11089,7 +11451,7 @@ mod tests {
         }
 
         // Below 1024 bytes threshold: uncompressed even when client accepts gzip.
-        let small_html = "a".repeat(MIN_WEB_UI_GZIP_BYTES - 1);
+        let small_html = "a".repeat(MIN_COMPRESS_BYTES - 1);
         fs::write(&index_path, &small_html).unwrap();
         let resp_small = route_with_web_host(
             &http_get("/", "Accept-Encoding: gzip, deflate, br\r\n"),
@@ -11104,7 +11466,7 @@ mod tests {
         assert_eq!(resp_small.body, small_html.as_bytes());
 
         // Exactly 1024 bytes threshold: compressed when client accepts gzip.
-        let exact_html = "a".repeat(MIN_WEB_UI_GZIP_BYTES);
+        let exact_html = "a".repeat(MIN_COMPRESS_BYTES);
         fs::write(&index_path, &exact_html).unwrap();
         let resp_exact = route_with_web_host(
             &http_get("/", "Accept-Encoding: gzip\r\n"),
@@ -11133,7 +11495,7 @@ mod tests {
             "<!doctype html><html><body>{}</body></html>",
             section.repeat(32)
         );
-        assert!(html.len() >= MIN_WEB_UI_GZIP_BYTES);
+        assert!(html.len() >= MIN_COMPRESS_BYTES);
         fs::write(&index_path, &html).unwrap();
 
         let (status, providers) = (json!({}), json!({}));
@@ -11142,7 +11504,7 @@ mod tests {
             providers: &providers,
         };
         let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
-        let expected_etag = crate::http::etag(html.as_bytes());
+        let expected_etag = etag(&gzip_compress(html.as_bytes()).unwrap());
 
         // First request populates cache (0 hits, 1 miss).
         let resp1 = route_with_web_host(
@@ -11176,7 +11538,7 @@ mod tests {
         let resp3 = route_with_web_host(&http_get("/", ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp3.status, 200);
         assert_eq!(resp3.header("Content-Encoding"), None);
-        assert_eq!(resp3.header("ETag"), Some(expected_etag.as_str()));
+        assert_eq!(resp3.header("ETag"), Some(etag(html.as_bytes()).as_str()));
         assert_eq!(resp3.body, html.as_bytes());
         assert_eq!(cfg.index_cache_stats(), (2, 1));
 
@@ -11231,7 +11593,35 @@ mod tests {
             assert_eq!(resp.header("Content-Encoding"), None);
         }
 
-        // With a configured BearerToken, 304 preserves Cache-Control: no-store and refreshes Set-Cookie.
+        let request = |encoding: &str, validator: &str| {
+            let headers = format!("Accept-Encoding: {encoding}\r\nIf-None-Match: {validator}\r\n");
+            route_with_web_host(&http_get("/", &headers), &snap, &cfg, None, fixed_now())
+        };
+        let z = request("gzip, zstd", &tag);
+        assert_eq!(z.status, 200);
+        assert_eq!(z.header("Content-Encoding"), Some("zstd"));
+        assert_eq!(
+            z.header("Content-Length").unwrap(),
+            z.body.len().to_string()
+        );
+        assert_eq!(
+            zstd::bulk::decompress(&z.body, html.len()).unwrap(),
+            html.as_bytes()
+        );
+        let ztag = z.header("ETag").unwrap();
+        assert_eq!(ztag, etag(&z.body));
+        let hit = request("zstd", ztag);
+        assert_eq!(hit.status, 304);
+        assert!(hit.body.is_empty());
+        assert_eq!(hit.header("Vary"), Some("Accept-Encoding"));
+        assert_eq!(hit.header("ETag"), Some(ztag));
+        assert_eq!(request("gzip", ztag).status, 200);
+        let plain = request("identity", ztag);
+        assert_eq!(plain.status, 200);
+        let tag = plain.header("ETag").unwrap().to_owned();
+        assert_eq!(tag, etag(html.as_bytes()));
+
+        // With a configured BearerToken, 304 preserves Cache-Control: private, no-cache and refreshes Set-Cookie.
         let authed_304 = route_with_web_host(
             &http_get("/", &format!("If-None-Match: {tag}\r\n")),
             &snap,
@@ -11241,9 +11631,44 @@ mod tests {
         );
         assert_eq!(authed_304.status, 304);
         assert!(authed_304.body.is_empty());
-        assert_eq!(authed_304.header("Cache-Control"), Some("no-store"));
+        assert_eq!(
+            authed_304.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
         assert_eq!(
             authed_304.header("Set-Cookie"),
+            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
+        );
+
+        // HEAD / with configured BearerToken returns 200 empty body + Set-Cookie + ETag + private, no-cache,
+        // and HEAD / with matching If-None-Match returns 304 empty body + Set-Cookie.
+        let head_req = b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let head_200 = route_with_web_host(head_req, &snap, &cfg, Some(&token), fixed_now());
+        assert_eq!(head_200.status, 200);
+        assert!(head_200.body.is_empty());
+        assert_eq!(
+            head_200.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
+        assert_eq!(head_200.header("ETag"), Some(tag.as_str()));
+        assert_eq!(
+            head_200.header("Set-Cookie"),
+            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
+        );
+
+        let head_304_req = format!(
+            "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {tag}\r\n\r\n"
+        );
+        let head_304 =
+            route_with_web_host(head_304_req.as_bytes(), &snap, &cfg, Some(&token), fixed_now());
+        assert_eq!(head_304.status, 304);
+        assert!(head_304.body.is_empty());
+        assert_eq!(
+            head_304.header("Cache-Control"),
+            Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
+        );
+        assert_eq!(
+            head_304.header("Set-Cookie"),
             Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
         );
 
@@ -11316,7 +11741,7 @@ mod tests {
         assert_eq!(resp_v2.header("Content-Encoding"), Some("gzip"));
         let etag_v2 = resp_v2.header("ETag").expect("v2 ETag").to_owned();
         assert_ne!(etag_v2, etag_v1);
-        assert_eq!(etag_v2, crate::http::etag(html_v2.as_bytes()));
+        assert_eq!(etag_v2, etag(&resp_v2.body));
         assert_eq!(cfg.index_cache_stats(), (0, 2));
 
         let mut decoder = flate2::read::GzDecoder::new(resp_v2.body.as_slice());
@@ -11326,7 +11751,10 @@ mod tests {
 
         // Subsequent request with the new v2 ETag hits cache and returns 304.
         let resp_v2_304 = route_with_web_host(
-            &http_get("/", &format!("If-None-Match: {etag_v2}\r\n")),
+            &http_get(
+                "/",
+                &format!("Accept-Encoding: gzip\r\nIf-None-Match: {etag_v2}\r\n"),
+            ),
             &snap,
             &cfg,
             None,
@@ -11549,6 +11977,327 @@ mod tests {
         );
     }
 
+    const RATE_LIMIT_ALLOWED_LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1790000000,"rateLimitType":"five_hour","overageStatus":"rejected"},"uuid":"u-1","session_id":"s-1"}"#;
+    const RATE_LIMIT_WARNING_LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1790000000,"rateLimitType":"seven_day"},"session_id":"s-1"}"#;
+
+    #[test]
+    fn rate_limit_event_never_leaks_into_delta_output_or_final_reply() {
+        // Allowed telemetry is silently absorbed: no event at all.
+        assert!(parse_cli_stream_line(RATE_LIMIT_ALLOWED_LINE).is_empty());
+        // Malformed / status-less telemetry is also absorbed, never echoed.
+        assert!(parse_cli_stream_line(r#"{"type":"rate_limit_event"}"#).is_empty());
+        assert!(parse_cli_stream_line(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#).is_empty());
+
+        // A non-allowed status becomes one concise status line, not raw JSON output.
+        let warn = parse_cli_stream_line(RATE_LIMIT_WARNING_LINE);
+        assert_eq!(warn.len(), 1);
+        assert_eq!(warn[0].kind, "status");
+        assert_eq!(warn[0].title, "Rate limit");
+        assert_eq!(warn[0].detail, "seven_day limit status: allowed_warning");
+        for line in [RATE_LIMIT_ALLOWED_LINE, RATE_LIMIT_WARNING_LINE] {
+            for ev in parse_cli_stream_line(line) {
+                assert_ne!(ev.kind, "delta");
+                assert!(!ev.detail.contains('{') && !ev.detail.contains("resetsAt"));
+            }
+        }
+
+        // The final reply is built from the result, never from the telemetry line.
+        let ndjson = format!(
+            "{}\n{}\n{}\n{}",
+            r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}"#,
+            RATE_LIMIT_ALLOWED_LINE,
+            RATE_LIMIT_WARNING_LINE,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"final reply"}"#,
+        );
+        assert_eq!(extract_cli_stream_reply(&ndjson).unwrap(), "final reply");
+        // With no result line, telemetry alone must not become the reply.
+        let only_telemetry = format!("{RATE_LIMIT_ALLOWED_LINE}\n{RATE_LIMIT_WARNING_LINE}");
+        assert!(extract_cli_stream_reply(&only_telemetry).is_err());
+    }
+
+    #[test]
+    fn claude_permission_mode_allow_list_and_env_default_fail_closed() {
+        use ClaudePermissionMode::{AcceptEdits, BypassPermissions, DontAsk};
+        for (raw, expected) in [
+            ("acceptEdits", Some(AcceptEdits)),
+            ("dontAsk", Some(DontAsk)),
+            ("bypassPermissions", Some(BypassPermissions)),
+            ("default", None),
+            (" dontAsk ", Some(DontAsk)),
+        ] {
+            assert_eq!(resolve_claude_permission_mode(Some(raw), None), Ok(expected), "{raw}");
+        }
+        for bad in ["plan", "auto", "acceptedits", "DontAsk", "--dangerously-skip-permissions", "x y"] {
+            assert_eq!(resolve_claude_permission_mode(Some(bad), None), Err(()), "{bad}");
+            // An explicit invalid value is rejected even when a valid daemon default exists.
+            assert_eq!(resolve_claude_permission_mode(Some(bad), Some("dontAsk")), Err(()));
+        }
+        // Unset / blank request falls back to the daemon default; invalid default fails closed.
+        assert_eq!(resolve_claude_permission_mode(None, Some("dontAsk")), Ok(Some(DontAsk)));
+        assert_eq!(resolve_claude_permission_mode(Some("  "), Some("acceptEdits")), Ok(Some(AcceptEdits)));
+        assert_eq!(resolve_claude_permission_mode(None, Some("bogus")), Ok(None));
+        assert_eq!(resolve_claude_permission_mode(None, None), Ok(None));
+        // An explicit `default` overrides a daemon default.
+        assert_eq!(resolve_claude_permission_mode(Some("default"), Some("bypassPermissions")), Ok(None));
+    }
+
+    #[test]
+    fn claude_command_spec_passes_validated_permission_mode_only() {
+        let mut req = ResolvedPromptRequest {
+            prompt: "hi".into(),
+            provider: "claude".into(),
+            model: Some("claude-sonnet-5-5".into()),
+            effort: None,
+            project: None,
+            attachments: Vec::new(),
+            history: Vec::new(),
+            prompt_id: None,
+            permission_mode: None,
+        };
+        for stream_json in [false, true] {
+            let (_, args) = build_cli_command_spec_for_mode(&req, stream_json).unwrap();
+            assert!(!args.iter().any(|a| a == "--permission-mode"), "{args:?}");
+            let (_, args, _) = build_cli_stdin_command_spec_for_mode(&req, stream_json).unwrap();
+            assert!(!args.iter().any(|a| a == "--permission-mode"), "{args:?}");
+        }
+        for mode in [
+            ClaudePermissionMode::AcceptEdits,
+            ClaudePermissionMode::DontAsk,
+            ClaudePermissionMode::BypassPermissions,
+        ] {
+            req.permission_mode = Some(mode);
+            for stream_json in [false, true] {
+                let (_, args) = build_cli_command_spec_for_mode(&req, stream_json).unwrap();
+                let at = args.iter().position(|a| a == "--permission-mode").expect("flag");
+                assert_eq!(args[at + 1], mode.as_str());
+                let (_, args, _) = build_cli_stdin_command_spec_for_mode(&req, stream_json).unwrap();
+                let at = args.iter().position(|a| a == "--permission-mode").expect("stdin flag");
+                assert_eq!(args[at + 1], mode.as_str());
+            }
+        }
+        // Other providers never receive a Claude-only flag.
+        req.provider = "codex".into();
+        req.model = Some("gpt-6-luna".into());
+        let (_, args) = build_cli_command_spec_for_mode(&req, true).unwrap();
+        assert!(!args.iter().any(|a| a == "--permission-mode"));
+    }
+
+    fn unique_temp_policy_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-claude-mode-ceiling-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("policy.json")
+    }
+
+    fn write_ceiling_policy(path: &Path, ceiling: &str) {
+        fs::write(
+            path,
+            format!(
+                r#"{{"schema_version":1,"organization":"Example","limits":{{"max_runtime_mode":"{ceiling}"}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn claude_permission_modes_map_to_runtime_modes_and_env_default_is_clamped() {
+        use ClaudePermissionMode::{AcceptEdits, BypassPermissions, DontAsk};
+        assert_eq!(claude_permission_runtime_mode(None), RuntimeMode::ApprovalRequired);
+        assert_eq!(claude_permission_runtime_mode(Some(AcceptEdits)), RuntimeMode::AutoAcceptEdits);
+        assert_eq!(claude_permission_runtime_mode(Some(DontAsk)), RuntimeMode::Auto);
+        assert_eq!(claude_permission_runtime_mode(Some(BypassPermissions)), RuntimeMode::FullAccess);
+
+        let path = unique_temp_policy_path("clamp");
+        // No policy file: nothing is clamped.
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(BypassPermissions), true, &path),
+            ClaudeModeCeiling::Allowed(Some(BypassPermissions))
+        );
+        write_ceiling_policy(&path, "auto-accept-edits");
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
+            ClaudeModeCeiling::Allowed(Some(AcceptEdits))
+        );
+        // An env default above the ceiling is dropped (no flag); an explicit one is refused.
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(DontAsk), false, &path),
+            ClaudeModeCeiling::Allowed(None)
+        );
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(DontAsk), true, &path),
+            ClaudeModeCeiling::Refused
+        );
+        // No mode needs no policy read, even when the policy is unreadable.
+        fs::write(&path, "{bad policy").unwrap();
+        assert_eq!(enforce_claude_mode_ceiling(None, false, &path), ClaudeModeCeiling::Allowed(None));
+        assert_eq!(
+            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
+            ClaudeModeCeiling::PolicyUnavailable
+        );
+    }
+
+    #[test]
+    fn post_api_prompt_enforces_managed_policy_runtime_mode_ceiling_on_permission_mode() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let policy = unique_temp_policy_path("route");
+        write_ceiling_policy(&policy, "approval-required");
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy.clone())
+            .with_prompt_executor(executor.clone());
+        let post = |mode: Option<&str>| {
+            let mut body = json!({
+                "prompt": "test", "provider": "claude", "model": "claude-sonnet-5-5"
+            });
+            if let Some(mode) = mode {
+                body["permission_mode"] = json!(mode);
+            }
+            let body = serde_json::to_vec(&body).unwrap();
+            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+        };
+
+        for mode in ["bypassPermissions", "dontAsk", "acceptEdits"] {
+            let resp = post(Some(mode));
+            assert_eq!(resp.status, 403, "{mode}");
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "runtime_mode_ceiling", "{mode}");
+        }
+        // Refused requests never reach the executor.
+        assert!(executor.recorded.lock().unwrap().is_empty());
+
+        // The CLI default stays allowed under the tightest ceiling.
+        for mode in [None, Some("default")] {
+            assert_eq!(post(mode).status, 200);
+            assert_eq!(executor.recorded.lock().unwrap().last().unwrap().permission_mode, None);
+        }
+
+        // A mode at the ceiling is allowed.
+        write_ceiling_policy(&policy, "auto-accept-edits");
+        assert_eq!(post(Some("acceptEdits")).status, 200);
+        assert_eq!(
+            executor.recorded.lock().unwrap().last().unwrap().permission_mode,
+            Some(ClaudePermissionMode::AcceptEdits)
+        );
+        assert_eq!(post(Some("bypassPermissions")).status, 403);
+
+        // An unreadable policy fails closed with 503 and never reaches the executor.
+        let before = executor.recorded.lock().unwrap().len();
+        fs::write(&policy, "{bad policy").unwrap();
+        let resp = post(Some("acceptEdits"));
+        assert_eq!(resp.status, 503);
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "managed_policy_unavailable");
+        assert_eq!(post(None).status, 200, "no mode needs no policy");
+        assert_eq!(executor.recorded.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn post_api_prompt_ignores_permission_mode_for_non_claude_providers_under_ceiling() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let policy = unique_temp_policy_path("non-claude");
+        write_ceiling_policy(&policy, "approval-required");
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy)
+            .with_prompt_executor(executor.clone());
+        let send = |body: serde_json::Value| {
+            let body = serde_json::to_vec(&body).unwrap();
+            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+        };
+        let resp = send(json!({
+            "prompt": "test", "provider": "codex", "permission_mode": "bypassPermissions"
+        }));
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(executor.recorded.lock().unwrap().last().unwrap().permission_mode, None);
+
+        // The same mode on Claude is still refused, and an invalid string still fails with 400.
+        let resp = send(json!({
+            "prompt": "test", "provider": "claude", "permission_mode": "bypassPermissions"
+        }));
+        assert_eq!(resp.status, 403);
+        let resp = send(json!({
+            "prompt": "test", "provider": "codex", "permission_mode": "bogus"
+        }));
+        assert_eq!(resp.status, 400);
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode");
+    }
+
+    #[test]
+    fn post_api_prompt_validates_permission_mode_before_ad_hoc_and_backlog_branches() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(unique_temp_policy_path("adhoc"))
+            .with_prompt_executor(executor.clone());
+        let post = |extra: Value| {
+            let mut body = json!({ "prompt": "test", "provider": "claude" });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let body = serde_json::to_vec(&body).unwrap();
+            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+        };
+        for flag in ["ad_hoc", "save_to_backlog"] {
+            let resp = post(json!({ flag: true, "permission_mode": "plan" }));
+            assert_eq!(resp.status, 400, "{flag}");
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode", "{flag}");
+        }
+        let resp = post(json!({ "ad_hoc": true, "permission_mode": "bypassPermissions" }));
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            parse_json_body(&resp)["error"]["code"],
+            "permission_mode_unsupported_for_ad_hoc"
+        );
+        assert!(executor.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn post_api_prompt_validates_and_forwards_permission_mode() {
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(unique_temp_policy_path("none"))
+            .with_prompt_executor(executor.clone());
+        let post = |mode: Value| {
+            let body = serde_json::to_vec(&json!({
+                "prompt": "test", "provider": "claude", "model": "claude-sonnet-5-5",
+                "permission_mode": mode
+            })).unwrap();
+            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+        };
+
+        for (raw, expected) in [
+            ("acceptEdits", Some(ClaudePermissionMode::AcceptEdits)),
+            ("dontAsk", Some(ClaudePermissionMode::DontAsk)),
+            ("bypassPermissions", Some(ClaudePermissionMode::BypassPermissions)),
+            ("default", None),
+        ] {
+            let resp = post(json!(raw));
+            assert_eq!(resp.status, 200, "{raw}");
+            assert_eq!(executor.recorded.lock().unwrap().last().unwrap().permission_mode, expected);
+        }
+
+        let accepted = executor.recorded.lock().unwrap().len();
+        for bad in [json!("plan"), json!("ACCEPTEDITS"), json!("--permission-mode"), json!(7)] {
+            let resp = post(bad.clone());
+            assert_eq!(resp.status, 400, "{bad}");
+            let code = parse_json_body(&resp)["error"]["code"].clone();
+            assert!(code == "invalid_permission_mode" || code == "invalid_request", "{code}");
+        }
+        let resp = post(json!("plan"));
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode");
+        // Rejected requests never reach the executor.
+        assert_eq!(executor.recorded.lock().unwrap().len(), accepted);
+    }
+
     #[test]
     fn post_api_prompt_auto_routing_skips_capped_and_held_providers_without_blind_fallback() {
         let executor = Arc::new(StubPromptExecutor::new("routed ok"));
@@ -11764,11 +12513,11 @@ mod tests {
             providers: &providers,
         };
 
-        // 1. GET / over TCP without auth -> 200 text/html + Set-Cookie + no-store
+        // 1. GET / over TCP without auth -> 200 text/html + Set-Cookie + private, no-cache
         let raw_root = send_loopback_request(&server, &snap, &http_get("/", ""));
         assert!(raw_root.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_root.contains("Content-Type: text/html; charset=utf-8\r\n"));
-        assert!(raw_root.contains("Cache-Control: no-store\r\n"));
+        assert!(raw_root.contains("Cache-Control: private, no-cache\r\n"));
         assert!(raw_root.contains(
             "Set-Cookie: fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/\r\n"
         ));
@@ -12394,6 +13143,7 @@ mod tests {
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
 
         // 1. No HarnessService attached -> PromptError::Unavailable.
@@ -13096,6 +13846,162 @@ mod tests {
     }
 
     #[test]
+    fn production_and_staging_share_a_browser_without_sharing_cookies() {
+        let dir = temp_dir("environment-cookies");
+        let index = dir.join("index.html");
+        fs::write(&index, "Welcome").unwrap();
+        let empty = json!({});
+        let snap = Snapshot {
+            status: &empty,
+            providers: &empty,
+        };
+        let server = |env, secret| {
+            LoopbackServer::bind(0, Some(BearerToken::new(secret).unwrap()))
+                .unwrap()
+                .with_environment(env)
+                .with_web_ui_index_path(index.clone())
+        };
+        let prod = server(
+            RuntimeEnvironment::Production,
+            "0123456789abcdef0123456789abcdef",
+        );
+        let stage = server(
+            RuntimeEnvironment::Staging,
+            "abcdef0123456789abcdef0123456789",
+        );
+        let get = |server: &LoopbackServer, path: &str, headers: &str| {
+            send_loopback_request(server, &snap, &http_get(path, headers))
+        };
+        let pair = |reply: &str| {
+            reply
+                .split_once("Set-Cookie: ")
+                .unwrap()
+                .1
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let plain = get(&prod, "/", "");
+        let prod_cookie = pair(&plain);
+        let cookie = format!("Set-Cookie: {prod_cookie}; HttpOnly; SameSite=Strict; Path=/");
+        assert!(plain.contains(&format!("{cookie}\r\n")));
+        let https = get(&prod, "/", "X-Forwarded-Proto: https\r\n");
+        assert!(https.contains(&format!("{cookie}; Secure\r\n")));
+        let reply = get(&stage, "/", "");
+        let stage_cookie = pair(&reply);
+        assert!(prod_cookie.starts_with("fw_session="));
+        assert!(stage_cookie.starts_with("fw_session_staging="));
+        let tag = reply
+            .split_once("ETag: ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let cached = get(&stage, "/", &format!("If-None-Match: {tag}\r\n"));
+        assert!(cached.starts_with("HTTP/1.1 304"));
+        assert_eq!(pair(&cached), stage_cookie);
+        let both = format!("Cookie: {prod_cookie}; {stage_cookie}\r\n");
+        for (daemon, own, other) in [
+            (&prod, &prod_cookie, &stage_cookie),
+            (&stage, &stage_cookie, &prod_cookie),
+        ] {
+            assert!(get(daemon, "/v1/status", &both).starts_with("HTTP/1.1 200"));
+            let wrong_name = other.split_once('=').unwrap().0;
+            let secret = own.split_once('=').unwrap().1;
+            for bad in [format!("{wrong_name}={secret}"), format!("{own}; {own}")] {
+                assert!(
+                    get(daemon, "/v1/status", &format!("Cookie: {bad}\r\n"))
+                        .starts_with("HTTP/1.1 401")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auth_store_loopback_login_reset_logout_and_break_glass() {
+        check_browser_auth(RuntimeEnvironment::Production, "fw_session", "fw_session_staging");
+        check_browser_auth(RuntimeEnvironment::Staging, "fw_session_staging", "fw_session");
+    }
+
+    fn check_browser_auth(environment: RuntimeEnvironment, name: &str, other: &str) {
+        let dir = temp_dir("browser-auth");
+        let index = dir.join("index.html");
+        fs::write(&index, "Welcome").unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let server = LoopbackServer::bind(0, Some(BearerToken::new(secret).unwrap()))
+            .unwrap()
+            .with_environment(environment)
+            .with_rw_options(dir.clone(), dir.clone())
+            .with_web_ui_index_path(index);
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+        let send = |req: Vec<u8>| send_loopback_request(&server, &snap, &req);
+        let status = |headers: &str| send(http_get("/v1/auth/status", headers));
+        assert!(status("").contains(r#""enabled":false"#));
+        let codes = crate::auth_store::init(&dir, "owner", "test").unwrap();
+        assert!(!send(http_get("/", "")).contains("Set-Cookie:"));
+        let legacy = format!("Cookie: {name}={secret}\r\n");
+        let bearer = format!("Authorization: Bearer {secret}\r\n");
+        let api = |headers: &str| send(http_get("/v1/status", headers));
+        assert!(api(&legacy).starts_with("HTTP/1.1 401"));
+        assert!(api(&bearer).starts_with("HTTP/1.1 200"));
+        let login = || {
+            let r = send(http_post("/v1/auth/login", br#"{"username":"owner","password":"test"}"#,
+                "X-Forwarded-Proto: https\r\n"));
+            assert!(r.contains("HttpOnly; SameSite=Strict; Secure"));
+            assert!(!r.contains(secret));
+            let pair = r.split_once("Set-Cookie: ").unwrap().1.split(';').next().unwrap();
+            assert!(pair.starts_with(&format!("{name}=")));
+            format!("Cookie: {other}=other; {pair}\r\n")
+        };
+        for path in ["/v1/auth/login", "/v1/auth/reset", "/v1/auth/logout"] {
+            for origin in ["https://example.org", "http://127.0.0.1:7778", "null",
+                "http://127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777"] {
+                let r = send(http_post(path, b"", &format!("Origin: {origin}\r\n")));
+                assert!(r.starts_with("HTTP/1.1 403") && r.contains("origin_mismatch"));
+            }
+        }
+        let first = login();
+        // A cookie renamed for the other daemon must fail even with --shared-state.
+        let peer_environment = match environment {
+            RuntimeEnvironment::Production => RuntimeEnvironment::Staging,
+            RuntimeEnvironment::Staging => RuntimeEnvironment::Production,
+        };
+        let peer = LoopbackServer::bind(0, Some(BearerToken::new(secret).unwrap()))
+            .unwrap()
+            .with_environment(peer_environment)
+            .with_rw_options(dir.clone(), dir.clone())
+            .with_web_ui_index_path(dir.join("index.html"));
+        let id = first.rsplit_once('=').unwrap().1;
+        let renamed = format!("Cookie: {other}={id}");
+        let peer_get = |path| send_loopback_request(&peer, &snap, &http_get(path, &renamed));
+        assert!(peer_get("/v1/auth/status").contains(r#""authenticated":false"#));
+        assert!(peer_get("/v1/status").starts_with("HTTP/1.1 401"));
+        assert!(status(&first).contains(r#""authenticated":true"#));
+        assert!(api(&first).starts_with("HTTP/1.1 200"));
+        let logout = send(http_post("/v1/auth/logout", b"", &first));
+        assert!(logout.contains(&format!("Set-Cookie: {name}=;")) && logout.contains("Max-Age=0"));
+        assert!(api(&first).starts_with("HTTP/1.1 401"));
+        let second = login();
+        let reset = json!({"recovery_code":codes[0],"new_password":"replacement"}).to_string();
+        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), "Origin: https://127.0.0.1:7777\r\n"));
+        let reply = request();
+        assert!(reply.contains(&format!("Set-Cookie: {name}=;")) && reply.contains("Max-Age=0"));
+        let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["recovery_codes"].as_array().unwrap().len(), 10);
+        assert!(request().starts_with("HTTP/1.1 401"));
+        assert!(request().starts_with("HTTP/1.1 429"));
+        assert!(api(&second).starts_with("HTTP/1.1 401"));
+        fs::write(dir.join("auth/auth.enc"), "broken").unwrap();
+        assert!(api(&bearer).starts_with("HTTP/1.1 200"));
+        assert!(api(&legacy).starts_with("HTTP/1.1 401"));
+        crate::auth_store::disable(&dir).unwrap();
+        assert!(api(&legacy).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
     fn loopback_server_web_host_session_cookie_auth_end_to_end() {
         let dir = temp_dir("loopback-cookie-e2e");
         let index_path = dir.join("index.html");
@@ -13122,10 +14028,10 @@ mod tests {
             providers: &providers,
         };
 
-        // 1. GET / sets Set-Cookie with HttpOnly; SameSite=Strict; Path=/ and Cache-Control: no-store.
+        // 1. GET / sets Set-Cookie with HttpOnly; SameSite=Strict; Path=/ and Cache-Control: private, no-cache.
         let raw_root = send_loopback_request(&server, &snap, &http_get("/", ""));
         assert!(raw_root.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw_root}");
-        assert!(raw_root.contains("Cache-Control: no-store\r\n"));
+        assert!(raw_root.contains("Cache-Control: private, no-cache\r\n"));
         let expected_set_cookie =
             format!("Set-Cookie: fw_session={token_raw}; HttpOnly; SameSite=Strict; Path=/\r\n");
         assert!(
@@ -13593,6 +14499,7 @@ mod tests {
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
 
         let out_qwen = exec.execute(&make_req("qwen4")).unwrap();
@@ -13707,6 +14614,7 @@ mod tests {
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let (prog, args) = build_cli_command_spec(&req_claude).unwrap();
         assert_eq!(prog, "claude");
@@ -13800,6 +14708,7 @@ mod tests {
                     attachments: Vec::new(),
                     history: Vec::new(),
                     prompt_id: None,
+                    permission_mode: None,
                 })
                 .unwrap();
             assert_eq!(out.reply, "cli ok");
@@ -13927,6 +14836,7 @@ mod tests {
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let out = exec.execute(&req).unwrap();
         assert_eq!(out.reply, "colab auth ok");
@@ -14018,6 +14928,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             prompt: "stdin-only".into(), provider: "codex_api".into(), model: None,
             effort: None, project: None, attachments: vec![], history: vec![],
             prompt_id: Some("codex-api-run".into()),
+            permission_mode: None,
         };
         let traces = PromptTraceStore::new();
         let out = exec.execute_with_trace(&req, Some(&traces)).unwrap();
@@ -14067,6 +14978,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 attachments: Vec::new(),
                 history: Vec::new(),
                 prompt_id: None,
+                permission_mode: None,
             };
             let (prog, args, stdin_prompt) = build_cli_stdin_command_spec(&req).unwrap();
             assert_eq!(prog, provider);
@@ -14091,6 +15003,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: vec![json!({"name": "screen.png", "saved_path": host_path})],
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let (_, args, stdin_prompt) = build_cli_stdin_command_spec(&req).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["--image", host_path]));
@@ -14209,6 +15122,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let out = runner.run_prompt(&req).unwrap();
         assert_eq!(out.reply, metachar_prompt);
@@ -14240,6 +15154,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let (args, model) = build_agy_command_args(&req, Duration::from_secs(60)).unwrap();
         assert_eq!(model, "gemini-4-hydrogen");
@@ -14390,6 +15305,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let (prog, args) = build_cli_command_spec(&codex_req).unwrap();
         assert_eq!(prog, "codex");
@@ -14477,6 +15393,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let (interactive_args, _) = build_agy_command_args(&req, CLI_PROMPT_TIMEOUT).unwrap();
         assert!(interactive_args.contains(&"14392s".to_owned()));
@@ -14523,6 +15440,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 4. Scheduled runner and schedule dispatcher wire SCHEDULED_CLI_PROMPT_TIMEOUT.
         let expected_interactive = effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT);
+        assert_eq!(StdCliPromptRunner::new().agy_timeout, effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT));
+        assert_eq!(StdCliPromptRunner::new().with_timeout(MIN_CLI_RUNNER_TIMEOUT).agy_timeout, MIN_CLI_RUNNER_TIMEOUT);
         let expected_scheduled = effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT);
         assert_eq!(StdCliPromptRunner::new().timeout(), expected_interactive);
         assert_eq!(
@@ -14753,6 +15672,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let out = runner.run_prompt(&req).unwrap();
         let actual = strip_windows_verbatim_prefix(fs::canonicalize(out.reply.trim()).unwrap());
@@ -14802,10 +15722,107 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let reply = runner.run_prompt(&req).unwrap().reply;
         assert_eq!(fs::canonicalize(reply.trim()).unwrap(), fs::canonicalize(&workspace).unwrap());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn noisy_cli_drains_stderr_and_returns_final_reply() {
+        const CHILD: &str = "FW_TEST_NOISY_CLI_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut stderr = io::stderr().lock();
+            for _ in 0..64 {
+                stderr.write_all(&[b'x'; 4096]).unwrap();
+            }
+            println!(r#"{{"type":"result","result":"final reply"}}"#);
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "noisy_cli_drains_stderr_and_returns_final_reply",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let activity = std::sync::atomic::AtomicU64::new(0);
+        let stderr = read_bounded_pipe_with_activity(
+            child.stderr.take().unwrap(),
+            MAX_CLI_STDERR_BYTES,
+            started,
+            &activity,
+        );
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", output.status);
+        assert_eq!(stderr, vec![b'x'; MAX_CLI_STDERR_BYTES]);
+        let reply = extract_cli_stream_reply(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(reply.unwrap(), "final reply");
+    }
+
+    #[test]
+    fn noisy_cli_stream_preserves_final_frames_and_plain_overflow() {
+        let limit = MAX_CLI_PROMPT_OUTPUT_BYTES;
+        let event = "{\"type\":\"init\"}\n";
+        let noise = event.repeat(limit / event.len() + 1);
+        let activity = std::sync::atomic::AtomicU64::new(0);
+        for frame in [
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"final reply"}}
+{"type":"turn.completed"}"#,
+            r#"{"type":"result","result":"final reply"}"#,
+        ] {
+            let input = format!("{noise}{frame}");
+            assert!(input.len() > limit);
+            let out = read_and_stream_stdout(
+                input.as_bytes(),
+                limit,
+                true,
+                None,
+                Instant::now(),
+                &activity,
+            );
+            assert!(out.len() <= limit);
+            assert_eq!(
+                extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
+                "final reply"
+            );
+        }
+        let failed = format!(r#"{noise}{{"type":"result","result":"stale"}}
+{{"type":"turn.failed","error":{{"message":"failed"}}}}"#);
+        let out = read_and_stream_stdout(
+            failed.as_bytes(),
+            limit,
+            true,
+            None,
+            Instant::now(),
+            &activity,
+        );
+        let err = extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("failed"));
+
+        let huge = "x".repeat(limit + 1);
+        let input = format!("{huge}\n{event}");
+        let mut traced = Vec::new();
+        let out = read_and_stream_stdout(
+            input.as_bytes(),
+            limit,
+            true,
+            Some(&mut |line| traced.extend_from_slice(line)),
+            Instant::now(),
+            &activity,
+        );
+        assert_eq!(out.len(), limit + 1);
+        assert_eq!(traced, event.trim().as_bytes());
+
+        let mut plain = noise.as_bytes();
+        let out = read_and_stream_stdout(&mut plain, limit, false, None, Instant::now(), &activity);
+        assert_eq!(out.len(), limit + 1);
+        assert!(plain.is_empty());
     }
 
     #[test]
@@ -14862,6 +15879,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: history.clone(),
             prompt_id: None,
+            permission_mode: None,
         };
 
         let (_, claude_args) = build_cli_command_spec(&base_req).unwrap();
@@ -15760,6 +16778,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 attachments: Vec::new(),
                 history: Vec::new(),
                 prompt_id: Some("cli_trace_1".into()),
+                permission_mode: None,
             };
             let out = runner.run_prompt(&req).unwrap();
             assert_eq!(out.reply, "Streamed OK");
@@ -15904,6 +16923,132 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         fn is_colab_available(&self) -> bool {
             self.0
         }
+    }
+
+    #[test]
+    fn thread_prompt_guard_releases_on_early_return_timeout_and_unwind() {
+        let cfg = WebHostConfig::new();
+        let id = "thr_guard";
+        let run = |timeout| -> Result<(), PromptError> {
+            let _guard = cfg.begin_thread_prompt(id).unwrap();
+            assert!(cfg.begin_thread_prompt(id).is_none());
+            if timeout {
+                return Err(PromptError::Timeout("cli_timeout".into()));
+            }
+            Err(PromptError::InvalidInput("invalid".into()))
+        };
+        assert!(matches!(run(false), Err(PromptError::InvalidInput(_))));
+        assert!(matches!(run(true), Err(PromptError::Timeout(_))));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cfg.begin_thread_prompt(id).unwrap();
+            panic!("interrupted turn");
+        }));
+        assert!(panic.is_err());
+        assert!(cfg.begin_thread_prompt(id).is_some());
+        assert!(PROMPT_INTERRUPT.with(|slot| slot.borrow().is_none()));
+    }
+
+    pub(crate) fn delegate_executor(local: bool, colab: bool) -> Arc<HarnessPromptExecutor> {
+        let endpoints = default_loopback_prompt_endpoints();
+        let healthy_urls = endpoints.iter()
+            .filter(|ep| (local && ep.provider == "qwen4") || (colab && ep.provider == "colab"))
+            .map(|ep| ep.base_url.clone()).collect();
+        let runner = NativeHarnessRunner::new(
+            MockHarnessTransport::ok("summary", "test"),
+            Arc::new(crate::native_harness::MapSecretProvider::new()),
+        );
+        Arc::new(HarnessPromptExecutor::loopback_only(endpoints, Arc::new(runner))
+            .with_colab_checker(Arc::new(StubColabChecker(colab)))
+            .with_health_probe(Arc::new(CachedLoopbackHealthProbe::with_defaults(
+                Arc::new(StubHealthProbe { healthy_urls }),
+            ))))
+    }
+
+    #[test]
+    fn loopback_delegates_use_only_the_requested_endpoint_and_wake_the_parent() {
+        use crate::runner::{ChannelSink, SessionService, StubAgentRunner};
+        use crate::threads::DelegateState;
+        const WAIT_FOR_COMPLETION: Duration = Duration::from_secs(5);
+        let root = temp_dir("loopback-delegates");
+        let stub = Arc::new(StubAgentRunner::new());
+        let mut sessions = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+        sessions.create_thread(crate::threads::NewThread {
+            id: Some("parent".into()), title: "Parent".into(), provider: "codex".into(),
+            model: "test".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        sessions.subscribe(Arc::new(ChannelSink::new(tx)));
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let post = |svc: &SessionService, provider: &str, mode: &str| {
+            let payload = serde_json::to_vec(&json!({
+                "parent_thread_id": "parent", "provider": provider, "permission_mode": mode,
+                "prompt": "Summarize the supplied text"
+            })).unwrap();
+            let headers = format!("Authorization: Bearer {}\r\n", token.raw_token());
+            crate::http::route_with_sessions(
+                &http_post("/v1/delegates", &payload, &headers),
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                Some(svc), Some(&token), fixed_now(),
+            )
+        };
+        assert_eq!(post(&sessions, "local", "supervised").status, 503);
+        let transport = MockHarnessTransport::ok("summary", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+        let runner = Arc::new(NativeHarnessRunner::new(
+            transport.clone(), Arc::new(crate::native_harness::MapSecretProvider::new()),
+        ));
+        let executor = HarnessPromptExecutor::loopback_only(default_loopback_prompt_endpoints(), runner)
+            .with_health_probe(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
+                StubHealthProbe { healthy_urls: vec![
+                    DEFAULT_QWEN4_ABLITERATED_BASE_URL.into(),
+                    DEFAULT_QWEN4_ABLITERATED_COLAB_T4_BASE_URL.into(),
+                ] },
+            ))));
+        let offline = executor.clone().with_health_probe(Arc::new(
+            CachedLoopbackHealthProbe::with_defaults(Arc::new(StubHealthProbe {
+                healthy_urls: Vec::new(),
+            })),
+        ));
+        sessions.loopback_executor = Some(Arc::new(offline));
+        let unavailable = post(&sessions, "local", "supervised");
+        assert_eq!(unavailable.status, 503);
+        assert_eq!(parse_json_body(&unavailable)["error"]["code"], "qwen4_unavailable");
+        sessions.loopback_executor = Some(Arc::new(
+            executor.clone().with_colab_checker(Arc::new(StubColabChecker(false))),
+        ));
+        assert_eq!(post(&sessions, "colab", "supervised").status, 503);
+        assert_eq!(post(&sessions, "qwen4", "auto_accept_edits").status, 400);
+        assert!(sessions.list_delegates(10).unwrap().is_empty());
+        sessions.loopback_executor = Some(Arc::new(
+            executor.with_colab_checker(Arc::new(StubColabChecker(true))),
+        ));
+        for (alias, provider, model) in [
+            ("local", "qwen4", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
+            ("qwen4", "qwen4", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
+            ("colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
+            ("qwen4_colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
+        ] {
+            let response = post(&sessions, alias, "supervised");
+            let data = parse_json_body(&response);
+            assert_eq!(response.status, 201, "{data}");
+            assert!(data["command_plan"].is_null());
+            assert_eq!(data["delegate"]["provider"], provider);
+            let event = rx.recv_timeout(WAIT_FOR_COMPLETION).unwrap();
+            assert_eq!(event.state, DelegateState::Completed, "{event:?}");
+            let run = sessions.get_delegate(&event.run_id).unwrap();
+            assert_eq!(run.summary.as_deref(), Some("summary"));
+            assert_eq!(run.model, model);
+            let sent = transport.captured_bodies.lock().unwrap();
+            assert!(sent.last().unwrap().contains(model));
+        }
+        // A provider can disappear after the health check. Never turn that into a
+        // successful summary, even if another backend is available.
+        *transport.reply.lock().unwrap() = Err(NativeHarnessError::TransportIo("offline".into()));
+        let response = post(&sessions, "local", "supervised");
+        assert_eq!(response.status, 201);
+        let failed = rx.recv_timeout(WAIT_FOR_COMPLETION).unwrap();
+        assert_eq!(failed.state, DelegateState::Failed);
+        assert_eq!(failed.summary.as_deref(), Some("qwen4_unavailable"));
+        assert!(stub.recorded_runs().is_empty());
     }
 
     #[test]
@@ -17326,8 +18471,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         fs::create_dir_all(&fonts).unwrap();
 
         let large_js = format!("console.log('{}');\n", "fleet-watch-bundle".repeat(80));
-        assert!(large_js.len() >= MIN_WEB_UI_GZIP_BYTES);
-        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        assert!(large_js.len() >= MIN_COMPRESS_BYTES);
+        let png_bytes = &b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".repeat(100)[..];
         let woff2_bytes = b"wOF2\x00\x01\x00\x00";
         let ico_bytes = b"\x00\x00\x01\x00\x01\x00";
 
@@ -17422,8 +18567,31 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(gz_js.header("Vary"), Some("Accept-Encoding"));
         assert!(gz_js.body.len() < large_js.len());
 
+        let asset = |validator: &str| {
+            let headers = format!("Accept-Encoding: zstd\r\nIf-None-Match: {validator}\r\n");
+            route_with_web_host(
+                &http_get("/assets/index-Ab12Cd34.js", &headers),
+                &snap,
+                &cfg,
+                None,
+                fixed_now(),
+            )
+        };
+        let js = asset(gz_js.header("ETag").unwrap());
+        assert_eq!(js.status, 200);
+        assert_eq!(js.header("Content-Encoding"), Some("zstd"));
+        assert_eq!(
+            js.header("Content-Length").unwrap(),
+            js.body.len().to_string()
+        );
+        assert_eq!(
+            zstd::bulk::decompress(&js.body, large_js.len()).unwrap(),
+            large_js.as_bytes()
+        );
+        assert_eq!(asset(js.header("ETag").unwrap()).status, 304);
+
         let raw_png = route_with_web_host(
-            &http_get("/assets/hero-9876.png", "Accept-Encoding: gzip\r\n"),
+            &http_get("/assets/hero-9876.png", "Accept-Encoding: gzip, zstd\r\n"),
             &snap,
             &cfg,
             None,
@@ -18269,6 +19437,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             attachments: Vec::new(),
             history: Vec::new(),
             prompt_id: None,
+            permission_mode: None,
         };
         let err = exec.execute(&req).expect_err("both slots busy");
         assert!(matches!(err, PromptError::Busy(_)));
@@ -18750,11 +19919,27 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             rag_engine: "hybrid".to_owned(),
             rag_hits: 1,
             rag_latency_ms: 12,
+            stage_timings: RagStageTimings {
+                lexical_ms: Some(7),
+                vector_ms: Some(3),
+                fusion_ms: Some(0),
+                total_ms: Some(11),
+                vector_mode: Some(crate::dynamic_rag::VectorMode::HybridRrf),
+                vector_fallback_reason: None,
+            },
             rag_status: "ok".to_owned(),
             rag_sources: vec!["docs:docs/guide.md".to_owned()],
             injected_bytes: post_prompt.len() - base_prompt.len(),
         };
         let payload = build_rag_trace_payload(&record, base_prompt.len(), &post_prompt);
+        let mut wire = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            wire["stage_timings"],
+            json!({"lexical_ms":7,"vector_ms":3,"fusion_ms":0,"total_ms":11,"vector_mode":"hybrid_rrf"})
+        );
+        wire.as_object_mut().unwrap().remove("stage_timings");
+        let legacy: RagTracePayload = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
         let ctx = payload
             .retrieved_context
             .as_deref()

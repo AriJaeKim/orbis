@@ -854,6 +854,7 @@ impl AdHocStore {
             attachments,
             history: Vec::new(),
             prompt_id: Some(prompt_id),
+            permission_mode: None,
         };
         let fallback_ctx = auto_route_policy.clone().map(|policy| AutoFallbackContext {
             status: snap.status.clone(),

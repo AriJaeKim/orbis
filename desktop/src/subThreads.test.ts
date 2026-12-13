@@ -44,6 +44,12 @@ it.each([1440, 375])("renders live groups and remembers the toggle at %i px", wi
   expect(view.stream.querySelector(".tag.danger")?.textContent).toBe("failed");
   expect(badges("unknown")).toEqual(["unknown"]);
   expect(view.toggle().textContent).toContain("4 in progress · 4 to do");
+  const first = view.stream.querySelector<HTMLElement>(".fw-subs-card")!;
+  first.focus();
+  rows[0].updated_at = "2026-01-03";
+  view.refresh();
+  expect(document.activeElement).toBe(first);
+  expect(view.stream.querySelector(".fw-subs-card")).toBe(first);
   view.toggle().click();
   rows[61].state = "completed";
   view.refresh();
@@ -76,4 +82,30 @@ it("shows model and status for children beyond the old 12-row cutoff", () => {
   const badges = stream.querySelectorAll(".tag");
   expect(badges).toHaveLength(14);
   expect(badges[13].textContent).toBe("example · todo");
+});
+
+it("keeps category counts, focus and independent disclosure choices across refreshes", () => {
+  localStorage.clear();
+  const rows = [{ id: "a", state: "running" }, { id: "b", state: "queued" },
+    { id: "c", state: "completed", summary: JSON.stringify({ duration_api_ms: 1, result: "Ready" }) }];
+  const view = mount(rows, false);
+  const header = (key: string) => view.stream.querySelector<HTMLButtonElement>(
+    '[data-subs-group="' + key + '"] button')!;
+  expect(view.stream.querySelector('[data-subs-group="done"] .fw-subs-card-body')?.textContent).toBe("Ready");
+  for (const key of ["in_progress", "waiting", "done"]) {
+    const button = header(key);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    button.click();
+    expect(button.nextElementSibling?.hasAttribute("hidden")).toBe(true);
+    expect(button.querySelector(".fw-subs-count")?.textContent).toBe("1");
+  }
+  header("waiting").click();
+  header("done").focus();
+  view.refresh();
+  expect(document.activeElement).toBe(header("done"));
+  expect(header("waiting").getAttribute("aria-expanded")).toBe("true");
+  expect(header("done").getAttribute("aria-expanded")).toBe("false");
+  expect(header("in_progress").getAttribute("aria-expanded")).toBe("false");
+  expect(mount(rows, true).stream.querySelector('[data-subs-group="done"] button')
+    ?.getAttribute("aria-expanded")).toBe("false");
 });

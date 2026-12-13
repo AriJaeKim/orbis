@@ -241,6 +241,8 @@ fn maximum_size_prompt_stays_in_stdin_and_immediate_completion_emits_once() {
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
         [
+            "--ask-for-approval",
+            "never",
             "exec",
             "--json",
             "--model",

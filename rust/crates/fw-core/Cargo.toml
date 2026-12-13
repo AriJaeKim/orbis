@@ -10,6 +10,7 @@ default = ["signing"]
 signing = ["dep:ed25519-dalek", "dep:curve25519-dalek"]
 
 [dependencies]
+pulp = { version = "=0.22.3", default-features = false, features = ["std", "x86-v3", "x86-v4"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "arbitrary_precision"] }

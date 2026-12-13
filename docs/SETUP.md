@@ -36,7 +36,21 @@ fw-daemon --status --json
 fleet-watch doctor --json
 ```
 
+`fw-daemon`, `fleet-watch`, and `fw-mcp` share one default data folder: `FW_SKILL_DIR`, then `FLEET_WATCH_SKILL_DIR`, then `skills/usage-ledger` under `CLAUDE_CONFIG_DIR` (default `~/.claude`). On Windows, `fw-daemon` is a console program: `--run` stays in your terminal, and `--status --json` and `--start --no-task --json` print to it. `fw-daemon --stop` leaves a `daemon/stopped.json` marker so logon and supervisors do not restart the daemon. Running `fw-daemon --run` from a terminal, or `fw-daemon --start`, clears the marker. A background or supervised `--run` keeps honoring it and prints `"started": false` with `"reason": "stopped_marker_present"`.
+
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
+
+## Share local data between two builds
+
+Use matching builds with shared-state support. Start the primary first. Run the dev build in the foreground against the same daemon directory, for example:
+
+```sh
+fw-daemon --run --staging --shared-state --state-dir "<daemon-dir>" --port 39280 --web-index "<dev-install>/web/index.html"
+```
+
+This grants dev write access to the primary's data. Changes persist after dev exits. The primary owns the heartbeat and scheduled runs. Dev can edit schedules but cannot run them manually. Stop the dev process directly. Service commands and the shared stop marker belong to the primary.
+
+The secondary uses `daemon.staging.lock`, `daemon.staging.log` and its own bearer in `local-api.staging.json`. Its default port is 39280 even if the shared config sets a production port. Use `--config <file>` to select a daemon startup config. Relative paths inside it resolve from the skill directory. For shared staging, `--web-index` takes precedence over `FW_WEB_INDEX_HTML`, then the configured index and normal bundle discovery. Omit `--shared-state` and use the default staging directory for isolated testing.
 
 ## File visibility
 
@@ -122,6 +136,20 @@ using `local` or the peer's full Tailscale DNS name. A larger weight gives a hos
 ## Read-only MCP without a watcher
 
 Configure the client's stdio server to run the trusted local `fw-mcp` executable. Review the tools and client permissions before enabling the connection.
+For clients using `mcpServers`, replace both example paths with your executable and the same skill directory used by the daemon.
+
+```json
+{
+  "mcpServers": {
+    "fleet-watch": {
+      "command": "C:/Tools/fw-mcp.exe",
+      "args": ["--skill-dir", "C:/FleetWatch/data"]
+    }
+  }
+}
+```
+
+For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
 
 ## Read-only health report
 

@@ -2909,7 +2909,10 @@ impl ThreadStore {
         if crate::storage::regular_exists_no_follow(&path)? {
             return Err(StoreError::AlreadyExists(format!("delegate {id}")));
         }
-        let provider = validate_provider_name(&input.provider)?;
+        let provider = match input.provider.as_str() {
+            "qwen4" | "colab" => input.provider,
+            _ => validate_provider_name(&input.provider)?,
+        };
         validate_model(&input.model)?;
         let worktree = validate_worktree(input.worktree)?;
         let record = DelegateRun {

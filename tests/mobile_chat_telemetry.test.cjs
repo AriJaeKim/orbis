@@ -1,0 +1,281 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+
+function section(start, end) {
+  const i = html.indexOf(start);
+  const j = html.indexOf(end, i);
+  assert.ok(i >= 0 && j > i, start);
+  return html.slice(i, j);
+}
+
+test("quota subtitle uses the displayed meters through a raw background refresh", () => {
+  const elements = {};
+  const state = { providers: [
+    { id: "claude", win5h: 0 }, { id: "codex", win7d: 2 }, { id: "gemini", win7d: 95.6 }
+  ], maximizeUsage: { enabled: true, modules: { spillover: true } } };
+  const ctx = vm.createContext({ state, liveData: { providers: { claude: {} } },
+    MAX_USAGE_LEVERS: [{ key: "spillover", gain: 1 }], $: id => elements[id] ??= {} });
+  vm.runInContext(section("function fmtPctOrUnknown(", "function buildLiveProviders(") +
+    section("function cloudQuota(", "function setMaxUsageEnabled("), ctx);
+  ctx.syncTimelineQuotaSummary();
+  const pill = elements.timelineQuotaSummaryPill;
+  const sub = elements.timelineQuotaSummarySub;
+  assert.equal(pill.textContent, "Claude 0% · Codex 2% · Gemini 95.6%");
+  assert.match(sub.textContent, /Codex active \(2%\).*Claude active \(0%\).*Gemini active \(95.6%\)/);
+  state.providers[1].unknown = true;
+  state.providers[2] = { id: "gemini", win5h: 23 };
+  ctx.syncTimelineQuotaSummary();
+  assert.equal(pill.textContent, "Claude 0% · Codex Unknown · Gemini 23%");
+  assert.equal(ctx.computeMaxUsageProjection().unknownProviders.map(p => p.name).join(), "Codex");
+  state.providers[0].win5h = null;
+  state.providers[2].win5h = NaN;
+  ctx.syncTimelineQuotaSummary();
+  assert.match(sub.textContent, /All cloud readings unknown/);
+  assert.doesNotMatch(pill.textContent, /0%/);
+});
+
+test("Qwen4 shows independent host and commit measurements and keeps port in footer", () => {
+  const ctx = vm.createContext({ state: { providers: [] }, fmtClockShort: () => "" });
+  const start = html.indexOf("function buildLiveProviders(");
+  const body = html.slice(html.indexOf("    const provs = (data && data.providers)", start), html.indexOf("  function buildLiveInbox(", start));
+  vm.runInContext(section("function fmtPctOrUnknown(", "function buildLiveProviders(") + "function cards(data) {" + body, ctx);
+  for (const commit_pct of [82.6, null]) {
+    const q = ctx.cards({ hardware: { ram: { used_pct: 81.8, commit_pct } },
+      services: { qwen4_local: { up: true, latency_ms: 7 } } }).find(p => p.id === "qwen4");
+    assert.deepEqual([q.short, q.win5h, q.bar2Label, q.win7d], ["Host RAM", 81.8, "Commit RAM", commit_pct]);
+    assert.equal(q.remainingText, "UP :8096 · 7ms");
+  }
+});
+
+function nativeChat(fetch) {
+  const stream = { children: [], appendChild(node) { this.children.push(node); } };
+  const ctx = vm.createContext({
+    fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
+    window: {}, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
+    allThreads: [], titleEl: {}, orchTitleEl: {}, srcTagEl: {}, isDockedOrch: true, orchStream: stream,
+    document: { getElementById() {}, createElement: () => ({ dataset: {}, append(...children) { this.children = children; } }) },
+    $: () => ctx.inline, renderThreadList() {}, saveMainConsoleSnapshot() {}, restoreMainConsoleView() {}, setDrawerOpen() {},
+    isMainConsoleThread: () => false, draft: {}, inline: {}, updateGoalClarity() {}
+  });
+  vm.runInContext(section("function esc(s) {", "function setDrawerOpen(") +
+    section("async function sendT3Draft(", "function renderAttachments(") +
+    section("const T3_ROOT =", "function t3List(") +
+    section("let nativeT3 =", "window.__fwLoadChatThread =") +
+    section("async function submitComposer(", "    if (!(submitOpts && submitOpts.skipNlRoute)") +
+    "throw Error('Unexpected overview dispatch'); }" +
+    "async function submit() {" + section("let message = draft.value.trim();", "// With Ad-Hoc on") +
+    "throw Error('Unexpected local dispatch'); }", ctx);
+  return ctx;
+}
+
+test("native composer reads and replies to the same encoded T3 thread", async () => {
+  const requests = [];
+  const ctx = nativeChat(async (url, init) => {
+    requests.push({ url, init });
+    if (init.method === "POST") return { ok: true, json: async () => ({ accepted: true }) };
+    return { ok: true, json: async () => ({ messages: [{ role: "assistant", content: "Done", truncated: true }] }) };
+  });
+  await ctx.loadThread("t3:a/b", null, { id: "a/b", title: "Work" });
+  assert.equal(ctx.orchTitleEl.textContent, "Work");
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Done [truncated]");
+  ctx.draft.value = "Continue";
+  await ctx.submit();
+  const path = "/v1/integrations/t3/threads/a%2Fb";
+  assert.equal(requests[0].url, path);
+  assert.equal(requests[1].url, path + "/send");
+  assert.equal(requests[1].init.method, "POST");
+  assert.deepEqual(JSON.parse(requests[1].init.body), { message: "Continue" });
+  assert.equal(ctx.draft.value, "");
+  await ctx.loadThread("main-console");
+  assert.equal(ctx.window.__fwCurrentT3(), null);
+});
+
+test("a late T3 transcript cannot replace the main console", async () => {
+  let finish;
+  const ctx = nativeChat(() => new Promise(resolve => { finish = resolve; }));
+  const pending = ctx.loadThread("t3:late", null, { id: "late" });
+  await ctx.loadThread("main-console");
+  finish({ ok: true, json: async () => ({ messages: [{ content: "late" }] }) });
+  await pending;
+  assert.equal(ctx.orchStream.children.length, 0);
+});
+
+test("overview replies retain the draft on unconfirmed T3 delivery", async () => {
+  const ctx = nativeChat(async (url, init) => {
+    if (init.method === "POST") throw Error("disconnected");
+    return { ok: true, json: async () => ({ messages: [] }) };
+  });
+  let warning;
+  ctx.window.alert = text => { warning = text; };
+  await ctx.loadThread("t3:work", null, { id: "work" });
+  ctx.inline.value = "Continue";
+  assert.equal((await ctx.submitComposer()).ok, false);
+  assert.equal(ctx.inline.value, "Continue");
+  assert.match(warning, /unconfirmed/);
+});
+
+test("image alone enables docked T3 Send and only confirmed uploads are removed", async () => {
+  let finish;
+  const posts = [];
+  const ctx = nativeChat(async (_, init) => {
+    if (!init.method) return { ok: true, json: async () => ({ messages: [] }) };
+    posts.push(JSON.parse(init.body));
+    assert.ok(init.signal instanceof AbortSignal);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  await ctx.loadThread("t3:photo", null, { id: "photo" });
+  Object.assign(ctx, { liveRunning: () => false, demoRunning: false, stopInlineBtn: null,
+    send: { classList: { remove() {} }, setAttribute() {} } });
+  vm.runInContext(section("function syncRunningComposerButtons()", "function setOrchSendRunning("), ctx);
+  ctx.draft.value = "";
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, true);
+  ctx.state.attachments.push({ upload_id: "att-photo.png" });
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, false);
+  const pending = ctx.submit();
+  await ctx.submit();
+  assert.deepEqual(posts, [{ message: "", upload_ids: ["att-photo.png"] }]);
+  const later = { upload_id: "att-later.png" };
+  ctx.state.attachments.push(later);
+  ctx.draft.value = "Next";
+  finish({ ok: true, json: async () => ({ accepted: true }) });
+  await pending;
+  assert.deepEqual(ctx.state.attachments, [later]);
+  assert.equal(ctx.draft.value, "Next");
+  assert.equal(ctx.window.__fwCurrentT3().sending, false);
+});
+
+test("overview preserves failed uploads and retries an image without a caption", async () => {
+  let attempts = 0;
+  const ctx = nativeChat(async (_, init) => {
+    if (!init.method) return { ok: true, json: async () => ({ messages: [] }) };
+    attempts++;
+    return { ok: true, json: async () => ({ accepted: attempts > 1 }) };
+  });
+  const warnings = [];
+  ctx.window.alert = message => warnings.push(message);
+  await ctx.loadThread("t3:photo", null, { id: "photo" });
+  ctx.inline.value = "";
+  ctx.state.attachments.push({ data_url: "data:image/png;base64,AA==" });
+  assert.equal((await ctx.submitComposer()).ok, false);
+  assert.match(warnings.pop(), /smaller PNG/);
+  assert.equal(attempts, 0);
+  ctx.state.attachments[0] = { upload_id: "att-photo.png" };
+  assert.equal((await ctx.submitComposer()).ok, false);
+  assert.match(warnings.pop(), /unconfirmed/);
+  assert.equal(ctx.state.attachments.length, 1);
+  assert.equal(ctx.window.__fwCurrentT3().sending, false);
+  assert.equal((await ctx.submitComposer()).ok, true);
+  assert.equal(ctx.state.attachments.length, 0);
+});
+
+test("native wake summaries hide encoded IDs and preserve escaped details in both layouts", async () => {
+  const messages = [
+    'Delegated task node:delegated-task:command%3Amcp%3Aabc "Slice <two>" completed.\n<img onerror=bad>',
+    "Update on pull request #175\nchecks pending",
+    "Pull request #176 was merged into dev",
+    "Explain Update on pull request #175",
+  ].map(content => ({ role: "user", content }));
+  const ctx = nativeChat(async () => ({ ok: true, json: async () => ({ messages }) }));
+  await ctx.loadThread("t3:events", null, { id: "events" });
+  const bodies = ctx.orchStream.children.map(row => row.children.at(-1));
+  assert.match(bodies[0].innerHTML, /^<details class="fw-t3-wake"><summary>Delegate completed · Slice &lt;two&gt;<\/summary>/);
+  assert.match(bodies[0].innerHTML, /command%3Amcp%3Aabc.*\n&lt;img onerror=bad&gt;/);
+  assert.match(bodies[1].innerHTML, /<summary>PR #175 update<\/summary>/);
+  assert.match(bodies[2].innerHTML, /<summary>PR #176 merged<\/summary>/);
+  assert.equal(bodies[3].textContent, messages[3].content);
+  ctx.isDockedOrch = false;
+  ctx.MAIN_CONSOLE_TITLE = "Main";
+  const rich = [];
+  ctx.window.fwRenderRichText = (_, text) => rich.push(text);
+  ctx.streamEl = { querySelectorAll: selector => selector.includes("fw-chat-bubble")
+    ? bodies.map(body => ({ querySelector: () => body.innerHTML })) : [] };
+  ctx.renderConversation("t3:events", {}, messages, [], true);
+  assert.ok(ctx.streamEl.innerHTML.includes(bodies[0].innerHTML));
+  assert.deepEqual(rich, [messages.at(-1).content]);
+  ctx.renderConversation("other", {}, messages, []);
+  assert.doesNotMatch(ctx.streamEl.innerHTML, /<details/);
+});
+
+const CHILD = "thread:delegated-task:abc123";
+const wakeHeader = (title, status = "completed", child = CHILD) =>
+  "Delegated task node:delegated-task:command%3Amcp%3Aabc (" + title + ") in child thread " + child + " [" + status + "]:\nbody";
+const wakeCtx = () => nativeChat(async () => ({ ok: true, json: async () => ({ messages: [] }) }));
+
+test("delegate wake extracts a parenthesized title, nested parens included, and links the child thread", () => {
+  const out = wakeCtx().t3WakeMarkup(wakeHeader("Orbis: Fix bubble (menu-zoom clamp)"));
+  assert.match(out, /<summary><span class="fw-t3-wake-title">Delegate completed \u00b7 Orbis: Fix bubble \(menu-zoom clamp\)<\/span>/);
+  assert.match(out, /<button type="button" class="fw-t3-wake-link" data-t3-thread-id="thread:delegated-task:abc123" data-t3-thread-title="Orbis: Fix bubble \(menu-zoom clamp\)">Open thread \u2197<\/button><\/summary>/);
+  assert.doesNotMatch(out.split("</summary>")[0], /command%3a|node:delegated-task:/i);
+});
+
+test("delegate wake reports each terminal status without reading statuses out of the title", () => {
+  const ctx = wakeCtx();
+  for (const status of ["completed", "failed", "cancelled", "canceled", "blocked", "finished"]) {
+    assert.match(ctx.t3WakeMarkup(wakeHeader("Ship it", status)), new RegExp("Delegate " + status + " \\u00b7 Ship it<"));
+  }
+  assert.match(ctx.t3WakeMarkup(wakeHeader("Retry failed uploads")), /Delegate completed \u00b7 Retry failed uploads</);
+});
+
+test("delegate wake truncates long titles and rejects raw encoded ids", () => {
+  const ctx = wakeCtx();
+  const long = ctx.t3WakeMarkup(wakeHeader("  " + "word ".repeat(30) + "  "));
+  const title = long.match(/<span class="fw-t3-wake-title">Delegate completed \u00b7 ([^<]*)<\/span>/)[1];
+  assert.ok(title.length <= 72 && title.endsWith("\u2026"), title);
+  const raw = ctx.t3WakeMarkup(wakeHeader("command%3Amcp%3Aabc"));
+  assert.match(raw, /<span class="fw-t3-wake-title">Delegate completed<\/span>/);
+  assert.match(raw, /data-t3-thread-title="thread:delegated-task:abc123"/);
+  const none = ctx.t3WakeMarkup("Delegated task node:delegated-task:command%3Amcp%3Aabc completed.");
+  assert.match(none, /^<details class="fw-t3-wake"><summary>Delegate completed<\/summary>/);
+  assert.doesNotMatch(none, /fw-t3-wake-link/);
+});
+
+test("delegate wake escapes hostile titles and thread ids and drops unsafe ids", () => {
+  const ctx = wakeCtx();
+  const out = ctx.t3WakeMarkup(wakeHeader('<img src=x onerror="bad()">', "completed", "thread:a&b=c;d"));
+  assert.doesNotMatch(out, /<img|onerror="/);
+  assert.match(out, /&lt;img src=x onerror=&quot;bad\(\)&quot;&gt;/);
+  assert.match(out, /data-t3-thread-id="thread:a&amp;b=c;d"/);
+  assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", 'thread:x"onmouseover="bad()')), /fw-t3-wake-link/);
+  assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "notathread:1")), /fw-t3-wake-link/);
+  assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "thread:<b>")), /fw-t3-wake-link/);
+});
+
+test("delegate wake link opens the child T3 thread without toggling the details", () => {
+  const ctx = wakeCtx();
+  const handlers = [];
+  const el = { addEventListener: (type, fn) => { if (type === "click") handlers.push(fn); } };
+  ctx.bindT3WakeLinks(el);
+  ctx.bindT3WakeLinks(el);
+  assert.equal(handlers.length, 1);
+  const calls = [];
+  ctx.loadThread = (...args) => calls.push(args);
+  const attrs = { "data-t3-thread-id": CHILD, "data-t3-thread-title": "Fix bubble" };
+  const link = { getAttribute: name => attrs[name] };
+  const event = target => ({ target, prevented: 0, stopped: 0,
+    preventDefault() { this.prevented++; }, stopPropagation() { this.stopped++; } });
+  const click = event({ closest: sel => sel === ".fw-t3-wake-link" ? link : null });
+  handlers[0](click);
+  assert.deepEqual([click.prevented, click.stopped], [1, 1]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["t3:" + CHILD, null, { id: CHILD, title: "Fix bubble", model: "T3" }]]);
+  const other = event({ closest: () => null });
+  handlers[0](other);
+  assert.deepEqual([other.prevented, other.stopped, calls.length], [0, 0, 1]);
+  attrs["data-t3-thread-title"] = "";
+  handlers[0](event({ closest: () => link }));
+  assert.equal(calls[1][2].title, CHILD);
+});
+
+test("delegate wake link renders in the docked stream and binds the stream once", async () => {
+  const messages = [{ role: "user", content: wakeHeader("Fix bubble") }];
+  const ctx = nativeChat(async () => ({ ok: true, json: async () => ({ messages }) }));
+  let binds = 0;
+  ctx.orchStream.addEventListener = () => { binds++; };
+  await ctx.loadThread("t3:events", null, { id: "events" });
+  await ctx.loadThread("t3:events", null, { id: "events" });
+  assert.equal(binds, 1);
+  assert.match(ctx.orchStream.children[0].children.at(-1).innerHTML, /class="fw-t3-wake-link"/);
+});

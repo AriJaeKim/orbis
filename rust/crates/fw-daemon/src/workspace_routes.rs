@@ -273,6 +273,7 @@ pub(crate) fn is_blocked_file(name: &str) -> bool {
         || low.ends_with(".env")
         || low == ".git"
         || low == "local-api.json"
+        || low == "local-api.staging.json"
         || low == "config.json"
         || low == ".npmrc"
         || low == ".netrc"

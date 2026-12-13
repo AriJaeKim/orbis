@@ -266,7 +266,7 @@ fn build_command_plan_with_effort(
         AgentProvider::Claude => {
             let claude_mode = match request.permission_mode {
                 PermissionMode::ReadOnly => "plan",
-                PermissionMode::Supervised => "default",
+                PermissionMode::Supervised => "manual",
                 PermissionMode::AutoAcceptEdits => "acceptEdits",
                 PermissionMode::Auto => "dontAsk",
                 PermissionMode::FullAccess => "bypassPermissions",
@@ -295,25 +295,22 @@ fn build_command_plan_with_effort(
             if let Some(effort) = effort {
                 effort.append_cli_args("codex", &mut args);
             }
-            match request.permission_mode {
-                PermissionMode::ReadOnly => {
-                    args.push("--sandbox".into());
-                    args.push("read-only".into());
+            // Approval is a global Codex option, before exec. Never grant an
+            // unsandboxed retry for unattended workspace edits.
+            let sandbox = match request.permission_mode {
+                PermissionMode::ReadOnly | PermissionMode::Supervised => {
+                    Some(("read-only", "never"))
                 }
-                PermissionMode::Supervised => {
-                    args.push("--sandbox".into());
-                    args.push("read-only".into());
+                PermissionMode::AutoAcceptEdits | PermissionMode::Auto => {
+                    Some(("workspace-write", "never"))
                 }
-                PermissionMode::AutoAcceptEdits => {
-                    args.push("--sandbox".into());
-                    args.push("workspace-write".into());
-                }
-                PermissionMode::Auto => {
-                    args.push("--full-auto".into());
-                }
-                PermissionMode::FullAccess => {
-                    args.push("--dangerously-bypass-approvals-and-sandbox".into());
-                }
+                PermissionMode::FullAccess => None,
+            };
+            if let Some((sandbox, approval)) = sandbox {
+                args.splice(..0, ["--ask-for-approval".into(), approval.into()]);
+                args.extend(["--sandbox".into(), sandbox.into()]);
+            } else {
+                args.push("--dangerously-bypass-approvals-and-sandbox".into());
             }
             args.push("-".into());
             ("codex".to_owned(), args, Some(request.prompt.clone()))
@@ -1543,6 +1540,7 @@ pub(crate) fn validate_delegate_fields(
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
     store: Arc<Mutex<ThreadStore>>,
+    pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
     pub(crate) delegate_logs_enabled: bool,
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
@@ -1573,6 +1571,7 @@ impl SessionService {
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            loopback_executor: None,
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
             runner,
@@ -1856,6 +1855,115 @@ impl SessionService {
         Ok(permission_mode)
     }
 
+    fn persist_delegate(
+        &self,
+        mut input: NewDelegate,
+        batch: Option<&DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, ServiceError> {
+        let store = self.store.lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        let Some(batch) = batch else {
+            return Ok(store.create_delegate(input, now)?);
+        };
+        let id = match input.id.take() {
+            Some(id) => id,
+            None => crate::threads::generate_id("del")?,
+        };
+        input.id = Some(id.clone());
+        let parent = input.parent_thread_id.clone();
+        self.inbox
+            .register_batch_member(&parent, batch, &id, || store.create_delegate(input, now))
+            .map_err(|err| match err {
+                BatchAdmissionError::AtCapacity => ServiceError::Unavailable("delegate_batch_at_capacity"),
+                BatchAdmissionError::Conflict => ServiceError::Conflict("delegate batch membership conflict".into()),
+                BatchAdmissionError::Persist(err) => err.into(),
+            })
+    }
+
+    pub(crate) fn create_loopback_delegate(
+        &self,
+        mut input: NewDelegate,
+        prompt: String,
+        pinned: Option<(crate::web_host_routes::HarnessPromptExecutor, String)>,
+        batch: Option<DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, ServiceError> {
+        use crate::web_host_routes::{ResolvedPromptRequest, is_forbidden_model};
+        let unavailable = match input.provider.as_str() {
+            "qwen4" => "qwen4_unavailable",
+            "colab" => "colab_unavailable",
+            _ => return Err(ServiceError::InvalidInput("invalid loopback provider".into())),
+        };
+        validate_model(&input.model)?;
+        if input.worktree.is_some() || is_forbidden_model(&input.model)
+            || prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES || prompt.contains('\0')
+        {
+            return Err(ServiceError::InvalidInput("invalid text-only delegate".into()));
+        }
+        self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly))?;
+        let (executor, default_model) = pinned.or_else(|| {
+            self.loopback_executor.as_ref().and_then(|exec| exec.delegate_endpoint(&input.provider))
+        })
+            .ok_or(ServiceError::Unavailable(unavailable))?;
+        let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
+        let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
+        if input.model == "auto" {
+            input.model = default_model;
+        }
+        let request = ResolvedPromptRequest {
+            prompt,
+            provider: input.provider.clone(),
+            model: Some(input.model.clone()),
+            effort: None,
+            project: None,
+            attachments: Vec::new(),
+            history: Vec::new(),
+            prompt_id: None,
+            permission_mode: None,
+        };
+        let run = self.persist_delegate(input, batch.as_ref(), now)?;
+        let sink = self.coordinated_sink();
+        let worker_sink = sink.clone();
+        let mut event = CompletionEvent {
+            run_id: run.id.clone(),
+            parent_thread_id: run.parent_thread_id.clone(),
+            provider: run.provider.clone(),
+            model: run.model.clone(),
+            state: DelegateState::Failed,
+            summary: Some(unavailable.into()),
+            emitted_at: now.to_rfc3339(),
+        };
+        let spawn_failure = event.clone();
+        let worker = std::thread::Builder::new().name("loopback-delegate".into()).spawn(move || {
+            let _permit = permit;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                executor.execute_via_loopback(&request)
+            }));
+            if let Ok(Ok(output)) = result
+                && !output.reply.trim().is_empty()
+            {
+                event.state = DelegateState::Completed;
+                event.summary = Some(truncate_at_char_boundary(&output.reply, MAX_SUMMARY_BYTES).0.into());
+                event.model = crate::harness_api::redact_text(&output.model);
+            }
+            event.emitted_at = Utc::now().to_rfc3339();
+            worker_sink.deliver(event);
+        });
+        if worker.is_err() {
+            sink.deliver(spawn_failure);
+            return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
+        }
+        let store = self.store.lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        let current = store.get_delegate(&run.id)?;
+        if current.state == DelegateState::Starting {
+            Ok(store.transition_delegate(&run.id, DelegateState::Working, None, now)?)
+        } else {
+            Ok(current)
+        }
+    }
+
     /// Persist a new delegate run, build its provider [`CommandPlan`], start it on the
     /// configured [`AgentRunner`], and wire completion-event delivery for parent wakeups.
     pub fn create_delegate(
@@ -1959,43 +2067,13 @@ impl SessionService {
             }
         };
 
-        let created = (|| {
-            let store = self
-                .store
-                .lock()
-                .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-            let parent = input.parent_thread_id;
-            let persist = |id| {
-                store.create_delegate(
-                    NewDelegate {
-                        id,
-                        parent_thread_id: parent.clone(),
-                        provider: provider.as_str().into(),
-                        model: input.model,
-                        worktree: input.worktree,
-                    },
-                    now,
-                )
-            };
-            let Some(batch) = &batch else {
-                return Ok(persist(input.id)?);
-            };
-            let id = match input.id {
-                Some(id) => id,
-                None => crate::threads::generate_id("del")?,
-            };
-            self.inbox
-                .register_batch_member(&parent, batch, &id, || persist(Some(id.clone())))
-                .map_err(|err| match err {
-                    BatchAdmissionError::AtCapacity => {
-                        ServiceError::Unavailable("delegate_batch_at_capacity")
-                    }
-                    BatchAdmissionError::Conflict => {
-                        ServiceError::Conflict("delegate batch membership conflict".into())
-                    }
-                    BatchAdmissionError::Persist(err) => err.into(),
-                })
-        })();
+        let created = self.persist_delegate(NewDelegate {
+            id: input.id,
+            parent_thread_id: input.parent_thread_id,
+            provider: provider.as_str().into(),
+            model: input.model,
+            worktree: input.worktree,
+        }, batch.as_ref(), now);
         let created = match created {
             Ok(created) => created,
             Err(err) => {
@@ -2199,7 +2277,7 @@ pub(crate) mod tests {
                     "--model",
                     "claude-opus-4-6",
                     "--permission-mode",
-                    "default",
+                    "manual",
                 ],
             ),
             (
@@ -2207,6 +2285,8 @@ pub(crate) mod tests {
                 "gpt-5.3-codex",
                 "codex",
                 vec![
+                    "--ask-for-approval",
+                    "never",
                     "exec",
                     "--json",
                     "--model",
@@ -2980,7 +3060,7 @@ pub(crate) mod tests {
     fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
         let claude_expected = [
             (PermissionMode::ReadOnly, "plan"),
-            (PermissionMode::Supervised, "default"),
+            (PermissionMode::Supervised, "manual"),
             (PermissionMode::AutoAcceptEdits, "acceptEdits"),
             (PermissionMode::Auto, "dontAsk"),
             (PermissionMode::FullAccess, "bypassPermissions"),
@@ -3007,28 +3087,27 @@ pub(crate) mod tests {
             );
         }
 
-        let codex_expected: &[(PermissionMode, &[&str])] = &[
-            (PermissionMode::ReadOnly, &["--sandbox", "read-only"]),
-            (
-                PermissionMode::Supervised,
-                &["--sandbox", "read-only"],
-            ),
-            (
-                PermissionMode::AutoAcceptEdits,
-                &["--sandbox", "workspace-write"],
-            ),
-            (PermissionMode::Auto, &["--full-auto"]),
-            (
-                PermissionMode::FullAccess,
-                &["--dangerously-bypass-approvals-and-sandbox"],
-            ),
+        let codex_expected = [
+            (PermissionMode::ReadOnly, Some(("never", "read-only"))),
+            (PermissionMode::Supervised, Some(("never", "read-only"))),
+            (PermissionMode::AutoAcceptEdits, Some(("never", "workspace-write"))),
+            (PermissionMode::Auto, Some(("never", "workspace-write"))),
+            (PermissionMode::FullAccess, None),
         ];
-        for &(mode, extra) in codex_expected {
+        for (mode, policy) in codex_expected {
             let mut req = sample_request(AgentProvider::Codex, "gpt-5.3-codex");
             req.permission_mode = mode;
             let plan = build_command_plan(&req).unwrap();
-            let mut expected = vec!["exec", "--json", "--model", "gpt-5.3-codex"];
-            expected.extend_from_slice(extra);
+            let mut expected = Vec::new();
+            if let Some((approval, _)) = policy {
+                expected.extend(["--ask-for-approval", approval]);
+            }
+            expected.extend(["exec", "--json", "--model", "gpt-5.3-codex"]);
+            if let Some((_, sandbox)) = policy {
+                expected.extend(["--sandbox", sandbox]);
+            } else {
+                expected.push("--dangerously-bypass-approvals-and-sandbox");
+            }
             expected.push("-");
             assert_eq!(plan.args, expected);
             assert_eq!(

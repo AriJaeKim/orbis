@@ -9,7 +9,7 @@
 
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -102,6 +102,86 @@ pub const SCHEDULES_CONFIG_KEY: &str = "daemon_schedules";
 
 /// Valid per-schedule `reasoning_effort` values (`#45953`/`#51384`).
 pub const VALID_REASONING_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Default per-tick cadence dispatch cap for the daemon (`runtime.rs`); a bare
+/// [`ScheduleService::new`] stays unlimited so library callers keep their behaviour.
+pub const DEFAULT_MAX_DISPATCHES_PER_TICK: usize = 1;
+pub const MIN_MAX_DISPATCHES_PER_TICK: usize = 1;
+pub const MAX_MAX_DISPATCHES_PER_TICK: usize = 4;
+/// Cadence-due runs are deferred while host RAM is above this percentage
+/// (same ceiling as the RAG auto-sync guard in `rag_indexer.rs`).
+pub const DEFAULT_MAX_RAM_PERCENT: f64 = 85.0;
+pub const MIN_MAX_RAM_PERCENT: f64 = 10.0;
+pub const MAX_MAX_RAM_PERCENT: f64 = 100.0;
+/// A scheduled occurrence that fails with a transient CLI process error is
+/// retried at most this many times, then recorded as failed.
+pub const MAX_TRANSIENT_RETRIES: u32 = 1;
+pub const TRANSIENT_RETRY_BACKOFF_MS: i64 = 60_000;
+/// `last_deferred_reason` while the host RAM ceiling holds back cadence runs.
+pub const SCHEDULE_DEFER_REASON_RAM: &str = "ram_ceiling";
+
+/// Host RAM usage in percent; `None` means unreadable, which never blocks a run.
+pub type RamProbe = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
+
+/// Resource guards for cadence-due dispatch (`daemon_schedules` in config.json:
+/// `max_dispatches_per_tick`, `max_ram_percent`). Manual runs are never capped or
+/// RAM-deferred; they only use up the tick's dispatch budget first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScheduleResourceLimits {
+    /// Cadence-class dispatches (due schedules, built-in loops, retries) per tick.
+    /// `None` is unlimited. Runs over the cap stay due for the next tick.
+    pub max_dispatches_per_tick: Option<usize>,
+    /// Defer cadence-class dispatch while host RAM is above this percentage.
+    pub max_ram_percent: f64,
+    /// Wait before the one automatic retry of a transient CLI failure.
+    pub transient_retry_backoff_ms: i64,
+}
+
+impl Default for ScheduleResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_dispatches_per_tick: None,
+            max_ram_percent: DEFAULT_MAX_RAM_PERCENT,
+            transient_retry_backoff_ms: TRANSIENT_RETRY_BACKOFF_MS,
+        }
+    }
+}
+
+impl ScheduleResourceLimits {
+    /// What the daemon runs with when `daemon_schedules` omits the knobs: one
+    /// cadence dispatch per tick, so a top-of-the-hour burst or a wake from sleep
+    /// never stampedes parallel threads and builds.
+    pub fn daemon_default() -> Self {
+        Self {
+            max_dispatches_per_tick: Some(DEFAULT_MAX_DISPATCHES_PER_TICK),
+            ..Self::default()
+        }
+    }
+
+    /// Read `daemon_schedules.max_dispatches_per_tick` and `.max_ram_percent`.
+    /// Out-of-range numbers are clamped (`1..=4` and `10..=100`); missing or
+    /// non-numeric values keep the daemon defaults.
+    pub fn from_config(config: &serde_json::Value) -> Self {
+        let section = &config[SCHEDULES_CONFIG_KEY];
+        let mut limits = Self::daemon_default();
+        if let Some(n) = section["max_dispatches_per_tick"]
+            .as_f64()
+            .filter(|n| n.is_finite())
+        {
+            let clamped = n
+                .round()
+                .clamp(MIN_MAX_DISPATCHES_PER_TICK as f64, MAX_MAX_DISPATCHES_PER_TICK as f64);
+            limits.max_dispatches_per_tick = Some(clamped as usize);
+        }
+        if let Some(pct) = section["max_ram_percent"]
+            .as_f64()
+            .filter(|n| n.is_finite())
+        {
+            limits.max_ram_percent = pct.clamp(MIN_MAX_RAM_PERCENT, MAX_MAX_RAM_PERCENT);
+        }
+        limits
+    }
+}
 
 /// Opt-in switch for stored schedules (`daemon_schedules` in config.json):
 /// `{"enabled": true, "tick_interval_secs": 15}`. Off by default; only the JSON
@@ -940,9 +1020,18 @@ impl ScheduleStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
         let path = path.as_ref().to_path_buf();
+        let map = Self::read_records(&path)?;
+        Ok(Self {
+            path: Some(path),
+            items: Mutex::new(map),
+            ..Self::in_memory()
+        })
+    }
+
+    fn read_records(path: &Path) -> Result<BTreeMap<String, ScheduleRecord>, ScheduleError> {
         let mut map = BTreeMap::new();
-        if crate::storage::regular_exists_no_follow(&path)? {
-            let bytes = crate::storage::read(&path, MAX_SCHEDULES_FILE_BYTES)?;
+        if crate::storage::regular_exists_no_follow(path)? {
+            let bytes = crate::storage::read(path, MAX_SCHEDULES_FILE_BYTES)?;
             let raw = String::from_utf8(bytes)
                 .map_err(|e| ScheduleError::Io(format!("corrupt schedules file: {e}")))?;
             let parsed: PersistedSchedules = serde_json::from_str(&raw)
@@ -975,17 +1064,26 @@ impl ScheduleStore {
                 map.insert(item.id.clone(), item);
             }
         }
-        Ok(Self {
-            path: Some(path),
-            items: Mutex::new(map),
-            due_hint: crate::due_hint::DueHint::new(),
-            #[cfg(test)]
-            fail_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            persist_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            scan_count: AtomicUsize::new(0),
-        })
+        Ok(map)
+    }
+
+    fn snapshot(
+        &self,
+        require_fresh: bool,
+    ) -> Result<MutexGuard<'_, BTreeMap<String, ScheduleRecord>>, ScheduleError> {
+        let mut map = self.items.lock()
+            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        // Atomic replacement gives readers a complete document even during edits.
+        if let Some(path) = &self.path {
+            match Self::read_records(path) {
+                Ok(records) => *map = records,
+                Err(err) if require_fresh => return Err(err),
+                // Preserve the last committed view on a failed read. Never write or
+                // schedule from that fallback.
+                Err(_) => {}
+            }
+        }
+        Ok(map)
     }
 
     fn persist_locked(&self, map: &BTreeMap<String, ScheduleRecord>) -> Result<(), ScheduleError> {
@@ -1019,10 +1117,20 @@ impl ScheduleStore {
         &self,
         f: impl FnOnce(&mut BTreeMap<String, ScheduleRecord>) -> Result<(bool, T), ScheduleError>,
     ) -> Result<T, ScheduleError> {
-        let mut map = self
-            .items
-            .lock()
-            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        // Serialize the entire read/modify/replace across primary and staging.
+        let _writer = if let Some(path) = &self.path {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::storage::ensure_dir_no_reparse(parent)?;
+            }
+            Some(fw_core::storage::lock_sidecar(
+                &path.with_extension("json.lock"),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+            )?)
+        } else {
+            None
+        };
+        let mut map = self.snapshot(true)?;
         let mut staged = map.clone();
         let (changed, result) = f(&mut staged)?;
         if changed {
@@ -1095,10 +1203,7 @@ impl ScheduleStore {
         &self,
         category: Option<ScheduleCategory>,
     ) -> Result<Vec<ScheduleRecord>, ScheduleError> {
-        let map = self
-            .items
-            .lock()
-            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        let map = self.snapshot(false)?;
         Ok(map
             .values()
             .filter(|r| category.is_none_or(|c| r.category == c))
@@ -1107,10 +1212,7 @@ impl ScheduleStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ScheduleRecord>, ScheduleError> {
-        let map = self
-            .items
-            .lock()
-            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        let map = self.snapshot(false)?;
         Ok(map.get(id).cloned())
     }
 
@@ -1437,20 +1539,42 @@ impl ScheduleStore {
         self.tick_due_with_quota(now_ms, || &quota)
     }
 
+    /// Active schedules due at or before `now_ms`, without firing or mutating any.
+    pub fn count_due(&self, now_ms: i64) -> usize {
+        if self.due_hint.is_idle(now_ms) {
+            return 0;
+        }
+        self.items.lock().map_or(0, |map| {
+            map.values()
+                .filter(|record| record.status == ScheduleStatus::Active)
+                .filter(|record| record.next_run_at_ms.is_some_and(|due| due <= now_ms))
+                .count()
+        })
+    }
+
     fn tick_due_with_quota<'a>(
         &self,
         now_ms: i64,
         quota_windows: impl FnOnce() -> &'a ScheduleQuotaWindows,
     ) -> Result<Vec<DueScheduleRun>, ScheduleError> {
-        if self.due_hint.is_idle(now_ms) {
+        self.tick_due_capped(now_ms, quota_windows, None)
+    }
+
+    /// Like [`ScheduleStore::tick_due`], but fires at most `max_runs` schedules
+    /// (earliest due first); the rest are left untouched and due for the next tick.
+    fn tick_due_capped<'a>(
+        &self,
+        now_ms: i64,
+        quota_windows: impl FnOnce() -> &'a ScheduleQuotaWindows,
+        max_runs: Option<usize>,
+    ) -> Result<Vec<DueScheduleRun>, ScheduleError> {
+        // An external edit can move a persisted deadline earlier.
+        if self.path.is_none() && self.due_hint.is_idle(now_ms) {
             return Ok(Vec::new());
         }
         let read_version = self.due_hint.version();
         let earliest_due_ms = {
-            let map = self
-                .items
-                .lock()
-                .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+            let map = self.snapshot(true)?;
             #[cfg(test)]
             self.scan_count.fetch_add(1, Ordering::SeqCst);
             map.values()
@@ -1467,16 +1591,20 @@ impl ScheduleStore {
             let mut due = Vec::new();
             let mut changed = false;
 
-            for record in staged.values_mut() {
-                if record.status != ScheduleStatus::Active {
-                    continue;
+            let mut order: Vec<(i64, String)> = staged
+                .values()
+                .filter(|record| record.status == ScheduleStatus::Active)
+                .filter_map(|record| Some((record.next_run_at_ms?, record.id.clone())))
+                .filter(|(scheduled_for_ms, _)| *scheduled_for_ms <= now_ms)
+                .collect();
+            order.sort();
+            for (scheduled_for_ms, id) in order {
+                if max_runs.is_some_and(|max| due.len() >= max) {
+                    break;
                 }
-                let Some(scheduled_for_ms) = record.next_run_at_ms else {
+                let Some(record) = staged.get_mut(&id) else {
                     continue;
                 };
-                if scheduled_for_ms > now_ms {
-                    continue;
-                }
 
                 if let Some(recovery_ms) = quota_recovery_fire_ms(
                     &record.cadence,
@@ -1569,10 +1697,7 @@ impl ScheduleStore {
         after_ms: i64,
     ) -> Result<SchedulePreview, ScheduleError> {
         let cadence = {
-            let map = self
-                .items
-                .lock()
-                .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+            let map = self.snapshot(false)?;
             map.get(id)
                 .map(|record| record.cadence.clone())
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?
@@ -1596,10 +1721,7 @@ impl ScheduleStore {
         now_ms: i64,
     ) -> Result<SavedSchedulePreview, ScheduleError> {
         let record = {
-            let map = self
-                .items
-                .lock()
-                .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+            let map = self.snapshot(false)?;
             map.get(schedule_id)
                 .cloned()
                 .ok_or_else(|| ScheduleError::NotFound(schedule_id.to_owned()))?
@@ -1730,6 +1852,13 @@ pub struct ScheduleTickReport {
     pub succeeded: usize,
     /// Runs whose dispatcher returned `Err` or panicked.
     pub failed: usize,
+    /// Cadence-class runs (due schedules, built-in loops, retries) held back this
+    /// tick because host RAM was above the ceiling. They stay due; never failed.
+    pub deferred_ram: usize,
+    /// Cadence-due schedules over `max_dispatches_per_tick`, left due for the next tick.
+    pub deferred_cap: usize,
+    /// Runs that hit a transient CLI failure and were queued for their one retry.
+    pub retried: usize,
     /// First store error of the tick (collect or outcome write), if any.
     pub store_error: Option<String>,
     /// First `loops-config.json` load error of the tick, if any (kept separate
@@ -1758,6 +1887,32 @@ pub struct ScheduleService {
     modular_choices: Option<crate::modular_choices::ModularChoicesStore>,
     loop_states: Mutex<BTreeMap<String, LoopScheduleState>>,
     keep_awake: Option<Arc<crate::keep_awake::KeepAwake>>,
+    limits: ScheduleResourceLimits,
+    ram_probe: Option<RamProbe>,
+    last_deferred_reason: Mutex<Option<String>>,
+    retries: Mutex<RetryState>,
+}
+
+/// One-shot transient-failure retries waiting out their backoff.
+#[derive(Default)]
+struct RetryState {
+    waiting: Vec<RetryEntry>,
+    /// Occurrences that already used their retry.
+    attempted: BTreeSet<String>,
+}
+
+struct RetryEntry {
+    run: DueScheduleRun,
+    ready_at_ms: i64,
+}
+
+/// A CLI process failure worth one automatic retry (resource spike, not a bad prompt).
+fn is_transient_cli_failure(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("cli_failed")
+        && ["exit 101", "process_error", "timed out", "temporarily unavailable"]
+            .iter()
+            .any(|marker| reason.contains(marker))
 }
 
 impl ScheduleService {
@@ -1798,7 +1953,109 @@ impl ScheduleService {
             modular_choices: None,
             loop_states: Mutex::new(BTreeMap::new()),
             keep_awake: None,
+            limits: ScheduleResourceLimits::default(),
+            ram_probe: None,
+            last_deferred_reason: Mutex::new(None),
+            retries: Mutex::new(RetryState::default()),
         }
+    }
+
+    /// Cap cadence dispatch per tick and tune the transient-retry backoff. Without
+    /// this the service dispatches every due schedule in one tick.
+    #[must_use]
+    pub fn with_resource_limits(mut self, limits: ScheduleResourceLimits) -> Self {
+        self.limits = ScheduleResourceLimits {
+            max_dispatches_per_tick: limits.max_dispatches_per_tick.map(|n| n.max(1)),
+            ..limits
+        };
+        self
+    }
+
+    /// Inject the host RAM reader (percent used; `None` = unreadable, never blocks).
+    #[must_use]
+    pub fn with_ram_probe(mut self, probe: RamProbe) -> Self {
+        self.ram_probe = Some(probe);
+        self
+    }
+
+    /// Why cadence runs were last held back (`"ram_ceiling"`), for status.
+    pub fn last_deferred_reason(&self) -> Option<String> {
+        self.last_deferred_reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn ram_above_ceiling(&self) -> bool {
+        self.ram_probe
+            .as_ref()
+            .and_then(|probe| probe())
+            .is_some_and(|pct| pct > self.limits.max_ram_percent)
+    }
+
+    fn lock_retries(&self) -> MutexGuard<'_, RetryState> {
+        self.retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue the one retry of a transiently failed occurrence. `false` means the
+    /// failure is final (not transient, retry already spent, or retries off).
+    fn schedule_transient_retry(&self, run: &DueScheduleRun, reason: &str, now_ms: i64) -> bool {
+        if MAX_TRANSIENT_RETRIES == 0 || !is_transient_cli_failure(reason) {
+            return false;
+        }
+        let mut state = self.lock_retries();
+        if state.waiting.len() >= MAX_PENDING_MANUAL_RUNS
+            || !state.attempted.insert(run.occurrence_id.clone())
+        {
+            return false;
+        }
+        state.waiting.push(RetryEntry {
+            run: run.clone(),
+            ready_at_ms: now_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(0)),
+        });
+        true
+    }
+
+    /// Retries whose backoff has elapsed, earliest first, at most `budget`. They
+    /// stay queued while RAM is above the ceiling or the budget is spent.
+    fn take_ready_retries(
+        &self,
+        now_ms: i64,
+        budget: Option<usize>,
+        report: &mut ScheduleTickReport,
+        ram_blocked: &dyn Fn() -> bool,
+    ) -> Vec<DueScheduleRun> {
+        let mut state = self.lock_retries();
+        let mut ready: Vec<usize> = (0..state.waiting.len())
+            .filter(|&i| state.waiting[i].ready_at_ms <= now_ms)
+            .collect();
+        if ready.is_empty() {
+            return Vec::new();
+        }
+        if ram_blocked() {
+            report.deferred_ram += ready.len();
+            return Vec::new();
+        }
+        ready.sort_by_key(|&i| state.waiting[i].ready_at_ms);
+        if let Some(budget) = budget {
+            ready.truncate(budget);
+        }
+        ready.sort_unstable_by(|a, b| b.cmp(a));
+        let mut taken: Vec<RetryEntry> = ready.into_iter().map(|i| state.waiting.remove(i)).collect();
+        taken.sort_by_key(|entry| entry.ready_at_ms);
+        let mut runs = Vec::with_capacity(taken.len());
+        for entry in taken {
+            let gone = !entry.run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX)
+                && matches!(self.store.get(&entry.run.schedule_id), Ok(None));
+            if gone {
+                state.attempted.remove(&entry.run.occurrence_id);
+            } else {
+                runs.push(entry.run);
+            }
+        }
+        runs
     }
 
     /// Attach a [`KeepAwake`](crate::keep_awake::KeepAwake) controller so the
@@ -1913,6 +2170,11 @@ impl ScheduleService {
                     (OccurrenceStatus::Succeeded, text)
                 }
                 Ok(Err(reason)) => {
+                    if self.schedule_transient_retry(run, &reason, now_ms) {
+                        // The occurrence stays Pending until its retry finishes.
+                        report.retried += 1;
+                        continue;
+                    }
                     report.failed += 1;
                     (
                         OccurrenceStatus::Failed,
@@ -1924,6 +2186,7 @@ impl ScheduleService {
                     (OccurrenceStatus::Failed, SCHEDULE_OUTCOME_PANIC.to_owned())
                 }
             };
+            self.lock_retries().attempted.remove(&run.occurrence_id);
             let finished_at_ms = Utc::now().timestamp_millis().max(now_ms);
             if run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
                 eprintln!(
@@ -1955,6 +2218,9 @@ impl ScheduleService {
         modular_choices: &crate::modular_choices::ModularChoicesStore,
         now_ms: i64,
         quota_windows: impl Fn() -> &'a ScheduleQuotaWindows,
+        budget: Option<usize>,
+        ram_blocked: &dyn Fn() -> bool,
+        report: &mut ScheduleTickReport,
     ) -> Result<Vec<DueScheduleRun>, String> {
         let catalog = modular_choices.resolved_catalog(None).map_err(|err| {
             let msg = format!("failed to load loops-config.json: {err}");
@@ -2024,9 +2290,16 @@ impl ScheduleService {
                     if state.next_run_at_ms > now_ms {
                         continue;
                     }
-                    if due.len() >= MAX_BUILTIN_LOOPS_PER_TICK {
+                    if due.len() >= budget.map_or(MAX_BUILTIN_LOOPS_PER_TICK, |b| {
+                        b.min(MAX_BUILTIN_LOOPS_PER_TICK)
+                    }) {
                         // Leave `next_run_at_ms` unchanged so remaining due loops
                         // run on the next tick without starving user schedules.
+                        continue;
+                    }
+                    if ram_blocked() {
+                        // Left due so the loop runs as soon as RAM drops.
+                        report.deferred_ram += 1;
                         continue;
                     }
                     let scheduled_for_ms = state.next_run_at_ms;
@@ -2099,20 +2372,64 @@ impl ScheduleService {
     /// all occurrence outcomes in a single batched store write.
     pub fn tick(&self, now_ms: i64) -> ScheduleTickReport {
         let mut report = ScheduleTickReport::default();
+        // Manual runs go first and bypass the RAM guard, but spend the tick's budget.
         let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
+        let mut budget = self
+            .limits
+            .max_dispatches_per_tick
+            .map(|cap| cap.saturating_sub(runs.len()));
         let windows = OnceCell::new();
         let quota_windows = || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms));
-        match self.store.tick_due_with_quota(now_ms, quota_windows) {
-            Ok(due) => runs.extend(due),
-            Err(err) => report.store_error = Some(format_error_outcome(&err)),
+        // Sampled at most once per tick, and only when cadence work is waiting.
+        let ram = OnceCell::new();
+        let ram_blocked = || *ram.get_or_init(|| self.ram_above_ceiling());
+
+        let retries = self.take_ready_retries(now_ms, budget, &mut report, &ram_blocked);
+        if let Some(b) = budget.as_mut() {
+            *b = b.saturating_sub(retries.len());
+        }
+        runs.extend(retries);
+
+        let waiting = self.store.count_due(now_ms);
+        if waiting > 0 && ram_blocked() {
+            report.deferred_ram += waiting;
+        } else if waiting > 0 {
+            if budget != Some(0) {
+                match self.store.tick_due_capped(now_ms, quota_windows, budget) {
+                    Ok(due) => {
+                        if let Some(b) = budget.as_mut() {
+                            *b = b.saturating_sub(due.len());
+                        }
+                        runs.extend(due);
+                    }
+                    Err(err) => report.store_error = Some(format_error_outcome(&err)),
+                }
+            }
+            if budget.is_some() {
+                report.deferred_cap = self.store.count_due(now_ms);
+            }
         }
         if let Some(ref modular_choices) = self.modular_choices {
-            match self.collect_due_catalog_loops(modular_choices, now_ms, quota_windows) {
+            match self.collect_due_catalog_loops(
+                modular_choices,
+                now_ms,
+                quota_windows,
+                budget,
+                &ram_blocked,
+                &mut report,
+            ) {
                 Ok(loop_runs) => runs.extend(loop_runs),
                 Err(err) => {
                     report.loops_error.get_or_insert(err);
                 }
             }
+        }
+        if report.deferred_ram > 0 {
+            *self
+                .last_deferred_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(SCHEDULE_DEFER_REASON_RAM.to_owned());
         }
         self.dispatch_runs(runs, now_ms, report)
     }
@@ -2148,7 +2465,7 @@ impl Drop for ScheduleService {
     }
 }
 
-/// How the HTTP layer reaches schedules. Anything but `Ready` answers 503.
+/// Only the primary may expose the scheduler worker and run-now endpoint.
 #[derive(Clone, Default)]
 pub enum ScheduleAccess {
     /// `daemon_schedules.enabled` is not `true` (the default).
@@ -2157,6 +2474,7 @@ pub enum ScheduleAccess {
     /// Enabled, but `schedules.json` could not be read or is corrupt. The file
     /// is left untouched and nothing is scheduled until it is repaired.
     StoreUnavailable,
+    EditOnly(Arc<ScheduleService>),
     Ready(Arc<ScheduleService>),
 }
 
@@ -2173,14 +2491,30 @@ impl ScheduleAccess {
         state_dir: &Path,
         dispatcher: Box<dyn ScheduleDispatcher>,
     ) -> Self {
+        Self::open_with_limits(state_dir, dispatcher, ScheduleResourceLimits::default(), None)
+    }
+
+    /// [`ScheduleAccess::open_with_dispatcher`] with the resource guards the daemon
+    /// runs with: per-tick dispatch cap, host RAM ceiling and its reader.
+    pub fn open_with_limits(
+        state_dir: &Path,
+        dispatcher: Box<dyn ScheduleDispatcher>,
+        limits: ScheduleResourceLimits,
+        ram_probe: Option<RamProbe>,
+    ) -> Self {
         match ScheduleStore::open(state_dir.join(SCHEDULES_FILE_NAME)) {
-            Ok(store) => Self::Ready(Arc::new(
-                ScheduleService::new(store, dispatcher)
+            Ok(store) => Self::Ready(Arc::new({
+                let service = ScheduleService::new(store, dispatcher).with_resource_limits(limits);
+                let service = match ram_probe {
+                    Some(probe) => service.with_ram_probe(probe),
+                    None => service,
+                };
+                service
                     .with_modular_choices(crate::modular_choices::ModularChoicesStore::new(state_dir))
                     .with_keep_awake(crate::keep_awake::KeepAwake::new(Duration::from_secs(
                         crate::keep_awake::DEFAULT_RELEASE_GRACE_SECS,
-                    ))),
-            )),
+                    )))
+            })),
             Err(err) => {
                 eprintln!("fw-daemon: failed to open schedules store: {err}");
                 Self::StoreUnavailable
@@ -2188,10 +2522,17 @@ impl ScheduleAccess {
         }
     }
 
+    pub(crate) fn edit_only(state_dir: &Path) -> Self {
+        match Self::open(state_dir) {
+            Self::Ready(service) => Self::EditOnly(service),
+            other => other,
+        }
+    }
+
     pub fn service(&self) -> Option<&Arc<ScheduleService>> {
         match self {
             Self::Ready(service) => Some(service),
-            Self::Disabled | Self::StoreUnavailable => None,
+            Self::Disabled | Self::StoreUnavailable | Self::EditOnly(_) => None,
         }
     }
 }
@@ -2988,6 +3329,27 @@ mod tests {
         assert_eq!(next_due.len(), 1);
         assert_eq!(next_due[0].schedule_id, valid_interval.id);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_store_observes_new_due_records_and_never_ticks_from_a_stale_snapshot() {
+        let dir = temp_test_dir("shared-schedules");
+        let path = dir.join("schedules.json");
+        let primary = ScheduleStore::open(&path).unwrap();
+        let editor = ScheduleStore::open(&path).unwrap();
+        assert!(primary.tick_due(1_000_000).unwrap().is_empty());
+        let created = editor
+            .create(sample_req(ScheduleCadence::Interval { interval_secs: 60 }), 1_000_000)
+            .unwrap();
+        assert_eq!(primary.tick_due(1_060_000).unwrap().len(), 1);
+        let committed = editor.get(&created.id).unwrap().unwrap();
+        assert_eq!(committed.run_history.len(), 1);
+        fs::write(&path, b"broken").unwrap();
+        assert!(primary.tick_due(1_120_000).is_err());
+        assert!(editor.pause(&created.id).is_err());
+        assert_eq!(editor.get(&created.id).unwrap(), Some(committed));
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4268,6 +4630,7 @@ mod tests {
                 failed: 2,
                 store_error: None,
                 loops_error: None,
+                ..ScheduleTickReport::default()
             }
         );
         assert_eq!(service.pending_runs(), 0);
@@ -4352,6 +4715,7 @@ mod tests {
                 failed: 0,
                 store_error: None,
                 loops_error: None,
+                ..ScheduleTickReport::default()
             }
         );
         assert_eq!(service.store().get(&doomed.id).unwrap(), None);
@@ -5248,5 +5612,519 @@ mod tests {
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].schedule_id, created.id);
         assert_eq!(store.scan_count.load(Ordering::SeqCst), 3);
+    }
+
+    // ---- resource guards: dispatch cap, RAM ceiling, transient retry ----
+
+    const TRANSIENT_ERR: &str = "cli_failed (codex, exit 101, process_error)";
+    const CAP_TEST_BACKOFF_MS: i64 = 60_000;
+
+    type CallScript = Box<dyn Fn(usize, &DueScheduleRun) -> Result<String, String> + Send + Sync>;
+
+    /// Records every dispatch (schedule id, run number) and answers from a script
+    /// keyed by the zero-based call index.
+    struct GuardDispatcher {
+        calls: Mutex<Vec<(String, u64)>>,
+        script: CallScript,
+    }
+
+    impl GuardDispatcher {
+        fn new(script: CallScript) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                script,
+            })
+        }
+
+        fn ok() -> Arc<Self> {
+            Self::new(Box::new(|_, _| Ok("launched".into())))
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+
+        fn ids(&self) -> Vec<String> {
+            self.calls.lock().unwrap().iter().map(|c| c.0.clone()).collect()
+        }
+    }
+
+    impl ScheduleDispatcher for GuardDispatcher {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            let index = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((run.schedule_id.clone(), run.run_number));
+                calls.len() - 1
+            };
+            (self.script)(index, run)
+        }
+    }
+
+    fn guard_service(
+        dispatcher: &Arc<GuardDispatcher>,
+        cap: Option<usize>,
+    ) -> ScheduleService {
+        ScheduleService::new(ScheduleStore::in_memory(), Box::new(Arc::clone(dispatcher)))
+            .with_resource_limits(ScheduleResourceLimits {
+                max_dispatches_per_tick: cap,
+                max_ram_percent: DEFAULT_MAX_RAM_PERCENT,
+                transient_retry_backoff_ms: CAP_TEST_BACKOFF_MS,
+            })
+    }
+
+    fn cron_req(name: &str, expression: &str) -> CreateScheduleRequest {
+        CreateScheduleRequest {
+            name: name.into(),
+            ..sample_req(ScheduleCadence::Cron {
+                expression: expression.into(),
+            })
+        }
+    }
+
+    /// The top-of-the-hour burst from the field report: four crons all due at 12:00.
+    fn create_top_of_hour_burst(service: &ScheduleService, created_ms: i64) -> Vec<String> {
+        [
+            ("noon-a", "0 12 * * *"),
+            ("noon-b", "0 12 * * *"),
+            ("six-hourly", "0 */6 * * *"),
+            ("twelve-hourly", "0 */12 * * *"),
+        ]
+        .iter()
+        .map(|(name, expr)| {
+            service
+                .store()
+                .create(cron_req(name, expr), created_ms)
+                .unwrap()
+                .id
+        })
+        .collect()
+    }
+
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
+    }
+
+    fn ram_probe_of(value: &Arc<Mutex<Option<f64>>>) -> RamProbe {
+        let value = Arc::clone(value);
+        Arc::new(move || *value.lock().unwrap())
+    }
+
+    #[test]
+    fn transient_cli_failure_detection_is_narrow() {
+        for transient in [
+            "cli_failed (codex, exit 101, process_error)",
+            "CLI_FAILED (claude, timed out)",
+            "cli_failed: provider temporarily unavailable",
+            "cli_failed (codex, exit 101)",
+        ] {
+            assert!(is_transient_cli_failure(transient), "{transient}");
+        }
+        for permanent in [
+            "provider unreachable",
+            "cli_failed (codex, exit 2, bad_prompt)",
+            "core_evidence_missing",
+            "exit 101 without the marker",
+            "",
+        ] {
+            assert!(!is_transient_cli_failure(permanent), "{permanent}");
+        }
+    }
+
+    #[test]
+    fn resource_limits_default_to_unlimited_for_the_library_and_one_for_the_daemon() {
+        assert_eq!(ScheduleResourceLimits::default().max_dispatches_per_tick, None);
+        assert_eq!(
+            ScheduleResourceLimits::daemon_default().max_dispatches_per_tick,
+            Some(1)
+        );
+        assert_eq!(ScheduleResourceLimits::default().max_ram_percent, 85.0);
+        assert_eq!(MAX_TRANSIENT_RETRIES, 1);
+        assert_eq!(TRANSIENT_RETRY_BACKOFF_MS, 60_000);
+    }
+
+    #[test]
+    fn resource_limits_config_parses_defaults_and_clamps_safely() {
+        use serde_json::json;
+        let parse = |section: serde_json::Value| {
+            ScheduleResourceLimits::from_config(&json!({ "daemon_schedules": section }))
+        };
+        let daemon = ScheduleResourceLimits::daemon_default();
+        // Omitted (or the whole section missing) keeps the daemon default of 1 / 85%.
+        assert_eq!(parse(json!({"enabled": true})), daemon);
+        assert_eq!(ScheduleResourceLimits::from_config(&json!({})), daemon);
+        // In-range values are honoured.
+        let limits = parse(json!({"max_dispatches_per_tick": 3, "max_ram_percent": 70.5}));
+        assert_eq!(limits.max_dispatches_per_tick, Some(3));
+        assert_eq!(limits.max_ram_percent, 70.5);
+        // Out-of-range values are clamped, never rejected and never unlimited.
+        for (raw, expected) in [(0, 1), (-7, 1), (5, 4), (1000, 4)] {
+            assert_eq!(
+                parse(json!({"max_dispatches_per_tick": raw})).max_dispatches_per_tick,
+                Some(expected),
+                "{raw}"
+            );
+        }
+        for (raw, expected) in [(0.0, 10.0), (-50.0, 10.0), (101.0, 100.0), (900.0, 100.0)] {
+            assert_eq!(
+                parse(json!({"max_ram_percent": raw})).max_ram_percent,
+                expected,
+                "{raw}"
+            );
+        }
+        // Wrong types fall back to the defaults.
+        assert_eq!(
+            parse(json!({"max_dispatches_per_tick": "many", "max_ram_percent": null})),
+            daemon
+        );
+    }
+
+    #[test]
+    fn top_of_hour_burst_dispatches_one_per_tick_with_zero_drops_and_failures() {
+        let dispatcher = GuardDispatcher::ok();
+        let service = guard_service(&dispatcher, Some(1));
+        let created_ms = rfc3339_ms("2027-01-04T11:30:00Z");
+        let noon_ms = rfc3339_ms("2027-01-04T12:00:00Z");
+        let ids = create_top_of_hour_burst(&service, created_ms);
+
+        let tick_secs = 15_000;
+        let mut deferred = Vec::new();
+        for n in 0..4 {
+            let report = service.tick(noon_ms + n * tick_secs);
+            assert_eq!(report.succeeded, 1, "tick {n}: {report:?}");
+            assert_eq!(report.failed, 0, "tick {n}: {report:?}");
+            assert_eq!(report.deferred_ram, 0);
+            assert_eq!(report.store_error, None);
+            deferred.push(report.deferred_cap);
+            assert_eq!(dispatcher.call_count(), (n + 1) as usize);
+        }
+        assert_eq!(deferred, vec![3, 2, 1, 0], "the rest stay due, never dropped");
+        // A fifth tick is idle: all four fired exactly once, each a distinct schedule.
+        assert_eq!(
+            service.tick(noon_ms + 4 * tick_secs),
+            ScheduleTickReport::default()
+        );
+        assert_eq!(dispatcher.call_count(), 4);
+        assert_eq!(sorted(dispatcher.ids()), sorted(ids.clone()));
+        for id in &ids {
+            let record = service.store().get(id).unwrap().unwrap();
+            assert_eq!(record.run_count, 1);
+            assert_eq!(record.last_outcome.as_deref(), Some("launched"));
+            assert_eq!(record.run_history[0].status, OccurrenceStatus::Succeeded);
+            assert_eq!(record.status, ScheduleStatus::Active);
+            assert!(record.next_run_at_ms.unwrap() > noon_ms, "advanced past the burst");
+        }
+    }
+
+    #[test]
+    fn capped_tick_fires_the_earliest_due_schedule_first() {
+        let dispatcher = GuardDispatcher::ok();
+        let service = guard_service(&dispatcher, Some(1));
+        let slow = service.store().create(interval_req("slow", 300), 0).unwrap().id;
+        let fast = service.store().create(interval_req("fast", 60), 0).unwrap().id;
+        let medium = service.store().create(interval_req("medium", 120), 0).unwrap().id;
+
+        let first = service.tick(400_000);
+        assert_eq!((first.succeeded, first.deferred_cap), (1, 2));
+        service.tick(400_000);
+        service.tick(400_000);
+        assert_eq!(dispatcher.ids(), vec![fast, medium, slow]);
+    }
+
+    #[test]
+    fn uncapped_service_still_dispatches_every_due_schedule_in_one_tick() {
+        let dispatcher = GuardDispatcher::ok();
+        let service = ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(Arc::clone(&dispatcher)),
+        );
+        let created_ms = rfc3339_ms("2027-01-04T11:30:00Z");
+        create_top_of_hour_burst(&service, created_ms);
+        let report = service.tick(rfc3339_ms("2027-01-04T12:00:00Z"));
+        assert_eq!((report.succeeded, report.deferred_cap), (4, 0));
+        assert_eq!(dispatcher.call_count(), 4);
+    }
+
+    #[test]
+    fn cap_is_clamped_to_at_least_one_and_manual_runs_take_priority() {
+        let dispatcher = GuardDispatcher::ok();
+        let service = guard_service(&dispatcher, Some(0));
+        let manual = service.store().create(interval_req("manual", 3600), 0).unwrap().id;
+        let a = service.store().create(interval_req("a", 60), 0).unwrap().id;
+        let b = service.store().create(interval_req("b", 60), 0).unwrap().id;
+        service.request_run(&manual, 1_000).unwrap();
+
+        // Cap 0 acts as 1: the manual run goes first and uses the whole budget.
+        let report = service.tick(60_000);
+        assert_eq!((report.succeeded, report.deferred_cap), (1, 2));
+        assert_eq!(dispatcher.ids(), vec![manual.clone()]);
+        assert_eq!(service.tick(60_000).succeeded, 1);
+        assert_eq!(service.tick(60_000).succeeded, 1);
+        assert_eq!(dispatcher.ids()[1..].to_vec().len(), 2);
+        assert_eq!(sorted(dispatcher.ids()), sorted(vec![manual, a, b]));
+
+        // With room for two, a manual run plus one cadence run share the tick.
+        let dispatcher = GuardDispatcher::ok();
+        let service = guard_service(&dispatcher, Some(2));
+        let manual = service.store().create(interval_req("manual", 3600), 0).unwrap().id;
+        for name in ["a", "b"] {
+            service.store().create(interval_req(name, 60), 0).unwrap();
+        }
+        service.request_run(&manual, 1_000).unwrap();
+        let report = service.tick(60_000);
+        assert_eq!((report.succeeded, report.deferred_cap), (2, 1));
+        assert_eq!(dispatcher.ids()[0], manual, "manual runs go first");
+    }
+
+    #[test]
+    fn host_ram_above_ceiling_defers_cadence_runs_and_dispatches_them_once_it_drops() {
+        let dispatcher = GuardDispatcher::ok();
+        let ram = Arc::new(Mutex::new(Some(91.0)));
+        let service = guard_service(&dispatcher, Some(1)).with_ram_probe(ram_probe_of(&ram));
+        let noon_ms = rfc3339_ms("2027-01-04T12:00:00Z");
+        let ids = create_top_of_hour_burst(&service, rfc3339_ms("2027-01-04T11:30:00Z"));
+        assert_eq!(service.last_deferred_reason(), None);
+
+        for n in 0..3 {
+            let report = service.tick(noon_ms + n * 15_000);
+            assert_eq!(report.deferred_ram, 4, "{report:?}");
+            assert_eq!((report.succeeded, report.failed, report.deferred_cap), (0, 0, 0));
+            assert_eq!(report.store_error, None);
+        }
+        assert_eq!(dispatcher.call_count(), 0);
+        assert_eq!(service.last_deferred_reason().as_deref(), Some("ram_ceiling"));
+        // Nothing was marked failed or advanced: every schedule is still due.
+        assert_eq!(service.store().count_due(noon_ms + 45_000), 4);
+        for id in &ids {
+            let record = service.store().get(id).unwrap().unwrap();
+            assert_eq!((record.run_count, record.last_outcome.clone()), (0, None));
+            assert_eq!(record.next_run_at_ms, Some(noon_ms));
+            assert!(record.run_history.is_empty());
+        }
+
+        // Exactly at the ceiling is allowed (the guard is strictly above), so RAM
+        // dropping to 85% resumes dispatch, still one per tick.
+        *ram.lock().unwrap() = Some(DEFAULT_MAX_RAM_PERCENT);
+        let report = service.tick(noon_ms + 60_000);
+        assert_eq!(
+            (report.succeeded, report.failed, report.deferred_ram, report.deferred_cap),
+            (1, 0, 0, 3)
+        );
+        for n in 1..4 {
+            assert_eq!(service.tick(noon_ms + 60_000 + n * 15_000).succeeded, 1);
+        }
+        assert_eq!(sorted(dispatcher.ids()), sorted(ids));
+        assert_eq!(service.store().count_due(noon_ms + 200_000), 0);
+    }
+
+    #[test]
+    fn unreadable_ram_never_blocks_and_manual_runs_bypass_the_ceiling() {
+        let dispatcher = GuardDispatcher::ok();
+        let ram = Arc::new(Mutex::new(None));
+        let service = guard_service(&dispatcher, None).with_ram_probe(ram_probe_of(&ram));
+        let due = service.store().create(interval_req("due", 60), 0).unwrap().id;
+        let manual = service.store().create(interval_req("manual", 3600), 0).unwrap().id;
+
+        let report = service.tick(60_000);
+        assert_eq!((report.succeeded, report.deferred_ram), (1, 0));
+        assert_eq!(service.last_deferred_reason(), None);
+
+        // RAM is now critical: the due schedule's next occurrence is held, the manual
+        // run still goes through.
+        *ram.lock().unwrap() = Some(99.9);
+        service.request_run(&manual, 100_000).unwrap();
+        let report = service.tick(120_000);
+        assert_eq!((report.succeeded, report.failed, report.deferred_ram), (1, 0, 1));
+        assert_eq!(dispatcher.ids(), vec![due.clone(), manual]);
+        assert_eq!(service.store().count_due(120_000), 1);
+    }
+
+    #[test]
+    fn transient_cli_failure_retries_once_after_backoff_and_then_succeeds() {
+        let dispatcher = GuardDispatcher::new(Box::new(|index, _| {
+            if index == 0 {
+                Err(TRANSIENT_ERR.into())
+            } else {
+                Ok("launched".into())
+            }
+        }));
+        let service = guard_service(&dispatcher, None);
+        let id = service.store().create(interval_req("flaky", 3600), 0).unwrap().id;
+        let fire_ms = 3_600_000;
+
+        let first = service.tick(fire_ms);
+        assert_eq!(
+            (first.succeeded, first.failed, first.retried),
+            (0, 0, 1),
+            "{first:?}"
+        );
+        // The occurrence is still pending, not failed.
+        let record = service.store().get(&id).unwrap().unwrap();
+        assert_eq!(record.last_outcome, None);
+        assert_eq!(record.run_history[0].status, OccurrenceStatus::Pending);
+
+        // Backoff has not elapsed: nothing is re-dispatched.
+        assert_eq!(
+            service.tick(fire_ms + CAP_TEST_BACKOFF_MS - 1),
+            ScheduleTickReport::default()
+        );
+        assert_eq!(dispatcher.call_count(), 1);
+
+        let retry = service.tick(fire_ms + CAP_TEST_BACKOFF_MS);
+        assert_eq!((retry.succeeded, retry.failed, retry.retried), (1, 0, 0), "{retry:?}");
+        let record = service.store().get(&id).unwrap().unwrap();
+        assert_eq!(record.last_outcome.as_deref(), Some("launched"));
+        assert_eq!(record.run_history[0].status, OccurrenceStatus::Succeeded);
+        assert_eq!(record.run_count, 1, "the retry is the same occurrence, not a new run");
+        // Both attempts ran the same occurrence.
+        let calls = dispatcher.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![(id.clone(), 1), (id, 1)]);
+        assert_eq!(service.pending_runs(), 0);
+        assert!(service.lock_retries().attempted.is_empty());
+        assert!(service.lock_retries().waiting.is_empty());
+    }
+
+    #[test]
+    fn persistent_transient_failure_stops_after_one_retry() {
+        let dispatcher = GuardDispatcher::new(Box::new(|_, _| Err(TRANSIENT_ERR.into())));
+        let service = guard_service(&dispatcher, None);
+        let id = service.store().create(interval_req("down", 3600), 0).unwrap().id;
+        let fire_ms = 3_600_000;
+
+        assert_eq!(service.tick(fire_ms).retried, 1);
+        let retry = service.tick(fire_ms + CAP_TEST_BACKOFF_MS);
+        assert_eq!((retry.succeeded, retry.failed, retry.retried), (0, 1, 0), "{retry:?}");
+        let record = service.store().get(&id).unwrap().unwrap();
+        assert_eq!(
+            record.last_outcome.as_deref(),
+            Some("error: cli_failed (codex, exit 101, process_error)")
+        );
+        assert_eq!(record.run_history[0].status, OccurrenceStatus::Failed);
+
+        // No infinite loop: later ticks (still before the next cadence slot) idle.
+        for n in 2..6 {
+            assert_eq!(
+                service.tick(fire_ms + n * CAP_TEST_BACKOFF_MS),
+                ScheduleTickReport::default()
+            );
+        }
+        assert_eq!(dispatcher.call_count(), 2);
+        assert!(service.lock_retries().attempted.is_empty());
+    }
+
+    #[test]
+    fn non_transient_failures_are_recorded_immediately_without_retry() {
+        let dispatcher = GuardDispatcher::new(Box::new(|_, _| Err("provider unreachable".into())));
+        let service = guard_service(&dispatcher, None);
+        let id = service.store().create(interval_req("broken", 3600), 0).unwrap().id;
+        let report = service.tick(3_600_000);
+        assert_eq!((report.failed, report.retried), (1, 0));
+        assert_eq!(
+            outcome_of(&service, &id).as_deref(),
+            Some("error: provider unreachable")
+        );
+        assert_eq!(service.tick(3_600_000 + 10 * CAP_TEST_BACKOFF_MS).failed, 0);
+        assert_eq!(dispatcher.call_count(), 1);
+    }
+
+    #[test]
+    fn transient_retry_waits_for_ram_and_the_dispatch_budget() {
+        let dispatcher = GuardDispatcher::new(Box::new(|index, _| {
+            if index < 2 {
+                Err(TRANSIENT_ERR.into())
+            } else {
+                Ok("launched".into())
+            }
+        }));
+        let ram = Arc::new(Mutex::new(Some(10.0)));
+        let service = guard_service(&dispatcher, Some(1)).with_ram_probe(ram_probe_of(&ram));
+        service.store().create(interval_req("a", 3600), 0).unwrap();
+        service.store().create(interval_req("b", 3600), 0).unwrap();
+        let fire_ms = 3_600_000;
+
+        // One schedule per tick (cap 1); each hits the transient failure.
+        assert_eq!(service.tick(fire_ms).retried, 1);
+        assert_eq!(service.tick(fire_ms).retried, 1);
+        assert_eq!(service.lock_retries().waiting.len(), 2);
+
+        // Backoff elapsed but RAM is high: both retries stay queued, nothing fails.
+        *ram.lock().unwrap() = Some(95.0);
+        let ready_ms = fire_ms + CAP_TEST_BACKOFF_MS;
+        let blocked = service.tick(ready_ms);
+        assert_eq!((blocked.deferred_ram, blocked.failed, blocked.succeeded), (2, 0, 0));
+        assert_eq!(service.lock_retries().waiting.len(), 2);
+
+        // RAM recovers: retries drain one per tick under the cap.
+        *ram.lock().unwrap() = Some(40.0);
+        let one = service.tick(ready_ms + 1);
+        assert_eq!((one.succeeded, one.failed), (1, 0));
+        assert_eq!(service.lock_retries().waiting.len(), 1);
+        assert_eq!(service.tick(ready_ms + 2).succeeded, 1);
+        assert_eq!(dispatcher.call_count(), 4);
+        assert!(service.lock_retries().waiting.is_empty());
+    }
+
+    #[test]
+    fn retry_of_a_deleted_schedule_is_dropped() {
+        let dispatcher = GuardDispatcher::new(Box::new(|_, _| Err(TRANSIENT_ERR.into())));
+        let service = guard_service(&dispatcher, None);
+        let id = service.store().create(interval_req("gone", 3600), 0).unwrap().id;
+        assert_eq!(service.tick(3_600_000).retried, 1);
+        service.store().delete(&id).unwrap();
+        assert_eq!(
+            service.tick(3_600_000 + CAP_TEST_BACKOFF_MS),
+            ScheduleTickReport::default()
+        );
+        assert_eq!(dispatcher.call_count(), 1);
+        assert!(service.lock_retries().attempted.is_empty());
+    }
+
+    #[test]
+    fn schedule_access_open_with_limits_applies_cap_and_ram_guard() {
+        let dir = temp_test_dir("fw-sched-guard-access");
+        fs::create_dir_all(&dir).unwrap();
+        let dispatcher = GuardDispatcher::ok();
+        let ram = Arc::new(Mutex::new(Some(92.0)));
+        let access = ScheduleAccess::open_with_limits(
+            &dir,
+            Box::new(Arc::clone(&dispatcher)),
+            ScheduleResourceLimits::daemon_default(),
+            Some(ram_probe_of(&ram)),
+        );
+        let service = access.service().expect("store opens").clone();
+        for name in ["a", "b", "c"] {
+            service.store().create(interval_req(name, 60), 0).unwrap();
+        }
+        let held = service.tick(60_000);
+        assert_eq!((held.deferred_ram, held.succeeded, held.failed), (3, 0, 0));
+        *ram.lock().unwrap() = Some(50.0);
+        let report = service.tick(60_000);
+        assert_eq!((report.succeeded, report.deferred_cap), (1, 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_worker_drains_a_burst_under_the_cap_without_drops_or_failures() {
+        let dispatcher = GuardDispatcher::ok();
+        let service = Arc::new(guard_service(&dispatcher, Some(1)));
+        let ids: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|name| service.store().create(interval_req(name, 60), 0).unwrap().id)
+            .collect();
+        let mut worker = SchedulerWorker::spawn(Arc::clone(&service), Duration::from_millis(40))
+            .expect("spawn scheduler");
+        assert!(
+            wait_until(|| dispatcher.call_count() >= 3),
+            "all three due schedules eventually dispatch"
+        );
+        worker.shutdown();
+        assert_eq!(sorted(dispatcher.ids()), sorted(ids.clone()));
+        for id in &ids {
+            let record = service.store().get(id).unwrap().unwrap();
+            assert_eq!(record.run_count, 1);
+            assert_eq!(record.run_history[0].status, OccurrenceStatus::Succeeded);
+        }
+        let report = service.last_tick_report().unwrap();
+        assert_eq!((report.failed, report.deferred_ram), (0, 0));
     }
 }

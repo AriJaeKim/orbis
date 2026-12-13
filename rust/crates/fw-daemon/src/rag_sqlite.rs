@@ -12,12 +12,13 @@
 
 use crate::{
     live_routes::{MAX_RAG_CONTENT_FILES, RagSqliteProbeRunner, RagSqliteStats, RawRagProbeHit},
-    storage::regular_exists_no_follow,
+    storage::{is_reparse_or_symlink, regular_exists_no_follow},
 };
 use fw_core::secrets::redact_string;
 use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::c_int,
     path::{Path, PathBuf},
@@ -33,7 +34,7 @@ pub const SQLITE_STATS_DEADLINE_MS: u64 = 1_500;
 /// Wall-clock interrupt budget when counting rows in a vector collection SQLite file.
 pub const SQLITE_VECTOR_COUNT_DEADLINE_MS: u64 = 250;
 /// SQLite VM instruction interval between deadline checks in `progress_handler`.
-const SQLITE_PROGRESS_VM_STEPS: c_int = 2_000;
+pub(crate) const SQLITE_PROGRESS_VM_STEPS: c_int = 2_000;
 /// Bounded SQLite page cache size in KiB (negative = KiB) for short-lived read-only RAG queries.
 /// Quadruples the 2 MiB default to accelerate FTS5 ranking on large indexes without bloating RSS.
 const SQLITE_READ_CACHE_SIZE_KIB: i64 = -8_000;
@@ -92,6 +93,13 @@ const DEFAULT_FILE_FALLBACK_TOKENS_EST: u64 = 100;
 const MIN_POSITIVE_SCORE: f64 = 0.01;
 const DEFAULT_HIT_SCORE: f64 = 1.0;
 const EXACT_NAME_SCORE_BONUS: f64 = 1.5;
+const TEST_PATH_WEIGHT: f64 = 0.85;
+const LOG_PATH_WEIGHT: f64 = 0.8;
+// FTS5 floors common-term IDF at 1e-6. Scale before rounding so frequency
+// and document length still distinguish common names.
+const COMMON_TERM_IDF: f64 = 1e-6;
+const COMMON_TERM_SCORE_WEIGHT: f64 = 0.1;
+const SATURATED_FTS_MULTIPLIER: i64 = 2;
 const PREFIX_NAME_SCORE_BONUS: f64 = 0.75;
 const FALLBACK_NAME_OR_PATH_BONUS: f64 = 0.5;
 const SCORE_ROUND_DECIMALS: i32 = 4;
@@ -195,14 +203,36 @@ pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
     true
 }
 
+/// Byte length of a regular file read with `symlink_metadata`. `None` when the file is missing,
+/// unreadable, not a regular file, or a symlink/reparse point (never followed). Unknown is never
+/// reported as `0`.
+pub(crate) fn regular_file_bytes_no_follow(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && !is_reparse_or_symlink(&meta)).then_some(meta.len())
+}
+
+/// `(db_bytes, wal_bytes)` for a SQLite index: the main file and its `-wal` sidecar, each
+/// independently `None` when unavailable.
+pub(crate) fn sqlite_db_and_wal_bytes(db_path: &Path) -> (Option<u64>, Option<u64>) {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    (
+        regular_file_bytes_no_follow(db_path),
+        regular_file_bytes_no_follow(Path::new(&wal_os)),
+    )
+}
+
 pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Connection> {
     if !validate_sidecars_no_reparse(path) {
         return None;
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
         .ok()?;
+    conn.pragma_update(None, "trusted_schema", false).ok()?;
     conn.pragma_update(None, "query_only", "ON").ok()?;
     conn.pragma_update(None, "temp_store", "MEMORY").ok()?;
     conn.pragma_update(None, "cache_size", SQLITE_READ_CACHE_SIZE_KIB)
@@ -297,24 +327,92 @@ fn query_u64_scalar(conn: &Connection, sql: &str) -> Option<u64> {
         .and_then(|v| u64::try_from(v).ok())
 }
 
-/// Count rows in a vector collection SQLite file (`vectors` or `embeddings` table) in-process.
-#[must_use]
-pub(crate) fn count_vector_collection_rows(db_path: &Path) -> Option<u64> {
+#[derive(Default)]
+pub(crate) struct VectorStats {
+    pub quantization: Option<&'static str>,
+    pub rows: Option<u64>,
+    pub model: Option<String>,
+    pub dimensions: Option<u32>,
+}
+
+/// Legacy files have no encoding marker. Never infer an encoding from blob length.
+pub(crate) fn vector_encoding(conn: &Connection) -> Option<&'static str> {
+    let tables = load_table_names(conn)?;
+    if !tables.contains("vectors")
+        || !load_table_columns(conn, "vectors")
+            .iter()
+            .any(|c| c == "vec")
+    {
+        return None;
+    }
+    if tables.contains("meta") {
+        let marker = conn.query_row("SELECT CASE value WHEN 'i8' THEN 1 WHEN 'f32' THEN 0 END FROM meta WHERE key='quantization'", [], |r| r.get::<_,i32>(0));
+        match marker {
+            Ok(1) => return Some("i8"),
+            Ok(0) | Err(rusqlite::Error::QueryReturnedNoRows) => (),
+            _ => return None,
+        }
+    }
+    Some("f32")
+}
+
+/// Share one read-only connection and deadline across count and metadata.
+pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
+    const MAX_MODEL_BYTES: i64 = 256;
     let deadline = Instant::now() + Duration::from_millis(SQLITE_VECTOR_COUNT_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
     let tables = load_table_names(&conn)?;
+    let mut stats = VectorStats {
+        quantization: vector_encoding(&conn),
+        ..Default::default()
+    };
+    if tables.contains("collection_info") {
+        stats.dimensions = conn
+            .query_row("SELECT dimensions FROM collection_info", [], |r| r.get(0))
+            .ok();
+        stats.model = conn
+            .query_row(
+                "SELECT model FROM collection_info WHERE length(CAST(model AS BLOB)) <= ?",
+                [MAX_MODEL_BYTES],
+                |r| r.get(0),
+            )
+            .ok();
+    } else if tables.contains("meta") {
+        let read = |key: &str| {
+            conn.query_row(
+                "SELECT value FROM meta WHERE key=? AND length(CAST(value AS BLOB)) <= ?",
+                rusqlite::params![key, MAX_MODEL_BYTES],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        };
+        stats.model = read("model_id");
+        stats.dimensions = read("dimensions").and_then(|v| v.parse().ok());
+    }
+    stats.dimensions = stats.dimensions.filter(|n| *n > 0);
+    stats.model = stats
+        .model
+        .filter(|v| !v.trim().is_empty() && !v.chars().any(char::is_control))
+        .map(|v| redact_string(v.trim()));
     for table in VECTOR_TABLE_CANDIDATES {
         if tables.contains(table) {
-            let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
-            return query_u64_scalar(&conn, &sql);
+            stats.rows = query_u64_scalar(&conn, &format!("SELECT COUNT(*) FROM {table}"));
+            break;
         }
     }
-    None
+    Some(stats)
 }
 
 /// Inspect SQLite index metadata stats in-process without unbounded full-table `GROUP BY` scans.
 pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_STATS_DEADLINE_MS);
+    probe_sqlite_stats_native_until(db_path, deadline)
+}
+
+pub(crate) fn probe_sqlite_stats_native_until(
+    db_path: &Path,
+    deadline: Instant,
+) -> Option<RagSqliteStats> {
     let conn = open_readonly_sqlite(db_path, deadline)?;
     let tables = load_table_names(&conn)?;
 
@@ -477,7 +575,9 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                 // (a) `files.chunk_count` when present (zero extra queries),
                 // (b) prepared indexed point count ONLY for the <=500 returned files, or
                 // (c) bounded GROUP BY ONLY when the unindexed table is small (<=5,000 rows).
-                let per_file_map: Option<HashMap<(String, String), u64>> =
+                // Indexed counts borrow the file rows. GROUP BY yields its own keys.
+                type FileCounts<'a> = HashMap<(Cow<'a, str>, Cow<'a, str>), u64>;
+                let per_file_map: Option<FileCounts<'_>> =
                     if files_has_chunk_count {
                         None
                     } else if let (Some(dtbl), Some(dp)) = (detail_table, detail_path_col) {
@@ -497,7 +597,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                             |r| r.get::<_, i64>(0),
                                         ) && let Ok(u) = u64::try_from(cnt)
                                         {
-                                            map.insert((s_key.clone(), p_key.clone()), u);
+                                            map.insert((s_key.as_str().into(), p_key.as_str().into()), u);
                                         }
                                     }
                                 }
@@ -511,7 +611,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                             cstmt.query_row([p_key.as_str()], |r| r.get::<_, i64>(0))
                                             && let Ok(u) = u64::try_from(cnt)
                                         {
-                                            map.insert((String::new(), p_key.clone()), u);
+                                            map.insert(("".into(), p_key.as_str().into()), u);
                                         }
                                     }
                                 }
@@ -538,7 +638,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                 {
                                     for (s_k, p_k, cnt) in grows.flatten() {
                                         if let Ok(u) = u64::try_from(cnt) {
-                                            map.insert((s_k, p_k), u);
+                                            map.insert((s_k.into(), p_k.into()), u);
                                         }
                                     }
                                 }
@@ -555,7 +655,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                 {
                                     for (p_k, cnt) in grows.flatten() {
                                         if let Ok(u) = u64::try_from(cnt) {
-                                            map.insert((String::new(), p_k), u);
+                                            map.insert(("".into(), p_k.into()), u);
                                         }
                                     }
                                 }
@@ -569,22 +669,22 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                     };
 
                 stats.files = raw_files
-                    .into_iter()
+                    .iter()
                     .map(|(s_key, p_key, lang, cc)| {
-                        let chunks_cnt = if cc >= 0 {
-                            u64::try_from(cc).unwrap_or(0)
+                        let chunks_cnt = if *cc >= 0 {
+                            u64::try_from(*cc).unwrap_or(0)
                         } else if let Some(ref map) = per_file_map {
-                            map.get(&(s_key.clone(), p_key.clone()))
-                                .or_else(|| map.get(&(String::new(), p_key.clone())))
+                            map.get(&(s_key.as_str().into(), p_key.as_str().into()))
+                                .or_else(|| map.get(&("".into(), p_key.as_str().into())))
                                 .copied()
                                 .unwrap_or(0)
                         } else {
                             0
                         };
                         json!({
-                            "path": redact_string(&p_key),
-                            "source": redact_string(&s_key),
-                            "language": redact_string(&lang),
+                            "path": redact_string(p_key),
+                            "source": redact_string(s_key),
+                            "language": redact_string(lang),
                             "chunks": chunks_cnt,
                         })
                     })
@@ -627,7 +727,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                 }
             }
 
-            let per_src_chunks: HashMap<String, u64> = if files_has_chunk_count {
+            let per_src_chunks: HashMap<Cow<'_, str>, u64> = if files_has_chunk_count {
                 HashMap::new()
             } else if let (Some(dtbl), Some(ds)) = (detail_table, detail_src_col) {
                 let indexed_src = has_index_prefix(&detail_indexes, &[ds]);
@@ -640,7 +740,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                                 cstmt.query_row([src_name.as_str()], |r| r.get::<_, i64>(0))
                                 && let Ok(u) = u64::try_from(cnt)
                             {
-                                map.insert(src_name.clone(), u);
+                                map.insert(Cow::Borrowed(src_name.as_str()), u);
                             }
                         }
                     }
@@ -657,7 +757,7 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
                     {
                         for (src_name, cnt) in grows.flatten() {
                             if let Ok(u) = u64::try_from(cnt) {
-                                map.insert(src_name, u);
+                                map.insert(Cow::Owned(src_name), u);
                             }
                         }
                     }
@@ -670,11 +770,11 @@ pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats
             };
 
             stats.sources = file_sources
-                .into_iter()
+                .iter()
                 .map(|(name, fcnt, cc_opt)| {
-                    let chunks_opt = cc_opt.or_else(|| per_src_chunks.get(&name).copied());
+                    let chunks_opt = cc_opt.or_else(|| per_src_chunks.get(name.as_str()).copied());
                     let mut obj = serde_json::Map::new();
-                    obj.insert("name".to_owned(), Value::String(redact_string(&name)));
+                    obj.insert("name".to_owned(), Value::String(redact_string(name)));
                     obj.insert("files".to_owned(), json!(fcnt));
                     if let Some(c) = chunks_opt {
                         obj.insert("chunks".to_owned(), json!(c));
@@ -841,27 +941,34 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
     (chosen_specific, full)
 }
 
+// SQLite row strings are transient. Own each source once and borrow both keys on hits.
+type FileTokenCache = HashMap<String, HashMap<String, Option<u64>>>;
+
 fn lookup_file_tokens(
     conn: &Connection,
     has_files: bool,
     fcols: &[String],
     source: &str,
     path: &str,
-    cache: &mut HashMap<(String, String), Option<u64>>,
+    cache: &mut FileTokenCache,
 ) -> Option<u64> {
     if !has_files || fcols.is_empty() {
         return None;
     }
-    let key = (source.to_owned(), path.to_owned());
-    if let Some(&cached) = cache.get(&key) {
+    let paths = if let Some(paths) = cache.get_mut(source) {
+        paths
+    } else {
+        cache.entry(source.to_owned()).or_default()
+    };
+    if let Some(&cached) = paths.get(path) {
         return cached;
     }
     let Some(pcol) = first_col(fcols, &["file", "path"]) else {
-        cache.insert(key, None);
+        paths.insert(path.to_owned(), None);
         return None;
     };
     if !has_col(fcols, "size") {
-        cache.insert(key, None);
+        paths.insert(path.to_owned(), None);
         return None;
     }
     let scol = first_col(fcols, &["repo", "root", "source"]);
@@ -888,7 +995,7 @@ fn lookup_file_tokens(
         .and_then(|sz| u64::try_from(sz).ok())
         .filter(|&sz| sz > 0)
         .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1));
-    cache.insert(key, tokens);
+    paths.insert(path.to_owned(), tokens);
     tokens
 }
 
@@ -927,26 +1034,29 @@ fn load_repo_scopes(
     Vec::new()
 }
 
-/// Deduplication key for merging indexed symbol lookups with FTS5 hits.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct HitDedupKey {
-    source: String,
-    path: String,
-    kind: String,
-    lines: u64,
+/// Query-local only. Leave any on-disk chunk hashes in their original format.
+fn hit_fingerprint(hit: &RawRagProbeHit) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for field in [&hit.source, &hit.path, &hit.kind] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    if !hit.snippet.is_empty() || !hit.symbol.is_empty() {
+        for field in [&hit.symbol, &hit.snippet] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+    }
+    hash.update(&hit.lines.to_le_bytes());
+    hash.finalize()
 }
 
 fn upsert_hit(
     hits: &mut Vec<RawRagProbeHit>,
-    seen: &mut HashMap<HitDedupKey, usize>,
+    seen: &mut HashMap<blake3::Hash, usize>,
     hit: RawRagProbeHit,
 ) {
-    let key = HitDedupKey {
-        source: hit.source.clone(),
-        path: hit.path.clone(),
-        kind: hit.kind.clone(),
-        lines: hit.lines,
-    };
+    let key = hit_fingerprint(&hit);
     if let Some(&idx) = seen.get(&key) {
         let existing_score = hits[idx].score.unwrap_or(0.0);
         let new_score = hit.score.unwrap_or(0.0);
@@ -962,12 +1072,54 @@ fn upsert_hit(
     }
 }
 
+pub(crate) fn path_weight(path: &str, terms: &[String]) -> f64 {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or_default();
+    let asks = |words: &[&str]| {
+        terms.iter().flat_map(|t| t.split(['.', '_', '-', '/', '\\']))
+            .any(|token| words.iter().any(|w| token.eq_ignore_ascii_case(w)))
+    };
+    if (file.ends_with(".log")
+        || (file.ends_with(".txt") && file.split_once("crash").is_some_and(|(_, rest)| rest.contains("log"))))
+        && !asks(&["log", "logs", "logging", "crash", "crashes"])
+        && !terms.iter().any(|t| t.eq_ignore_ascii_case(file))
+    {
+        return LOG_PATH_WEIGHT;
+    }
+    if (parts.any(|dir| dir == "tests")
+        || file.contains("_test.") || file.contains(".test."))
+        && !asks(&["test", "tests", "testing", "pytest", "unittest"])
+    {
+        return TEST_PATH_WEIGHT;
+    }
+    1.0
+}
+
+fn symbol_relevance(rank: Option<f64>) -> f64 {
+    rank.map_or(DEFAULT_HIT_SCORE, |bm| {
+        let relevance = (-bm).max(0.0);
+        relevance.max(COMMON_TERM_SCORE_WEIGHT * (relevance / COMMON_TERM_IDF).ln_1p())
+    })
+}
+
 /// Execute fast read-only term lookups against `db_path` (and optional `docs_path`).
 pub(crate) fn query_terms_native(
     db_path: &Path,
     docs_path: Option<&Path>,
     terms: &[String],
     top_k: usize,
+) -> Option<Vec<RawRagProbeHit>> {
+    query_scoped_terms(db_path, docs_path, terms, top_k, None, false)
+}
+
+pub(crate) fn query_scoped_terms(
+    db_path: &Path,
+    docs_path: Option<&Path>,
+    terms: &[String],
+    top_k: usize,
+    project_id: Option<&str>,
+    excerpts: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let bounded_top_k = top_k.clamp(MIN_QUERY_TOP_K, MAX_QUERY_TOP_K);
     let clean_terms: Vec<String> = terms
@@ -987,6 +1139,8 @@ pub(crate) fn query_terms_native(
         bounded_top_k,
         DEFAULT_SYMBOLS_SOURCE,
         DEFAULT_SYMBOLS_KIND,
+        project_id,
+        excerpts,
     )?;
 
     if let Some(dp) = docs_path
@@ -996,11 +1150,17 @@ pub(crate) fn query_terms_native(
             bounded_top_k,
             DEFAULT_DOCS_SOURCE,
             DEFAULT_DOCS_KIND,
+            project_id,
+            excerpts,
         )
     {
         all_hits.extend(doc_hits);
     }
 
+    for hit in &mut all_hits {
+        let weight = path_weight(&hit.path, &clean_terms);
+        hit.score = hit.score.map(|score| round_score(score * weight));
+    }
     all_hits.sort_by(|a, b| {
         b.score
             .unwrap_or(0.0)
@@ -1013,12 +1173,32 @@ pub(crate) fn query_terms_native(
     Some(all_hits)
 }
 
+// Column expressions come from known schema names. Escape the scope as a SQL
+// string literal so adding a scope cannot change the shape of a search.
+fn project_predicate(source: Option<&str>, table: &str, project_id: Option<&str>) -> String {
+    match (source, project_id) {
+        (_, None) => "1".to_owned(),
+        (None, Some(_)) => "0".to_owned(),
+        (Some(source), Some(id)) => format!("{table}\"{source}\" COLLATE BINARY = '{}'", id.replace('\'', "''")),
+    }
+}
+
+fn excerpt(expr: &str, include: bool) -> String {
+    if include {
+        format!("SUBSTR({expr}, 1, {})", crate::rag_admin::MAX_INDEX_EXCERPT_CHARS)
+    } else {
+        "''".to_owned()
+    }
+}
+
 fn probe_one_db(
     db_path: &Path,
     terms: &[String],
     top_k: usize,
     default_source: &str,
     default_kind: &str,
+    project_id: Option<&str>,
+    excerpts: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
@@ -1029,12 +1209,12 @@ fn probe_one_db(
     } else {
         Vec::new()
     };
-    let mut fsize_cache: HashMap<(String, String), Option<u64>> = HashMap::new();
+    let mut fsize_cache: FileTokenCache = HashMap::new();
     let (specific_fts_q, full_fts_q) = build_fts_queries(terms);
     let like_patterns: Vec<String> = terms.iter().map(|t| format!("%{}%", like_escape(t))).collect();
 
     let mut hits: Vec<RawRagProbeHit> = Vec::new();
-    let mut seen: HashMap<HitDedupKey, usize> = HashMap::new();
+    let mut seen: HashMap<blake3::Hash, usize> = HashMap::new();
 
     // 1. Symbols table: indexed exact/prefix lookup + FTS5 MATCH (bounded fallback only if no FTS5).
     if tables.contains("symbols") {
@@ -1042,6 +1222,8 @@ fn probe_one_db(
         if let Some(pcol) = first_col(&scols, &["file", "path"]) {
             let scol = first_col(&scols, &["repo", "root", "source"]);
             let kcol = first_col(&scols, &["kind"]);
+            let scope = project_predicate(scol, "", project_id);
+            let joined_scope = project_predicate(scol, "s.", project_id);
             let has_span = has_col(&scols, "start_line") && has_col(&scols, "end_line");
             let has_id = has_col(&scols, "id");
             let has_name = has_col(&scols, "name");
@@ -1080,6 +1262,8 @@ fn probe_one_db(
                 "''"
             };
 
+            let snippet = excerpt(&format!("COALESCE(NULLIF({sel_doc}, ''), {sel_sig})"), excerpts);
+            let display_name = excerpt(sel_name, excerpts);
             let candidate_limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             let mut sym_hits_found = false;
 
@@ -1091,7 +1275,9 @@ fn probe_one_db(
                 let has_name_idx = has_index_prefix(&sym_indexes, &["name"]);
 
                 if has_repo_name_idx || has_name_idx {
-                    let repos = if has_repo_name_idx {
+                    let repos = if has_repo_name_idx && let Some(id) = project_id {
+                        vec![id.to_owned()]
+                    } else if has_repo_name_idx {
                         scol.map(|sc| load_repo_scopes(&conn, &tables, &fcols, sc))
                             .unwrap_or_default()
                     } else {
@@ -1101,14 +1287,14 @@ fn probe_one_db(
                     let exact_sql = if has_repo_name_idx && let Some(sc) = scol {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? AND {joined_scope} LIMIT ?"
                         ))
                     } else if has_name_idx {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"name\" = ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"name\" = ? AND {joined_scope} LIMIT ?"
                         ))
                     } else {
                         None
@@ -1117,14 +1303,14 @@ fn probe_one_db(
                     let prefix_sql = if has_repo_name_idx && let Some(sc) = scol {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" >= ? AND s.\"name\" < ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" >= ? AND s.\"name\" < ? AND {joined_scope} LIMIT ?"
                         ))
                     } else if has_name_idx {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}) \
-                             FROM \"symbols\" s WHERE s.\"name\" >= ? AND s.\"name\" < ? LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"name\" >= ? AND s.\"name\" < ? AND {joined_scope} LIMIT ?"
                         ))
                     } else {
                         None
@@ -1149,10 +1335,12 @@ fn probe_one_db(
                                                 r.get::<_, i64>(3)?,
                                                 r.get::<_, i64>(4)?,
                                                 r.get::<_, i64>(5)?,
+                                                r.get::<_, String>(6)?,
+                                                r.get::<_, String>(7)?,
                                             ))
                                         },
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in
+                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
                                             rows.flatten()
                                         {
                                             if r_path.is_empty() {
@@ -1180,6 +1368,8 @@ fn probe_one_db(
                                                 &mut hits,
                                                 &mut seen,
                                                 RawRagProbeHit {
+                                                    symbol: r_name,
+                                                    snippet: r_snippet,
                                                     path: r_path,
                                                     source: src,
                                                     kind: if r_kind.is_empty() {
@@ -1208,10 +1398,12 @@ fn probe_one_db(
                                         r.get::<_, i64>(3)?,
                                         r.get::<_, i64>(4)?,
                                         r.get::<_, i64>(5)?,
+                                        r.get::<_, String>(6)?,
+                                        r.get::<_, String>(7)?,
                                     ))
                                 })
                             {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in rows.flatten()
+                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
                                 {
                                     if r_path.is_empty() {
                                         continue;
@@ -1238,6 +1430,8 @@ fn probe_one_db(
                                         &mut hits,
                                         &mut seen,
                                         RawRagProbeHit {
+                                            symbol: r_name,
+                                            snippet: r_snippet,
                                             path: r_path,
                                             source: src,
                                             kind: if r_kind.is_empty() {
@@ -1291,10 +1485,12 @@ fn probe_one_db(
                                                 r.get::<_, i64>(3)?,
                                                 r.get::<_, i64>(4)?,
                                                 r.get::<_, i64>(5)?,
+                                                r.get::<_, String>(6)?,
+                                                r.get::<_, String>(7)?,
                                             ))
                                         },
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in
+                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
                                             rows.flatten()
                                         {
                                             if r_path.is_empty() {
@@ -1322,6 +1518,8 @@ fn probe_one_db(
                                                 &mut hits,
                                                 &mut seen,
                                                 RawRagProbeHit {
+                                                    symbol: r_name,
+                                                    snippet: r_snippet,
                                                     path: r_path,
                                                     source: src,
                                                     kind: if r_kind.is_empty() {
@@ -1351,10 +1549,12 @@ fn probe_one_db(
                                         r.get::<_, i64>(3)?,
                                         r.get::<_, i64>(4)?,
                                         r.get::<_, i64>(5)?,
+                                        r.get::<_, String>(6)?,
+                                        r.get::<_, String>(7)?,
                                     ))
                                 },
                             ) {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len) in rows.flatten()
+                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
                                 {
                                     if r_path.is_empty() {
                                         continue;
@@ -1381,6 +1581,8 @@ fn probe_one_db(
                                         &mut hits,
                                         &mut seen,
                                         RawRagProbeHit {
+                                            symbol: r_name,
+                                            snippet: r_snippet,
                                             path: r_path,
                                             source: src,
                                             kind: if r_kind.is_empty() {
@@ -1404,18 +1606,27 @@ fn probe_one_db(
                 }
             }
 
-            // 1b. FTS5 MATCH on `symbols_fts` using built-in `ORDER BY rank`.
+            // 1b. FTS5 MATCH with BM25 scoring.
             let mut fts_succeeded = false;
             if tables.contains("symbols_fts") && has_id {
+                // ORDER BY rank scores every match before LIMIT. When indexed
+                // names already fill the page, only rerank a bounded supplement.
+                let saturated = hits.len() >= top_k;
+                let order = if saturated { "" } else { "ORDER BY symbols_fts.rank" };
+                let limit = if saturated {
+                    candidate_limit * SATURATED_FTS_MULTIPLIER
+                } else {
+                    candidate_limit
+                };
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                     LENGTH({sel_sig}) + LENGTH({sel_doc}), \"symbols_fts\".rank, {sel_name} \
+                     LENGTH({sel_sig}) + LENGTH({sel_doc}), bm25(symbols_fts), {sel_name}, {snippet} \
                      FROM \"symbols_fts\" JOIN \"symbols\" s ON s.\"id\" = \"symbols_fts\".rowid \
-                     WHERE \"symbols_fts\" MATCH ? ORDER BY \"symbols_fts\".rank LIMIT ?"
+                     WHERE \"symbols_fts\" MATCH ? AND {joined_scope} {order} LIMIT ?"
                 );
                 let mut run_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
-                    let rows = stmt.query_map((query_expr, candidate_limit), |r| {
+                    let rows = stmt.query_map((query_expr, limit), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1425,11 +1636,12 @@ fn probe_one_db(
                             r.get::<_, i64>(5)?,
                             r.get::<_, Option<f64>>(6)?,
                             r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
                         ))
                     })?;
                     let mut added = 0usize;
                     for row_res in rows {
-                        let (r_src, r_path, r_kind, r_sl, r_el, meta_len, rank_opt, r_name) =
+                        let (r_src, r_path, r_kind, r_sl, r_el, meta_len, rank_opt, r_name, r_snippet) =
                             row_res?;
                         if r_path.is_empty() {
                             continue;
@@ -1444,12 +1656,11 @@ fn probe_one_db(
                         let tokens_est = MIN_SYMBOL_TOKENS_EST
                             .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                             .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                        let base_score = rank_opt
-                            .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
-                        let name_bonus = if !r_name.is_empty()
-                            && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name))
-                        {
-                            EXACT_NAME_SCORE_BONUS
+                        let base_score = symbol_relevance(rank_opt);
+                        let name_bonus = if has_name && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name)) {
+                            DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS
+                        } else if terms.iter().any(|t| t.len() >= MIN_PREFIX_TERM_LEN && r_name.starts_with(t)) {
+                            DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS
                         } else {
                             0.0
                         };
@@ -1465,6 +1676,8 @@ fn probe_one_db(
                             &mut hits,
                             &mut seen,
                             RawRagProbeHit {
+                                symbol: r_name,
+                                snippet: r_snippet,
                                 path: r_path,
                                 source: src,
                                 kind: if r_kind.is_empty() {
@@ -1491,7 +1704,7 @@ fn probe_one_db(
                         sym_hits_found = true;
                     }
                 }
-                if !sym_hits_found
+                if (!sym_hits_found || specific_fts_q.is_none())
                     && let Some(ref full_q) = full_fts_q
                     && let Ok(added) = run_fts(full_q)
                 {
@@ -1541,8 +1754,8 @@ fn probe_one_db(
                         .join(" + ");
                     let sql = format!(
                         "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                         LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, ({score_expr}) AS term_hits \
-                         FROM (SELECT * FROM \"symbols\" LIMIT ?) s \
+                         LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, ({score_expr}) AS term_hits, {snippet} \
+                         FROM (SELECT * FROM \"symbols\" WHERE {scope} LIMIT ?) s \
                          WHERE {where_expr} ORDER BY term_hits DESC, s.\"{pcol}\" ASC LIMIT ?"
                     );
                     let mut params: Vec<SqlValue> = Vec::with_capacity(like_patterns.len() * 2 + 2);
@@ -1568,10 +1781,11 @@ fn probe_one_db(
                                 r.get::<_, i64>(5)?,
                                 r.get::<_, String>(6)?,
                                 r.get::<_, i64>(7)?,
+                                r.get::<_, String>(8)?,
                             ))
                         })
                     {
-                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, thits) in
+                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, thits, r_snippet) in
                             rows.flatten()
                         {
                             if r_path.is_empty() {
@@ -1610,6 +1824,8 @@ fn probe_one_db(
                                 &mut hits,
                                 &mut seen,
                                 RawRagProbeHit {
+                                    symbol: r_name,
+                                    snippet: r_snippet,
                                     path: r_path,
                                     source: src,
                                     kind: if r_kind.is_empty() {
@@ -1635,6 +1851,9 @@ fn probe_one_db(
         if let Some(pcol) = first_col(&ftscols, &["path", "file"]) {
             let scol = first_col(&ftscols, &["repo", "root", "source"]);
             let kcol = first_col(&ftscols, &["kind"]);
+            let scope = project_predicate(scol, "", project_id);
+            let display_name = excerpt(if has_col(&ftscols, "name") { "COALESCE(name, '')" } else { "''" }, excerpts);
+            let snippet = excerpt(if has_col(&ftscols, "doc_summary") { "COALESCE(doc_summary, '')" } else { "''" }, excerpts);
             let sel_src = scol.map_or_else(
                 || format!("'{default_source}'"),
                 |c| format!("COALESCE(\"{c}\", '')"),
@@ -1644,8 +1863,8 @@ fn probe_one_db(
                 |c| format!("COALESCE(\"{c}\", '{default_kind}')"),
             );
             let sql = format!(
-                "SELECT {sel_src}, COALESCE(\"{pcol}\", ''), {sel_kind}, \"symbols_fts\".rank \
-                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ? ORDER BY \"symbols_fts\".rank LIMIT ?"
+                "SELECT {sel_src}, COALESCE(\"{pcol}\", ''), {sel_kind}, \"symbols_fts\".rank, {display_name}, {snippet} \
+                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ? AND {scope} ORDER BY \"symbols_fts\".rank LIMIT ?"
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             if let Ok(mut stmt) = conn.prepare(&sql)
@@ -1655,10 +1874,12 @@ fn probe_one_db(
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<f64>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 })
             {
-                for (r_src, r_path, r_kind, rank_opt) in rows.flatten() {
+                for (r_src, r_path, r_kind, rank_opt, symbol, snippet) in rows.flatten() {
                     if r_path.is_empty() {
                         continue;
                     }
@@ -1667,8 +1888,7 @@ fn probe_one_db(
                     } else {
                         r_src
                     };
-                    let score = rank_opt
-                        .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
+                    let score = symbol_relevance(rank_opt);
                     let file_tok = lookup_file_tokens(
                         &conn,
                         has_files,
@@ -1688,6 +1908,8 @@ fn probe_one_db(
                             } else {
                                 r_kind
                             },
+                            symbol,
+                            snippet,
                             lines: MIN_HIT_LINES,
                             score: Some(round_score(score)),
                             tokens_est: FTS_ONLY_DEFAULT_TOKENS_EST,
@@ -1729,6 +1951,10 @@ fn probe_one_db(
                 "0"
             };
             let sel_tok = tcol.map_or_else(|| "0".to_owned(), |c| format!("COALESCE(c.\"{c}\", 0)"));
+            let scope = project_predicate(scol, "", project_id);
+            let joined_scope = project_predicate(scol, "c.", project_id);
+            let chunk_text = bcol.map_or_else(|| "''".to_owned(), |col| format!("COALESCE(c.\"{col}\", '')"));
+            let snippet = excerpt(&chunk_text, excerpts);
             let sel_blen = bcol.map_or_else(
                 || "0".to_owned(),
                 |c| format!("LENGTH(COALESCE(c.\"{c}\", ''))"),
@@ -1741,9 +1967,9 @@ fn probe_one_db(
             if tables.contains("chunks_fts") && has_id {
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(c.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                     {sel_tok}, {sel_blen}, \"chunks_fts\".rank \
+                     {sel_tok}, {sel_blen}, \"chunks_fts\".rank, {snippet} \
                      FROM \"chunks_fts\" JOIN \"chunks\" c ON c.\"id\" = \"chunks_fts\".rowid \
-                     WHERE \"chunks_fts\" MATCH ? ORDER BY \"chunks_fts\".rank LIMIT ?"
+                     WHERE \"chunks_fts\" MATCH ? AND {joined_scope} ORDER BY \"chunks_fts\".rank LIMIT ?"
                 );
                 let mut run_chunks_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
@@ -1757,11 +1983,12 @@ fn probe_one_db(
                             r.get::<_, i64>(5)?,
                             r.get::<_, i64>(6)?,
                             r.get::<_, Option<f64>>(7)?,
+                            r.get::<_, String>(8)?,
                         ))
                     })?;
                     let mut added = 0usize;
                     for row_res in rows {
-                        let (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, rank_opt) = row_res?;
+                        let (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, rank_opt, r_snippet) = row_res?;
                         if r_path.is_empty() {
                             continue;
                         }
@@ -1794,6 +2021,8 @@ fn probe_one_db(
                             &mut hits,
                             &mut seen,
                             RawRagProbeHit {
+                                symbol: String::new(),
+                                snippet: r_snippet,
                                 path: r_path,
                                 source: src,
                                 kind: if r_kind.is_empty() {
@@ -1857,8 +2086,8 @@ fn probe_one_db(
                         .join(" + ");
                     let sql = format!(
                         "SELECT {sel_src}, COALESCE(c.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                         {sel_tok}, {sel_blen}, ({score_expr}) AS term_hits \
-                         FROM (SELECT * FROM \"chunks\" LIMIT ?) c \
+                         {sel_tok}, {sel_blen}, ({score_expr}) AS term_hits, {snippet} \
+                         FROM (SELECT * FROM \"chunks\" WHERE {scope} LIMIT ?) c \
                          WHERE {where_expr} ORDER BY term_hits DESC, c.\"{pcol}\" ASC LIMIT ?"
                     );
                     let mut params: Vec<SqlValue> = Vec::with_capacity(like_patterns.len() * 2 + 2);
@@ -1884,10 +2113,11 @@ fn probe_one_db(
                                 r.get::<_, i64>(5)?,
                                 r.get::<_, i64>(6)?,
                                 r.get::<_, i64>(7)?,
+                                r.get::<_, String>(8)?,
                             ))
                         })
                     {
-                        for (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, thits) in
+                        for (r_src, r_path, r_kind, r_sl, r_el, r_tok, r_blen, thits, r_snippet) in
                             rows.flatten()
                         {
                             if r_path.is_empty() {
@@ -1920,6 +2150,8 @@ fn probe_one_db(
                                 &mut hits,
                                 &mut seen,
                                 RawRagProbeHit {
+                                    symbol: String::new(),
+                                    snippet: r_snippet,
                                     path: r_path,
                                     source: src,
                                     kind: if r_kind.is_empty() {
@@ -1946,6 +2178,7 @@ fn probe_one_db(
         && let Some(pcol) = first_col(&fcols, &["file", "path"])
     {
         let scol = first_col(&fcols, &["repo", "root", "source"]);
+        let scope = project_predicate(scol, "", project_id);
         let sel_src = scol.map_or_else(
             || format!("'{default_source}'"),
             |c| format!("COALESCE(f.\"{c}\", '')"),
@@ -1974,7 +2207,7 @@ fn probe_one_db(
             .join(" + ");
         let sql = format!(
             "SELECT {sel_src}, COALESCE(f.\"{pcol}\", ''), {sel_size}, ({score_expr}) AS term_hits \
-             FROM (SELECT * FROM \"files\" LIMIT ?) f \
+             FROM (SELECT * FROM \"files\" WHERE {scope} LIMIT ?) f \
              WHERE {where_expr} ORDER BY term_hits DESC, f.\"{pcol}\" ASC LIMIT ?"
         );
         let mut params: Vec<SqlValue> = Vec::with_capacity(like_patterns.len() * 2 + 2);
@@ -2024,6 +2257,8 @@ fn probe_one_db(
                     &mut hits,
                     &mut seen,
                     RawRagProbeHit {
+                        symbol: String::new(),
+                        snippet: String::new(),
                         path: r_path,
                         source: src,
                         kind: DEFAULT_FILE_KIND.to_owned(),
@@ -2041,27 +2276,8 @@ fn probe_one_db(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        dynamic_rag::{
-            CompositeLocalRagRetriever, DynamicRagStage, RAG_STAGE_TIMEOUT_MS, RagEngineKind,
-            RagPolicyConfig, RagRouteInput,
-        },
-        live_routes::{LocalRagBackend, RagBackend},
-    };
-    use std::sync::Arc;
-
-    const BENCH_SYMBOL_ROWS: usize = 6_000;
-    const BENCH_FILE_COUNT: usize = 200;
-    const WARM_LATENCY_BUDGET_MS: f64 = 50.0;
-
-    fn build_realistic_symbols_db(path: &Path, total_rows: usize) {
-        let conn = Connection::open(path).expect("create temp symbols.sqlite3");
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = OFF;
-            PRAGMA synchronous = OFF;
+pub(crate) mod tests {
+    pub(crate) const SYMBOL_SCHEMA: &str = "
             CREATE TABLE repos(name TEXT PRIMARY KEY, root TEXT NOT NULL);
             CREATE TABLE files(
                 repo TEXT NOT NULL,
@@ -2096,8 +2312,70 @@ mod tests {
             CREATE INDEX symbols_file ON symbols(repo, file);
             CREATE INDEX symbols_name ON symbols(repo, name);
             CREATE VIRTUAL TABLE symbols_fts USING fts5(name, signature, doc_summary, path);
+    ";
+    use super::*;
+
+    #[test]
+    fn hit_fingerprints_preserve_field_boundaries_and_merge_metadata() {
+        let hit = RawRagProbeHit {
+            symbol: String::new(),
+            snippet: String::new(),
+            source: "ab".into(),
+            path: "c".into(),
+            kind: "chunk".into(),
+            lines: 3,
+            score: Some(1.0),
+            tokens_est: 4,
+            file_tokens_est: None,
+        };
+        let mut hits = Vec::new();
+        let mut seen = HashMap::new();
+        upsert_hit(&mut hits, &mut seen, hit.clone());
+        upsert_hit(
+            &mut hits,
+            &mut seen,
+            RawRagProbeHit {
+                source: "a".into(),
+                path: "bc".into(),
+                ..hit.clone()
+            },
+        );
+        upsert_hit(
+            &mut hits,
+            &mut seen,
+            RawRagProbeHit {
+                score: Some(2.0),
+                file_tokens_est: Some(8),
+                ..hit
+            },
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].score, Some(2.0));
+        assert_eq!(hits[0].file_tokens_est, Some(8));
+        assert_eq!(hits[1].score, Some(1.0));
+    }
+    use crate::{
+        dynamic_rag::{
+            CompositeLocalRagRetriever, DynamicRagStage, RAG_STAGE_TIMEOUT_MS, RagEngineKind,
+            RagPolicyConfig, RagRouteInput,
+        },
+        live_routes::{LocalRagBackend, RagBackend},
+    };
+    use std::sync::Arc;
+
+    const BENCH_SYMBOL_ROWS: usize = 6_000;
+    const BENCH_FILE_COUNT: usize = 200;
+    const WARM_LATENCY_BUDGET_MS: f64 = 50.0;
+
+    fn build_realistic_symbols_db(path: &Path, total_rows: usize) {
+        let conn = Connection::open(path).expect("create temp symbols.sqlite3");
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
             ",
-        )
+        ).unwrap();
+        conn.execute_batch(SYMBOL_SCHEMA)
         .expect("init schema");
 
         conn.execute(
@@ -2245,6 +2523,104 @@ mod tests {
     }
 
     #[test]
+    fn prefix_ranking_uses_frequency_and_respects_path_intent() {
+        let dir = crate::storage::tests::temp_root("fw-symbol-relevance");
+        let db = dir.join("symbols.sqlite3");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE symbols(id INTEGER PRIMARY KEY, path TEXT, name TEXT);
+             CREATE INDEX names ON symbols(name);
+             CREATE VIRTUAL TABLE symbols_fts USING fts5(name, body);
+             INSERT INTO symbols VALUES
+             (1,'tests/router.rs','router_one'), (2,'src/router.rs','router_two'),
+             (3,'src/worker.rs','router_three'), (4,'CrashRepoterLog.txt','router_four');
+             INSERT INTO symbols_fts(rowid,name,body)
+             SELECT id,name,CASE WHEN id=3 THEN 'router router' ELSE 'other other' END FROM symbols;"
+        ).unwrap();
+        drop(conn);
+        let score = |term: &str, path: &str| {
+            let hits = query_terms_native(&db, None, &["router".into(), term.into()], MAX_QUERY_TOP_K).unwrap();
+            hits.iter().find(|h| h.path == path).unwrap().score.unwrap()
+        };
+        let implementation = score("", "src/router.rs");
+        assert!(score("", "src/worker.rs") > implementation);
+        assert!(score("", "tests/router.rs") < implementation);
+        assert!(score("", "CrashRepoterLog.txt") < implementation);
+        assert_eq!(score("tests", "tests/router.rs"), implementation);
+        assert_eq!(score("logs", "CrashRepoterLog.txt"), implementation);
+        for path in [r"lib\tests\mod.rs", "src/mod_test.go", "lib/mod.test.ts"] {
+            assert_eq!(path_weight(path, &[]), TEST_PATH_WEIGHT);
+            assert_eq!(path_weight(path, &["testing".into()]), 1.0);
+        }
+        assert_eq!(path_weight("debug.LOG", &[]), LOG_PATH_WEIGHT);
+        assert_eq!(path_weight("debug.LOG", &["log".into()]), 1.0);
+        assert_eq!(path_weight("src/contest.rs", &[]), 1.0);
+    }
+
+    #[test]
+    fn broad_symbol_probe_with_personal_roots_stays_responsive() {
+        const ROWS: usize = 35_322; // builder adds three special symbols
+        const RUNS: usize = 5;
+        let dir = crate::storage::tests::temp_root("fw-broad-symbols");
+        let db = dir.join("symbols.sqlite3");
+        build_realistic_symbols_db(&db, ROWS);
+        let backend = Arc::new(LocalRagBackend::new(&db));
+        let retriever = CompositeLocalRagRetriever::new().with_rag_backend(backend.clone());
+        let policy = RagPolicyConfig {
+            pc_indexing_enabled: true,
+            pc_roots: vec![dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let stage = DynamicRagStage::with_static_policy(policy, Some(Arc::new(retriever)));
+        let prompt = "Refactor process_worker_task";
+        let mut probes = Vec::new();
+        let mut stages = Vec::new();
+        for _ in 0..RUNS {
+            let start = Instant::now();
+            let report = backend.probe_symbols_only(&crate::dynamic_rag::extract_query_terms(prompt));
+            probes.push(start.elapsed());
+            assert_eq!(report.hits.len(), crate::live_routes::RAG_PROBE_TOP_K);
+            let start = Instant::now();
+            let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+            stages.push(start.elapsed());
+            assert_eq!(result.decision.engine, RagEngineKind::SymbolAst);
+            assert_eq!(result.trace.rag_status, "ok");
+            assert_eq!(result.trace.rag_hits, report.hits.len().min(result.decision.max_hits));
+        }
+        probes.sort();
+        stages.sort();
+        eprintln!("symbol probes {probes:?}, stages {stages:?}");
+        let budget = Duration::from_secs_f64(WARM_LATENCY_BUDGET_MS / 1000.0);
+        assert!(probes[RUNS / 2] < budget && stages[RUNS / 2] < budget);
+    }
+
+    #[test]
+    fn same_path_in_two_sources_has_identical_grouped_and_indexed_counts() {
+        let dir = crate::storage::tests::temp_root("fw-rag-source-counts");
+        let path = dir.join("symbols.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE files(repo TEXT, file TEXT, size INTEGER);
+             CREATE TABLE symbols(repo TEXT, file TEXT);
+             INSERT INTO files VALUES ('a', 'same.rs', 400), ('b', 'same.rs', 800);
+             INSERT INTO symbols VALUES ('a', 'same.rs'), ('b', 'same.rs'), ('b', 'same.rs');",
+        )
+        .unwrap();
+        let grouped = NativeSqliteRagProber.probe_sqlite(&path).unwrap();
+        db.execute_batch("CREATE INDEX by_file ON symbols(repo, file)")
+            .unwrap();
+        let indexed = NativeSqliteRagProber.probe_sqlite(&path).unwrap();
+        assert_eq!(indexed.files, grouped.files);
+        assert_eq!(indexed.sources, grouped.sources);
+        for (index, source) in ["a", "b"].iter().enumerate() {
+            assert_eq!(indexed.files[index]["source"], *source);
+            assert_eq!(indexed.files[index]["chunks"], index + 1);
+            assert_eq!(indexed.sources[index]["name"], *source);
+            assert_eq!(indexed.sources[index]["chunks"], index + 1);
+        }
+    }
+
+    #[test]
     fn native_sqlite_prober_large_fixture_is_fast_ordered_and_bounded() {
         let dir = crate::storage::tests::temp_root("fw-native-rag-sqlite-bench");
         let db_path = dir.join("symbols.sqlite3");
@@ -2267,11 +2643,15 @@ mod tests {
         );
 
         // 2. Warm up once, then measure warm probe latency (< 50 ms).
-        let _warmup = backend.probe(&["enforce_token_budget".to_owned()]);
+        let warmup = backend.probe(&["enforce_token_budget".to_owned()]);
 
         let warm_started = Instant::now();
         let report = backend.probe(&["enforce_token_budget".to_owned()]);
         let warm_ms = warm_started.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(
+            serde_json::to_vec(&report.hits).unwrap(),
+            serde_json::to_vec(&warmup.hits).unwrap()
+        );
         assert!(report.available);
         assert!(
             report.hits.len() >= 2,
@@ -2398,9 +2778,9 @@ mod tests {
         assert_eq!(doc_stats.chunks, Some(2));
         assert_eq!(doc_stats.vectors, Some(1));
 
-        assert_eq!(count_vector_collection_rows(&vec_path), Some(3));
+        assert_eq!(vector_stats(&vec_path).unwrap().rows, Some(3));
         assert_eq!(
-            count_vector_collection_rows(&dir.join("missing.vectors.sqlite3")),
+            vector_stats(&dir.join("missing.vectors.sqlite3")).and_then(|s| s.rows),
             None
         );
 
@@ -2498,6 +2878,8 @@ mod tests {
             .pragma_query_value(None, "cache_size", |r| r.get(0))
             .expect("cache_size");
 
+        let trusted: bool = ro.pragma_query_value(None, "trusted_schema", |r| r.get(0)).unwrap();
+        assert!(!trusted);
         assert_eq!(query_only, 1);
         assert_eq!(temp_store, 2); // SQLite MEMORY temp_store
         assert_eq!(cache_size, SQLITE_READ_CACHE_SIZE_KIB);

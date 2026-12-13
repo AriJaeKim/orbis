@@ -1,0 +1,1057 @@
+{
+  "files": {
+    "android/fw-app/src/com/fleetwatch/app/MainActivity.java": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1526,
+      "lineage_id": "android/fw-app/src/com/fleetwatch/app/MainActivity.java",
+      "mode": "advisory"
+    },
+    "desktop/src-tauri/src/contract.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1493,
+      "lineage_id": "desktop/src-tauri/src/contract.rs",
+      "mode": "advisory"
+    },
+    "desktop/src-tauri/src/daemon_client.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2237,
+      "lineage_id": "desktop/src-tauri/src/daemon_client.rs",
+      "mode": "advisory"
+    },
+    "desktop/src-tauri/src/lib.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1002,
+      "lineage_id": "desktop/src-tauri/src/lib.rs",
+      "mode": "advisory"
+    },
+    "desktop/src-tauri/src/license_diag.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 962,
+      "lineage_id": "desktop/src-tauri/src/license_diag.rs",
+      "mode": "advisory"
+    },
+    "desktop/src-tauri/src/providers.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1387,
+      "lineage_id": "desktop/src-tauri/src/providers.rs",
+      "mode": "advisory"
+    },
+    "desktop/src-tauri/src/updates.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1058,
+      "lineage_id": "desktop/src-tauri/src/updates.rs",
+      "mode": "advisory"
+    },
+    "desktop/src/App.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2006,
+      "lineage_id": "desktop/src/App.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/OnboardingModal.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 717,
+      "lineage_id": "desktop/src/OnboardingModal.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/QueueBookmarksPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 618,
+      "lineage_id": "desktop/src/QueueBookmarksPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/browserDaemonTransport.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 789,
+      "lineage_id": "desktop/src/browserDaemonTransport.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/add-provider/addProviderModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1366,
+      "lineage_id": "desktop/src/components/add-provider/addProviderModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/agent-brain/AgentBrainPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1325,
+      "lineage_id": "desktop/src/components/agent-brain/AgentBrainPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/agent-brain/agentBrainState.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 784,
+      "lineage_id": "desktop/src/components/agent-brain/agentBrainState.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/approval-inbox/approvalInbox.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1537,
+      "lineage_id": "desktop/src/components/approval-inbox/approvalInbox.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/approval-inbox/approvalInboxModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 871,
+      "lineage_id": "desktop/src/components/approval-inbox/approvalInboxModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/cloud-hud/TeamCloudCollaborationPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 655,
+      "lineage_id": "desktop/src/components/cloud-hud/TeamCloudCollaborationPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/cloud-hud/cloud-hud.css": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 658,
+      "lineage_id": "desktop/src/components/cloud-hud/cloud-hud.css",
+      "mode": "advisory"
+    },
+    "desktop/src/components/cloud-hud/cloudHudState.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 652,
+      "lineage_id": "desktop/src/components/cloud-hud/cloudHudState.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/commercial-ops/ByokByoSubPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 719,
+      "lineage_id": "desktop/src/components/commercial-ops/ByokByoSubPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/commercial-ops/HealthProbeAndSupportCard.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 571,
+      "lineage_id": "desktop/src/components/commercial-ops/HealthProbeAndSupportCard.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/commercial-ops/commercial-ops.css": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 609,
+      "lineage_id": "desktop/src/components/commercial-ops/commercial-ops.css",
+      "mode": "advisory"
+    },
+    "desktop/src/components/commercial-ops/commercialOps.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1213,
+      "lineage_id": "desktop/src/components/commercial-ops/commercialOps.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/connectors/ConnectorsPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 537,
+      "lineage_id": "desktop/src/components/connectors/ConnectorsPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/connectors/connectorsModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 958,
+      "lineage_id": "desktop/src/components/connectors/connectorsModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 632,
+      "lineage_id": "desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/dynamic-rag/dynamicRagModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 575,
+      "lineage_id": "desktop/src/components/dynamic-rag/dynamicRagModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/glass-theme/glassThemeModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 715,
+      "lineage_id": "desktop/src/components/glass-theme/glassThemeModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/layout-canvas/DesktopLayoutCanvas.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1715,
+      "lineage_id": "desktop/src/components/layout-canvas/DesktopLayoutCanvas.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/layout-canvas/layout-canvas.css": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 849,
+      "lineage_id": "desktop/src/components/layout-canvas/layout-canvas.css",
+      "mode": "advisory"
+    },
+    "desktop/src/components/layout-canvas/layoutCanvas.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1955,
+      "lineage_id": "desktop/src/components/layout-canvas/layoutCanvas.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/layout-canvas/layoutCanvasState.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 973,
+      "lineage_id": "desktop/src/components/layout-canvas/layoutCanvasState.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/live-chat/LiveChatComposerPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 681,
+      "lineage_id": "desktop/src/components/live-chat/LiveChatComposerPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/live-chat/live-chat.css": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 688,
+      "lineage_id": "desktop/src/components/live-chat/live-chat.css",
+      "mode": "advisory"
+    },
+    "desktop/src/components/live-chat/liveChatState.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 583,
+      "lineage_id": "desktop/src/components/live-chat/liveChatState.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/onboarding/CohortFeedbackModal.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1082,
+      "lineage_id": "desktop/src/components/onboarding/CohortFeedbackModal.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/onboarding/CohortFeedbackModal.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 598,
+      "lineage_id": "desktop/src/components/onboarding/CohortFeedbackModal.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/onboarding/cohortBundle.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 784,
+      "lineage_id": "desktop/src/components/onboarding/cohortBundle.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/operator-controls/HardwareResourceGatesPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 561,
+      "lineage_id": "desktop/src/components/operator-controls/HardwareResourceGatesPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/orbis-flowchart/OrbisFlowchartView.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 524,
+      "lineage_id": "desktop/src/components/orbis-flowchart/OrbisFlowchartView.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/orbit/OrbitConstellationPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1133,
+      "lineage_id": "desktop/src/components/orbit/OrbitConstellationPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/orchestrator-page/OrchestratorPage.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 507,
+      "lineage_id": "desktop/src/components/orchestrator-page/OrchestratorPage.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/pretool-settings/preToolSettingsModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 531,
+      "lineage_id": "desktop/src/components/pretool-settings/preToolSettingsModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/pro-power/ProPowerPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 607,
+      "lineage_id": "desktop/src/components/pro-power/ProPowerPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/pro-power/proPower.lifecycle.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1028,
+      "lineage_id": "desktop/src/components/pro-power/proPower.lifecycle.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/pro-power/proPowerState.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 737,
+      "lineage_id": "desktop/src/components/pro-power/proPowerState.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/pro-routing/ProRoutingPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 763,
+      "lineage_id": "desktop/src/components/pro-routing/ProRoutingPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/pro-routing/proRoutingModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 745,
+      "lineage_id": "desktop/src/components/pro-routing/proRoutingModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/provider-connect/ProviderConnectPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 664,
+      "lineage_id": "desktop/src/components/provider-connect/ProviderConnectPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/provider-connect/providerConnectPanelModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 866,
+      "lineage_id": "desktop/src/components/provider-connect/providerConnectPanelModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/rag-directory/RagDirectoryPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 517,
+      "lineage_id": "desktop/src/components/rag-directory/RagDirectoryPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/rag-directory/ragDirectoryModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 881,
+      "lineage_id": "desktop/src/components/rag-directory/ragDirectoryModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/rag-visualizer/ragVisualizerModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 581,
+      "lineage_id": "desktop/src/components/rag-visualizer/ragVisualizerModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/rule-builder/RuleBuilderPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 540,
+      "lineage_id": "desktop/src/components/rule-builder/RuleBuilderPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/rule-builder/guardPreview.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 756,
+      "lineage_id": "desktop/src/components/rule-builder/guardPreview.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/rule-builder/ruleBuilderModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 854,
+      "lineage_id": "desktop/src/components/rule-builder/ruleBuilderModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/tailscale-qr/tailscaleQrModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 818,
+      "lineage_id": "desktop/src/components/tailscale-qr/tailscaleQrModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/theme-studio/CompanionWidget.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 656,
+      "lineage_id": "desktop/src/components/theme-studio/CompanionWidget.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/theme-studio/ThemeStudioPanel.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 852,
+      "lineage_id": "desktop/src/components/theme-studio/ThemeStudioPanel.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/theme-studio/companionState.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 544,
+      "lineage_id": "desktop/src/components/theme-studio/companionState.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/theme-studio/theme-studio.css": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 760,
+      "lineage_id": "desktop/src/components/theme-studio/theme-studio.css",
+      "mode": "advisory"
+    },
+    "desktop/src/components/theme-studio/themeStudio.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1047,
+      "lineage_id": "desktop/src/components/theme-studio/themeStudio.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/theme-studio/themeStudioState.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1597,
+      "lineage_id": "desktop/src/components/theme-studio/themeStudioState.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/components/timeline/AgentWorkSwimlanes.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1043,
+      "lineage_id": "desktop/src/components/timeline/AgentWorkSwimlanes.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/timeline/MaximizeUsageControl.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 615,
+      "lineage_id": "desktop/src/components/timeline/MaximizeUsageControl.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/timeline/PrioritizationMvpBoard.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 885,
+      "lineage_id": "desktop/src/components/timeline/PrioritizationMvpBoard.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/timeline/timeline.css": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1407,
+      "lineage_id": "desktop/src/components/timeline/timeline.css",
+      "mode": "advisory"
+    },
+    "desktop/src/components/token-economics/tokenEconomics.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1229,
+      "lineage_id": "desktop/src/components/token-economics/tokenEconomics.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/components/token-economics/tokenEconomicsModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1581,
+      "lineage_id": "desktop/src/components/token-economics/tokenEconomicsModel.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/daemonApi.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1586,
+      "lineage_id": "desktop/src/daemonApi.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/daemonChatUi.test.tsx": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1357,
+      "lineage_id": "desktop/src/daemonChatUi.test.tsx",
+      "mode": "advisory"
+    },
+    "desktop/src/prompterShell.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 530,
+      "lineage_id": "desktop/src/prompterShell.ts",
+      "mode": "advisory"
+    },
+    "desktop/src/threadsWorkspaceModel.ts": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 514,
+      "lineage_id": "desktop/src/threadsWorkspaceModel.ts",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-cli/src/diagnostics.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 839,
+      "lineage_id": "rust/crates/fw-cli/src/diagnostics.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-cli/src/doctor.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2061,
+      "lineage_id": "rust/crates/fw-cli/src/doctor.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-cli/src/lib.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1095,
+      "lineage_id": "rust/crates/fw-cli/src/lib.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-cli/src/path_safety.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 974,
+      "lineage_id": "rust/crates/fw-cli/src/path_safety.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-cli/src/providers.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1184,
+      "lineage_id": "rust/crates/fw-cli/src/providers.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-cli/src/status.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 845,
+      "lineage_id": "rust/crates/fw-cli/src/status.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/diagnostics.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 976,
+      "lineage_id": "rust/crates/fw-core/src/diagnostics.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/diff_helpers.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 924,
+      "lineage_id": "rust/crates/fw-core/src/diff_helpers.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/direct_cli_runner.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 912,
+      "lineage_id": "rust/crates/fw-core/src/direct_cli_runner.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/headless_doctor.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1537,
+      "lineage_id": "rust/crates/fw-core/src/headless_doctor.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/jira_adf.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1415,
+      "lineage_id": "rust/crates/fw-core/src/jira_adf.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/maximize_usage.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2906,
+      "lineage_id": "rust/crates/fw-core/src/maximize_usage.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/output_compactor.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1319,
+      "lineage_id": "rust/crates/fw-core/src/output_compactor.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/provider_capabilities.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1217,
+      "lineage_id": "rust/crates/fw-core/src/provider_capabilities.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/rag_compact.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1895,
+      "lineage_id": "rust/crates/fw-core/src/rag_compact.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/rag_directory.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1157,
+      "lineage_id": "rust/crates/fw-core/src/rag_directory.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/routing_receipt.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 807,
+      "lineage_id": "rust/crates/fw-core/src/routing_receipt.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/skills_guard.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1064,
+      "lineage_id": "rust/crates/fw-core/src/skills_guard.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-core/src/standalone_cutover.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2155,
+      "lineage_id": "rust/crates/fw-core/src/standalone_cutover.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/ad_hoc.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1584,
+      "lineage_id": "rust/crates/fw-daemon/src/ad_hoc.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/auto_policy.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2067,
+      "lineage_id": "rust/crates/fw-daemon/src/auto_policy.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/auto_router.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1518,
+      "lineage_id": "rust/crates/fw-daemon/src/auto_router.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/coach_lessons.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3325,
+      "lineage_id": "rust/crates/fw-daemon/src/coach_lessons.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/colab_keepwarm.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1020,
+      "lineage_id": "rust/crates/fw-daemon/src/colab_keepwarm.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/colab_pacing.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 850,
+      "lineage_id": "rust/crates/fw-daemon/src/colab_pacing.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/colab_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3150,
+      "lineage_id": "rust/crates/fw-daemon/src/colab_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/context_policy.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2937,
+      "lineage_id": "rust/crates/fw-daemon/src/context_policy.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/custom_scripts.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2412,
+      "lineage_id": "rust/crates/fw-daemon/src/custom_scripts.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/design_docs.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1047,
+      "lineage_id": "rust/crates/fw-daemon/src/design_docs.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/device_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1330,
+      "lineage_id": "rust/crates/fw-daemon/src/device_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/dispatch_eval.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2801,
+      "lineage_id": "rust/crates/fw-daemon/src/dispatch_eval.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/dispatch_ledger.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3985,
+      "lineage_id": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/dynamic_rag.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3832,
+      "lineage_id": "rust/crates/fw-daemon/src/dynamic_rag.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/export_import_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2588,
+      "lineage_id": "rust/crates/fw-daemon/src/export_import_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/feature_requests.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1793,
+      "lineage_id": "rust/crates/fw-daemon/src/feature_requests.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/gemini.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1867,
+      "lineage_id": "rust/crates/fw-daemon/src/gemini.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/harness_api.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1032,
+      "lineage_id": "rust/crates/fw-daemon/src/harness_api.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/harness_api/tests.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1575,
+      "lineage_id": "rust/crates/fw-daemon/src/harness_api/tests.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/hook_timers.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2397,
+      "lineage_id": "rust/crates/fw-daemon/src/hook_timers.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/html_render_safety.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1212,
+      "lineage_id": "rust/crates/fw-daemon/src/html_render_safety.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/http.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 17292,
+      "lineage_id": "rust/crates/fw-daemon/src/http.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/live_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 7986,
+      "lineage_id": "rust/crates/fw-daemon/src/live_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/local_llm.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1142,
+      "lineage_id": "rust/crates/fw-daemon/src/local_llm.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/memory_files.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 919,
+      "lineage_id": "rust/crates/fw-daemon/src/memory_files.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/meters.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 985,
+      "lineage_id": "rust/crates/fw-daemon/src/meters.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/model_catalog_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 937,
+      "lineage_id": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/modular_choices.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2203,
+      "lineage_id": "rust/crates/fw-daemon/src/modular_choices.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/native_harness.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 5311,
+      "lineage_id": "rust/crates/fw-daemon/src/native_harness.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/pace.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2260,
+      "lineage_id": "rust/crates/fw-daemon/src/pace.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/phone_pwa.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2124,
+      "lineage_id": "rust/crates/fw-daemon/src/phone_pwa.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/pr_watch.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1636,
+      "lineage_id": "rust/crates/fw-daemon/src/pr_watch.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/preview_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 900,
+      "lineage_id": "rust/crates/fw-daemon/src/preview_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/provider_eval.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1698,
+      "lineage_id": "rust/crates/fw-daemon/src/provider_eval.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/provider_ingest.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3393,
+      "lineage_id": "rust/crates/fw-daemon/src/provider_ingest.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/rag_collections.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1623,
+      "lineage_id": "rust/crates/fw-daemon/src/rag_collections.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/rag_indexer.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1315,
+      "lineage_id": "rust/crates/fw-daemon/src/rag_indexer.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/rag_sqlite.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2890,
+      "lineage_id": "rust/crates/fw-daemon/src/rag_sqlite.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/rag_vector_provider.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1211,
+      "lineage_id": "rust/crates/fw-daemon/src/rag_vector_provider.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/repo_updater.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2176,
+      "lineage_id": "rust/crates/fw-daemon/src/repo_updater.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/runner.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3650,
+      "lineage_id": "rust/crates/fw-daemon/src/runner.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/runtime.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 4183,
+      "lineage_id": "rust/crates/fw-daemon/src/runtime.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/schedules.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 6130,
+      "lineage_id": "rust/crates/fw-daemon/src/schedules.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/secrets_prompt.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1100,
+      "lineage_id": "rust/crates/fw-daemon/src/secrets_prompt.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/slot_refill_publisher.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 809,
+      "lineage_id": "rust/crates/fw-daemon/src/slot_refill_publisher.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/sse.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2769,
+      "lineage_id": "rust/crates/fw-daemon/src/sse.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/standalone_cutover_route.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1492,
+      "lineage_id": "rust/crates/fw-daemon/src/standalone_cutover_route.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/subprocess_runner.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 5095,
+      "lineage_id": "rust/crates/fw-daemon/src/subprocess_runner.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/t3_quota.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1029,
+      "lineage_id": "rust/crates/fw-daemon/src/t3_quota.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/thread_rag.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1738,
+      "lineage_id": "rust/crates/fw-daemon/src/thread_rag.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/threads.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 5463,
+      "lineage_id": "rust/crates/fw-daemon/src/threads.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/toggles.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3608,
+      "lineage_id": "rust/crates/fw-daemon/src/toggles.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/token_economics.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1153,
+      "lineage_id": "rust/crates/fw-daemon/src/token_economics.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/tokens.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1335,
+      "lineage_id": "rust/crates/fw-daemon/src/tokens.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/updater/tests.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1192,
+      "lineage_id": "rust/crates/fw-daemon/src/updater/tests.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/wake_router.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1499,
+      "lineage_id": "rust/crates/fw-daemon/src/wake_router.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/web_host_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 19975,
+      "lineage_id": "rust/crates/fw-daemon/src/web_host_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/webhook_triggers.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1428,
+      "lineage_id": "rust/crates/fw-daemon/src/webhook_triggers.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/workspace_routes.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1438,
+      "lineage_id": "rust/crates/fw-daemon/src/workspace_routes.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-daemon/src/worktrees.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 4827,
+      "lineage_id": "rust/crates/fw-daemon/src/worktrees.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-hooks/src/core_compat/storage.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1585,
+      "lineage_id": "rust/crates/fw-hooks/src/core_compat/storage.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-hooks/src/handoff_snapshot.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2226,
+      "lineage_id": "rust/crates/fw-hooks/src/handoff_snapshot.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-hooks/src/lesson_prompt_inject.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1538,
+      "lineage_id": "rust/crates/fw-hooks/src/lesson_prompt_inject.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-hooks/src/rag_inject.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 905,
+      "lineage_id": "rust/crates/fw-hooks/src/rag_inject.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-hooks/src/team_gate.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2496,
+      "lineage_id": "rust/crates/fw-hooks/src/team_gate.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-hooks/src/usage_statusline.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1049,
+      "lineage_id": "rust/crates/fw-hooks/src/usage_statusline.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-hooks/tests/hooks_parity.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 2562,
+      "lineage_id": "rust/crates/fw-hooks/tests/hooks_parity.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/sources.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1056,
+      "lineage_id": "rust/crates/fw-mcp/src/sources.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/tools/collab_tools.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 3205,
+      "lineage_id": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/tools/delegate_tools.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1428,
+      "lineage_id": "rust/crates/fw-mcp/src/tools/delegate_tools.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/tools/lesson_tools.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 4221,
+      "lineage_id": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/tools/rag_search.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1228,
+      "lineage_id": "rust/crates/fw-mcp/src/tools/rag_search.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/tools/team_gate.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1798,
+      "lineage_id": "rust/crates/fw-mcp/src/tools/team_gate.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/tools/usage_history.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1434,
+      "lineage_id": "rust/crates/fw-mcp/src/tools/usage_history.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/src/tools/usage_status.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 931,
+      "lineage_id": "rust/crates/fw-mcp/src/tools/usage_status.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/tests/collab_tools_tests.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1659,
+      "lineage_id": "rust/crates/fw-mcp/tests/collab_tools_tests.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/tests/lesson_tools_tests.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1229,
+      "lineage_id": "rust/crates/fw-mcp/tests/lesson_tools_tests.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-mcp/tests/mcp_tests.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1511,
+      "lineage_id": "rust/crates/fw-mcp/tests/mcp_tests.rs",
+      "mode": "advisory"
+    },
+    "rust/crates/fw-meters/src/process.rs": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 811,
+      "lineage_id": "rust/crates/fw-meters/src/process.rs",
+      "mode": "advisory"
+    },
+    "tools/gate_receipt.py": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 911,
+      "lineage_id": "tools/gate_receipt.py",
+      "mode": "advisory"
+    },
+    "tools/release.py": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 935,
+      "lineage_id": "tools/release.py",
+      "mode": "advisory"
+    },
+    "tools/rust_live_doctor.py": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 1045,
+      "lineage_id": "tools/rust_live_doctor.py",
+      "mode": "advisory"
+    },
+    "web/index.html": {
+      "advisory_until": "2027-03-31",
+      "initial_lines": 99572,
+      "lineage_id": "web/index.html",
+      "mode": "advisory"
+    }
+  },
+  "retired_lineages": {
+    "tests/test_gate_receipt.py": "tests/test_gate_receipt.py"
+  }
+}

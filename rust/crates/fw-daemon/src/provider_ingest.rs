@@ -679,8 +679,9 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
         let mut raw = Vec::with_capacity(1024);
         let mut buf = [0u8; 4096];
 
+        let header_finder = memchr::memmem::Finder::new(HEADER_END);
         let header_end = loop {
-            if let Some(pos) = raw.windows(HEADER_END.len()).position(|w| w == HEADER_END) {
+            if let Some(pos) = header_finder.find(&raw) {
                 if pos > MAX_TRANSPORT_HEADER_BYTES {
                     return Err(IngestTransportError::Protocol(
                         "response headers too large".into(),
@@ -901,9 +902,10 @@ fn read_chunked_body(
         }
     };
 
+    let crlf = memchr::memmem::Finder::new(b"\r\n");
     loop {
         let crlf_pos = loop {
-            if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+            if let Some(rel) = crlf.find(&buf[cursor..]) {
                 break cursor + rel;
             }
             if buf.len().saturating_sub(cursor) > 1024 {
@@ -2439,6 +2441,23 @@ pub(crate) fn respond_provider_ingest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delimiters_match_windows_at_every_read_boundary() {
+        let data = "é\r\n\r\n\r\n🙂".as_bytes();
+        for delimiter in [HEADER_END, b"\r\n"] {
+            let finder = memchr::memmem::Finder::new(delimiter);
+            for end in 0..=data.len() {
+                for start in 0..=end {
+                    let buf = &data[start..end];
+                    assert_eq!(
+                        finder.find(buf),
+                        buf.windows(delimiter.len()).position(|w| w == delimiter)
+                    );
+                }
+            }
+        }
+    }
     use crate::http::{BearerToken, Snapshot, route_with_custom_providers};
     use crate::storage::tests::temp_root;
     use std::collections::BTreeMap;

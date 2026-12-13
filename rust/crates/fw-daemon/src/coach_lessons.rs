@@ -81,26 +81,7 @@ const DEFAULT_SQLITE_SUBDIR: &str = "lessons";
 const DEFAULT_SQLITE_STORE_FILE: &str = "lessons.sqlite3";
 const DEFAULT_WRITE_STORE_FILE: &str = "coach-lessons.json";
 const DEFAULT_JSONL_STORE_FILE: &str = "coach-lessons.jsonl";
-const COACH_SQLITE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_COACH_SQLITE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const PYTHON_COACH_SQLITE_SCRIPT: &str = r#"import json, sqlite3, sys
-from pathlib import Path
-p = Path(sys.argv[1]).absolute()
-uri = p.as_uri() + "?mode=ro"
-con = sqlite3.connect(uri, uri=True, timeout=2.0)
-try:
-    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "events" not in tables:
-        print("null")
-    else:
-        rows = [
-            {"id": int(r[0]), "lesson_id": str(r[1]), "seq": int(r[2]), "kind": str(r[3]), "payload": str(r[4])}
-            for r in con.execute("SELECT id, lesson_id, seq, kind, payload FROM events ORDER BY id ASC LIMIT 10001")
-        ]
-        # Never hide a later rollback by replaying a truncated prefix.
-        print(json.dumps(rows if len(rows) <= 10000 else None))
-finally:
-    con.close()"#;
+const MAX_COACH_SQLITE_EVENTS: usize = 10_000;
 const STORE_LOCK_FILE: &str = ".coach-lessons.lock";
 /// Maximum total time spent waiting for the Coach lessons store lock before failing closed.
 pub const COACH_LOCK_WAIT_MS: u64 = 2_000;
@@ -1011,23 +992,12 @@ fn read_sqlite_snapshot(
     db_path: &Path,
     filter: Option<LessonStateFilter>,
 ) -> io::Result<CoachLessonsSnapshot> {
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar_os = db_path.as_os_str().to_os_string();
-        sidecar_os.push(suffix);
-        let sidecar = PathBuf::from(sidecar_os);
-        let _ = regular_exists_no_follow(&sidecar)?;
-    }
-    let val = crate::live_routes::run_python_sqlite_ro(
-        PYTHON_COACH_SQLITE_SCRIPT,
-        &[db_path.as_os_str()],
-        COACH_SQLITE_TIMEOUT,
-        MAX_COACH_SQLITE_OUTPUT_BYTES,
-        12,
-    )
-    .ok_or_else(|| invalid("unreadable or corrupt coach lessons sqlite store"))?;
-    let events = val
+    let doc = fw_core::coach_sqlite::read(db_path, MAX_STORE_BYTES)
+        .map_err(|_| invalid("unreadable or corrupt coach lessons sqlite store"))?;
+    let events = doc["events"]
         .as_array()
-        .ok_or_else(|| invalid("coach lessons sqlite store missing events table"))?;
+        .filter(|rows| rows.len() <= MAX_COACH_SQLITE_EVENTS)
+        .ok_or_else(|| invalid("missing or oversized coach event log"))?;
     snapshot_from_event_values(events, filter)
 }
 

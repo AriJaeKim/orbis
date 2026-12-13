@@ -59,13 +59,15 @@ assert.equal(frame.context.FleetWatchAndroid, undefined);
     context.FleetWatchPhone = {
         getMessageBubblesEnabled: () => enabled,
         setMessageBubblesEnabled: value => { enabled = value; },
-        testMessageBubble: () => enabled
+        testMessageBubble: () => enabled,
+        floatAsBubble: () => enabled
     };
     attach(entry, "", "");
     const bridge = context.FleetWatchAndroid;
     assert.equal(bridge.getMessageBubblesEnabled(), false);
     bridge.setMessageBubblesEnabled(true);
     assert.equal(bridge.testMessageBubble(), true);
+    assert.equal(bridge.floatAsBubble(), true);
     assert.equal(bridge.canUseMessageBubbles(), true);
     assert.equal(bridge.notifyMessageBubble({}), false);
     assert.equal(bridge.notifyMessageBubble('{"text":"Hi"}'), true);
@@ -119,18 +121,20 @@ vm.runInNewContext(source, {
         observe() {}
     }
 });
-const { fwMessageBubblesRow: row, fwMessageBubblesToggle: toggle, fwTestMessageBubble: test,
-    orchMessageBubble: pop, orchPageTitle: title } = elements;
-assert.ok(row.hidden && pop.hidden && test.disabled);
+const { fwMessageBubblesRow: row, fwMessageBubblesToggle: toggle, fwFloatMessageBubble: floatBtn,
+    fwTestMessageBubble: test, orchMessageBubble: pop, orchPageTitle: title } = elements;
+assert.ok(row.hidden && pop.hidden && test.disabled && floatBtn.disabled);
 let on = false;
 let allowed = true;
 let tests = 0;
+let floats = 0;
 const sent = [];
 app.FleetWatchAndroid = {
     getMessageBubblesEnabled: () => on,
     setMessageBubblesEnabled: value => { on = value; },
     canUseMessageBubbles: () => on && allowed,
     testMessageBubble: () => { tests++; },
+    floatAsBubble: () => { floats++; return true; },
     notifyMessageBubble: payload => { sent.push(JSON.parse(payload)); return true; }
 };
 app.emit("fleetwatchandroidready");
@@ -143,8 +147,11 @@ assert.equal(sent.length, 0);
 toggle.emit("click");
 assert.equal(toggle["aria-checked"], "true");
 assert.equal(test.disabled, false);
+assert.equal(floatBtn.disabled, false);
 test.emit("click");
 assert.equal(tests, 1);
+floatBtn.emit("click");
+assert.equal(floats, 1);
 app.__fwActiveChatThreadId = "chat2";
 title.textContent = "Second";
 titleChanged();

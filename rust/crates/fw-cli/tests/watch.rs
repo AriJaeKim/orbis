@@ -213,8 +213,8 @@ fn stale_snapshot_is_flagged_and_not_presented_as_current() {
     assert!(text.contains("! Snapshot is missing, stale or unknown"), "{text}");
     assert!(text.contains("watcher not running"), "{text}");
     assert!(text.contains("Last recorded watcher advice (not current)"), "{text}");
-    // balance_input.json absent -> pace reports unavailable rather than inventing numbers.
-    assert!(text.contains("Pace unavailable (pace_input_missing)"), "{text}");
+    // The fallback must reject stale status readings when balance input is absent.
+    assert!(text.contains("Pace unavailable (pace_no_usable_meters)"), "{text}");
 
     let j = run_fw(&["watch", "--once", "--json", "--skill-dir", s, "--now", STALE_ISO]);
     let doc: Value = serde_json::from_str(stdout(&j).trim_end()).unwrap();

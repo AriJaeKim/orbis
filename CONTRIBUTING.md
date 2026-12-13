@@ -29,6 +29,25 @@ Use Rust with edition 2024 support, Git and Python 3.11 or newer for the full su
 
 Run `python -I -B -X utf8 tools/verify.py --suite core` on the commit proposed for review. Pass `--json PATH` to choose the receipt location. The receipt records the checkout identity, results and skipped counts. The [native installation doctor](tools/rust_live_doctor.py) checks executable and client registration paths. The [rollback smoke tool](tools/rust_live_cutover_smoke.py) exercises the native commands against synthetic state. Desktop UI changes also need the checks in the [desktop guide](desktop/README.md).
 
+## Auditable release builds
+
+From the repository root with Node.js 22 and stable Rust, run
+
+```sh
+cargo install cargo-auditable --version '=0.7.8' --locked
+node tools/release-cargo.cjs build --manifest-path rust/Cargo.toml --release --locked -p fw-daemon -p fw-cli -p fw-hooks -p fw-mcp
+```
+
+For desktop bundles, run `npm ci` in `desktop/`, then
+`npm run tauri -- build --runner "$PWD/../tools/release-cargo.cjs" -- --locked`
+(use `"$PWD/../tools/release-cargo.cmd"` in Windows PowerShell).
+Tauri supplies the release flag. Both builds require the committed lockfile and
+embed the resolved Rust dependency graph in the binary for tools such as
+`rust-audit-info`. The runner replaces ambient Rust flags, remaps the checkout,
+home and Cargo cache paths, and keeps the target CPU baseline. This reduces
+machine-specific differences without guaranteeing byte-identical installers.
+Ordinary development builds do not need cargo-auditable.
+
 ## Pull requests
 
 Describe the change, who it affects, risks, rollback and checks. Include the tested commit and identify any skipped platform checks.

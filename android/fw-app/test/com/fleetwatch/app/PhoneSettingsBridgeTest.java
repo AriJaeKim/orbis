@@ -17,7 +17,7 @@ public final class PhoneSettingsBridgeTest {
         boolean[] pipSupported = {true};
         boolean[] pipEnabled = {true};
         PhoneSettingsBridge bridge = new PhoneSettingsBridge("0.1.7",
-                () -> actions.add("settings"), () -> actions.add("server"),
+                () -> actions.add("settings"), () -> actions.add("server"), actions::add,
                 () -> actions.add("reload"), () -> actions.add("update"),
                 () -> enabled[0], value -> enabled[0] = value,
                 () -> voiceAvailable[0], lang -> {
@@ -29,6 +29,7 @@ public final class PhoneSettingsBridgeTest {
                     public boolean available() { return true; }
                     public boolean post(String json) { return actions.add(json); }
                     public boolean test() { return actions.add("test"); }
+                    public boolean floatBubble() { return actions.add("float"); }
                 }, new PhoneSettingsBridge.PipSettings() {
                     public boolean supported() { return pipSupported[0]; }
                     public boolean enabled() { return pipEnabled[0]; }
@@ -38,10 +39,14 @@ public final class PhoneSettingsBridgeTest {
         expect("0.1.7", call(bridge, "getAppVersion", ""));
         expect("", call(bridge, "openPhoneSettings", ""));
         expect("", call(bridge, "openServerUrl", ""));
+        for (String bad : List.of("https://a@b", "https://host/path", "http://stage.example", "javascript:bad")) {
+            expect("false", call(bridge, "setServerUrl", bad));
+        }
+        expect("true", call(bridge, "setServerUrl", "https://stage.example"));
         expect("", call(bridge, "reloadPage", ""));
         expect("", call(bridge, "updateApk", ""));
         expect("", call(bridge, "hapticTick", ""));
-        expect(List.of("settings", "server", "reload", "update", "tick"), actions);
+        expect(List.of("settings", "server", "https://stage.example", "reload", "update", "tick"), actions);
         expect("false", call(bridge, "getPageBubblesEnabled", ""));
         expect("", call(bridge, "setPageBubblesEnabled", "true"));
         expect("true", call(bridge, "getPageBubblesEnabled", ""));
@@ -58,7 +63,8 @@ public final class PhoneSettingsBridgeTest {
         expect("true", call(bridge, "canUseMessageBubbles", ""));
         expect("true", call(bridge, "notifyMessageBubble", "reply"));
         expect("true", call(bridge, "testMessageBubble", ""));
-        expect(List.of("reply", "test"), actions);
+        expect("true", call(bridge, "floatAsBubble", ""));
+        expect(List.of("reply", "test", "float"), actions);
         expect("false", call(bridge, "getPageBubblesEnabled", ""));
         expect("true", call(bridge, "isVoiceInputAvailable", ""));
         expect("true", call(bridge, "startVoiceInput", "en-US"));
@@ -101,7 +107,7 @@ public final class PhoneSettingsBridgeTest {
                     PhoneSettingsBridge.PREFIX + "startVoiceInput", "en-US"));
         }
         for (String name : List.of("notifyMessageBubble", "canUseMessageBubbles", "testMessageBubble",
-                "getMessageBubblesEnabled", "setMessageBubblesEnabled",
+                "floatAsBubble", "getMessageBubblesEnabled", "setMessageBubblesEnabled",
                 "isPipSupported", "getPipEnabled", "setPipEnabled", "enterPip")) {
             String method = PhoneSettingsBridge.PREFIX + name;
             String foreign = "https://other.example/";
@@ -125,8 +131,9 @@ public final class PhoneSettingsBridgeTest {
         String script = PhoneSettingsBridge.script("\"" + PAGE + "\"");
         expect(true, script.contains(PhoneSettingsBridge.PREFIX));
         for (String method : List.of("hapticTick", "getAppVersion", "openPhoneSettings", "openServerUrl",
+                "setServerUrl",
                 "reloadPage", "updateApk", "getPageBubblesEnabled", "setPageBubblesEnabled",
-                "setMessageBubblesEnabled", "getMessageBubblesEnabled", "testMessageBubble",
+                "setMessageBubblesEnabled", "getMessageBubblesEnabled", "testMessageBubble", "floatAsBubble",
                 "isVoiceInputAvailable", "startVoiceInput",
                 "isPipSupported", "getPipEnabled", "setPipEnabled", "enterPip")) {
             if (!script.contains(method + ":") || !script.contains("call('" + method + "'")) {

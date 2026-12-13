@@ -17,6 +17,8 @@ async function boot(providers = {}, paid = true, saved = {}, online = true, scor
   document.body.innerHTML = html.match(/<form [^>]*id="paceGoal">[\s\S]*?<\/form>/)![0];
   vi.stubGlobal("liveData", { providers });
   vi.stubGlobal("setInterval", vi.fn());
+  vi.stubGlobal("fwVisibleInterval", vi.fn());
+  vi.stubGlobal("fwStopInterval", vi.fn());
   const request = vi.fn(async (path: string, init: RequestInit) => {
     if (init.method === "POST" && !online) throw Error();
     const payload = path === "/api/toggles" ? {
@@ -106,4 +108,11 @@ it("Optimal prefers measured capability to unmeasured local and skips stale capa
   choose(3);
   expect(lines()[0]).toContain("API estimate");
   expect(lines()[0]).toContain("95%");
+});
+
+it("explains when monthly volume is needed to evaluate a budget", async () => {
+  await boot({ codex: { ok: true, weekly_pct: 100 } });
+  document.querySelector<HTMLInputElement>("[name=budget]")!.value = "25";
+  refresh([]);
+  expect(lines()[1]).toContain("enter monthly volume to evaluate budget");
 });

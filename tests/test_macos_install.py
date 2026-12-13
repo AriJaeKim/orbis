@@ -88,6 +88,11 @@ cargo() {
     echo "$2" > "rust/target/$2/release/$name"
   done
 }
+node() {
+  [ "$1" = "tools/release-cargo.cjs" ]
+  shift
+  cargo "$@"
+}
 lipo() {
   [ "$2" = "-verify_arch" ]
   [ "$(cat "$1")" = "${3/arm64/aarch64}-apple-darwin" ]

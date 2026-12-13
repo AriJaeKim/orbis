@@ -19,6 +19,8 @@ use std::{
 };
 
 const MAX_PATHS_PER_LIST: usize = 64;
+const MAX_PC_ROOTS: usize = 32;
+const MAX_POLICY_PATH_CHARS: usize = 512;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SCAN_ENTRIES: usize = 4096;
@@ -75,7 +77,71 @@ pub(crate) fn validate_paths(roots: &[String], excluded: &[String]) -> Result<()
     Ok(())
 }
 
-fn valid_path(value: &str) -> bool {
+/// Validate both replacement lists before saving. Resolve existing ancestors
+/// so Windows short names cannot hide a private or excluded directory.
+pub(crate) fn validate_source_update(roots: &[String], excluded: &[String]) -> Result<(), RagPolicyError> {
+    if roots.len() > MAX_PC_ROOTS {
+        return Err(RagPolicyError::InvalidInput("too_many_pc_roots"));
+    }
+    if excluded.len() > MAX_PATHS_PER_LIST {
+        return Err(RagPolicyError::InvalidInput("too_many_excluded_paths"));
+    }
+    let mut excluded_keys = Vec::new();
+    for value in excluded {
+        let resolved = resolve_policy_path(value, false)?;
+        excluded_keys.extend([path_key(Path::new(value)), path_key(&resolved)]);
+    }
+    for value in roots {
+        let resolved = resolve_policy_path(value, true)?;
+        if blocked(Path::new(value), &excluded_keys) || blocked(&resolved, &excluded_keys) {
+            return Err(RagPolicyError::InvalidInput("blocked_pc_root"));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_policy_path(value: &str, directory: bool) -> Result<PathBuf, RagPolicyError> {
+    let invalid = RagPolicyError::InvalidInput("invalid_pc_path");
+    let path = Path::new(value);
+    if value.chars().count() > MAX_POLICY_PATH_CHARS {
+        return Err(RagPolicyError::InvalidInput("pc_path_too_long"));
+    }
+    if !valid_path(value) || path.parent().is_none() {
+        return Err(invalid);
+    }
+    #[cfg(windows)]
+    if path.components().any(|part| match part {
+        Component::Normal(name) => name.to_str().is_none_or(|name| {
+            name.ends_with([' ', '.']) || is_windows_device_name(name)
+        }),
+        _ => false,
+    }) {
+        return Err(invalid);
+    }
+    let parent = path.parent().ok_or(invalid.clone())?;
+    verify_dir_no_reparse(parent).map_err(|_| invalid.clone())?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_reparse_or_symlink(&meta) || (directory && !meta.is_dir()) => {
+            return Err(invalid);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(invalid),
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(canonical) => {
+                let suffix = path.strip_prefix(ancestor).map_err(|_| invalid.clone())?;
+                return Ok(canonical.join(suffix));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(invalid),
+        }
+    }
+    Err(invalid)
+}
+
+pub(crate) fn valid_path(value: &str) -> bool {
     let path = Path::new(value);
     path.is_absolute()
         && !value.chars().any(char::is_control)
@@ -116,7 +182,7 @@ fn path_key(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
+pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
     #[cfg(unix)]
     if [
         "/etc", "/proc", "/sys", "/dev", "/run", "/System", "/Library",
@@ -144,7 +210,7 @@ fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
     })
 }
 
-fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
+pub(crate) fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
     let mut keys = Vec::new();
     for value in paths {
         let path = Path::new(value);
@@ -284,11 +350,12 @@ fn best_line(text: &str, terms: &[String], root: &Path, path: &Path) -> Option<R
     if matches == 0 {
         return None;
     }
+    let relative = path.strip_prefix(root).ok()?.to_str()?;
     Some(RagHitItem {
         source: "personal_files".into(),
-        path_or_id: path.strip_prefix(root).ok()?.to_str()?.to_owned(),
+        path_or_id: relative.to_owned(),
         kind: "document".into(),
-        score: matches as f64,
+        score: matches as f64 * crate::rag_sqlite::path_weight(relative, terms),
         snippet: truncate_utf8_bytes(line.trim(), MAX_SNIPPET_BYTES_PER_HIT).to_owned(),
     })
 }
@@ -304,6 +371,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn personal_log_remains_retrievable_with_intent_sensitive_weight() {
+        let root = Path::new("fixture");
+        let score = |name: &str, intent: &str| {
+            best_line("router", &["router".into(), intent.into()], root, &root.join(name))
+                .unwrap()
+                .score
+        };
+        let normal = score("notes.md", "code");
+        assert!(score("CrashRepoterLog.txt", "code") < normal);
+        assert_eq!(score("CrashRepoterLog.txt", "logs"), normal);
     }
 
     #[test]

@@ -646,7 +646,18 @@ fn check_daemon(root: Option<&Path>, inputs: &DoctorInputs, facts: &mut Facts) -
         "heartbeat": heartbeat,
         "heartbeat_age_s": heartbeat_age,
     });
-    let check = if ready_ok {
+    let check = if status.is_some_and(|s| {
+        s.get("gemini_meter")
+            .is_some_and(|g| g["reason"] == "cli_unavailable")
+    }) {
+        let state = if ready_ok {
+            CheckState::Warn
+        } else {
+            CheckState::Blocked
+        };
+        Check::new("daemon", state, "cli_unavailable")
+            .fix("Install agy and add its directory to the daemon PATH, or set AGY_BIN to the absolute path of agy.exe on Windows. Restart fw-daemon and run doctor again.")
+    } else if ready_ok {
         Check::new("daemon", CheckState::Ok, reason)
     } else {
         Check::new("daemon", CheckState::Blocked, reason)

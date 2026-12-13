@@ -7,6 +7,8 @@ publish.workspace = true
 rust-version = "1.89"
 
 [dependencies]
+blake3 = "=1.8.9"
+memchr = "=2.8.3"
 webpki-roots = "=1.0.12"
 httparse = "=1.10.1"
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
@@ -14,6 +16,7 @@ aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
+zstd = { version = "=0.13.3", default-features = false, features = ["no_asm"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 fw-core = { path = "../fw-core" }
 fw-meters = { path = "../fw-meters" }
@@ -36,3 +39,8 @@ windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
 fw-hooks = { path = "../fw-hooks" }
+criterion = { version = "=0.5.1", default-features = false }
+
+[[bench]]
+name = "hot_paths"
+harness = false

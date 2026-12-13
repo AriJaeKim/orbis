@@ -50,6 +50,7 @@ pub const MAX_COLAB_STATE_FILE_BYTES: usize = 256 * 1024;
 const COLAB_WARM_SCRIPT_REL: &str = "tools/qwen4_colab_warm_server.py";
 const COLAB_PROCESS_TIMEOUT: Duration = Duration::from_secs(300);
 const COLAB_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
+const MAX_COLAB_ERROR_DETAIL_CHARS: usize = 240;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -102,6 +103,8 @@ pub struct ColabStatus {
     pub daily_cu_cap: Option<f64>,
     pub idle_timeout_s: Option<u64>,
     pub always_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 impl ColabStatus {
@@ -117,6 +120,7 @@ impl ColabStatus {
             daily_cu_cap: None,
             idle_timeout_s: None,
             always_active: false,
+            last_error: None,
         }
     }
 
@@ -127,7 +131,59 @@ impl ColabStatus {
         self.daily_settled_cu = sanitize_cu(self.daily_settled_cu);
         self.cap_cu = sanitize_cu(self.cap_cu);
         self.daily_cu_cap = sanitize_positive_cu(self.daily_cu_cap);
+        self.last_error = self
+            .last_error
+            .as_deref()
+            .and_then(sanitize_colab_error_detail);
         self
+    }
+}
+
+fn sanitize_colab_error_detail(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        let normalized = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if out.is_empty() || prev_ws {
+                continue;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+        }
+        if count >= MAX_COLAB_ERROR_DETAIL_CHARS {
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == out.len() {
+        Some(out)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn summarize_colab_error(err: &ColabError) -> String {
+    match err {
+        ColabError::Unavailable(detail)
+        | ColabError::InvalidRequest(detail)
+        | ColabError::Conflict(detail)
+        | ColabError::Internal(detail) => sanitize_colab_error_detail(detail)
+            .unwrap_or_else(|| "colab runner failed".to_owned()),
+        ColabError::CuCapReached { settled_cu, cap_cu } => {
+            format!("cu cap reached ({settled_cu:.2}/{cap_cu:.2})")
+        }
+        ColabError::CuBudgetUnknown => "cu budget unknown".to_owned(),
     }
 }
 
@@ -650,6 +706,34 @@ fn parse_toggles_colab_settings(toggles_path: &Path) -> Result<TogglesColabSetti
     })
 }
 
+#[derive(Clone, Debug, Default)]
+struct InFlightState {
+    action: Option<ColabAction>,
+    tier: Option<GpuTier>,
+    last_error: Option<String>,
+}
+
+struct InFlightGuard {
+    in_flight: Arc<Mutex<InFlightState>>,
+    completed: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.action = None;
+            state.tier = None;
+            if state.last_error.is_none() {
+                state.last_error = Some("colab runner panicked".to_owned());
+            }
+        }
+    }
+}
+
 /// Concrete [`ColabController`] backed by local `~/.fleet-watch/qwen4-*` warm-server
 /// profile directories and `toggles.json` (`provider_pacing.colab`).
 pub struct LocalColabController {
@@ -658,6 +742,7 @@ pub struct LocalColabController {
     python_exe: String,
     runner: Arc<dyn ColabProcessRunner>,
     lock: Mutex<()>,
+    in_flight: Arc<Mutex<InFlightState>>,
 }
 
 impl std::fmt::Debug for LocalColabController {
@@ -688,6 +773,7 @@ impl LocalColabController {
             },
             runner,
             lock: Mutex::new(()),
+            in_flight: Arc::new(Mutex::new(InFlightState::default())),
         }
     }
 
@@ -746,6 +832,7 @@ impl LocalColabController {
                     daily_cu_cap,
                     idle_timeout_s: None,
                     always_active: toggles.as_ref().is_some_and(|t| t.always_active),
+                    last_error: None,
                 };
             }
             Err(_) => return ColabStatus::unknown(),
@@ -1054,6 +1141,7 @@ impl LocalColabController {
             daily_cu_cap,
             idle_timeout_s: selected.and_then(|r| r.idle_timeout_s),
             always_active,
+            last_error: None,
         }
     }
 
@@ -1091,47 +1179,96 @@ impl LocalColabController {
         Ok(spec)
     }
 
-    fn apply_runner_stdout(mut status: ColabStatus, output: &ColabCommandOutput) -> ColabStatus {
-        let trimmed = output.stdout.trim();
-        if let Some(last_line) = trimmed.lines().rev().find(|l| !l.trim().is_empty())
-            && let Ok(val) = parse_strict(
-                last_line.as_bytes(),
-                Limits {
-                    max_bytes: COLAB_OUTPUT_CAPTURE_LIMIT,
-                    ..Limits::default()
-                },
-            )
-            && let Some(obj) = val.as_object()
+    fn spawn_runner_async(&self, spec: ColabCommandSpec) -> Result<(), ColabError> {
+        let runner = Arc::clone(&self.runner);
+        let in_flight = Arc::clone(&self.in_flight);
+        if let Err(e) = thread::Builder::new()
+            .name("colab-ctrl".into())
+            .spawn(move || {
+                let mut guard = InFlightGuard {
+                    in_flight: Arc::clone(&in_flight),
+                    completed: false,
+                };
+                let outcome = runner.run(&spec);
+                let mut state = in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.action = None;
+                state.tier = None;
+                match outcome {
+                    Ok(_output) => {
+                        state.last_error = None;
+                    }
+                    Err(err) => {
+                        state.last_error = Some(summarize_colab_error(&err));
+                    }
+                }
+                guard.completed = true;
+            })
         {
-            if let Some(st) = obj.get("status").and_then(Value::as_str) {
-                status.status = parse_runtime_state_str(st);
-            }
-            if let Some(model) = obj.get("model").and_then(Value::as_str)
-                && !model.trim().is_empty()
-            {
-                status.model = Some(model.trim().to_owned());
-            }
-            if let Some(cap) = obj.get("cap_cu").and_then(parse_nonneg_finite)
-                && cap > 0.0
-                && status.cap_cu.is_none()
-            {
-                status.cap_cu = Some(cap);
-            }
-            if let Some(idle) = obj.get("idle_timeout_s").and_then(Value::as_u64) {
-                status.idle_timeout_s = Some(idle);
-            }
+            let mut state = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.action = None;
+            state.tier = None;
+            let msg = format!("failed to spawn colab worker thread: {e}");
+            state.last_error = Some(msg.clone());
+            return Err(ColabError::Internal(msg));
         }
-        status
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn is_in_flight(&self) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .action
+            .is_some()
     }
 }
 
 impl ColabController for LocalColabController {
     fn status(&self) -> Result<ColabStatus, ColabError> {
-        let _guard = self
-            .lock
+        let mut st = {
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.scan_status_unlocked()
+        };
+        let inflight = self
+            .in_flight
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(self.scan_status_unlocked())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match inflight.action {
+            Some(ColabAction::Start) => {
+                if matches!(
+                    st.status,
+                    ColabRuntimeState::Stopped | ColabRuntimeState::Unknown
+                ) {
+                    st.status = ColabRuntimeState::Starting;
+                }
+                if let Some(tier) = inflight.tier {
+                    st.gpu_tier = Some(tier);
+                }
+            }
+            Some(ColabAction::Stop) => {
+                if matches!(
+                    st.status,
+                    ColabRuntimeState::Running
+                        | ColabRuntimeState::Starting
+                        | ColabRuntimeState::Unknown
+                ) {
+                    st.status = ColabRuntimeState::Stopped;
+                }
+            }
+            None => {}
+        }
+        st.last_error = inflight.last_error;
+        Ok(st)
     }
 
     fn start(&self, req: &ColabStartRequest) -> Result<ColabStatus, ColabError> {
@@ -1140,18 +1277,57 @@ impl ColabController for LocalColabController {
         {
             return Err(ColabError::InvalidRequest("invalid_project".into()));
         }
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.scan_status_unlocked();
-        check_cu_cap(&current)?;
-        let tier = req.tier.or(current.gpu_tier).unwrap_or(GpuTier::L4);
-        let profile = abliterated_profile_for_tier(tier);
-        let spec = self.build_command_spec(ColabAction::Start, tier, profile)?;
-        let output = self.runner.run(&spec)?;
-        let mut updated = self.scan_status_unlocked();
-        updated = Self::apply_runner_stdout(updated, &output);
+        let (current, tier, spec) = {
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.scan_status_unlocked();
+            check_cu_cap(&current)?;
+            let tier = req.tier.or(current.gpu_tier).unwrap_or(GpuTier::L4);
+            let profile = abliterated_profile_for_tier(tier);
+            let spec = self.build_command_spec(ColabAction::Start, tier, profile)?;
+            (current, tier, spec)
+        };
+
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match inflight.action {
+                Some(ColabAction::Start) => {
+                    let mut updated = current;
+                    if matches!(
+                        updated.status,
+                        ColabRuntimeState::Stopped | ColabRuntimeState::Unknown
+                    ) {
+                        updated.status = ColabRuntimeState::Starting;
+                    }
+                    if let Some(active_tier) = inflight.tier {
+                        updated.gpu_tier = Some(active_tier);
+                    } else if updated.gpu_tier.is_none() {
+                        updated.gpu_tier = Some(tier);
+                    }
+                    updated.last_error = inflight.last_error.clone();
+                    return Ok(updated);
+                }
+                Some(ColabAction::Stop) => {
+                    return Err(ColabError::Conflict(
+                        "colab stop already in progress".into(),
+                    ));
+                }
+                None => {
+                    inflight.action = Some(ColabAction::Start);
+                    inflight.tier = Some(tier);
+                    inflight.last_error = None;
+                }
+            }
+        }
+
+        self.spawn_runner_async(spec)?;
+
+        let mut updated = current;
         if matches!(
             updated.status,
             ColabRuntimeState::Stopped | ColabRuntimeState::Unknown
@@ -1161,27 +1337,65 @@ impl ColabController for LocalColabController {
         if updated.gpu_tier.is_none() || req.tier.is_some() {
             updated.gpu_tier = Some(tier);
         }
+        updated.last_error = None;
         Ok(updated)
     }
 
     fn stop(&self) -> Result<ColabStatus, ColabError> {
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.scan_status_unlocked();
-        let tier = current.gpu_tier.unwrap_or(GpuTier::L4);
-        let profile = abliterated_profile_for_tier(tier);
-        let spec = self.build_command_spec(ColabAction::Stop, tier, profile)?;
-        let output = self.runner.run(&spec)?;
-        let mut updated = self.scan_status_unlocked();
-        updated = Self::apply_runner_stdout(updated, &output);
+        let (current, spec) = {
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.scan_status_unlocked();
+            let tier = current.gpu_tier.unwrap_or(GpuTier::L4);
+            let profile = abliterated_profile_for_tier(tier);
+            let spec = self.build_command_spec(ColabAction::Stop, tier, profile)?;
+            (current, spec)
+        };
+
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match inflight.action {
+                Some(ColabAction::Stop) => {
+                    let mut updated = current;
+                    if matches!(
+                        updated.status,
+                        ColabRuntimeState::Running
+                            | ColabRuntimeState::Starting
+                            | ColabRuntimeState::Unknown
+                    ) {
+                        updated.status = ColabRuntimeState::Stopped;
+                    }
+                    updated.last_error = inflight.last_error.clone();
+                    return Ok(updated);
+                }
+                Some(ColabAction::Start) => {
+                    return Err(ColabError::Conflict(
+                        "colab start already in progress".into(),
+                    ));
+                }
+                None => {
+                    inflight.action = Some(ColabAction::Stop);
+                    inflight.tier = current.gpu_tier;
+                    inflight.last_error = None;
+                }
+            }
+        }
+
+        self.spawn_runner_async(spec)?;
+
+        let mut updated = current;
         if matches!(
             updated.status,
             ColabRuntimeState::Running | ColabRuntimeState::Starting | ColabRuntimeState::Unknown
         ) {
             updated.status = ColabRuntimeState::Stopped;
         }
+        updated.last_error = None;
         Ok(updated)
     }
 
@@ -1254,8 +1468,9 @@ impl ColabController for LocalColabController {
         encoded.push(b'\n');
         atomic(&self.toggles_path, &encoded, None)
             .map_err(|_| ColabError::Unavailable("failed to persist toggles.json".into()))?;
+        drop(_guard);
 
-        Ok(self.scan_status_unlocked())
+        self.status()
     }
 }
 
@@ -1308,26 +1523,41 @@ pub fn check_cu_cap(status: &ColabStatus) -> Result<(), ColabError> {
 
 fn status_json_response(status: ColabStatus) -> Response {
     let status = status.sanitized();
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "status": status.status,
-            "gpu_tier": status.gpu_tier,
-            "model": status.model,
-            "settled_cu": status.settled_cu,
-            "daily_settled_cu": status.daily_settled_cu,
-            "cap_cu": status.cap_cu,
-            "daily_cu_cap": status.daily_cu_cap,
-            "idle_timeout_s": status.idle_timeout_s,
-            "always_active": status.always_active,
-        }),
-    )
+    let mut payload = json!({
+        "schema_version": SCHEMA_VERSION,
+        "status": status.status,
+        "gpu_tier": status.gpu_tier,
+        "model": status.model,
+        "settled_cu": status.settled_cu,
+        "daily_settled_cu": status.daily_settled_cu,
+        "cap_cu": status.cap_cu,
+        "daily_cu_cap": status.daily_cu_cap,
+        "idle_timeout_s": status.idle_timeout_s,
+        "always_active": status.always_active,
+    });
+    if let Some(last_error) = status.last_error
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("last_error".to_owned(), Value::String(last_error));
+    }
+    json_response(200, &payload)
 }
 
 fn map_colab_error(err: ColabError) -> Response {
     match err {
-        ColabError::Unavailable(_) => error(503, "colab_controller_unavailable"),
+        ColabError::Unavailable(detail) => match sanitize_colab_error_detail(&detail) {
+            Some(message) => json_response(
+                503,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "error": {
+                        "code": "colab_controller_unavailable",
+                        "message": message,
+                    }
+                }),
+            ),
+            None => error(503, "colab_controller_unavailable"),
+        },
         ColabError::CuCapReached { settled_cu, cap_cu } => json_response(
             409,
             &json!({
@@ -1573,6 +1803,7 @@ mod tests {
                 daily_cu_cap: Some(25.0),
                 idle_timeout_s: Some(1800),
                 always_active: false,
+                last_error: None,
             })
         }
     }
@@ -1635,6 +1866,7 @@ mod tests {
             daily_cu_cap: Some(40.0),
             idle_timeout_s: Some(3600),
             always_active: true,
+            last_error: None,
         });
         let ctrl: Arc<dyn ColabController> = mock;
         let tok = test_token();
@@ -1704,6 +1936,7 @@ mod tests {
             daily_cu_cap: Some(0.0),
             idle_timeout_s: None,
             always_active: false,
+            last_error: None,
         });
         let ctrl: Arc<dyn ColabController> = mock;
         let resp = route_with_colab(
@@ -1844,6 +2077,7 @@ mod tests {
             daily_cu_cap: Some(25.0),
             idle_timeout_s: None,
             always_active: false,
+            last_error: None,
         });
         let ctrl_cap: Arc<dyn ColabController> = at_cap.clone();
         let resp_cap = route_with_colab(
@@ -1871,6 +2105,7 @@ mod tests {
             daily_cu_cap: Some(25.0),
             idle_timeout_s: None,
             always_active: false,
+            last_error: None,
         });
         let ctrl_unk: Arc<dyn ColabController> = unknown_cu.clone();
         let resp_unk = route_with_colab(
@@ -1919,6 +2154,7 @@ mod tests {
             daily_cu_cap: Some(25.0),
             idle_timeout_s: Some(900),
             always_active: false,
+            last_error: None,
         });
         let ctrl: Arc<dyn ColabController> = mock.clone();
 
@@ -2520,8 +2756,9 @@ mod tests {
                 project: Some("qwen4-abliterated/g4".into()),
             })
             .unwrap();
-        assert_eq!(started.status, ColabRuntimeState::Running);
+        assert_eq!(started.status, ColabRuntimeState::Starting);
         assert_eq!(started.gpu_tier, Some(GpuTier::G4));
+        wait_until(|| !ctrl.is_in_flight() && runner.calls.lock().unwrap().len() == 1);
 
         // 3. Stop invokes allowlisted stop command.
         *runner.next_output.lock().unwrap() = Ok(ColabCommandOutput {
@@ -2531,6 +2768,7 @@ mod tests {
         });
         let stopped = ctrl.stop().unwrap();
         assert_eq!(stopped.status, ColabRuntimeState::Stopped);
+        wait_until(|| !ctrl.is_in_flight() && runner.calls.lock().unwrap().len() == 2);
 
         let calls = runner.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
@@ -2588,6 +2826,7 @@ mod tests {
             daily_cu_cap: Some(500.0),
             idle_timeout_s: Some(3600),
             always_active: true,
+            last_error: None,
         };
         assert!(check_cu_cap(&base).is_ok());
 
@@ -2662,6 +2901,249 @@ mod tests {
         assert_eq!(st_stale.settled_cu, Some(1709.4));
         assert_eq!(st_stale.daily_settled_cu, Some(0.0));
         assert!(check_cu_cap(&st_stale).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if predicate() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(predicate(), "condition was not met before timeout");
+    }
+
+    struct SlowMockProcessRunner {
+        delay: Duration,
+        calls: AtomicUsize,
+        result: Mutex<Result<ColabCommandOutput, ColabError>>,
+    }
+
+    impl SlowMockProcessRunner {
+        fn new(delay: Duration, result: Result<ColabCommandOutput, ColabError>) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                calls: AtomicUsize::new(0),
+                result: Mutex::new(result),
+            })
+        }
+    }
+
+    impl ColabProcessRunner for SlowMockProcessRunner {
+        fn run(&self, _spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(self.delay);
+            self.result.lock().unwrap().clone()
+        }
+    }
+
+    fn setup_headroom_fw_dir(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = crate::storage::tests::temp_root(label);
+        let fw_dir = root.join("fw");
+        let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+        let l4_dir = fw_dir.join("qwen4-abliterated-colab-l4-warm");
+        fs::create_dir_all(&l4_dir).unwrap();
+        let today_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        fs::write(
+            l4_dir.join("budget.json"),
+            format!(
+                r#"{{"spent": 10.0, "daily_date": "{today_str}", "daily_spent": 10.0, "active": null}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            l4_dir.join("last-result.json"),
+            r#"{"status": "stopped", "model": "qwen4-35b-abliterated-ud-iq4-xs", "cap_cu": 200.0, "settled_cu": 10.0, "idle_timeout_s": 3600}"#,
+        )
+        .unwrap();
+        (root, fw_dir, toggles_path)
+    }
+
+    #[test]
+    fn local_controller_start_returns_immediately_without_blocking_http_or_status() {
+        let (root, fw_dir, toggles_path) = setup_headroom_fw_dir("fw-local-colab-async-start");
+        let runner = SlowMockProcessRunner::new(
+            Duration::from_millis(500),
+            Ok(ColabCommandOutput::default()),
+        );
+        let ctrl = LocalColabController::new(&fw_dir, &toggles_path, runner.clone());
+
+        let t0 = Instant::now();
+        let started = ctrl
+            .start(&ColabStartRequest {
+                tier: Some(GpuTier::A100),
+                project: None,
+            })
+            .expect("start should return immediately");
+        let start_elapsed = t0.elapsed();
+        assert!(
+            start_elapsed < Duration::from_millis(150),
+            "start() blocked for {start_elapsed:?}"
+        );
+        assert_eq!(started.status, ColabRuntimeState::Starting);
+        assert_eq!(started.gpu_tier, Some(GpuTier::A100));
+
+        // While the runner is still sleeping, status() must return immediately without blocking.
+        let t1 = Instant::now();
+        let live = ctrl.status().expect("status should not block");
+        let status_elapsed = t1.elapsed();
+        assert!(
+            status_elapsed < Duration::from_millis(50),
+            "status() blocked for {status_elapsed:?} while start was in-flight"
+        );
+        assert_eq!(live.status, ColabRuntimeState::Starting);
+        assert_eq!(live.gpu_tier, Some(GpuTier::A100));
+
+        wait_until(|| !ctrl.is_in_flight());
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_controller_stop_returns_immediately_without_blocking() {
+        let (root, fw_dir, toggles_path) = setup_headroom_fw_dir("fw-local-colab-async-stop");
+        let runner = SlowMockProcessRunner::new(
+            Duration::from_millis(500),
+            Ok(ColabCommandOutput::default()),
+        );
+        let ctrl = LocalColabController::new(&fw_dir, &toggles_path, runner.clone());
+
+        let t0 = Instant::now();
+        let stopped = ctrl.stop().expect("stop should return immediately");
+        let stop_elapsed = t0.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_millis(150),
+            "stop() blocked for {stop_elapsed:?}"
+        );
+        assert_eq!(stopped.status, ColabRuntimeState::Stopped);
+
+        let t1 = Instant::now();
+        let live = ctrl.status().expect("status should not block");
+        let status_elapsed = t1.elapsed();
+        assert!(
+            status_elapsed < Duration::from_millis(50),
+            "status() blocked for {status_elapsed:?} while stop was in-flight"
+        );
+        assert_eq!(live.status, ColabRuntimeState::Stopped);
+
+        wait_until(|| !ctrl.is_in_flight());
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_controller_rejects_or_coalesces_concurrent_start_while_in_flight() {
+        let (root, fw_dir, toggles_path) = setup_headroom_fw_dir("fw-local-colab-coalesce");
+        let runner = SlowMockProcessRunner::new(
+            Duration::from_millis(500),
+            Ok(ColabCommandOutput::default()),
+        );
+        let ctrl = LocalColabController::new(&fw_dir, &toggles_path, runner.clone());
+
+        let first = ctrl
+            .start(&ColabStartRequest {
+                tier: Some(GpuTier::L4),
+                project: None,
+            })
+            .expect("first start succeeds");
+        assert_eq!(first.status, ColabRuntimeState::Starting);
+
+        // Concurrent duplicate start coalesces without spawning a second runner.
+        let second = ctrl
+            .start(&ColabStartRequest {
+                tier: Some(GpuTier::A100),
+                project: None,
+            })
+            .expect("duplicate start coalesces");
+        assert_eq!(second.status, ColabRuntimeState::Starting);
+        assert_eq!(second.gpu_tier, Some(GpuTier::L4));
+
+        // Conflicting stop while start is in-flight is rejected with Conflict.
+        assert!(matches!(ctrl.stop(), Err(ColabError::Conflict(_))));
+
+        wait_until(|| !ctrl.is_in_flight());
+        assert_eq!(
+            runner.calls.load(Ordering::SeqCst),
+            1,
+            "duplicate start must not spawn a second runner"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_controller_records_and_clears_background_error_and_surfaces_unavailable_detail() {
+        let (root, fw_dir, toggles_path) = setup_headroom_fw_dir("fw-local-colab-bg-err");
+        let runner = SlowMockProcessRunner::new(
+            Duration::from_millis(30),
+            Err(ColabError::Unavailable(
+                "admission lock active:\n  retry later\r\n".into(),
+            )),
+        );
+        let ctrl = LocalColabController::new(&fw_dir, &toggles_path, runner.clone());
+
+        ctrl.start(&ColabStartRequest::default())
+            .expect("start accepted asynchronously");
+        wait_until(|| !ctrl.is_in_flight());
+
+        let failed_status = ctrl.status().expect("status after failed start");
+        assert_eq!(
+            failed_status.last_error.as_deref(),
+            Some("admission lock active: retry later")
+        );
+
+        // Verify GET /v1/colab/status JSON includes last_error.
+        let (s, p) = empty_snap();
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+        let ctrl_dyn: Arc<dyn ColabController> = Arc::new(ctrl);
+        let resp = route_with_colab(
+            &req_bytes("GET", COLAB_STATUS_PATH, None, ""),
+            &snap,
+            Some(&ctrl_dyn),
+            None,
+            Utc::now(),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            parse_body(&resp)["last_error"],
+            "admission lock active: retry later"
+        );
+
+        // Next successful run clears last_error.
+        *runner.result.lock().unwrap() = Ok(ColabCommandOutput::default());
+        ctrl_dyn
+            .start(&ColabStartRequest::default())
+            .expect("second start accepted");
+        wait_until(|| runner.calls.load(Ordering::SeqCst) == 2);
+        // Give the background thread a moment to clear in_flight after runner.run returns.
+        wait_until(|| ctrl_dyn.status().unwrap().status != ColabRuntimeState::Starting);
+        assert_eq!(ctrl_dyn.status().unwrap().last_error, None);
+
+        // map_colab_error surfaces sanitized message for Unavailable(detail) while keeping code.
+        let resp_detail = map_colab_error(ColabError::Unavailable(
+            "  admission lock held by pid 42\n\ttry again  ".into(),
+        ));
+        assert_eq!(resp_detail.status, 503);
+        let body_detail = parse_body(&resp_detail);
+        assert_eq!(body_detail["error"]["code"], "colab_controller_unavailable");
+        assert_eq!(
+            body_detail["error"]["message"],
+            "admission lock held by pid 42 try again"
+        );
+
+        let resp_empty = map_colab_error(ColabError::Unavailable("   \r\n  ".into()));
+        assert_eq!(resp_empty.status, 503);
+        let body_empty = parse_body(&resp_empty);
+        assert_eq!(body_empty["error"]["code"], "colab_controller_unavailable");
+        assert!(body_empty["error"].get("message").is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

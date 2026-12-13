@@ -102,6 +102,8 @@ fn detail(db: &Connection, id: &str) -> rusqlite::Result<Value> {
 #[serde(deny_unknown_fields)]
 struct Push {
     message: Option<String>,
+    #[serde(default)]
+    upload_ids: Vec<String>,
     project_id: Option<String>,
     thread_id: Option<String>,
 }
@@ -111,6 +113,7 @@ pub(crate) fn respond(
     head: &Head<'_>,
     id: Option<&str>,
     live: Option<&LiveServices>,
+    uploads: Option<&Path>,
     export: impl FnOnce(&str) -> Result<Vec<u8>, Response>,
 ) -> Response {
     if id.is_some_and(|s| !valid(s)) {
@@ -157,10 +160,31 @@ pub(crate) fn respond(
         Err(r) => return r,
     };
     let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
-        (Some(id), None, Some(m), None) if !m.trim().is_empty() => {
+        (Some(id), None, Some(mut m), None)
+            if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
+        {
+            if push.upload_ids.len() > crate::web_host_routes::MAX_PROMPT_ATTACHMENTS {
+                return error(400, "too_many_attachments");
+            }
+            for upload in push.upload_ids {
+                let Some(root) = uploads else {
+                    return error(503, "uploads_unavailable");
+                };
+                let path = match crate::attachments_routes::resolve_upload_id(root, &upload) {
+                    Ok(path) => path,
+                    Err(response) => return response,
+                };
+                if !m.is_empty() {
+                    m.push('\n');
+                }
+                m.push_str(&format!("Attached file: {}", path.display()));
+                if m.len() > MAX_BODY {
+                    return error(413, "payload_too_large");
+                }
+            }
             ("send", id.to_owned(), m.into_bytes())
         }
-        (None, Some(project), message, source) if valid(&project) => {
+        (None, Some(project), message, source) if valid(&project) && push.upload_ids.is_empty() => {
             let project_sql = "SELECT 1 FROM projection_projects
                 WHERE project_id=?1 AND deleted_at IS NULL AND archived_at IS NULL";
             match db
@@ -326,7 +350,14 @@ mod tests {
         assert_eq!(status["thread_count"], 1);
         let read = |id| {
             let head = parse_head(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-            respond(|_, _, _, _| panic!(), &head, id, Some(&live), |_| panic!())
+            respond(
+                |_, _, _, _| panic!(),
+                &head,
+                id,
+                Some(&live),
+                None,
+                |_| panic!(),
+            )
         };
         let data = |id| serde_json::from_slice::<Value>(&read(id).body).unwrap();
         let id = Some("mcp:launch:1");
@@ -375,6 +406,39 @@ mod tests {
                 }
             }
         });
+        let image = dir.join("att-photo.png");
+        std::fs::write(&image, b"photo").unwrap();
+        for (message, upload, status) in [
+            ("", "att-photo.png", 200),
+            ("Look", "att-photo.png", 200),
+            ("Look", "../att-photo.png", 400),
+            ("Look", "att-gone.png", 404),
+        ] {
+            let body = json!({"message":message,"upload_ids":[upload]}).to_string();
+            let raw = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let head = parse_head(raw.as_bytes()).unwrap();
+            let response = respond(
+                |_, verb, _, input| {
+                    assert_eq!(status, 200);
+                    assert_eq!(verb, "send");
+                    let prefix = if message.is_empty() { "" } else { "Look\n" };
+                    assert_eq!(
+                        input,
+                        format!("{prefix}Attached file: {}", image.display()).as_bytes()
+                    );
+                    Ok(())
+                },
+                &head,
+                id,
+                Some(&live),
+                Some(dir),
+                |_| panic!(),
+            );
+            assert_eq!(response.status, status);
+        }
         for (target, body) in [
             (id, r#"{"message":"reply"}"#),
             (None, r#"{"project_id":"p","thread_id":"local"}"#),
@@ -403,6 +467,7 @@ mod tests {
                 &head,
                 target,
                 Some(&live),
+                None,
                 |source| {
                     assert_eq!(source, "local");
                     Ok(b"packet".to_vec())
@@ -414,7 +479,15 @@ mod tests {
         let send = parse_head(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
             .unwrap();
         assert_eq!(
-            respond(|_, _, _, _| panic!(), &send, id, Some(&live), |_| panic!()).status,
+            respond(
+                |_, _, _, _| panic!(),
+                &send,
+                id,
+                Some(&live),
+                None,
+                |_| panic!()
+            )
+            .status,
             503
         );
         assert_eq!(read(None).status, 503);

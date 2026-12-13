@@ -1341,7 +1341,7 @@ impl AgentRunner for SubprocessAgentRunner {
                 )));
             }
         }
-        let resolved_program = validate_plan_for_spawn(plan, &self.config)?;
+        let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)?;
         let workspace = if let Some(cwd) = &plan.cwd {
             let reservation = crate::workspace_lease::GLOBAL_COORDINATOR.reserve(
                 cwd,
@@ -1409,6 +1409,7 @@ impl AgentRunner for SubprocessAgentRunner {
 
         let mut cmd = build_std_command(
             &resolved_program,
+            shim_script.as_deref(),
             plan,
             plan_env.as_ref(),
             request.permission_mode,
@@ -1970,12 +1971,14 @@ fn normalized_plan_env(
 
 fn build_std_command(
     resolved_program: &Path,
+    shim_script: Option<&Path>,
     plan: &CommandPlan,
     plan_env: &BTreeMap<String, String>,
     permission_mode: PermissionMode,
 ) -> Command {
     let mut cmd = Command::new(resolved_program);
-    cmd.args(&plan.args)
+    cmd.args(shim_script)
+        .args(&plan.args)
         .stdin(if effective_stdin_prompt(plan).is_some() {
             Stdio::piped()
         } else {
@@ -2182,10 +2185,43 @@ pub(crate) fn canonicalize_allowed_executable(path: &Path) -> Result<PathBuf, Ru
     Ok(canonical)
 }
 
+fn resolve_spawn_target(
+    program: &str,
+    path: Option<&OsStr>,
+    appdata: Option<&OsStr>,
+) -> Result<(PathBuf, Option<PathBuf>), RunnerError> {
+    #[cfg(windows)]
+    {
+        use crate::web_host_routes::{ResolvedCliTarget, resolve_cli_target};
+        let mut dirs: Vec<_> = path.into_iter().flat_map(std::env::split_paths).collect();
+        if let Some(root) = appdata.filter(|root| Path::new(root).is_absolute()) {
+            dirs.push(Path::new(root).join("npm"));
+        }
+        if let Ok(search) = std::env::join_paths(dirs) {
+            match resolve_cli_target(program, Some(&search)) {
+                Some(ResolvedCliTarget::Direct(exe)) => {
+                    return Ok((canonicalize_allowed_executable(&exe)?, None));
+                }
+                Some(ResolvedCliTarget::NodeScript { node_exe, script }) => {
+                    return Ok((canonicalize_allowed_executable(&node_exe)?, Some(script)));
+                }
+                // Never execute a batch file. A later native executable is still usable.
+                _ => {
+                    return resolve_bare_program_in_path(program, Some(&search))
+                        .map(|exe| (exe, None));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = appdata;
+    resolve_bare_program_in_path(program, path).map(|exe| (exe, None))
+}
+
 fn validate_plan_for_spawn(
     plan: &CommandPlan,
     config: &SubprocessRunnerConfig,
-) -> Result<PathBuf, RunnerError> {
+) -> Result<(PathBuf, Option<PathBuf>), RunnerError> {
     let program = plan.program.as_str();
     if program.trim().is_empty() || program.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(RunnerError::InvalidInput(
@@ -2226,8 +2262,14 @@ fn validate_plan_for_spawn(
             .any(|allowed| allowed == program)
         {
             return match config.program_paths.get(program) {
-                Some(configured) => canonicalize_allowed_executable(configured),
-                None => resolve_bare_program_in_path(program, std::env::var_os("PATH").as_deref()),
+                Some(configured) => {
+                    canonicalize_allowed_executable(configured).map(|exe| (exe, None))
+                }
+                None => resolve_spawn_target(
+                    program,
+                    std::env::var_os("PATH").as_deref(),
+                    std::env::var_os("APPDATA").as_deref(),
+                ),
             };
         }
         return Err(RunnerError::InvalidInput(format!(
@@ -2261,7 +2303,7 @@ fn validate_plan_for_spawn(
             )
             .any(|allowed_canonical| allowed_canonical == canonical_requested);
         if allowed_match {
-            return Ok(canonical_requested);
+            return Ok((canonical_requested, None));
         }
         return Err(RunnerError::InvalidInput(format!(
             "program '{program}' is not in the subprocess runner allowlist"
@@ -3875,7 +3917,7 @@ mod tests {
             let mut plan = helper_plan("echo", "x");
             plan.program = program.into();
             assert_eq!(
-                validate_plan_for_spawn(&plan, &config).unwrap(),
+                validate_plan_for_spawn(&plan, &config).unwrap().0,
                 canonicalize_allowed_executable(Path::new(&path)).unwrap()
             );
         }
@@ -4236,8 +4278,13 @@ mod tests {
         let plan = helper_plan("hang", "x");
         let resolved = canonicalize_allowed_executable(Path::new(&plan.program)).unwrap();
         let plan_env = normalized_plan_env(&plan.env).unwrap();
-        let mut cmd =
-            build_std_command(&resolved, &plan, plan_env.as_ref(), PermissionMode::default());
+        let mut cmd = build_std_command(
+            &resolved,
+            None,
+            &plan,
+            plan_env.as_ref(),
+            PermissionMode::default(),
+        );
         let guard = ChildGuard::spawn_in_tree(&mut cmd).unwrap();
         let child_lock = Arc::new(Mutex::new(Some(guard)));
 
@@ -4564,6 +4611,49 @@ mod tests {
                 && !stdout.contains("sk-gemini-cross-provider"),
             "forbidden secret value appeared in child env dump"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_npm_shim_runs_node_with_script_before_args() {
+        let root = temp_root("codex-npm");
+        let npm = root.join("npm");
+        fs::create_dir(&npm).unwrap();
+        fs::write(npm.join("node.exe"), b"MZ").unwrap();
+        fs::write(npm.join("entry.js"), "").unwrap();
+        fs::write(npm.join("codex.cmd"), r#""%_prog%" "%dp0%\entry.js" %*"#).unwrap();
+        let (exe, script) = resolve_spawn_target("codex", None, Some(root.as_os_str())).unwrap();
+        assert_eq!(exe, npm.join("node.exe").canonicalize().unwrap());
+        let plan = helper_plan("echo", "x");
+        let cmd = build_std_command(
+            &exe,
+            script.as_deref(),
+            &plan,
+            &BTreeMap::new(),
+            PermissionMode::default(),
+        );
+        let mut args = cmd.get_args();
+        assert_eq!(
+            Path::new(args.next().unwrap()).canonicalize().unwrap(),
+            npm.join("entry.js").canonicalize().unwrap()
+        );
+        assert!(args.eq(plan.args.iter().map(OsStr::new)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_npm_shim_rejects_directory_escape() {
+        let root = temp_root("codex-escape");
+        let npm = root.join("npm");
+        fs::create_dir(&npm).unwrap();
+        fs::write(npm.join("node.exe"), b"MZ").unwrap();
+        fs::write(root.join("outside.js"), "").unwrap();
+        fs::write(
+            npm.join("codex.cmd"),
+            r#""%_prog%" "%dp0%\..\outside.js" %*"#,
+        )
+        .unwrap();
+        assert!(resolve_spawn_target("codex", Some(npm.as_os_str()), None).is_err());
     }
 
     #[test]

@@ -9,6 +9,8 @@
 pub mod compact;
 pub mod compact_output;
 pub mod diagnostics;
+#[cfg(feature = "host-auth")]
+mod auth;
 pub mod doctor;
 mod harness;
 pub mod json_strict;
@@ -87,29 +89,29 @@ pub(crate) fn invalid_args(msg: &str, json_mode: bool) -> CliOutput {
     }
 }
 
+/// Default skill directory: `FW_SKILL_DIR` / `FLEET_WATCH_SKILL_DIR`, then a working
+/// directory that is itself a Fleet Watch folder, then the one default shared with
+/// `fw-daemon` and `fw-mcp` ([`fw_core::skill_dir`]).
 pub(crate) fn default_skill_dir() -> PathBuf {
-    for var in ["FW_SKILL_DIR", "FLEET_WATCH_SKILL_DIR"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
+    if let Some(dir) = fw_core::skill_dir::skill_dir_from_env() {
+        return dir;
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("daemon").is_dir() || cwd.join("config.json").is_file() {
-            return cwd;
-        }
-        let nested = cwd.join("usage-ledger");
-        if nested.is_dir() {
-            return nested;
-        }
-        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            return PathBuf::from(home).join(".fleet-watch");
-        }
-        return cwd;
+    let cwd = std::env::current_dir().ok();
+    if let Some(dir) = cwd.as_deref().and_then(fleet_watch_folder_in) {
+        return dir;
     }
-    PathBuf::from(".")
+    fw_core::skill_dir::default_skill_dir()
+        .or(cwd)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `cwd` itself, or its `usage-ledger` child, when it already holds Fleet Watch data.
+fn fleet_watch_folder_in(cwd: &Path) -> Option<PathBuf> {
+    if cwd.join("daemon").is_dir() || cwd.join("config.json").is_file() {
+        return Some(cwd.to_path_buf());
+    }
+    let nested = cwd.join("usage-ledger");
+    nested.is_dir().then_some(nested)
 }
 
 pub(crate) fn resolve_now(raw: Option<&str>) -> Result<DateTime<FixedOffset>, String> {
@@ -147,6 +149,7 @@ fn global_help() -> String {
            providers    Inspect and validate the BYO-subscription/BYOK/local provider registry\n\
            license      Verify offline signed license status\n\
            diagnostics  Inspect or export a read-only, redacted diagnostics bundle\n\
+           auth         Manage local browser login and recovery codes\n\
            doctor       Check setup readiness (config, providers, daemon, binaries); --plan previews setup\n\
            harness      Check native harness status or submit a prompt\n\
            compact-output  Wrap a command or filter output with deterministic compaction\n\
@@ -733,7 +736,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 pub fn run_args(args: &[String]) -> CliOutput {
     if args.is_empty() {
         return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, doctor, harness, compact-output, version)",
+            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)",
             false,
         );
     }
@@ -757,11 +760,13 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "license" => run_license_cmd(&args[1..]),
         "update" => update::run_update_cmd(&args[1..]),
         "diagnostics" => run_diagnostics_cmd(&args[1..]),
+        #[cfg(feature = "host-auth")]
+        "auth" => auth::run(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
         "harness" => harness::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, doctor, harness, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)"),
             has_json_flag(args),
         ),
     }

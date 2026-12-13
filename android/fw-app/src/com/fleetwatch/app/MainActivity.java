@@ -68,14 +68,31 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
+    // CookieManager.flush blocks on disk. Serialize lifecycle writes without
+    // retaining an Activity or delaying the foreground/bubble transition.
+    private static final Executor COOKIE_WRITES = Executors.newSingleThreadExecutor();
+
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
+    private static final String KEY_PREVIOUS = "previous_server_url";
+    private static final String KEY_RECENT = "recent_server_urls";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
+    private static final boolean DEFAULT_PIP_ENABLED = false;
+    private static final boolean DEFAULT_MESSAGE_BUBBLES_ENABLED = true;
+    private static final String PREF_AUTO_BUBBLE_ON_LEAVE = "auto_bubble_on_leave";
+    private static final boolean DEFAULT_AUTO_BUBBLE_ON_LEAVE = true;
+    private static final String MAIN_CONSOLE_THREAD_ID = "main-console";
+    private static final String MAIN_CONSOLE_TITLE = "Main Console";
+    private static final String BUBBLE_SENDER_NAME = "Orbis";
+    private static final String FLOAT_BUBBLE_PREVIEW_TEXT = "Tap to open Orbis";
+    private static final String TEST_BUBBLE_PREVIEW_TEXT = "Test message from Orbis";
     private static final int PIP_ASPECT_WIDTH = 2;
     private static final int PIP_ASPECT_HEIGHT = 3;
-    private static final String APP_VERSION = "0.2.0";
+    private static final String APP_VERSION = "0.2.1";
     private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
     private static final int CARD_BG_COLOR = 0xFF151D2B;
@@ -108,12 +125,15 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
+    private static final int REQUEST_STARTUP_NOTIFICATIONS = 4003;
+    private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
     private volatile boolean updating = false;
 
     private WebView webView;
     private ValueCallback<Uri[]> pendingFileChooserCallback;
     private PermissionRequest pendingAudioPermissionRequest;
     private boolean voiceRecognitionInFlight;
+    private boolean pendingFloatBubble;
     private View errorOverlay;
     private TextView errorTitle;
     private View progress;
@@ -122,6 +142,7 @@ public final class MainActivity extends Activity {
     private boolean certificateFailure;
     private TextView errorDetail;
     private TextView errorAction;
+    private TextView switchBack;
     private final ConnectionStateDecider connectionState = new ConnectionStateDecider();
     private long currentNavigationId;
     private String currentNavigationUrl = "";
@@ -179,6 +200,17 @@ public final class MainActivity extends Activity {
         setContentView(root);
         updatePictureInPictureParams();
         loadSavedUrl();
+        requestNotificationsOnFirstLaunch();
+    }
+
+    /** Android 13+ starts with notifications denied; ask once so the Main Console bubble can appear. */
+    private void requestNotificationsOnFirstLaunch() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !messageBubblesEnabled(this)) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_ASKED_POST_NOTIFICATIONS, false)) return;
+        prefs.edit().putBoolean(PREF_ASKED_POST_NOTIFICATIONS, true).apply();
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_STARTUP_NOTIFICATIONS);
     }
 
     private void configureWebView(WebView view) {
@@ -355,18 +387,19 @@ public final class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
-                    if (!certificateFailure) showOfflineError(error != null ? error.getErrorCode() : 0, false);
+                    if (certificateFailure) return;
+                    showOfflineError(error != null ? error.getErrorCode() : 0, false,
+                            request.getUrl(), error != null ? error.getDescription() : "Connection failed");
                 }
             }
 
             @Override
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
-                boolean vpnBlocked = response.getStatusCode() == HttpURLConnection.HTTP_FORBIDDEN
-                        && isCleartextUrl(request.getUrl().toString())
-                        && !hasActiveVpnTransport(MainActivity.this);
-                if (vpnBlocked || response.getStatusCode() >= HttpURLConnection.HTTP_INTERNAL_ERROR) {
-                    showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+                int status = response.getStatusCode();
+                if (status >= HttpURLConnection.HTTP_BAD_REQUEST) {
+                    showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false,
+                            request.getUrl(), "HTTP " + status);
                 }
             }
 
@@ -407,6 +440,24 @@ public final class MainActivity extends Activity {
         actions.add(this::reloadPage);
         items.add("Update APK");
         actions.add(this::triggerApkUpdate);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            items.add("Float as Bubble");
+            actions.add(this::floatAsBubble);
+            items.add("Message bubbles");
+            actions.add(() -> configureBubbles(true));
+            items.add("Auto-float on leave: " + (isAutoBubbleOnLeaveEnabled() ? "On" : "Off"));
+            actions.add(() -> {
+                boolean next = !isAutoBubbleOnLeaveEnabled();
+                setAutoBubbleOnLeaveEnabled(next);
+                Toast.makeText(this,
+                        next ? "Auto-float bubble on leave enabled" : "Auto-float bubble on leave disabled",
+                        Toast.LENGTH_SHORT).show();
+            });
+            items.add("Page bubbles");
+            actions.add(() -> configureBubbles(false));
+            items.add("Test message bubble");
+            actions.add(this::testMessageBubble);
+        }
         if (isPipSupported()) {
             items.add("Enter Picture-in-Picture");
             actions.add(this::enterPipMode);
@@ -418,14 +469,6 @@ public final class MainActivity extends Activity {
                         next ? "Picture-in-Picture enabled" : "Picture-in-Picture disabled",
                         Toast.LENGTH_SHORT).show();
             });
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            items.add("Page bubbles");
-            actions.add(() -> configureBubbles(false));
-            items.add("Message bubbles");
-            actions.add(() -> configureBubbles(true));
-            items.add("Test message bubble");
-            actions.add(this::testMessageBubble);
         }
         new AlertDialog.Builder(this)
                 .setTitle("Orbis v" + APP_VERSION + " — Settings")
@@ -439,7 +482,8 @@ public final class MainActivity extends Activity {
     }
 
     private final PhoneSettingsBridge phoneSettings = new PhoneSettingsBridge(APP_VERSION,
-            this::showSettingsDialog, this::showUrlDialog, this::reloadPage, this::triggerApkUpdate,
+            this::showSettingsDialog, this::showUrlDialog, this::persistServer,
+            this::reloadPage, this::triggerApkUpdate,
             this::getPageBubblesEnabled, this::setPageBubblesEnabled,
             this::isVoiceInputAvailable, this::startVoiceInput,
             () -> webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK),
@@ -449,6 +493,7 @@ public final class MainActivity extends Activity {
                 public boolean available() { return MessageBubbles.available(MainActivity.this); }
                 public boolean post(String json) { return postMessageBubble(BubbleMessage.parse(json)); }
                 public boolean test() { return testMessageBubble(); }
+                public boolean floatBubble() { return floatAsBubble(); }
             },
             new PhoneSettingsBridge.PipSettings() {
                 public boolean supported() { return isPipSupported(); }
@@ -462,7 +507,8 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isPipEnabled() {
-        return isPipSupported() && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_PIP_ENABLED, true);
+        return isPipSupported()
+                && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_PIP_ENABLED, DEFAULT_PIP_ENABLED);
     }
 
     private void setPipEnabled(boolean enabled) {
@@ -515,11 +561,20 @@ public final class MainActivity extends Activity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
-                && isPipEnabled()
-                && !voiceRecognitionInFlight
-                && pendingFileChooserCallback == null) {
+        if (voiceRecognitionInFlight || pendingFileChooserCallback != null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && isPipEnabled()) {
             enterPipMode();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !isPipEnabled()
+                && isAutoBubbleOnLeaveEnabled()
+                && messageBubblesEnabled(this)
+                && MessageBubbles.available(this)) {
+            postMessageBubble(new BubbleMessage(MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_TITLE, BUBBLE_SENDER_NAME,
+                    FLOAT_BUBBLE_PREVIEW_TEXT, true, false));
         }
     }
 
@@ -531,7 +586,17 @@ public final class MainActivity extends Activity {
 
     static boolean messageBubblesEnabled(Context context) {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && context.getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(MessageBubbles.PREF_ENABLED, false);
+                .getBoolean(MessageBubbles.PREF_ENABLED, DEFAULT_MESSAGE_BUBBLES_ENABLED);
+    }
+
+    private boolean isAutoBubbleOnLeaveEnabled() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(PREF_AUTO_BUBBLE_ON_LEAVE, DEFAULT_AUTO_BUBBLE_ON_LEAVE);
+    }
+
+    private void setAutoBubbleOnLeaveEnabled(boolean enabled) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_AUTO_BUBBLE_ON_LEAVE, enabled).apply();
     }
 
     private boolean postMessageBubble(BubbleMessage message) {
@@ -541,14 +606,50 @@ public final class MainActivity extends Activity {
                 && MessageBubbles.post(this, entry, message);
     }
 
+    private boolean floatAsBubble() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
+        if (!messageBubblesEnabled(this)) {
+            setMessageBubblesEnabled(true);
+        }
+        if (needsNotificationPermission()) {
+            pendingFloatBubble = true;
+            requestBubbleAccess();
+            return false;
+        }
+        if (postMessageBubble(new BubbleMessage(MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_TITLE, BUBBLE_SENDER_NAME,
+                FLOAT_BUBBLE_PREVIEW_TEXT, true, false))) {
+            if (PageBubbles.bubblesDisabled(this)) {
+                Toast.makeText(this, "Turn on Bubbles in Android settings to float Orbis.",
+                        Toast.LENGTH_LONG).show();
+                openBubbleSettings();
+                return true;
+            }
+            if (!PageBubbles.bubblesAllAllowed(this, MessageBubbles.CHANNEL_ID)) {
+                Toast.makeText(this, "Tap the bubble button on the Main Console notification to float it.",
+                        Toast.LENGTH_LONG).show();
+            }
+            moveTaskToBack(true);
+            return true;
+        }
+        Toast.makeText(this, "Check the server connection and Android notification settings.",
+                Toast.LENGTH_LONG).show();
+        requestBubbleAccess();
+        return false;
+    }
+
+    private boolean needsNotificationPermission() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
+    }
+
     private boolean testMessageBubble() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
         if (!messageBubblesEnabled(this)) {
             configureBubbles(true);
             return false;
         }
-        if (postMessageBubble(new BubbleMessage("main-console", "Main Console", "Orbis",
-                "Test message from Orbis", true, false))) return true;
+        if (postMessageBubble(new BubbleMessage(MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_TITLE, BUBBLE_SENDER_NAME,
+                TEST_BUBBLE_PREVIEW_TEXT, true, false))) return true;
         Toast.makeText(this, "Check the server connection and Android bubble settings.", Toast.LENGTH_LONG).show();
         requestBubbleAccess();
         return false;
@@ -616,10 +717,20 @@ public final class MainActivity extends Activity {
             handleAudioPermissionResult(permissions, results);
             return;
         }
-        if (code != REQUEST_BUBBLE_PERMISSION || results == null || results.length == 0) return;
+        boolean startup = code == REQUEST_STARTUP_NOTIFICATIONS;
+        if ((code != REQUEST_BUBBLE_PERMISSION && !startup) || results == null || results.length == 0) return;
+        boolean floatPending = pendingFloatBubble;
+        pendingFloatBubble = false;
         if (results[0] == PackageManager.PERMISSION_GRANTED) {
-            openBubbleSettings();
-        } else {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+            try {
+                PageBubbles.ensureChannel(this, MessageBubbles.CHANNEL_ID);
+                if (floatPending) floatAsBubble();
+                else if (!startup && PageBubbles.bubblesDisabled(this)) openBubbleSettings();
+            } catch (RuntimeException unavailable) {
+                // Notification policy can change while the permission dialog is open; settings stay reachable.
+            }
+        } else if (!startup || floatPending) {
             Toast.makeText(this, "Bubbles need notifications. You can enable them in Android settings.",
                     Toast.LENGTH_LONG).show();
         }
@@ -999,7 +1110,14 @@ public final class MainActivity extends Activity {
         errorAction.setBackground(rounded(ACCENT, ACTION_RADIUS_DP));
         errorAction.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
         card.addView(errorAction);
-        TextView settings = cardText("Switch server / Settings", BODY_TEXT_SP, ACCENT);
+        switchBack = cardText("", ACTION_TEXT_SP, ACCENT);
+        switchBack.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
+        card.addView(switchBack);
+        TextView change = cardText("Change Server URL", ACTION_TEXT_SP, ACCENT);
+        change.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
+        change.setOnClickListener(v -> showUrlDialog());
+        card.addView(change);
+        TextView settings = cardText("Settings", BODY_TEXT_SP, ACCENT);
         settings.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
         settings.setOnClickListener(v -> showSettingsDialog());
         card.addView(settings);
@@ -1007,6 +1125,10 @@ public final class MainActivity extends Activity {
     }
 
     private void showOfflineError(int code, boolean tlsFailure) {
+        showOfflineError(code, tlsFailure, null, "");
+    }
+
+    private void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
         String url = savedUrl(this);
         ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
                 !url.isEmpty(), code, tlsFailure, url);
@@ -1035,6 +1157,11 @@ public final class MainActivity extends Activity {
                         ? "Check that Tailscale is on and your server is online."
                         : "Check your connection and make sure your server is online.");
         }
+        if (!url.isEmpty()) {
+            String address = failed == null ? url : failed.buildUpon().clearQuery().fragment(null).build().toString();
+            errorDetail.setText(address + "\n" + summary + "\n" + errorDetail.getText());
+        }
+        updateSwitchBack();
         errorOverlay.setVisibility(View.VISIBLE);
     }
 
@@ -1076,7 +1203,8 @@ public final class MainActivity extends Activity {
         }
         if (errorOverlay.getVisibility() == View.VISIBLE) {
             errorTitle.setText("Reconnecting\u2026");
-            errorDetail.setText("Connecting to your Orbis server");
+            errorDetail.setText(saved);
+            updateSwitchBack();
             errorAction.setEnabled(false);
             errorAction.setAlpha(DISABLED_ACTION_ALPHA);
         }
@@ -1100,35 +1228,73 @@ public final class MainActivity extends Activity {
         return ApkUpdateVerifier.isValidServerUrl(raw);
     }
 
+    private ServerHistory serverHistory() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        return new ServerHistory(savedUrl(this), prefs.getString(KEY_PREVIOUS, ""), prefs.getString(KEY_RECENT, ""));
+    }
+
+    private void updateSwitchBack() {
+        String previous = serverHistory().previous();
+        switchBack.setVisibility(previous.isEmpty() ? View.GONE : View.VISIBLE);
+        switchBack.setText("Switch Back to Previous Server\n" + previous);
+        switchBack.setOnClickListener(v -> saveServer(previous));
+    }
+
+    private void saveServer(String candidate) {
+        persistServer(candidate);
+        loadSavedUrl();
+    }
+
+    private void persistServer(String candidate) {
+        ServerHistory history = serverHistory().switchTo(candidate);
+        if (messageBubblesEnabled(this) && !history.current.equals(savedUrl(this))) {
+            MessageBubbles.clear(this);
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_URL, history.current)
+                .putString(KEY_PREVIOUS, history.previous())
+                .putString(KEY_RECENT, history.encode())
+                .apply();
+    }
+
     private void showUrlDialog() {
+        ServerHistory history = serverHistory();
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout choices = new LinearLayout(this);
+        choices.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(choices);
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setHint(R.string.settings_hint);
-        input.setText(savedUrl(this));
+        input.setText(history.current);
+        choices.addView(input);
 
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Orbis v" + APP_VERSION + " — Server URL")
-                .setView(input)
-                .setPositiveButton(R.string.action_save, (d, which) -> {
-                    String candidate = input.getText().toString().trim();
-                    if (!isValidUrl(candidate)) {
-                        Toast.makeText(
-                                this,
-                                "Enter a valid https:// or Tailscale IP Orbis URL",
-                                Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    if (messageBubblesEnabled(this) && !candidate.equals(savedUrl(this))) {
-                        MessageBubbles.clear(this);
-                    }
-                    getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                            .edit()
-                            .putString(KEY_URL, candidate)
-                            .apply();
-                    loadSavedUrl();
-                })
+                .setView(scroll)
+                .setPositiveButton(R.string.action_save, null)
                 .setNegativeButton(R.string.action_cancel, null)
-                .show();
+                .create();
+        for (String url : history.recent) {
+            android.widget.Button choice = new android.widget.Button(this);
+            choice.setAllCaps(false);
+            choice.setText(url);
+            choice.setOnClickListener(v -> {
+                dialog.dismiss();
+                saveServer(url);
+            });
+            choices.addView(choice);
+        }
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String candidate = input.getText().toString().trim();
+            if (!isValidUrl(candidate)) {
+                input.setError("Enter a valid https:// or Tailscale IP Orbis URL");
+                return;
+            }
+            dialog.dismiss();
+            saveServer(candidate);
+        });
     }
 
     @Override
@@ -1201,7 +1367,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         lastBackMs = -1;
-        CookieManager.getInstance().flush();
+        COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
         super.onPause();
     }
 
@@ -1212,7 +1378,7 @@ public final class MainActivity extends Activity {
             networkCallback = null;
             connectivity = null;
         }
-        CookieManager.getInstance().flush();
+        COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
         super.onStop();
     }
 
@@ -1335,6 +1501,10 @@ public final class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (errorOverlay.getVisibility() == View.VISIBLE) {
+            showUrlDialog();
+            return;
+        }
         if (webView != null && webView.canGoBack()) {
             lastBackMs = -1;
             webView.goBack();

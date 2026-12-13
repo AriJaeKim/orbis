@@ -1,10 +1,9 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
 use fw_daemon::{launcher_watch, live_status, runtime, service, shell_env, updater};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     thread,
@@ -15,15 +14,7 @@ fn error(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
 }
 fn default_dir() -> io::Result<PathBuf> {
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|p| PathBuf::from(p).join(".claude"))
-        });
-    Ok(config
-        .ok_or_else(|| error("specify --state-dir"))?
-        .join("skills/usage-ledger/daemon"))
+    fw_core::skill_dir::default_daemon_state_dir().ok_or_else(|| error("specify --state-dir"))
 }
 
 fn health(binary: &Path, version: &str) -> io::Result<()> {
@@ -67,20 +58,25 @@ fn health(binary: &Path, version: &str) -> io::Result<()> {
     }
     Ok(())
 }
+/// Most processes a console can list when it was created just for this process.
 #[cfg(windows)]
-fn attach_foreground_console() {
-    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Console::*};
-    // The scheduled runner has the GUI subsystem to avoid flashing a console.
-    // Interactive commands still write JSON to the parent terminal. Preserve
-    // redirected handles supplied by callers such as Tauri and PowerShell.
-    if env::args_os().any(|a| a == "--background-run") {
+const SOLE_CONSOLE_OWNER: u32 = 1;
+/// Scheduled and detached runs (`--background-run`) must never leave a console window on screen.
+///
+/// The binary uses the console subsystem so interactive `--status`, `--start` and `--run`
+/// print to, and block, the caller's terminal. Spawns by this crate use `CREATE_NO_WINDOW`,
+/// so they own no console. A console that lists only this process was made for it (for
+/// example by Task Scheduler); release it so its window closes.
+#[cfg(windows)]
+fn release_background_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    if !env::args_os().any(|a| a == "--background-run") {
         return;
     }
-    unsafe {
-        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-        if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
-            AttachConsole(ATTACH_PARENT_PROCESS);
-        }
+    let mut pids = [0u32; 2];
+    let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    if attached == SOLE_CONSOLE_OWNER {
+        unsafe { FreeConsole() };
     }
 }
 /// Maps the JSON result to the process exit code: 0 on success,
@@ -106,6 +102,9 @@ struct CliArgs {
     detached: bool,
     staging: bool,
     port: Option<u16>,
+    shared_state: bool,
+    config: Option<PathBuf>,
+    web_index: Option<PathBuf>,
 }
 
 fn parse_args<I>(args: I) -> io::Result<CliArgs>
@@ -119,6 +118,9 @@ where
     let mut detached = false;
     let mut staging = false;
     let mut port = None;
+    let mut shared_state = false;
+    let mut config = None;
+    let mut web_index = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(|| error("invalid option"))?;
@@ -148,6 +150,9 @@ where
             }
             "--no-task" => detached = true,
             "--staging" if !staging => staging = true,
+            "--shared-state" if !shared_state => shared_state = true,
+            "--config" if config.is_none() => config = Some(next(&mut args)?.into()),
+            "--web-index" if web_index.is_none() => web_index = Some(next(&mut args)?.into()),
             "--json" => {}
             "--run"
             | "--start"
@@ -164,6 +169,9 @@ where
             _ => return Err(error("unknown or duplicate option")),
         }
     }
+    if shared_state && !staging {
+        return Err(error("--shared-state requires --staging"));
+    }
     let action = action.ok_or_else(|| error("specify a daemon action"))?;
     let update_action = matches!(
         action.as_str(),
@@ -173,7 +181,8 @@ where
         || bundle.is_some() && action != "--apply-update"
         || install.is_some() && !update_action
         || staging && update_action
-        || port.is_some() && action != "--run"
+        || (port.is_some() || shared_state || config.is_some() || web_index.is_some())
+            && action != "--run"
     {
         return Err(error("option does not apply to this action"));
     }
@@ -185,6 +194,9 @@ where
         detached,
         staging,
         port,
+        shared_state,
+        config,
+        web_index,
     })
 }
 
@@ -224,18 +236,35 @@ fn execute() -> io::Result<Value> {
         let b = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
         return Ok(json!({"ok":true,"applied":updater::apply(&root,&b,health)?}));
     }
-    let dir = resolve_state_dir_with(cli.dir, cli.staging, default_dir)?;
+    let dir = resolve_state_dir_with(cli.dir, cli.staging && !cli.shared_state, default_dir)?;
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
+            // Only a person at a terminal resumes after `--stop`; supervisors keep the marker.
+            if service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
+                == service::RunGate::BlockedByStopMarker
+            {
+                return Ok(json!({
+                    "ok": true,
+                    "action": "run",
+                    "started": false,
+                    "reason": "stopped_marker_present",
+                    "hint": "daemon was stopped with --stop; run fw-daemon --start, or --run from a terminal, to resume",
+                }));
+            }
             shell_env::hydrate_login_shell_env();
             runtime::install_signals()?;
             let _launcher_watch = launcher_watch::start_from_env();
             if runtime::run_configured(
                 &dir,
                 Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
-                cli.staging,
-                cli.port,
+                runtime::RunOverrides {
+                    staging: cli.staging,
+                    shared_state: cli.shared_state,
+                    port: cli.port,
+                    config: cli.config,
+                    web_index: cli.web_index,
+                },
             )? == runtime::RunOutcome::AlreadyRunning
             {
                 return Ok(json!({"ok":true,"action":"run","already_running":true}));
@@ -269,7 +298,7 @@ fn execute() -> io::Result<Value> {
 }
 fn main() -> ExitCode {
     #[cfg(windows)]
-    attach_foreground_console();
+    release_background_console();
     let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
     println!("{value}");
     ExitCode::from(exit_code(&value))
@@ -292,6 +321,16 @@ mod tests {
 
     fn os_args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn default_state_dir_is_the_daemon_folder_of_the_shared_default_skill_dir() {
+        // Same resolver `fleet-watch` and `fw-mcp` use, so `doctor` finds this daemon's state.
+        match (default_dir(), fw_core::skill_dir::default_skill_dir()) {
+            (Ok(state), Some(skill)) => assert_eq!(state, skill.join("daemon")),
+            (Err(_), None) => {}
+            (state, skill) => panic!("daemon {state:?} and shared default {skill:?} disagree"),
+        }
     }
 
     #[test]
@@ -332,6 +371,24 @@ mod tests {
             resolve_state_dir_with(cli.dir, cli.staging, || unreachable!("should not use default"))
                 .unwrap();
         assert_eq!(resolved, explicit_path);
+    }
+
+    #[test]
+    fn shared_state_requires_staging_and_a_foreground_run() {
+        let err = parse_args(os_args(&["--run", "--shared-state"])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("requires --staging"));
+        for action in ["--stop", "--status", "--start", "--install-service"] {
+            assert!(parse_args(os_args(&[action, "--staging", "--shared-state"])).is_err());
+        }
+        let cli = parse_args(os_args(&[
+            "--run", "--shared-state", "--staging", "--config", "dev.json",
+            "--web-index", "dev.html", "--port", "39281",
+        ])).unwrap();
+        assert!(cli.shared_state && cli.staging);
+        assert_eq!(cli.config, Some("dev.json".into()));
+        assert_eq!(cli.web_index, Some("dev.html".into()));
+        assert_eq!(cli.port, Some(39281));
     }
 
     #[test]

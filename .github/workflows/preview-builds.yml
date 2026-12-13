@@ -188,12 +188,14 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
+      - name: Install pinned cargo-auditable
+        run: cargo install cargo-auditable --version '=0.7.8' --locked
       - name: Build Tauri v2 macOS desktop bundle (.dmg)
         working-directory: desktop
         run: |
           set -euo pipefail
           npm ci
-          npm run tauri -- build --bundles dmg --target aarch64-apple-darwin
+          npm run tauri -- build --bundles dmg --target aarch64-apple-darwin --runner "$GITHUB_WORKSPACE/tools/release-cargo.cjs" -- --locked
       - name: Stage macOS preview DMG and SHA256
         run: |
           set -euo pipefail

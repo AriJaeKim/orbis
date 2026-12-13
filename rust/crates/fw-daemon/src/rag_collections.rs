@@ -14,6 +14,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cmp::Ordering,
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
@@ -25,8 +26,9 @@ pub(crate) const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_CATALOG_BYTES: usize = 256 * 1024;
 const MAX_COLLECTIONS: usize = 384;
 const MAX_VECTOR_FILE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_SCAN_ROWS: usize = 50_000;
-const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const AUTO_SHARD_VECTOR_CAP: usize = 50_000;
+// Even at 4096 dimensions the contiguous code buffer stays at 4 MiB.
+const SEARCH_BATCH: usize = 1024;
 const MAX_KEY_BYTES: usize = 128;
 const CATALOG_VERSION: u8 = 1;
 const CATALOG: &str = "collections.json";
@@ -128,6 +130,10 @@ impl Key {
     }
 
     fn path(&self, root: &Path) -> Result<PathBuf> {
+        self.part_path(root, 0)
+    }
+
+    fn part_path(&self, root: &Path, part: usize) -> Result<PathBuf> {
         self.validate()?;
         let dir = match &self.project_id {
             Some(project) => root.join("projects").join(project),
@@ -139,7 +145,14 @@ impl Key {
             .id
             .as_ref()
             .map_or_else(|| domain.to_owned(), |id| format!("{domain}.{id}"));
-        let path = dir.join(format!("{stem}.vectors.sqlite3"));
+        // Keep the original file as logical p0. Put the suffix after .vectors
+        // so a custom id ending in -p1 cannot alias a partition.
+        let suffix = if part == 0 {
+            String::new()
+        } else {
+            format!("-p{part}")
+        };
+        let path = dir.join(format!("{stem}.vectors{suffix}.sqlite3"));
         if !rag_sqlite::validate_sidecars_no_reparse(&path)
             || regular_exists_no_follow(&path).is_err()
         {
@@ -147,6 +160,42 @@ impl Key {
         }
         Ok(path)
     }
+    fn parts(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for part in 0..=MAX_COLLECTIONS {
+            let path = self.part_path(root, part)?;
+            if !regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
+                break;
+            }
+            if part == MAX_COLLECTIONS {
+                return Err("collection_full");
+            }
+            paths.push(path);
+        }
+        Ok(paths)
+    }
+
+    fn shard_name(&self, part: usize, split: bool) -> String {
+        let mut name = self.domain.name().to_owned();
+        if let Some(project) = &self.project_id {
+            name.push_str(&format!("-{project}"));
+        }
+        if let Some(id) = &self.id {
+            name.push_str(&format!(".{id}"));
+        }
+        if split {
+            name.push_str(&format!("-p{part}"));
+        }
+        name
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrievalMode {
+    Lexical,
+    Hybrid,
+    TreeIndex,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -155,6 +204,8 @@ struct Entry {
     key: Key,
     name: String,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_mode: Option<RetrievalMode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,6 +274,7 @@ impl Catalog {
                     },
                     name: domain.name().to_owned(),
                     enabled: domain != Domain::Personal,
+                    retrieval_mode: None,
                 });
             }
         }
@@ -266,19 +318,90 @@ impl Catalog {
     }
 }
 
-fn stats(root: &Path, entry: Entry, deadline: Instant) -> Value {
-    let file = entry.key.path(root).ok().and_then(|path| {
-        let (size, modified) = vector_file_stats(&path)?;
-        let count = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
-            .then(|| rag_sqlite::count_vector_collection_rows(&path))
-            .flatten();
-        Some((size, modified.and_then(system_time_to_rfc3339), count))
+/// Map physical files to logical names without exposing paths to HTTP clients.
+pub(crate) fn shard_files(root: &Path) -> Vec<(PathBuf, String, &'static str)> {
+    let mut files = Vec::new();
+    let Ok(entries) = Catalog::load(root).and_then(|c| c.inventory(root)) else {
+        return files;
+    };
+    for entry in entries {
+        let Ok(parts) = entry.key.parts(root) else {
+            continue;
+        };
+        let split = parts.len() > 1;
+        for (part, path) in parts.into_iter().enumerate() {
+            files.push((
+                path,
+                entry.key.shard_name(part, split),
+                entry.key.domain.name(),
+            ));
+            if files.len() == MAX_COLLECTIONS {
+                return files;
+            }
+        }
+    }
+    files
+}
+
+/// The shared docs lexical index. It lives next to the `vectors` directory,
+/// never inside it, so the catalog cannot find it by shard name.
+const DOCS_INDEX_FILE: &str = "docs.sqlite3";
+
+/// Read-only stats for the global `docs` collection when it has no vector
+/// shard of its own but the lexical docs index exists. Counts stay `None` when
+/// the probe cannot read them; they are never invented as zero.
+fn docs_index_stats(entry: &Entry, root: &Path, deadline: Instant) -> Option<Value> {
+    if entry.key.domain != Domain::Docs || entry.key.project_id.is_some() || entry.key.id.is_some()
+    {
+        return None;
+    }
+    let path = root.parent()?.join(DOCS_INDEX_FILE);
+    if !rag_sqlite::validate_sidecars_no_reparse(&path)
+        || !regular_exists_no_follow(&path).unwrap_or(false)
+    {
+        return None;
+    }
+    let (size, modified) = vector_file_stats(&path)?;
+    let probe = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
+        .then(|| rag_sqlite::probe_sqlite_stats_native_until(&path, deadline))
+        .flatten();
+    Some(json!({
+        "vectors": probe.as_ref().and_then(|p| p.vectors),
+        "indexed_chunks": probe.as_ref().and_then(|p| p.chunks),
+        "on_disk_bytes": size,
+        "updated_at": modified.and_then(system_time_to_rfc3339),
+    }))
+}
+
+fn stats(entry: &Entry, root: &Path, path: Option<&Path>, shard: String, deadline: Instant) -> Value {
+    let file = path.and_then(|path| {
+        let (size, modified) = vector_file_stats(path)?;
+        let stats = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
+            .then(|| rag_sqlite::vector_stats(path))
+            .flatten()
+            .unwrap_or_default();
+        Some((size, modified.and_then(system_time_to_rfc3339), stats))
     });
     let slot = entry.key.domain.slot();
-    json!({"capability_slot":slot, "default_engine":slot.default_active_engine(),
+    let mut info = json!({"shard":shard, "quantization":file.as_ref().and_then(|f| f.2.quantization), "capability_slot":slot, "default_engine":slot.default_active_engine(),
         "name":entry.name, "enabled":entry.enabled, "project_id":entry.key.project_id,
-        "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2),
-        "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)})
+        "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2.rows),
+        "model":file.as_ref().and_then(|f| f.2.model.as_deref()),
+        "dimensions":file.as_ref().and_then(|f| f.2.dimensions),
+        "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)});
+    if path.is_none()
+        && let Some(index) = docs_index_stats(entry, root, deadline)
+    {
+        info["vectors"] = index["vectors"].clone();
+        info["indexed_chunks"] = index["indexed_chunks"].clone();
+        info["on_disk_bytes"] = index["on_disk_bytes"].clone();
+        info["updated_at"] = index["updated_at"].clone();
+        info["stats_source"] = json!("docs_index");
+    }
+    if let Some(mode) = entry.retrieval_mode {
+        info["retrieval_mode"] = json!(mode);
+    }
+    info
 }
 
 #[derive(Deserialize)]
@@ -291,6 +414,7 @@ enum Request {
         key: Key,
         scope: String,
         digest: String,
+        model: Option<String>,
         vector: Vec<f32>,
         #[serde(default)]
         include_personal: bool,
@@ -298,6 +422,8 @@ enum Request {
     Search {
         project_id: Option<String>,
         domains: BTreeSet<Domain>,
+        #[serde(default)]
+        all_projects: bool,
         scope: String,
         vector: Vec<f32>,
         top_k: usize,
@@ -310,25 +436,88 @@ fn valid_key(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= MAX_KEY_BYTES && !value.chars().any(char::is_control)
 }
 
-fn upsert(root: &Path, key: &Key, scope: &str, digest: &str, vector: &[f32]) -> Result<()> {
-    if !valid_key(scope) || !valid_key(digest) || QuantizedVector::quantize(vector).is_err() {
+fn upsert(
+    root: &Path,
+    key: &Key,
+    scope: &str,
+    digest: &str,
+    model: Option<&str>,
+    vector: &[f32],
+    cap: usize,
+) -> Result<()> {
+    if model.is_some_and(|m| !valid_key(m)) {
+        return Err("invalid_model");
+    }
+    if !valid_key(scope) || !valid_key(digest) {
         return Err("invalid_vector");
     }
-    let path = key.path(root)?;
-    ensure_dir_no_reparse(path.parent().ok_or(INVALID)?).map_err(|_| UNAVAILABLE)?;
-    let existing = regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)?;
-    if existing && vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 >= MAX_VECTOR_FILE_BYTES {
-        return Err("collection_full");
-    }
-    if existing {
-        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-        let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
+    let encoded = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
+    let parts = key.parts(root)?;
+    let mut target = None;
+    let mut producer = model.map(str::to_owned);
+    let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+    for (part, path) in parts.iter().enumerate() {
+        let conn = rag_sqlite::open_readonly_sqlite(path, deadline).ok_or(UNAVAILABLE)?;
         let dimensions: i64 = conn
             .query_row("SELECT dimensions FROM collection_info", [], |r| r.get(0))
             .map_err(|_| "unmanaged_collection")?;
         if dimensions != vector.len() as i64 {
             return Err("dimension_mismatch");
         }
+        // Older managed shards contain only dimensions. Never label their
+        // existing rows with the model from a single new embedding.
+        let stored = conn
+            .query_row(
+                "SELECT model FROM collection_info WHERE length(CAST(model AS BLOB)) <= 128",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        if let Some(expected) = &producer {
+            if stored.as_ref().ok_or("model_unverified")? != expected {
+                return Err("model_mismatch");
+            }
+        } else {
+            producer = stored;
+        }
+        // A replacement must stay in its original partition even when full.
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vectors WHERE scope=? AND digest=?)",
+                params![scope, digest],
+                |r| r.get(0),
+            )
+            .map_err(|_| UNAVAILABLE)?;
+        if present
+            || (part + 1 == parts.len()
+                && conn
+                    .query_row("SELECT count(*) FROM vectors", [], |r| r.get::<_, i64>(0))
+                    .map_err(|_| UNAVAILABLE)?
+                    < cap as i64)
+        {
+            target = Some((
+                path.clone(),
+                rag_sqlite::vector_encoding(&conn).ok_or("invalid_index")?,
+            ));
+            break;
+        }
+    }
+    let existing = target.is_some();
+    let (path, encoding) = match target {
+        Some(pair) => pair,
+        None => {
+            if parts.len() >= MAX_COLLECTIONS {
+                return Err("collection_full");
+            }
+            if producer.is_none() {
+                return Err("model_required");
+            }
+            (key.part_path(root, parts.len())?, "i8")
+        }
+    };
+    ensure_dir_no_reparse(path.parent().ok_or(INVALID)?).map_err(|_| UNAVAILABLE)?;
+    if existing && vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 >= MAX_VECTOR_FILE_BYTES {
+        return Err("collection_full");
     }
     let sql = || -> rusqlite::Result<()> {
         let mut conn = Connection::open(&path)?;
@@ -346,114 +535,288 @@ fn upsert(root: &Path, key: &Key, scope: &str, digest: &str, vector: &[f32]) -> 
         if !existing {
             tx.execute_batch(
                 "CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL,
-                vec BLOB NOT NULL, PRIMARY KEY(scope,digest));
-                CREATE TABLE collection_info(dimensions INTEGER NOT NULL);",
+                vec BLOB NOT NULL, scale REAL NOT NULL, PRIMARY KEY(scope,digest));
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE VIEW collection_info AS SELECT
+                    CAST((SELECT value FROM meta WHERE key='dimensions') AS INTEGER) AS dimensions,
+                    (SELECT value FROM meta WHERE key='model_id') AS model;",
             )?;
             tx.execute(
-                "INSERT INTO collection_info VALUES (?)",
-                [vector.len() as i64],
+                "INSERT INTO meta VALUES ('dimensions',?),('model_id',?),('quantization','i8')",
+                params![vector.len().to_string(), producer],
             )?;
         }
-        let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        tx.execute(
-            "INSERT INTO vectors(scope,digest,vec) VALUES(?,?,?)
+        if encoding == "i8" {
+            tx.execute(
+                "INSERT INTO vectors(scope,digest,vec,scale) VALUES(?,?,?,?)
+                ON CONFLICT(scope,digest) DO UPDATE SET vec=excluded.vec,scale=excluded.scale",
+                params![
+                    scope,
+                    digest,
+                    encoded
+                        .codes()
+                        .iter()
+                        .map(|&code| code as u8)
+                        .collect::<Vec<_>>(),
+                    encoded.scale()
+                ],
+            )?;
+        } else {
+            let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            tx.execute(
+                "INSERT INTO vectors(scope,digest,vec) VALUES(?,?,?)
             ON CONFLICT(scope,digest) DO UPDATE SET vec=excluded.vec",
-            params![scope, digest, bytes],
-        )?;
+                params![scope, digest, bytes],
+            )?;
+        }
         tx.commit()
     };
     sql().map_err(|_| UNAVAILABLE)
 }
 
 #[derive(Serialize)]
-struct Hit {
-    key: Key,
+struct Hit<'a> {
+    key: &'a Key,
     digest: String,
     score: f32,
 }
 
-fn search(
+/// Bounded best-first accumulator shared by every batch of every shard. It never holds more
+/// than `limit` hits, and a candidate that cannot enter the list costs no allocation.
+/// Ranking: score descending, then collection key, then digest ascending.
+struct TopK<'a> {
+    limit: usize,
+    hits: Vec<Hit<'a>>,
+}
+
+impl<'a> TopK<'a> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            hits: Vec::with_capacity(limit),
+        }
+    }
+
+    /// `Less` when the candidate ranks strictly ahead of `held`, `Greater` when behind it.
+    fn rank(held: &Hit<'_>, key: &Key, digest: &str, score: f32) -> Ordering {
+        held.score
+            .total_cmp(&score)
+            .then_with(|| key.cmp(held.key))
+            .then_with(|| digest.cmp(held.digest.as_str()))
+    }
+
+    fn offer(&mut self, key: &'a Key, digest: &str, score: f32) {
+        let full = self.hits.len() == self.limit;
+        if full
+            && self
+                .hits
+                .last()
+                .is_none_or(|worst| Self::rank(worst, key, digest, score) != Ordering::Less)
+        {
+            return;
+        }
+        // Equal candidates queue behind the ones already held, as a stable sort would.
+        let position = self
+            .hits
+            .partition_point(|held| Self::rank(held, key, digest, score) != Ordering::Less);
+        // A full list recycles the evicted hit's digest buffer.
+        let mut owned = match full.then(|| self.hits.pop()).flatten() {
+            Some(evicted) => evicted.digest,
+            None => String::new(),
+        };
+        owned.clear();
+        owned.push_str(digest);
+        self.hits.insert(
+            position,
+            Hit {
+                key,
+                digest: owned,
+                score,
+            },
+        );
+    }
+}
+
+fn search<'a>(
     root: &Path,
-    entries: &[Entry],
+    entries: &'a [Entry],
     scope: &str,
     vector: &[f32],
     top_k: usize,
-) -> Result<Vec<Hit>> {
+) -> Result<Vec<Hit<'a>>> {
     if !valid_key(scope) || !(1..=MAX_QUERY_TOP_K).contains(&top_k) {
         return Err("invalid_query");
     }
     let query = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
-    let mut index = QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let width = std::mem::size_of_val(vector);
-    let max_rows = MAX_SCAN_ROWS.min(MAX_SCAN_BYTES / width);
-    let mut ids = Vec::new();
+    let mut best = TopK::new(top_k);
+    // Scratch buffers live for the whole search; every batch clears and refills them.
+    let mut index = QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
+    let mut digests = String::new();
+    let mut digest_ends: Vec<usize> = Vec::with_capacity(SEARCH_BATCH);
+    let mut floats: Vec<f32> = Vec::new();
     for entry in entries.iter().filter(|e| e.enabled) {
-        if Instant::now() >= deadline {
-            return Err("scan_limit");
-        }
-        let path = entry.key.path(root)?;
-        if !regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
-            continue;
-        }
-        if vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 > MAX_VECTOR_FILE_BYTES {
-            return Err("collection_too_large");
-        }
-        let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT CASE WHEN length(CAST(digest AS BLOB)) <= ?1 THEN digest END,
-                      CASE WHEN length(vec) = ?2 THEN vec END
-                      FROM vectors WHERE scope=?3 ORDER BY digest LIMIT ?4",
-            )
-            .map_err(|_| UNAVAILABLE)?;
-        let mut rows = stmt
-            .query(params![
-                MAX_KEY_BYTES as i64,
-                width as i64,
-                scope,
-                (max_rows - ids.len() + 1) as i64
-            ])
-            .map_err(|_| UNAVAILABLE)?;
-        while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
-            if ids.len() >= max_rows || Instant::now() >= deadline {
+        for path in entry.key.parts(root)? {
+            if Instant::now() >= deadline {
                 return Err("scan_limit");
             }
-            let digest = row
-                .get_ref(0)
-                .map_err(|_| UNAVAILABLE)?
-                .as_str()
-                .map_err(|_| UNAVAILABLE)?;
-            let bytes = row
-                .get_ref(1)
-                .map_err(|_| UNAVAILABLE)?
-                .as_blob()
-                .map_err(|_| UNAVAILABLE)?;
-            if !valid_key(digest) || bytes.len() != width {
-                return Err("invalid_index");
+            if vector_file_stats(&path).ok_or(UNAVAILABLE)?.0 > MAX_VECTOR_FILE_BYTES {
+                return Err("collection_too_large");
             }
-            let values: Vec<_> = bytes
-                .as_chunks::<{ size_of::<f32>() }>()
-                .0
-                .iter()
-                .map(|&b| f32::from_ne_bytes(b))
-                .collect();
-            index.push(&values).map_err(|_| "invalid_index")?;
-            ids.push((&entry.key, digest.to_owned()));
+            let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
+            let compact = rag_sqlite::vector_encoding(&conn).ok_or("invalid_index")? == "i8";
+            let width = if compact {
+                vector.len()
+            } else {
+                std::mem::size_of_val(vector)
+            };
+            let scale = if compact { "scale" } else { "NULL" };
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT CASE WHEN length(CAST(digest AS BLOB)) <= ?1 THEN digest END,
+                      CASE WHEN length(vec) = ?2 THEN vec END, {scale}
+                      FROM vectors WHERE scope=?3 ORDER BY digest"
+                ))
+                .map_err(|_| UNAVAILABLE)?;
+            let mut rows = stmt
+                .query(params![MAX_KEY_BYTES as i64, width as i64, scope])
+                .map_err(|_| UNAVAILABLE)?;
+            loop {
+                index.clear();
+                digests.clear();
+                digest_ends.clear();
+                while digest_ends.len() < SEARCH_BATCH {
+                    let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? else {
+                        break;
+                    };
+                    if Instant::now() >= deadline {
+                        return Err("scan_limit");
+                    }
+                    let digest = row
+                        .get_ref(0)
+                        .map_err(|_| UNAVAILABLE)?
+                        .as_str()
+                        .map_err(|_| UNAVAILABLE)?;
+                    let bytes = row
+                        .get_ref(1)
+                        .map_err(|_| UNAVAILABLE)?
+                        .as_blob()
+                        .map_err(|_| UNAVAILABLE)?;
+                    if !valid_key(digest) || bytes.len() != width {
+                        return Err("invalid_index");
+                    }
+                    if compact {
+                        index
+                            .push_encoded(bytes, row.get(2).map_err(|_| "invalid_index")?)
+                            .map_err(|_| "invalid_index")?;
+                    } else {
+                        floats.clear();
+                        floats.extend(
+                            bytes
+                                .as_chunks::<{ size_of::<f32>() }>()
+                                .0
+                                .iter()
+                                .map(|&b| f32::from_ne_bytes(b)),
+                        );
+                        index.push(&floats).map_err(|_| "invalid_index")?;
+                    }
+                    digests.push_str(digest);
+                    digest_ends.push(digests.len());
+                }
+                for hit in index.search(&query, top_k).map_err(|_| UNAVAILABLE)? {
+                    let end = digest_ends[hit.row];
+                    let start = hit.row.checked_sub(1).map_or(0, |prev| digest_ends[prev]);
+                    best.offer(&entry.key, &digests[start..end], hit.score);
+                }
+                if digest_ends.len() < SEARCH_BATCH {
+                    break;
+                }
+            }
         }
     }
-    let hits = index.search(&query, top_k).map_err(|_| UNAVAILABLE)?;
-    Ok(hits
-        .into_iter()
-        .map(|h| {
-            let (key, digest) = &ids[h.row];
-            Hit {
-                key: (*key).clone(),
-                digest: digest.clone(),
-                score: h.score,
-            }
+    Ok(best.hits)
+}
+
+/// One compact-shard match, still keyed by the chunk digest the indexer wrote.
+pub(crate) struct ShardHit {
+    pub(crate) digest: String,
+    pub(crate) score: f32,
+}
+
+/// Why a sharded search produced no list; lets callers report an honest fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShardSearchError {
+    /// No enabled, readable shard exists for the requested scope.
+    NoShards,
+    /// The shard scan hit its deadline.
+    DeadlineExceeded,
+    Failed,
+}
+
+/// Search every enabled non-personal shard of one project (or, with `cross_project`,
+/// of the global scope plus every project) and merge by cosine score. A project
+/// selects physical shards; it is never a post-filter over a shared top-K.
+pub(crate) fn search_sharded(
+    root: &Path,
+    project: Option<&str>,
+    cross_project: bool,
+    scope: &str,
+    vector: &[f32],
+    top_k: usize,
+) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
+    if project.is_some_and(|id| !slug(id)) {
+        return Err(ShardSearchError::NoShards);
+    }
+    let _guard = LOCK.lock().map_err(|_| ShardSearchError::Failed)?;
+    let catalog = Catalog::load(root).map_err(|_| ShardSearchError::NoShards)?;
+    let mut entries = if cross_project {
+        catalog.inventory(root)
+    } else {
+        Ok(catalog.for_project(project))
+    }
+    .map_err(|_| ShardSearchError::NoShards)?;
+    entries.retain(|e| e.enabled && e.key.domain != Domain::Personal);
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    // Missing shard files are the normal "never indexed" case, not a search failure.
+    let populated = entries
+        .iter()
+        .any(|e| e.key.parts(root).is_ok_and(|parts| !parts.is_empty()));
+    if !populated {
+        return Err(ShardSearchError::NoShards);
+    }
+    search(root, &entries, scope, vector, top_k)
+        .map(|hits| {
+            hits.into_iter()
+                .map(|hit| ShardHit {
+                    digest: hit.digest,
+                    score: hit.score,
+                })
+                .collect()
         })
-        .collect())
+        .map_err(|error| match error {
+            "scan_limit" => ShardSearchError::DeadlineExceeded,
+            UNAVAILABLE | INVALID => ShardSearchError::NoShards,
+            _ => ShardSearchError::Failed,
+        })
+}
+
+/// Write one compact vector through the production upsert path (test fixtures only).
+#[cfg(test)]
+pub(crate) fn put_for_test(
+    root: &Path,
+    project: Option<&str>,
+    domain: &str,
+    scope: &str,
+    digest: &str,
+    vector: &[f32],
+) {
+    let key = Key {
+        project_id: project.map(str::to_owned),
+        domain: serde_json::from_value(json!(domain)).unwrap(),
+        id: None,
+    };
+    upsert(root, &key, scope, digest, Some("synthetic/golden"), vector, AUTO_SHARD_VECTOR_CAP)
+        .unwrap();
 }
 
 fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Result<Value> {
@@ -463,11 +826,22 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
         None => {
             let deadline =
                 Instant::now() + Duration::from_millis(rag_sqlite::SQLITE_STATS_DEADLINE_MS);
-            let collections: Vec<_> = catalog
-                .inventory(root)?
-                .into_iter()
-                .map(|entry| stats(root, entry, deadline))
-                .collect();
+            let mut collections = Vec::new();
+            for entry in catalog.inventory(root)? {
+                let parts = entry.key.parts(root)?;
+                for part in 0..parts.len().max(1) {
+                    if collections.len() >= MAX_COLLECTIONS {
+                        return Err("catalog_full");
+                    }
+                    collections.push(stats(
+                        &entry,
+                        root,
+                        parts.get(part).map(PathBuf::as_path),
+                        entry.key.shard_name(part, parts.len() > 1),
+                        deadline,
+                    ));
+                }
+            }
             Ok(json!({"collections":collections, "personal_enabled":personal_enabled}))
         }
         Some(Request::Configure { collection }) => {
@@ -478,6 +852,7 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             key,
             scope,
             digest,
+            model,
             vector,
             include_personal,
         }) => {
@@ -500,12 +875,21 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
                     return Err("catalog_full");
                 }
             }
-            upsert(root, &key, &scope, &digest, &vector)?;
+            upsert(
+                root,
+                &key,
+                &scope,
+                &digest,
+                model.as_deref(),
+                &vector,
+                AUTO_SHARD_VECTOR_CAP,
+            )?;
             Ok(json!({"ok":true}))
         }
         Some(Request::Search {
             project_id,
             domains,
+            all_projects,
             scope,
             vector,
             top_k,
@@ -517,7 +901,14 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             if domains.contains(&Domain::Personal) && !(personal_enabled && include_personal) {
                 return Err("personal_opt_in_required");
             }
-            let mut entries = catalog.for_project(project_id.as_deref());
+            let mut entries = if all_projects {
+                if project_id.is_some() {
+                    return Err(INVALID);
+                }
+                catalog.inventory(root)?
+            } else {
+                catalog.for_project(project_id.as_deref())
+            };
             entries.retain(|e| domains.contains(&e.key.domain));
             entries.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(json!({"hits":search(root, &entries, &scope, &vector, top_k)?}))
@@ -562,6 +953,83 @@ mod tests {
         execute(root, Some(serde_json::from_value(body).unwrap()), personal)
     }
 
+    fn docs_row(list: &Value) -> &Value {
+        list["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["domain"] == "docs" && v["project_id"].is_null() && v["id"].is_null())
+            .unwrap()
+    }
+
+    #[test]
+    fn global_docs_collection_reports_real_docs_index_stats_and_threads_stay_unknown() {
+        let fw = temp_root("docs-index-stats");
+        let root = fw.join("index/vectors");
+        fs::create_dir_all(&root).unwrap();
+        // Nothing indexed yet: every stat is genuinely unknown, never zero.
+        let list = execute(&root, None, false).unwrap();
+        let docs = docs_row(&list);
+        for field in ["vectors", "indexed_chunks", "on_disk_bytes", "updated_at"] {
+            assert!(docs[field].is_null(), "{field} must stay unknown: {docs}");
+        }
+        assert!(docs.get("stats_source").is_none());
+
+        let conn = Connection::open(fw.join("index").join(DOCS_INDEX_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files(path TEXT);
+            CREATE TABLE chunks(file TEXT, embed_digest TEXT NOT NULL DEFAULT '');
+            INSERT INTO chunks VALUES ('a','d1'),('a','d2'),('b','');",
+        )
+        .unwrap();
+        drop(conn);
+        let list = execute(&root, None, false).unwrap();
+        let docs = docs_row(&list);
+        assert_eq!(docs["vectors"], 2);
+        assert_eq!(docs["indexed_chunks"], 3);
+        assert_eq!(docs["stats_source"], "docs_index");
+        assert!(docs["on_disk_bytes"].as_u64().unwrap() > 0);
+        assert!(docs["updated_at"].is_string());
+        // Threads have no persisted vector index, so they must remain unknown.
+        let threads = list["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["domain"] == "threads")
+            .unwrap();
+        for field in ["vectors", "on_disk_bytes", "updated_at"] {
+            assert!(threads[field].is_null(), "{field}: {threads}");
+        }
+        // A real vector shard always wins over the lexical-index fallback.
+        let key: Key = serde_json::from_value(json!({"domain":"docs"})).unwrap();
+        upsert(&root, &key, "model", "x", Some("org/demo"), &[0., 1.], 2).unwrap();
+        let list = execute(&root, None, false).unwrap();
+        let docs = docs_row(&list);
+        assert_eq!(docs["vectors"], 1);
+        assert!(docs.get("stats_source").is_none());
+        let _ = fs::remove_dir_all(&fw);
+    }
+
+    #[test]
+    fn retrieval_mode_round_trips_without_changing_legacy_entries() {
+        let legacy = json!({"key":{"domain":"docs","project_id":"a","id":"guides"},
+                            "name":"Guides","enabled":true});
+        let mut entry: Entry = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(entry.retrieval_mode, None);
+        assert_eq!(json!(entry), legacy);
+        entry.retrieval_mode = Some(RetrievalMode::TreeIndex);
+        let root = temp_root("collection-mode");
+        run(&root, json!({"action":"configure","collection":entry}), false).unwrap();
+        let loaded = Catalog::load(&root).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.entries[0].retrieval_mode, Some(RetrievalMode::TreeIndex));
+        let list = execute(&root, None, false).unwrap();
+        assert!(list["collections"].as_array().unwrap().iter().any(|item|
+            item["id"] == "guides" && item["retrieval_mode"] == "tree_index"));
+        assert_eq!(RagEngineKind::parse("tree_index"), Some(RagEngineKind::TreeIndex));
+        assert_eq!(RagEngineKind::TreeIndex.as_str(), "tree_index");
+    }
+
     fn configure(root: &Path, key: &Value, name: &str, enabled: bool) {
         run(
             root,
@@ -574,7 +1042,7 @@ mod tests {
     fn put(root: &Path, key: &Value, digest: &str, vector: [f32; 2]) {
         run(
             root,
-            json!({"action":"upsert","key":key,"scope":"model","digest":digest,
+            json!({"action":"upsert","key":key,"scope":"model","model":"org/demo","digest":digest,
             "vector":vector,"include_personal":true}),
             true,
         )
@@ -713,6 +1181,22 @@ mod tests {
     }
 
     #[test]
+    fn persists_producer_metadata_and_rejects_mixed_models() {
+        let root = temp_root("vector-meta");
+        let key = json!({"domain":"docs"});
+        let mut req =
+            json!({"action":"upsert","key":key,"scope":"opaque","digest":"one","vector":[1,0]});
+        assert_eq!(run(&root, req.clone(), false), Err("model_required"));
+        req["model"] = json!("org/a");
+        run(&root, req.clone(), false).unwrap();
+        let stats = rag_sqlite::vector_stats(&root.join("docs.vectors.sqlite3")).unwrap();
+        assert_eq!(stats.model.as_deref(), Some("org/a"));
+        assert_eq!(stats.dimensions, Some(2));
+        req["model"] = json!("org/b");
+        assert_eq!(run(&root, req, false), Err("model_mismatch"));
+    }
+
+    #[test]
     fn failed_updates_leave_index_and_policy_intact() {
         let root = temp_root("collection-reject");
         let key = json!({"domain":"docs","project_id":"demo"});
@@ -734,6 +1218,142 @@ mod tests {
     }
 
     #[test]
+    fn scoped_symbols_and_explicit_global_merge() {
+        let fw = temp_root("repo-shards");
+        let root = fw.join("index/vectors");
+        for (project, vector) in [("orbis", [0., 1.]), ("pmi", [1., 0.])] {
+            put(
+                &root,
+                &json!({"domain":"symbols","project_id":project}),
+                project,
+                vector,
+            );
+            let hits = run(&root, query(Some(project), &["symbols"]), false).unwrap();
+            assert_eq!(hits["hits"][0]["digest"], project);
+        }
+        let mut req = query(None, &["symbols"]);
+        assert_eq!(run(&root, req.clone(), false).unwrap()["hits"], json!([]));
+        req["all_projects"] = json!(true);
+        req["top_k"] = json!(2);
+        let hits = run(&root, req.clone(), false).unwrap();
+        assert_eq!(hits["hits"][0]["digest"], "pmi");
+        assert_eq!(hits["hits"][1]["digest"], "orbis");
+        req["project_id"] = json!("orbis");
+        assert_eq!(run(&root, req, false), Err(INVALID));
+        let live = crate::live_routes::scan_vector_collections(&fw);
+        assert_eq!(live.len(), 2);
+        for (row, name) in live.iter().zip(["symbols-orbis", "symbols-pmi"]) {
+            assert_eq!(row["name"], name);
+            assert_eq!(row["domain"], "symbols");
+            assert_eq!(row["quantization"], "i8");
+            assert_eq!(row["vectors"], 1);
+            assert_eq!(row["model"], "org/demo");
+            assert_eq!(row["dimensions"], 2);
+            assert!(row["on_disk_bytes"].as_u64().unwrap() > 0);
+        }
+    }
+
+    #[test]
+    fn split_and_replace_by_digest_across_partitions() {
+        assert_eq!(AUTO_SHARD_VECTOR_CAP, 50_000);
+        let fw = temp_root("split-shards");
+        let root = fw.join("index/vectors");
+        let key: Key =
+            serde_json::from_value(json!({"domain":"symbols","project_id":"orbis"})).unwrap();
+        for digest in ["a", "b", "c", "d", "e"] {
+            upsert(&root, &key, "model", digest, Some("org/demo"), &[0., 1.], 2).unwrap();
+        }
+        upsert(&root, &key, "model", "c", None, &[1., 0.], 2).unwrap();
+        let hits = run(&root, query(Some("orbis"), &["symbols"]), false).unwrap();
+        assert_eq!(hits["hits"][0]["digest"], "c");
+        let listing = execute(&root, None, false).unwrap();
+        let live = crate::live_routes::scan_vector_collections(&fw);
+        assert_eq!(live.len(), 3);
+        for (part, count) in [2, 2, 1].into_iter().enumerate() {
+            let name = format!("symbols-orbis-p{part}");
+            let row = listing["collections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["shard"] == name)
+                .unwrap();
+            assert_eq!(row["vectors"], count);
+            assert_eq!(row["quantization"], "i8");
+            assert_eq!(live[part]["name"], name);
+            assert_eq!(live[part]["vectors"], count);
+        }
+    }
+
+    #[test]
+    fn managed_float_shard_keeps_its_format_and_merges_batches() {
+        let root = temp_root("managed-float");
+        let path = root.join("symbols.vectors.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE collection_info(dimensions INTEGER, model TEXT);
+            INSERT INTO collection_info VALUES(2,'org/demo');
+            CREATE TABLE vectors(scope TEXT,digest TEXT,vec BLOB,PRIMARY KEY(scope,digest));",
+        )
+        .unwrap();
+        let bytes: Vec<_> = [0f32, 1.].into_iter().flat_map(f32::to_ne_bytes).collect();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?)
+            INSERT INTO vectors SELECT 'model', CAST(x AS TEXT), ? FROM n",
+            params![SEARCH_BATCH as i64, bytes],
+        )
+        .unwrap();
+        put(&root, &json!({"domain":"symbols"}), "winner", [1., 0.]);
+        let hit = run(&root, query(None, &["symbols"]), false).unwrap();
+        assert_eq!(hit["hits"][0]["digest"], "winner");
+        let stored: Vec<u8> = conn
+            .query_row("SELECT vec FROM vectors WHERE digest='winner'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            stored,
+            [1f32, 0.]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn compact_blobs_round_trip_with_float_ranking() {
+        let root = temp_root("compact-roundtrip");
+        let key = json!({"domain":"lessons"});
+        let query_vec: Vec<f32> = (0..384).map(|i| (i as f32).sin()).collect();
+        let mut expected = Vec::new();
+        for (digest, offset) in [("a", 1.0), ("b", 0.1), ("c", 2.5)] {
+            let values: Vec<f32> = (0..384).map(|i| (i as f32 + offset).sin()).collect();
+            expected.push((
+                digest,
+                fw_core::rag_compact::cosine_f32(&query_vec, &values).unwrap(),
+            ));
+            run(&root,json!({"action":"upsert","key":key,"model":"demo","scope":"model","digest":digest,"vector":values}),false).unwrap();
+        }
+        let path = root.join("lessons.vectors.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        let bytes: i64 = conn
+            .query_row("SELECT sum(length(vec)) FROM vectors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bytes * 4, 3 * 384 * 4);
+        let mut req = query(None, &["lessons"]);
+        req["vector"] = json!(query_vec);
+        req["top_k"] = json!(3);
+        let hits = run(&root, req.clone(), false).unwrap();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+        assert_eq!(hits["hits"].as_array().unwrap().len(), 3);
+        for (hit, (digest, score)) in hits["hits"].as_array().unwrap().iter().zip(expected) {
+            assert_eq!(hit["digest"], digest);
+            assert!((hit["score"].as_f64().unwrap() - f64::from(score)).abs() < 0.005);
+        }
+        conn.execute("UPDATE vectors SET scale=-1", []).unwrap();
+        assert_eq!(run(&root, req, false), Err("invalid_index"));
+    }
+
+    #[test]
     fn legacy_files_are_scope_filtered_read_only_and_never_project_fallbacks() {
         let root = temp_root("collection-legacy");
         for domain in ["symbols", "lessons"] {
@@ -751,6 +1371,10 @@ mod tests {
             drop(conn);
             let before = fs::read(&path).unwrap();
             assert_eq!(
+                rag_sqlite::vector_stats(&path).unwrap().quantization,
+                Some("f32")
+            );
+            assert_eq!(
                 run(&root, query(None, &[domain]), false).unwrap()["hits"][0]["digest"],
                 "model"
             );
@@ -761,5 +1385,239 @@ mod tests {
             assert!(run(&root,json!({"action":"upsert","key":{"domain":domain},"scope":"model","digest":"new","vector":[1,0]}),false).is_err());
             assert_eq!(fs::read(path).unwrap(), before);
         }
+    }
+
+    /// Exhaustive single-pass ranking over every row, in `(key, digest)` order so the index's
+    /// lower-row-first tie rule equals the production tie-break.
+    fn reference_top_k(
+        rows: &mut [(Key, String, Vec<f32>)],
+        query: &[f32],
+        top_k: usize,
+    ) -> Vec<(String, f32)> {
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut index = QuantizedIndex::new(query.len()).unwrap();
+        for (_, _, vector) in rows.iter() {
+            index.push(vector).unwrap();
+        }
+        let query = QuantizedVector::quantize(query).unwrap();
+        index
+            .search(&query, top_k)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (rows[hit.row].1.clone(), hit.score))
+            .collect()
+    }
+
+    fn shard_hits(
+        root: &Path,
+        project: Option<&str>,
+        cross_project: bool,
+        query: &[f32],
+        top_k: usize,
+    ) -> Vec<(String, f32)> {
+        search_sharded(root, project, cross_project, "model", query, top_k)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.digest, hit.score))
+            .collect()
+    }
+
+    fn test_key(project: Option<&str>, domain: &str) -> Key {
+        serde_json::from_value(json!({"project_id":project,"domain":domain})).unwrap()
+    }
+
+    const TIE_FIXTURE_ROWS_PER_KEY: usize = 12;
+    // Small enough that every key spreads over several physical partitions.
+    const TIE_FIXTURE_PARTITION_CAP: usize = 3;
+    // Large enough that fixture shards never split into extra partitions.
+    const UNSPLIT_PARTITION_CAP: usize = 50;
+
+    #[test]
+    fn multi_shard_top_k_matches_exhaustive_ranking_with_cross_shard_ties() {
+        let root = temp_root("shard-top-k");
+        let tie_vectors: [[f32; 2]; 5] = [[1., 0.], [2., 0.], [1., 1.], [0., 1.], [-1., 0.]];
+        let mut rows: Vec<(Key, String, Vec<f32>)> = Vec::new();
+        let populated = [
+            test_key(None, "symbols"),
+            test_key(Some("orbis"), "symbols"),
+            test_key(Some("orbis"), "docs"),
+            test_key(Some("alpha"), "symbols"),
+        ];
+        for key in &populated {
+            for n in 0..TIE_FIXTURE_ROWS_PER_KEY {
+                let digest = format!("d{n:02}");
+                let vector = tie_vectors[n % tie_vectors.len()];
+                upsert(
+                    &root,
+                    key,
+                    "model",
+                    &digest,
+                    Some("org/demo"),
+                    &vector,
+                    TIE_FIXTURE_PARTITION_CAP,
+                )
+                .unwrap();
+                rows.push((key.clone(), digest, vector.to_vec()));
+            }
+        }
+        // Equal scores in different shards: the lower key wins even with the larger digest.
+        for (key, digest) in [
+            (test_key(None, "symbols"), "zz-global"),
+            (test_key(Some("orbis"), "symbols"), "aa-orbis"),
+        ] {
+            upsert(
+                &root,
+                &key,
+                "model",
+                digest,
+                Some("org/demo"),
+                &[1., 0.],
+                UNSPLIT_PARTITION_CAP,
+            )
+            .unwrap();
+            rows.push((key, digest.to_owned(), vec![1., 0.]));
+        }
+        // A shard holding rows for another scope only, and shards with no file at all
+        // (orbis threads, lessons), contribute nothing.
+        upsert(
+            &root,
+            &test_key(Some("orbis"), "threads"),
+            "other-scope",
+            "stranger",
+            Some("org/demo"),
+            &[1., 0.],
+            UNSPLIT_PARTITION_CAP,
+        )
+        .unwrap();
+        let query = [1., 0.];
+        for top_k in [
+            1,
+            2,
+            TIE_FIXTURE_ROWS_PER_KEY,
+            MAX_QUERY_TOP_K,
+            MAX_QUERY_TOP_K.min(rows.len()),
+        ] {
+            let all = reference_top_k(&mut rows.clone(), &query, top_k);
+            assert_eq!(shard_hits(&root, None, true, &query, top_k), all);
+            let mut orbis: Vec<_> = rows
+                .iter()
+                .filter(|r| r.0.project_id.as_deref() == Some("orbis"))
+                .cloned()
+                .collect();
+            let want = reference_top_k(&mut orbis, &query, top_k);
+            assert_eq!(shard_hits(&root, Some("orbis"), false, &query, top_k), want);
+        }
+        let ranked = shard_hits(&root, None, true, &query, MAX_QUERY_TOP_K);
+        let position = |digest: &str| ranked.iter().position(|hit| hit.0 == digest).unwrap();
+        assert_eq!(
+            ranked[position("zz-global")].1,
+            ranked[position("aa-orbis")].1
+        );
+        assert!(position("zz-global") < position("aa-orbis"));
+        // Fewer matches than top_k returns them all and never pads.
+        let narrow = shard_hits(&root, Some("orbis"), false, &[-1., 0.], MAX_QUERY_TOP_K);
+        assert!(narrow.len() < MAX_QUERY_TOP_K);
+        assert_eq!(narrow.len(), 2 * TIE_FIXTURE_ROWS_PER_KEY + 1);
+        // An all-empty selection still reports no shards instead of an empty list.
+        assert_eq!(
+            search_sharded(&root, Some("missing"), false, "model", &query, 3).err(),
+            Some(ShardSearchError::NoShards)
+        );
+    }
+
+    const LATENCY_DIMENSIONS: usize = 384;
+    const LATENCY_SHARDS: usize = 4;
+    // Two full batches plus a partial third batch per shard.
+    const LATENCY_ROWS_PER_SHARD: usize = 2 * SEARCH_BATCH + 421;
+    const LATENCY_RUNS: usize = 15;
+    const LATENCY_CODE_SPAN: u64 = 255;
+    const LATENCY_CODE_OFFSET: i64 = 127;
+    const LATENCY_STEP_SCALE: f32 = 0.01;
+
+    #[test]
+    fn multi_shard_latency_fixture_matches_exhaustive_ranking() {
+        let root = temp_root("shard-latency");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_code = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Stays inside -127..=127: -128 is not a valid persisted code.
+            ((state % LATENCY_CODE_SPAN) as i64 - LATENCY_CODE_OFFSET) as i8
+        };
+        // (key, digest, codes, step) for every stored row, seed rows included.
+        let mut stored: Vec<(Key, String, Vec<i8>, f32)> = Vec::new();
+        let seed = QuantizedVector::quantize(&[1.; LATENCY_DIMENSIONS]).unwrap();
+        for domain in ["symbols", "docs", "threads", "lessons"]
+            .into_iter()
+            .take(LATENCY_SHARDS)
+        {
+            let key = test_key(Some("orbis"), domain);
+            // The production upsert creates the shard schema and its first row.
+            upsert(
+                &root,
+                &key,
+                "model",
+                "seed",
+                Some("org/demo"),
+                &[1.; LATENCY_DIMENSIONS],
+                UNSPLIT_PARTITION_CAP,
+            )
+            .unwrap();
+            stored.push((
+                key.clone(),
+                "seed".into(),
+                seed.codes().to_vec(),
+                seed.scale(),
+            ));
+            let mut conn = Connection::open(key.path(&root).unwrap()).unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare("INSERT INTO vectors(scope,digest,vec,scale) VALUES('model',?,?,?)")
+                    .unwrap();
+                for n in 0..LATENCY_ROWS_PER_SHARD {
+                    let codes: Vec<i8> = (0..LATENCY_DIMENSIONS).map(|_| next_code()).collect();
+                    let digest = format!("r{n:06}");
+                    let bytes: Vec<u8> = codes.iter().map(|&c| c as u8).collect();
+                    insert
+                        .execute(params![digest, bytes, LATENCY_STEP_SCALE])
+                        .unwrap();
+                    stored.push((key.clone(), digest, codes, LATENCY_STEP_SCALE));
+                }
+            }
+            tx.commit().unwrap();
+        }
+        // The exhaustive reference ranks in the production (key, digest) order.
+        stored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut exhaustive = QuantizedIndex::new(LATENCY_DIMENSIONS).unwrap();
+        for (_, _, codes, step) in &stored {
+            let bytes: Vec<u8> = codes.iter().map(|&c| c as u8).collect();
+            exhaustive.push_encoded(&bytes, *step).unwrap();
+        }
+        let query: Vec<f32> = (0..LATENCY_DIMENSIONS)
+            .map(|i| ((i * 7 % 13) as f32) - 6.)
+            .collect();
+        let want: Vec<(String, f32)> = exhaustive
+            .search(&QuantizedVector::quantize(&query).unwrap(), MAX_QUERY_TOP_K)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (stored[hit.row].1.clone(), hit.score))
+            .collect();
+        let mut timings = Vec::with_capacity(LATENCY_RUNS);
+        for _ in 0..LATENCY_RUNS {
+            let started = Instant::now();
+            let got = shard_hits(&root, Some("orbis"), false, &query, MAX_QUERY_TOP_K);
+            timings.push(started.elapsed());
+            assert_eq!(got, want);
+        }
+        timings.sort();
+        eprintln!(
+            "search_sharded latency, {LATENCY_SHARDS} shards x {} rows x {LATENCY_DIMENSIONS} dims, top_k {MAX_QUERY_TOP_K}: min {:?}, median {:?}, max {:?}",
+            LATENCY_ROWS_PER_SHARD + 1,
+            timings[0],
+            timings[LATENCY_RUNS / 2],
+            timings[LATENCY_RUNS - 1],
+        );
     }
 }

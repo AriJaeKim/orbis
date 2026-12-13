@@ -29,6 +29,7 @@ function setup(...ids: string[]) {
   const win = {
     innerWidth: 390,
     addEventListener: frame.contentWindow!.addEventListener.bind(frame.contentWindow),
+    removeEventListener: frame.contentWindow!.removeEventListener.bind(frame.contentWindow),
     location: { href: "https://example.test/", reload: vi.fn() },
     setInterval: vi.fn(),
     setTimeout, clearTimeout,
@@ -37,7 +38,9 @@ function setup(...ids: string[]) {
   for (const id of ids) doc.body.append(page.getElementById(id)!.cloneNode(true));
   const byId = (id: string) => doc.getElementById(id)!;
   const run = (script: string, fetch = vi.fn()) =>
-    new Function("document", "window", "$", "fetch", script)(doc, win, byId, fetch);
+    new Function("document", "window", "$", "fetch", "fwVisibleInterval", "fwStopInterval", script)(
+      doc, win, byId, fetch, win.setInterval, vi.fn(),
+    );
   run(section("(function installPullToRefresh()", "  let projects = loadProjects()"));
   return { doc, win, byId, run };
 }
@@ -92,6 +95,8 @@ it("keeps horizontal switch gestures out of the Chats drawer", () => {
     "return () => sidebar.classList.contains('is-open');",
   ].join("\n"));
   swipe(byId("settingsAutoDelegateToggle"), 160, 0);
+  expect(drawerIsOpen()).toBe(false);
+  swipe(doc.body, 0, -160);
   expect(drawerIsOpen()).toBe(false);
   swipe(doc.body, 160, 0);
   expect(drawerIsOpen()).toBe(true);
