@@ -286,7 +286,11 @@ async function panel(split, enabled = true, total = 100, patchResponse) {
     enabled, active_profile_id: profile.id, profiles: [profile, { ...profile, id: "subscription_quota", name: "Subscription · Quota-Weighted", input_pct: 5, cache_read_pct: 50, output_pct: 30 }]
   }};
   const fetch = async (url, opts) => {
-    if (url === "/v1/token-economics") return { ok: true, json: async () => ({ available: true, total_cost_usd: total, cost_by_type: split, by_range: patchResponse && { all: { cost_by_type: split }, "7d": { cost_by_type: split } } }) };
+    if (url === "/v1/token-economics") {
+      const scope = { total_cost_usd: total, cost_by_type: split };
+      const by_range = patchResponse && { all: scope, "7d": scope };
+      return { ok: true, json: async () => ({ available: true, ...scope, by_range }) };
+    }
     assert.equal(url, "/api/toggles");
     assert.equal(opts.method, "PATCH");
     const patch = JSON.parse(opts.body);
