@@ -48,10 +48,13 @@ def known_use(node, parents, pending, value, shadowed):
             return False
         return parent.attr in READS | MUTATORS
     if isinstance(parent, ast.Subscript) and parent.value is node:
-        if isinstance(parent.ctx, ast.Store):
+        if isinstance(parent.ctx, (ast.Store, ast.Del)):
             return True  # checked by follow()
         if isinstance(parent.ctx, ast.Load):
             return literal_subscript(parent, parents) or isinstance(value(parent.slice), (str, bytes))
+    if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.BitOr):
+        pending.append(parent)
+        return True
     if isinstance(parent, ast.Compare) and parent.comparators[-1] is node:
         return isinstance(parent.ops[-1], (ast.In, ast.NotIn))
     if isinstance(parent, ast.Dict) and any(k is None and v is node for k, v in zip(parent.keys, parent.values)):
@@ -113,6 +116,10 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
         return scope, node.id
 
     def record(dest, expr):
+        if isinstance(expr, ast.IfExp):
+            record(dest, expr.body)
+            record(dest, expr.orelse)
+            return
         definitions[dest].append(expr)
         if reference(expr):
             source = slot(expr)

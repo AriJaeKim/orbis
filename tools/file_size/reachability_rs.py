@@ -106,11 +106,11 @@ def test_modules(blobs, roots):
 
 ENV_CALL = re.compile(
     RUST_TEXT.pattern + r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))"
-    r"|(?P<macro>#\s*!?\s*\[|(?:macro_rules!\s*\w+|!)\s*[(\[{])|(?P<boundary>[;()[\]={},])"
+    r"|->\s*!|(?P<macro>#\s*!?\s*\[|(?:macro_rules!\s*\w+|!)\s*[(\[{])|(?P<boundary>[;()[\]={},])"
     r"|(?:(?:\.|(?P<ufcs>(?:\bCommand\s*)?::))\s*(?:r#)?(?P<method>envs?)\b"
     r"|\b(?P<setter>set_var)\b)", re.S
 )
-SET_VAR_IMPORT = re.compile(r"\s+(?:::)?(?:\w+\s*::\s*)+set_var\s*;")
+SET_VAR_END = re.compile(r"\s*[,};]")
 PATH_OR_MACRO = re.compile(r"\s*(?:::(?!\s*<)|!)")
 ADJACENT_WORDS = re.compile(r"\b(?!as\b)\w+\s+(?!as\b)\w+")
 GENERIC = re.compile(r"\s*(?:::\s*)?<")
@@ -232,7 +232,8 @@ def environment_digest(text):
             continue
         if not (call["method"] or call["setter"]):
             continue
-        if call["setter"] and in_use and SET_VAR_IMPORT.match(text, import_start):
+        if (call["setter"] and in_use and "::" in text[import_start:call.start()]
+                and SET_VAR_END.match(text, call.end())):
             continue
         # Renamed imports and function pointers can escape without a visible key.
         if (opening := call_open(text, call.end())) is not None:
@@ -277,7 +278,10 @@ def scan(g, name, source):
                 if candidate in g.code:
                     g.promote(candidate)
     build = name in g.builds or name == "build.rs"
-    for match in re.finditer(r'\bCommand::new\s*\(([^)]*)\)([^;]*)(?:;|$)', text):
+    commands = {"Command"}
+    commands.update(re.findall(r"\buse\s+(?:::)?(?:\w+\s*::\s*)+Command\s+as\s+(\w+)\s*;", text))
+    constructor = r"\b(?:" + "|".join(sorted(commands)) + r")\s*::\s*new\s*"
+    for match in re.finditer(constructor + r'\(([^)]*)\)([^;]*)(?:;|$)', text):
         program, chain = match.groups()
         assignment = re.search(r"let\s+(?:mut\s+)?(\w+)\s*=\s*(?:\w+::)*$", text[:match.start()])
         if assignment:

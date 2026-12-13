@@ -11,6 +11,15 @@ from .py_scope import FUNCTIONS, PROCESS, SCOPES, body_of, mutations, parameters
 
 OS_MODULES = {"os", "posix", "nt"}
 SHELL = {"subprocess.getoutput", "subprocess.getstatusoutput", "os.popen"} | {m + ".system" for m in OS_MODULES}
+SUBPROCESS_VALUES = {"subprocess." + name for name in (
+    "PIPE", "STDOUT", "DEVNULL", "CalledProcessError", "TimeoutExpired", "SubprocessError",
+    "CompletedProcess", "STARTF_USESHOWWINDOW", "CREATE_NO_WINDOW", "CREATE_NEW_PROCESS_GROUP",
+    "DETACHED_PROCESS", "STARTUPINFO", "ABOVE_NORMAL_PRIORITY_CLASS", "BELOW_NORMAL_PRIORITY_CLASS",
+    "HIGH_PRIORITY_CLASS", "IDLE_PRIORITY_CLASS", "NORMAL_PRIORITY_CLASS", "REALTIME_PRIORITY_CLASS",
+    "CREATE_NEW_CONSOLE", "CREATE_BREAKAWAY_FROM_JOB", "CREATE_DEFAULT_ERROR_MODE", "SW_HIDE",
+    "STD_INPUT_HANDLE", "STD_OUTPUT_HANDLE", "STD_ERROR_HANDLE",
+)}
+EXECUTION = {"exec", "builtins.exec", "compile", "builtins.compile"}
 LAUNCHERS = OS_MODULES | {"subprocess", "pty", "asyncio", "asyncio.subprocess"}
 SENSITIVE_MODULES = LAUNCHERS | {"runpy", "importlib", "importlib.util", "importlib.machinery", "builtins"}
 UNSUPPORTED = (
@@ -162,7 +171,8 @@ def scan(g, name, source, cwd="."):
                     g.dynamic(f"{target} reference")
                 elif target.startswith(UNSUPPORTED) or target == "pty.spawn":
                     g.dynamic(target)
-                elif node not in called and (target.startswith("subprocess.") or target in SHELL):
+                elif (node not in called and target not in SUBPROCESS_VALUES
+                      and (target.startswith("subprocess.") or target in SHELL)):
                     g.dynamic("subprocess reference")
         owner = owners.get(node)
         ambiguous[owner].update(rebindings(node))
@@ -301,7 +311,17 @@ def scan(g, name, source, cwd="."):
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
         if target.startswith("subprocess.") and None in kwargs:
             g.dynamic("subprocess keywords")
-        if target in SHELL:
+        if target in EXECUTION:
+            source = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "source"), None)
+            if isinstance(source, ast.Call) and isinstance(source.func, ast.Attribute):
+                reader = source.func.value
+                constructors = {"read": {"open", "builtins.open"}, "read_text": {"Path", "pathlib.Path"}}
+                if (isinstance(reader, ast.Call) and reader.args
+                        and resolve(reader.func) & constructors.get(source.func.attr, set())):
+                    filename = value(reader.args[0], scope)
+                    if isinstance(filename, str):
+                        g.resolve([path(root, filename) for root in roots], python_roots=inherited)
+        elif target in SHELL:
             shell_command(args[0] if args else kwargs.get("cmd"), cwd)
         elif target in PROCESS:
             override = next((kw.value for kw in call.keywords if kw.arg == "executable"), None)
@@ -360,7 +380,8 @@ def scan(g, name, source, cwd="."):
 
     for call in calls:
         targets = {t for t in resolve(call.func)
-                   if t.startswith("subprocess.") or t in SHELL or t.split(".")[-1] in LOAD}
+                   if (t.startswith("subprocess.") and t not in SUBPROCESS_VALUES)
+                   or t in SHELL or t in EXECUTION or t.split(".")[-1] in LOAD}
         if not targets:
             continue
         owner = owners.get(call)

@@ -30,10 +30,11 @@ BATCH_SET = re.compile(r'(?i)\bset\s+"?(\w+)=([^"]*)"?$')
 BATCH_KEY = re.compile(r'(?i)\bset(?:\s+|(?=/))(?:/([pa])\s*)?"?([^"=]+)=')
 REDIRECTION = re.compile(r"(?:\d*|\*|\{\w+\})(?:&>>?|>>?|<>|<{1,3})[&|]?")
 BATCH_SCOPE = re.compile(r"(?i)(?<!\S)@?(?:call\s+@?)?(setlocal|endlocal)(?=[\s,;=<>./+\[:\\]|$)")
-BATCH_JUMP = re.compile(r"(?i)(?<!\S)@?(?:(?:call\s+)?goto(?=[:\s,;=]|$)|call\s*:)")
-BATCH_FILE_GUARD = re.compile(r'(?i)if\s+not\s+exist\s+"([^"]+)"\s+goto\s+:?\w+')
+BATCH_CALL = re.compile(r"(?i)(?<!\S)@?call(?=[:\s,;=]|$)")
+SHELL_SET = re.compile(r"^(\w+)=")
+SHELL_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 BATCH_CONDITION = re.compile(r"(?i)(?:(?:if|for)(?=[/\s])|(?:do|else)(?=\s))")
-PS_ASSIGNMENT = re.compile(r"^\$\w+\s*=\s*")
+PS_ASSIGNMENT = re.compile(r"^\$(\w+)\s*=\s*")
 EVAL = re.compile(rf"(?:eval|invoke-expression|iex)(?=$|{REDIRECTION.pattern})", re.I)
 WINDOWS_ENV = re.compile(
     r"""(?:\bsetx(?:\.exe)?\s+(?:/m\s+)?["']?([^\s"']+)["']?\s+|\$\{?env:(\w+)\}?\s*\+?="""
@@ -331,7 +332,6 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
     if batch or powershell:
         text = text.replace("\\", "/")
     conditional = False
-    checked_file = None
     for piece in pieces(text, powershell, batch=batch):
         if piece == "\n":
             # cmd expands every %name% on a logical line before executing any SET.
@@ -344,17 +344,12 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
-        previous_file, checked_file = checked_file, None
         expanded = re.sub(r"%(\w+)%", lambda m: line_variables.get(m[1].lower(), m[0]), piece)
         windows = PS_WINDOWS_ENV if powershell else WINDOWS_ENV
         if any(key is not None and (not key.isidentifier() or key.upper() in ENV_PRELOAD)
                for match in windows.finditer(expanded) for key in match.groups()):
             g.dynamic("environment preload")
             continue
-        if batch and not (guarded or stack) and (guard := BATCH_FILE_GUARD.fullmatch(piece)):
-            # On fallthrough only, the very next -File can reuse this exact path.
-            if resolved := BATCH_FILE_GUARD.fullmatch(expanded):
-                checked_file = guard[1], resolved[1]
         piece = expanded
         if batch:
             if not piece.strip():
@@ -364,9 +359,9 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             while redirect := REDIRECTION.match(command_text):
                 command_text = re.sub(r'^\s*(?:"[^"]*"|\S+)\s*', "", command_text[redirect.end():])
             conditional_command = BATCH_CONDITION.match(command_text)
-            jump = BATCH_JUMP.search(command_text) if conditional_command else BATCH_JUMP.match(command_text)
-            if command_text.startswith(":") or jump:
-                # A jump can skip assignments or return with different local scopes.
+            call = BATCH_CALL.search(command_text) if conditional_command else BATCH_CALL.match(command_text)
+            if command_text.startswith(":") or call:
+                # Labels join control paths and calls can change the caller's bindings.
                 variables.clear()
                 local_scopes.clear()
                 line_variables.clear()
@@ -400,12 +395,21 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             stack.append((cwd, directories.copy()))
             continue
         if piece == ")":
-            cwd, directories = stack.pop()
+            if stack:
+                cwd, directories = stack.pop()
+            else:
+                cwd = None
             continue
         if powershell:
-            if any(match["eval"] for match in PS_EVAL.finditer(piece.replace("\\", ""))):
+            unescaped = re.sub(r'\\(?!")', "", piece)
+            if any(match["eval"] for match in PS_EVAL.finditer(unescaped)):
                 g.dynamic("shell eval")
-            piece = PS_ASSIGNMENT.sub("", piece)
+            if binding := PS_ASSIGNMENT.match(piece):
+                key = binding[1].lower()
+                variables.pop(key, None)
+                piece = piece[binding.end():]
+                if not (guarded or stack) and PS_LITERAL.fullmatch(piece) and "$" not in piece:
+                    variables[key] = piece[1:-1]
             if PS_LITERAL.fullmatch(piece):
                 continue
         try:
@@ -414,6 +418,11 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             if re.search(r"\b(?:python3?|node|npm|pwsh|bash)\b", piece):
                 g.dynamic("shell quoting")
             continue
+        if not (batch or powershell) and (binding := SHELL_SET.match(piece)):
+            key = binding[1]
+            variables.pop(key, None)
+            if not (guarded or stack) and len(args) == 1 and "$" not in args[0]:
+                variables[key] = args[0].partition("=")[2]
         args, wrapped = unwrap(g, args)
         while args and (redirect := REDIRECTION.match(args[0])):
             # The destination can be attached to the operator or in the next word.
@@ -422,6 +431,11 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             wrapped |= nested
         if not args:
             continue
+        if not batch and (not powershell or piece.startswith("&")):
+            for index, arg in enumerate(args):
+                if ref := SHELL_VAR.fullmatch(arg):
+                    key = ref[1] or ref[2]
+                    args[index] = variables.get(key.lower() if powershell else key, arg)
         prog = args[0].lower()
         # shlex removes the quotes in Bash $'eval' and $"eval" but keeps the dollar.
         quoted = not (powershell or batch) and prog.startswith("$") and re.search(r"""\$(['"])eval\1""", piece)
@@ -448,7 +462,7 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
                 cwd = path(cwd, target)
             continue
         if prog == "popd":
-            cwd = directories.pop()
+            cwd = directories.pop() if directories else None
             continue
         stdin = None
         if "<<" in args:
@@ -459,8 +473,6 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
                 args.append("-")
         argv = []
         for arg in args:
-            if previous_file and arg == previous_file[0] and argv and (argv[-1] or "").lower() == "-file":
-                arg = previous_file[1]
             arg = arg.replace("__ROOT__", ".").replace("__CALLER__", folder)
             if "$" in arg or "%" in arg:
                 argv.append(None)

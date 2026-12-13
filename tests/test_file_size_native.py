@@ -4,6 +4,49 @@ from file_size_support import graph
 
 
 class InterpreterCommands(unittest.TestCase):
+    def test_interpreter_information(self):
+        for args in ("node -v", "node --version", "python3 -V", "python3 -VV", "python3 --version",
+                     "python --help", "node -h"):
+            with self.subTest(args=args):
+                graph({"build.sh": args})
+        with self.assertRaisesRegex(ValueError, "interpreter stdin"):
+            graph({"build.sh": "python -v"})
+
+    def test_powershell_option_case(self):
+        for args in ("-executionpolicy bypass -file tests/run.ps1",
+                     '-EP bypass -windowstyle Hidden -Command "pwsh -File tests/run.ps1"'):
+            result = graph({"build.sh": "powershell " + args, "tests/run.ps1": ""})
+            self.assertIn("tests/run.ps1", result.seen)
+
+    def test_shell_boundaries_and_quotes(self):
+        graph({"build.sh": "cleanup() {\npopd\n}\npushd .",
+               "build.ps1": 'Write-Output "Do not run \u0060"iex\u0060" directly"'})
+        graph({"build.sh": "case $x in\nfoo\n)\necho ok;;\nesac"})
+
+    def test_literal_shell_launchers(self):
+        for name, source in (
+            ("build.sh", 'PYTHON=python3; SCRIPT=tests/helper.py; "$PYTHON" "$SCRIPT"'),
+            ("build.ps1", '$python = "python3"; $scriptPath = "tests/helper.py"; & $Python $scriptPath'),
+        ):
+            with self.subTest(name=name):
+                self.assertIn("tests/helper.py", graph({name: source, "tests/helper.py": ""}).seen)
+
+    def test_aliased_rust_command(self):
+        source = 'use std::process::Command as Cmd; Cmd::new("python").arg("tests/helper.py");'
+        self.assertIn("tests/helper.py", graph({"build.rs": source, "tests/helper.py": ""}).seen)
+
+    def test_python_literal_execution(self):
+        for reader in ('open("tests/helper.py").read()', 'Path("tests/helper.py").read_text()'):
+            for source in (f"exec({reader})", f'compile({reader}, "<code>", "exec")'):
+                with self.subTest(source=source):
+                    self.assertIn("tests/helper.py", graph({"app.py": source, "tests/helper.py": ""}).seen)
+
+    def test_subprocess_values(self):
+        graph({"app.py": "import subprocess as sp\nf = sp.PIPE\ntry:\n    sp.run(['echo'], stdout=sp.PIPE, stderr=sp.STDOUT)"
+                         "\nexcept (sp.CalledProcessError, sp.TimeoutExpired):\n    pass"})
+        with self.assertRaisesRegex(ValueError, "subprocess reference"):
+            graph({"app.py": "launch = subprocess.Popen"})
+
     def test_inline_arguments_across_launchers(self):
         for program, flags, target in (
             ("node", ["-pe", "require('./tests/a')"], "tests/a.js"),
@@ -229,7 +272,10 @@ const copy = {...env}; copy.NODE_PATH = path;
         graph({"build.ps1": "if ($line -match 'pattern' -and $line -contains $key) { echo ok }"})
         for args in ("-Bc 'pass'", "-IBm tests.app", "-Bmtests.app", "-uBc'pass'"):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "dynamic executable"):
-                graph({"build.sh": f'PYTHON=python; "$PYTHON" {args}'})
+                graph({"build.sh": f'PYTHON=$unknown; "$PYTHON" {args}'})
+            source = f'PYTHON=python; "$PYTHON" {args}'
+            result = graph({"build.sh": source, "tests/app.py": ""})
+            self.assertEqual("tests/app.py" in result.seen, args in ("-IBm tests.app", "-Bmtests.app"))
 
     def test_workflow_environment_scopes_and_persistence(self):
         name = ".github/workflows/release.yml"
@@ -470,7 +516,7 @@ subprocess.run(["python", script])
                      'asyncio.create_subprocess_exec(exe, path)', 'asyncio.create_subprocess_shell(cmd)',
                      'pty.spawn(args)', 'from subprocess import *', 'f = sp.run',
                      'functools.partial(subprocess.run)', 'getattr(sp, name)', 'other = sp',
-                     'from subprocess import run as launch\nf = launch', 'f = sp.PIPE',
+                     'from subprocess import run as launch\nf = launch', 'f = sp.unknown',
                      'sp.run(["echo"], **opts)', 'sp.getoutput("echo ready", **opts)'):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, "dynamic"):
                 graph({"app.py": "import subprocess as sp\n" + code})

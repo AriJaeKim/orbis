@@ -41,22 +41,43 @@ $message = 'iex' # Invoke-Expression
 
     def test_batch_jumps_invalidate_current_and_saved_bindings(self):
         for name in ("build.cmd", "build.bat"):
-            for jump in (":target", "@goto target", "goto:target", "call goto target",
-                         "if defined X goto target", "call :target"):
+            for jump in (":target", "call goto target", "call :target", "call other.cmd",
+                         "if defined X call other.cmd"):
                 block = f"set key=SAFE\nsetlocal\nset key=MODE\n{jump}\n"
                 self.reject(name, block + "set %key%=x", block + "endlocal\nset %key%=x")
             self.reject(name, "set key=NODE_PATH\ngoto target\nset key=MODE\n:target\nset %key%=x",
                         "set key=NODE_PATH\nsetlocal\nset key=MODE\ncall endlocal\nset %key%=x")
 
-    def test_batch_guard_only_preserves_the_next_checked_file(self):
+    def test_batch_guard_preserves_fallthrough_until_label(self):
         guard = 'set "dir=%~dp0"\nif not exist "%dir%tests/run.ps1" goto :missing\n'
         run = 'powershell -File "%dir%tests/run.ps1"'
-        files = {"tests/run.ps1": "", "tests/other.ps1": ""}
-        self.assertIn("tests/run.ps1", graph({**files, "build.cmd": guard + run}).seen)
-        for command in (run.replace("run", "other"), ":missing\n" + run, "echo ok\n" + run):
-            with self.subTest(command=command), self.assertRaisesRegex(ValueError, "dynamic script"):
-                graph({**files, "build.cmd": guard + command})
-        self.reject("build.cmd", 'set key=MODE\nif not exist "%key%" goto :missing\nset %key%=x')
+        files = {"tests/run.ps1": ""}
+        for extra in ("", "echo Installing Orbis...\n"):
+            self.assertIn("tests/run.ps1", graph({**files, "install.cmd": guard + extra + run}).seen)
+        with self.assertRaisesRegex(ValueError, "dynamic script"):
+            graph({**files, "install.cmd": guard + ":missing\n" + run})
+        source = 'set "ROOT=%~dp0"\nif errorlevel 1 goto :fail\nnode "%ROOT%scripts/build.js"'
+        graph({"build.cmd": source, "scripts/build.js": ""})
+
+    def test_rust_grouped_setter_imports(self):
+        for group in ("set_var, var", "self, set_var"):
+            source = f'use std::env::{{{group}}}; set_var("MODE", "1");'
+            graph({"build.rs": source})
+            graph({"build.rs": "fn f() -> ! { " + source + " loop {} }"})
+            self.reject("build.rs", f"apply!({source})", source.replace("MODE", "NODE_PATH"))
+        self.reject("build.rs", "use std::env::{set_var as s, var};")
+
+    def test_inherited_union_and_delete(self):
+        source = 'subprocess.run(["echo"], env=os.environ | {"FOO": "1"})'
+        graph({"app.py": source + '\ndel os.environ["PYTHONPATH"]'})
+        self.reject("app.py", source.replace("FOO", "PYTHONPATH"))
+        self.reject("app.py", 'env = os.environ | {}\nenv.get(key)', reason="GITHUB_ENV write")
+
+    def test_conditional_child_alias_mutations(self):
+        for choice in ("child if child is not None else {}", "{} if flag else child"):
+            source = f'child = {{}}\ncfg = {choice}\ncfg["NODE_PATH"] = x\nsubprocess.run(["echo"], env=child)'
+            self.reject("app.py", source)
+            graph({"app.py": source.replace("NODE_PATH", "MODE")})
 
     def test_batch_scope_spelling_and_control_flow(self):
         for name in ("build.bat", "build.cmd"):

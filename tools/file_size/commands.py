@@ -5,7 +5,9 @@ from posixpath import basename, dirname, splitext
 from .globs import path
 
 INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?|py|node|bash|sh|zsh|dash|pwsh|powershell")
-VALUE_OPTIONS = {"-X", "-W", "-ExecutionPolicy", "-WindowStyle"}
+VALUE_OPTIONS = {"-X", "-W"}
+PS_VALUE_OPTIONS = {"-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat", "-outputformat",
+                    "-configurationname", "-workingdirectory", "-wd", "-version"}
 NODE_PRELOAD = {"-r", "--require", "--import", "--loader", "--experimental-loader"}
 ENV_PRELOAD = {"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "NODE_PATH", "BASH_ENV"}
 GITHUB_ENV = re.compile(r"\bGITHUB_ENV\b", re.I)
@@ -161,6 +163,11 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
     program = program_name(argv[0])
     interpreter = INTERPRETER.fullmatch(program)
     roots = {cwd or ".", dirname(name), "."}
+    if len(argv) == 2 and interpreter:
+        if program == "node" and argv[1] in {"-v", "--version", "-h", "--help"}:
+            return
+        if program.startswith("py") and argv[1] in {"-V", "-VV", "--version", "-h", "--help"}:
+            return
     if interpreter and not cwd and strict:
         g.dynamic("cwd")
     for index, arg in enumerate(argv):
@@ -223,7 +230,8 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
             index = node_preload(g, name, argv, index, cwd, strict=strict)
             continue
         if arg.startswith("-"):
-            index += 2 if arg in VALUE_OPTIONS else 1
+            takes_value = arg.lower() in PS_VALUE_OPTIONS if program in POWERSHELL else arg in VALUE_OPTIONS
+            index += 2 if takes_value else 1
             continue
         candidates = [path(root, arg) for root in roots]
         if any(p in g.blobs for p in candidates):
