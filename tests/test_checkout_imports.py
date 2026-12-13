@@ -19,6 +19,21 @@ def load_script(folder, name):
 
 
 class CheckoutImports(unittest.TestCase):
+    def test_package_identity(self):
+        with patch.object(sys, "path", [str(TOOLS.parent), *sys.path]):
+            from tools import release, release_license, release_profiles
+
+            self.assertIs(release.Stop, release_profiles.Stop)
+            self.assertIs(release_license.Stop, release.Stop)
+            self.assertIs(release.RELEASE_PROFILES, release_profiles.RELEASE_PROFILES)
+
+    def test_package_reload(self):
+        with patch.object(sys, "path", [str(TOOLS.parent), *sys.path]):
+            for name in ("release", "gate_receipt", "rust_live_doctor"):
+                with self.subTest(tool=name):
+                    module = importlib.import_module(f"tools.{name}")
+                    self.assertIs(importlib.reload(module), module)
+
     def test_siblings_follow_the_loaded_checkout(self):
         entries = {
             "release": ("get_profile", "verify_archive_set", "read_seed", "build_parser"),

@@ -30,15 +30,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Resolve split modules under a private package, including for -I and file imports.
-from importlib.util import spec_from_file_location as _file_spec
-from types import ModuleType as _ModuleType
-_folder = Path(__file__).resolve().parent
-__package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
-__spec__ = _file_spec(f"{__package__}.{Path(__file__).stem}", __file__)
-_package = _ModuleType(__package__)
-_package.__path__ = [str(_folder)]
-sys.modules.setdefault(__package__, _package)
+# Standalone scripts and bare file imports need a checkout-local package.
+if not (__package__ and getattr(__spec__, "parent", None)):
+    from importlib.util import spec_from_file_location as _file_spec
+    from types import ModuleType as _ModuleType
+    _folder = Path(__file__).resolve().parent
+    __package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
+    __spec__ = _file_spec(f"{__package__}.{Path(__file__).stem}", __file__)
+    _package = _ModuleType(__package__)
+    _package.__path__ = [str(_folder)]
+    sys.modules.setdefault(__package__, _package)
 
 from .doctor_common import (SCHEMA_VERSION, REQUIRED_BINARIES, MCP_SERVER_NAMES,
     ALLOWED_LOOPBACK_HOSTS, DEFAULT_DAEMON_URL, MAX_DAEMON_TIMEOUT_S, MAX_PROBE_BODY_BYTES,

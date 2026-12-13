@@ -24,14 +24,15 @@ DEFAULT_OUT = os.path.join(PKG, 'releases')
 RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
                 'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md')
 
-# Resolve split modules under a private package, including for -I and file imports.
-from types import ModuleType as _ModuleType
-_folder = _Path(__file__).resolve().parent
-__package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
-__spec__ = importlib.util.spec_from_file_location(f"{__package__}.{_Path(__file__).stem}", __file__)
-_package = _ModuleType(__package__)
-_package.__path__ = [str(_folder)]
-sys.modules.setdefault(__package__, _package)
+# Standalone scripts and bare file imports need a checkout-local package.
+if not (__package__ and getattr(__spec__, "parent", None)):
+    from types import ModuleType as _ModuleType
+    _folder = _Path(__file__).resolve().parent
+    __package__ = "_orbis_tools_" + os.fsencode(_folder).hex()
+    __spec__ = importlib.util.spec_from_file_location(f"{__package__}.{_Path(__file__).stem}", __file__)
+    _package = _ModuleType(__package__)
+    _package.__path__ = [str(_folder)]
+    sys.modules.setdefault(__package__, _package)
 
 from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
     DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
