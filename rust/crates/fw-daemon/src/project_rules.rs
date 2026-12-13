@@ -87,6 +87,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn project_rules_redact_embedded_credentials() {
+        for text in [
+            "Use Authorization: Bearer exampleCredential123",
+            "Use Basic exampleCredential123",
+            "Use bearer exampleCredential123",
+            "Use Authorization: exampleCredential123",
+        ] {
+            let output = section(&json!({"rules":[{"enabled":true,"text":text}]}));
+            assert!(output.contains(fw_core::secrets::REDACTED));
+            assert!(!output.contains("exampleCredential123"));
+        }
+    }
+
+    #[test]
     fn project_rules_strict_and_bounded() {
         let mut rules = vec![
             json!({"enabled":false,"text":"disabled"}),

@@ -220,7 +220,7 @@ impl DelegateRequest {
                 ("POST", DELEGATES_PATH.to_owned(), Value::Object(body).to_string())
             }
             Self::Status { task_id } => ("GET", format!("{DELEGATES_PATH}/{task_id}"), String::new()),
-            Self::Rules { project_id } => ("GET", format!("/v1/projects/{project_id}"), String::new()),
+            Self::Rules { project_id } => ("GET", format!("/v1/projects/{project_id}/rules"), String::new()),
             Self::List { limit } => ("GET", format!("{DELEGATES_PATH}?limit={limit}"), String::new()),
             Self::Cancel { task_id } => (
                 "POST",
@@ -1260,7 +1260,7 @@ mod tests {
         let (dir, server) = mock_daemon("rules", "HTTP/1.1 200 OK",
             json!({"active_rules":"enabled","project":{"docs":["private"]}}));
         let out = call(RULES, json!({"project_id":"demo"}), &dir.0);
-        assert_eq!(server.join().unwrap().request_line, "GET /v1/projects/demo HTTP/1.1");
+        assert_eq!(server.join().unwrap().request_line, "GET /v1/projects/demo/rules HTTP/1.1");
         assert_eq!(out.payload["result"], "enabled");
     }
 

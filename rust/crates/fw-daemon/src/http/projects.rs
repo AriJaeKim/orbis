@@ -108,7 +108,7 @@ pub(super) fn respond(
         },
         Err(_) => return error(500, "unsafe_project_store"),
     };
-    let index = if let Resource::Project(id) = res {
+    let index = if let Resource::Project(id) | Resource::ProjectRules(id) = res {
         let Some(i) = rows.iter().position(|v| v["id"] == id) else {
             return error(404, "project_not_found");
         };
@@ -118,6 +118,9 @@ pub(super) fn respond(
     };
     if matches!(head.method, "GET" | "HEAD") {
         return match index {
+            Some(i) if matches!(res, Resource::ProjectRules(_)) => {
+                json_response(200, &json!({"active_rules":crate::project_rules::section(&rows[i])}))
+            }
             Some(i) => json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i])})),
             None => json_response(
                 200,
