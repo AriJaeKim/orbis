@@ -26,27 +26,76 @@ fn slot_refill_runs_through_local_placement() {
         status: &dispatch_status(15., 20., 10.),
         providers: &json!({}),
     };
-    let tick = || {
-        server.refill_at(&dir, &svc, &snap, at(NOW), || {
-            crate::auto_router::AutoDelegateResources {
+    let tick = |repo: bool| {
+        server.refill_at(
+            &dir,
+            &svc,
+            &snap,
+            at(NOW),
+            || repo.then_some(skill.as_path()),
+            || crate::auto_router::AutoDelegateResources {
                 ram_pct: Some(25.),
                 disk_free_gb: Some(1000.),
                 open_prs_in_repo: Some(0),
-            }
-        })
+            },
+        )
     };
-    tick();
+    tick(true);
     assert_eq!(svc.active_delegate_count(), Some(0));
     std::fs::write(
         skill.join("config.json"),
         r#"{"slot_refill":{"enabled":true,"auto_dispatch":true,"parent_thread_id":"thr_auto"}}"#,
     )
     .unwrap();
-    tick();
+    tick(false);
+    assert_eq!(
+        slot_refill_producer::projection(Some(&dir))["blocked_reason"],
+        "repo_unresolved"
+    );
+    let config = std::fs::read_to_string(skill.join("config.json")).unwrap();
+    for (field, value) in [
+        ("max_heavy_local", 0),
+        ("target_slots_per_pool", 0),
+        ("max_ram_pct", 10),
+    ] {
+        let mut cfg: serde_json::Value = serde_json::from_str(&config).unwrap();
+        cfg["slot_refill"][field] = json!(value);
+        std::fs::write(skill.join("config.json"), cfg.to_string()).unwrap();
+        tick(true);
+        assert_eq!(
+            slot_refill_producer::projection(Some(&dir))["blocked_reason"],
+            "refill_policy"
+        );
+    }
+    std::fs::write(skill.join("config.json"), config).unwrap();
+    let status = dir.join("slot_refill_status.json");
+    for bad in ["{", "{}", r#"{"retry_at":"bad"}"#] {
+        std::fs::write(&status, bad).unwrap();
+        tick(true);
+        assert_eq!(
+            slot_refill_producer::projection(Some(&dir))["blocked_reason"],
+            "receipt_corrupt"
+        );
+        assert_eq!(std::fs::read_to_string(&status).unwrap(), bad);
+    }
+    std::fs::remove_file(&status).unwrap();
+    let lock = svc.refill_tick.lock().unwrap();
+    tick(true);
+    assert_eq!(svc.active_delegate_count(), Some(0));
+    drop(lock);
+    tick(true);
     let receipt = slot_refill_producer::projection(Some(&dir));
     assert_eq!(receipt["last_decision"], "dispatched", "{receipt}");
-    tick();
+    tick(true);
     assert_eq!(svc.active_delegate_count(), Some(1));
+    assert_eq!(
+        slot_refill_producer::projection(Some(&dir))["available_slots"],
+        0
+    );
+    assert_eq!(
+        wt.provisioned.lock().unwrap()[0].3.as_deref(),
+        skill.to_str()
+    );
     assert_eq!(wt.provisioned.lock().unwrap().len(), 1);
     stub.finish_success(receipt["task_id"].as_str().unwrap(), "Done")
         .unwrap();

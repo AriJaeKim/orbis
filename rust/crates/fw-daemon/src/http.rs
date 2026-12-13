@@ -3961,6 +3961,7 @@ fn legacy_thread_id_query(query: Option<&str>) -> Result<String, &'static str> {
 
 #[derive(Default)]
 struct BalanceContext<'a> {
+    refill: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
     authenticated: bool,
@@ -4231,7 +4232,7 @@ fn place_delegate(
         "antigravity" | "gemini" => "agy".to_owned(),
         _ => provider,
     };
-    match svc.create_delegate_isolated(
+    match svc.place_isolated(
         StartDelegateRequest {
             id: input.id,
             parent_thread_id: input.parent_thread_id,
@@ -4246,6 +4247,7 @@ fn place_delegate(
         effort,
         batch,
         now,
+        balance.refill,
     ) {
         Ok((delegate, command_plan, provisioned)) => {
             if let Some(balancer) = balance.balancer {
@@ -7868,6 +7870,7 @@ impl LoopbackServer {
                     Some(svc) => place_delegate(
                         head.body, svc, snap, self.toggles.as_ref(), self.auto_policy.as_ref(),
                         BalanceContext {
+                            refill: false,
                             balancer: self.workload_balancer.as_ref(),
                             live: self.live_services.as_ref(),
                             telemetry: self.resource_telemetry.as_ref(),
@@ -10799,6 +10802,7 @@ mod tests {
                 parse(&raw).unwrap().body, &svc,
                 &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
+                    refill: false,
                     authenticated: true, balancer: Some(&balancer), live: peer.then_some(&live),
                     telemetry: None,
                 }, at(NOW),

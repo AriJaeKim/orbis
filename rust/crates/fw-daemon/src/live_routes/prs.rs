@@ -1,11 +1,10 @@
 //! Open and merged PR snapshot caching and bounded `gh` CLI runner.
 use super::gate_queue::short_head;
-use super::helpers::{MIB_BYTES, has_parent_dir};
 #[cfg(windows)]
 use super::helpers::CREATE_NO_WINDOW;
+use super::helpers::{MIB_BYTES, has_parent_dir};
 use crate::storage::{
-    read as storage_read, regular_exists_no_follow, verify_dir_no_reparse,
-    verify_parent_no_reparse,
+    read as storage_read, regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse,
 };
 use chrono::{DateTime, Utc};
 use fw_core::{
@@ -35,7 +34,11 @@ const GH_PR_TIMEOUT: Duration = Duration::from_secs(8);
 pub struct OpenPrItem {
     pub number: u64,
     pub title: String,
-    #[serde(rename = "headRefName", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "headRefName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub head_ref_name: Option<String>,
     #[serde(rename = "headRefOid", default)]
     pub head_ref_oid: String,
@@ -79,9 +82,17 @@ pub struct MergedPrItem {
     pub title: String,
     #[serde(rename = "mergedAt", default, skip_serializing_if = "Option::is_none")]
     pub merged_at: Option<String>,
-    #[serde(rename = "headRefName", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "headRefName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub head_ref_name: Option<String>,
-    #[serde(rename = "headRefOid", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "headRefOid",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub head_ref_oid: Option<String>,
     #[serde(default)]
     pub head_short: Option<String>,
@@ -265,10 +276,7 @@ impl LocalPrSnapshotBackend {
 
     /// Construct a backend with an explicit command runner and cache TTL (useful for tests).
     #[must_use]
-    pub fn with_runner_and_ttl(
-        runner: Option<Arc<dyn PrCommandRunner>>,
-        ttl: Duration,
-    ) -> Self {
+    pub fn with_runner_and_ttl(runner: Option<Arc<dyn PrCommandRunner>>, ttl: Duration) -> Self {
         Self {
             runner,
             ttl,
@@ -287,7 +295,10 @@ fn sanitize_pr_url(raw: Option<&str>, number: u64) -> String {
 }
 
 fn parse_open_pr_item(obj: &Map<String, Value>) -> Option<OpenPrItem> {
-    let number = obj.get("number").and_then(Value::as_u64).filter(|n| *n > 0)?;
+    let number = obj
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)?;
     let title = obj
         .get("title")
         .and_then(Value::as_str)
@@ -350,15 +361,21 @@ fn parse_open_pr_item(obj: &Map<String, Value>) -> Option<OpenPrItem> {
 
 fn parse_open_prs_items_array(arr: &[Value]) -> Option<Vec<OpenPrItem>> {
     let mut out = Vec::with_capacity(arr.len().min(64));
-    for entry in arr.iter().take(64) {
+    for entry in arr {
         let obj = entry.as_object()?;
-        out.push(parse_open_pr_item(obj)?);
+        let item = parse_open_pr_item(obj)?;
+        if out.len() < 64 {
+            out.push(item);
+        }
     }
     Some(out)
 }
 
 fn parse_merged_pr_item(obj: &Map<String, Value>) -> Option<MergedPrItem> {
-    let number = obj.get("number").and_then(Value::as_u64).filter(|n| *n > 0)?;
+    let number = obj
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)?;
     let title = obj
         .get("title")
         .and_then(Value::as_str)
@@ -430,9 +447,9 @@ fn parse_open_prs_value(val: &Value, now: DateTime<Utc>) -> Option<OpenPrsSnapsh
     match val {
         Value::Array(arr) => {
             let items = parse_open_prs_items_array(arr)?;
-            let count = items.len();
+            let count = arr.len();
             Some(OpenPrsSnapshot {
-                ok: true,
+                ok: count < crate::auto_policy::MAX_OPEN_PRS_PER_REPO as usize,
                 items,
                 count: Some(count),
                 fetched_at: Some(now.to_rfc3339()),
@@ -447,7 +464,13 @@ fn parse_open_prs_value(val: &Value, now: DateTime<Utc>) -> Option<OpenPrsSnapsh
             }
             let arr = map.get("items").and_then(Value::as_array)?;
             let items = parse_open_prs_items_array(arr)?;
-            let count = items.len();
+            if map.get("truncated").and_then(Value::as_bool) == Some(true) {
+                return Some(OpenPrsSnapshot::unavailable());
+            }
+            let count = match map.get("count") {
+                Some(n) => usize::try_from(n.as_u64()?).ok()?.max(arr.len()),
+                None => arr.len(),
+            };
             let fetched_at = map
                 .get("fetched_at")
                 .and_then(Value::as_str)
@@ -456,7 +479,7 @@ fn parse_open_prs_value(val: &Value, now: DateTime<Utc>) -> Option<OpenPrsSnapsh
                 .map(redact_string)
                 .or_else(|| Some(now.to_rfc3339()));
             Some(OpenPrsSnapshot {
-                ok: true,
+                ok: count < crate::auto_policy::MAX_OPEN_PRS_PER_REPO as usize,
                 items,
                 count: Some(count),
                 fetched_at,
@@ -566,10 +589,12 @@ pub(super) fn read_pr_snapshots_from_cache_files(
                 merged
             } else {
                 match inspect_daemon_cache_file(daemon_dir, "merged_prs_cache.json") {
-                    CachePresence::Present(merged_path) => storage_read(&merged_path, MAX_PR_CACHE_BYTES)
-                        .ok()
-                        .and_then(|b| parse_merged_prs_json_bytes(&b))
-                        .unwrap_or_else(MergedPrsSnapshot::unavailable),
+                    CachePresence::Present(merged_path) => {
+                        storage_read(&merged_path, MAX_PR_CACHE_BYTES)
+                            .ok()
+                            .and_then(|b| parse_merged_prs_json_bytes(&b))
+                            .unwrap_or_else(MergedPrsSnapshot::unavailable)
+                    }
                     CachePresence::Missing | CachePresence::Invalid => {
                         MergedPrsSnapshot::unavailable()
                     }
@@ -600,9 +625,7 @@ impl PrSnapshotBackend for LocalPrSnapshotBackend {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fresh = guard
-            .cached_at
-            .is_some_and(|ts| ts.elapsed() < self.ttl);
+        let fresh = guard.cached_at.is_some_and(|ts| ts.elapsed() < self.ttl);
         if (!fresh || force_refresh)
             && !guard.in_flight
             && let Some(runner) = self.runner.as_ref().map(Arc::clone)
@@ -643,4 +666,19 @@ impl PrSnapshotBackend for LocalPrSnapshotBackend {
             .clone()
             .unwrap_or_else(PrSnapshots::unavailable)
     }
+}
+
+#[test]
+fn prs_count_exceeds_display_limit_and_capped_results_fail_closed() {
+    let rows = |n| Value::Array(vec![serde_json::json!({"number":1,"title":"test"}); n]);
+    let parse = |v: Value| parse_open_prs_value(&v, Utc::now()).unwrap();
+    let open = parse(rows(80));
+    assert_eq!((open.count, open.items.len()), (Some(80), 64));
+    assert!(open.ok);
+    assert_eq!(
+        parse(serde_json::json!({"items":rows(64),"count":99})).count,
+        Some(99)
+    );
+    assert!(!parse(rows(crate::auto_policy::MAX_OPEN_PRS_PER_REPO as usize)).ok);
+    assert!(!parse(serde_json::json!({"items":[],"truncated":true})).ok);
 }

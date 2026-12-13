@@ -11,7 +11,9 @@ use crate::{
     storage::{atomic, read},
 };
 use chrono::{DateTime, Utc};
-use fw_core::slot_refill::{ProviderGateDecision, RefillCandidate, SlotSnapshot};
+use fw_core::slot_refill::{
+    ProviderGateDecision, RefillCandidate, SlotRefillPolicy, SlotSnapshot, plan_refills,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -34,10 +36,28 @@ pub(crate) fn projection(dir: Option<&Path>) -> Value {
         "blocked_reason":"observation_unavailable", "task_id":null,
         "last_dispatch_at":null, "retry_at":null, "open_prs":null, "disk_free_gb":null
     });
-    if let Some(Value::Object(fields)) = dir
-        .and_then(|d| read(&d.join(STATUS), STATUS_LIMIT).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
+    if let Some(dir) = dir {
+        let corrupt = || {
+            let mut held = result.clone();
+            held["blocked_reason"] = json!("receipt_corrupt");
+            held["available_slots"] = json!(0);
+            held
+        };
+        let bytes = match read(&dir.join(STATUS), STATUS_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return result,
+            Err(_) => return corrupt(),
+        };
+        let Ok(Value::Object(fields)) = serde_json::from_slice(&bytes) else {
+            return corrupt();
+        };
+        match fields.get("retry_at") {
+            Some(Value::Null)
+                if fields.get("last_decision").and_then(Value::as_str) == Some("held")
+                    && fields.get("last_dispatch_at").is_none_or(Value::is_null) => {}
+            Some(n) if n.as_i64().is_some_and(|v| v >= 0) => {}
+            _ => return corrupt(),
+        }
         for (key, value) in fields {
             if result.get(&key).is_some() && !value.is_object() && !value.is_array() {
                 result[key] = value;
@@ -163,49 +183,61 @@ impl LoopbackServer {
         &self,
         dir: &Path,
         svc: &SessionService,
-        root: Option<&Path>,
+        worktrees: Option<&crate::worktrees::WorktreeService>,
         snap: &Snapshot<'_>,
     ) {
         let now = Utc::now();
-        self.refill_at(dir, svc, snap, now, || {
-            let ram = crate::host::sample_memory()
-                .map(|m| m.used_percent)
-                .filter(|p| (0.0..=100.0).contains(p));
-            let disk = root
-                .and_then(crate::host::sample_disk)
-                .map(|d| d.free_bytes as f64 / BYTES_PER_GIB);
-            let prs = self
-                .live_services
-                .as_ref()
-                .and_then(|l| l.pr_snapshot.as_ref())
-                .and_then(|backend| {
-                    let open = backend.pr_snapshot(None, now, false).open_prs;
-                    let age = (now
-                        - DateTime::parse_from_rfc3339(open.fetched_at.as_deref()?)
-                            .ok()?
-                            .with_timezone(&Utc))
-                    .to_std()
-                    .ok()?;
-                    if !open.ok || age > crate::live_routes::PR_CACHE_TTL {
-                        return None;
-                    }
-                    u32::try_from(open.count?).ok()
-                });
-            AutoDelegateResources {
-                ram_pct: ram,
-                disk_free_gb: disk,
-                open_prs_in_repo: prs,
-            }
-        })
+        self.refill_at(
+            dir,
+            svc,
+            snap,
+            now,
+            || worktrees.and_then(|w| w.orbis_repo()),
+            || {
+                let ram = crate::host::sample_memory()
+                    .map(|m| m.used_percent)
+                    .filter(|p| (0.0..=100.0).contains(p));
+                let disk = worktrees
+                    .map(|w| w.worktree_root())
+                    .and_then(crate::host::sample_disk)
+                    .map(|d| d.free_bytes as f64 / BYTES_PER_GIB);
+                let prs = self
+                    .live_services
+                    .as_ref()
+                    .and_then(|l| l.pr_snapshot.as_ref())
+                    .and_then(|backend| {
+                        let open = backend.pr_snapshot(None, now, false).open_prs;
+                        let age = (now
+                            - DateTime::parse_from_rfc3339(open.fetched_at.as_deref()?)
+                                .ok()?
+                                .with_timezone(&Utc))
+                        .to_std()
+                        .ok()?;
+                        if !open.ok || age > crate::live_routes::PR_CACHE_TTL {
+                            return None;
+                        }
+                        u32::try_from(open.count?).ok()
+                    });
+                AutoDelegateResources {
+                    ram_pct: ram,
+                    disk_free_gb: disk,
+                    open_prs_in_repo: prs,
+                }
+            },
+        )
     }
-    pub(super) fn refill_at(
+    pub(super) fn refill_at<'a>(
         &self,
         dir: &Path,
         svc: &SessionService,
         snap: &Snapshot<'_>,
         now: DateTime<Utc>,
+        resolve_repo: impl FnOnce() -> Option<&'a Path>,
         observe: impl FnOnce() -> AutoDelegateResources,
     ) {
+        let Ok(_tick) = svc.refill_tick.try_lock() else {
+            return;
+        };
         let Some(skill) = dir.parent() else { return };
         let config = publisher::load_config(skill);
         let enabled = publisher::enabled_in_config(&config);
@@ -213,6 +245,10 @@ impl LoopbackServer {
         let auto = enabled && settings["auto_dispatch"] == true;
 
         let previous = projection(Some(dir));
+        if previous["blocked_reason"] == "receipt_corrupt" {
+            let _ = publisher::clear(dir);
+            return;
+        }
         if !enabled && previous["blocked_reason"] == "disabled" {
             let _ = publisher::clear(dir);
             return;
@@ -237,9 +273,7 @@ impl LoopbackServer {
                 .auto_policy
                 .as_ref()
                 .and_then(|store| store.load().ok());
-            status["available_slots"] = json!(policy.as_ref().map(|p| {
-                (p.resource_guards.max_concurrent_local_requests as usize).saturating_sub(active)
-            }));
+            status["available_slots"] = json!(0);
             let resources = observe();
             let ram = resources.ram_pct;
             let disk = resources.disk_free_gb;
@@ -295,13 +329,40 @@ impl LoopbackServer {
                     ProviderGateDecision::Hold
                 },
             );
+            let check = check.and_then(|()| {
+                let policy: SlotRefillPolicy = serde_json::from_value(settings.clone())
+                    .map_err(|_| "invalid_refill_policy")?;
+                if plan_refills(&policy, &admission.slots, &items[..1])
+                    .assignments
+                    .is_empty()
+                {
+                    return Err("refill_policy".into());
+                }
+                Ok(())
+            });
+            if check.is_err() {
+                admission
+                    .slots
+                    .provider_gates
+                    .insert(PROVIDER.into(), ProviderGateDecision::Hold);
+            } else {
+                // All queued work shares a single exclusive repository key.
+                status["available_slots"] = json!(1);
+            }
             publish(dir, &admission.slots, &items, now.timestamp())
                 .map_err(|_| "publish_failed")?;
             let item = items.first().ok_or("empty_queue")?;
             let parent = settings["parent_thread_id"]
                 .as_str()
                 .unwrap_or("main-console");
-            slot_refill_dispatcher(dir, &mut status, now.timestamp(), item, check, || {
+            if !auto {
+                return Err("dispatch_disabled".into());
+            }
+            check?;
+            let repo = resolve_repo()
+                .and_then(Path::to_str)
+                .ok_or("repo_unresolved")?;
+            slot_refill_dispatcher(dir, &mut status, now.timestamp(), item, Ok(()), || {
                 if svc.active_delegate_count() != Some(active)
                     || self
                         .auto_policy
@@ -312,14 +373,17 @@ impl LoopbackServer {
                 {
                     return false;
                 }
-                let body = json!({"id":item.task_id,"parent_thread_id":parent,"provider":"auto","prompt":prompt,"isolation":"worktree"});
+                let body = json!({"id":item.task_id,"parent_thread_id":parent,"provider":"auto","prompt":prompt,"isolation":"worktree","repo_path":repo});
                 let result = place_delegate(
                     body.to_string().as_bytes(),
                     svc,
                     snap,
                     self.toggles.as_ref(),
                     self.auto_policy.as_ref(),
-                    BalanceContext::default(),
+                    BalanceContext {
+                        refill: true,
+                        ..Default::default()
+                    },
                     now,
                 );
                 matches!(result,Ok(DelegatePlacement::Local(r)) if (200..300).contains(&r.status))

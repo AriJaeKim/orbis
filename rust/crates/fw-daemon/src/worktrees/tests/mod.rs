@@ -603,3 +603,13 @@ fn subdirectory_of_a_repository_is_rejected_at_startup() {
     // The repository root itself is accepted.
     assert!(WorktreeService::new(&fix.worktree_root, &fix.repo).is_ok());
 }
+
+#[test]
+fn slot_refill_requires_an_allowlisted_orbis_origin() {
+    let fix = TempGitFixture::new("refill-origin");
+    let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
+    run_test_git(&fix.repo, &["remote", "add", "origin", "https://github.com/other/orbis"]);
+    assert!(service.orbis_repo().is_none());
+    run_test_git(&fix.repo, &["remote", "set-url", "origin", "https://github.com/AriJaeKim/orbis.git"]);
+    assert_eq!(service.orbis_repo(), Some(service.project_paths()[0].as_path()));
+}

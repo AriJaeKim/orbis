@@ -1535,6 +1535,8 @@ pub(crate) fn validate_delegate_fields(
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
+    placement: Mutex<()>,
+    pub(crate) refill_tick: Mutex<()>,
     store: Arc<Mutex<ThreadStore>>,
     pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
     pub(crate) delegate_logs_enabled: bool,
@@ -1566,6 +1568,8 @@ impl SessionService {
     /// Create a [`SessionService`] with an optional [`AgentRunner`].
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
         Self {
+            placement: Mutex::new(()),
+            refill_tick: Mutex::new(()),
             store: Arc::new(Mutex::new(store)),
             loopback_executor: None,
             delegate_logs_enabled: false,
@@ -1903,6 +1907,7 @@ impl SessionService {
         })
             .ok_or(ServiceError::Unavailable(unavailable))?;
         let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
+        let _placement = self.placement.lock().map_err(|_| ServiceError::Unavailable("placement_unavailable"))?;
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
         if input.model == "auto" {
             input.model = default_model;
@@ -1988,11 +1993,23 @@ impl SessionService {
     /// run finishes so the parent can review the child's changes.
     pub(crate) fn create_delegate_isolated(
         &self,
+        input: StartDelegateRequest,
+        isolation: Option<WorktreeIsolation>,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        batch: Option<DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
+        self.place_isolated(input, isolation, effort, batch, now, false)
+    }
+
+    pub(crate) fn place_isolated(
+        &self,
         mut input: StartDelegateRequest,
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
+        exclusive: bool,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
             return Err(ServiceError::RunnerUnconfigured);
@@ -2028,6 +2045,11 @@ impl SessionService {
 
         // Reserve runner capacity BEFORE persisting the delegate record so a 503
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
+        let _placement = self.placement.lock().map_err(|_| ServiceError::Unavailable("placement_unavailable"))?;
+        // Refill owns the entire local repo lane until the runner records the start.
+        if exclusive && runner.active_delegate_count() != Some(0) {
+            return Err(ServiceError::Unavailable("refill_conflict"));
+        }
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
 
         let mut provisioned = None;
@@ -3521,6 +3543,28 @@ pub(crate) mod tests {
             self.released.lock().unwrap().push(worktree_id.into());
             Ok(())
         }
+    }
+
+    #[test]
+    fn slot_refill_concurrent_placements_share_one_reservation() {
+        let root = temp_root("refill-reservation");
+        let stub = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+        parent_thread(&svc, "p-iso");
+        let barrier = std::sync::Barrier::new(2);
+        let start = |id| {
+            barrier.wait();
+            svc.place_isolated(delegate_request(id, "p-iso"), None, None, None, Utc::now(), true)
+                .map(|_| id)
+        };
+        let results = std::thread::scope(|scope| {
+            let other = scope.spawn(|| start("d-first"));
+            [start("d-second"), other.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|r| matches!(r, Err(ServiceError::Unavailable("refill_conflict")))).count(), 1);
+        let id = results.into_iter().find_map(Result::ok).unwrap();
+        stub.finish_success(id, "Done").unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

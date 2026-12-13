@@ -553,7 +553,7 @@ where
             }
             if !options.shared_state {
                 if let (Some(server), Some(svc)) = (&http, &sessions) {
-                    server.tick_slot_refill(dir, svc, worktrees.as_ref().map(|w| w.worktree_root()), &Snapshot {
+                    server.tick_slot_refill(dir, svc, worktrees.as_deref(), &Snapshot {
                         status: &status,
                         providers: &options.providers,
                     });
