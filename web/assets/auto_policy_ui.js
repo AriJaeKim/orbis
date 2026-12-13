@@ -1,4 +1,4 @@
-window.renderAutoPolicyForm = function (container, policy, limits, el, apiJson, toast) {
+window.renderAutoPolicyForm = function (container, policy, limits, el, apiJson, toast, defaultProviders) {
     container.textContent = "";
     const options = policy.review_options;
     const families = new Set(options.model_families);
@@ -22,12 +22,14 @@ window.renderAutoPolicyForm = function (container, policy, limits, el, apiJson, 
         ? "Select " + limits.min_families + " to " + limits.max_families + " families."
         : custom.value.trim() ? "Add or clear the custom family before saving." : "");
     }
+    const presetBoxes = new Map();
     for (const name of limits.presets) {
       const box = el("input", { type: "checkbox", onchange: () => {
         if (box.checked) families.add(name);
         else families.delete(name);
         refresh();
       }});
+      presetBoxes.set(name, box);
       box.checked = families.has(name);
       familyGroup.append(el("label", {}, [box, " " + name]));
     }
@@ -39,6 +41,8 @@ window.renderAutoPolicyForm = function (container, policy, limits, el, apiJson, 
         return;
       }
       families.add(name);
+      const preset = presetBoxes.get(name);
+      if (preset) preset.checked = true;
       custom.value = "";
       refresh();
       custom.focus();
@@ -160,7 +164,7 @@ window.renderAutoPolicyForm = function (container, policy, limits, el, apiJson, 
         const provInput = el("input", {
           class: "settings-input mono",
           value: cat.allowed_providers.join(", "),
-          placeholder: DEFAULT_PROVIDERS.join(", "),
+          placeholder: defaultProviders.join(", "),
           style: "flex:1;font-size:11px;"
         });
         provInput.addEventListener("change", () => {

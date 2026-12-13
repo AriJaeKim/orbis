@@ -30,11 +30,9 @@ impl Default for ReviewOptions {
 
 impl ReviewOptions {
     pub(super) fn normalize(&mut self) {
-        let mut seen = BTreeSet::new();
-        self.model_families.retain_mut(|name| {
+        for name in &mut self.model_families {
             *name = name.trim().to_ascii_lowercase();
-            seen.insert(name.clone())
-        });
+        }
     }
 
     pub(super) fn validate(&self) -> Result<(), AutoPolicyError> {

@@ -85166,7 +85166,7 @@ dialog[open] {
     if (!body) return;
     try {
       const data = await apiJson("/v1/auto-policy");
-      window.renderAutoPolicyForm(body, data.policy, data.review_limits, el, apiJson, toast);
+      window.renderAutoPolicyForm(body, data.policy, data.review_limits, el, apiJson, toast, DEFAULT_PROVIDERS);
     } catch (err) {
       body.textContent = "";
       body.appendChild(el("div", { class: "setting-desc", style: "color:#f87171;" }, ["Auto policy unavailable: " + err.message]));

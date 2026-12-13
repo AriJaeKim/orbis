@@ -581,6 +581,28 @@ fn http_policy_and_classify_auth_methods_and_fail_closed_corrupt_store() {
         82.5
     );
 
+    for duplicate in ["google", " Google "] {
+        policy_obj["review_options"]["model_families"] = json!(["google", duplicate]);
+        let body = serde_json::to_vec(&policy_obj).unwrap();
+        let response = route_with_auto_policy(
+            &req_bytes("PUT", "/v1/auto-policy", &json_hdr(body.len()), &body),
+            &snap,
+            Some(&store),
+            Some(&token),
+            now,
+        );
+        assert_eq!(response.status, 400);
+        assert!(
+            body_json(&response)
+                .to_string()
+                .contains("invalid_review_model_families")
+        );
+        assert_eq!(
+            store.load().unwrap().review_options,
+            ReviewOptions::default()
+        );
+    }
+
     // POST /v1/auto/classify classifies high-risk prompt
     let classify_body =
         br#"{"prompt":"Run production deploy via wrangler deploy","touched_paths":["deploy/prod.toml"]}"#;
@@ -778,7 +800,8 @@ fn legacy_and_custom_review_options_roundtrip() {
     let old: AutoPolicy = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(old.review_options, ReviewOptions::default());
     let mut update = legacy.clone();
-    update["review_options"] = json!({"model_families":[" Local.v2_a-b ", "local.v2_a-b"], "reviewer_count":9,"max_review_rounds":10});
+    update["review_options"] =
+        json!({"model_families":[" Local.v2_a-b "], "reviewer_count":9,"max_review_rounds":10});
     let saved = store
         .replace(serde_json::from_value(update).unwrap(), 1)
         .unwrap();

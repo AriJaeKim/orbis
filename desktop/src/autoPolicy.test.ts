@@ -7,7 +7,9 @@ const script = readFileSync("../web/assets/auto_policy_ui.js", "utf8");
 const start = html.lastIndexOf("  function el(tag, attrs, children)", html.indexOf("  // 1. Add Provider Opt-Out"));
 const el = new Function(html.slice(start, html.indexOf("  // 1. Add Provider", start)) + "return el")();
 const policy = {
-  schema_version: 1, high_risk_rules: [], categories: [], peer_roles: {},
+  schema_version: 1, high_risk_rules: [], categories: [
+    {id:"general_chat", label:"General / Chat", allowed_providers:["local","colab","cloud"], custom:false}
+  ], peer_roles: {},
   auto_delegate_mode: "smart", auto_route_to_backlog: false,
   eval_on_add_provider: true, auto_adjust_capabilities: true,
   resource_guards: { max_ram_pct: 90, min_disk_free_gb: 25, max_open_prs_per_repo: 10, max_concurrent_local_requests: 1 },
@@ -18,7 +20,7 @@ function mount() {
   const toast = vi.fn();
   new Function(script + "\nwindow.renderAutoPolicyForm(...arguments)")(
     document.body, policy, {presets:["openai","google","anthropic"], min_families:1, max_families:32,
-      max_length:64, reviewers:[1,9], rounds:[1,10]}, el, api, toast);
+      max_length:64, reviewers:[1,9], rounds:[1,10]}, el, api, toast, ["local","colab","cloud"]);
   return {api, toast};
 }
 function button(name: string) {
@@ -43,6 +45,19 @@ test("edits persisted families and numbers and saves the entire policy", () => {
   expect(JSON.parse(api.mock.calls[0][1].body)).toEqual({...policy, review_options:{
     model_families:["google","openai","local-v2"], reviewer_count:4, max_review_rounds:8
   }});
+});
+test("checks a preset added through the custom input", () => {
+  const {api} = mount();
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Custom model family"]')!;
+  const anthropic = document.querySelectorAll<HTMLInputElement>("fieldset input[type=checkbox]")[2];
+  expect(anthropic.checked).toBe(false);
+  input.value = " Anthropic ";
+  button("Add family").click();
+  expect(input.value).toBe("");
+  expect(anthropic.checked).toBe(true);
+  button("Save Auto Policy").click();
+  expect(JSON.parse(api.mock.calls[0][1].body).review_options.model_families)
+    .toEqual(["google", "custom", "anthropic"]);
 });
 test("blocks invalid input and surfaces server rejection", async () => {
   const {api, toast} = mount();
