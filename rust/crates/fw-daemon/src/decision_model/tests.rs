@@ -1,0 +1,149 @@
+use super::*;
+use serde_json::json;
+fn question() -> Question {
+    Question {
+        question_id: "route".into(),
+        prompt: "summarize notes".into(),
+        allowed_labels: vec!["standard".into(), "complex".into(), "light".into()],
+        escalate_label: "review".into(),
+    }
+}
+struct Fake(f64, &'static str);
+impl Backend for Fake {
+    const KIND: DecisionBackendKind = DecisionBackendKind::LocalLlm;
+    fn predict(&self, _: &Question) -> Option<(String, f64)> {
+        Some((self.1.into(), self.0))
+    }
+}
+fn one(c: &dyn DecisionClassifier) -> Decision {
+    c.classify(&[question()], &DecisionPolicy::default())
+        .unwrap()
+        .remove(0)
+}
+#[test]
+fn batch_bounds() {
+    let c = DeterministicHeuristicClassifier::default();
+    let p = DecisionPolicy::default();
+    let batch = vec![question(); MAX_DECISION_QUESTIONS + 1];
+    let results = c.classify(&batch[..MAX_DECISION_QUESTIONS], &p).unwrap();
+    assert_eq!(results.len(), MAX_DECISION_QUESTIONS);
+    assert!(results.iter().all(|d| !d.escalated));
+    assert!(c.classify(&batch, &p).is_err());
+}
+#[test]
+fn safety() {
+    for p in [f64::NAN, f64::INFINITY, -1., 1.01, 0.79] {
+        assert_eq!(one(&Fake(p, "light")).label, "review");
+    }
+    assert!(one(&Fake(1., "grant")).escalated);
+    assert!(!one(&Fake(0.80, "light")).escalated);
+    assert!(
+        Fake(0.80, "light")
+            .classify(
+                &[question()],
+                &DecisionPolicy {
+                    min_confidence: 0.9
+                }
+            )
+            .unwrap()[0]
+            .escalated
+    );
+}
+#[test]
+fn logprob_evidence() {
+    let mut response = json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"label\":\"light\"}"},
+            "logprobs":{"content":[{"token":"{\"label\":\"","logprob":-5.0},{"token":"light","logprob":0.9_f64.ln()},{"token":"\"}","logprob":-1.0}]}}]});
+    assert!((local::decode(&response).unwrap().1 - 0.9).abs() < 1e-12);
+    response["choices"][0]["logprobs"]["content"][1]["logprob"] = json!(1);
+    assert!(local::decode(&response).is_none());
+    assert!(local::decode(&json!({})).is_none());
+}
+#[test]
+fn unavailable() {
+    assert!(
+        one(&LocalLlmLogprobClassifier {
+            port: 0,
+            model: "qwen".into()
+        })
+        .escalated
+    );
+}
+#[test]
+fn bounded_and_redacted() {
+    let dir = std::env::temp_dir().join(format!(
+        "orbis-decisions-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let store = ReceiptStore(dir.clone());
+    let mut d = one(&Fake(0.7, "light"));
+    d.question_id = "token=secret".into();
+    for _ in 0..20 {
+        store.write(&d, Some("password=secret"), 512).unwrap()
+    }
+    for name in ["decision_receipts.jsonl", "decision_receipts.1.jsonl"] {
+        let data = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert!(data.len() <= 512 && !data.contains("secret"));
+        for line in data.lines() {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["predicted_label"],
+                "light"
+            )
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn loopback_schema_and_malformed_response() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    for valid in [true, false] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut length = 0;
+            for header in reader.by_ref().lines() {
+                let header = header.unwrap();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(n) = header.strip_prefix("Content-Length: ") {
+                    length = n.parse().unwrap()
+                }
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["logprobs"], true);
+            assert_eq!(
+                request["response_format"]["json_schema"]["schema"]["properties"]["label"]["enum"],
+                json!(question().allowed_labels)
+            );
+            let content = r#"{"label":"light"}"#;
+            let body = if valid {
+                json!({"choices":[{"finish_reason":"stop","message":{"content":content},
+            "logprobs":{"content":[{"token":content,"logprob":-0.01}]}}]})
+                .to_string()
+            } else {
+                "{".into()
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let result = one(&LocalLlmLogprobClassifier {
+            port,
+            model: "qwen".into(),
+        });
+        server.join().unwrap();
+        assert_eq!(result.label, if valid { "light" } else { "review" });
+    }
+}
