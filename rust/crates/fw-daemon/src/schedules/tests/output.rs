@@ -1,0 +1,144 @@
+use super::*;
+
+#[test]
+fn schedule_claim_distinguishes_active_and_interrupted_without_replay() {
+    let dir = crate::storage::tests::temp_root("schedule-claim");
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "name":"daily","prompt":"work","cadence":{"kind":"interval","interval_secs":3600}
+    }))
+    .unwrap();
+    let id = store.create(req, 1).unwrap().id;
+    let (_, run) = store.run_now(&id, 2).unwrap();
+    let active = store.claim(&run, 3).unwrap().unwrap();
+    assert!(store.claim(&run, 4).unwrap().is_none());
+    assert_eq!(
+        store.get(&id).unwrap().unwrap().run_history[0].status,
+        OccurrenceStatus::Pending
+    );
+    drop(active);
+    assert!(store.claim(&run, 5).unwrap().is_none());
+    let row = store.get(&id).unwrap().unwrap();
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
+    assert!(row.last_outcome.unwrap().contains("replay suppressed"));
+}
+
+#[test]
+fn schedule_output_caps_on_unicode_boundary_and_strips_controls() {
+    let text = "🪐".repeat(LIMIT / 4);
+    assert_eq!(sanitize_full(&text), text);
+    let capped = sanitize_full(&format!("{text}🪐"));
+    assert!(capped.len() <= LIMIT && capped.len() > LIMIT - 4);
+    assert!(capped.ends_with(MARKER));
+    assert_eq!(sanitize_full("a\n\tb\r\0\u{7f}β"), "a\n\tbβ");
+}
+
+#[test]
+fn schedule_output_paths_require_canonical_tokens_and_matching_owner() {
+    let path = Path::new("schedules.json");
+    let valid = occurrence_id_for("safe", 1, 10);
+    assert!(output_path(path, "safe", &valid).is_ok());
+    assert!(output_path(path, "other", &valid).is_err());
+    for bad in [
+        "", "..", "../x", "x\\y", "x/y", "a\0b", "a:b", "%2f", "x.xyz", "ä",
+    ] {
+        assert!(output_path(path, bad, &occurrence_id_for(bad, 1, 10)).is_err());
+        assert!(output_path(path, "safe", bad).is_err());
+        assert!(output_path(path, "safe", &format!("{valid}{bad}/")).is_err());
+    }
+}
+
+#[test]
+fn schedule_core_id_forces_direct_mode_for_local_only_core() {
+    use std::sync::{Arc, Mutex};
+    struct Capture(Arc<Mutex<Vec<DueScheduleRun>>>);
+    impl ScheduleDispatcher for Capture {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            self.0.lock().unwrap().push(run.clone());
+            Ok("ok".into())
+        }
+        fn durable_claim(&self) -> bool {
+            true
+        }
+    }
+    let dir = crate::storage::tests::temp_root("schedule-core-direct");
+    std::fs::write(
+        dir.join("custom-cores.json"),
+        serde_json::json!([{
+            "id": "user-local-core",
+            "name": "Local Core",
+            "description": "Local only",
+            "instructions": "Stay local",
+            "model": "",
+            "provider": "",
+            "harness": "",
+            "trigger": "",
+            "profile": "local-only",
+            "verification": "none",
+            "enabled": true
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "name": "local-job",
+        "prompt": "sensitive work",
+        "core_id": "user-local-core",
+        "cadence": {"kind": "interval", "interval_secs": 3600}
+    }))
+    .unwrap();
+    let id = store.create(req, 1).unwrap().id;
+    assert_eq!(
+        store.get(&id).unwrap().unwrap().execution_mode,
+        ExecutionMode::Console
+    );
+    let (_, run) = store.run_now(&id, 2).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let svc = ScheduleService::new(store, Box::new(Capture(seen.clone())));
+    let report = svc.dispatch_runs(vec![run], 3, ScheduleTickReport::default());
+    assert_eq!(report.succeeded, 1);
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].execution_mode, ExecutionMode::Direct);
+    assert_eq!(captured[0].provider.as_deref(), Some("local"));
+}
+
+#[test]
+fn schedule_prior_claim_suppresses_replay_after_mode_switch_to_direct() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Count(Arc<AtomicUsize>);
+    impl ScheduleDispatcher for Count {
+        fn dispatch(&self, _run: &DueScheduleRun) -> Result<String, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("ok".into())
+        }
+        fn durable_claim(&self) -> bool {
+            true
+        }
+    }
+    let dir = crate::storage::tests::temp_root("schedule-claim-switch");
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "name": "switch-job",
+        "prompt": "once",
+        "cadence": {"kind": "interval", "interval_secs": 3600}
+    }))
+    .unwrap();
+    let id = store.create(req, 1).unwrap().id;
+    let (_, mut run) = store.run_now(&id, 2).unwrap();
+    let active = store.claim(&run, 3).unwrap().unwrap();
+    drop(active);
+    run.execution_mode = ExecutionMode::Direct;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let svc = ScheduleService::new(store, Box::new(Count(calls.clone())));
+    let report = svc.dispatch_runs(vec![run], 4, ScheduleTickReport::default());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(report.succeeded, 0);
+    let row = svc.store().get(&id).unwrap().unwrap();
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
+    assert!(row.last_outcome.unwrap().contains("replay suppressed"));
+}
