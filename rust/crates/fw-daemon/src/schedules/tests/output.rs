@@ -160,7 +160,9 @@ fn direct_crash_after_acknowledgement() {
                 .unwrap();
             effects.write_all(b"x").unwrap();
             effects.sync_all().unwrap();
-            if std::env::var_os(CHILD).is_some() {
+            if std::env::var_os(CHILD).is_some()
+                && std::env::var_os("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT").is_none()
+            {
                 std::process::exit(42);
             }
             Ok("ack".into())
@@ -198,5 +200,61 @@ fn direct_crash_after_acknowledgement() {
         assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
         assert!(row.last_outcome.unwrap().contains("outcome unknown"));
         assert_eq!(std::fs::read(dir.join("effects")).unwrap(), b"x");
+    }
+}
+
+#[test]
+fn completion_survives_crash_at_publication() {
+    let dir = crate::storage::tests::temp_root("schedule-publication");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("schedule_output::tests::direct_crash_after_acknowledgement")
+        .env("FW_TEST_SCHEDULE_CRASH_DIR", &dir)
+        .env("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT", "1")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(43));
+    let id = std::fs::read_to_string(dir.join("id")).unwrap();
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let row = store.get(&id).unwrap().unwrap();
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Succeeded);
+    assert_eq!(row.last_outcome.as_deref(), Some("ack"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("schedule-outputs").join(id).join("1.txt")).unwrap(),
+        "ack"
+    );
+}
+
+#[test]
+fn durable_provider_errors_keep_claim() {
+    struct Provider(&'static str);
+    impl ScheduleDispatcher for Provider {
+        fn durable_claim(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            Err(self.0.into())
+        }
+    }
+    for reason in ["cli_failed timed out", "cli_failed process_error"] {
+        let dir = crate::storage::tests::temp_root("schedule-ambiguous");
+        let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "name":"once","prompt":"work","execution_mode":"direct","cadence":{"kind":"interval","interval_secs":3600}
+        })).unwrap();
+        let id = store.create(req, 1).unwrap().id;
+        let (_, run) = store.run_now(&id, 2).unwrap();
+        let svc = ScheduleService::new(store, Box::new(Provider(reason)));
+        let report = svc.dispatch_runs(vec![run], 3, Default::default());
+        assert_eq!((report.failed, report.retried), (1, 0));
+        assert_eq!(
+            svc.store().get(&id).unwrap().unwrap().run_history[0].status,
+            OccurrenceStatus::Failed
+        );
+        assert!(
+            dir.join("schedule-outputs")
+                .join(id)
+                .join("1.started")
+                .is_file()
+        );
     }
 }

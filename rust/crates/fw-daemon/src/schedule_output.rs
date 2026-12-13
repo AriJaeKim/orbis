@@ -67,9 +67,9 @@ impl ScheduleStore {
                 summary,
             ));
         }
-        self.mutate_and_persist(|staged| {
+        let publications = self.mutate_and_persist(|staged| {
             let mut changed = false;
-            let mut failed_outputs = Vec::new();
+            let mut publications = Vec::new();
             for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary) in
                 prepared
             {
@@ -80,23 +80,12 @@ impl ScheduleStore {
                 if let Some(run) = record.run_history.iter_mut().find(|run| {
                     run.occurrence_id == occurrence_id && run.status == OccurrenceStatus::Pending
                 }) {
-                    if let (Some(output), Some(path)) = (output, self.path.as_deref()) {
-                        let write_res =
-                            output_path(path, schedule_id, occurrence_id).and_then(|file| {
-                                crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-                                output.write(&file)?;
-                                Ok(())
-                            });
-                        if let Err(err) = write_res {
-                            eprintln!(
-                                "fw-daemon: schedule output write failed ({schedule_id}/{occurrence_id}): {err}"
-                            );
-                            failed_outputs.push((
-                                schedule_id.to_owned(),
-                                occurrence_id.to_owned(),
-                                output.clone(),
-                            ));
-                        }
+                    if let Some(output) = output {
+                        publications.push((
+                            schedule_id.to_owned(),
+                            occurrence_id.to_owned(),
+                            output,
+                        ));
                     }
                     record.last_outcome = Some(cleaned);
                     run.status = status;
@@ -105,8 +94,46 @@ impl ScheduleStore {
                     changed = true;
                 }
             }
-            Ok((changed, failed_outputs))
-        })
+            Ok((changed, publications))
+        })?;
+        // The receipt is durable before any output becomes visible. Recheck
+        // retention under the lock in case trim/delete won the gap.
+        let Some(path) = self.path.as_deref() else {
+            return Ok(Vec::new());
+        };
+        if publications.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut failed = Vec::new();
+        let result = self.mutate_and_persist(|staged| {
+            for (id, occ, output) in &publications {
+                if !staged
+                    .get(id)
+                    .is_some_and(|r| r.run_history.iter().any(|e| e.occurrence_id == *occ))
+                {
+                    continue;
+                }
+                if let Err(err) = output_path(path, id, occ).and_then(|file| {
+                    crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+                    output.write(&file)
+                }) {
+                    eprintln!("schedule output write failed ({id}/{occ}): {err}");
+                    failed.push((id.clone(), occ.clone(), (*output).clone()));
+                }
+                #[cfg(test)]
+                if std::env::var_os("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT").is_some() {
+                    std::process::exit(43);
+                }
+            }
+            Ok((false, ()))
+        });
+        if result.is_err() {
+            return Ok(publications
+                .into_iter()
+                .map(|(id, occ, out)| (id, occ, out.clone()))
+                .collect());
+        }
+        Ok(failed)
     }
 }
 impl ScheduleService {
@@ -360,22 +387,10 @@ impl ScheduleService {
                         }
                     }
                     if effective_mode == ExecutionMode::Direct
+                        // A provider error cannot establish that submission never happened.
+                        && !must_claim
                         && self.schedule_transient_retry(run, &reason, now_ms)
                     {
-                        // Only release a known failed attempt, serialized with claim().
-                        if must_claim && let Some(path) = self.store.path.as_deref() {
-                            let lock = claims.pop().expect("claimed before dispatch");
-                            if let Err(err) = self.store.mutate_and_persist(|_| {
-                                let marker =
-                                    output_path(path, &run.schedule_id, &run.occurrence_id)?
-                                        .with_extension("started");
-                                drop(lock);
-                                crate::storage::remove_if_present(&marker)?;
-                                Ok((false, ()))
-                            }) {
-                                report.store_error = Some(format_error_outcome(&err));
-                            }
-                        }
                         report.retried += 1;
                         continue;
                     }

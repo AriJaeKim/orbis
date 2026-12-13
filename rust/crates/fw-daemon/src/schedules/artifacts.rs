@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 
 pub(super) const LIMIT: usize = 64 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 512;
 const KEEP_COUNT: usize = 8;
 const KEEP_AGE: Duration = Duration::from_secs(30 * 86400);
 const GAP: &str = "\n... [middle omitted: artifact size limit]\n";
@@ -66,14 +67,26 @@ impl Output {
 fn prune(dir: &Path, current: &Path, now: SystemTime, reserve: bool) -> io::Result<()> {
     let mut files = Vec::new();
     for item in std::fs::read_dir(dir)? {
-        let path = item?.path();
+        let Ok(item) = item else { continue };
+        let path = item.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(number) = stem.parse::<u64>() else {
+            continue;
+        };
+        if number == 0 || number.to_string() != stem {
+            continue;
+        }
         if path.extension().and_then(|s| s.to_str()) != Some("full")
             || path == current
-            || !crate::storage::regular_exists_no_follow(&path)?
+            || !crate::storage::regular_exists_no_follow(&path).unwrap_or(false)
         {
             continue;
         }
-        let modified = std::fs::symlink_metadata(&path)?.modified()?;
+        let Ok(modified) = std::fs::symlink_metadata(&path).and_then(|m| m.modified()) else {
+            continue;
+        };
         if now.duration_since(modified).unwrap_or_default() >= KEEP_AGE {
             crate::storage::remove_if_present(&path)?;
         } else {
@@ -92,7 +105,7 @@ fn prune(dir: &Path, current: &Path, now: SystemTime, reserve: bool) -> io::Resu
 }
 
 pub(super) fn attach_metadata(file: &Path, row: &mut serde_json::Value) {
-    let Some(meta) = crate::storage::read(&file.with_extension("meta"), 512)
+    let Some(meta) = crate::storage::read(&file.with_extension("meta"), MAX_METADATA_BYTES)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
     else {
@@ -146,16 +159,36 @@ mod tests {
     }
 
     #[test]
+    fn retention_skips_foreign_files_and_directories() {
+        let dir = crate::storage::tests::temp_root("schedule-foreign");
+        for name in ["notes.full", "01.full", "0.full", "+1.full"] {
+            std::fs::write(dir.join(name), "keep").unwrap();
+        }
+        std::fs::create_dir(dir.join("12.full")).unwrap();
+        Output::new("ok").write(&dir.join("2.txt")).unwrap();
+        prune(
+            &dir,
+            &dir.join("2.full"),
+            SystemTime::now() + KEEP_AGE + Duration::from_secs(1),
+            false,
+        )
+        .unwrap();
+        for name in ["notes.full", "01.full", "0.full", "+1.full"] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "keep");
+        }
+    }
+
+    #[test]
     fn protected_artifact_retention_and_redaction() {
         let dir = crate::storage::tests::temp_root("schedule-artifact");
         let output = Output::new(&format!(
             "Authorization: Bearer abcdefghijklmnopqrstuvwxyz\n{}FINAL",
             "a ".repeat(LIMIT)
         ));
-        for i in 0..=KEEP_COUNT {
+        for i in 1..=KEEP_COUNT + 1 {
             output.write(&dir.join(format!("{i}.txt"))).unwrap();
         }
-        let file = dir.join(format!("{KEEP_COUNT}.txt"));
+        let file = dir.join(format!("{}.txt", KEEP_COUNT + 1));
         let mut row = serde_json::json!({});
         attach_metadata(&file, &mut row);
         assert_eq!(row["original_bytes"], output.original_bytes);
