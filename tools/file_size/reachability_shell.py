@@ -27,7 +27,7 @@ DECLARATIONS = {"export", "declare", "typeset", "readonly", "local"}
 PS_SET = re.compile(r"(?i)\[(?:System\.)?Environment\]::SetEnvironmentVariable\s*\(\s*([^,]*)")
 BATCH = (".cmd", ".bat")
 BATCH_SET = re.compile(r'(?i)\bset\s+"?(\w+)=([^"]*)"?$')
-BATCH_KEY = re.compile(r'(?i)\bset\s+"?([^"=]+)=')
+BATCH_KEY = re.compile(r'(?i)\bset\s+(?:/([pa])\s*)?"?([^"=]+)=')
 WINDOWS_ENV = re.compile(
     r"""(?:\bsetx(?:\.exe)?\s+(?:/m\s+)?["']?([^\s"']+)["']?\s+|\$\{?env:(\w+)\}?\s*\+?="""
     r"""|\b(?:Set-Item|New-Item|Set-Content)\s+.*?(?<![\w${])env:[\\/]*(?:["']?\s+-Name\s+["']?)?"""
@@ -200,7 +200,7 @@ def pieces(text, powershell=False, *, batch=False):
             pending = pending_outer
             continue
         elif (char == "{" and not (powershell or batch) and text[i:i+1].isspace()
-              and all(word in COMMAND_PREFIXES for word in "".join(buf).split())):
+              and all(word.lower() in COMMAND_PREFIXES for word in "".join(buf).split())):
             # A brace group shares cwd unless the entire stage is piped or
             # backgrounded. Retain its commands until the next separator.
             frames.append(([], None, end, pending, stage, piped))
@@ -229,6 +229,8 @@ def pieces(text, powershell=False, *, batch=False):
                 outer_stage.extend(pending)
             else:
                 yield from pending
+                if batch and char == "\n":
+                    yield "\n"
             pending = []
             continue
         elif char == "(":
@@ -257,6 +259,7 @@ def pieces(text, powershell=False, *, batch=False):
 def scan(g, name, text, cwd, *, inline_command=False):
     bodies = {}
     variables = {}
+    line_variables = {}
     stack = []
     directories = []
     folder = dirname(name) or "."
@@ -304,6 +307,10 @@ def scan(g, name, text, cwd, *, inline_command=False):
         text = text.replace("\\", "/")
     conditional = False
     for piece in pieces(text, name.endswith(".ps1"), batch=name.endswith(BATCH)):
+        if piece == "\n":
+            # cmd expands every %name% on a logical line before executing any SET.
+            line_variables = variables.copy()
+            continue
         if piece is None:
             conditional = True
             continue
@@ -311,7 +318,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
-        expanded = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), piece)
+        expanded = re.sub(r"%(\w+)%", lambda m: line_variables.get(m[1].lower(), m[0]), piece)
         windows = PS_WINDOWS_ENV if name.endswith(".ps1") else WINDOWS_ENV
         if any(key is not None and (not key.isidentifier() or key.upper() in ENV_PRELOAD)
                for match in windows.finditer(expanded) for key in match.groups()):
@@ -319,9 +326,15 @@ def scan(g, name, text, cwd, *, inline_command=False):
             continue
         piece = expanded
         if name.endswith(BATCH):
-            for key in BATCH_KEY.findall(piece):
-                if not key.strip().isidentifier() or key.strip().upper() in ENV_PRELOAD:
+            for match in BATCH_KEY.finditer(piece):
+                mode, key = match[1], match[2].strip()
+                if not key.isidentifier() or key.upper() in ENV_PRELOAD:
                     g.dynamic("environment preload")
+                if mode:
+                    # A single arithmetic expression can assign multiple keys.
+                    if mode.lower() == "a" and "=" in piece[match.end():]:
+                        g.dynamic("environment preload")
+                    variables.pop(key.lower(), None)
             if assignment := BATCH_SET.search(piece):
                 variable = assignment[1].lower()
                 if guarded or assignment.start() or stack:
@@ -345,6 +358,8 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not args:
             continue
         prog = args[0].lower()
+        if prog == "eval":
+            g.dynamic("shell eval")
         if prog in DECLARATIONS:
             for arg in args[1:]:
                 key = arg.partition("=")[0].removesuffix("+")

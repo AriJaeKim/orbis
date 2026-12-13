@@ -56,7 +56,7 @@ def symbol(node):
 
 
 def value(node, env):
-    if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes, int)):
         return node.value
     if isinstance(node, ast.Name):
         return env.get(node.id)
@@ -90,7 +90,7 @@ def value(node, env):
         left, right = value(node.left, env), value(node.right, env)
         if isinstance(left, str) and isinstance(right, str) and isinstance(node.op, ast.Div):
             return path(left, right)
-        if isinstance(node.op, ast.Add) and isinstance(left, (list, tuple, str)) and type(left) is type(right):
+        if isinstance(node.op, ast.Add) and isinstance(left, (list, tuple, str, bytes)) and type(left) is type(right):
             return left + right
     if isinstance(node, ast.Call):
         func = symbol(node.func).split(".")[-1]

@@ -72,10 +72,15 @@ def bindings(g, ts):
             if default:
                 modules.add(ts[i+1])
         elif ts[end+1:rhs] == ["="] and rhs < len(ts):
+            root = rhs
+            while ts[root:root+1] == ["("]:
+                root += 1
+            if fields is None and root < len(ts) and ts[root] in roots:
+                left, right = unwrap(ts, root, root + 1)
+                if left == rhs and initializer_end(ts, right):
+                    roots.add(ts[end])
+                    continue
             if not initializer_end(ts, requires.get(rhs, rhs + 1)):
-                continue
-            if fields is None and ts[rhs] in roots:
-                roots.add(ts[end])
                 continue
             if rhs not in requires and ts[rhs] not in modules:
                 continue

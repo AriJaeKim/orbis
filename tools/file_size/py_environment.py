@@ -49,7 +49,7 @@ def known_use(node, parents, pending, value, shadowed):
             if isinstance(key, ast.Name) and isinstance(comp, ast.DictComp) and len(comp.generators) == 1:
                 generator = comp.generators[0]
                 return literal_keys(generator) and generator.target.id == key.id
-            return isinstance(value(key), str)
+            return isinstance(value(key), (str, bytes))
     if isinstance(parent, ast.Compare) and parent.comparators[-1] is node:
         return isinstance(parent.ops[-1], (ast.In, ast.NotIn))
     if isinstance(parent, ast.Dict) and any(k is None and v is node for k, v in zip(parent.keys, parent.values)):
@@ -87,11 +87,11 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
     def check_expr(expr):
         check(text(expr))
 
-    def check_github_key(expr):
-        if isinstance(expr, ast.Constant):
-            return  # Literal references are checked globally below.
+    def check_github_key(expr, *, require_known=False):
         key = text(expr)
-        if isinstance(key, str) and GITHUB_ENV.fullmatch(key):
+        if not isinstance(key, str) and not require_known:
+            return  # Subscripts are also checked by known_use, including literal-key comprehensions.
+        if not isinstance(key, str) or GITHUB_ENV.fullmatch(key):
             g.dynamic("GITHUB_ENV write")
 
     def reference(expr):
@@ -217,11 +217,8 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
                 if isinstance(path, str) and ENV_PATH.search(path):
                     g.dynamic("GITHUB_ENV write")
         if GETENV.intersection(targets):
-            if call.args:
-                check_github_key(call.args[0])
-            for kw in call.keywords:
-                if kw.arg == "key":
-                    check_github_key(kw.value)
+            key = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "key"), None)
+            check_github_key(key, require_known=True)
         if PUTENV.intersection(targets):
             check_expr(call.args[0] if call.args else None)
         if any(target.startswith("subprocess.") for target in targets):

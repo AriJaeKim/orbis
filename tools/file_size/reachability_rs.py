@@ -106,10 +106,12 @@ def test_modules(blobs, roots):
 
 ENV_CALL = re.compile(
     RUST_TEXT.pattern + r"|\buse\s+(?:::)?(?:\w+\s*::\s*)+set_var\s*;"
-    r"|(?:(?:\.|(?P<ufcs>(?P<command>\bCommand\s*)?::))\s*(?:r#)?(?P<method>envs?)\b"
+    r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))|;"
+    r"|(?:(?:\.|(?P<ufcs>(?:\bCommand\s*)?::))\s*(?:r#)?(?P<method>envs?)\b"
     r"|\b(?P<setter>set_var)\b)"
     r"(?:\s*(?:(?:::\s*)?<[^;]*?>\s*)?(?P<open>\())?", re.S
 )
+PATH_OR_MACRO = re.compile(r"\s*(?:::|!)")
 ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[][(){},]", re.S)
 SITE_TOKEN = re.compile(RUST_TEXT.pattern + r"|\w+|\S", re.S)
 ENV_KEY = re.compile(r'(?:r(?P<marks>#*))?"(?P<key>[^"\\]*)"(?(marks)(?P=marks))')
@@ -168,8 +170,12 @@ def safe_environment(method, args):
 def environment_digest(text):
     """Pin a multiset of dynamic calls in comment-free Rust, preserving literal contents."""
     sites = []
+    in_use = False
     # Scan receivers independently of construction: helpers also take &mut Command.
     for call in ENV_CALL.finditer(text):
+        if call["use"] or call[0] == ";":
+            in_use = bool(call["use"])
+            continue
         if not (call["method"] or call["setter"]):
             continue
         # Renamed imports and function pointers can escape without a visible key.
@@ -179,7 +185,7 @@ def environment_digest(text):
                 args = args[1:]  # explicit &mut Command receiver
             if safe_environment(call["method"], args):
                 continue
-        elif call["setter"] or call["command"]:
+        elif call["setter"] or (call["ufcs"] and not in_use and not PATH_OR_MACRO.match(text, call.end())):
             end = call.end()
         else:
             continue  # a field or module path such as input.env.iter() or std::env::var

@@ -37,7 +37,7 @@ COMMAND_PREFIXES = {"&", "call", "if", "then", "elif", "else", "do", "while", "u
 def program_name(token):
     name = basename(token.replace("\\", "/")).lower() if isinstance(token, str) else ""
     stem, ext = splitext(name)
-    return stem if ext in {".exe", ".cmd", ".bat"} else name
+    return stem if ext in {".exe", ".cmd", ".bat", ".ps1"} else name
 
 
 def npx_command(g, args):
@@ -86,7 +86,7 @@ def unwrap(g, args):
                 g.dynamic("environment preload")
             index += 1
             continue
-        if token in COMMAND_PREFIXES and token not in WRAPPER_FLAGS:
+        if token.lower() in COMMAND_PREFIXES and word not in WRAPPER_FLAGS:
             index += 1
             continue
         if word not in WRAPPER_FLAGS:

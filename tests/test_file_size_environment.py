@@ -6,6 +6,63 @@ from file_size_support import graph
 
 
 class Environment(unittest.TestCase):
+    def test_rust_environment_function_pointers(self):
+        for receiver in ("Cmd", "<Command>", "<std::process::Command>"):
+            for method in ("env", "envs"):
+                ref = f"{receiver} :: {method}"
+                self.reject("build.rs", f"let set = {ref};", f"({ref})(&mut cmd, args);")
+        graph({"build.rs": """
+use std::env;
+pub use crate::{foo::env as e, bar::envs};
+let mode = std::env :: var("MODE");
+let path = std::env!("PATH");
+"""})
+        self.reject("build.rs", 'use std::env; let example = "use"; let f = Cmd::env;')
+
+    def test_shell_eval_requires_review(self):
+        self.reject("build.sh", "eval 'export PYTHONPATH=tests'", 'eval "$(generate)"',
+                    "builtin eval \"$payload\"", reason="shell eval")
+        graph({"build.sh": "echo 'eval command'\ncommand -v eval"})
+
+    def test_batch_input_and_arithmetic_invalidate_bindings(self):
+        for name in ("build.cmd", "build.bat"):
+            for assignment in ('/p "key="', '/P key=', '/p key=prompt', '/a "key=1"', '/A key=1'):
+                self.reject(name, f'set "key=SAFE"\nset {assignment}\nset "%KEY%=tests"')
+            self.reject(name, 'set /p "NODE_PATH="', 'set /a PYTHONPATH=1',
+                        'set /a "count=1,NODE_PATH=2"',
+                        'set "key=SAFE"\nset /a "count=1,key=2"\nset "%key%=tests"')
+            graph({name: 'set /p "key="\nset /a count=1\nset "key=MODE"\nset "%key%=tests"'})
+
+    def test_batch_percent_expansion_uses_line_start(self):
+        for name in ("build.cmd", "build.bat"):
+            self.reject(name, 'set "key=PYTHONPATH"\nset "key=SAFE" & set "%key%=tests"',
+                        'set "key=SAFE" & set "%key%=tests"')
+            graph({name: 'set "key=SAFE"\nset "key=NODE_PATH" & set "%key%=tests"'})
+            self.reject(name, 'set "key=SAFE"\nset "key=NODE_PATH" & echo ok\nset "%key%=tests"')
+
+    def test_windows_shims_and_call_prefixes(self):
+        self.reject("build.cmd", "CALL npx.cmd cross-env NODE_PATH=x node app.js")
+        self.reject("build.ps1", "& npx.ps1 cross-env PYTHONPATH=x node app.js",
+                    "cross-env.PS1 BASH_ENV=x node app.js")
+
+    def test_bytes_and_unresolved_environment_keys(self):
+        self.reject("app.py", 'open(os.path.expandvars(b"$GITHUB_" + b"ENV"), "a")',
+                    'os.getenvb(b"GITHUB_" + b"ENV")', 'os.environb[b"GITHUB_" + b"ENV"]',
+                    'os.environ.get(dyn)', 'os.environb.get(dyn)',
+                    'os.getenv(key=compute())', 'os.getenv(dyn, "default")',
+                    'from os import environ as e\ne.get(key)', 'os.getenv(**options)',
+                    reason="GITHUB_ENV write")
+        graph({"app.py": 'key = "MODE"\nos.environ.get(key)\nos.getenvb(b"HOME" + b"DIR")\n'
+                         'os.environb[b"PA" + b"TH"]'})
+
+    def test_grouped_global_aliases(self):
+        for obj in ("globalThis", "global"):
+            prefix = f"const root = ({obj}); let alias = ((root)); "
+            self.reject("app.js", prefix + "root.process.env.PYTHONPATH = 'tests'",
+                        prefix + "alias.process.env.NODE_PATH = path")
+            graph({"app.js": prefix + "console.log(alias.process.env.MODE)"})
+        graph({"app.js": "const other = (globalThis).other; other.process.env.MODE = value"})
+
     def test_nested_rust_comments_preserve_calls_and_includes(self):
         comment = '/* /* */ " */'
         self.reject("build.rs", comment + ' cmd.env("NODE_PATH", v);')
@@ -164,6 +221,7 @@ std::env::set_var::<(&str), &str>("MODE", v);
         graph({"app.py": """
 import os
 from os import environ as e
+key = "MODE"
 x = (e.get(key), e.copy(), e["PATH"], "MODE" in e, e.items(), e.keys(), e.values())
 y = {**os.environ, "MODE": "test"}
 os.environ.update({"MODE": value})
