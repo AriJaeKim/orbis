@@ -56,3 +56,13 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
   assert.match(elements.fwCoachTickResult.textContent, /Refreshed/);
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
 });
+
+test("manual refresh is distinct from automatic intake", async () => {
+  const { elements, poll } = card(async () => live("manual", "success"));
+  await poll();
+  assert.match(elements.fwCoachSummary.textContent, /No automatic intake recorded.*Manual refresh: success/);
+});
+
+test("tick button and live status share a spaced wrapping row", () => {
+  assert.match(html, /<div style="display:flex;align-items:center;flex-wrap:wrap;gap:12px;">\s*<button type="button" class="mini-btn" id="fwCoachRunTick">Run Tick Now<\/button>\s*<span role="status" class="section-sub" id="fwCoachTickResult"><\/span>\s*<\/div>/);
+});

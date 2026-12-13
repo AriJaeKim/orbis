@@ -161,7 +161,7 @@ fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
         )
     };
     let path = "/api/coach/tick";
-    let file = root.join("coach_tick.json");
+    let file = root.join("coach_manual_tick.json");
     assert_eq!(send(http_post(path, b"{}", "")).status, 401);
     assert_eq!(send(http_get(path, &auth_hdr())).status, 405);
     assert_eq!(
@@ -179,6 +179,15 @@ fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
             .unwrap(),
         3
     );
+    let auto = json!({"version":1,"attempt_at":now.timestamp(),
+        "last_success_at":now.timestamp(),"outcome":"success"});
+    let auto_path = root.join("coach_tick.json");
+    assert!(!auto_path.exists());
+    std::fs::write(&auto_path, auto.to_string()).unwrap();
+    assert_eq!(send(http_post(path, b"{}", &auth_hdr())).status, 200);
+    assert_eq!(read_coach_tick(&root), auto);
+    assert_eq!(coach_tick_state(&read_coach_tick(&root), now, true), "active");
+    std::fs::remove_file(auto_path).unwrap();
     db.execute_batch("ALTER TABLE events RENAME TO unavailable")
         .unwrap();
     assert_eq!(

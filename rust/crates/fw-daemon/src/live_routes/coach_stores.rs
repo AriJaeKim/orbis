@@ -53,12 +53,31 @@ const COACH_TICK_VERSION: u8 = 1;
 const COACH_TICK_JSON_DEPTH: usize = 16;
 
 pub(super) fn read_coach_tick(dir: &Path) -> Value {
+    // Only the intake scheduler owns coach_tick.json. Never mask its failures.
     read_bounded_json_object(
         &dir.join("coach_tick.json"),
         MAX_COACH_TICK_FILE_BYTES,
         COACH_TICK_JSON_DEPTH,
     )
+    .map(|tick| {
+        if tick["source"] == "manual" {
+            // Older versions stored manual refreshes in the scheduler file.
+            read_manual_tick(dir).unwrap_or(tick)
+        } else {
+            tick
+        }
+    })
+    .or_else(|| read_manual_tick(dir))
     .unwrap_or_default()
+}
+
+fn read_manual_tick(dir: &Path) -> Option<Value> {
+    read_bounded_json_object(
+        &dir.join("coach_manual_tick.json"),
+        MAX_COACH_TICK_FILE_BYTES,
+        COACH_TICK_JSON_DEPTH,
+    )
+    .filter(|tick| tick["source"] == "manual")
 }
 
 pub(crate) fn run_coach_tick(
@@ -78,7 +97,7 @@ pub(crate) fn run_coach_tick(
         Err(_) => return error(503, "coach_unavailable"),
     };
     let attempt = now.timestamp();
-    let previous = read_coach_tick(dir)["last_success_at"]
+    let previous = read_manual_tick(dir).unwrap_or_default()["last_success_at"]
         .as_f64()
         .filter(|t| *t > 0.0 && *t <= attempt as f64);
     let snapshot = read_coach_lessons_sqlite(fw);
@@ -92,7 +111,7 @@ pub(crate) fn run_coach_tick(
         "outcome": if ok { "success" } else { "error" },
         "pending_l2_count": pending,
     });
-    let path = dir.join("coach_tick.json");
+    let path = dir.join("coach_manual_tick.json");
     if crate::storage::atomic(&path, tick.to_string().as_bytes(), None).is_err() {
         return error(503, "coach_tick_write_failed");
     }
