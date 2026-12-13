@@ -7282,6 +7282,12 @@ fn serve_web_ui_index_response(
         .map(|(bytes, tag)| (bytes.as_slice(), tag, Some(coding)))
     });
     let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
+    let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {
+        ("Set-Cookie", format!(
+            "{}={}; HttpOnly; SameSite=Strict; Path=/",
+            tok.session_cookie, tok.raw_token()
+        ))
+    });
     if if_none_match.is_some_and(|h| none_match(h, tag)) {
         let mut headers = vec![
             ("Cache-Control", cache_control.into()),
@@ -7290,15 +7296,7 @@ fn serve_web_ui_index_response(
             ("Vary", "Accept-Encoding".into()),
             ("ETag", tag.clone()),
         ];
-        if let Some(tok) = token.filter(|t| t.issues_browser_bearer()) {
-            headers.push((
-                "Set-Cookie",
-                format!(
-                    "fw_session={}; HttpOnly; SameSite=Strict; Path=/",
-                    tok.raw_token()
-                ),
-            ));
-        }
+        headers.extend(session_cookie);
         return Response {
             status: 304,
             headers,
@@ -7318,15 +7316,7 @@ fn serve_web_ui_index_response(
     if let Some(coding) = coding {
         headers.push(("Content-Encoding", coding.name().into()));
     }
-    if let Some(tok) = token.filter(|t| t.issues_browser_bearer()) {
-        headers.push((
-            "Set-Cookie",
-            format!(
-                "fw_session={}; HttpOnly; SameSite=Strict; Path=/",
-                tok.raw_token()
-            ),
-        ));
-    }
+    headers.extend(session_cookie);
     Response {
         status: 200,
         headers,
@@ -7349,7 +7339,7 @@ pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>)
 ///
 /// Uses an mtime+size-keyed in-memory cache of raw bytes and lazily encoded variants with individual ETags.
 /// Returns `304 Not Modified` with an empty body when `if_none_match` matches the current `ETag`.
-/// When `token` is configured, attaches `Set-Cookie: fw_session=<token>; HttpOnly; SameSite=Strict; Path=/`
+/// When `token` is configured, sets the environment-specific HttpOnly session cookie
 /// and `Cache-Control: private, no-cache` so same-origin browser requests authenticate cleanly and
 /// revalidate via `ETag` / `304 Not Modified` without shared proxy caching. Eligible responses include
 /// `Vary: Accept-Encoding`, and updated `Content-Length`.
@@ -13852,13 +13842,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn production_and_staging_share_a_browser_without_sharing_cookies() {
+        let dir = temp_dir("environment-cookies");
+        let index = dir.join("index.html");
+        fs::write(&index, "Welcome").unwrap();
+        let empty = json!({});
+        let snap = Snapshot {
+            status: &empty,
+            providers: &empty,
+        };
+        let server = |env, secret| {
+            LoopbackServer::bind(0, Some(BearerToken::new(secret).unwrap()))
+                .unwrap()
+                .with_environment(env)
+                .with_web_ui_index_path(index.clone())
+        };
+        let prod = server(
+            RuntimeEnvironment::Production,
+            "0123456789abcdef0123456789abcdef",
+        );
+        let stage = server(
+            RuntimeEnvironment::Staging,
+            "abcdef0123456789abcdef0123456789",
+        );
+        let get = |server: &LoopbackServer, path: &str, headers: &str| {
+            send_loopback_request(server, &snap, &http_get(path, headers))
+        };
+        let pair = |reply: &str| {
+            reply
+                .split_once("Set-Cookie: ")
+                .unwrap()
+                .1
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let prod_cookie = pair(&get(&prod, "/", ""));
+        let reply = get(&stage, "/", "");
+        let stage_cookie = pair(&reply);
+        assert!(prod_cookie.starts_with("fw_session="));
+        assert!(stage_cookie.starts_with("fw_session_staging="));
+        let tag = reply
+            .split_once("ETag: ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let cached = get(&stage, "/", &format!("If-None-Match: {tag}\r\n"));
+        assert!(cached.starts_with("HTTP/1.1 304"));
+        assert_eq!(pair(&cached), stage_cookie);
+        let both = format!("Cookie: {prod_cookie}; {stage_cookie}\r\n");
+        for (daemon, own, other) in [
+            (&prod, &prod_cookie, &stage_cookie),
+            (&stage, &stage_cookie, &prod_cookie),
+        ] {
+            assert!(get(daemon, "/v1/status", &both).starts_with("HTTP/1.1 200"));
+            let wrong_name = other.split_once('=').unwrap().0;
+            let secret = own.split_once('=').unwrap().1;
+            for bad in [format!("{wrong_name}={secret}"), format!("{own}; {own}")] {
+                assert!(
+                    get(daemon, "/v1/status", &format!("Cookie: {bad}\r\n"))
+                        .starts_with("HTTP/1.1 401")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn auth_store_loopback_login_reset_logout_and_break_glass() {
+        check_browser_auth(RuntimeEnvironment::Production, "fw_session", "fw_session_staging");
+        check_browser_auth(RuntimeEnvironment::Staging, "fw_session_staging", "fw_session");
+    }
+
+    fn check_browser_auth(environment: RuntimeEnvironment, name: &str, other: &str) {
         let dir = temp_dir("browser-auth");
         let index = dir.join("index.html");
         fs::write(&index, "Welcome").unwrap();
         let secret = "0123456789abcdef0123456789abcdef";
         let server = LoopbackServer::bind(0, Some(BearerToken::new(secret).unwrap()))
             .unwrap()
+            .with_environment(environment)
             .with_rw_options(dir.clone(), dir.clone())
             .with_web_ui_index_path(index);
         let empty = json!({});
@@ -13868,7 +13933,7 @@ pub(crate) mod tests {
         assert!(status("").contains(r#""enabled":false"#));
         let codes = crate::auth_store::init(&dir, "owner", "test").unwrap();
         assert!(!send(http_get("/", "")).contains("Set-Cookie:"));
-        let legacy = format!("Cookie: fw_session={secret}\r\n");
+        let legacy = format!("Cookie: {name}={secret}\r\n");
         let bearer = format!("Authorization: Bearer {secret}\r\n");
         let api = |headers: &str| send(http_get("/v1/status", headers));
         assert!(api(&legacy).starts_with("HTTP/1.1 401"));
@@ -13879,7 +13944,8 @@ pub(crate) mod tests {
             assert!(r.contains("HttpOnly; SameSite=Strict; Secure"));
             assert!(!r.contains(secret));
             let pair = r.split_once("Set-Cookie: ").unwrap().1.split(';').next().unwrap();
-            format!("Cookie: {pair}\r\n")
+            assert!(pair.starts_with(&format!("{name}=")));
+            format!("Cookie: {other}=other; {pair}\r\n")
         };
         for path in ["/v1/auth/login", "/v1/auth/reset", "/v1/auth/logout"] {
             for origin in ["https://example.org", "http://127.0.0.1:7778", "null",
@@ -13891,12 +13957,14 @@ pub(crate) mod tests {
         let first = login();
         assert!(status(&first).contains(r#""authenticated":true"#));
         assert!(api(&first).starts_with("HTTP/1.1 200"));
-        assert!(send(http_post("/v1/auth/logout", b"", &first)).contains("Max-Age=0"));
+        let logout = send(http_post("/v1/auth/logout", b"", &first));
+        assert!(logout.contains(&format!("Set-Cookie: {name}=;")) && logout.contains("Max-Age=0"));
         assert!(api(&first).starts_with("HTTP/1.1 401"));
         let second = login();
         let reset = json!({"recovery_code":codes[0],"new_password":"replacement"}).to_string();
         let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), "Origin: https://127.0.0.1:7777\r\n"));
         let reply = request();
+        assert!(reply.contains(&format!("Set-Cookie: {name}=;")) && reply.contains("Max-Age=0"));
         let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["recovery_codes"].as_array().unwrap().len(), 10);
         assert!(request().starts_with("HTTP/1.1 401"));

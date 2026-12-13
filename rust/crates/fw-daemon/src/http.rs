@@ -191,7 +191,18 @@ pub enum RuntimeEnvironment {
     Staging,
 }
 
+const PRODUCTION_SESSION_COOKIE: &str = "fw_session";
+const STAGING_SESSION_COOKIE: &str = "fw_session_staging";
+
 impl RuntimeEnvironment {
+    // Browsers scope cookies to the host, regardless of the daemon port.
+    const fn session_cookie(self) -> &'static str {
+        match self {
+            Self::Production => PRODUCTION_SESSION_COOKIE,
+            Self::Staging => STAGING_SESSION_COOKIE,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Production => ENVIRONMENT_PRODUCTION,
@@ -2043,6 +2054,7 @@ pub struct BearerToken {
     digest: [u8; 32],
     secret: String,
     browser: auth::Browser,
+    pub(crate) session_cookie: &'static str,
 }
 impl BearerToken {
     /// Accept a token68 secret of [`MIN_TOKEN_LEN`]..=[`MAX_TOKEN_LEN`] characters.
@@ -2058,6 +2070,7 @@ impl BearerToken {
             digest: Sha256::digest(token.as_bytes()).into(),
             secret: token.to_owned(),
             browser: auth::Browser::Legacy,
+            session_cookie: PRODUCTION_SESSION_COOKIE,
         })
     }
     /// Raw token string for crate-internal `Set-Cookie` emission on `GET /`.
@@ -2080,10 +2093,10 @@ impl BearerToken {
             && is_token68(credential)
             && self.matches(credential)
     }
-    /// Check a `Cookie` header value for a single `fw_session=<token68>` pair.
-    /// Missing, malformed, or duplicate `fw_session` entries never match.
+    /// Check a `Cookie` header value for this environment's session cookie.
+    /// Missing, malformed, or duplicate session entries never match.
     pub fn authorizes_cookie(&self, header: Option<&str>) -> bool {
-        let Some(credential) = auth::credential(header) else {
+        let Some(credential) = auth::credential(header, self.session_cookie) else {
             return false;
         };
         credential.len() <= MAX_TOKEN_LEN
@@ -2787,7 +2800,7 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Head<'_>, Response> {
 ///
 /// When `Authorization` is present, only Bearer auth is checked (never falling back to
 /// cookies). When `Authorization` is absent and `cookie_auth_enabled` is true (i.e.
-/// `web_host.web_ui_index_path` is configured), accepts `Cookie: fw_session=<token>`.
+/// `web_host.web_ui_index_path` is configured), accepts the environment-specific session cookie.
 fn authorized(head: &Head<'_>, token: &BearerToken, cookie_auth_enabled: bool) -> bool {
     if head.authorization.is_some() {
         return token.authorizes(head.authorization);
@@ -5786,9 +5799,15 @@ fn route_full(
     let root = services.rag_policy.map(RagPolicyStore::state_dir)
         .or_else(|| services.web_host?.core_dir.as_deref());
     let seconds = now.timestamp().max(0) as u64;
+    let cookie = services.environment.session_cookie();
     if auth::is_route(head.path) {
-        return auth::respond(raw, root, "loopback", seconds, false);
+        return auth::respond(raw, root, "loopback", seconds, false, cookie);
     }
+    let env_token = token.filter(|t| t.session_cookie != cookie).map(|t| BearerToken {
+        session_cookie: cookie,
+        ..t.clone()
+    });
+    let token = env_token.as_ref().or(token);
     let scoped = token.and_then(|t| auth::scoped(t, root, &head, "loopback", seconds));
     let token = scoped.as_ref().or(token);
     let web_host_uploads = services
@@ -6977,6 +6996,9 @@ impl LoopbackServer {
     /// Set the runtime environment reported by `/v1/health` and `/v1/status`.
     pub fn with_environment(mut self, environment: RuntimeEnvironment) -> Self {
         self.environment = environment;
+        if let Some(token) = &mut self.token {
+            token.session_cookie = environment.session_cookie();
+        }
         self
     }
     /// Configure T3 instances for quota, model discovery and prompt routing.
@@ -7460,7 +7482,9 @@ impl LoopbackServer {
             };
             let start = head.body_start;
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
-                let response = auth::respond(&raw, root, &source, seconds, tls.is_some());
+                let response = auth::respond(
+                    &raw, root, &source, seconds, tls.is_some(), self.environment.session_cookie(),
+                );
                 write_response(&mut stream, response);
             }
             return Ok(true);

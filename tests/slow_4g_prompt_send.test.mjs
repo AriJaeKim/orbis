@@ -9,7 +9,7 @@ const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
 
 test("all 401 cookie refresh and ETag root fetches use HEAD / instead of downloading index.html", () => {
   const rootFetchMatches = html.match(/(?:fetch|origFetch)\("\/",\s*\{[^}]*\}/g) || [];
-  assert.ok(rootFetchMatches.length >= 8, `expected at least 8 root fetch sites, found ${rootFetchMatches.length}`);
+  assert.equal(rootFetchMatches.length, 2, "only shared auth recovery and ETag checks should fetch the root");
   for (const snippet of rootFetchMatches) {
     assert.match(snippet, /method:\s*"HEAD"/, `root fetch must use HEAD: ${snippet}`);
   }
