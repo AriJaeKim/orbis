@@ -890,8 +890,10 @@ impl Drop for Fixture {
 }
 
 #[cfg(test)]
+mod retrieval;
+
+#[cfg(test)]
 mod tests {
-    mod retrieval;
     use super::*;
 
     #[test]
@@ -1063,16 +1065,16 @@ mod tests {
     const TEST_TICK: Duration = Duration::from_millis(40);
     const TEST_POLL: Duration = Duration::from_millis(5);
 
-    struct AutoFixture {
+    pub(super) struct AutoFixture {
         _fixture: Fixture,
-        root: PathBuf,
-        path: PathBuf,
-        store: RagPolicyStore,
-        state: Arc<SyncJob>,
+        pub(super) root: PathBuf,
+        pub(super) path: PathBuf,
+        pub(super) store: RagPolicyStore,
+        pub(super) state: Arc<SyncJob>,
     }
 
     impl AutoFixture {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let fixture = Fixture::new();
             let dir = storage::tests::temp_root(label);
             let path = dir.join("symbols.sqlite3");
@@ -1115,7 +1117,7 @@ mod tests {
             self.state.1.lock().unwrap().skipped_reason
         }
 
-        fn files(&self) -> i64 {
+        pub(super) fn files(&self) -> i64 {
             let db = rusqlite::Connection::open(&self.path).unwrap();
             db.busy_timeout(TEST_WAIT).unwrap();
             db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))

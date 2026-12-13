@@ -1,3 +1,4 @@
+use super::tests::AutoFixture;
 use super::*;
 use crate::{
     dynamic_rag::{
