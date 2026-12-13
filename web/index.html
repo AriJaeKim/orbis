@@ -74,8 +74,9 @@ function fwOnReconnect(recover) {
   window.fetch = async function (input, init) {
     const res = await origFetch(input, init);
     if (res.status !== 401) return res;
-    const url = typeof input === "string" ? input : input?.url || "";
-    if (!/^\/(api|v1)\//.test(url) && !url.startsWith(location.origin + "/api/") && !url.startsWith(location.origin + "/v1/")) return res;
+    const url = new URL(input?.url ?? input, document.baseURI || location.origin);
+    // A failed login or reset consumes a credential attempt. Never replay it.
+    if (url.origin !== location.origin || !/^\/(api|v1)\//.test(url.pathname) || url.pathname.startsWith("/v1/auth/")) return res;
     const signal = init?.signal ?? input?.signal;
     const refreshed = await refreshSessionCookie(signal);
     if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
@@ -36084,11 +36085,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     const CHAT_STATUS_TIMEOUT_MS = 10000;
-    let statusPending = false;
+    let statusPending = null;
     let chatPromptId = "";
-    refreshOrchLiveStatus = async (recover = false) => {
-      if (demo || (!recover && !isOrchVisible()) || statusPending) return;
-      statusPending = true;
+    refreshOrchLiveStatus = async (reason = "poll") => {
+      if (demo || (reason === "poll" && !isOrchVisible())) return;
+      if (statusPending) {
+        if (reason === "reconnect" && !statusPending.followUp) statusPending.queued = true;
+        return;
+      }
+      statusPending = { followUp: reason === "followUp", queued: false };
       try {
         const statusUrl = "/api/status" + (chatPromptId ? "?prompt=" + encodeURIComponent(chatPromptId) : "");
         const data = await fwTimedRequest(CHAT_STATUS_TIMEOUT_MS, async signal => {
@@ -36104,9 +36109,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           try { window.__fwRefreshOrchPipeline(); } catch (_) {}
         }
       } catch { setStatus("Offline", "blocked"); }
-      finally { statusPending = false; }
+      finally {
+        const { queued } = statusPending;
+        statusPending = null;
+        if (queued) void refreshOrchLiveStatus("followUp");
+      }
     };
-    fwOnReconnect(() => refreshOrchLiveStatus(true));
+    fwOnReconnect(() => refreshOrchLiveStatus("reconnect"));
 
     function copySelectOptions(src, dst) {
       if (!src || !dst) return;
@@ -55686,12 +55695,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (projects.length > 0 || projectsHydrationInFlight) return;
     projectsHydrationInFlight = true;
     const fetchInit = { credentials: "same-origin", cache: "no-store" };
-    const fetchWithAuthRetry = async (url) => {
-      let res = await fetch(url, fetchInit).catch(() => null);
-      if (res && res.status === 401) {
-        await fetch("/", Object.assign({ method: "HEAD" }, fetchInit)).catch(() => null);
-        res = await fetch(url, fetchInit).catch(() => null);
-      }
+    const fetchWorkspaceJson = async (url) => {
+      const res = await fetch(url, fetchInit).catch(() => null);
       return res && res.ok ? res.json().catch(() => null) : null;
     };
     const makeProjectFromName = (rawName, goalText, repoTagText, idx) => {
@@ -55718,8 +55723,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     };
     try {
       const [treeData, threadsData] = await Promise.all([
-        fetchWithAuthRetry("/v1/workspace/tree"),
-        fetchWithAuthRetry("/v1/threads?limit=100&archived=false")
+        fetchWorkspaceJson("/v1/workspace/tree"),
+        fetchWorkspaceJson("/v1/threads?limit=100&archived=false")
       ]);
       const seenSlugs = new Set();
       const discovered = [];
@@ -70904,6 +70909,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   if (clearBtn) clearBtn.addEventListener("click", resetToNewChat);
 
   let allSchedules = [];
+  let scheduleGeneration = 0;
+  let appliedScheduleGeneration = 0;
 
   function normStatus(obj) {
     if (!obj || typeof obj !== "object") return "";
@@ -73439,6 +73446,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   window.__fwRefreshSideChats = renderSideChatsBar;
 
   async function fetchSchedulesForChats(force) {
+    const generation = ++scheduleGeneration;
     const reqEpoch = Number(window.__fwLivePollEpoch || 0);
     const graceMs = Number(window.__fwPollInteractionGraceMs) || THREAD_POLL_GRACE_MS;
     try {
@@ -73446,6 +73454,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (!force && (reqEpoch !== Number(window.__fwLivePollEpoch || 0) || (Date.now() - Number(window.__fwLastUserInteractionMs || 0)) < graceMs)) {
         return;
       }
+      // Keep slow links updating even if the next poll has already started.
+      if (generation < appliedScheduleGeneration) return;
+      appliedScheduleGeneration = generation;
       allSchedules = Array.isArray(data.items)
         ? data.items
         : (Array.isArray(data.schedules) ? data.schedules : (Array.isArray(data) ? data : []));
@@ -73503,13 +73514,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   // Join overlapping reads of the same list. Only a successful mutation invalidates them.
-  async function pollChatList(key, url, force) {
+  async function pollChatList(key, url, force, reason) {
     const current = threadPolls.get(key);
     if (current) {
       if (force) current.force = true;
+      // Coalesce wake events behind a stale socket, without chaining retries.
+      if (reason === "reconnect" && !current.followUp) current.queued = true;
       return;
     }
-    const poll = { force, epoch: window.__fwLivePollEpoch };
+    const poll = { force, epoch: window.__fwLivePollEpoch, followUp: reason === "followUp", queued: false };
     threadPolls.set(key, poll);
     try {
       const data = await fetchChatList(url, key === "active" ? threadsUrl : null);
@@ -73554,20 +73567,21 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (threadPolls.get(key) === poll) {
         threadPolls.delete(key);
         syncThreadError();
-        if (key === "active") fetchSchedulesForChats(poll.force);
+        if (poll.queued) void pollChatList(key, url, true, "followUp");
+        else if (key === "active") fetchSchedulesForChats(poll.force);
       }
     }
   }
 
-  function fetchThreads(force) {
-    const active = pollChatList("active", threadsUrl + "&archived=false", force);
-    void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, force);
-    if (activeFilter === "archived") void pollChatList("archived", threadsUrl + "&archived=true", force);
+  function fetchThreads(force, reason) {
+    const active = pollChatList("active", threadsUrl + "&archived=false", force, reason);
+    void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, force, reason);
+    if (activeFilter === "archived") void pollChatList("archived", threadsUrl + "&archived=true", force, reason);
     return active;
   }
 
   threadError.querySelector("button").addEventListener("click", () => fetchThreads(true));
-  fwOnReconnect(() => fetchThreads(true));
+  fwOnReconnect(() => fetchThreads(true, "reconnect"));
 
   function updateFloatingPill() {
     updateFloatingPillCounts();

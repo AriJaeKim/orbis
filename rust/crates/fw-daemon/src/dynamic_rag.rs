@@ -3453,6 +3453,7 @@ mod tests {
 
         let make_head = |method: &'static str, body: &'static [u8]| Head {
             tls_group: "unknown",
+            secure_cookie: false,
             method,
             path: DYNAMIC_RAG_POLICY_PATH,
             query: None,

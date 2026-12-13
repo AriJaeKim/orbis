@@ -7254,6 +7254,7 @@ fn serve_web_ui_index_response(
     token: Option<&BearerToken>,
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
+    secure_cookie: bool,
 ) -> Response {
     let path = match resolve_web_ui_index_path(cfg) {
         Ok(p) => p,
@@ -7283,9 +7284,10 @@ fn serve_web_ui_index_response(
     });
     let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
     let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {
+        let secure = if secure_cookie { "; Secure" } else { "" };
         ("Set-Cookie", format!(
-            "{}={}; HttpOnly; SameSite=Strict; Path=/",
-            tok.session_cookie, tok.raw_token()
+            "{}={}; HttpOnly; SameSite=Strict; Path=/{secure}",
+            tok.environment.session_cookie(), tok.raw_token()
         ))
     });
     if if_none_match.is_some_and(|h| none_match(h, tag)) {
@@ -7331,7 +7333,7 @@ fn serve_web_ui_index_response(
 /// `ETag`, and `Cache-Control: no-cache`, enforcing strict regular-file, no-reparse,
 /// zero-traversal, and bounded-size checks. Returns `404` when unconfigured.
 pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
-    respond_web_ui_index_with_token(query, config, None, None, None)
+    respond_web_ui_index_with_token(query, config, None, None, None, false)
 }
 
 /// Handle `GET /` (or `HEAD /`) with optional daemon [`BearerToken`], `Accept-Encoding`,
@@ -7349,6 +7351,7 @@ pub(crate) fn respond_web_ui_index_with_token(
     token: Option<&BearerToken>,
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
+    secure_cookie: bool,
 ) -> Response {
     if query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
@@ -7356,7 +7359,7 @@ pub(crate) fn respond_web_ui_index_with_token(
     let Some(cfg) = config else {
         return error(404, "not_found");
     };
-    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match)
+    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match, secure_cookie)
 }
 
 /// Handle SPA client-side fallback routes (e.g. `GET /settings`, `GET /threads/abc`)
@@ -7367,6 +7370,7 @@ pub(crate) fn respond_web_ui_spa_fallback_with_token(
     token: Option<&BearerToken>,
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
+    secure_cookie: bool,
 ) -> Response {
     let Some(cfg) = config else {
         return error(404, "not_found");
@@ -7374,7 +7378,7 @@ pub(crate) fn respond_web_ui_spa_fallback_with_token(
     if cfg.ui_dir.is_none() {
         return error(404, "not_found");
     }
-    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match)
+    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match, secure_cookie)
 }
 
 /// Returns `true` when `path` is eligible for SPA `index.html` fallback while `ui_dir`
@@ -13878,7 +13882,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .to_owned()
         };
-        let prod_cookie = pair(&get(&prod, "/", ""));
+        let plain = get(&prod, "/", "");
+        let prod_cookie = pair(&plain);
+        let cookie = format!("Set-Cookie: {prod_cookie}; HttpOnly; SameSite=Strict; Path=/");
+        assert!(plain.contains(&format!("{cookie}\r\n")));
+        let https = get(&prod, "/", "X-Forwarded-Proto: https\r\n");
+        assert!(https.contains(&format!("{cookie}; Secure\r\n")));
         let reply = get(&stage, "/", "");
         let stage_cookie = pair(&reply);
         assert!(prod_cookie.starts_with("fw_session="));
@@ -13955,6 +13964,21 @@ pub(crate) mod tests {
             }
         }
         let first = login();
+        // A cookie renamed for the other daemon must fail even with --shared-state.
+        let peer_environment = match environment {
+            RuntimeEnvironment::Production => RuntimeEnvironment::Staging,
+            RuntimeEnvironment::Staging => RuntimeEnvironment::Production,
+        };
+        let peer = LoopbackServer::bind(0, Some(BearerToken::new(secret).unwrap()))
+            .unwrap()
+            .with_environment(peer_environment)
+            .with_rw_options(dir.clone(), dir.clone())
+            .with_web_ui_index_path(dir.join("index.html"));
+        let id = first.rsplit_once('=').unwrap().1;
+        let renamed = format!("Cookie: {other}={id}");
+        let peer_get = |path| send_loopback_request(&peer, &snap, &http_get(path, &renamed));
+        assert!(peer_get("/v1/auth/status").contains(r#""authenticated":false"#));
+        assert!(peer_get("/v1/status").starts_with("HTTP/1.1 401"));
         assert!(status(&first).contains(r#""authenticated":true"#));
         assert!(api(&first).starts_with("HTTP/1.1 200"));
         let logout = send(http_post("/v1/auth/logout", b"", &first));

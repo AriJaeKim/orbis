@@ -8,16 +8,12 @@ const INDEX_HTML_PATH = path.resolve(import.meta.dirname, "..", "web", "index.ht
 const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
 
 test("all 401 cookie refresh and ETag root fetches use HEAD / instead of downloading index.html", () => {
-  const rootFetchMatches = html.match(/(?:fetch|origFetch)\("\/",\s*\{[^}]*\}/g) || [];
+  const rootFetchMatches = [...html.matchAll(/(?:fetch|origFetch)\(\s*["']\/["']/g)];
   assert.equal(rootFetchMatches.length, 2, "only shared auth recovery and ETag checks should fetch the root");
-  for (const snippet of rootFetchMatches) {
-    assert.match(snippet, /method:\s*"HEAD"/, `root fetch must use HEAD: ${snippet}`);
+  for (const match of rootFetchMatches) {
+    const options = html.slice(match.index + match[0].length, match.index + 200);
+    assert.match(options, /^\s*,\s*\{[^}]*\bmethod:\s*["']HEAD["']/, "root fetch must use HEAD");
   }
-  assert.doesNotMatch(
-    html,
-    /await fetch\("\/",\s*fetchInit\)/,
-    "root 401 cookie refresh must wrap fetchInit with method: HEAD"
-  );
 });
 
 test("online reconnect listener probes lightweight /v1/health instead of heavy /api/live", () => {

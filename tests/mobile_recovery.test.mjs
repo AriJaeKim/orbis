@@ -20,11 +20,27 @@ function setup(t, fetch) {
   const window = new EventTarget();
   const document = new EventTarget();
   Object.assign(window, { fetch, document, location: { origin: "https://example.test" },
-    setTimeout, clearTimeout, AbortController, DOMException, CustomEvent, window });
+    setTimeout, clearTimeout, URL, AbortController, DOMException, CustomEvent, window });
   const ctx = vm.createContext(window);
   vm.runInContext(network, ctx);
   return ctx;
 }
+
+test("a rejected login or reset is submitted once without cookie refresh", async t => {
+  const calls = [];
+  const ctx = setup(t, async input => {
+    calls.push(input);
+    return response(input === "/" ? 200 : 401);
+  });
+  const inputs = ["/v1/auth/login", "https://example.test/v1/auth/reset",
+    new Request("https://example.test/v1/auth/login", { method: "POST" }),
+    new URL("https://example.test/v1/auth/login"), "/v1/other/../auth/reset"];
+  for (const input of inputs) {
+    const result = await ctx.fetch(input, { method: "POST", body: "{}" });
+    assert.equal(result.status, 401);
+  }
+  assert.deepEqual(calls, inputs);
+});
 
 test("a hung HEAD releases the shared refresh at the deadline and the next 401 recovers", async t => {
   const heads = [];
@@ -157,6 +173,57 @@ test("online, pageshow, bfcache restore, visibility and resume recover status an
     await tick();
     assert.equal(ctx.status, "Connected");
   }
+});
+
+test("reconnect during stale status and thread reads queues just one fresh read of each", async t => {
+  const status = [], threads = [];
+  const ctx = chats(t, async url => {
+    if (url.startsWith("/v1/delegates")) return response(200, []);
+    const pending = url === "/api/status" ? status : threads;
+    return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+  });
+  ctx.isOrchVisible = () => true;
+  ctx.refreshOrchLiveStatus();
+  ctx.fetchThreads();
+  const reconnect = () => {
+    ctx.dispatchEvent(new Event("online"));
+    ctx.dispatchEvent(new Event("pageshow"));
+    ctx.document.dispatchEvent(new Event("resume"));
+  };
+  reconnect();
+  assert.deepEqual([status.length, threads.length], [1, 1]);
+  status[0].reject(new Error("stale socket"));
+  await tick();
+  assert.deepEqual([status.length, threads.length], [2, 1]);
+  threads[0].reject(new Error("stale socket"));
+  await tick();
+  assert.deepEqual([status.length, threads.length], [2, 2]);
+  reconnect();
+  status[1].resolve(response(200, { connected: true }));
+  threads[1].resolve(response(200, [{ id: "fresh", title: "After resume" }]));
+  await tick();
+  assert.deepEqual([status.length, threads.length], [2, 2]);
+  assert.equal(ctx.status, "Connected");
+  assert.equal(ctx.banner.hidden, true);
+  assert.match(ctx.listEl.innerHTML, /After resume/);
+});
+
+test("a slow schedule poll cannot overwrite a newer refresh", async t => {
+  const pending = [];
+  const ctx = chats(t, async url => {
+    assert.equal(url, "/v1/schedules");
+    return new Promise(resolve => pending.push(resolve));
+  });
+  vm.runInContext(between("let allSchedules = [];", "function normStatus") +
+    between("async function fetchSchedulesForChats", "window.__fwRefreshChatThreadsList ="), ctx);
+  const older = ctx.fetchSchedulesForChats();
+  const newer = ctx.fetchSchedulesForChats(true);
+  pending[1](response(200, { items: [{ id: "new" }] }));
+  await newer;
+  assert.equal(vm.runInContext("allSchedules[0].id", ctx), "new");
+  pending[0](response(200, { items: [{ id: "old" }] }));
+  await older;
+  assert.equal(vm.runInContext("allSchedules[0].id", ctx), "new");
 });
 
 test("an uncertain prompt stays out of the offline queue and retries once in its original thread", async t => {

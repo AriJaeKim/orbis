@@ -184,7 +184,8 @@ pub const ENVIRONMENT_STAGING: &str = "staging";
 
 /// Runtime environment reported by `/v1/health` and `/v1/status` so UI and CLI
 /// clients can distinguish staging from production daemons.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RuntimeEnvironment {
     #[default]
     Production,
@@ -196,7 +197,7 @@ const STAGING_SESSION_COOKIE: &str = "fw_session_staging";
 
 impl RuntimeEnvironment {
     // Browsers scope cookies to the host, regardless of the daemon port.
-    const fn session_cookie(self) -> &'static str {
+    pub(crate) const fn session_cookie(self) -> &'static str {
         match self {
             Self::Production => PRODUCTION_SESSION_COOKIE,
             Self::Staging => STAGING_SESSION_COOKIE,
@@ -2054,7 +2055,7 @@ pub struct BearerToken {
     digest: [u8; 32],
     secret: String,
     browser: auth::Browser,
-    pub(crate) session_cookie: &'static str,
+    pub(crate) environment: RuntimeEnvironment,
 }
 impl BearerToken {
     /// Accept a token68 secret of [`MIN_TOKEN_LEN`]..=[`MAX_TOKEN_LEN`] characters.
@@ -2070,7 +2071,7 @@ impl BearerToken {
             digest: Sha256::digest(token.as_bytes()).into(),
             secret: token.to_owned(),
             browser: auth::Browser::Legacy,
-            session_cookie: PRODUCTION_SESSION_COOKIE,
+            environment: RuntimeEnvironment::Production,
         })
     }
     /// Raw token string for crate-internal `Set-Cookie` emission on `GET /`.
@@ -2096,7 +2097,7 @@ impl BearerToken {
     /// Check a `Cookie` header value for this environment's session cookie.
     /// Missing, malformed, or duplicate session entries never match.
     pub fn authorizes_cookie(&self, header: Option<&str>) -> bool {
-        let Some(credential) = auth::credential(header, self.session_cookie) else {
+        let Some(credential) = auth::credential(header, self.environment.session_cookie()) else {
             return false;
         };
         credential.len() <= MAX_TOKEN_LEN
@@ -2612,6 +2613,7 @@ fn loopback_host(host: &str) -> bool {
 
 pub(crate) struct Head<'a> {
     pub(crate) tls_group: &'static str,
+    pub(crate) secure_cookie: bool,
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
@@ -2663,6 +2665,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     }
     let mut host = None;
     let mut if_none_match = None;
+    let mut secure_cookie = false;
     let mut if_modified_since = None;
     let mut authorization = None;
     let mut cookie = None;
@@ -2688,6 +2691,8 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             if host.replace(value).is_some() {
                 return Err(error(400, "duplicate_host"));
             }
+        } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
+            secure_cookie |= value.eq_ignore_ascii_case("https");
         } else if name.eq_ignore_ascii_case("if-modified-since") {
             // Repeated dates are invalid. Keep an unparseable sentinel for all repeats.
             if_modified_since = Some(if if_modified_since.is_some() { "" } else { value });
@@ -2755,6 +2760,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     };
     Ok(Head {
         tls_group: "unknown",
+        secure_cookie,
         method,
         path,
         query,
@@ -5799,12 +5805,12 @@ fn route_full(
     let root = services.rag_policy.map(RagPolicyStore::state_dir)
         .or_else(|| services.web_host?.core_dir.as_deref());
     let seconds = now.timestamp().max(0) as u64;
-    let cookie = services.environment.session_cookie();
+    let environment = services.environment;
     if auth::is_route(head.path) {
-        return auth::respond(raw, root, "loopback", seconds, false, cookie);
+        return auth::respond(raw, root, "loopback", seconds, false, environment);
     }
-    let env_token = token.filter(|t| t.session_cookie != cookie).map(|t| BearerToken {
-        session_cookie: cookie,
+    let env_token = token.filter(|t| t.environment != environment).map(|t| BearerToken {
+        environment,
         ..t.clone()
     });
     let token = env_token.as_ref().or(token);
@@ -6064,6 +6070,7 @@ fn respond_preflighted(
             token,
             head.accept_encoding.as_deref(),
             head.if_none_match,
+            head.secure_cookie,
         );
     }
     if res == Resource::WebUiSpaFallback {
@@ -6072,6 +6079,7 @@ fn respond_preflighted(
             token,
             head.accept_encoding.as_deref(),
             head.if_none_match,
+            head.secure_cookie,
         );
     }
     if let Resource::WebUiAsset(asset_rel) = res {
@@ -6997,7 +7005,7 @@ impl LoopbackServer {
     pub fn with_environment(mut self, environment: RuntimeEnvironment) -> Self {
         self.environment = environment;
         if let Some(token) = &mut self.token {
-            token.session_cookie = environment.session_cookie();
+            token.environment = environment;
         }
         self
     }
@@ -7483,7 +7491,7 @@ impl LoopbackServer {
             let start = head.body_start;
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let response = auth::respond(
-                    &raw, root, &source, seconds, tls.is_some(), self.environment.session_cookie(),
+                    &raw, root, &source, seconds, tls.is_some(), self.environment,
                 );
                 write_response(&mut stream, response);
             }
@@ -7629,6 +7637,7 @@ impl LoopbackServer {
             && let Some(res) = resource(head.path)
         {
             head.tls_group = stream.group;
+            head.secure_cookie |= tls.is_some();
             if let Resource::LocalLlm(action) = res {
                 let unavailable = |code| {
                     let mut response = error(503, code);
