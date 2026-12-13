@@ -1,15 +1,31 @@
 #[test]
 fn runtime_admission_replays_web_detached_and_scheduled_routes() {
     use crate::schedules::ScheduleDispatcher;
-    for (prompt, high, configured, offline, missing) in [
-        ("summarize documentation", false, false, false, false),
-        ("review oauth login", true, false, false, false),
-        ("summarize documentation", false, true, false, false),
-        ("review oauth login", true, true, false, false),
-        ("review oauth login", true, false, true, false),
-        ("summarize documentation", false, true, true, false),
-        ("summarize documentation", false, false, false, true),
-        ("review oauth login", true, false, false, true),
+    for (prompt, high, configured, offline, missing, model) in [
+        ("summarize documentation", false, false, false, false, None),
+        ("review oauth login", true, false, false, false, None),
+        ("summarize documentation", false, true, false, false, None),
+        ("review oauth login", true, true, false, false, None),
+        ("review oauth login", true, false, true, false, None),
+        ("summarize documentation", false, true, true, false, None),
+        ("summarize documentation", false, false, false, true, None),
+        ("review oauth login", true, false, false, true, None),
+        (
+            "review oauth login",
+            true,
+            false,
+            true,
+            false,
+            Some("gpt-6.2-sol"),
+        ),
+        (
+            "summarize documentation",
+            false,
+            false,
+            false,
+            false,
+            Some("gemini-4-carbon"),
+        ),
     ] {
         let dir = crate::storage::tests::temp_root("admission-replay");
         let toggles = ToggleStore::new(&dir);
@@ -40,7 +56,7 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
         };
         let mut outcomes = Vec::new();
         for detached in [false, true] {
-            let body = json!({"prompt":prompt,"provider":"auto","ad_hoc":detached});
+            let body = json!({"prompt":prompt,"provider":"auto","ad_hoc":detached,"model":model});
             let resp = respond_api_prompt_with_all_stores(
                 None,
                 body.to_string().as_bytes(),
@@ -54,7 +70,7 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
             );
             let data = parse_json_body(&resp);
             let result = match resp.status {
-                503 => Err(data["error"]["code"].as_str().unwrap().to_owned()),
+                400 | 503 => Err(data["error"]["code"].as_str().unwrap().to_owned()),
                 202 if detached => {
                     let id = data["thread_id"].as_str().unwrap();
                     let deadline = Instant::now() + Duration::from_secs(5);
@@ -78,6 +94,7 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
         }
         let mut run = schedule_run_for_fallback_test();
         run.prompt = prompt.into();
+        run.model = model.map(str::to_owned);
         let result = dispatcher
             .with_cloud_fallback_snapshot(Arc::new(move || {
                 Some((status.clone(), providers.clone()))
@@ -88,7 +105,10 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
         assert_eq!(outcomes[0], outcomes[1], "{prompt}");
         assert_eq!(outcomes[0], outcomes[2], "{prompt}");
         let (result, calls) = &outcomes[0];
-        if offline {
+        if model == Some("gemini-4-carbon") {
+            assert_eq!(result.as_ref().unwrap_err(), "forbidden_model");
+            assert!(calls.is_empty());
+        } else if offline {
             assert_eq!(
                 result.as_ref().unwrap_err(),
                 if configured {

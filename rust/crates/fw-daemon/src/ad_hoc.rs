@@ -724,8 +724,8 @@ impl AdHocStore {
             status: AdHocStatus::Running,
             reply: None,
             error: None,
-            category: auto_route_policy.as_ref().map(|p| p.category.clone()),
-            is_high_risk: auto_route_policy.as_ref().is_some_and(|p| p.is_high_risk),
+            category: auto_route_policy.map(|p| p.category.clone()),
+            is_high_risk: auto_route_policy.is_some_and(|p| p.is_high_risk),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             finished_at_ms: None,
@@ -733,7 +733,7 @@ impl AdHocStore {
         };
         self.insert_running(record.clone())?;
 
-        let rag_category = match auto_route_policy.as_ref() {
+        let rag_category = match auto_route_policy {
             Some(policy) => policy.category.clone(),
             None => auto_policy
                 .and_then(|store| store.load().ok())

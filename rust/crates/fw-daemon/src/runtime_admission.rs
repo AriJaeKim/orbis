@@ -51,6 +51,13 @@ impl Admission<'_> {
         snap: &Snapshot<'_>,
         now: DateTime<Utc>,
     ) -> Result<Route, Denial> {
+        if self
+            .requested_model
+            .as_deref()
+            .is_some_and(is_forbidden_model)
+        {
+            return Err(Denial::Code("forbidden_model"));
+        }
         let mut status = snap.status.clone();
         let mut providers = snap.providers.clone();
         if self.tools_required {

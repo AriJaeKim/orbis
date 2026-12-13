@@ -9161,7 +9161,7 @@ fn respond_api_prompt_inner(
     // Pre-execution Dynamic RAG stage: runs right after AutoPolicy classification and before
     // provider dispatch. KV-cache safe: never mutates static system prompts in `history_messages`,
     // attaching bounded retrieved context (<= 6144 bytes, <= 1500ms) ONLY at the user-turn tail.
-    let rag_category = match auto_route_policy.as_ref() {
+    let rag_category = match auto_route_policy {
         Some(policy) => policy.category.clone(),
         None => auto_policy
             .and_then(|store| store.load().ok())
@@ -9392,7 +9392,7 @@ fn respond_api_prompt_inner(
                     body_obj.insert("pending_steers".to_owned(), json!(pending));
                 }
             }
-            if let Some(ref policy) = auto_route_policy {
+            if let Some(policy) = auto_route_policy {
                 body_obj.insert(
                     "auto_classification".to_owned(),
                     json!({
