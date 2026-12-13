@@ -166,10 +166,10 @@ p = Path(sys.argv[1])
 p.parent.mkdir(parents=True, exist_ok=True)
 con = sqlite3.connect(str(p))
 try:
-con.executescript(sys.argv[2])
-con.commit()
+    con.executescript(sys.argv[2])
+    con.commit()
 finally:
-con.close()"#;
+    con.close()"#;
     let Ok(out) = Command::new(exe)
         .args(["-I", "-X", "utf8", "-c", script])
         .arg(db_path.as_os_str())
@@ -178,5 +178,10 @@ con.close()"#;
     else {
         return false;
     };
-    out.status.success()
+    assert!(
+        out.status.success(),
+        "create_sqlite_fixture failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
 }
