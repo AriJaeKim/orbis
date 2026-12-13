@@ -2418,7 +2418,13 @@ impl ScheduleService {
         let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
         let mut report = ScheduleTickReport::default();
         let ram_blocked = || self.ram_above_ceiling();
-        runs.extend(self.take_ready_retries(now_ms, self.limits.max_dispatches_per_tick, &mut report, &ram_blocked));
+        let retry_budget = self
+            .limits
+            .max_dispatches_per_tick
+            .map(|cap| cap.saturating_sub(runs.len()));
+        if retry_budget != Some(0) {
+            runs.extend(self.take_ready_retries(now_ms, retry_budget, &mut report, &ram_blocked));
+        }
         self.dispatch_runs(runs, now_ms, report)
     }
 
@@ -2554,7 +2560,7 @@ impl SchedulerWorker {
                     run_guarded(&|| worker_service.tick(Utc::now().timestamp_millis()));
                     worker_service.wait_for_work(interval, &worker_stop);
                 }
-                while worker_service.pending_runs() > 0 {
+                while !worker_service.lock_pending().is_empty() {
                     run_guarded(&|| worker_service.drain_pending(Utc::now().timestamp_millis()));
                 }
             })?;

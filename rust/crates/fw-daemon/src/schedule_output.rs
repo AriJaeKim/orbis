@@ -112,6 +112,7 @@ impl ScheduleService {
         let mut claims = Vec::new();
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
+        let mut outcome_runs = Vec::with_capacity(runs.len());
         for run in &runs {
             let effective_mode = if run.core_id.is_some() {
                 ExecutionMode::Direct
@@ -300,6 +301,7 @@ impl ScheduleService {
                 finished_at_ms,
                 outcome,
             });
+            outcome_runs.push(run.clone());
         }
         if !outcomes.is_empty()
             && let Err(err) = self.store.record_with_outputs(&outcomes, &outputs)
@@ -307,6 +309,14 @@ impl ScheduleService {
             report
                 .store_error
                 .get_or_insert_with(|| format_error_outcome(&err));
+            let retry_at = now_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(1));
+            let mut retries = self.lock_retries();
+            for run in outcome_runs {
+                retries.waiting.push(RetryEntry {
+                    run,
+                    ready_at_ms: retry_at,
+                });
+            }
         }
         self.record_last_tick(report.clone());
         report
