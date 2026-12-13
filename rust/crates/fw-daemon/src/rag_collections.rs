@@ -343,7 +343,37 @@ pub(crate) fn shard_files(root: &Path) -> Vec<(PathBuf, String, &'static str)> {
     files
 }
 
-fn stats(entry: &Entry, path: Option<&Path>, shard: String, deadline: Instant) -> Value {
+/// The shared docs lexical index. It lives next to the `vectors` directory,
+/// never inside it, so the catalog cannot find it by shard name.
+const DOCS_INDEX_FILE: &str = "docs.sqlite3";
+
+/// Read-only stats for the global `docs` collection when it has no vector
+/// shard of its own but the lexical docs index exists. Counts stay `None` when
+/// the probe cannot read them; they are never invented as zero.
+fn docs_index_stats(entry: &Entry, root: &Path, deadline: Instant) -> Option<Value> {
+    if entry.key.domain != Domain::Docs || entry.key.project_id.is_some() || entry.key.id.is_some()
+    {
+        return None;
+    }
+    let path = root.parent()?.join(DOCS_INDEX_FILE);
+    if !rag_sqlite::validate_sidecars_no_reparse(&path)
+        || !regular_exists_no_follow(&path).unwrap_or(false)
+    {
+        return None;
+    }
+    let (size, modified) = vector_file_stats(&path)?;
+    let probe = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
+        .then(|| rag_sqlite::probe_sqlite_stats_native_until(&path, deadline))
+        .flatten();
+    Some(json!({
+        "vectors": probe.as_ref().and_then(|p| p.vectors),
+        "indexed_chunks": probe.as_ref().and_then(|p| p.chunks),
+        "on_disk_bytes": size,
+        "updated_at": modified.and_then(system_time_to_rfc3339),
+    }))
+}
+
+fn stats(entry: &Entry, root: &Path, path: Option<&Path>, shard: String, deadline: Instant) -> Value {
     let file = path.and_then(|path| {
         let (size, modified) = vector_file_stats(path)?;
         let stats = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
@@ -359,6 +389,15 @@ fn stats(entry: &Entry, path: Option<&Path>, shard: String, deadline: Instant) -
         "model":file.as_ref().and_then(|f| f.2.model.as_deref()),
         "dimensions":file.as_ref().and_then(|f| f.2.dimensions),
         "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)});
+    if path.is_none()
+        && let Some(index) = docs_index_stats(entry, root, deadline)
+    {
+        info["vectors"] = index["vectors"].clone();
+        info["indexed_chunks"] = index["indexed_chunks"].clone();
+        info["on_disk_bytes"] = index["on_disk_bytes"].clone();
+        info["updated_at"] = index["updated_at"].clone();
+        info["stats_source"] = json!("docs_index");
+    }
     if let Some(mode) = entry.retrieval_mode {
         info["retrieval_mode"] = json!(mode);
     }
@@ -796,6 +835,7 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
                     }
                     collections.push(stats(
                         &entry,
+                        root,
                         parts.get(part).map(PathBuf::as_path),
                         entry.key.shard_name(part, parts.len() > 1),
                         deadline,
@@ -911,6 +951,63 @@ mod tests {
 
     fn run(root: &Path, body: Value, personal: bool) -> Result<Value> {
         execute(root, Some(serde_json::from_value(body).unwrap()), personal)
+    }
+
+    fn docs_row(list: &Value) -> &Value {
+        list["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["domain"] == "docs" && v["project_id"].is_null() && v["id"].is_null())
+            .unwrap()
+    }
+
+    #[test]
+    fn global_docs_collection_reports_real_docs_index_stats_and_threads_stay_unknown() {
+        let fw = temp_root("docs-index-stats");
+        let root = fw.join("index/vectors");
+        fs::create_dir_all(&root).unwrap();
+        // Nothing indexed yet: every stat is genuinely unknown, never zero.
+        let list = execute(&root, None, false).unwrap();
+        let docs = docs_row(&list);
+        for field in ["vectors", "indexed_chunks", "on_disk_bytes", "updated_at"] {
+            assert!(docs[field].is_null(), "{field} must stay unknown: {docs}");
+        }
+        assert!(docs.get("stats_source").is_none());
+
+        let conn = Connection::open(fw.join("index").join(DOCS_INDEX_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files(path TEXT);
+            CREATE TABLE chunks(file TEXT, embed_digest TEXT NOT NULL DEFAULT '');
+            INSERT INTO chunks VALUES ('a','d1'),('a','d2'),('b','');",
+        )
+        .unwrap();
+        drop(conn);
+        let list = execute(&root, None, false).unwrap();
+        let docs = docs_row(&list);
+        assert_eq!(docs["vectors"], 2);
+        assert_eq!(docs["indexed_chunks"], 3);
+        assert_eq!(docs["stats_source"], "docs_index");
+        assert!(docs["on_disk_bytes"].as_u64().unwrap() > 0);
+        assert!(docs["updated_at"].is_string());
+        // Threads have no persisted vector index, so they must remain unknown.
+        let threads = list["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["domain"] == "threads")
+            .unwrap();
+        for field in ["vectors", "on_disk_bytes", "updated_at"] {
+            assert!(threads[field].is_null(), "{field}: {threads}");
+        }
+        // A real vector shard always wins over the lexical-index fallback.
+        let key: Key = serde_json::from_value(json!({"domain":"docs"})).unwrap();
+        upsert(&root, &key, "model", "x", Some("org/demo"), &[0., 1.], 2).unwrap();
+        let list = execute(&root, None, false).unwrap();
+        let docs = docs_row(&list);
+        assert_eq!(docs["vectors"], 1);
+        assert!(docs.get("stats_source").is_none());
+        let _ = fs::remove_dir_all(&fw);
     }
 
     #[test]

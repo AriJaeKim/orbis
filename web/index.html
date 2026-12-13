@@ -17602,24 +17602,33 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <details class="panel" id="fwWindows">
             <summary class="panel-head">Context windows</summary>
-            <form class="panel-body">
+            <form class="panel-body fw-cw">
               <strong>Auto-Clear &gt; Auto-Compact</strong>
-              <p>At the clear threshold, only the current prompt, system instructions, pinned context and active restore handoff remain in the request.</p>
-              <fieldset disabled hidden>
-                <label><input type="checkbox" name="auto_clear_enabled"> Auto-Clear</label>
-                <label><input type="checkbox" name="auto_compact_enabled"> Auto-Compact</label>
-                <label><input type="checkbox" name="auto_select_window"> Optimal windows by task, model and effort</label>
-                <p>Blank token limits use existing percentage or trigger settings. Profiles inherit missing limits from global settings.</p>
+              <p class="fw-cw-note">At the clear threshold, only the current prompt, system instructions, pinned context and active restore handoff remain in the request.</p>
+              <fieldset class="fw-cw-fields" disabled hidden>
+                <div class="fw-cw-flags">
+                  <label class="fw-cw-flag"><input type="checkbox" name="auto_clear_enabled"><span>Auto-Clear</span></label>
+                  <label class="fw-cw-flag"><input type="checkbox" name="auto_compact_enabled"><span>Auto-Compact</span></label>
+                  <label class="fw-cw-flag"><input type="checkbox" name="auto_select_window"><span>Optimal windows by task, model and effort</span></label>
+                </div>
+                <p class="fw-cw-note">Blank token limits use existing percentage or trigger settings. Profiles inherit missing limits from global settings.</p>
                 <div data-global></div>
-                <h4>Profiles</h4>
-                <p>The profile with the most matching fields wins. Ties favor model, then task, then effort. Presets use medium effort and the default model capacity.</p>
-                <div data-profiles></div>
-                <select class="settings-input" aria-label="Starting preset"><option value="">Custom profile</option></select>
-                <button type="button" class="keycap-btn" data-add>Add profile</button>
-                <button type="submit" class="keycap-btn is-accent">Save windows</button>
+                <h4 class="fw-cw-heading">Profiles</h4>
+                <p class="fw-cw-note">The profile with the most matching fields wins. Ties favor model, then task, then effort. Presets use medium effort and the default model capacity.</p>
+                <div class="fw-cw-profiles" data-profiles></div>
               </fieldset>
-              <button type="button" class="keycap-btn" data-reload>Reload</button>
-              <output role="status" style="display:block">Open this card to load context window settings.</output>
+              <div class="fw-cw-actions">
+                <div class="fw-cw-tools" data-tools hidden>
+                  <div class="fw-cw-preset">
+                    <span class="fw-cw-caption" aria-hidden="true">Starting preset</span>
+                    <select class="settings-input" aria-label="Starting preset" title="Starting preset for a new profile"><option value="">Custom profile</option></select>
+                  </div>
+                  <button type="button" class="keycap-btn" data-add>Add profile</button>
+                  <button type="submit" class="keycap-btn is-accent">Save windows</button>
+                </div>
+                <button type="button" class="keycap-btn" data-reload>Reload</button>
+              </div>
+              <output class="fw-cw-status" role="status">Open this card to load context window settings.</output>
             </form>
           </details>
 
@@ -78528,6 +78537,8 @@ function openServerOrigin(raw) {
 /* Vector collections: table on desktop, stacked cards on phones (no clipped actions) */
 .fw-vc-wrap { overflow: auto; max-height: 24rem; }
 .fw-vc-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.fw-vc-time { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
+.fw-vc-sub { display: block; font-size: 10px; color: var(--ink-2, #9aa0a6); }
 @media (max-width: 720px) {
   .fw-vc-wrap { overflow: visible; max-height: none; }
   .fw-vc-table, .fw-vc-table tbody { display: block; width: 100% !important; }
@@ -78543,12 +78554,60 @@ function openServerOrigin(raw) {
   .fw-vc-table td.fw-vc-project, .fw-vc-table td.fw-vc-domain { grid-row: 2; font-size: 11px; color: var(--ink-2, #9aa0a6); }
   .fw-vc-table td.fw-vc-project { grid-column: 1 / 3; }
   .fw-vc-table td.fw-vc-domain { grid-column: 3; justify-self: end; }
+  /* The name already says the domain, so do not print the same word twice on a card. */
+  .fw-vc-table td.fw-vc-domain.is-duplicate { display: none; }
+  .fw-vc-table .fw-vc-date, .fw-vc-table .fw-vc-time { display: block; }
   .fw-vc-table td.fw-vc-stat::before {
     content: attr(data-label); display: block; font-size: 10px; text-transform: uppercase;
     letter-spacing: .04em; color: var(--ink-2, #9aa0a6);
   }
   .fw-vc-table td.fw-vc-actions { grid-column: 1 / -1; }
   .fw-vc-table td.fw-vc-actions .mini-btn { flex: 1 1 calc(50% - 6px); min-width: 0; min-height: 36px; white-space: normal; }
+}
+/* Collapsible cards: a real chevron, since display:flex hides the native marker */
+#fwVectorCatalog > summary.panel-head, #fwWindows > summary.panel-head {
+  list-style: none; cursor: pointer; flex-wrap: nowrap; gap: 8px; margin-bottom: 0;
+}
+#fwVectorCatalog > summary.panel-head::-webkit-details-marker, #fwWindows > summary.panel-head::-webkit-details-marker { display: none; }
+#fwVectorCatalog > summary.panel-head::after, #fwWindows > summary.panel-head::after {
+  content: ""; flex: none; width: 7px; height: 7px; margin: 0 4px 3px auto;
+  border-right: 2px solid var(--ink-2, #9aa0a6); border-bottom: 2px solid var(--ink-2, #9aa0a6);
+  transform: rotate(45deg); transition: transform 140ms ease;
+}
+#fwVectorCatalog[open] > summary.panel-head::after, #fwWindows[open] > summary.panel-head::after {
+  transform: rotate(-135deg); margin-bottom: 0; margin-top: 3px;
+}
+#fwVectorCatalog[open] > summary.panel-head, #fwWindows[open] > summary.panel-head { margin-bottom: 10px; }
+/* Context windows: themed card sections instead of browser-default white fieldset borders */
+.fw-cw { display: grid; gap: 10px; min-width: 0; }
+.fw-cw p, .fw-cw h4 { margin: 0; }
+.fw-cw-note { font-size: 12px; line-height: 1.45; color: var(--ink-2, #9aa0a6); }
+.fw-cw-heading { font-size: 12px; letter-spacing: .04em; text-transform: uppercase; }
+.fw-cw-fields { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.fw-cw-fields[hidden] { display: none; }
+.fw-cw-flags { display: grid; gap: 8px; }
+.fw-cw-flag { display: flex; align-items: flex-start; gap: 8px; min-width: 0; line-height: 1.35; }
+.fw-cw-flag input { flex: none; margin: 2px 0 0; accent-color: var(--accent); }
+.fw-cw-profiles { display: grid; gap: 10px; min-width: 0; }
+[data-window-row] {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: 10px;
+  min-width: 0; padding: 10px; box-sizing: border-box;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-raised);
+}
+.fw-cw-field { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: 12px; color: var(--ink-2, #9aa0a6); }
+.fw-cw-field .settings-input { width: 100%; box-sizing: border-box; flex: none; }
+[data-window-row] > button { grid-column: 1 / -1; justify-self: start; }
+.fw-cw-actions, .fw-cw-tools { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+.fw-cw-tools[hidden] { display: none; }
+.fw-cw-preset { display: grid; gap: 4px; flex: 1 1 10rem; min-width: 0; }
+.fw-cw-caption { font-size: 11px; color: var(--ink-2, #9aa0a6); }
+.fw-cw-preset .settings-input { width: 100%; box-sizing: border-box; flex: none; }
+.fw-cw-status { display: block; min-height: 1.4em; font-size: 12px; color: var(--ink-2, #9aa0a6); overflow-wrap: anywhere; }
+/* Safe right padding so the floating top-right drawer button never covers card text on phones */
+@media (max-width: 480px) {
+  .fleet-delegate-strip { padding-right: max(12px, env(safe-area-inset-right, 0px)); }
+  #fleetDelegatePreference { min-width: 0; max-width: 100%; padding-right: 44px; }
+  #fleetDelegatePreference .setting-name, #fleetDelegatePreference .setting-desc { overflow-wrap: anywhere; }
 }
 .fw-wave-status.is-ok { color: var(--ok, #34b37e); }
 .fw-wave-status.is-warn { color: var(--amber, #e89b3c); }
@@ -79805,6 +79864,51 @@ function openServerOrigin(raw) {
     });
   }
 
+  const BYTES_PER_UNIT = 1024;
+  const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const NO_BREAK_SPACE = "\u00a0";
+
+  // Binary units with one decimal. Missing or invalid sizes stay "Unknown", never 0 B.
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "Unknown";
+    let value = bytes, unit = 0;
+    while (value >= BYTES_PER_UNIT && unit < BYTE_UNITS.length - 1) { value /= BYTES_PER_UNIT; unit += 1; }
+    return unit === 0 ? value + NO_BREAK_SPACE + BYTE_UNITS[0] : value.toFixed(1) + NO_BREAK_SPACE + BYTE_UNITS[unit];
+  }
+
+  // Split into date and time so the time (and its AM/PM) can never wrap onto its own line.
+  function formatUpdated(iso, locale) {
+    const when = iso ? new Date(iso) : null;
+    if (!when || Number.isNaN(when.getTime())) return null;
+    const keepMeridiem = text => text.replace(/\s+(AM|PM)$/i, NO_BREAK_SPACE + "$1");
+    return {
+      date: when.toLocaleDateString(locale, { dateStyle: "medium" }),
+      time: keepMeridiem(when.toLocaleTimeString(locale, { timeStyle: "short" }))
+    };
+  }
+
+  // Pure view model for one collection row; unknown values are shown as Unknown, never 0.
+  function vectorCatalogCells(row, personalEnabled, locale) {
+    const count = n => Number.isFinite(n) ? n.toLocaleString(locale) : "Unknown";
+    const name = row.name + (row.id ? " (" + row.id + ")" : "");
+    const updated = formatUpdated(row.updated_at, locale);
+    const chunks = Number.isFinite(row.indexed_chunks) ? row.indexed_chunks : null;
+    return [
+      { kind: "project", label: "Project", text: row.project_id || "Shared" },
+      { kind: "domain", label: "Domain", text: row.domain, duplicate: name === row.domain },
+      { kind: "name", label: "Name", text: name },
+      { kind: "stat", label: "Vectors", text: count(row.vectors),
+        sub: chunks === null ? null : "of " + count(chunks) + " chunks",
+        title: chunks === null ? null : "Docs search index: " + count(chunks) + " chunks indexed" },
+      { kind: "stat", label: "Bytes", text: formatBytes(row.on_disk_bytes),
+        title: Number.isFinite(row.on_disk_bytes) ? row.on_disk_bytes.toLocaleString(locale) + " bytes" : null },
+      { kind: "stat", label: "Updated", text: updated ? updated.date + ", " + updated.time : "Unknown", updated,
+        title: row.updated_at || null },
+      { kind: "state", label: "State", text: !row.enabled ? "Disabled" :
+        row.domain === "personal" && !personalEnabled ? "Personal RAG off" : "Enabled" }
+    ];
+  }
+
   function bindVectorCatalog() {
     const panel = document.getElementById("fwVectorCatalog");
     if (!panel) return;
@@ -79844,21 +79948,30 @@ function openServerOrigin(raw) {
         return;
       }
       collections = res.data.collections;
-      const number = n => Number.isFinite(n) ? n.toLocaleString() : "Unknown";
       collections.forEach(row => {
         const tr = rows.insertRow();
         tr.className = "fw-vc-row";
-        const state = !row.enabled ? "Disabled" :
-          row.domain === "personal" && !res.data.personal_enabled ? "Personal RAG off" : "Enabled";
-        const updated = row.updated_at ? new Date(row.updated_at).toLocaleString() : "Unknown";
-        [["project", "Project", row.project_id || "Shared"], ["domain", "Domain", row.domain],
-          ["name", "Name", row.name + (row.id ? " (" + row.id + ")" : "")],
-          ["stat", "Vectors", number(row.vectors)], ["stat", "Bytes", number(row.on_disk_bytes)],
-          ["stat", "Updated", updated], ["state", "State", state]].forEach(([kind, label, value]) => {
+        vectorCatalogCells(row, res.data.personal_enabled).forEach(info => {
           const cell = tr.insertCell();
-          cell.className = "fw-vc-" + kind;
-          cell.dataset.label = label;
-          cell.textContent = value;
+          cell.className = "fw-vc-" + info.kind + (info.duplicate ? " is-duplicate" : "");
+          cell.dataset.label = info.label;
+          if (info.title) cell.title = info.title;
+          if (info.updated) {
+            const date = document.createElement("span"), time = document.createElement("span");
+            date.className = "fw-vc-date";
+            date.textContent = info.updated.date;
+            time.className = "fw-vc-time";
+            time.textContent = info.updated.time;
+            cell.append(date, " ", time);
+            return;
+          }
+          cell.textContent = info.text;
+          if (info.sub) {
+            const sub = document.createElement("span");
+            sub.className = "fw-vc-sub";
+            sub.textContent = info.sub;
+            cell.append(sub);
+          }
         });
         const actions = tr.insertCell();
         actions.className = "fw-vc-actions";
@@ -79952,7 +80065,7 @@ function openServerOrigin(raw) {
     if (!panel) return;
     const find = selector => panel.querySelector(selector);
     const form = find("form"), fields = find("fieldset"), status = find("output");
-    const profiles = find("[data-profiles]"), preset = find("select");
+    const profiles = find("[data-profiles]"), preset = find("select"), tools = find("[data-tools]");
     const add = find("[data-add]"), reload = find("[data-reload]");
     const flags = [...fields.querySelectorAll("input[type=checkbox]")];
     let data;
@@ -79974,12 +80087,16 @@ function openServerOrigin(raw) {
       };
     }
     function row(values, custom) {
-      const group = document.createElement("fieldset");
+      const group = document.createElement("div");
       group.dataset.windowRow = "";
+      group.role = "group";
       const controls = {};
       const control = (name, title, choices) => {
         const label = document.createElement("label");
-        label.textContent = title + " ";
+        label.className = "fw-cw-field";
+        const caption = document.createElement("span");
+        caption.textContent = title;
+        label.append(caption);
         const el = document.createElement(choices ? "select" : "input");
         el.className = "settings-input";
         el.name = name;
@@ -79993,6 +80110,12 @@ function openServerOrigin(raw) {
           el.step = "1";
         }
         el.value = values[name] ?? "";
+        if (el.type === "number" && el.value === "") {
+          // Blank stays blank when saved; the placeholder only says what blank means.
+          const recommended = custom ? {} : recommendedForProfile(data.presets[0]?.task, "medium");
+          el.placeholder = custom ? "Inherits global" :
+            recommended[name] ? "Recommended " + recommended[name].toLocaleString("en-US") : "Not set";
+        }
         controls[name] = el;
         label.append(el);
         group.append(label);
@@ -80035,6 +80158,7 @@ function openServerOrigin(raw) {
       add.disabled = profiles.childElementCount >= data.max_profiles;
     }
     add.onclick = () => {
+      if (reload.disabled) return;
       const chosen = data.presets[preset.value];
       const seed = chosen ? { ...chosen } : { task: data.presets[0]?.task || "", ...recommendedForProfile(data.presets[0]?.task, "medium") };
       append(seed);
@@ -80066,6 +80190,7 @@ function openServerOrigin(raw) {
         fields.disabled = !data;
         // Never show a dead empty form: the controls appear only once the daemon returned real settings.
         fields.hidden = !data;
+        if (tools) tools.hidden = !data;
       }
     }
     reload.onclick = () => sync();

@@ -157,3 +157,60 @@ test("auto-generates compact and clear tokens when task or effort changes and sa
   assert.equal(writes[0].policy.threshold_overrides[0][compact], 125000);
   assert.equal(writes[0].policy.threshold_overrides[0][clear], 200000);
 });
+
+test("context windows card uses themed sections, grouped fields and a single action row", () => {
+  const card = html.slice(html.indexOf('id="fwWindows"'), html.indexOf('id="fwPersonalRag"'));
+  assert.doesNotMatch(card.replace(/<fieldset class="fw-cw-fields"/, ""), /<fieldset/);
+  assert.match(card, /<fieldset class="fw-cw-fields" disabled hidden>/);
+  assert.equal([...card.matchAll(/type="checkbox"/g)].length, 3);
+  assert.equal([...card.matchAll(/class="fw-cw-flag"/g)].length, 3);
+  const actions = card.slice(card.indexOf('class="fw-cw-actions"'), card.indexOf("<output"));
+  for (const part of ['aria-label="Starting preset"', "data-add", 'type="submit"', "data-reload"]) {
+    assert.ok(actions.includes(part), part + " belongs to the action row");
+  }
+  const css = html.slice(html.indexOf("/* Collapsible cards"), html.indexOf(".fw-wave-status.is-ok"));
+  assert.match(css, /\[data-window-row\] \{[^}]*border: 1px solid var\(--line\)[^}]*background: var\(--bg-raised\)/);
+  assert.match(css, /\[data-window-row\] \{[^}]*grid-template-columns: repeat\(auto-fit/);
+  assert.match(css, /\.fw-cw-flag input \{[^}]*accent-color: var\(--accent\)/);
+  assert.match(css, /\.fw-cw-fields \{[^}]*border: 0/);
+  assert.match(css, /#fleetDelegatePreference \{[^}]*padding-right: 44px/);
+  assert.match(css, /#fwWindows > summary\.panel-head::after/);
+});
+
+test("blank token limits show honest placeholders and are never saved as values", async () => {
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; }
+    append(child) { child.parent = this; this.children.push(child); }
+    add(child) { this.append(child); }
+    replaceChildren(...items) { this.children = []; items.forEach(x => this.append(x)); }
+    get childElementCount() { return this.children.length; }
+    set value(v) { this.text = String(v); }
+    get value() { return this.text ?? ""; }
+    get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); }
+    querySelectorAll(selector) {
+      return this.children.flatMap(x => [
+        ...(selector.split(",").includes(x.tag) ? [x] : []), ...x.querySelectorAll(selector)]);
+    }
+  }
+  const nodes = Object.fromEntries(["form", "fieldset", "output", "select", "[data-add]", "[data-reload]",
+    "[data-profiles]", "[data-global]", "[data-tools]"].map(key => [key, new Element(key)]));
+  nodes.fieldset.append(nodes["[data-global]"]);
+  const flags = [{ name: "auto_select_window" }];
+  nodes.fieldset.querySelectorAll = key => key.includes("checkbox") ? flags : Element.prototype.querySelectorAll.call(nodes.fieldset, key);
+  const panel = { querySelector: key => nodes[key], addEventListener() {} };
+  const data = { context_policy: {}, min_tokens: 4000, max_tokens: 2000000, max_profiles: 2,
+    presets: [{ task: "quick", [compact]: 40000, [clear]: 80000 }] };
+  runInNewContext(source + "bindContextWindows()", {
+    document: { getElementById: () => panel, createElement: tag => new Element(tag) }, Option: Element,
+    apiJsonLive: async () => ({ ok: true, data }), putSettings: async () => ({ ok: true, data })
+  });
+  assert.equal(nodes["[data-tools]"].hidden, undefined);
+  await nodes["[data-reload]"].onclick();
+  assert.equal(nodes["[data-tools]"].hidden, false);
+  const inputs = nodes["[data-global]"].querySelectorAll("input");
+  assert.deepEqual(inputs.map(x => x.placeholder), ["Recommended 40,000", "Recommended 80,000"]);
+  assert.deepEqual(inputs.map(x => x.value), ["", ""]);
+  nodes["[data-add]"].onclick();
+  const profile = nodes["[data-profiles]"].querySelectorAll("input").filter(x => x.name !== "model");
+  assert.deepEqual(profile.map(x => x.value), ["40000", "80000"]);
+});

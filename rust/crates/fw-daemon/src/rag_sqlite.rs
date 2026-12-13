@@ -406,6 +406,13 @@ pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
 /// Inspect SQLite index metadata stats in-process without unbounded full-table `GROUP BY` scans.
 pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_STATS_DEADLINE_MS);
+    probe_sqlite_stats_native_until(db_path, deadline)
+}
+
+pub(crate) fn probe_sqlite_stats_native_until(
+    db_path: &Path,
+    deadline: Instant,
+) -> Option<RagSqliteStats> {
     let conn = open_readonly_sqlite(db_path, deadline)?;
     let tables = load_table_names(&conn)?;
 
