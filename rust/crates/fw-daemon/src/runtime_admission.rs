@@ -190,7 +190,27 @@ fn select_text(
                         ctx.requested_model.as_deref().unwrap_or_default(),
                     )))
         {
-            return Ok((p.to_owned(), ctx.requested_model.clone()));
+            // Preserve model affinity only if its provider passes normal admission.
+            let mut candidates = ctx.providers.clone();
+            for kind in SCHEDULE_TOOL_CAPABLE_PROVIDERS {
+                if !provider_aliases(kind).contains(&p) {
+                    disable_provider_in_map(&mut candidates, kind.as_str());
+                }
+            }
+            if local
+                || select_cloud_candidate(
+                    &ctx.status,
+                    &candidates,
+                    ctx.cloud_risk,
+                    Some(policy),
+                    ctx.toggles.as_ref(),
+                    true,
+                    ctx.now,
+                )
+                .is_ok()
+            {
+                return Ok((p.to_owned(), ctx.requested_model.clone()));
+            }
         }
     }
     if !policy.is_high_risk

@@ -6057,6 +6057,11 @@ const SCHEDULE_TOOL_CAPABLE_PROVIDERS: [ProviderKind; 3] = [
 /// over pace, disabled, not installed, or no live status snapshot).
 pub(crate) const NO_TOOL_CAPABLE_PROVIDER: &str = "no_tool_capable_provider";
 
+#[cfg(test)]
+thread_local! {
+    static SCHEDULE_RISK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl PromptExecutorScheduleDispatcher {
     #[must_use]
     pub fn new(executor: Arc<dyn PromptExecutor>) -> Self {
@@ -17523,7 +17528,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             StubHealthProbe { healthy_urls: [LOCAL_URL.to_owned()].into_iter().collect() },
         ))));
         let cfg = WebHostConfig::new().with_prompt_executor(Arc::new(executor));
-        let snap = Snapshot { status: &Value::Null, providers: &Value::Null };
+        let status = quota_status_with_meters(10., 10., 20., 15., 25., 30., json!({}));
+        let snap = Snapshot { status: &status, providers: &json!({}) };
         let payload = serde_json::to_vec(&json!({
             "prompt": "Generate the sound of a cat meowing",
             "provider": "auto",

@@ -171,6 +171,8 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                     runtime_admission::Denial::Code(code) => code.to_owned(),
                     runtime_admission::Denial::Vision(err) => err.to_string(),
                 })?;
+            #[cfg(test)]
+            super::SCHEDULE_RISK.set(Some(route.fallback.policy.is_high_risk));
             req.provider = route.provider;
             req.model = route.model;
             req.effort = route.effort.or(req.effort);

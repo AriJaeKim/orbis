@@ -1,7 +1,7 @@
 #[test]
 fn runtime_admission_replays_web_detached_and_scheduled_routes() {
     use crate::schedules::ScheduleDispatcher;
-    for (prompt, high, configured, offline, missing, model) in [
+    for ((prompt, high, configured, offline, missing, model), fault) in [
         ("summarize documentation", false, false, false, false, None),
         ("review oauth login", true, false, false, false, None),
         ("summarize documentation", false, true, false, false, None),
@@ -26,7 +26,21 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
             false,
             Some("gemini-4-carbon"),
         ),
-    ] {
+    ]
+    .into_iter()
+    .map(|case| (case, "healthy"))
+    .chain(
+        ["invalid", "critical", "exhausted"]
+            .into_iter()
+            .flat_map(|fault| {
+                [None, Some("gpt-6.2-sol")].map(|model| {
+                    (
+                        ("summarize documentation", false, false, false, false, model),
+                        fault,
+                    )
+                })
+            }),
+    ) {
         let dir = crate::storage::tests::temp_root("admission-replay");
         let toggles = ToggleStore::new(&dir);
         let policy = AutoPolicyStore::new(&dir);
@@ -47,7 +61,15 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
             cfg.task_routing_toggles = Some(toggles.clone());
             dispatcher = dispatcher.with_toggle_store(toggles);
         }
-        let status = quota_status_with_meters(10., 10., 20., 15., 25., 30., json!({}));
+        let mut status = quota_status_with_meters(10., 10., 20., 15., 25., 30., json!({}));
+        match fault {
+            "invalid" => status["meters"] = json!({"claude":{"ok":false},"codex":{"ok":false}}),
+            "critical" => status["host"] = json!({"memory":{"used_percent":95.0}}),
+            "exhausted" => {
+                status = quota_status_with_meters(100., 100., 100., 100., 100., 100., json!({}))
+            }
+            _ => {}
+        }
         let providers = json!({"claude":{"enabled":!offline},"codex":{"enabled":!offline},
             "antigravity":{"enabled":false},"bonsai":{"enabled":false}});
         let snap = Snapshot {
@@ -95,6 +117,7 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
         let mut run = schedule_run_for_fallback_test();
         run.prompt = prompt.into();
         run.model = model.map(str::to_owned);
+        SCHEDULE_RISK.set(None);
         let result = dispatcher
             .with_cloud_fallback_snapshot(Arc::new(move || {
                 Some((status.clone(), providers.clone()))
@@ -102,13 +125,16 @@ fn runtime_admission_replays_web_detached_and_scheduled_routes() {
             .dispatch(&run)
             .map(|_| ());
         outcomes.push((result, std::mem::take(&mut *exec.calls.lock().unwrap())));
+        if !outcomes[2].1.is_empty() {
+            assert_eq!(SCHEDULE_RISK.get(), Some(high), "{prompt}");
+        }
         assert_eq!(outcomes[0], outcomes[1], "{prompt}");
         assert_eq!(outcomes[0], outcomes[2], "{prompt}");
         let (result, calls) = &outcomes[0];
         if model == Some("gemini-4-carbon") {
             assert_eq!(result.as_ref().unwrap_err(), "forbidden_model");
             assert!(calls.is_empty());
-        } else if offline {
+        } else if offline || fault != "healthy" {
             assert_eq!(
                 result.as_ref().unwrap_err(),
                 if configured {
