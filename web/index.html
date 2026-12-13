@@ -21167,12 +21167,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           (hours == null ? "unknown" : Number(hours.toPrecision(3)) + "h"), 0, remaining / 100 * (1 + urgency));
       }
       const t = prices.find(m => match(m, row))?.totals;
-      if (t?.cost_complete !== true || !finite(t.total_cost_usd) || t.total_cost_usd <= 0 ||
-          !finite(t.processed_tokens) || t.processed_tokens <= 0) continue;
-      const unit = t.total_cost_usd * MILLION / t.processed_tokens;
+      const costUsd = t?.cost_complete === true ? t.total_cost_usd : t?.priced_cost_usd;
+      if (!finite(costUsd) || costUsd <= 0 ||
+          !finite(t?.processed_tokens) || t.processed_tokens <= 0) continue;
+      const unit = costUsd * MILLION / t.processed_tokens;
       const monthly = prefs.monthly_mtokens == null ? null : unit * prefs.monthly_mtokens;
       if (!finite(unit) || (prefs.budget_usd != null && (!finite(monthly) || monthly > prefs.budget_usd))) continue;
-      add(row, "API estimate", dollars(unit) + "/M · " + dollars(monthly) + "/month", unit, 0);
+      const suffix = t?.cost_complete === false ? " (priced subset)" : "";
+      add(row, "API estimate", dollars(unit) + "/M" + (monthly == null ? "" : " · " + dollars(monthly) + "/month") + suffix, unit, 0);
     }
     // Compare only observed quality. Never turn missing calibration into a pass rate.
     const weight = prefs.weight / 100;
@@ -21189,10 +21191,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       Number(b.kind === "local") - Number(a.kind === "local") || b.capacity - a.capacity || a.cost - b.cost);
     const pick = choices[0];
     const api = choices.filter(c => c.kind === "API estimate").sort((a,b) => a.cost - b.cost)[0];
+    const missingVolumeForBudget = !api && prefs.budget_usd != null && prefs.monthly_mtokens == null && prices.length > 0;
     return tiers[tier] + " — " + (pick ? [pick.provider, pick.model, pick.kind, pick.detail].filter(Boolean).join(" · ") :
       "No eligible route") + " · calibrated pass rate " + percent(pick?.quality) +
       (pick?.kind === "flat plan" ? "" : " · " + (choices.some(c => c.kind === "flat plan") ? "flat plan available" : "quota unknown or unavailable")) +
-      (pick === api && pick ? "" : " · " + (api ? api.provider + " API " + api.detail : "API price unknown or outside budget"));
+      (pick === api && pick ? "" : " · " + (api ? api.provider + " API " + api.detail :
+        (missingVolumeForBudget ? "enter monthly volume to evaluate budget" : "API price unknown or outside budget")));
   }
 
   function render() {
@@ -21256,7 +21260,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   load();
   async function read(path) {
     try {
-      const r = await fetch(path, { cache: "no-store" });
+      const r = await fetch(path, { cache: "no-store", credentials: "same-origin" });
       if (r.ok) return await r.json();
     } catch {}
     return null;
@@ -21277,6 +21281,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       scores = cal?.fresh && Array.isArray(cal.scores) ? cal.scores : [];
       render();
     }
+    window.refreshPaceGoalEvidence = evidence;
     evidence();
     const EVIDENCE_REFRESH_MS = 5 * 60 * 1000;
     setInterval(() => { if (!document.hidden) evidence(); }, EVIDENCE_REFRESH_MS);
@@ -44966,33 +44971,196 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const body = document.getElementById("tokenEconomicsBody");
     const explanation = document.getElementById("tokEconSub");
     let pending;
+    let lastData = null;
+    let activeRange = "all";
     const measured = n => Number.isFinite(n) && n >= 0;
     const tokens = n => measured(n) && Number.isSafeInteger(n) ? n.toLocaleString() : "—";
+    const compactTokens = n => !measured(n) ? "—" : n >= 1e9 ? (n / 1e9).toFixed(2) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : n.toLocaleString();
     const money = n => measured(n) ? USD.format(n) : "—";
+    const pct = n => measured(n) && n <= MAX_PERCENT ? (Number.isInteger(n) ? n.toLocaleString() : n.toFixed(1)) + "%" : "—";
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function scopeFor(data, rangeKey) {
+      const r = data?.by_range && typeof data.by_range === "object" ? data.by_range[rangeKey] : null;
+      if (r && r.totals && typeof r.totals === "object") {
+        return {
+          totals: r.totals,
+          cost_by_type: r.cost_by_type ?? null,
+          priced_cost_by_type: r.priced_cost_by_type ?? null,
+          by_provider: Array.isArray(r.by_provider) ? r.by_provider : [],
+          by_model: Array.isArray(r.by_model) ? r.by_model : [],
+          daily: Array.isArray(r.daily) ? r.daily : []
+        };
+      }
+      return {
+        totals: data,
+        cost_by_type: data.cost_by_type ?? null,
+        priced_cost_by_type: data.priced_cost_by_type ?? null,
+        by_provider: Array.isArray(data.by_provider) ? data.by_provider : [],
+        by_model: Array.isArray(data.by_model) ? data.by_model : [],
+        daily: Array.isArray(data.daily) ? data.daily : []
+      };
+    }
 
     function render(data) {
-      const grid = document.createElement("div");
-      grid.className = "tok-kpi-grid";
-      const hit = data.cache_hit_pct;
-      const priced = data.cost_complete !== false;
+      lastData = data;
+      const frag = document.createDocumentFragment();
+      const ranges = data?.by_range && typeof data.by_range === "object"
+        ? ["7d", "30d", "all"].filter(k => data.by_range[k]) : [];
+      if (ranges.length && !ranges.includes(activeRange)) activeRange = "all";
+
+      if (ranges.length > 1 || data?.window?.read_at) {
+        const bar = el("div", "tok-toolbar");
+        if (ranges.length > 1) {
+          const tabs = el("div", "tok-range-tabs");
+          for (const rk of ranges) {
+            const btn = el("button", "tok-range-btn" + (rk === activeRange ? " is-active" : ""), rk === "all" ? "All" : rk.toUpperCase());
+            btn.type = "button";
+            btn.dataset.range = rk;
+            btn.addEventListener("click", () => { activeRange = rk; render(lastData); });
+            tabs.append(btn);
+          }
+          bar.append(tabs);
+        }
+        if (data?.window?.since_day && data?.window?.until_day) {
+          bar.append(el("span", "tok-window-meta mono", data.window.since_day + " → " + data.window.until_day));
+        }
+        frag.append(bar);
+      }
+
+      const scope = scopeFor(data, activeRange);
+      const t = scope.totals || data;
+      const hit = t.cache_hit_pct;
+      const complete = t.cost_complete !== false;
+      const costVal = complete ? money(t.total_cost_usd) : (measured(t.priced_cost_usd) ? money(t.priced_cost_usd) : "—");
+      const saveVal = complete ? money(t.cache_savings_usd) : (measured(t.priced_cache_savings_usd) ? money(t.priced_cache_savings_usd) : "—");
+
+      const grid = el("div", "tok-kpi-grid");
       const metrics = [
-        ["Processed tokens", tokens(data.processed_tokens)],
-        ["Cached input", tokens(data.cached_input_tokens)],
-        ["Uncached input", tokens(data.uncached_input_tokens)],
-        ["Output", tokens(data.output_tokens)],
+        ["Processed tokens", tokens(t.processed_tokens)],
+        ["Cached input", tokens(t.cached_input_tokens)],
+        ["Uncached input", tokens(t.uncached_input_tokens)],
+        ["Output", tokens(t.output_tokens)],
         ["Cache hit rate", measured(hit) && hit <= MAX_PERCENT ? hit.toLocaleString() + "%" : "—"],
-        ["Estimated cost", priced ? money(data.total_cost_usd) : "—"],
-        ["Estimated savings", priced ? money(data.cache_savings_usd) : "—"]
+        [complete ? "Estimated cost" : "Priced cost", costVal],
+        [complete ? "Estimated savings" : "Priced savings", saveVal]
       ];
       for (const [label, value] of metrics) {
-        const card = document.createElement("div");
-        card.className = "tok-kpi";
-        card.innerHTML = '<div class="tok-kpi-label"></div><div class="tok-kpi-val mono"></div>';
-        card.firstElementChild.textContent = label;
-        card.lastElementChild.textContent = value;
+        const card = el("div", "tok-kpi");
+        card.append(el("div", "tok-kpi-label", label), el("div", "tok-kpi-val mono", value));
         grid.append(card);
       }
-      body.replaceChildren(grid);
+      frag.append(grid);
+
+      if (!complete && measured(t.unpriced_tokens) && t.unpriced_tokens > 0) {
+        const share = measured(t.unpriced_pct) ? " (" + (t.unpriced_pct < 0.01 ? "<0.01" : t.unpriced_pct.toFixed(2)) + "%)" : "";
+        frag.append(el("div", "tok-note",
+          "Partial pricing: " + tokens(t.unpriced_tokens) + " tokens" + share +
+          " are from unpriced models and excluded from cost totals (never treated as $0)."));
+      }
+
+      const split = scope.cost_by_type || scope.priced_cost_by_type;
+      if (split && typeof split === "object") {
+        const parts = [
+          ["Input", split.input, "#38bdf8"],
+          ["Cache read", split.cache_read, "#34d399"],
+          ["Cache write", split.cache_write, "#f59e0b"],
+          ["Output", split.output, "#a78bfa"],
+          ["Unsplit", split.unsplit, "#94a3b8"]
+        ].filter(([, v]) => measured(v) && v > 0);
+        const sum = parts.reduce((acc, [, v]) => acc + v, 0);
+        if (sum > 0) {
+          const sec = el("div", "tok-subsec");
+          sec.append(el("div", "tok-section-title", "Cost by token type" + (complete ? "" : " (priced subset)")));
+          const track = el("div", "tok-split-bar");
+          const legend = el("div", "tok-split-legend");
+          for (const [lbl, v, color] of parts) {
+            const seg = el("div", "tok-split-seg");
+            seg.style.width = (v / sum * 100).toFixed(2) + "%";
+            seg.style.background = color;
+            seg.title = lbl + ": " + money(v);
+            track.append(seg);
+            const item = el("span", "tok-split-item");
+            const dot = el("span", "tok-split-dot");
+            dot.style.background = color;
+            item.append(dot, document.createTextNode(lbl + " " + money(v)));
+            legend.append(item);
+          }
+          sec.append(track, legend);
+          frag.append(sec);
+        }
+      }
+
+      if (scope.daily.length > 0) {
+        const sec = el("div", "tok-subsec");
+        sec.append(el("div", "tok-section-title", "Daily activity (" + scope.daily.length + " days)"));
+        const chart = el("div", "tok-daily-chart");
+        const maxTok = Math.max(...scope.daily.map(d => measured(d.processed_tokens) ? d.processed_tokens : 0), 1);
+        for (const d of scope.daily) {
+          const col = el("div", "tok-bar-col");
+          const bar = el("div", "tok-bar");
+          const h = Math.max(4, Math.round(((d.processed_tokens || 0) / maxTok) * 100));
+          bar.style.height = h + "%";
+          const dayCost = d.cost_complete !== false ? money(d.total_cost_usd) : (measured(d.priced_cost_usd) ? money(d.priced_cost_usd) + " (partial)" : "unpriced");
+          col.title = d.day + " · " + compactTokens(d.processed_tokens) + " tok · " + pct(d.cache_hit_pct) + " cache · " + dayCost;
+          col.append(bar);
+          chart.append(col);
+        }
+        sec.append(chart);
+        const axis = el("div", "tok-daily-axis mono");
+        axis.append(el("span", "", scope.daily[0].day), el("span", "", scope.daily[scope.daily.length - 1].day));
+        sec.append(axis);
+        frag.append(sec);
+      }
+
+      function renderBreakdown(title, rows, keyFn) {
+        if (!rows.length) return;
+        const sorted = rows.slice().sort((a, b) => (b.totals?.processed_tokens || 0) - (a.totals?.processed_tokens || 0));
+        const totalTok = measured(t.processed_tokens) && t.processed_tokens > 0 ? t.processed_tokens : 1;
+        const sec = el("div", "tok-subsec");
+        sec.append(el("div", "tok-section-title", title));
+        const table = el("table", "tok-table");
+        const thead = document.createElement("thead");
+        const hr = document.createElement("tr");
+        for (const h of [title.includes("Model") ? "Model" : "Provider", "Tokens", "Share", "Cache hit", "Cost"]) {
+          hr.append(el("th", "", h));
+        }
+        thead.append(hr);
+        const tbody = document.createElement("tbody");
+        for (const row of sorted) {
+          const rt = row.totals || {};
+          const tr = document.createElement("tr");
+          tr.append(el("td", "mono", keyFn(row)));
+          tr.append(el("td", "mono", compactTokens(rt.processed_tokens)));
+          tr.append(el("td", "mono", measured(rt.processed_tokens) ? (rt.processed_tokens / totalTok * 100).toFixed(1) + "%" : "—"));
+          tr.append(el("td", "mono", pct(rt.cache_hit_pct)));
+          const cCell = el("td", "mono");
+          if (rt.cost_complete !== false && measured(rt.total_cost_usd)) {
+            cCell.textContent = money(rt.total_cost_usd);
+          } else if (measured(rt.priced_cost_usd)) {
+            cCell.textContent = money(rt.priced_cost_usd) + "*";
+            cCell.title = "Partial pricing: excludes " + tokens(rt.unpriced_tokens) + " unpriced tokens";
+          } else {
+            cCell.append(el("span", "tok-unpriced", "unpriced"));
+          }
+          tr.append(cCell);
+          tbody.append(tr);
+        }
+        table.append(thead, tbody);
+        sec.append(table);
+        frag.append(sec);
+      }
+
+      renderBreakdown("By provider", scope.by_provider, r => r.provider || "unknown");
+      renderBreakdown("By model", scope.by_model, r => (r.provider ? r.provider + " / " : "") + (r.model || "unknown"));
+
+      body.replaceChildren(frag);
     }
 
     async function load() {
@@ -45014,6 +45182,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return;
         }
         render(data);
+        if (typeof window.refreshPaceGoalEvidence === "function") window.refreshPaceGoalEvidence();
         status.textContent = "";
       } catch {
         if (!controller.signal.aborted) status.textContent = "Cannot read daemon telemetry. Check your connection and refresh.";
@@ -47170,6 +47339,28 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   #tokenEconomicsDetails [hidden] { display: none !important; }
   #tokenEconomicsBody .tok-kpi-val { overflow-wrap: anywhere; }
+  #tokenEconomicsBody .tok-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  #tokenEconomicsBody .tok-range-tabs { display: inline-flex; gap: 4px; }
+  #tokenEconomicsBody .tok-range-btn { background: transparent; border: 1px solid var(--border, rgba(148,163,184,.28)); color: inherit; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; opacity: .75; }
+  #tokenEconomicsBody .tok-range-btn.is-active { opacity: 1; border-color: var(--accent, #38bdf8); font-weight: 600; }
+  #tokenEconomicsBody .tok-window-meta { font-size: 11px; opacity: .7; }
+  #tokenEconomicsBody .tok-note { margin-top: 8px; padding: 7px 10px; border-radius: 6px; font-size: 12px; background: rgba(245,158,11,.10); border-left: 2px solid #f59e0b; }
+  #tokenEconomicsBody .tok-subsec { margin-top: 14px; }
+  #tokenEconomicsBody .tok-section-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; opacity: .72; margin-bottom: 6px; font-weight: 600; }
+  #tokenEconomicsBody .tok-split-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: rgba(148,163,184,.18); }
+  #tokenEconomicsBody .tok-split-seg { height: 100%; }
+  #tokenEconomicsBody .tok-split-legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; font-size: 11.5px; opacity: .88; }
+  #tokenEconomicsBody .tok-split-item { display: inline-flex; align-items: center; gap: 5px; }
+  #tokenEconomicsBody .tok-split-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  #tokenEconomicsBody .tok-daily-chart { display: flex; align-items: flex-end; gap: 2px; height: 64px; padding: 4px 0; }
+  #tokenEconomicsBody .tok-bar-col { flex: 1; height: 100%; display: flex; align-items: flex-end; min-width: 4px; }
+  #tokenEconomicsBody .tok-bar { width: 100%; background: var(--accent, #38bdf8); border-radius: 2px 2px 0 0; opacity: .82; }
+  #tokenEconomicsBody .tok-bar-col:hover .tok-bar { opacity: 1; }
+  #tokenEconomicsBody .tok-daily-axis { display: flex; justify-content: space-between; font-size: 10.5px; opacity: .65; margin-top: 2px; }
+  #tokenEconomicsBody .tok-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  #tokenEconomicsBody .tok-table th, #tokenEconomicsBody .tok-table td { text-align: left; padding: 5px 6px; border-bottom: 1px solid rgba(148,163,184,.16); }
+  #tokenEconomicsBody .tok-table th { font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; opacity: .65; }
+  #tokenEconomicsBody .tok-unpriced { font-size: 10.5px; opacity: .75; padding: 1px 6px; border-radius: 4px; border: 1px solid rgba(245,158,11,.45); }
 </style>
 <script id="fwUxW3Script">
 (() => {
