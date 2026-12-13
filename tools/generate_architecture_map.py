@@ -80,6 +80,9 @@ def tools():
     rows = []
     for path in sorted((CRATES / "fw-mcp/src/tools").glob("*.rs")):
         source = production(path)
+        descriptors = path.with_suffix("") / "descriptors.rs"
+        if descriptors.is_file():
+            source += "\n" + production(descriptors)
         constants = dict(re.findall(r'const (\w+):\s*&str\s*=\s*"([a-z_0-9]+)"', source))
         names = set(re.findall(r'(?:"name":\s*|descriptor\(\s*)"([a-z_0-9]+)"', source))
         names.update(constants[k] for k in re.findall(r'"name":\s*(\w+)', source) if k in constants)
