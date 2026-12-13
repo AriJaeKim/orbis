@@ -1,0 +1,112 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { getEventListeners } = require("node:events");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const start = html.indexOf("const TRACE_TIMEOUT_MS =", html.indexOf("const current = () => fwWorkingTurns.get(key) === turn"));
+const end = html.indexOf("if (promptId && !window.FW_DEMO", start);
+assert.ok(start > 0 && end > start);
+const script = new vm.Script(html.slice(start, end));
+const startedAt = 100000;
+const user = { role: "user", content: "Hello" };
+const answer = (offset = 0) => ({ role: "assistant", content: "Answer", id: "r",
+  created_at: new Date(startedAt + offset).toISOString() });
+const saved = { messages: [user, answer()] };
+const expected = { ok: true, reply: "Answer", message_id: "r", thread_id: "a/b" };
+
+function harness({ trace = { found: false }, thread = () => saved, hidden = false } = {}) {
+  let now = startedAt;
+  const document = Object.assign(new EventTarget(), { hidden });
+  const controller = new AbortController();
+  const turn = { startedAt, accepted: true };
+  const requests = [];
+  script.runInNewContext({
+    turn, document, AbortSignal, promptId: "p", threadId: "a/b", current: () => true,
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, ms) { return setImmediate(() => { now += ms; fn(); }); },
+    clearTimeout: clearImmediate,
+    async fetch(url, options) {
+      requests.push([url, options.method || "GET"]);
+      if (url === "/api/prompt/trace?id=p&after=0") {
+        return { ok: !!trace, json: async () => ({ prompt_id: "p", ...(trace?.found && { events: [], next_index: 0 }), ...trace }) };
+      }
+      return { ok: true, json: async () => thread() };
+    }
+  });
+  return {
+    requests, document, controller,
+    recover: async () => ({ ...await turn.recoverReply("Hello", controller.signal) }),
+    visibility(hidden, elapsed = 0) {
+      now += elapsed;
+      document.hidden = hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  };
+}
+
+test("an expired trace recovers a saved pair even with later messages, without resending", async () => {
+  const h = harness({ thread: () => ({ thread: { messages: [...saved.messages, { role: "user", content: "Next" }] } }) });
+  assert.deepEqual(await h.recover(), expected);
+  assert.deepEqual(h.requests, [["/api/prompt/trace?id=p&after=0", "GET"], ["/v1/threads/a%2Fb", "GET"]]);
+});
+
+test("a done trace accepts a reply three seconds behind the client clock", async () => {
+  const h = harness({ trace: { found: true, done: true }, thread: () => ({ messages: [user, answer(-3000)] }) });
+  assert.deepEqual(await h.recover(), expected);
+});
+
+test("recovery waits through a minute hidden and checks trace and thread on resume", async () => {
+  const h = harness({ hidden: true, trace: null });
+  const result = h.recover();
+  await new Promise(setImmediate);
+  assert.deepEqual(h.requests, []);
+  h.visibility(false, 60000);
+  assert.deepEqual(await result, expected);
+  assert.deepEqual(h.requests, [["/api/prompt/trace?id=p&after=0", "GET"], ["/v1/threads/a%2Fb", "GET"]]);
+  assert.equal(getEventListeners(h.document, "visibilitychange").length, 0);
+});
+
+test("a full hide/show during a suspended retry still gets a fresh trace poll", async () => {
+  const h = harness({ trace: null });
+  const result = h.recover();
+  await new Promise(setImmediate);
+  h.visibility(true);
+  h.visibility(false, 60000);
+  assert.deepEqual(await result, expected);
+  assert.equal(h.requests.filter(([url]) => url.startsWith("/api/")).length, 2);
+});
+
+test("resume grants a fresh disconnect interval if the daemon is still unreachable", async () => {
+  let reads = 0;
+  const h = harness({ hidden: true, trace: null, thread: () => ++reads === 1 ? null : saved });
+  const result = h.recover();
+  h.visibility(false, 90000);
+  assert.deepEqual(await result, expected);
+  assert.equal(h.requests.filter(([url]) => url.startsWith("/api/")).length, 30);
+});
+
+test("Stop releases a hidden recovery without reading or accepting a reply", async () => {
+  const h = harness({ hidden: true });
+  const result = h.recover();
+  h.controller.abort();
+  assert.equal((await result).ok, false);
+  assert.deepEqual(h.requests, []);
+  assert.equal(getEventListeners(h.document, "visibilitychange").length, 0);
+});
+
+test("a final read catches a late save after eviction or a trace outage", async () => {
+  for (const trace of [{ found: false }, null]) {
+    let reads = 0;
+    const h = harness({ trace, thread: () => ++reads === 1 && trace ? {} : saved });
+    assert.deepEqual(await h.recover(), expected);
+    assert.equal(reads, trace ? 2 : 1);
+  }
+});
+
+test("stale, unrelated and superseded replies cannot satisfy the prompt", async () => {
+  for (const messages of [[user, answer(-15001)], [{ ...user, content: "Other" }, answer()],
+    [user, answer(), user], [user, { ...user, content: "Other" }, answer()]]) {
+    const h = harness({ thread: () => ({ messages }) });
+    assert.match((await h.recover()).error, /Lost connection/);
+  }
+});
