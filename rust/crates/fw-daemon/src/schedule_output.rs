@@ -43,8 +43,8 @@ impl ScheduleStore {
     fn record_with_outputs(
         &self,
         outcomes: &[DispatchedOccurrenceOutcome],
-        outputs: &[String],
-    ) -> Result<Vec<(String, String, String)>, ScheduleError> {
+        outputs: &[Output],
+    ) -> Result<Vec<(String, String, Output)>, ScheduleError> {
         if outcomes.is_empty() {
             return Ok(Vec::new());
         }
@@ -84,7 +84,7 @@ impl ScheduleStore {
                         let write_res =
                             output_path(path, schedule_id, occurrence_id).and_then(|file| {
                                 crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-                                crate::storage::atomic(&file, output.as_bytes(), None)?;
+                                output.write(&file)?;
                                 Ok(())
                             });
                         if let Err(err) = write_res {
@@ -157,7 +157,7 @@ impl ScheduleService {
                     }
                     let res = output_path(path, schedule_id, occurrence_id).and_then(|file| {
                         crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-                        crate::storage::atomic(&file, output.as_bytes(), None)?;
+                        output.write(&file)?;
                         Ok(())
                     });
                     if let Err(err) = res {
@@ -215,14 +215,8 @@ impl ScheduleService {
             } else {
                 run.execution_mode
             };
-            let has_prior_claim = self.store.path.as_deref().is_some_and(|path| {
-                output_path(path, &run.schedule_id, &run.occurrence_id)
-                    .map(|p| p.with_extension("started"))
-                    .and_then(|marker| crate::storage::regular_exists_no_follow(&marker))
-                    .unwrap_or(true)
-            });
-            let must_claim = (effective_mode != ExecutionMode::Direct || has_prior_claim)
-                && self.dispatcher.durable_claim()
+            // A provider can acknowledge a direct run before the batch commits.
+            let must_claim = self.dispatcher.durable_claim()
                 && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
             if must_claim && self.store.path.is_some() {
                 match self.store.claim(run, now_ms) {
@@ -242,8 +236,7 @@ impl ScheduleService {
                                 "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
                             )),
                         };
-                        let output =
-                            sanitize_full(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
+                        let output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
                         match self.store.record_with_outputs(
                             std::slice::from_ref(&outcome),
                             std::slice::from_ref(&output),
@@ -291,8 +284,8 @@ impl ScheduleService {
             let (status, outcome) = match dispatched {
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
-                    outputs.push(sanitize_full(&detail));
-                    let detail = sanitize_outcome(&detail);
+                    outputs.push(Output::new(&detail));
+                    let detail = sanitize_outcome(&crate::harness_api::redact_text(&detail));
                     let text = if detail.is_empty() {
                         SCHEDULE_OUTCOME_OK.to_owned()
                     } else {
@@ -369,21 +362,36 @@ impl ScheduleService {
                     if effective_mode == ExecutionMode::Direct
                         && self.schedule_transient_retry(run, &reason, now_ms)
                     {
-                        // The occurrence stays Pending until its retry finishes.
+                        // Only release a known failed attempt, serialized with claim().
+                        if must_claim && let Some(path) = self.store.path.as_deref() {
+                            let lock = claims.pop().expect("claimed before dispatch");
+                            if let Err(err) = self.store.mutate_and_persist(|_| {
+                                let marker =
+                                    output_path(path, &run.schedule_id, &run.occurrence_id)?
+                                        .with_extension("started");
+                                drop(lock);
+                                crate::storage::remove_if_present(&marker)?;
+                                Ok((false, ()))
+                            }) {
+                                report.store_error = Some(format_error_outcome(&err));
+                            }
+                        }
                         report.retried += 1;
                         continue;
                     }
-                    outputs.push(sanitize_full(&format!(
+                    outputs.push(Output::new(&format!(
                         "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
                     )));
                     report.failed += 1;
                     (
                         OccurrenceStatus::Failed,
-                        sanitize_outcome(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}")),
+                        sanitize_outcome(&crate::harness_api::redact_text(&format!(
+                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                        ))),
                     )
                 }
                 Err(_) => {
-                    outputs.push(SCHEDULE_OUTCOME_PANIC.into());
+                    outputs.push(Output::new(SCHEDULE_OUTCOME_PANIC));
                     report.failed += 1;
                     (OccurrenceStatus::Failed, SCHEDULE_OUTCOME_PANIC.to_owned())
                 }
@@ -441,7 +449,10 @@ impl ScheduleService {
     }
 }
 
-const LIMIT: usize = 64 * 1024;
+#[path = "schedules/artifacts.rs"]
+mod artifacts;
+pub(super) use artifacts::Output;
+use artifacts::*;
 const MARKER: &str = "\n... [truncated at 64 KiB]";
 
 pub(super) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -561,7 +572,12 @@ impl ScheduleStore {
                 if crate::storage::verify_parent_no_reparse(&file).is_err() {
                     continue;
                 }
-                for artifact in [&file, &file.with_extension("started")] {
+                for artifact in [
+                    &file,
+                    &file.with_extension("started"),
+                    &file.with_extension("full"),
+                    &file.with_extension("meta"),
+                ] {
                     if let Err(e) = crate::storage::remove_if_present(artifact)
                         && e.kind() != io::ErrorKind::NotFound
                     {
@@ -586,7 +602,9 @@ impl ScheduleStore {
                     && let Ok(bytes) = crate::storage::read(&file, LIMIT)
                     && let Ok(output) = String::from_utf8(bytes)
                 {
-                    value["run_history"][index]["output"] = output.into();
+                    let row = &mut value["run_history"][index];
+                    row["output"] = output.into();
+                    artifacts::attach_metadata(&file, row);
                 }
             }
         }

@@ -142,3 +142,61 @@ fn schedule_prior_claim_suppresses_replay_after_mode_switch_to_direct() {
     assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
     assert!(row.last_outcome.unwrap().contains("replay suppressed"));
 }
+
+#[test]
+fn direct_crash_after_acknowledgement() {
+    const CHILD: &str = "FW_TEST_SCHEDULE_CRASH_DIR";
+    struct Provider(PathBuf);
+    impl ScheduleDispatcher for Provider {
+        fn durable_claim(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            use std::io::Write;
+            let mut effects = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.0.join("effects"))
+                .unwrap();
+            effects.write_all(b"x").unwrap();
+            effects.sync_all().unwrap();
+            if std::env::var_os(CHILD).is_some() {
+                std::process::exit(42);
+            }
+            Ok("ack".into())
+        }
+    }
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "name":"once","prompt":"work","execution_mode":"direct","cadence":{"kind":"interval","interval_secs":3600}
+        })).unwrap();
+        let id = store.create(req, 1).unwrap().id;
+        std::fs::write(dir.join("id"), &id).unwrap();
+        let (_, run) = store.run_now(&id, 2).unwrap();
+        ScheduleService::new(store, Box::new(Provider(dir))).dispatch_runs(
+            vec![run],
+            3,
+            Default::default(),
+        );
+        panic!("provider never called");
+    }
+    let dir = crate::storage::tests::temp_root("schedule-crash");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("schedule_output::tests::direct_crash_after_acknowledgement")
+        .env(CHILD, &dir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let id = std::fs::read_to_string(dir.join("id")).unwrap();
+    for _ in 0..2 {
+        let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+        let service = ScheduleService::new(store, Box::new(Provider(dir.clone())));
+        service.tick(4);
+        let row = service.store().get(&id).unwrap().unwrap();
+        assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
+        assert!(row.last_outcome.unwrap().contains("outcome unknown"));
+        assert_eq!(std::fs::read(dir.join("effects")).unwrap(), b"x");
+    }
+}

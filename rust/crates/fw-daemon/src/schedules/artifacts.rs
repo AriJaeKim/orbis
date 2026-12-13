@@ -1,0 +1,197 @@
+use super::*;
+use std::time::{Duration, SystemTime};
+
+pub(super) const LIMIT: usize = 64 * 1024;
+const MAX_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
+const KEEP_COUNT: usize = 8;
+const KEEP_AGE: Duration = Duration::from_secs(30 * 86400);
+const GAP: &str = "\n... [middle omitted: artifact size limit]\n";
+
+#[derive(Clone, Debug)]
+pub(in crate::schedules) struct Output {
+    original_bytes: usize,
+    inline: String,
+    artifact: Option<String>,
+    omitted: bool,
+}
+
+impl Output {
+    pub(super) fn new(raw: &str) -> Self {
+        let mut clean = crate::harness_api::redact_text(raw);
+        clean.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+        let inline = sanitize_full(&clean);
+        let omitted = clean.len() > MAX_ARTIFACT_BYTES;
+        let artifact = if omitted {
+            let half = (MAX_ARTIFACT_BYTES - GAP.len()) / 2;
+            let head = &clean[..clean.floor_char_boundary(half)];
+            let tail = &clean[clean.ceil_char_boundary(clean.len() - half)..];
+            Some(format!("{head}{GAP}{tail}"))
+        } else {
+            (clean.len() > LIMIT).then_some(clean)
+        };
+        Self {
+            original_bytes: raw.len(),
+            inline,
+            artifact,
+            omitted,
+        }
+    }
+
+    pub(super) fn write(&self, file: &Path) -> io::Result<()> {
+        let full = file.with_extension("full");
+        prune(
+            file.parent().unwrap(),
+            &full,
+            SystemTime::now(),
+            self.artifact.is_some(),
+        )?;
+        if let Some(text) = &self.artifact {
+            crate::storage::atomic(&full, text.as_bytes(), None)?;
+        }
+        let meta = serde_json::json!({
+            "original_bytes": self.original_bytes,
+            "truncated": self.artifact.is_some(),
+            "artifact_truncated": self.omitted,
+        });
+        crate::storage::atomic(
+            &file.with_extension("meta"),
+            meta.to_string().as_bytes(),
+            None,
+        )?;
+        crate::storage::atomic(file, self.inline.as_bytes(), None)
+    }
+}
+
+// Per schedule, under the schedule store lock. Reserve space before publishing.
+fn prune(dir: &Path, current: &Path, now: SystemTime, reserve: bool) -> io::Result<()> {
+    let mut files = Vec::new();
+    for item in std::fs::read_dir(dir)? {
+        let path = item?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("full")
+            || path == current
+            || !crate::storage::regular_exists_no_follow(&path)?
+        {
+            continue;
+        }
+        let modified = std::fs::symlink_metadata(&path)?.modified()?;
+        if now.duration_since(modified).unwrap_or_default() >= KEEP_AGE {
+            crate::storage::remove_if_present(&path)?;
+        } else {
+            files.push((modified, path));
+        }
+    }
+    files.sort_unstable();
+    for (_, path) in files
+        .into_iter()
+        .rev()
+        .skip(KEEP_COUNT - usize::from(reserve))
+    {
+        crate::storage::remove_if_present(&path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn attach_metadata(file: &Path, row: &mut serde_json::Value) {
+    let Some(meta) = crate::storage::read(&file.with_extension("meta"), 512)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return;
+    };
+    for key in ["original_bytes", "truncated", "artifact_truncated"] {
+        row[key] = meta[key].clone();
+    }
+    let full = file.with_extension("full");
+    row["artifact_ref"] = serde_json::Value::Null;
+    if meta["truncated"] == true && crate::storage::regular_exists_no_follow(&full).unwrap_or(false)
+    {
+        row["artifact_ref"] = format!(
+            "schedule-outputs/{}/{}",
+            file.parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            full.file_name().unwrap().to_string_lossy()
+        )
+        .into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_boundaries_and_tail() {
+        for n in [65535, 65536, 65537] {
+            let text = format!("{}END", "a ".repeat(n / 2));
+            let text = &text[text.len() - n..];
+            let output = Output::new(text);
+            assert_eq!(output.original_bytes, n);
+            assert!(output.inline.len() <= LIMIT);
+            if n > LIMIT {
+                assert_eq!(output.artifact.as_deref(), Some(text));
+            } else {
+                assert_eq!(output.inline, text);
+                assert!(output.artifact.is_none());
+            }
+        }
+        let text = format!("{}終", "界".repeat(MAX_ARTIFACT_BYTES / 3 + 1));
+        let output = Output::new(&text);
+        assert!(output.omitted);
+        let full = output.artifact.unwrap();
+        assert!(full.len() <= MAX_ARTIFACT_BYTES && full.ends_with('終'));
+        assert!(full.contains(GAP));
+    }
+
+    #[test]
+    fn protected_artifact_retention_and_redaction() {
+        let dir = crate::storage::tests::temp_root("schedule-artifact");
+        let output = Output::new(&format!(
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz\n{}FINAL",
+            "a ".repeat(LIMIT)
+        ));
+        for i in 0..=KEEP_COUNT {
+            output.write(&dir.join(format!("{i}.txt"))).unwrap();
+        }
+        let file = dir.join(format!("{KEEP_COUNT}.txt"));
+        let mut row = serde_json::json!({});
+        attach_metadata(&file, &mut row);
+        assert_eq!(row["original_bytes"], output.original_bytes);
+        assert_eq!(row["truncated"], true);
+        assert!(row["artifact_ref"].is_string());
+        let full = file.with_extension("full");
+        let text = std::fs::read_to_string(&full).unwrap();
+        assert!(text.ends_with("FINAL"));
+        assert!(!text.contains("abcdefghijklmnopqrstuvwxyz"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(full.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        let count = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|s| s == "full")
+                })
+                .count()
+        };
+        assert_eq!(count(), KEEP_COUNT);
+        prune(
+            &dir,
+            &file,
+            SystemTime::now() + KEEP_AGE + Duration::from_secs(1),
+            false,
+        )
+        .unwrap();
+        assert_eq!(count(), 0);
+        attach_metadata(&file, &mut row);
+        assert!(row["artifact_ref"].is_null());
+    }
+}
