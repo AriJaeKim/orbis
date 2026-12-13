@@ -102,3 +102,51 @@ it("fails closed if the daemon rejects the preference", async () => {
   expect(toggle().checked).toBe(false);
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it("renders range tabs, daily bars, breakdowns, and honest partial pricing", async () => {
+  localStorage.setItem(key, "true");
+  request.mockResolvedValueOnce(response({
+    available: true,
+    window: { since_day: "2026-12-01", until_day: "2026-12-12", read_at: "2026-12-12T12:00:00Z" },
+    processed_tokens: 1000, cached_input_tokens: 800, uncached_input_tokens: 100, output_tokens: 100,
+    cache_hit_pct: 88.9, cost_complete: false, unpriced_tokens: 100, unpriced_pct: 10,
+    total_cost_usd: null, cache_savings_usd: null, priced_cost_usd: 12.5, priced_cache_savings_usd: 4.25,
+    priced_cost_by_type: { input: 2.5, cache_read: 4.0, cache_write: 1.0, output: 5.0, unsplit: 0 },
+    daily: [{ day: "2026-12-11", processed_tokens: 400, cache_hit_pct: 85, cost_complete: true, total_cost_usd: 5.0 },
+            { day: "2026-12-12", processed_tokens: 600, cache_hit_pct: 90, cost_complete: false, priced_cost_usd: 7.5 }],
+    by_provider: [{ provider: "claude", totals: { processed_tokens: 900, cache_hit_pct: 90, cost_complete: true, total_cost_usd: 12.5 } },
+                  { provider: "local", totals: { processed_tokens: 100, cache_hit_pct: 50, cost_complete: false, unpriced_tokens: 100 } }],
+    by_model: [{ provider: "claude", model: "claude-opus-5-5", totals: { processed_tokens: 900, cache_hit_pct: 90, cost_complete: true, total_cost_usd: 12.5 } }],
+    by_range: {
+      "7d": {
+        totals: { processed_tokens: 600, cached_input_tokens: 500, uncached_input_tokens: 50, output_tokens: 50,
+                  cache_hit_pct: 90.9, cost_complete: true, total_cost_usd: 7.5, cache_savings_usd: 2.0 },
+        cost_by_type: { input: 1.5, cache_read: 2.0, cache_write: 0.5, output: 3.5, unsplit: 0 },
+        by_provider: [{ provider: "claude", totals: { processed_tokens: 600, cache_hit_pct: 90.9, cost_complete: true, total_cost_usd: 7.5 } }],
+        by_model: [],
+        daily: [{ day: "2026-12-12", processed_tokens: 600, cache_hit_pct: 90.9, cost_complete: true, total_cost_usd: 7.5 }]
+      },
+      all: {
+        totals: { processed_tokens: 1000, cached_input_tokens: 800, uncached_input_tokens: 100, output_tokens: 100,
+                  cache_hit_pct: 88.9, cost_complete: false, unpriced_tokens: 100, unpriced_pct: 10,
+                  total_cost_usd: null, priced_cost_usd: 12.5, priced_cache_savings_usd: 4.25 },
+        priced_cost_by_type: { input: 2.5, cache_read: 4.0, cache_write: 1.0, output: 5.0, unsplit: 0 },
+        by_provider: [{ provider: "claude", totals: { processed_tokens: 900, cache_hit_pct: 90, cost_complete: true, total_cost_usd: 12.5 } },
+                      { provider: "local", totals: { processed_tokens: 100, cache_hit_pct: 50, cost_complete: false, unpriced_tokens: 100 } }],
+        by_model: [{ provider: "claude", model: "claude-opus-5-5", totals: { processed_tokens: 900, cache_hit_pct: 90, cost_complete: true, total_cost_usd: 12.5 } }],
+        daily: [{ day: "2026-12-11", processed_tokens: 400, cache_hit_pct: 85, cost_complete: true, total_cost_usd: 5.0 },
+                { day: "2026-12-12", processed_tokens: 600, cache_hit_pct: 90, cost_complete: false, priced_cost_usd: 7.5 }]
+      }
+    }
+  }));
+  init(async () => ({ [key]: true }));
+  await vi.waitFor(() => expect(values()[5]).toBe("$12.50"));
+  expect(values()[6]).toBe("$4.25");
+  expect(document.body.textContent).toContain("Partial pricing:");
+  expect(document.body.textContent).toContain("unpriced");
+  expect(document.querySelectorAll(".tok-bar").length).toBe(2);
+  document.querySelector<HTMLButtonElement>('[data-range="7d"]')!.click();
+  expect(values()[0]).toBe("600");
+  expect(values()[5]).toBe("$7.50");
+  expect(document.querySelectorAll(".tok-bar").length).toBe(1);
+});
