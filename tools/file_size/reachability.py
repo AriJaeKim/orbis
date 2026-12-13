@@ -49,7 +49,7 @@ class Graph:
         error = f"{self.source}: unmapped dynamic {action}"
         require(mapping is not None, error)
         # Environment exceptions and general dynamic loads are disjoint.
-        if action == "environment preload":
+        if action in {"environment preload", "GITHUB_ENV write", "shell eval"}:
             pins = mapping.get("environment_sha256")
             require(environment_digest is not None and isinstance(pins, list) and environment_digest in pins, error)
         else:

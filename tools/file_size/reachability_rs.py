@@ -106,12 +106,13 @@ def test_modules(blobs, roots):
 
 ENV_CALL = re.compile(
     RUST_TEXT.pattern + r"|\buse\s+(?:::)?(?:\w+\s*::\s*)+set_var\s*;"
-    r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))|;"
+    r"|(?P<use>(?<!#)\buse\b(?=\s*(?:\w|::|\{)))|(?P<boundary>[;)\]=])"
     r"|(?:(?:\.|(?P<ufcs>(?:\bCommand\s*)?::))\s*(?:r#)?(?P<method>envs?)\b"
-    r"|\b(?P<setter>set_var)\b)"
-    r"(?:\s*(?:(?:::\s*)?<[^;]*?>\s*)?(?P<open>\())?", re.S
+    r"|\b(?P<setter>set_var)\b)", re.S
 )
-PATH_OR_MACRO = re.compile(r"\s*(?:::|!)")
+PATH_OR_MACRO = re.compile(r"\s*(?:::(?!\s*<)|!)")
+GENERIC = re.compile(r"\s*(?:::\s*)?<")
+OPEN = re.compile(r"\s*\(")
 ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[][(){},]", re.S)
 SITE_TOKEN = re.compile(RUST_TEXT.pattern + r"|\w+|\S", re.S)
 ENV_KEY = re.compile(r'(?:r(?P<marks>#*))?"(?P<key>[^"\\]*)"(?(marks)(?P=marks))')
@@ -167,20 +168,43 @@ def safe_environment(method, args):
     return True
 
 
+def call_open(text, pos):
+    """Find the argument list after optional generics, including nested array types."""
+    if generic := GENERIC.match(text, pos):
+        stack = [">"]
+        for token in SITE_TOKEN.finditer(text, generic.end()):
+            word = token[0]
+            if word in CLOSE:
+                stack.append(CLOSE[word])
+            elif word == "<" and stack[-1] == ">":
+                stack.append(">")
+            elif word == stack[-1] and not (word == ">" and text[token.start()-1] == "-"):
+                stack.pop()
+                if not stack:
+                    pos = token.end()
+                    break
+            elif word == ";" and stack[-1] == ">":
+                return None
+        else:
+            return None
+    if match := OPEN.match(text, pos):
+        return match.end() - 1
+
+
 def environment_digest(text):
     """Pin a multiset of dynamic calls in comment-free Rust, preserving literal contents."""
     sites = []
     in_use = False
     # Scan receivers independently of construction: helpers also take &mut Command.
     for call in ENV_CALL.finditer(text):
-        if call["use"] or call[0] == ";":
+        if call["use"] or call["boundary"]:
             in_use = bool(call["use"])
             continue
         if not (call["method"] or call["setter"]):
             continue
         # Renamed imports and function pointers can escape without a visible key.
-        if call["open"]:
-            args, end = fields(text, call.start("open"))
+        if (opening := call_open(text, call.end())) is not None:
+            args, end = fields(text, opening)
             if args and call["ufcs"]:
                 args = args[1:]  # explicit &mut Command receiver
             if safe_environment(call["method"], args):

@@ -6,6 +6,74 @@ from file_size_support import graph
 
 
 class Environment(unittest.TestCase):
+    def test_general_mapping_cannot_authorize_environment_or_eval(self):
+        cases = (("app.py", 'os.getenv("GITHUB_ENV")', "GITHUB_ENV write"),
+                 ("build.sh", 'eval "$code"', "shell eval"),
+                 ("app.js", "process.env.X = value", "environment preload"))
+        for name, source, reason in cases:
+            for pins in ({}, {"environment_sha256": [hashlib.sha256(source.encode()).hexdigest()]}):
+                with self.subTest(source=source, pins=pins), self.assertRaisesRegex(ValueError, reason):
+                    graph({name: source}, dynamic_loads={name: {"targets": [], **pins}})
+
+    def test_rust_generic_setters_and_macro_use_boundaries(self):
+        self.reject("build.rs", "let set = Cmd::env::<&str, &str>;",
+                    "let set = Cmd::envs :: < Vec<(&str, &str)> >;",
+                    "stringify!(use x), Command::env", "stringify![use x], Cmd::envs",
+                    "let _ = stringify!{use x} == Cmd::env;")
+        for generic in ("::<[(&str, &str); 1], _, _>", "::<Vec<(&str, &str)>, _, _>"):
+            for call in ("cmd.envs", "Cmd::envs"):
+                receiver = "&mut cmd, " if call.startswith("Cmd") else ""
+                prefix = f"{call}{generic}({receiver}"
+                self.reject("build.rs", prefix + '[("NODE_PATH", v)]);', prefix + "vars);")
+                graph({"build.rs": prefix + '[("MODE", v)]);'})
+
+    def test_global_chains_and_opaque_root_uses(self):
+        for root in ("globalThis.globalThis", "global.self.globalThis", 'globalThis["global"]', "self.global"):
+            self.reject("app.ts", f"{root}.process.env.NODE_OPTIONS = opts", f"send({root}.process.env)")
+            graph({"app.ts": f"console.log({root}.process.env.MODE)"})
+        for root in ("globalThis", "global"):
+            self.reject("app.ts", *(expr + "; root.process.env.NODE_PATH = value" for expr in (
+                f"const root: typeof {root} = ({root})", f"let root; root = {root}",
+                f"const root = f({root})", f"const root = (0, {root})", f"const root = {root}[field]",
+                f"const root = {root}.self", f"const root = <any>{root}", f"const root = () => {root}")))
+        graph({"app.ts": """
+if (typeof globalThis !== 'undefined' && 'process' in globalThis && globalThis === global) {
+    console.log(globalThis.crypto, globalThis.process.env.MODE, globalThis.self['process'].env.CI);
+}
+if (typeof (globalThis) !== 'undefined' && 'localStorage' in (globalThis)) log(globalThis.localStorage);
+"""})
+        graph({"app.js": "f(globalThis)"})
+
+    def test_redirected_shell_eval(self):
+        for prefix in ("2>/dev/null", ">/dev/null", "<in", "1>&2", "2> log < input", "builtin 2>&1"):
+            self.reject("build.sh", f'{prefix} eval "$code"', reason="shell eval")
+        self.reject("build.ps1", "IEX $code", "2>log Invoke-Expression $code", reason="shell eval")
+        graph({"build.ps1": "<#\nExample | iex\n#>\nWrite-Output ok"})
+        self.reject("build.ps1", "<# example #> iex $code", "echo '<#'; iex $code; echo '#>'",
+                    reason="shell eval")
+        graph({"build.sh": "2>/dev/null echo eval\n> log command -v eval"})
+        graph({"build.cmd": "echo Example ^| iex >&2"})
+        self.reject("build.cmd", "echo Example ^^| iex", reason="shell eval")
+
+    def test_batch_rebinding_and_local_scopes(self):
+        for name in ("build.cmd", "build.bat"):
+            for assignment in ('set/p key=prompt', 'set/A "KEY=1"', 'set key="value"'):
+                self.reject(name, f'set "key=MODE"\n{assignment}\nset "%key%=tests"')
+            self.reject(name, 'set/p "NODE_PATH="', 'set/a PYTHONPATH=1')
+            local = "SETLOCAL EnableExtensions\nset key=MODE\nsetlocal\nset key=OTHER\nendlocal\n"
+            self.reject(name, "set key=NODE_PATH\n" + local + "ENDLOCAL\nset %key%=tests")
+            graph({name: "set key=MODE\nsetlocal\nset key=NODE_PATH\nendlocal\nset %key%=tests"})
+            graph({name: "set key=NODE_PATH\n" + local + "set %key%=tests"})
+
+    def test_python_lookup_escapes_and_setdefault(self):
+        for func in ("getenv", "getenvb"):
+            self.reject("app.py", f"lookup = os.{func}", f"from os import {func} as lookup\nf(lookup)")
+        for attr, prefix in (("environ", ""), ("environb", "b")):
+            key = f'{prefix}"GITHUB_" + {prefix}"ENV"'
+            self.reject("app.py", f"os.{attr}.setdefault({key}, value)",
+                        f"from os import {attr} as e\ne.setdefault({key})", reason="GITHUB_ENV write")
+            graph({"app.py": f'os.{attr}.setdefault({prefix}"MODE", value)'})
+
     def test_rust_environment_function_pointers(self):
         for receiver in ("Cmd", "<Command>", "<std::process::Command>"):
             for method in ("env", "envs"):
@@ -60,7 +128,7 @@ let path = std::env!("PATH");
             prefix = f"const root = ({obj}); let alias = ((root)); "
             self.reject("app.js", prefix + "root.process.env.PYTHONPATH = 'tests'",
                         prefix + "alias.process.env.NODE_PATH = path")
-            graph({"app.js": prefix + "console.log(alias.process.env.MODE)"})
+            self.reject("app.js", prefix + "console.log(alias.process.env.MODE)")
         graph({"app.js": "const other = (globalThis).other; other.process.env.MODE = value"})
 
     def test_nested_rust_comments_preserve_calls_and_includes(self):
@@ -105,7 +173,7 @@ let path = std::env!("PATH");
             prefix = f"const root = {obj}; "
             self.reject("app.js", prefix + "root.process.env.PYTHONPATH = path",
                         prefix + 'let alias = root; configure(alias["process"].env)')
-            graph({"app.js": prefix + "console.log(root.process.env.NODE_PATH)"})
+            self.reject("app.js", prefix + "console.log(root.process.env.NODE_PATH)")
 
     def test_general_dynamic_load_cannot_authorize_preload(self):
         name = "build.rs"

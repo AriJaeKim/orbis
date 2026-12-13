@@ -8,6 +8,7 @@ from .py_scope import FUNCTIONS, PROCESS, SCOPES, parameters, rebindings
 
 ENVIRON = {"os.environ", "os.environb", "posix.environ", "nt.environ"}
 GETENV = {"os.getenv", "os.getenvb"} | {name + ".get" for name in ENVIRON}
+SETDEFAULT = {name + ".setdefault" for name in ENVIRON}
 PUTENV = {"os.putenv", "posix.putenv", "nt.putenv"}
 PATH_CALLS = {"os.path.expandvars", "expandvars", "open", "builtins.open", "Path", "pathlib.Path"}
 ENV_PATH = re.compile(r"(?i)GITHUB_ENV")
@@ -156,7 +157,8 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             if ENVIRON.intersection(targets) and not known_use(node, parents, pending, value, shadowed):
                 g.dynamic("environment preload")
             parent = parents[node]
-            if PUTENV.intersection(targets) and not (isinstance(parent, ast.Call) and parent.func is node):
+            if not (isinstance(parent, ast.Call) and parent.func is node) and (
+                    PUTENV.intersection(targets) or GETENV.intersection(targets)):
                 g.dynamic("environment preload")
         if isinstance(node, ast.Subscript) and ENVIRON.intersection(resolve(node.value)):
             check_github_key(node.slice)
@@ -216,9 +218,10 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
                 path = text(arg)
                 if isinstance(path, str) and ENV_PATH.search(path):
                     g.dynamic("GITHUB_ENV write")
-        if GETENV.intersection(targets):
+        if GETENV.intersection(targets) or SETDEFAULT.intersection(targets):
             key = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "key"), None)
-            check_github_key(key, require_known=True)
+            # Unresolved setdefault keys are also checked as writes by follow().
+            check_github_key(key, require_known=not GETENV.isdisjoint(targets))
         if PUTENV.intersection(targets):
             check_expr(call.args[0] if call.args else None)
         if any(target.startswith("subprocess.") for target in targets):

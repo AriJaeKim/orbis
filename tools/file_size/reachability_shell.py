@@ -27,7 +27,8 @@ DECLARATIONS = {"export", "declare", "typeset", "readonly", "local"}
 PS_SET = re.compile(r"(?i)\[(?:System\.)?Environment\]::SetEnvironmentVariable\s*\(\s*([^,]*)")
 BATCH = (".cmd", ".bat")
 BATCH_SET = re.compile(r'(?i)\bset\s+"?(\w+)=([^"]*)"?$')
-BATCH_KEY = re.compile(r'(?i)\bset\s+(?:/([pa])\s*)?"?([^"=]+)=')
+BATCH_KEY = re.compile(r'(?i)\bset(?:\s+|(?=/))(?:/([pa])\s*)?"?([^"=]+)=')
+REDIRECTION = re.compile(r"\d*(?:&>>?|>>?|<>|<<?)[&|]?")
 WINDOWS_ENV = re.compile(
     r"""(?:\bsetx(?:\.exe)?\s+(?:/m\s+)?["']?([^\s"']+)["']?\s+|\$\{?env:(\w+)\}?\s*\+?="""
     r"""|\b(?:Set-Item|New-Item|Set-Content)\s+.*?(?<![\w${])env:[\\/]*(?:["']?\s+-Name\s+["']?)?"""
@@ -147,7 +148,7 @@ def workflow(g, name, text):
 
 def pieces(text, powershell=False, *, batch=False):
     """Yield commands and cwd boundaries, with independent quotes per substitution."""
-    escape = "`" if powershell else "\\"
+    escape = "^" if batch else "`" if powershell else "\\"
     frames = []
     pending = []
     stage = []
@@ -168,8 +169,8 @@ def pieces(text, powershell=False, *, batch=False):
     while i < len(text):
         char = text[i]
         i += 1
-        if quote != "'" and char == escape and i < len(text):
-            # Translate the PowerShell escape for the POSIX word splitter.
+        if quote != "'" and not (batch and quote) and char == escape and i < len(text):
+            # Translate Windows escapes for the POSIX word splitter.
             escaped = text[i]
             i += 1
             if escaped != "\n":
@@ -185,6 +186,12 @@ def pieces(text, powershell=False, *, batch=False):
             continue
         elif char in "'\"":
             quote = char
+        elif powershell and char == "<" and text.startswith("#", i):
+            close = text.find("#>", i + 1)
+            require(close >= 0, "unclosed PowerShell block comment")
+            buf.append(" ")
+            i = close + len("#>")
+            continue
         elif char == "#" and (not buf or buf[-1].isspace()):
             i = text.find("\n", i)
             if i < 0:
@@ -259,6 +266,7 @@ def pieces(text, powershell=False, *, batch=False):
 def scan(g, name, text, cwd, *, inline_command=False):
     bodies = {}
     variables = {}
+    local_scopes = []
     line_variables = {}
     stack = []
     directories = []
@@ -326,21 +334,30 @@ def scan(g, name, text, cwd, *, inline_command=False):
             continue
         piece = expanded
         if name.endswith(BATCH):
+            if not piece.strip():
+                continue
+            verb = piece.split(maxsplit=1)[0].lower()
+            if verb in {"setlocal", "endlocal"}:
+                if guarded or stack:
+                    # A conditional scope change makes later restores ambiguous.
+                    variables.clear()
+                    local_scopes.clear()
+                elif verb == "setlocal":
+                    local_scopes.append(variables.copy())
+                else:
+                    variables = local_scopes.pop() if local_scopes else {}
+                continue
             for match in BATCH_KEY.finditer(piece):
                 mode, key = match[1], match[2].strip()
                 if not key.isidentifier() or key.upper() in ENV_PRELOAD:
                     g.dynamic("environment preload")
-                if mode:
-                    # A single arithmetic expression can assign multiple keys.
-                    if mode.lower() == "a" and "=" in piece[match.end():]:
-                        g.dynamic("environment preload")
-                    variables.pop(key.lower(), None)
+                variables.pop(key.lower(), None)
+                # A single arithmetic expression can assign multiple keys.
+                if mode and mode.lower() == "a" and "=" in piece[match.end():]:
+                    g.dynamic("environment preload")
             if assignment := BATCH_SET.search(piece):
-                variable = assignment[1].lower()
-                if guarded or assignment.start() or stack:
-                    variables.pop(variable, None)
-                else:
-                    variables[variable] = assignment[2]
+                if not (guarded or assignment.start() or stack):
+                    variables[assignment[1].lower()] = assignment[2]
                 continue
         if piece == "(":
             stack.append((cwd, directories.copy()))
@@ -355,10 +372,15 @@ def scan(g, name, text, cwd, *, inline_command=False):
                 g.dynamic("shell quoting")
             continue
         args, wrapped = unwrap(g, args)
+        while args and (redirect := REDIRECTION.match(args[0])):
+            # The destination can be attached to the operator or in the next word.
+            rest = args[2:] if redirect.end() == len(args[0]) else args[1:]
+            args, nested = unwrap(g, rest)
+            wrapped |= nested
         if not args:
             continue
         prog = args[0].lower()
-        if prog == "eval":
+        if prog in {"eval", "invoke-expression", "iex"}:
             g.dynamic("shell eval")
         if prog in DECLARATIONS:
             for arg in args[1:]:
