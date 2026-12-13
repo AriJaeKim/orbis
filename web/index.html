@@ -16284,6 +16284,24 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <!-- LIVE WORK PANELS: INDEPENDENT OPEN PRs, CORE GATE QUEUE, AND BACKLOG -->
       <div class="stack overview-live-work-stack" id="overviewLiveWorkStack">
 
+        <!-- LIVE PARALLEL WORK LANES (/v1/delegates + /v1/worktrees + /v1/delegation/balance) -->
+        <div class="panel" id="overviewParallelLanesPanel" data-overview-block="parallelLanes" data-min-id="overview-parallel-lanes">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="led ok" id="parallelLanesLed"></span>
+              <span>Parallel Work Lanes</span>
+              <span class="fw-min-summary mono" id="parallelLanesSummary">Loading…</span>
+            </div>
+            <div class="fw-head-right">
+              <span class="tag mono" id="parallelLanesWtTag">Worktrees: —</span>
+              <button class="mini-btn is-accent" id="parallelLanesRefreshBtn" type="button">Refresh</button>
+              <button class="fw-min-btn" type="button" data-min-target="overview-parallel-lanes" aria-expanded="true" aria-label="Minimize Parallel Work Lanes" title="Minimize / Expand">&minus;</button>
+            </div>
+          </div>
+          <div class="lanes-headroom mono" id="parallelLanesHeadroom"></div>
+          <div class="lanes-list" id="parallelLanesList"><div class="lanes-empty">Reading live daemon lanes…</div></div>
+        </div>
+
         <!-- PRIMARY SIGNAL: OPEN PRs + CORE GATE QUEUE -->
         <div class="fw-proj-primary-grid">
         <!-- 1. Open PRs (independent toggle & minimize key) -->
@@ -48414,6 +48432,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   details.settings-fold > summary::after { content: "▸"; font-size: 11px; color: var(--ink-3); transition: transform 140ms ease; }
   details.settings-fold[open] > summary::after { transform: rotate(90deg); }
   details.settings-fold > .settings-fold-body { padding: 0 11px 11px; display: flex; flex-direction: column; gap: 10px; }
+  .lanes-headroom { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; font-size: 11.5px; }
+  .lanes-list { display: flex; flex-direction: column; gap: 6px; }
+  .lane-card { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--bg-shell); }
+  .lane-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+  .lane-title { font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lane-sub { font-size: 11px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lane-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .lanes-empty { font-size: 12px; color: var(--ink-2); padding: 8px 2px; }
   #tokenEconomicsDetails [hidden] { display: none !important; }
   #tokenEconomicsBody .tok-kpi-val { overflow-wrap: anywhere; }
   #tokenEconomicsBody .tok-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
@@ -98625,6 +98651,135 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
     }
   }
   input.addEventListener("input", applyFilter);
+})();
+</script>
+
+<script id="fwParallelLanesScript">
+(function () {
+  "use strict";
+  const panel = document.getElementById("overviewParallelLanesPanel");
+  const listEl = document.getElementById("parallelLanesList");
+  const summaryEl = document.getElementById("parallelLanesSummary");
+  const wtTag = document.getElementById("parallelLanesWtTag");
+  const headroomEl = document.getElementById("parallelLanesHeadroom");
+  const refreshBtn = document.getElementById("parallelLanesRefreshBtn");
+  const led = document.getElementById("parallelLanesLed");
+  if (!panel || !listEl) return;
+
+  function el(tag, className, text) {
+    const n = document.createElement(tag);
+    if (className) n.className = className;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  async function readJson(path) {
+    try {
+      const r = await fetch(path, { cache: "no-store", credentials: "same-origin" });
+      if (!r.ok) return { _error: r.status };
+      return await r.json();
+    } catch (_) {
+      return { _error: "offline" };
+    }
+  }
+
+  function isActiveState(st) {
+    const s = String(st || "").toLowerCase();
+    return s === "running" || s === "working" || s === "queued" || s === "starting" || s === "pending";
+  }
+
+  async function cancelLane(id, btn) {
+    if (!id) return;
+    btn.disabled = true;
+    btn.textContent = "Cancelling…";
+    try {
+      const r = await fetch("/v1/delegates/" + encodeURIComponent(id) + "/cancel", {
+        method: "POST",
+        credentials: "same-origin"
+      });
+      if (!r.ok) throw new Error();
+      await loadLanes();
+    } catch (_) {
+      btn.disabled = false;
+      btn.textContent = "Cancel";
+    }
+  }
+
+  async function loadLanes() {
+    if (refreshBtn) refreshBtn.disabled = true;
+    const [delRes, wtRes, balRes] = await Promise.all([
+      readJson("/v1/delegates"),
+      readJson("/v1/worktrees"),
+      readJson("/v1/delegation/balance")
+    ]);
+    if (refreshBtn) refreshBtn.disabled = false;
+
+    const delegates = Array.isArray(delRes?.delegates) ? delRes.delegates : [];
+    const active = delegates.filter(d => isActiveState(d.state));
+    const recent = delegates.filter(d => !isActiveState(d.state)).slice(0, 6);
+    const ordered = active.concat(recent);
+
+    if (summaryEl) {
+      summaryEl.textContent = delRes?._error
+        ? "Daemon unavailable"
+        : (active.length + " active · " + delegates.length + " recent");
+    }
+    if (led) {
+      led.className = "led " + (delRes?._error ? "amber" : (active.length > 0 ? "ok" : "accent"));
+    }
+    if (wtTag) {
+      wtTag.textContent = wtRes?._error
+        ? "Worktrees: off"
+        : ("Worktrees: " + (Array.isArray(wtRes?.worktrees) ? wtRes.worktrees.length : 0));
+    }
+
+    if (headroomEl) {
+      headroomEl.replaceChildren();
+      const pol = balRes?.policy;
+      const nodes = Array.isArray(balRes?.nodes) ? balRes.nodes : [];
+      if (pol) {
+        headroomEl.append(
+          el("span", "tag", "RAM cap " + pol.max_ram_pct + "%"),
+          el("span", "tag", "CPU cap " + pol.max_cpu_pct + "%"),
+          el("span", "tag", "Heavy jobs ≤" + pol.max_heavy_jobs),
+          el("span", "tag ok", nodes.filter(n => n.reachable).length + "/" + nodes.length + " nodes")
+        );
+      }
+    }
+
+    listEl.replaceChildren();
+    if (delRes?._error) {
+      listEl.append(el("div", "lanes-empty", "Cannot reach /v1/delegates (status: " + delRes._error + ")."));
+      return;
+    }
+    if (!ordered.length) {
+      listEl.append(el("div", "lanes-empty", "No active parallel work lanes right now."));
+      return;
+    }
+    for (const d of ordered) {
+      const card = el("div", "lane-card");
+      const meta = el("div", "lane-meta");
+      const title = (d.id || "lane") + " · " + (d.provider || "unknown") + (d.model ? " / " + d.model : "");
+      const wtLabel = d.worktree ? String(d.worktree).split(/[\\/]/).slice(-2).join("/") : "no worktree";
+      meta.append(el("div", "lane-title mono", title), el("div", "lane-sub mono", wtLabel));
+      const actions = el("div", "lane-actions");
+      const activeLane = isActiveState(d.state);
+      actions.append(el("span", "tag mono" + (activeLane ? " ok" : ""), String(d.state || "unknown")));
+      if (activeLane && d.id) {
+        const cancelBtn = el("button", "mini-btn", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => cancelLane(d.id, cancelBtn));
+        actions.append(cancelBtn);
+      }
+      card.append(meta, actions);
+      listEl.append(card);
+    }
+  }
+
+  if (refreshBtn) refreshBtn.addEventListener("click", loadLanes);
+  window.refreshParallelWorkLanes = loadLanes;
+  loadLanes();
+  setInterval(() => { if (!document.hidden) loadLanes(); }, 15000);
 })();
 </script>
 </body>
