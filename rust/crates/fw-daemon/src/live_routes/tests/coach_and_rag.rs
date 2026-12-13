@@ -1,0 +1,702 @@
+use super::super::coach_stores::{
+    COACH_TICK_STALE_SECS, MAX_COACH_LIVE_LESSONS, coach_tick_state, read_coach_tick,
+};
+use super::super::*;
+use super::{StubServiceProber, TOKEN, auth_hdr, create_sqlite_fixture, http_get, http_post};
+use crate::http::{BearerToken, Snapshot, route_with_live_services};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct StubRagProbe(Option<RagSqliteStats>);
+
+impl RagSqliteProbeRunner for StubRagProbe {
+    fn probe_sqlite(&self, _db_path: &Path) -> Option<RagSqliteStats> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
+    let dir = crate::storage::tests::temp_root("fw-live-rag-stats");
+    let db = dir.join("symbols.sqlite3");
+    std::fs::write(&db, b"sqlite-placeholder-bytes").unwrap();
+
+    let stub = StubRagProbe(Some(RagSqliteStats {
+        files_indexed: Some(42),
+        chunks: Some(310),
+        vectors: Some(128),
+        sources: vec![json!({"name": "fleet-watch", "files": 42, "chunks": 310})],
+        files: vec![json!({"path": "rust/crates/fw-daemon/src/live_routes.rs", "source": "fleet-watch", "language": "rust", "chunks": 18})],
+        files_truncated: false,
+        languages: BTreeMap::from([("rust".to_owned(), 30), ("python".to_owned(), 12)]),
+    }));
+    let backend = LocalRagBackend::with_prober_and_ttl(
+        &db,
+        Some(Arc::new(stub)),
+        Duration::from_secs(60),
+    );
+
+    // First call triggers background probe non-blockingly; wait briefly for cached result.
+    let mut report = backend.contents(false);
+    for _ in 0..40 {
+        if report.total_files.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        report = backend.contents(false);
+    }
+    assert!(report.available);
+    assert_eq!(report.total_files, Some(42));
+    assert_eq!(report.total_chunks, Some(310));
+    assert_eq!(report.vectors, Some(128));
+    assert_eq!(report.languages.as_ref().and_then(|m| m.get("rust")), Some(&30));
+
+    let (status, providers) = (json!({}), json!({}));
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let token = BearerToken::new(TOKEN).unwrap();
+    let services = LiveServices::new()
+        .with_rag(Arc::new(backend))
+        .with_service_prober(Arc::new(StubServiceProber));
+    let resp = route_with_live_services(
+        &http_get(LIVE_PATH, &auth_hdr()),
+        &snap,
+        Some(&services),
+        Some(&token),
+        Utc::now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["rag"]["healthy"], true);
+    assert_eq!(body["rag"]["on_disk_bytes"], 24);
+    assert_eq!(body["rag"]["files_indexed"], 42);
+    assert_eq!(body["rag"]["chunks"], 310);
+    assert_eq!(body["rag"]["vectors"], 128);
+    assert_eq!(body["rag"]["languages"]["rust"], 30);
+    assert_eq!(body["rag"]["sources"][0]["name"], "fleet-watch");
+
+    // When NativeSqliteRagProber runs on a non-SQLite file, it fails closed without panicking.
+    assert!(NativeSqliteRagProber.probe_sqlite(&db).is_none());
+    assert!(PythonSqliteRagProber.probe_sqlite(&db).is_none());
+
+    // Real SQLite database via native in-process rusqlite read-only probe returns accurate counts.
+    let real_db = dir.join("real_symbols.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&real_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files(repo TEXT, file TEXT, language TEXT);
+             CREATE TABLE symbols(id INTEGER PRIMARY KEY, repo TEXT, file TEXT, name TEXT);
+             INSERT INTO files VALUES ('fw', 'a.rs', 'rust'), ('fw', 'b.py', 'python');
+             INSERT INTO symbols VALUES (1, 'fw', 'a.rs', 'main'), (2, 'fw', 'a.rs', 'run'), (3, 'fw', 'b.py', 'cli');",
+        )
+        .unwrap();
+    }
+    let real_stats = NativeSqliteRagProber
+        .probe_sqlite(&real_db)
+        .expect("native rusqlite read-only probe must succeed on valid symbols db");
+    assert_eq!(real_stats.files_indexed, Some(2));
+    assert_eq!(real_stats.chunks, Some(3));
+    assert_eq!(real_stats.vectors, None);
+    assert_eq!(real_stats.languages.get("rust"), Some(&1));
+    assert_eq!(real_stats.languages.get("python"), Some(&1));
+    assert_eq!(
+        real_stats.sources,
+        vec![json!({"name": "fw", "files": 2, "chunks": 3})]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn coach_activity_requires_recent_success_and_configuration() {
+    let now = Utc::now();
+    let ts = now.timestamp();
+    let mut tick = json!({"outcome":"success","attempt_at":ts,"last_success_at":ts});
+    assert_eq!(coach_tick_state(&tick, now, true), "active");
+    assert_eq!(coach_tick_state(&tick, now, false), "idle");
+    tick["attempt_at"] = json!(ts as f64 - COACH_TICK_STALE_SECS);
+    assert_eq!(coach_tick_state(&tick, now, true), "stale");
+    tick["attempt_at"] = json!(ts);
+    tick["last_success_at"] = Value::Null;
+    assert_eq!(coach_tick_state(&tick, now, true), "stale");
+    tick["outcome"] = json!("off");
+    assert_eq!(coach_tick_state(&tick, now, true), "off");
+}
+
+#[test]
+fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
+    let root = crate::storage::tests::temp_root("coach-tick");
+    let db_path = root.join("lessons.sqlite3");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
+        INSERT INTO events VALUES
+        (1,'L000001',1,'proposed','N','{"category":"build","claim":"Review changes"}',1.0),
+        (2,'L000001',2,'verified','TC','{}',2.0),
+        (3,'L000001',3,'l2_pending','coach','{}',3.0);"#).unwrap();
+    let services = LiveServices::new()
+        .with_fw_dir(&root)
+        .with_daemon_dir(&root);
+    let token = BearerToken::new(TOKEN).unwrap();
+    let now = Utc::now();
+    let send = |req: Vec<u8>| {
+        crate::http::route_with_toggles_and_live(
+            &req,
+            &Snapshot {
+                status: &json!({}),
+                providers: &json!({}),
+            },
+            None,
+            Some(&services),
+            Some(&token),
+            now,
+        )
+    };
+    let path = "/api/coach/tick";
+    let file = root.join("coach_tick.json");
+    assert_eq!(send(http_post(path, b"{}", "")).status, 401);
+    assert_eq!(send(http_get(path, &auth_hdr())).status, 405);
+    assert_eq!(
+        send(http_post(path, br#"{"approve":true}"#, &auth_hdr())).status,
+        400
+    );
+    assert!(!file.exists());
+    assert_eq!(send(http_post(path, b"{}", &auth_hdr())).status, 200);
+    let tick = read_coach_tick(&root);
+    assert_eq!(tick["pending_l2_count"], 1);
+    assert_eq!(tick["attempt_at"], now.timestamp());
+    assert_eq!(coach_tick_state(&tick, now, true), "manual");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    db.execute_batch("ALTER TABLE events RENAME TO unavailable")
+        .unwrap();
+    assert_eq!(
+        send(http_post("/v1/coach/tick", b"{}", &auth_hdr())).status,
+        503
+    );
+    let failed = read_coach_tick(&root);
+    assert_eq!(failed["outcome"], "error");
+    assert!(failed["pending_l2_count"].is_null());
+    assert_eq!(failed["last_success_at"], tick["last_success_at"]);
+}
+
+#[test]
+fn live_route_projects_coach_loop_from_sqlite_store_and_fails_closed() {
+    let fw_dir = crate::storage::tests::temp_root("fw-live-coach-sqlite");
+    let db_path = fw_dir.join("lessons").join("lessons.sqlite3");
+    let sql = r#"
+CREATE TABLE events (
+id INTEGER PRIMARY KEY AUTOINCREMENT,
+lesson_id TEXT NOT NULL,
+seq INTEGER NOT NULL,
+kind TEXT NOT NULL,
+actor TEXT NOT NULL,
+payload TEXT NOT NULL,
+created_at REAL NOT NULL,
+UNIQUE (lesson_id, seq)
+);
+INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
+('L000001', 1, 'proposed', 'N', '{"category":"tool-op","claim":"Keep active lesson claim concise","nodes":["n1"]}', 1.0),
+('L000001', 2, 'verified', 'TC', '{"verdict":{"note":"verified"}}', 2.0),
+('L000001', 3, 'active', 'coach', '{"pruned":[]}', 3.0),
+('L000002', 1, 'proposed', 'N', '{"category":"safety","claim":"Require operator signoff for L2"}', 4.0),
+('L000002', 2, 'verified', 'TC', '{"verdict":{"note":"l2"}}', 5.0),
+('L000002', 3, 'l2_pending', 'coach', '{"reasons":["policy"]}', 6.0),
+('L000003', 1, 'proposed', 'N', '{"category":"build","claim":"Use locked cargo builds"}', 7.0),
+('L000003', 2, 'verified', 'TC', '{"verdict":{"note":"ok"}}', 8.0),
+('L000003', 3, 'l2_pending', 'coach', '{"reasons":["policy"]}', 9.0),
+('L000003', 4, 'approved', 'operator', '{}', 10.0);
+"#;
+    if create_sqlite_fixture(&db_path, sql) {
+        let (status, providers) = (json!({"ok": true}), json!({}));
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let tok = BearerToken::new(TOKEN).unwrap();
+        let services = LiveServices::new().with_fw_dir(&fw_dir);
+        let resp = crate::http::route_with_toggles_and_live(
+            &http_get(LIVE_PATH, &auth_hdr()),
+            &snap,
+            None,
+            Some(&services),
+            Some(&tok),
+            Utc::now(),
+        );
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["coach_loop"]["lessons_available"], true);
+        assert_eq!(body["coach_loop"]["active_count"], 1);
+        assert_eq!(body["coach_loop"]["approved_count"], 1);
+        assert_eq!(body["coach_loop"]["pending_l2_count"], 1);
+        assert_eq!(body["coach_loop"]["lessons"].as_array().unwrap().len(), 2);
+        assert_eq!(body["coach_loop"]["pending_l2"].as_array().unwrap().len(), 1);
+        assert_eq!(body["coach_loop"]["pending_l2"][0]["id"], "L000002");
+    }
+
+    // Missing lessons.sqlite3 fails closed cleanly (never fake zeros).
+    let empty_fw = crate::storage::tests::temp_root("fw-live-coach-missing");
+    let (status, providers) = (json!({"ok": true}), json!({}));
+    let snap_missing = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let tok_missing = BearerToken::new(TOKEN).unwrap();
+    let resp_missing = crate::http::route_with_toggles_and_live(
+        &http_get(LIVE_PATH, &auth_hdr()),
+        &snap_missing,
+        None,
+        Some(&LiveServices::new().with_fw_dir(&empty_fw)),
+        Some(&tok_missing),
+        Utc::now(),
+    );
+    assert_eq!(resp_missing.status, 200);
+    let missing_body: Value = serde_json::from_slice(&resp_missing.body).unwrap();
+    assert_eq!(missing_body["coach_loop"]["lessons_available"], false);
+    assert!(missing_body["coach_loop"]["active_count"].is_null());
+    assert!(missing_body["coach_loop"]["pending_l2_count"].is_null());
+
+    let _ = std::fs::remove_dir_all(&fw_dir);
+    let _ = std::fs::remove_dir_all(&empty_fw);
+}
+
+#[test]
+fn live_route_includes_33_plus_live_lessons_without_truncation() {
+    assert_eq!(MAX_COACH_LIVE_LESSONS, 100);
+    let fw_dir = crate::storage::tests::temp_root("fw-live-coach-cap");
+    let db_path = fw_dir.join("lessons").join("lessons.sqlite3");
+    let mut sql = String::from(
+        "CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lesson_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            UNIQUE (lesson_id, seq)
+        );\n",
+    );
+    for i in 1..=5 {
+        let lid = format!("L{i:06}");
+        sql.push_str(&format!(
+            "INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
+            ('{lid}', 1, 'proposed', 'N', '{{\"category\":\"tool-op\",\"claim\":\"Active L3 lesson {i}\"}}', {i}.0),
+            ('{lid}', 2, 'verified', 'TC', '{{}}', {i}.1),
+            ('{lid}', 3, 'active', 'coach', '{{}}', {i}.2);\n"
+        ));
+    }
+    for i in 6..=33 {
+        let lid = format!("L{i:06}");
+        sql.push_str(&format!(
+            "INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
+            ('{lid}', 1, 'proposed', 'N', '{{\"category\":\"safety\",\"claim\":\"Approved L2 lesson {i}\"}}', {i}.0),
+            ('{lid}', 2, 'verified', 'TC', '{{}}', {i}.1),
+            ('{lid}', 3, 'l2_pending', 'coach', '{{}}', {i}.2),
+            ('{lid}', 4, 'approved', 'operator', '{{}}', {i}.3);\n"
+        ));
+    }
+    if create_sqlite_fixture(&db_path, &sql) {
+        let (status, providers) = (json!({"ok": true}), json!({}));
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let tok = BearerToken::new(TOKEN).unwrap();
+        let services = LiveServices::new().with_fw_dir(&fw_dir);
+        let resp = crate::http::route_with_toggles_and_live(
+            &http_get(LIVE_PATH, &auth_hdr()),
+            &snap,
+            None,
+            Some(&services),
+            Some(&tok),
+            Utc::now(),
+        );
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["coach_loop"]["lessons_available"], true);
+        assert_eq!(body["coach_loop"]["active_count"], 5);
+        assert_eq!(body["coach_loop"]["approved_count"], 28);
+        assert_eq!(
+            body["coach_loop"]["lessons"].as_array().unwrap().len(),
+            33,
+            "all 5 L3 + 28 L2 live lessons must be returned without truncation at 30"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&fw_dir);
+}
+
+#[test]
+fn rag_rebuild_authenticates_and_replaces_only_search_rows() {
+    const URL: &str = "/v1/rag/rebuild";
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    let root = crate::storage::tests::temp_root("rag-rebuild");
+    let path = root.join("symbols.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE symbols(id INTEGER PRIMARY KEY,name_words,alias_words,signature,decorators,doc_summary,file);
+        INSERT INTO symbols VALUES(42,'needle','alias','fn','attr','summary','example.rs');
+        CREATE VIRTUAL TABLE symbols_fts USING fts5(name,signature,doc_summary,path);
+        INSERT INTO symbols_fts(name) VALUES('obsolete');").unwrap();
+    let services = LiveServices::new().with_rag(Arc::new(LocalRagBackend::new(&path)));
+    let (status, providers) = (json!({}), json!({}));
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let token = BearerToken::new(TOKEN).unwrap();
+    let route = |raw: Vec<u8>| {
+        route_with_live_services(&raw, &snap, Some(&services), Some(&token), Utc::now())
+    };
+    assert_eq!(route(http_post(URL, b"{}", "")).status, 401);
+    assert_eq!(
+        route(http_post(URL, br#"{"path":"other"}"#, &auth_hdr())).status,
+        400
+    );
+    let status = || {
+        let resp = route(http_get("/api/rag/rebuild", &auth_hdr()));
+        assert_eq!(resp.status, 200);
+        serde_json::from_slice::<Value>(&resp.body).unwrap()
+    };
+    assert_eq!(status()["state"], "idle");
+    let run = || {
+        let resp = route(http_post(URL, b"{}", &auth_hdr()));
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&resp.body).unwrap()["state"],
+            "running"
+        );
+        let start = Instant::now();
+        loop {
+            let current = status();
+            if current["state"] != "running" {
+                break current;
+            }
+            assert!(start.elapsed() < TEST_TIMEOUT);
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    };
+    let result = run();
+    assert_eq!(result["state"], "complete", "{result}");
+    assert_eq!(result["symbols"], 1);
+    let hits = || {
+        db.query_row(
+            "SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH 'alias'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(hits(), 42);
+    db.execute("DELETE FROM symbols", []).unwrap();
+    assert_eq!(run()["error"], "empty_symbol_inventory");
+    assert_eq!(hits(), 42, "failed rebuild rolls back");
+}
+
+#[test]
+fn rag_collections_authenticates_and_persists_project_settings() {
+    let fw_dir = crate::storage::tests::temp_root("fw-vector-route");
+    let services = LiveServices::new().with_fw_dir(&fw_dir);
+    let (status, providers) = (json!({}), json!({}));
+    let snap = Snapshot { status: &status, providers: &providers };
+    let token = BearerToken::new(TOKEN).unwrap();
+    let route = |raw: Vec<u8>| {
+        route_with_live_services(&raw, &snap, Some(&services), Some(&token), Utc::now())
+    };
+    let path = "/v1/rag/collections";
+    let body = br#"{"action":"configure","collection":{"key":{"domain":"docs","project_id":"demo","id":"adr"},"name":"Design","enabled":true}}"#;
+    assert_eq!(route(http_post(path, body, "")).status, 401);
+    assert_eq!(route(http_post(path, body, &auth_hdr())).status, 200);
+    let response = route(http_get("/api/rag/collections", &auth_hdr()));
+    assert_eq!(response.status, 200);
+    let data: Value = serde_json::from_slice(&response.body).unwrap();
+    assert!(data["collections"].as_array().unwrap().iter().any(|row| {
+        row["project_id"] == "demo" && row["id"] == "adr" && row["name"] == "Design"
+            && row["enabled"] == true && row["vectors"].is_null()
+    }));
+}
+
+#[test]
+fn live_route_projects_rag_vector_collections_from_sqlite_files() {
+    struct NoVecStubRag;
+    impl RagBackend for NoVecStubRag {
+        fn contents(&self, _force_refresh: bool) -> RagContentsReport {
+            RagContentsReport {
+                available: true,
+                index_path: Some("symbols.sqlite3".into()),
+                size_bytes: Some(128),
+                db_bytes: None,
+                wal_bytes: None,
+                total_files: Some(10),
+                total_chunks: Some(50),
+                vectors: None,
+                updated_at: Some("2026-01-01T00:00:00Z".into()),
+                sources: Vec::new(),
+                collections: Vec::new(),
+                files: Vec::new(),
+                files_truncated: false,
+                languages: None,
+                backend: Some("stub".into()),
+            }
+        }
+        fn probe(&self, terms: &[String]) -> RagProbeReport {
+            RagProbeReport::unavailable(terms.to_vec())
+        }
+    }
+
+    let fw_dir = crate::storage::tests::temp_root("fw-live-rag-vectors");
+    let lessons_vec = fw_dir.join("index").join("vectors").join("lessons.vectors.sqlite3");
+    let symbols_vec = fw_dir.join("index").join("vectors").join("symbols.vectors.sqlite3");
+    let sql_lessons = r#"
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta VALUES ('model_id','org/test-model'),('dimensions','384');
+CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(scope, digest));
+INSERT INTO vectors VALUES ('a', '1', X'00'), ('a', '2', X'01');
+"#;
+    let sql_symbols = r#"
+CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(scope, digest));
+INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02');
+"#;
+    if create_sqlite_fixture(&lessons_vec, sql_lessons)
+        && create_sqlite_fixture(&symbols_vec, sql_symbols)
+    {
+        let (status, providers) = (json!({"ok": true}), json!({}));
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        let tok = BearerToken::new(TOKEN).unwrap();
+        let services = LiveServices::new()
+            .with_fw_dir(&fw_dir)
+            .with_rag(Arc::new(NoVecStubRag));
+        let resp = crate::http::route_with_toggles_and_live(
+            &http_get(LIVE_PATH, &auth_hdr()),
+            &snap,
+            None,
+            Some(&services),
+            Some(&tok),
+            Utc::now(),
+        );
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["rag"]["vectors"], 5);
+        let cols = body["rag"]["vector_collections"].as_array().unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0]["name"], "lessons");
+        assert_eq!(cols[0]["vectors"], 2);
+        assert_eq!(cols[0]["model"], "org/test-model");
+        assert_eq!(cols[0]["dimensions"], 384);
+        assert!(cols[1]["model"].is_null() && cols[1]["dimensions"].is_null());
+        assert!(cols[0]["on_disk_bytes"].as_u64().unwrap() > 0);
+        assert!(cols[0]["updated_at"].is_string());
+        assert_eq!(cols[1]["name"], "symbols");
+        assert_eq!(cols[1]["vectors"], 3);
+
+        let refresh = crate::http::route_with_toggles_and_live(
+            &http_get("/api/rag/contents?refresh=1", &auth_hdr()),
+            &snap,
+            None,
+            Some(&services),
+            Some(&tok),
+            Utc::now(),
+        );
+        assert_eq!(refresh.status, 200);
+        let contents: Value = serde_json::from_slice(&refresh.body).unwrap();
+        assert_eq!(contents["vectors"], 5);
+        assert_eq!(contents["collections"], body["rag"]["vector_collections"]);
+    }
+
+    let _ = std::fs::remove_dir_all(&fw_dir);
+}
+
+
+#[test]
+fn local_rag_backend_probe_queries_fts5_and_like_fallback_and_fails_closed() {
+    let dir = crate::storage::tests::temp_root("fw-live-rag-probe-real");
+    let py = if cfg!(windows) { "python" } else { "python3" };
+
+    // 1. Missing DB fails closed with available=false.
+    let missing = dir.join("missing_symbols.sqlite3");
+    let missing_report = LocalRagBackend::new(&missing).probe(&["LocalRagBackend".to_owned()]);
+    assert!(!missing_report.available);
+    assert!(missing_report.hits.is_empty());
+
+    // 2. Corrupt DB fails closed with available=false.
+    let corrupt = dir.join("corrupt_symbols.sqlite3");
+    std::fs::write(&corrupt, b"not-a-valid-sqlite-database").unwrap();
+    let corrupt_report = LocalRagBackend::new(&corrupt).probe(&["LocalRagBackend".to_owned()]);
+    assert!(!corrupt_report.available);
+    assert!(corrupt_report.hits.is_empty());
+
+    // 3. Build temporary FTS5 symbols.sqlite3 + docs.sqlite3 fixtures.
+    let symbols_db = dir.join("symbols.sqlite3");
+    let docs_db = dir.join("docs.sqlite3");
+    let setup_fts = Command::new(py)
+        .args([
+            "-I",
+            "-X",
+            "utf8",
+            "-c",
+            r#"
+import sqlite3, sys
+sym_p, doc_p = sys.argv[1], sys.argv[2]
+
+c = sqlite3.connect(sym_p)
+c.execute("CREATE TABLE files(repo TEXT, file TEXT, language TEXT, size INTEGER)")
+c.execute("CREATE TABLE symbols(id INTEGER PRIMARY KEY, repo TEXT, file TEXT, name TEXT, kind TEXT, start_line INTEGER, end_line INTEGER, signature TEXT, doc_summary TEXT)")
+c.execute("CREATE VIRTUAL TABLE symbols_fts USING fts5(name, signature, doc_summary, path)")
+c.execute("INSERT INTO files VALUES ('fleet-watch', 'rust/crates/fw-daemon/src/live_routes.rs', 'rust', 16000)")
+c.execute("INSERT INTO files VALUES ('fleet-watch', 'C:\\Users\\example\\secret_repo\\env_dump.rs', 'rust', 4000)")
+c.execute(
+    "INSERT INTO symbols VALUES (1, 'fleet-watch', "
+    "'rust/crates/fw-daemon/src/live_routes.rs', 'LocalRagBackend', 'struct', "
+    "670, 710, 'pub struct LocalRagBackend', 'Read-only SQLite RAG probe backend')"
+)
+c.execute("INSERT INTO symbols VALUES (2, 'fleet-watch', 'C:\\Users\\example\\secret_repo\\env_dump.rs', 'example_home_helper', 'fn', 10, 20, 'fn example_home_helper()', 'Scrubbed path fixture')")
+c.execute(
+    "INSERT INTO symbols_fts(rowid, name, signature, doc_summary, path) VALUES "
+    "(1, 'LocalRagBackend', 'pub struct LocalRagBackend', "
+    "'Read-only SQLite RAG probe backend', 'rust/crates/fw-daemon/src/live_routes.rs')"
+)
+c.execute(
+    "INSERT INTO symbols_fts(rowid, name, signature, doc_summary, path) VALUES "
+    "(2, 'example_home_helper', 'fn example_home_helper()', 'Scrubbed path fixture', "
+    "'C:\\Users\\example\\secret_repo\\env_dump.rs')"
+)
+c.commit()
+c.close()
+
+d = sqlite3.connect(doc_p)
+d.execute("CREATE TABLE files(root TEXT, file TEXT, size INTEGER)")
+d.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, root TEXT, file TEXT, start_line INTEGER, end_line INTEGER, text TEXT, token_estimate INTEGER)")
+d.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(heading, body, path)")
+d.execute("INSERT INTO files VALUES ('docs', 'docs/rag-architecture.md', 12000)")
+d.execute("INSERT INTO chunks VALUES (1, 'docs', 'docs/rag-architecture.md', 1, 25, 'LocalRagBackend queries symbols and docs read-only', 120)")
+d.execute("INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (1, 'RAG Architecture', 'LocalRagBackend queries symbols and docs read-only', 'docs/rag-architecture.md')")
+d.commit()
+d.close()
+"#,
+        ])
+        .arg(symbols_db.as_os_str())
+        .arg(docs_db.as_os_str())
+        .status()
+        .expect("spawn python fixture builder");
+    assert!(setup_fts.success(), "python FTS5 fixture setup failed");
+
+    let backend = LocalRagBackend::new(&symbols_db);
+    let hit_report = backend.probe(&["LocalRagBackend".to_owned()]);
+    assert!(hit_report.available);
+    assert_eq!(hit_report.k, RAG_PROBE_TOP_K);
+    assert!(hit_report.latency_ms.is_some());
+    assert!(
+        hit_report.hits.len() >= 2,
+        "expected hits from symbols.sqlite3 and docs.sqlite3, got {:?}",
+        hit_report.hits
+    );
+    assert!(
+        hit_report
+            .hits
+            .iter()
+            .any(|h| h.path == "rust/crates/fw-daemon/src/live_routes.rs" && h.source == "fleet-watch" && h.kind == "struct" && h.lines == 41)
+    );
+    assert!(
+        hit_report
+            .hits
+            .iter()
+            .any(|h| h.path == "docs/rag-architecture.md" && h.source == "docs" && h.kind == "doc")
+    );
+    assert!(hit_report.topk_tokens_est.is_some_and(|v| v > 0));
+    assert!(hit_report.full_file_tokens_est.is_some_and(|v| v > 0));
+    assert!(hit_report.savings_pct_est.is_some_and(|v| v > 0.0));
+
+    // Raw absolute user home paths are scrubbed and never leaked.
+    let home_report = backend.probe(&["example_home_helper".to_owned()]);
+    assert!(home_report.available);
+    assert_eq!(home_report.hits.len(), 1);
+    assert!(!home_report.hits[0].path.contains("example"));
+    assert!(!home_report.hits[0].path.contains("C:\\Users\\"));
+
+    // Non-matching terms succeed with available=true and empty hits.
+    let miss_report = backend.probe(&["zzzz_nonexistent_symbol_xyz".to_owned()]);
+    assert!(miss_report.available);
+    assert!(miss_report.hits.is_empty());
+    assert!(miss_report.topk_tokens_est.is_none());
+
+    // HTTP route /v1/rag/probe wired to LocalRagBackend returns real hits.
+    let (status, providers) = (json!({}), json!({}));
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let token = BearerToken::new(TOKEN).unwrap();
+    let services = LiveServices::new().with_rag(Arc::new(LocalRagBackend::new(&symbols_db)));
+    let resp = route_with_live_services(
+        &http_get("/v1/rag/probe?q=LocalRagBackend", &auth_hdr()),
+        &snap,
+        Some(&services),
+        Some(&token),
+        Utc::now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["available"], true);
+    assert!(body["hits"].as_array().is_some_and(|a| !a.is_empty()));
+
+    // 4. Non-regular -wal sidecar fails closed (simulates reparse/non-regular link guard).
+    let wal_dir = dir.join("symbols.sqlite3-wal");
+    std::fs::create_dir(&wal_dir).unwrap();
+    let wal_blocked = backend.probe(&["LocalRagBackend".to_owned()]);
+    assert!(!wal_blocked.available);
+    std::fs::remove_dir(&wal_dir).unwrap();
+
+    // 5. Schema without FTS5 falls back cleanly to parameterized LIKE matching.
+    let like_dir = dir.join("like_only");
+    std::fs::create_dir_all(&like_dir).unwrap();
+    let like_db = like_dir.join("symbols.sqlite3");
+    let setup_like = Command::new(py)
+        .args([
+            "-I",
+            "-X",
+            "utf8",
+            "-c",
+            r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE files(repo TEXT, file TEXT, language TEXT)")
+c.execute("CREATE TABLE symbols(id INTEGER PRIMARY KEY, repo TEXT, file TEXT, name TEXT)")
+c.execute("INSERT INTO files VALUES ('fw', 'src/token_meter.rs', 'rust'), ('fw', 'src/unrelated.rs', 'rust')")
+c.execute("INSERT INTO symbols VALUES (1, 'fw', 'src/token_meter.rs', 'compute_token_meter'), (2, 'fw', 'src/unrelated.rs', 'other_fn')")
+c.commit()
+c.close()
+"#,
+        ])
+        .arg(like_db.as_os_str())
+        .status()
+        .expect("spawn python like fixture builder");
+    assert!(setup_like.success(), "python LIKE fixture setup failed");
+
+    let like_backend = LocalRagBackend::new(&like_db);
+    let like_hit = like_backend.probe(&["token_meter".to_owned()]);
+    assert!(like_hit.available);
+    assert_eq!(like_hit.hits.len(), 1);
+    assert_eq!(like_hit.hits[0].path, "src/token_meter.rs");
+    assert_eq!(like_hit.hits[0].source, "fw");
+
+    // SQL LIKE metacharacters (% and _) are escaped cleanly.
+    let meta_miss = like_backend.probe(&["%other%".to_owned()]);
+    assert!(meta_miss.available);
+    assert!(meta_miss.hits.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
