@@ -51174,7 +51174,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     function syncDelegateProviders() {
       for (const option of provider.options) {
-        option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama"].includes(option.value);
+        option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama", "freehand"].includes(option.value.trim().toLowerCase());
         if (option.disabled && option.value === provider.value) {
           provider.value = "auto";
           populateModels("auto", "");
@@ -83355,7 +83355,7 @@ function openServerOrigin(raw) {
       const { execution_mode: mode, provider } = activeFieldControls;
       function syncProviders() {
         for (const option of provider.options) {
-          option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama"].includes(option.value.trim().toLowerCase());
+          option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama", "freehand"].includes(option.value.trim().toLowerCase());
           if (option.disabled && option.value === provider.value) provider.value = "auto";
         }
       }

@@ -1941,6 +1941,8 @@ struct RetryState {
     attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
     pending_commits: Vec<(DispatchedOccurrenceOutcome, String)>,
+    /// Output files whose atomic write failed and should be retried without re-dispatching.
+    pending_outputs: Vec<(String, String, String)>,
 }
 
 struct RetryEntry {
@@ -2091,6 +2093,7 @@ impl ScheduleService {
         }
         ready.sort_unstable_by(|a, b| b.cmp(a));
         let mut taken: Vec<RetryEntry> = ready.into_iter().map(|i| state.waiting.remove(i)).collect();
+        taken.reverse();
         taken.sort_by_key(|entry| entry.ready_at_ms);
         let mut runs = Vec::with_capacity(taken.len());
         for entry in taken {
@@ -2569,6 +2572,11 @@ impl SchedulerWorker {
                 while !worker_service.lock_pending().is_empty() {
                     run_guarded(&|| worker_service.drain_pending(Utc::now().timestamp_millis()));
                 }
+                run_guarded(&|| {
+                    let mut r = ScheduleTickReport::default();
+                    worker_service.flush_pending_commits(&mut r);
+                    r
+                });
             })?;
         Ok(Self {
             service,

@@ -29,16 +29,16 @@ impl ScheduleStore {
         &self,
         outcomes: &[DispatchedOccurrenceOutcome],
     ) -> Result<(), ScheduleError> {
-        self.record_with_outputs(outcomes, &[])
+        self.record_with_outputs(outcomes, &[]).map(|_| ())
     }
 
     fn record_with_outputs(
         &self,
         outcomes: &[DispatchedOccurrenceOutcome],
         outputs: &[String],
-    ) -> Result<(), ScheduleError> {
+    ) -> Result<Vec<(String, String, String)>, ScheduleError> {
         if outcomes.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut prepared = Vec::with_capacity(outcomes.len());
         for (index, item) in outcomes.iter().enumerate() {
@@ -61,6 +61,7 @@ impl ScheduleStore {
         }
         self.mutate_and_persist(|staged| {
             let mut changed = false;
+            let mut failed_outputs = Vec::new();
             for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary) in
                 prepared
             {
@@ -82,6 +83,11 @@ impl ScheduleStore {
                             eprintln!(
                                 "fw-daemon: schedule output write failed ({schedule_id}/{occurrence_id}): {err}"
                             );
+                            failed_outputs.push((
+                                schedule_id.to_owned(),
+                                occurrence_id.to_owned(),
+                                output.clone(),
+                            ));
                         }
                     }
                     record.last_outcome = Some(cleaned);
@@ -91,24 +97,50 @@ impl ScheduleStore {
                     changed = true;
                 }
             }
-            Ok((changed, ()))
+            Ok((changed, failed_outputs))
         })
     }
 }
 impl ScheduleService {
     pub(super) fn flush_pending_commits(&self, report: &mut ScheduleTickReport) {
         let pending = std::mem::take(&mut self.lock_retries().pending_commits);
-        if pending.is_empty() {
-            return;
+        if !pending.is_empty() {
+            let (outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+            match self.store.record_with_outputs(&outcomes, &outputs) {
+                Ok(failed_outputs) => {
+                    self.lock_retries().pending_outputs.extend(failed_outputs);
+                }
+                Err(err) => {
+                    report
+                        .store_error
+                        .get_or_insert_with(|| format_error_outcome(&err));
+                    self.lock_retries()
+                        .pending_commits
+                        .extend(outcomes.into_iter().zip(outputs));
+                }
+            }
         }
-        let (outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-        if let Err(err) = self.store.record_with_outputs(&outcomes, &outputs) {
-            report
-                .store_error
-                .get_or_insert_with(|| format_error_outcome(&err));
-            self.lock_retries()
-                .pending_commits
-                .extend(outcomes.into_iter().zip(outputs));
+        let pending_out = std::mem::take(&mut self.lock_retries().pending_outputs);
+        if !pending_out.is_empty()
+            && let Some(path) = self.store.path.as_deref()
+        {
+            let mut still_failed = Vec::new();
+            for (schedule_id, occurrence_id, output) in pending_out {
+                let res = output_path(path, &schedule_id, &occurrence_id).and_then(|file| {
+                    crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+                    crate::storage::atomic(&file, output.as_bytes(), None)?;
+                    Ok(())
+                });
+                if let Err(err) = res {
+                    report
+                        .store_error
+                        .get_or_insert_with(|| format_error_outcome(&ScheduleError::Io(err.to_string())));
+                    still_failed.push((schedule_id, occurrence_id, output));
+                }
+            }
+            if !still_failed.is_empty() {
+                self.lock_retries().pending_outputs.extend(still_failed);
+            }
         }
     }
 
@@ -164,14 +196,24 @@ impl ScheduleService {
                         let output = sanitize_full(&format!(
                             "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
                         ));
-                        if let Err(rec_err) = self.store.record_with_outputs(
+                        match self.store.record_with_outputs(
                             std::slice::from_ref(&outcome),
                             std::slice::from_ref(&output),
                         ) {
-                            report
-                                .store_error
-                                .get_or_insert_with(|| format_error_outcome(&rec_err));
-                            self.lock_retries().pending_commits.push((outcome, output));
+                            Ok(failed_outputs) => {
+                                if !failed_outputs.is_empty() {
+                                    report.store_error.get_or_insert_with(|| {
+                                        "schedule output write failed".to_owned()
+                                    });
+                                    self.lock_retries().pending_outputs.extend(failed_outputs);
+                                }
+                            }
+                            Err(rec_err) => {
+                                report
+                                    .store_error
+                                    .get_or_insert_with(|| format_error_outcome(&rec_err));
+                                self.lock_retries().pending_commits.push((outcome, output));
+                            }
                         }
                         continue;
                     }
@@ -315,15 +357,25 @@ impl ScheduleService {
                 outcome,
             });
         }
-        if !outcomes.is_empty()
-            && let Err(err) = self.store.record_with_outputs(&outcomes, &outputs)
-        {
-            report
-                .store_error
-                .get_or_insert_with(|| format_error_outcome(&err));
-            self.lock_retries()
-                .pending_commits
-                .extend(outcomes.into_iter().zip(outputs));
+        if !outcomes.is_empty() {
+            match self.store.record_with_outputs(&outcomes, &outputs) {
+                Ok(failed_outputs) => {
+                    if !failed_outputs.is_empty() {
+                        report
+                            .store_error
+                            .get_or_insert_with(|| "schedule output write failed".to_owned());
+                        self.lock_retries().pending_outputs.extend(failed_outputs);
+                    }
+                }
+                Err(err) => {
+                    report
+                        .store_error
+                        .get_or_insert_with(|| format_error_outcome(&err));
+                    self.lock_retries()
+                        .pending_commits
+                        .extend(outcomes.into_iter().zip(outputs));
+                }
+            }
         }
         self.record_last_tick(report.clone());
         report

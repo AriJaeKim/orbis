@@ -84,7 +84,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                     .map(str::to_ascii_lowercase)
                     .filter(|p| {
                         run.execution_mode != crate::schedules::ExecutionMode::Delegate
-                            || !matches!(p.as_str(), "bonsai" | "ollama")
+                            || !matches!(p.as_str(), "bonsai" | "ollama" | "freehand")
                     })
             })
             .unwrap_or_else(|| "auto".to_owned());
