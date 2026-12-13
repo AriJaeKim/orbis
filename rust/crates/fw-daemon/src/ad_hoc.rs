@@ -13,8 +13,7 @@
 
 use crate::{
     auto_policy::{AutoPolicyStore, MAX_CLASSIFY_TOUCHED_PATHS, MAX_TOUCHED_PATH_LEN},
-    auto_router::{AutoRoutePolicy, AutoRouteTier},
-    dispatch_eval::{FORBIDDEN_MODELS, RiskLevel},
+    dispatch_eval::FORBIDDEN_MODELS,
     dynamic_rag::{DeviceTier, DynamicRagStage, RagRouteInput},
     feature_requests::validate_project_id,
     http::{Head, Response, SCHEMA_VERSION, Snapshot, error, error_with_allow, json_response},
@@ -24,10 +23,9 @@ use crate::{
     },
     web_host_routes::{
         AutoFallbackContext, PromptError, PromptExecutor, PromptTraceStore, ResolvedPromptRequest,
-        WebHostConfig, append_workspace_grounding, apply_pacing_holds_to_policy, auto_project,
-        configured_task_route_with_rule, execute_auto_with_fallback, is_image_attachment,
-        is_vision_provider, prepare_prompt_attachments, select_cloud_candidate,
-        select_vision_candidate_from_map, vision_error_response, vision_unavailable,
+        WebHostConfig, append_workspace_grounding, auto_project, execute_auto_with_fallback,
+        is_image_attachment, is_vision_provider, prepare_prompt_attachments, runtime_admission,
+        vision_error_response, vision_unavailable,
     },
 };
 use chrono::{DateTime, Utc};
@@ -200,7 +198,7 @@ pub enum AdHocError {
     ConcurrencyLimit,
     CapacityFull,
     ExecutorUnavailable,
-    NoEligibleProvider,
+    RoutingDenied(&'static str),
     Vision(PromptError),
     Attachment(Response),
     StoreUnavailable(String),
@@ -216,7 +214,7 @@ impl fmt::Display for AdHocError {
             Self::ConcurrencyLimit => f.write_str("ad-hoc concurrency limit reached"),
             Self::CapacityFull => f.write_str("ad-hoc thread capacity full"),
             Self::ExecutorUnavailable => f.write_str("prompt executor unavailable"),
-            Self::NoEligibleProvider => f.write_str("no eligible provider"),
+            Self::RoutingDenied(code) => f.write_str(code),
             Self::Vision(err) => write!(f, "{err:?}"),
             Self::Attachment(response) => write!(f, "attachment refused ({})", response.status),
             Self::StoreUnavailable(msg) => write!(f, "ad-hoc store unavailable: {msg}"),
@@ -679,128 +677,29 @@ impl AdHocStore {
 
         let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
         let has_image = req.attachments.iter().any(is_image_attachment);
-        let local_auto_fallback = executor.supports_local_auto_fallback();
-        let toggle_state = config
-            .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-            .and_then(|store| store.load().ok());
-        let mut auto_route_policy = if is_auto {
-            let mut policy = AutoRoutePolicy::from_stores(
+        let (provider, resolved_model, effort, fallback_ctx) = if is_auto {
+            let admission = runtime_admission::Admission {
+                prompt: &prompt,
+                touched_paths: &req.touched_paths,
+                requested_model,
+                has_image,
+                executor: Some(executor.as_ref()),
                 auto_policy,
                 provider_eval,
-                &prompt,
-                &req.touched_paths,
-                now,
-            );
-            apply_pacing_holds_to_policy(
-                &mut policy,
-                snap.status,
-                snap.providers,
-                toggle_state.as_ref(),
-            );
-            Some(policy)
-        } else {
-            None
-        };
-
-        let cloud_risk = if auto_route_policy
-            .as_ref()
-            .is_some_and(|policy| policy.is_high_risk)
-        {
-            RiskLevel::High
-        } else {
-            RiskLevel::Medium
-        };
-
-        let (configured_route, configured_rule) = if let Some(policy) = auto_route_policy.as_mut()
-            && requested_model.is_none()
-            && !has_image
-        {
-            match configured_task_route_with_rule(
-                config,
-                policy,
-                &prompt,
-                &req.touched_paths,
-                snap,
-                now,
-            ) {
-                Ok(Some((route, rule))) => {
-                    policy.task_routing_applied = true;
-                    (Some(route), Some(rule))
-                }
-                Ok(None) => (None, None),
-                Err(_) => return Err(AdHocError::NoEligibleProvider),
+                toggles: config.and_then(|cfg| cfg.task_routing_toggles.as_ref()),
+                tools_required: false,
+                orchestrator: false,
+            };
+            match admission.assemble_and_route(snap, now) {
+                Ok(route) => (route.provider, route.model, route.effort.or(effort), Some(route.fallback)),
+                Err(runtime_admission::Denial::Vision(err)) => return Err(AdHocError::Vision(err)),
+                Err(runtime_admission::Denial::Code("forbidden_model")) => return Err(AdHocError::ForbiddenModel),
+                Err(runtime_admission::Denial::Code(code)) => return Err(AdHocError::RoutingDenied(code)),
             }
         } else {
-            (None, None)
+            (raw_provider.expect("explicit provider"), requested_model, effort, None)
         };
-        let effort = configured_route
-            .as_ref()
-            .map(|route| route.effort.as_str().to_owned())
-            .or(effort);
-        let (provider, resolved_model) = if is_auto && has_image {
-            select_vision_candidate_from_map(
-                snap.status,
-                snap.providers,
-                Some(executor.as_ref()),
-                cloud_risk,
-                toggle_state.as_ref(),
-                now,
-            )
-            .map_err(AdHocError::Vision)?
-        } else if let Some(route) = configured_route {
-            (route.provider, Some(route.model))
-        } else if is_auto {
-            let policy = auto_route_policy
-                .as_ref()
-                .expect("auto_route_policy initialized for auto");
-            if policy.is_high_risk {
-                match select_cloud_candidate(
-                    snap.status,
-                    snap.providers,
-                    RiskLevel::High,
-                    Some(policy),
-                    toggle_state.as_ref(),
-                    true,
-                    now,
-                ) {
-                    Ok((p, m)) => (p, requested_model.clone().or(m)),
-                    Err("forbidden_model") => return Err(AdHocError::ForbiddenModel),
-                    Err(_) => return Err(AdHocError::NoEligibleProvider),
-                }
-            } else if local_auto_fallback
-                && (policy.allows_tier(AutoRouteTier::Local)
-                    || policy.allows_tier(AutoRouteTier::Colab))
-            {
-                ("auto".to_owned(), requested_model.clone())
-            } else if policy.allows_tier(AutoRouteTier::Cloud) {
-                match select_cloud_candidate(
-                    snap.status,
-                    snap.providers,
-                    RiskLevel::Medium,
-                    Some(policy),
-                    toggle_state.as_ref(),
-                    false,
-                    now,
-                ) {
-                    Ok((p, m)) => (p, requested_model.clone().or(m)),
-                    Err("forbidden_model") => return Err(AdHocError::ForbiddenModel),
-                    Err(_) => return Err(AdHocError::NoEligibleProvider),
-                }
-            } else {
-                return Err(AdHocError::NoEligibleProvider);
-            }
-        } else {
-            (
-                raw_provider.unwrap_or_else(|| "auto".to_owned()),
-                requested_model.clone(),
-            )
-        };
-
-        if let Some(ref model) = resolved_model
-            && is_forbidden_model(model)
-        {
-            return Err(AdHocError::ForbiddenModel);
-        }
+        let auto_route_policy = fallback_ctx.as_ref().map(|ctx| &ctx.policy);
 
         if has_image && !is_vision_provider(&provider) {
             return Err(AdHocError::Vision(vision_unavailable()));
@@ -856,18 +755,6 @@ impl AdHocStore {
             prompt_id: Some(prompt_id),
             permission_mode: None,
         };
-        let fallback_ctx = auto_route_policy.clone().map(|policy| AutoFallbackContext {
-            status: snap.status.clone(),
-            providers: snap.providers.clone(),
-            policy,
-            cloud_risk,
-            has_image,
-            local_auto_fallback,
-            requested_model,
-            task_rule: configured_rule,
-            toggles: toggle_state,
-            now,
-        });
         let store_clone = self.clone();
         let spawn_result = thread::Builder::new()
             .name(ADHOC_WORKER_THREAD_NAME.to_owned())
@@ -943,7 +830,7 @@ impl AdHocStore {
                             None,
                             None,
                             None,
-                            Some(err.to_string()),
+                            Some(err),
                             elapsed_ms,
                         );
                     }
@@ -985,12 +872,12 @@ fn run_detached_worker(
     resolved: &ResolvedPromptRequest,
     trace_store: Option<&PromptTraceStore>,
     fallback_ctx: Option<&AutoFallbackContext>,
-) -> Result<crate::web_host_routes::PromptExecutionOutput, PromptError> {
+) -> Result<crate::web_host_routes::PromptExecutionOutput, String> {
     match fallback_ctx {
         Some(ctx) => execute_auto_with_fallback(executor, resolved, trace_store, ctx)
             .map(|success| success.output)
-            .map_err(|failure| failure.error),
-        None => executor.execute_with_trace(resolved, trace_store),
+            .map_err(|failure| failure.code(ctx.has_image).to_owned()),
+        None => executor.execute_with_trace(resolved, trace_store).map_err(|err| err.to_string()),
     }
 }
 
@@ -1034,7 +921,7 @@ fn map_adhoc_error(err: AdHocError) -> Response {
         AdHocError::ConcurrencyLimit => error(429, "adhoc_concurrency_limit"),
         AdHocError::CapacityFull => error(429, "adhoc_capacity_full"),
         AdHocError::ExecutorUnavailable => error(503, "prompt_executor_unavailable"),
-        AdHocError::NoEligibleProvider => error(503, "no_eligible_provider"),
+        AdHocError::RoutingDenied(code) => error(503, code),
         AdHocError::Vision(err) => vision_error_response(&err),
         AdHocError::Attachment(response) => response,
         AdHocError::StoreUnavailable(_) => error(503, "adhoc_unavailable"),

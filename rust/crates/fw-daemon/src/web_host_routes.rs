@@ -6022,10 +6022,10 @@ enum SchedulePromptExecutor {
 }
 
 impl SchedulePromptExecutor {
-    fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+    fn as_executor(&self) -> &dyn PromptExecutor {
         match self {
-            Self::Custom(executor) => executor.execute(request),
-            Self::Harness(executor) => executor.execute(request),
+            Self::Custom(executor) => executor.as_ref(),
+            Self::Harness(executor) => executor,
         }
     }
 }
@@ -6141,103 +6141,8 @@ impl PromptExecutorScheduleDispatcher {
     }
 }
 
-impl PromptExecutorScheduleDispatcher {
-    /// Run a scheduled `"auto"` request on the quota-aware tool-capable CLI chosen from the
-    /// live snapshot. Toolless loopback providers are never selected; when no tool-capable
-    /// CLI is eligible the run fails with [`NO_TOOL_CAPABLE_PROVIDER`].
-    fn execute_auto_on_tool_capable_cli(
-        &self,
-        req: &ResolvedPromptRequest,
-        is_orchestrator: bool,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
-        let (status, mut providers) = self
-            .cloud_snapshot
-            .as_ref()
-            .and_then(|f| f())
-            .ok_or_else(no_provider)?;
-        for kind in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-            ProviderKind::Bonsai,
-        ] {
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind) {
-                disable_provider_in_map(&mut providers, kind.as_str());
-            }
-        }
-        let mut last = None;
-        // Each pass picks the best quota-eligible tool-capable CLI; one whose binary is not
-        // installed is excluded and the next eligible CLI is tried.
-        for _ in 0..SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
-            let now = (self.now_fn)();
-            let selection =
-                select_auto_provider_for_policy(&status, &providers, RiskLevel::Medium, None, now)
-                    .ok()
-                    .or_else(|| {
-                        if !is_orchestrator {
-                            return None;
-                        }
-                        // Reuse the normal evaluator's reasons so critical RAM,
-                        // disabled providers, and invalid telemetry still apply.
-                        let request = DispatchEvalRequest {
-                            task_kind: TaskKind::Implementation,
-                            risk_level: RiskLevel::Medium,
-                            scope_size: Some(ScopeSize::Medium),
-                            author_provider: None,
-                            touched_paths: None,
-                        };
-                        evaluate_at(&request, &status, &providers, None, now)
-                            .considered_providers
-                            .into_iter()
-                            .find(|candidate| {
-                                matches!(
-                                    candidate.reason.as_str(),
-                                    "provider_pacing_hold" | "hard_cap" | "session_review_reserve"
-                                )
-                            })
-                            .and_then(|candidate| {
-                                let model =
-                                    candidate.model.filter(|model| !is_forbidden_model(model))?;
-                                Some((candidate.provider.as_str().to_owned(), Some(model)))
-                            })
-                    });
-            let Some((provider, model)) = selection else {
-                break;
-            };
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                .iter()
-                .any(|&kind| provider_aliases(kind).contains(&provider.as_str()))
-            {
-                break;
-            }
-            // Use the selected provider's own model (or its default when none is chosen);
-            // a per-schedule model only applies when the schedule pins a provider.
-            let cloud_req = ResolvedPromptRequest {
-                provider: provider.clone(),
-                model,
-                ..req.clone()
-            };
-            let result = self.executor.execute(&cloud_req).and_then(|out| {
-                if out.reply.trim().is_empty() {
-                    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
-                } else {
-                    Ok(out)
-                }
-            });
-            let missing = matches!(&result, Err(PromptError::Unavailable(m)) if m == "cli_not_found");
-            if !missing {
-                return result;
-            }
-            last = Some(result);
-            disable_provider_in_map(&mut providers, &provider);
-        }
-        match last {
-            Some(Err(PromptError::Unavailable(_))) | None => Err(no_provider()),
-            Some(other) => other,
-        }
-    }
-}
+#[path = "runtime_admission.rs"]
+pub(crate) mod runtime_admission;
 
 /// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
 fn disable_provider_in_map(providers: &mut Value, provider: &str) {
@@ -6843,25 +6748,6 @@ pub(crate) fn select_task_route_from_providers(
         }),
         _ => Err("no_eligible_provider_for_task_tier"),
     }
-}
-
-pub(crate) fn configured_task_route_with_rule(
-    config: Option<&WebHostConfig>,
-    policy: &AutoRoutePolicy,
-    prompt: &str,
-    touched_paths: &[String],
-    snap: &Snapshot<'_>,
-    now: DateTime<Utc>,
-) -> Result<Option<(TaskRoute, AutoRoutingRule)>, &'static str> {
-    let Some(store) = config.and_then(|config| config.task_routing_toggles.as_ref()) else {
-        return Ok(None);
-    };
-    if policy.matched_rules.iter().any(|rule| rule == "auto_policy_unavailable") {
-        return Err("auto_policy_unavailable");
-    }
-    let state = store.load().map_err(|_| "auto_routing_unavailable")?;
-    let rule = resolve_rule(&state.auto_routing_rules, prompt, touched_paths, policy.is_high_risk);
-    select_task_route(snap, &rule, Some(policy), now).map(|route| Some((route, rule)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9157,207 +9043,37 @@ fn respond_api_prompt_inner(
     };
     let executor_opt = harness.as_ref().map(|h| h as &dyn PromptExecutor)
         .or_else(|| config.and_then(|cfg| cfg.prompt_executor.as_deref()));
-    let local_auto_fallback = executor_opt.is_some_and(PromptExecutor::supports_local_auto_fallback);
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
     let has_image = req.attachments.iter().any(is_image_attachment);
-
-    let toggles = config
-        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-        .map(ToggleStore::load)
-        .transpose();
-    let toggle_unavailable = toggles.is_err();
-    let toggle_state = toggles.ok().flatten();
-
-    let mut pacing_status;
-    let pacing_snapshot;
-    let snap = if toggle_state.is_some() || toggle_unavailable {
-        pacing_status = snap.status.clone();
-        if let Some(state) = &toggle_state {
-            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, state);
-            crate::runtime::overlay_persisted_pacing_modes(&mut pacing_status, &Value::Null, Some(state));
-        } else if let Some(status) = pacing_status.as_object_mut() {
-            status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
-        }
-        pacing_snapshot = Snapshot { status: &pacing_status, providers: snap.providers };
-        &pacing_snapshot
-    } else {
-        snap
-    };
-
-    let mut auto_route_policy = if is_auto {
-        let mut policy = AutoRoutePolicy::from_stores(
+    let (provider, resolved_model, effort, fallback_ctx) = if is_auto {
+        let admission = runtime_admission::Admission {
+            prompt: &req.prompt,
+            touched_paths: &req.touched_paths,
+            requested_model,
+            has_image,
+            executor: executor_opt,
             auto_policy,
             provider_eval,
-            &req.prompt,
-            &req.touched_paths,
-            now,
-        );
-        apply_pacing_holds_to_policy(
-            &mut policy,
-            snap.status,
-            snap.providers,
-            toggle_state.as_ref(),
-        );
-        Some(policy)
-    } else {
-        None
-    };
-
-    let cloud_risk = if auto_route_policy
-        .as_ref()
-        .is_some_and(|p| p.is_high_risk)
-    {
-        RiskLevel::High
-    } else {
-        RiskLevel::Medium
-    };
-
-    let (configured_route, configured_rule) = if let Some(policy) = auto_route_policy.as_mut()
-        && requested_model.is_none()
-        && !has_image
-    {
-        match configured_task_route_with_rule(
-            config,
-            policy,
-            &req.prompt,
-            &req.touched_paths,
-            snap,
-            now,
-        ) {
-            Ok(Some((route, rule))) => {
-                policy.task_routing_applied = true;
-                (Some(route), Some(rule))
+            toggles: config.and_then(|cfg| cfg.task_routing_toggles.as_ref()),
+            tools_required: false,
+            orchestrator: false,
+        };
+        match admission.assemble_and_route(snap, now) {
+            Ok(route) => (route.provider, route.model, route.effort.or(effort), Some(route.fallback)),
+            Err(runtime_admission::Denial::Vision(err)) => return vision_error_response(&err),
+            Err(runtime_admission::Denial::Code(code)) => {
+                return error(if code == "forbidden_model" { 400 } else { 503 }, code);
             }
-            Ok(None) => (None, None),
-            Err(code) => return error(503, code),
         }
     } else {
-        (None, None)
+        let explicit = raw_provider.as_deref().expect("explicit provider");
+        let id = config.and_then(|cfg| cfg.t3_quota.codex_api_id(explicit)).unwrap_or(explicit);
+        if harness.is_none() && !valid_provider_name(id) {
+            return error(400, "invalid_provider");
+        }
+        (id.to_owned(), requested_model, effort, None)
     };
-    let effort = configured_route
-        .as_ref()
-        .map(|route| route.effort.as_str().to_owned())
-        .or(effort);
-    let (provider, resolved_model) = match raw_provider.as_deref() {
-        None | Some("auto") if has_image => {
-            match select_vision_candidate_from_map(
-                snap.status,
-                snap.providers,
-                executor_opt,
-                cloud_risk,
-                toggle_state.as_ref(),
-                now,
-            ) {
-                Ok(route) => route,
-                Err(err) => return vision_error_response(&err),
-            }
-        }
-        None | Some("auto") if configured_route.is_some() => {
-            let route = configured_route.as_ref().expect("configured route");
-            (route.provider.clone(), Some(route.model.clone()))
-        }
-        None | Some("auto") => {
-            let policy = auto_route_policy
-                .as_ref()
-                .expect("auto_route_policy initialized for auto");
-            let inferred_opt = requested_model
-                .as_deref()
-                .and_then(infer_provider_from_model);
-
-            if policy.is_high_risk {
-                let cloud_inferred = inferred_opt.filter(|p| {
-                    !is_local_provider(p)
-                        && *p != "colab"
-                        && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), p)
-                });
-                if let Some(inferred) = cloud_inferred {
-                    (inferred.to_owned(), requested_model.clone())
-                } else {
-                    match select_cloud_candidate(
-                        snap.status,
-                        snap.providers,
-                        RiskLevel::High,
-                        Some(policy),
-                        toggle_state.as_ref(),
-                        true,
-                        now,
-                    ) {
-                        Ok((selected_provider, selected_model)) => {
-                            (selected_provider, selected_model)
-                        }
-                        Err("forbidden_model") => return error(400, "forbidden_model"),
-                        Err(_) => return error(503, "no_eligible_provider"),
-                    }
-                }
-            } else {
-                let inferred_allowed = inferred_opt.filter(|inferred| {
-                    policy.allows_endpoint(inferred)
-                        && !endpoint_is_held(
-                            snap.status,
-                            snap.providers,
-                            toggle_state.as_ref(),
-                            inferred,
-                        )
-                        && ((!is_local_provider(inferred) && *inferred != "colab")
-                            || policy.is_candidate_capable(
-                                inferred,
-                                requested_model.as_deref().unwrap_or_default(),
-                            ))
-                });
-                if let Some(inferred) = inferred_allowed {
-                    (inferred.to_owned(), requested_model.clone())
-                } else if local_auto_fallback
-                    && (policy.allows_tier(AutoRouteTier::Local)
-                        || policy.allows_tier(AutoRouteTier::Colab))
-                {
-                    let model_for_auto = if inferred_opt.is_some() {
-                        None
-                    } else {
-                        requested_model.clone()
-                    };
-                    ("auto".to_owned(), model_for_auto)
-                } else if policy.allows_tier(AutoRouteTier::Cloud) {
-                    match select_cloud_candidate(
-                        snap.status,
-                        snap.providers,
-                        RiskLevel::Medium,
-                        Some(policy),
-                        toggle_state.as_ref(),
-                        false,
-                        now,
-                    ) {
-                        Ok((selected_provider, selected_model)) => {
-                            let fallback_model = if inferred_opt.is_some() {
-                                selected_model
-                            } else {
-                                requested_model.clone().or(selected_model)
-                            };
-                            (selected_provider, fallback_model)
-                        }
-                        Err("forbidden_model") => return error(400, "forbidden_model"),
-                        Err(_) => return error(503, "no_eligible_provider"),
-                    }
-                } else {
-                    return error(503, "no_eligible_provider");
-                }
-            }
-        }
-        Some(explicit) => {
-            let id = config
-                .and_then(|cfg| cfg.t3_quota.codex_api_id(explicit))
-                .unwrap_or(explicit);
-            if harness.is_none() && !valid_provider_name(id) {
-                return error(400, "invalid_provider");
-            }
-            (id.to_owned(), requested_model.clone())
-        }
-    };
-
-    if let Some(ref model) = resolved_model
-        && is_forbidden_model(model)
-    {
-        return error(400, "forbidden_model");
-    }
+    let auto_route_policy = fallback_ctx.as_ref().map(|ctx| &ctx.policy);
 
     // Permission modes are Claude-only: apply the managed-policy ceiling only once the provider is
     // resolved to Claude, and drop the mode for every other provider so they never see a 403.
@@ -9533,24 +9249,13 @@ fn respond_api_prompt_inner(
     let (exec_result, exec_attempts): (
         Result<PromptExecutionOutput, PromptError>,
         Vec<PromptAttemptRecord>,
-    ) = if let Some(ref policy) = auto_route_policy {
-        let fallback_ctx = AutoFallbackContext {
-            status: snap.status.clone(),
-            providers: snap.providers.clone(),
-            policy: policy.clone(),
-            cloud_risk,
-            has_image,
-            local_auto_fallback,
-            requested_model: requested_model.clone(),
-            task_rule: configured_rule,
-            toggles: toggle_state,
-            now,
-        };
-        match execute_auto_with_fallback(executor, &resolved, trace_store, &fallback_ctx) {
+    ) = if let Some(fallback_ctx) = &fallback_ctx {
+        match execute_auto_with_fallback(executor, &resolved, trace_store, fallback_ctx) {
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
-                if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
-                    return error(503, "no_eligible_provider");
+                let code = failure.code(has_image);
+                if code == "no_eligible_provider" {
+                    return error(503, code);
                 }
                 (Err(failure.error), Vec::new())
             }
@@ -10737,6 +10442,7 @@ pub(crate) fn respond_hooks_toggle(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    include!("runtime_admission_tests.rs");
     use super::*;
     use crate::http::{BearerToken, LoopbackServer, route_with_web_host};
     use chrono::TimeZone;
@@ -17340,7 +17046,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_cloud_fallback_snapshot(bonsai_only)
             .with_now_fn(fixed_now);
         let err = none_eligible.dispatch(&schedule_run_for_fallback_test()).unwrap_err();
-        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert_eq!(err, "no_eligible_provider");
         assert_eq!(exec.recorded.lock().unwrap().len(), 1);
 
         // Every tool-capable CLI on pacing hold: fail closed as well.
@@ -17363,7 +17069,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_cloud_fallback_snapshot(held)
             .with_now_fn(fixed_now);
         let err = all_held.dispatch(&schedule_run_for_fallback_test()).unwrap_err();
-        assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
+        assert_eq!(err, "no_eligible_provider");
         assert_eq!(exec.recorded.lock().unwrap().len(), 1);
 
         // No live snapshot wired: fail closed.
