@@ -25438,9 +25438,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const xUnknown = codex.weekly_pct == null;
     let codexEntry;
     if (!data && xUnknown) {
-      codexEntry = { id: "codex", name: "Codex", stateLabel: "Loading…", detail: "Reading 7d quota", tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Codex loading" };
+      codexEntry = { id: "codex", name: "Codex", stateLabel: "Loading…", detail: "Reading 7d quota",
+        tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Codex loading" };
     } else if (xUnknown) {
-      codexEntry = { id: "codex", name: "Codex", stateLabel: "HOLD (Unknown ≠ 0%)", detail: (codex.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Codex HOLD (Unknown ≠ 0%)" };
+      codexEntry = { id: "codex", name: "Codex", stateLabel: "HOLD (Unknown ≠ 0%)", detail: (codex.error || "unverified"),
+        tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Codex HOLD (Unknown ≠ 0%)" };
     } else if (Number(codex.weekly_pct) >= 95) {
       codexEntry = { id: "codex", name: "Codex", stateLabel: "Waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")", detail: "Resets " + fmtDateTimeShort(codex.weekly_resets_at), tone: "danger", led: "danger", unknown: false, eligible: false, shortSummary: "Codex waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")" };
     } else {
@@ -25464,9 +25466,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const cUnknown = claude.session_pct == null;
     let claudeEntry;
     if (!data && cUnknown) {
-      claudeEntry = { id: "claude", name: "Claude", stateLabel: "Loading…", detail: "Reading 5h/7d", tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Claude loading" };
+      claudeEntry = { id: "claude", name: "Claude", stateLabel: "Loading…", detail: "Reading 5h/7d",
+        tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Claude loading" };
     } else if (cUnknown) {
-      claudeEntry = { id: "claude", name: "Claude", stateLabel: "HOLD (Unknown ≠ 0%)", detail: (claude.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Claude HOLD (Unknown ≠ 0%)" };
+      claudeEntry = { id: "claude", name: "Claude", stateLabel: "HOLD (Unknown ≠ 0%)", detail: (claude.error || "unverified"),
+        tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Claude HOLD (Unknown ≠ 0%)" };
     } else if (cLevel === "STOP" || Number(claude.session_pct) >= 95) {
       const resetAt = fmtClockAmPm(claude.session_resets_at);
       claudeEntry = {
@@ -25500,7 +25504,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const gUnknown = gPct == null;
     let geminiEntry;
     if (!data && gUnknown) {
-      geminiEntry = { id: "gemini", name: "Gemini", stateLabel: "Loading…", detail: "Checking agy_cli", tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Gemini loading" };
+      geminiEntry = { id: "gemini", name: "Gemini", stateLabel: "Loading…", detail: "Checking agy_cli",
+        tone: "muted", led: "", unknown: true, eligible: false, shortSummary: "Gemini loading" };
     } else if (gUnknown) {
       geminiEntry = {
         id: "gemini",
@@ -54832,7 +54837,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ? Object.entries(r24.by_provider).map(([id, row]) => ({ id, share: numOrNull(row?.processed_tokens) }))
       : null;
     const agents = m.agents != null ? m.agents : (countOf(d.active_agents) != null ? countOf(d.active_agents) : numOrNull(d.active_agents));
-    return { activeAgents: agents, tokensPerMin: m.throughput, cacheHitPct: m.cacheHit, burnMode: burn, gateQueueDepth: m.gateQueued, providerMix: mix?.every(item => item.share != null) ? mix : null };
+    return { activeAgents: agents, tokensPerMin: m.throughput, cacheHitPct: m.cacheHit, burnMode: burn,
+      gateQueueDepth: m.gateQueued, providerMix: mix?.every(item => item.share != null) ? mix : null };
   }
 
   /* ── Persistence ── */
@@ -59290,7 +59296,8 @@ function subsCardPreview(item) {
       if (typeof window.__fwSyncFloatingAgentPill === "function") {
         try { window.__fwSyncFloatingAgentPill(); } catch (_) {}
       } else {
-        if (orchFloatAgents) orchFloatAgents.textContent = !delList ? "Subagents Unknown" : "Subagents " + running.length + "/" + Math.max(Number((data && data.subagent_count) || 0), allSubs.length);
+        if (orchFloatAgents) orchFloatAgents.textContent = !delList ? "Subagents Unknown"
+          : "Subagents " + running.length + "/" + Math.max(Number((data && data.subagent_count) || 0), allSubs.length);
         if (orchFloatQueue && window.liveData && window.liveData.gate_queue) {
           const gq = window.liveData.gate_queue;
           const runN = Array.isArray(gq.running) ? gq.running.length : Number(gq.running || (gq.counts && gq.counts.running) || 0);
