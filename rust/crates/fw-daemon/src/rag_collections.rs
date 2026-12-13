@@ -190,12 +190,22 @@ impl Key {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrievalMode {
+    Lexical,
+    Hybrid,
+    TreeIndex,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     key: Key,
     name: String,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_mode: Option<RetrievalMode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -264,6 +274,7 @@ impl Catalog {
                     },
                     name: domain.name().to_owned(),
                     enabled: domain != Domain::Personal,
+                    retrieval_mode: None,
                 });
             }
         }
@@ -342,12 +353,16 @@ fn stats(entry: &Entry, path: Option<&Path>, shard: String, deadline: Instant) -
         Some((size, modified.and_then(system_time_to_rfc3339), stats))
     });
     let slot = entry.key.domain.slot();
-    json!({"shard":shard, "quantization":file.as_ref().and_then(|f| f.2.quantization), "capability_slot":slot, "default_engine":slot.default_active_engine(),
+    let mut info = json!({"shard":shard, "quantization":file.as_ref().and_then(|f| f.2.quantization), "capability_slot":slot, "default_engine":slot.default_active_engine(),
         "name":entry.name, "enabled":entry.enabled, "project_id":entry.key.project_id,
         "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2.rows),
         "model":file.as_ref().and_then(|f| f.2.model.as_deref()),
         "dimensions":file.as_ref().and_then(|f| f.2.dimensions),
-        "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)})
+        "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)});
+    if let Some(mode) = entry.retrieval_mode {
+        info["retrieval_mode"] = json!(mode);
+    }
+    info
 }
 
 #[derive(Deserialize)]
@@ -896,6 +911,26 @@ mod tests {
 
     fn run(root: &Path, body: Value, personal: bool) -> Result<Value> {
         execute(root, Some(serde_json::from_value(body).unwrap()), personal)
+    }
+
+    #[test]
+    fn retrieval_mode_round_trips_without_changing_legacy_entries() {
+        let legacy = json!({"key":{"domain":"docs","project_id":"a","id":"guides"},
+                            "name":"Guides","enabled":true});
+        let mut entry: Entry = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(entry.retrieval_mode, None);
+        assert_eq!(json!(entry), legacy);
+        entry.retrieval_mode = Some(RetrievalMode::TreeIndex);
+        let root = temp_root("collection-mode");
+        run(&root, json!({"action":"configure","collection":entry}), false).unwrap();
+        let loaded = Catalog::load(&root).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.entries[0].retrieval_mode, Some(RetrievalMode::TreeIndex));
+        let list = execute(&root, None, false).unwrap();
+        assert!(list["collections"].as_array().unwrap().iter().any(|item|
+            item["id"] == "guides" && item["retrieval_mode"] == "tree_index"));
+        assert_eq!(RagEngineKind::parse("tree_index"), Some(RagEngineKind::TreeIndex));
+        assert_eq!(RagEngineKind::TreeIndex.as_str(), "tree_index");
     }
 
     fn configure(root: &Path, key: &Value, name: &str, enabled: bool) {

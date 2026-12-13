@@ -346,17 +346,20 @@ pub enum RagEngineKind {
     Hybrid,
     /// Federated Tailscale Peer RAG (preferred for thin/wearable devices when peer available).
     Federated,
+    /// Local Markdown outline, explicitly bound to a collection.
+    TreeIndex,
     /// Skip retrieval completely (zero extra tokens/latency).
     None,
 }
 
 impl RagEngineKind {
     /// All supported engine kinds in canonical order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SymbolAst,
         Self::DocThread,
         Self::Hybrid,
         Self::Federated,
+        Self::TreeIndex,
         Self::None,
     ];
 
@@ -368,6 +371,7 @@ impl RagEngineKind {
             Self::DocThread => "doc_thread",
             Self::Hybrid => "hybrid",
             Self::Federated => "federated",
+            Self::TreeIndex => "tree_index",
             Self::None => "none",
         }
     }
@@ -380,6 +384,7 @@ impl RagEngineKind {
             "doc_thread" => Some(Self::DocThread),
             "hybrid" => Some(Self::Hybrid),
             "federated" => Some(Self::Federated),
+            "tree_index" => Some(Self::TreeIndex),
             "none" | "off" => Some(Self::None),
             _ => None,
         }
@@ -1887,6 +1892,8 @@ impl RagRetriever for CompositeLocalRagRetriever {
         let mut times = RagStageTimings::default();
         let started = Instant::now();
         let outcome = match engine {
+            // No collection file is bound to this generic retriever. Never fall back to vectors.
+            RagEngineKind::TreeIndex => RagRetrievalOutcome::Unavailable,
             RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
             RagEngineKind::SymbolAst => match self.query_index_probe(query, max_hits, true) {
                 Some(hits) => RagRetrievalOutcome::Hits(hits),
@@ -2173,7 +2180,7 @@ impl DynamicRagStage {
         let personal_enabled = router.config().pc_indexing_enabled
             && !router.config().pc_roots.is_empty()
             && !decision.metadata_only
-            && decision.engine != RagEngineKind::Federated;
+            && !matches!(decision.engine, RagEngineKind::Federated | RagEngineKind::TreeIndex);
         if retriever.is_none() && !personal_enabled {
             return RagStageResult {
                 prompt: user_prompt.to_owned(),
