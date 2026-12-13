@@ -21,7 +21,6 @@ HEREDOC = re.compile(
 INLINE = re.compile(
     r"""(?<!\S)(?P<flag>-(?:c|e|-eval|Command))\s*(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
-SHELL_PART = re.compile(r"""'[^']*'|"(?:\\.|[^"\\$`]|\$(?!\())*"|(?P<sep>&&|\|\||[;|()`])""")
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
 
 
@@ -38,9 +37,18 @@ def npm(g, cwd, script, required=True):
 
 def package_command(g, prog, args, cwd):
     index = 0
-    while index < len(args) and isinstance(args[index], str) and args[index].startswith("-"):
+    positional = []
+    while index < len(args):
         option = args[index]
         index += 1
+        if option == "--":
+            break
+        if not isinstance(option, str):
+            g.dynamic("npm command")
+            return
+        if not option.startswith("-"):
+            positional.append(option)
+            continue
         flag, attached, prefix = option.partition("=")
         if option in NPM_FLAGS or (flag == "--loglevel" and attached and prefix):
             continue
@@ -52,8 +60,8 @@ def package_command(g, prog, args, cwd):
             prefix = args[index]
             index += 1
         cwd = path(cwd, prefix) if cwd and isinstance(prefix, str) else None
-    args = args[index:]
-    if not args or not isinstance(args[0], str):
+    args = positional
+    if not args:
         g.dynamic("npm command")
         return
     if not cwd:
@@ -62,7 +70,7 @@ def package_command(g, prog, args, cwd):
         for label in INSTALL:
             npm(g, cwd, label, required=False)
     elif args[0] in {"run", "run-script"}:
-        require(len(args) > 1 and isinstance(args[1], str), "missing npm script")
+        require(len(args) > 1, "missing npm script")
         npm(g, cwd, args[1])
     elif prog in {"pnpm", "yarn"}:
         npm(g, cwd, args[0])
@@ -84,19 +92,66 @@ def workflow(g, name, text):
                 scan(g, name, step["run"], WORKSPACE.sub(".", cwd))
 
 
-def pieces(line):
-    start = 0
-    backtick = False
-    for match in SHELL_PART.finditer(line):
-        if match["sep"]:
-            yield line[start:match.start()]
-            if match["sep"] == "`":
-                yield ")" if backtick else "("
-                backtick = not backtick
-            elif match["sep"] in {"(", ")"}:
-                yield match["sep"]
-            start = match.end()
-    yield line[start:]
+def pieces(text, powershell=False):
+    """Yield commands and cwd boundaries, with independent quotes per substitution."""
+    escape = "`" if powershell else "\\"
+    frames = []
+    buf = []
+    quote = end = None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        i += 1
+        if quote != "'" and char == escape and i < len(text):
+            # Translate the PowerShell escape for the POSIX word splitter.
+            escaped = text[i]
+            i += 1
+            if escaped != "\n":
+                if not powershell or not quote or escaped in '"\\':
+                    buf.append("\\")
+                buf.append(escaped)
+            continue
+        substitution = text.startswith("$(", i-1) or char == "`" and not powershell
+        if char == quote:
+            quote = None
+        elif quote and (quote == "'" or not substitution):
+            buf.append(char)
+            continue
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (not buf or buf[-1].isspace()):
+            i = text.find("\n", i)
+            if i < 0:
+                break
+            continue
+        elif char == end:
+            yield "".join(buf)
+            yield ")"
+            buf, quote, end = frames.pop()
+            continue
+        elif char in ";\n|" or text.startswith("&&", i-1):
+            if char in "&|" and text.startswith(char, i):
+                i += 1
+            yield "".join(buf)
+            buf = []
+            continue
+        elif char == "(":
+            yield "".join(buf)
+            yield "("
+            frames.append(([], None, end))
+            buf, end = [], ")"
+            continue
+        if substitution:
+            buf.append("$dynamic")
+            frames.append((buf, quote, end))
+            yield "("
+            if char == "$":
+                i += 1
+            buf, quote, end = [], None, ")" if char == "$" else "`"
+        else:
+            buf.append(char)
+    require(not frames, "unclosed shell substitution")
+    yield "".join(buf)
 
 
 def scan(g, name, text, cwd, *, inline_command=False):
@@ -133,66 +188,66 @@ def scan(g, name, text, cwd, *, inline_command=False):
     text = HEREDOC.sub(heredoc, text)
     text = INLINE.sub(inline, text)
     text = WORKSPACE.sub("__ROOT__", text).replace("%~dp0", "__CALLER__/")
-    text = re.sub(r"[\\^\x60]\n", " ", text)
-    for line in text.split("\n"):
-        line = line.strip().lstrip("@")
-        if not line or line.startswith(("#", "rem ", "::")):
+    if name.endswith(".cmd"):
+        text = text.replace("^\n", " ")
+    if name.endswith((".cmd", ".ps1")):
+        text = text.replace("\\", "/")
+    for piece in pieces(text, name.endswith(".ps1")):
+        piece = piece.strip().lstrip("@")
+        if not piece or piece.startswith(("#", "rem ", "::")):
             continue
-        assignment = re.fullmatch(r'(?i:set)\s+"?(\w+)=([^"]*)"?', line)
+        assignment = re.fullmatch(r'(?i:set)\s+"?(\w+)=([^"]*)"?', piece)
         if assignment:
             variables[assignment[1].lower()] = assignment[2]
             continue
-        line = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), line)
-        if name.endswith((".cmd", ".ps1")):
-            line = line.replace("\\", "/")
-        for piece in pieces(line):
-            if piece == "(":
+        piece = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), piece)
+        if piece == "(":
+            stack.append(cwd)
+            continue
+        if piece == ")":
+            cwd = stack.pop() if stack else cwd
+            continue
+        try:
+            args = shlex.split(piece, comments=True)
+        except ValueError:
+            if re.search(r"\b(?:python3?|node|npm|pwsh|bash)\b", piece):
+                g.dynamic("shell quoting")
+            continue
+        if not args:
+            continue
+        while len(args) > 1 and (args[0] in {"&", "then", "do", "env", "call"} or "=" in args[0]):
+            args.pop(0)
+        prog = args[0].lower()
+        if inline_command and ("$" in prog or "%" in prog):
+            g.dynamic("shell inline code")
+        if prog == "echo":
+            continue
+        if prog in {"cd", "pushd", "set-location"}:
+            if prog == "pushd":
                 stack.append(cwd)
-                continue
-            if piece == ")":
-                cwd = stack.pop() if stack else cwd
-                continue
-            try:
-                args = shlex.split(piece, comments=True)
-            except ValueError:
-                if re.search(r"\b(?:python3?|node|npm|pwsh|bash)\b", piece):
-                    g.dynamic("shell quoting")
-                continue
-            if not args:
-                continue
-            while len(args) > 1 and (args[0] in {"&", "then", "do", "env", "call"} or "=" in args[0]):
-                args.pop(0)
-            prog = args[0].lower()
-            if inline_command and ("$" in prog or "%" in prog):
-                g.dynamic("shell inline code")
-            if prog == "echo":
-                continue
-            if prog in {"cd", "pushd", "set-location"}:
-                if prog == "pushd":
-                    stack.append(cwd)
-                target = args[-1]
-                if target.startswith("__ROOT__"):
-                    cwd = target.replace("__ROOT__", ".")
-                elif "$" in target or "%" in target or not cwd:
-                    cwd = None
-                else:
-                    cwd = path(cwd, target)
-                continue
-            if prog == "popd":
-                cwd = stack.pop()
-                continue
-            stdin = None
-            if "<<" in args:
-                index = args.index("<<")
-                stdin = bodies.get(args[index+1])
-                args = args[:index]
-                if args[-1] != "-":
-                    args.append("-")
-            argv = []
-            for arg in args:
-                arg = arg.replace("__ROOT__", ".").replace("__CALLER__", folder)
-                if "$" in arg or "%" in arg:
-                    argv.append(None)
-                else:
-                    argv.append(bodies.get(arg, arg))
-            command(g, name, argv, cwd, stdin=stdin)
+            target = args[-1]
+            if target.startswith("__ROOT__"):
+                cwd = target.replace("__ROOT__", ".")
+            elif "$" in target or "%" in target or not cwd:
+                cwd = None
+            else:
+                cwd = path(cwd, target)
+            continue
+        if prog == "popd":
+            cwd = stack.pop()
+            continue
+        stdin = None
+        if "<<" in args:
+            index = args.index("<<")
+            stdin = bodies.get(args[index+1])
+            args = args[:index]
+            if args[-1] != "-":
+                args.append("-")
+        argv = []
+        for arg in args:
+            arg = arg.replace("__ROOT__", ".").replace("__CALLER__", folder)
+            if "$" in arg or "%" in arg:
+                argv.append(None)
+            else:
+                argv.append(bodies.get(arg, arg))
+        command(g, name, argv, cwd, stdin=stdin)

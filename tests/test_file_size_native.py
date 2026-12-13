@@ -130,6 +130,32 @@ subprocess.run(["python", script])
         files = {"app.py": source, "tests/a.py": "", "tests/b.py": "", "tests/leaf.py": ""}
         self.assertEqual(graph(files).seen, set(files))
 
+    def test_ambiguous_paths_require_mapping(self):
+        for writes in ('p = "tests/a.py"\np = "tests/b.py"',
+                       'p = "tests/a.py"; p = "tests/b.py"',
+                       'if flag: p = "tests/a.py"\nelse: p = "tests/b.py"',
+                       'if flag: p = "tests/a.py"',
+                       'for item in items: p = "tests/a.py"',
+                       'p = "tests/a.py"\np += suffix'):
+            for call in ('runpy.run_path(p)', 'subprocess.run(["python", p])', 'sys.path.append(p)'):
+                with self.subTest(writes=writes, call=call), self.assertRaisesRegex(ValueError, "dynamic"):
+                    graph({"app.py": writes + "\n" + call, "tests/a.py": "", "tests/b.py": ""})
+
+    def test_ambiguous_executable_requires_mapping(self):
+        source = 'exe = "python"; exe = "echo"; subprocess.run([exe, "tests/a.py"])'
+        with self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+            graph({"app.py": source, "tests/a.py": ""})
+
+    def test_single_branch_local_path_dominates_use(self):
+        source = 'if flag:\n    root = "tests"\n    if enabled: sys.path.append(root)\nimport helper'
+        self.assertIn("tests/helper.py", graph({"app.py": source, "tests/helper.py": ""}).seen)
+
+    def test_later_assignment_does_not_mask_earlier_call(self):
+        body = 'p = "tests/a.py"; runpy.run_path(p); p = "tests/b.py"'
+        for prefix in ("", "def launch(): "):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(ValueError, "dynamic run_path"):
+                graph({"app.py": prefix + body, "tests/a.py": "", "tests/b.py": ""})
+
     def test_path_loaders_propagate_search_paths(self):
         for load in ('runpy.run_path("tests/entry.py")',
                      'importlib.util.spec_from_file_location("entry", "tests/entry.py")'):

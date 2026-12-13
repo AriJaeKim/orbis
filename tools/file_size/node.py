@@ -60,10 +60,12 @@ def bindings(ts):
         else:
             if ts[end+1:rhs] != ["="] or rhs >= len(ts):
                 continue
+            wrappers = []
             while ts[rhs] == "(":
                 args, close = group(ts, rhs)
                 if len(args) != 1 or ts[close+1:close+3] == ["=", ">"]:
                     break
+                wrappers.append(close)
                 rhs += 1
             if start == end:
                 expr = ts[rhs:rhs+3]
@@ -77,6 +79,9 @@ def bindings(ts):
                 _, rhs = group(ts, rhs + 1)
             if rhs not in receivers and ts[rhs] not in modules:
                 continue
+            while wrappers and wrappers[-1] == rhs + 1:
+                rhs = wrappers.pop()
+                receivers.add(rhs)
             if ts[rhs+1:rhs+2] == ["."]:
                 method = ts[rhs+2]
                 if method in METHODS:

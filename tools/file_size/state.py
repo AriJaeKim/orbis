@@ -84,25 +84,26 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         # A subsequent Git rename moves the journal, not the tombstone.
         origins = base.tree.renames_from(main.tree)
         destinations = {old: p for p, old in origins.items()}
-        moved_journals = {
-            dest: main.history[source] for dest, source in origins.items()
-            if source in main.history and source not in main.files and source not in main.retired.values()
-            and dest not in base.files
-        }
         for identity, last in base.retired.items():
             origin = main_ids.get(identity, main.retired.get(identity))
-            if identity in main.retired and origin not in main.history:
-                # Both branches may have moved the journal past its tombstone.
-                # Only accept Git-linked paths not claimed by another lineage.
-                if last in moved_journals:
-                    retired_sources[last] = moved_journals[last]
-                elif last not in base.tree.entries:
-                    for dest, history in moved_journals.items():
-                        if dest not in base.retired.values():
-                            retired_sources[dest] = history
-                continue
             if origin in main.history:
                 retired_sources[destinations.get(origin, last)] = main.history[origin]
+
+        # A journal moved after retirement has no embedded lineage ID.
+        # Bind a single orphan to a uniquely identifiable tombstone on each
+        # side before trusting the Git rename. A replacement at the old dev
+        # path does not own the journal. Never guess among missing lineages.
+        orphans = main.history.keys() - main.files.keys() - set(main.retired.values())
+        missing = {key for key, last in main.retired.items() if last not in main.history}
+        if len(orphans) == len(missing) == 1:
+            source, = orphans
+            dest = destinations.get(source)
+            if dest and dest not in base.files:
+                owners = {key for key, last in base.retired.items() if last == dest}
+                if not owners:
+                    owners = {key for key, last in base.retired.items() if last not in base.history}
+                if owners == missing:
+                    retired_sources[dest] = main.history[source]
     paths = new.caps.keys() | new.files.keys() | new.history.keys() | {
         moved.get(p, p) for p in base.files
     }

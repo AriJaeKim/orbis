@@ -48,9 +48,18 @@ class Web(unittest.TestCase):
                 source = expr + """; import "./tests/next.js"; /'/"""
                 self.assertIn("tests/next.js", graph({"a.js": source, "tests/next.js": ""}).seen)
 
+    def test_declarations_after_asi_and_for_await_regexes(self):
+        for prefix in ("const x = 1\nclass C {}", "const x = 1\nfunction f() {}",
+                       "call() /*\n*/ async function f() {}", "for await (x of xs)",
+                       "for await (x of xs) {}", "for await (x of /`/) {}"):
+            with self.subTest(prefix=prefix):
+                source = prefix + ' /`/; import "./tests/next.js"'
+                self.assertIn("tests/next.js", graph({"a.js": source, "tests/next.js": ""}).seen)
+
     def test_division_does_not_hide_imports(self):
         for left in ("{}", "function() {}", "obj.of", "a++", "a--", "of",
-                     "async function f() {}", "function* f() {}", "class C {}"):
+                     "async function f() {}", "function* f() {}", "class C {}",
+                     "\nclass C {}", "\nasync function f() {}"):
             source = f'const ratio = {left} / import("./tests/hidden.js") / n'
             with self.subTest(left=left):
                 self.assertIn("tests/hidden.js", graph({"a.js": source, "tests/hidden.js": ""}).seen)
@@ -89,6 +98,12 @@ class Web(unittest.TestCase):
                     "build:{get rollupOptions(){return opts}}", 'build:{rollupOptions:{["input"]:x}}'):
             with self.subTest(obj=obj), self.assertRaisesRegex(ValueError, "dynamic Vite config"):
                 graph({"vite.config.ts": "export default {" + obj + "}"})
+
+    def test_vite_alias_entry_spreads(self):
+        for entry in ('...opts, find:"@", replacement:"./tests"',
+                      'find:"@", replacement:"./tests", ...opts'):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "dynamic Vite"):
+                graph({"vite.config.js": "export default {resolve:{alias:[{" + entry + "}]}}"})
 
     def test_vite_callback_object(self):
         config = """export default defineConfig(({ mode }) => ({
@@ -165,6 +180,18 @@ class Web(unittest.TestCase):
         files["a.js"] = ""
         self.assertEqual(graph(files).seen, set(files))
 
+    def test_importmap_root_paths_and_prefixes(self):
+        for key, spec, target in (("/a.js", "./a.js", "/tests/a.js"),
+                                  ("./a.js", "/a.js", "./tests/a.js"),
+                                  ("./", "./a.js", "./tests/"),
+                                  ("/", "./a.js", "/tests/"),
+                                  ("pkg/", "pkg/a.js", "/tests/")):
+            mapping = {"imports": {key: target}}
+            files = {"index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
+                     "entry.js": f'import "{spec}"', "tests/a.js": ""}
+            with self.subTest(key=key):
+                self.assertEqual(graph(files).seen, set(files))
+
     def test_relative_importmap_key_uses_page_base(self):
         mapping = {"scopes": {"./lib/": {"./lib/a.js": "./tests/scoped.js"}}}
         files = {"web/index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
@@ -229,6 +256,13 @@ class Web(unittest.TestCase):
                 source = f'{keyword} cp = require("child_process"), {binding}; {call}'
                 with self.subTest(source=source):
                     self.assertIn("tests/x.js", graph({"app.js": source, "tests/x.js": ""}).seen)
+
+    def test_node_parenthesized_receivers(self):
+        for receiver in ('(cp)', '((cp))', '(require("child_process"))', '((require("node:child_process")))'):
+            with self.subTest(receiver=receiver):
+                source = f'const cp=require("child_process"); const run={receiver}.execFile;'
+                source += 'run("node", ["tests/a.js"])'
+                self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
 
     def test_node_processes(self):
         for code in ['spawnSync(process.execPath, ["tests/helper.cjs"])', 'fork("tests/helper.cjs")',
@@ -298,7 +332,8 @@ class Commands(unittest.TestCase):
 
     def test_package_script_variants(self):
         package = json.dumps({"scripts": {"check": "node tests/helper.js"}})
-        for script in ["npm --prefix web run check", "npm --prefix=web run check",
+        for script in ["npm run check --prefix web", "npm run check --prefix=web -- -w other",
+                       "npm run-script check -C web", "npm --prefix web run check", "npm --prefix=web run check",
                        "npm --silent --prefix=web run check", "npm -s --prefix web --loglevel=warn run check",
                        "cd web && npm --silent -s run check",
                        "npm -q -C web --quiet --no-audit --no-fund run check",
@@ -312,7 +347,8 @@ class Commands(unittest.TestCase):
                                                    "web/tests/helper.js": ""}).seen)
 
     def test_unsupported_npm_commands_are_dynamic(self):
-        for args in ("--loglevel warn --prefix=web run check", "-w web run check",
+        for args in ("run check -w web", "run check --workspace=web",
+                     "--loglevel warn --prefix=web run check", "-w web run check",
                      "--unknown=web run check", "test", "start", "exec node"):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "dynamic npm command"):
                 graph({"build.sh": "npm " + args})
@@ -322,6 +358,23 @@ class Commands(unittest.TestCase):
             with self.subTest(script=script):
                 self.assertIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
         graph({"build.sh": "echo '`python missing.py`'"})
+
+    def test_quoted_substitutions_preserve_command_boundaries(self):
+        for body in ('$(python "tests/a.py")', '`python tests/a.py`',
+                     '$(echo "$(python tests/a.py)")', '$(cd tests && python a.py)'):
+            for sep in ("&&", "||", "|", ";", "\n"):
+                with self.subTest(body=body, sep=sep):
+                    script = f'echo "{body} ; python missing.py" {sep} node "tests/b.js"'
+                    files = {"build.sh": script, "tests/a.py": "", "tests/b.js": ""}
+                    self.assertEqual(graph(files).seen, set(files))
+
+    def test_multiline_quotes_and_powershell_escapes(self):
+        for name, script in (("build.sh", 'echo "one\npython missing.py\nthree"'),
+                             ("build.ps1", 'echo "`$var `" ; python missing.py"'),
+                             ("build.ps1", 'echo "`$(python missing.py)"')):
+            with self.subTest(script=script):
+                files = {name: script + '; python "tests/a.py"', "tests/a.py": ""}
+                self.assertIn("tests/a.py", graph(files).seen)
 
     def test_powershell_backslash_does_not_escape_expansion(self):
         with self.assertRaisesRegex(ValueError, "dynamic .*inline code"):

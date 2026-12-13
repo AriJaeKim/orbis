@@ -105,6 +105,8 @@ def scan(g, name, source, cwd="."):
     aliases["__import__"].add("__import__")
     owners = {}
     assignments = defaultdict(list)
+    ambiguous = defaultdict(set)
+    conditional = {}
     calls = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -124,27 +126,63 @@ def scan(g, name, source, cwd="."):
         first, dot, rest = symbol(node).partition(".")
         return {target + dot + rest for target in aliases.get(first, {first})}
 
+    def position(node):
+        return node.lineno, node.col_offset
+
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AugAssign)):
+        if isinstance(node, ast.If) and node in (owners.get(node) or tree).body:
+            for branch in (node.body, node.orelse):
+                for statement in branch:
+                    if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                        conditional[statement] = branch
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr,
+                             ast.For, ast.AsyncFor)):
+            owner = owners.get(node)
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 base = target.value if isinstance(target, ast.Subscript) else target
                 if "sys.path" in resolve(base):
                     g.dynamic("sys.path")
-                if isinstance(node, ast.Assign) and isinstance(target, ast.Name):
-                    assignments[owners.get(node)].append((node, target.id))
+                if isinstance(target, ast.Name):
+                    assignments[owner].append((node, target.id))
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    ambiguous[owner].update(n.id for n in ast.walk(target)
+                                            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+
+    for owner, writes in assignments.items():
+        writes.sort(key=lambda pair: position(pair[0]))
+        body = set((owner or tree).body)
+        seen = {arg.arg for arg in ast.walk(owner.args) if isinstance(arg, ast.arg)} if owner else set()
+        for assignment, key in writes:
+            # A conditional write may never execute. No write in this
+            # scope can supply a unique value if the name is rebound.
+            direct = assignment in body or assignment in conditional
+            if key in seen or not direct or not isinstance(assignment, (ast.Assign, ast.AnnAssign)):
+                ambiguous[owner].add(key)
+            seen.add(key)
 
     def bind(scope, owner=None, before=None):
+        scope.update(dict.fromkeys(ambiguous[owner]))
         for assignment, key in assignments[owner]:
-            if before is None or assignment.lineno <= before.lineno:
-                scope[key] = value(assignment.value, scope)
+            if before is not None and position(assignment) >= position(before):
+                break
+            if key not in ambiguous[owner]:
+                # A single if-local write is definite only for subsequent
+                # statements in that same arm, never after the join.
+                branch = conditional.get(assignment)
+                definite = not branch or before and any(
+                    position(stmt) > position(assignment) and before in ast.walk(stmt) for stmt in branch
+                )
+                scope[key] = value(assignment.value, scope) if definite else None
         return scope
 
     env = bind({"__file__": name})
 
     def local_scope(call):
         owner = owners.get(call)
-        return bind(env.copy(), owner, call) if owner else env
+        if owner:
+            return bind(env.copy(), owner, call)
+        return bind({"__file__": name}, before=call)
 
     for call in calls:
         for target in resolve(call.func):
@@ -180,6 +218,13 @@ def scan(g, name, source, cwd="."):
         args = [value(a, scope) for a in call.args]
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
         if target.startswith("subprocess.") and method in PROCESS:
+            # An ambiguous executable can otherwise look like an unrelated
+            # program and bypass the interpreter-specific argument checks.
+            operands = list(call.args)
+            operands.extend(kw.value for kw in call.keywords if kw.arg in {"args", "cwd", "executable"})
+            if any(isinstance(n, ast.Name) and n.id in scope and scope[n.id] is None
+                   for arg in operands for n in ast.walk(arg)):
+                g.dynamic("subprocess argument")
             argv = args[0] if args else kwargs.get("args")
             if isinstance(argv, str):
                 argv = shlex.split(argv)

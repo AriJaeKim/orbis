@@ -57,13 +57,17 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
         for key, targets in g.importmaps.items():
             for base, target in targets:
                 match, request = key, spec
-                if key.startswith(".") and spec.startswith(".") and spec != key:
-                    match = path(base, key) + ("/" if key.endswith("/") else "")
-                    request = path(folder, spec)
+                if key.startswith(("./", "../", "/")) and spec.startswith(("./", "../", "/")):
+                    # Compare URL paths with a common root, including the root prefix itself.
+                    match = path("/", base, key)
+                    if key.endswith("/") and match != "/":
+                        match += "/"
+                    request = path("/", folder, spec)
                 if request == match or match.endswith("/") and request.startswith(match):
                     mapped_import = True
                     if not target.startswith(("http:", "https:", "//", "data:", "blob:")):
-                        resolve(g, path(base, target + request[len(match):]), data)
+                        mapped = path("/", base, target + request[len(match):])
+                        resolve(g, mapped.lstrip("/"), data)
     if spec.startswith("/"):
         root = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), folder)
         resolve(g, path(root, spec.lstrip("/")), data, optional=mapped_import)
@@ -180,8 +184,13 @@ def vite(g, name, source):
     if "alias" in resolve_config:
         aliases = resolve_config["alias"]
         if aliases[0] == "[":
-            entries = [(literal(obj["find"]), obj["replacement"])
-                       for obj in map(properties, collection(aliases))]
+            entries = []
+            for entry in collection(aliases):
+                obj = properties(entry, explicit=True)
+                if obj is None:
+                    g.dynamic("Vite config")
+                    return
+                entries.append((literal(obj["find"]), obj["replacement"]))
         else:
             entries = properties(aliases).items()
         for key, expr in entries:

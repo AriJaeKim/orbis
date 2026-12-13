@@ -18,16 +18,18 @@ PAIRS = {"(": ")", "{": "}", "[": "]"}
 
 
 def next_token(text, pos, previous):
+    start = pos
     while match := TOKEN.search(text, pos):
         pos = match.end()
         word = match[0]
         if word.startswith(("//", "/*")):
             continue
+        newline = "\n" in text[start:match.start()]
         if word == "/" and (not previous or previous in REGEX_AFTER):
             regex = REGEX.match(text, match.start())
             if regex:
-                return "REGEX", regex.end()
-        return word, pos
+                return "REGEX", regex.end(), newline
+        return word, pos, newline
     return None
 
 
@@ -54,8 +56,9 @@ def scan_tokens(text, pos, *, interpolation=False):
     blocks = []
     declarations = set()
     previous = None
+    async_statement = False
     while item := next_token(text, pos, previous):
-        token, pos = item
+        token, pos, newline = item
         if token == "`":
             nested, pos = template(text, pos)
             result.extend(nested)
@@ -64,11 +67,16 @@ def scan_tokens(text, pos, *, interpolation=False):
         if token == "}" and interpolation and not blocks:
             return result, pos
         depth = len(conditions), len(blocks)
-        if token in {"function", "class"}:
-            prefix = len(result)
-            if token == "function" and previous == "async":
-                prefix -= 1
-            if (not prefix and not interpolation) or (prefix and result[prefix-1] in DECLARATION_AFTER):
+        if token in {"function", "class", "async"}:
+            # A line break after an operand permits ASI, but an initializer
+            # can continue onto the next line after an operator.
+            statement = (not result and not interpolation or previous in DECLARATION_AFTER
+                         or newline and previous not in REGEX_AFTER | {".", "/"})
+            if token == "function" and previous == "async" and not newline:
+                statement = async_statement
+            if token == "async":
+                async_statement = statement
+            elif statement:
                 declarations.add(depth)
         if token == "{":
             # A statement can start after a block. An object can be a division operand.
@@ -79,7 +87,10 @@ def scan_tokens(text, pos, *, interpolation=False):
         closes_block = token == "}" and blocks and blocks.pop()
         if token == "(":
             control = previous in CONDITIONS and result[-2:-1] != ["."]
-            conditions.append(previous if control else None)
+            if result[-2:] == ["for", "await"] and result[-3:-2] != ["."]:
+                conditions.append("for")
+            else:
+                conditions.append(previous if control else None)
         for_of = (token == "of" and conditions and conditions[-1] == "for"
                   and previous not in {"(", "let", "const", "var", ".", "="})
         if conditions and conditions[-1] == "for" and (for_of or token == ";"):

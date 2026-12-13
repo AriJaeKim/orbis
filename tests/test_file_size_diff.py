@@ -149,6 +149,30 @@ class ObjectChecks(unittest.TestCase):
         main.retired = {"other.py": "a.py"}
         with self.assertRaisesRegex(ValueError, "invalid retired history"):
             verify(base, dev, NOW, main=main)
+        base.retired["shared.py"] = dev.retired["shared.py"] = "gone.py"
+        main.retired["shared.py"] = "gone.py"
+        with self.assertRaisesRegex(ValueError, "invalid retired history"):
+            verify(base, dev, NOW, main=main)
+
+    def test_dual_rename_reuses_retired_path_and_checks_identity(self):
+        def metadata(identity, name, events):
+            retired = {identity: "old.py", "shared.py": "shared.py"}
+            history = {name: events, "shared.py": [grant(allowance=10)]}
+            return {BASELINE: canonical(dict(files={}, retired_lineages=retired)).decode(),
+                    WAIVERS: canonical(dict(active={}, history=history)).decode()}
+
+        events = [grant(), grant(kind="renew")]
+        main = self.tree({"main.py": "pass\n", "shared.py": "x = 1\n",
+                          **metadata("original.py", "main.py", events)})
+        mismatch = self.tree(metadata("different.py", "main.py", events))
+        Path("main.py").rename("dev.py")
+        base = self.tree({"old.py": "print('new')\n", **metadata("original.py", "dev.py", events[:1])})
+        dev = self.tree(metadata("original.py", "dev.py", events))
+        self.assertEqual(base.tree.renames_from(main.tree), {"dev.py": "main.py"})
+        verify(base, dev, NOW, main=main)
+        release(dev, main, dev, NOW)
+        with self.assertRaisesRegex(ValueError, "invalid retired history"):
+            verify(base, dev, NOW, main=mismatch)
 
     def test_dual_parent_renamed_main_cramming(self):
         lines = "short\n" * 100
