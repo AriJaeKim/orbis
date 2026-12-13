@@ -1,0 +1,82 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const script = html.match(/<script id="fwParallelLanesScript">([\s\S]*?)<\/script>/)[1];
+
+test("panel markup exposes the elements the lanes script binds to", () => {
+  for (const id of ["overviewParallelLanesPanel", "parallelLanesList", "parallelLanesSummary", "parallelLanesWtTag", "parallelLanesHeadroom", "parallelLanesRefreshBtn", "parallelLanesLed"]) {
+    assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
+  }
+});
+
+function element(tag = "div") {
+  return {
+    tag, className: "", textContent: "", children: [], disabled: false, hidden: false, handlers: {},
+    append(...kids) { this.children.push(...kids); },
+    replaceChildren(...kids) { this.children = [...kids]; },
+    addEventListener(type, fn) { this.handlers[type] = fn; },
+    click() { return this.handlers.click?.(); },
+  };
+}
+const walk = (node, fn) => { fn(node); node.children?.forEach(c => walk(c, fn)); };
+const idle = () => new Promise(resolve => setImmediate(resolve));
+
+function mount(fetchImpl) {
+  const ids = Object.fromEntries(
+    ["overviewParallelLanesPanel", "parallelLanesList", "parallelLanesSummary", "parallelLanesWtTag", "parallelLanesHeadroom", "parallelLanesRefreshBtn", "parallelLanesLed"]
+      .map(id => [id, element()])
+  );
+  const window = {};
+  vm.runInNewContext(script, {
+    document: { getElementById: id => ids[id] ?? null, createElement: element, hidden: false },
+    fetch: fetchImpl, window, setInterval: () => 0, encodeURIComponent, String, Array, Promise,
+  });
+  return { ids, window };
+}
+
+const json = body => ({ ok: true, json: async () => body });
+
+test("renders active lanes, worktree count and headroom, and cancels running lanes", async () => {
+  const calls = [];
+  const { ids } = mount(async (url, init) => {
+    calls.push([url, init?.method]);
+    if (url.endsWith("/cancel") && init?.method === "POST") return json({});
+    if (url === "/v1/delegates") {
+      return json({ delegates: [
+        { id: "lane-1", provider: "claude", model: "claude-sonnet-5-5", state: "running", worktree: "C:/wt/feat-a" },
+        { id: "lane-2", provider: "codex", model: "gpt-6.2-sol", state: "completed", worktree: "C:/wt/feat-b" },
+      ] });
+    }
+    if (url === "/v1/worktrees") return json({ worktrees: [{}, {}, {}] });
+    if (url === "/v1/delegation/balance") {
+      return json({ policy: { max_ram_pct: 90, max_cpu_pct: 85, max_heavy_jobs: 2 }, nodes: [{ reachable: true }] });
+    }
+    return { ok: false };
+  });
+  await idle();
+  const cards = ids.parallelLanesList.children.filter(c => c.className === "lane-card");
+  assert.equal(cards.length, 2);
+  assert.equal(ids.parallelLanesSummary.textContent, "1 active · 2 recent");
+  assert.equal(ids.parallelLanesWtTag.textContent, "Worktrees: 3");
+  assert.ok(ids.parallelLanesHeadroom.children.some(c => c.textContent === "RAM cap 90%"));
+
+  const buttons = [];
+  walk(cards[0], n => { if (n.tag === "button") buttons.push(n); });
+  assert.equal(buttons.length, 1, "only the running lane has a Cancel button");
+  const cardsWithButtons = cards.filter(card => { let has = false; walk(card, n => { if (n.tag === "button") has = true; }); return has; });
+  assert.equal(cardsWithButtons.length, 1);
+  buttons[0].click();
+  await idle();
+  assert.ok(calls.some(([url, method]) => url === "/v1/delegates/lane-1/cancel" && method === "POST"));
+});
+
+test("reports daemon offline honestly without fake lanes", async () => {
+  const { ids } = mount(async () => ({ ok: false, status: 503 }));
+  await idle();
+  assert.equal(ids.parallelLanesSummary.textContent, "Daemon unavailable");
+  assert.equal(ids.parallelLanesWtTag.textContent, "Worktrees: off");
+  assert.equal(ids.parallelLanesList.children.filter(c => c.className === "lane-card").length, 0);
+});
