@@ -135,6 +135,7 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         assert_eq!(body["coach_loop"]["lessons"].as_array().unwrap().len(), 1);
         assert_eq!(body["coach_loop"]["pending_l2"].as_array().unwrap().len(), 1);
 
+        assert_eq!(body["scheduled_tasks"]["mutations_supported"], false);
         assert_eq!(body["scheduled_tasks"]["count"], 1);
         assert_eq!(body["scheduled_tasks"]["enabled_count"], 1);
         assert_eq!(body["scheduled_tasks"]["items"][0]["task_id"], "t3-task-1");
@@ -157,6 +158,8 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
     assert_eq!(fail_resp.status, 200);
     let fail_body: Value = serde_json::from_slice(&fail_resp.body).unwrap();
     assert!(fail_body["team_gate"].is_null());
+    assert_eq!(fail_body["scheduled_tasks"]["available"], false);
+    assert!(fail_body["scheduled_tasks"]["count"].is_null());
     assert_eq!(fail_body["scheduled_tasks"]["items"], json!([]));
     assert!(fail_body["rag_contents"].is_null());
     assert!(fail_body["rag_server"].is_null());
@@ -173,7 +176,7 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
     )
     .unwrap();
     assert!(read_team_gate(&daemon_dir).is_none());
-    assert!(read_scheduled_tasks(Some(&t3_sched_file), None).is_empty());
+    assert!(read_scheduled_tasks(Some(&t3_sched_file), None).is_err());
 
     let _ = std::fs::remove_dir_all(&fw_dir);
     let _ = std::fs::remove_dir_all(&skill_dir);

@@ -232,13 +232,12 @@ fn default_t3_schedules_candidates(daemon_dir: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// Fail-closed reader for T3 Code's local schedules JSON file (bounded 256 KiB, no reparse/symlink).
-///
-/// Returns `[]` if absent, redirected, oversized, or unreadable/corrupt.
+/// Failure reasons never include local paths.
 #[must_use]
 pub fn read_scheduled_tasks(
     explicit_path: Option<&Path>,
     daemon_dir: Option<&Path>,
-) -> Vec<ScheduledTaskSummary> {
+) -> Result<Vec<ScheduledTaskSummary>, &'static str> {
     let candidates: Vec<PathBuf> = match explicit_path {
         Some(p) => vec![p.to_path_buf()],
         None => default_t3_schedules_candidates(daemon_dir),
@@ -247,15 +246,20 @@ pub fn read_scheduled_tasks(
     let mut parsed: Option<Value> = None;
     for path in candidates {
         if path.as_os_str().is_empty() || has_parent_dir(&path) {
-            return Vec::new();
+            return Err("unsafe");
         }
         if verify_parent_no_reparse(&path).is_err() {
-            return Vec::new();
+            return Err("unsafe");
         }
         match regular_exists_no_follow(&path) {
             Ok(true) => {
                 let Ok(bytes) = storage_read(&path, MAX_T3_SCHEDULES_FILE_BYTES) else {
-                    return Vec::new();
+                    if std::fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.is_file() && m.len() > MAX_T3_SCHEDULES_FILE_BYTES as u64)
+                    {
+                        return Err("oversized");
+                    }
+                    return Err("unreadable");
                 };
                 let Ok(val) = parse_strict(
                     &bytes,
@@ -264,18 +268,18 @@ pub fn read_scheduled_tasks(
                         max_depth: 16,
                     },
                 ) else {
-                    return Vec::new();
+                    return Err("malformed");
                 };
                 parsed = Some(val);
                 break;
             }
             Ok(false) => continue,
-            Err(_) => return Vec::new(),
+            Err(_) => return Err("unsafe_or_unreadable"),
         }
     }
 
     let Some(val) = parsed else {
-        return Vec::new();
+        return Err("missing");
     };
     let items: &[Value] = match &val {
         Value::Array(arr) => arr.as_slice(),
@@ -285,15 +289,15 @@ pub fn read_scheduled_tasks(
             .or_else(|| map.get("schedules"))
         {
             Some(Value::Array(arr)) => arr.as_slice(),
-            _ => return Vec::new(),
+            _ => return Err("malformed"),
         },
-        _ => return Vec::new(),
+        _ => return Err("malformed"),
     };
 
     let mut out = Vec::with_capacity(items.len().min(MAX_T3_SCHEDULE_ITEMS));
     for item in items.iter().take(MAX_T3_SCHEDULE_ITEMS) {
         let Some(obj) = item.as_object() else {
-            continue;
+            return Err("malformed");
         };
         let task_id = obj
             .get("task_id")
@@ -362,5 +366,32 @@ pub fn read_scheduled_tasks(
             output_thread,
         });
     }
-    out
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn snapshot_availability() {
+        let fix = crate::worktrees::tests::TempGitFixture::new("schedule-reader");
+        let path = fix.outside.join("tasks.json");
+        let read = || read_scheduled_tasks(Some(&path), None);
+        assert_eq!(read().unwrap_err(), "missing");
+        for bad in ["{", "{}", "[null]"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(read().unwrap_err(), "malformed");
+        }
+        std::fs::write(&path, vec![0; MAX_T3_SCHEDULES_FILE_BYTES + 1]).unwrap();
+        assert_eq!(read().unwrap_err(), "oversized");
+        std::fs::write(&path, "[]").unwrap();
+        assert!(read().unwrap().is_empty());
+        assert!(read_scheduled_tasks(Some(&fix.outside), None).is_err());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _guard = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            assert_eq!(read().unwrap_err(), "unreadable");
+        }
+    }
 }

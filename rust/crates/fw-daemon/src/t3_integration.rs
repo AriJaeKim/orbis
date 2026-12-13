@@ -240,9 +240,13 @@ pub(crate) fn status(
             })
             .collect::<Vec<_>>()
     });
-    let inventory = online.then(|| crate::t3_chat::inventory(live)).flatten().unwrap_or_default();
+    let inventory = if online {
+        crate::t3_chat::inventory(live)
+    } else {
+        Err(crate::t3_chat::InventoryError::Offline)
+    }.unwrap_or_else(|reason| json!({"status":{"available":false,"reason":reason}}));
     json!({
-        "bridge":service, "thread_count":inventory["thread_count"],
+        "bridge":service, "inventory":inventory["status"], "thread_count":inventory["thread_count"],
         "projects":projects, "leases":GLOBAL_COORDINATOR.snapshot(),
         "quota":{"syncConfirmed":null,"freshness":if online && fresh {"fresh"} else {"unknown"},
                  "updatedAt":if online && fresh {snapshot.get("updated_at")} else {None}},

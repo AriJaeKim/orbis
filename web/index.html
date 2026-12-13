@@ -50487,16 +50487,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const r = a < 3600000 ? Math.round(a / 60000) + "m" : a < 172800000 ? Math.round(a / 3600000) + "h" : Math.round(a / 86400000) + "d";
     return d >= 0 ? "in " + r : r + " ago";
   }
-  /* ═════════ 7a. T3 CODE SCHEDULES — pause / resume / edit / delete (writes T3's own scheduled_tasks rows) ═════════ */
-  const T3S = {
-    api: "/api/t3-schedules/",
-    liveApi: "/api/live?refresh=1",
-    titleMax: 200, promptMax: 32000, minEveryMs: 60000, maxEveryMs: 366 * 86400000,
-    units: [["min", 60000], ["hours", 3600000], ["days", 86400000]],
-    days: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
-    timingNote: "Pause takes effect at once. Resume and schedule changes reach T3's scheduler within 10 minutes.",
-    sig: "", editing: null
-  };
+  const T3S = { sig: "", note: "Read-only. T3 Code owns these schedules. Manage them in T3 Code." };
   function t3SchedLabel(s) {
     s = s || {};
     if (s.type === "fixed_time") return "daily at " + (s.time_of_day || "?");
@@ -50504,70 +50495,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (s.type === "webhook") return "webhook trigger";
     return every(s.every_ms);
   }
-  function t3Toast(msg, tone) {
-    const card = $("fwW4Sched");
-    const n = card && card.querySelector(".t3s-msg");
-    if (!n) return;
-    n.textContent = msg || "";
-    n.dataset.tone = tone || "";
-    clearTimeout(t3Toast.t);
-    if (msg) t3Toast.t = setTimeout(() => { n.textContent = ""; n.dataset.tone = ""; }, 8000);
-  }
-  async function t3Call(method, id, body) {
-    const opts = { method, cache: "no-store", headers: {} };
-    if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-    const res = await fetch(T3S.api + encodeURIComponent(id), opts);
-    let data = null;
-    try { data = await res.json(); } catch (_) { data = null; }
-    if (!res.ok || !data || data.ok === false) throw new Error(t3ErrText((data && data.error) || ("HTTP " + res.status)));
-    return data;
-  }
-  function t3ErrText(code) {
-    const map = {
-      task_running: "This task is running right now. Try again when the run finishes.",
-      concurrent_update: "T3 changed this task at the same moment. Refresh and try again.",
-      t3_db_busy: "T3's database is busy. Try again in a few seconds.",
-      prompt_contains_masked_secret: "The prompt still has a [redacted] mask in it. Put the real value back, or leave the prompt unchanged.",
-      webhook_type_change_unsupported: "Webhook tasks can't switch schedule type here. Change it in T3 Code.",
-      invalid_every_ms: "Interval must be between 1 minute and 366 days.",
-      invalid_time_of_day: "Pick a valid time of day.",
-      invalid_run_at: "Pick a valid date and time.",
-      not_found: "That task no longer exists in T3."
-    };
-    return map[code] || code;
-  }
-  async function t3Refresh() {
-    try {
-      const res = await fetch(T3S.liveApi, { cache: "no-store" });
-      const data = await res.json();
-      if (data && data.scheduled_tasks) renderSched(data.scheduled_tasks, true);
-    } catch (_) { /* next live tick re-renders */ }
-  }
-  async function t3Action(btn, method, id, body, okMsg) {
-    if (btn) btn.disabled = true;
-    try {
-      await t3Call(method, id, body);
-      t3Toast(okMsg, "ok");
-      await t3Refresh();
-      return true;
-    } catch (err) {
-      t3Toast(err.message, "bad");
-      if (btn) btn.disabled = false;
-      return false;
-    }
-  }
   function renderSched(st, force) {
     const card = $("fwW4Sched");
     if (!card) return;
     const list = card.querySelector(".fw4-sched-list");
     const tag = card.querySelector(".fw4-sched-tag");
     if (!list || !tag) return;
-    const items = st && Array.isArray(st.items) ? st.items.slice(0, CFG.schedMax) : null;
+    const items = st && st.available !== false && st.status !== "unavailable" && Array.isArray(st.items) ? st.items.slice(0, CFG.schedMax) : null;
     const sig = items ? JSON.stringify(items) : "none";
     if (!force && sig === T3S.sig && list.childElementCount) return; // keep buttons stable between identical ticks
     T3S.sig = sig;
     list.replaceChildren();
-    if (!items) { tag.textContent = "unavailable"; tag.className = "tag mono fw4-sched-tag"; list.appendChild(el("div", "section-sub", "No scheduled-task data yet.")); return; }
+    if (!items) { tag.textContent = "unavailable"; tag.className = "tag mono fw4-sched-tag"; list.appendChild(el("div", "section-sub", "T3 schedule snapshot unavailable.")); return; }
     const total = typeof st.count === "number" ? st.count : items.length;
     const on = typeof st.enabled_count === "number" ? st.enabled_count : items.filter((i) => i && i.enabled).length;
     tag.textContent = on + "/" + total + " enabled";
@@ -50590,233 +50529,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         t3SchedLabel(sched) + " · → " + outThread + " · " + (it.enabled ? (it.next_run_at ? "next " + when(it.next_run_at) : "scheduled") : "paused")));
       const right = el("div", "fws-compact-right");
       right.appendChild(el("span", "tag mono " + stv[0], stv[1]));
-      if (id && !FWX_W4_DEMO) {
-        const sw = document.createElement("button");
-        sw.type = "button";
-        sw.className = "hw-toggle";
-        sw.setAttribute("role", "switch");
-        sw.setAttribute("aria-checked", String(!!it.enabled));
-        sw.setAttribute("aria-label", (it.enabled ? "Pause " : "Resume ") + name);
-        if (running) sw.disabled = true;
-        sw.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          t3Action(sw, "PATCH", id, { enabled: !it.enabled }, it.enabled ? "Paused “" + name + "”" : "Resumed “" + name + "” (T3 picks it up within 10 min)");
-        });
-        right.appendChild(sw);
-      }
+      row.title = T3S.note;
       row.append(main, right);
       const openMenu = () => openScheduleActionMenu("t3", it);
       row.addEventListener("click", openMenu);
       row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openMenu(); } });
       list.appendChild(row);
     });
-  }
-  function t3LocalInput(iso) {
-    const t = Date.parse(iso || "");
-    if (!Number.isFinite(t)) return "";
-    const d = new Date(t);
-    const p = (n) => String(n).padStart(2, "0");
-    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "T" + p(d.getHours()) + ":" + p(d.getMinutes());
-  }
-  function t3BuildDialog() {
-    let dlg = $("fwT3SchedDialog");
-    if (dlg) return dlg;
-    dlg = document.createElement("dialog");
-    dlg.id = "fwT3SchedDialog";
-    dlg.className = "fws-dialog";
-    const form = el("form", "fws-form");
-    form.method = "dialog";
-    form.noValidate = true;
-    const head = el("div", "fws-dlg-head");
-    head.append(el("strong", "fws-dlg-title", "Edit T3 Scheduled Task"), fwsBtn("Close", "", () => dlg.close(), "Close"));
-
-    const name = el("input", "fws-input");
-    name.type = "text"; name.maxLength = T3S.titleMax; name.autocomplete = "off";
-
-    const kindWrap = el("div", "fws-seg");
-    kindWrap.setAttribute("role", "radiogroup");
-    const kindBtns = {};
-    [["interval", "Interval"], ["fixed_time", "Daily time"], ["once", "Once"]].forEach(([k, lbl]) => {
-      const b = fwsBtn(lbl, "", () => setKind(k));
-      b.setAttribute("role", "radio");
-      kindBtns[k] = b;
-      kindWrap.appendChild(b);
-    });
-    const webhookNote = el("div", "fws-hint", "Webhook-triggered task. The trigger stays as it is; you can edit the title, prompt and enabled state.");
-
-    const intRow = el("div", "fws-inline");
-    const num = el("input", "fws-input fws-num");
-    num.type = "number"; num.min = "1"; num.step = "1"; num.inputMode = "numeric";
-    num.setAttribute("aria-label", "Interval amount");
-    const unit = el("select", "fws-input");
-    unit.setAttribute("aria-label", "Interval unit");
-    T3S.units.forEach(([lbl, ms]) => { const o = el("option", "", lbl); o.value = String(ms); unit.appendChild(o); });
-    intRow.append(el("span", "fws-label-inline", "Every"), num, unit);
-
-    const timeRow = el("div", "stack t3s-time-row");
-    const tod = el("input", "fws-input t3s-time");
-    tod.type = "time"; tod.setAttribute("aria-label", "Time of day (this PC's local time)");
-    const dayWrap = el("div", "t3s-days");
-    const dayBoxes = T3S.days.map((d, i) => {
-      const lab = el("label", "fws-check t3s-day");
-      const cb = el("input");
-      cb.type = "checkbox"; cb.value = String(i);
-      lab.append(cb, el("span", "", d));
-      dayWrap.appendChild(lab);
-      return cb;
-    });
-    timeRow.append(tod, dayWrap);
-
-    const onceRow = el("div", "fws-inline");
-    const runAt = el("input", "fws-input");
-    runAt.type = "datetime-local"; runAt.setAttribute("aria-label", "Run once at (local time)");
-    onceRow.append(runAt);
-
-    const prompt = el("textarea", "fws-input fws-prompt");
-    prompt.rows = 8;
-    const promptHint = el("span", "fws-hint mono", "");
-    const enabled = el("input");
-    enabled.type = "checkbox";
-    const enWrap = el("label", "fws-check");
-    enWrap.append(enabled, el("span", "", "Enabled (runs automatically)"));
-    const note = el("div", "fws-hint", T3S.timingNote);
-    const err = el("div", "fws-err", "");
-    err.setAttribute("role", "alert");
-    const foot = el("div", "fws-dlg-foot");
-    const save = el("button", "fws-btn is-accent", "Save");
-    save.type = "submit";
-    foot.append(fwsBtn("Cancel", "", () => dlg.close()), save);
-
-    const schedField = fwsField("Schedule", kindWrap);
-    form.append(head, fwsField("Title", name), schedField, webhookNote, intRow, timeRow, onceRow,
-      fwsField("Prompt", prompt, promptHint), enWrap, note, err, foot);
-    dlg.appendChild(form);
-    document.body.appendChild(dlg);
-    dlg.addEventListener("click", (ev) => { if (ev.target === dlg) dlg.close(); });
-
-    let kind = "interval";
-    let orig = null;
-    function setKind(k) {
-      kind = k;
-      Object.entries(kindBtns).forEach(([key, b]) => { b.classList.toggle("is-accent", key === k); b.setAttribute("aria-checked", key === k ? "true" : "false"); });
-      const hook = k === "webhook";
-      schedField.hidden = hook;
-      webhookNote.hidden = !hook;
-      intRow.hidden = k !== "interval";
-      timeRow.hidden = k !== "fixed_time";
-      onceRow.hidden = k !== "once";
-    }
-    function updateHint() {
-      const n = prompt.value.length;
-      promptHint.textContent = n + " / " + T3S.promptMax + " characters" + (orig && orig.prompt_masked ? " · secrets are masked; leave the prompt unchanged to keep them" : "");
-      promptHint.dataset.tone = n > T3S.promptMax ? "bad" : "";
-    }
-    prompt.addEventListener("input", updateHint);
-    function canonical(s) {
-      if (!s || typeof s !== "object") return "";
-      if (s.type === "interval") return JSON.stringify({ type: "interval", everyMs: s.everyMs });
-      if (s.type === "fixed_time") {
-        const days = Array.isArray(s.weekdays) ? Array.from(new Set(s.weekdays)).sort((a, b) => a - b) : [];
-        const o = { type: "fixed_time", timeOfDay: s.timeOfDay };
-        if (days.length && days.length < 7) o.weekdays = days;
-        return JSON.stringify(o);
-      }
-      if (s.type === "once") { const t = Date.parse(s.runAt); return JSON.stringify({ type: "once", at: Number.isFinite(t) ? Math.floor(t / 60000) : null }); }
-      return JSON.stringify({ type: s.type });
-    }
-    function buildSchedule() {
-      if (kind === "interval") {
-        const n = Math.floor(Number(num.value));
-        const ms = Number.isFinite(n) ? n * Number(unit.value) : 0;
-        if (ms < T3S.minEveryMs || ms > T3S.maxEveryMs) throw new Error("Interval must be between 1 minute and 366 days.");
-        return { type: "interval", everyMs: ms };
-      }
-      if (kind === "fixed_time") {
-        if (!/^\d{2}:\d{2}$/.test(tod.value)) throw new Error("Pick a time of day.");
-        const days = dayBoxes.filter((b) => b.checked).map((b) => Number(b.value));
-        if (!days.length) throw new Error("Pick at least one day.");
-        const o = { type: "fixed_time", timeOfDay: tod.value };
-        if (days.length < 7) o.weekdays = days;
-        return o;
-      }
-      if (kind === "once") {
-        const t = Date.parse(runAt.value);
-        if (!Number.isFinite(t)) throw new Error("Pick a date and time.");
-        if (enabled.checked && t <= Date.now()) throw new Error("Pick a time in the future, or untick Enabled.");
-        return { type: "once", runAt: new Date(t).toISOString() };
-      }
-      return null;
-    }
-
-    form.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      err.textContent = "";
-      if (!orig) return;
-      const patch = {};
-      try {
-        const title = name.value.trim();
-        if (!title) throw new Error("Title is required.");
-        if (title !== String(orig.title || "")) patch.title = title;
-        if (prompt.value.trim() !== String(orig.prompt || "").trim()) {
-          if (!prompt.value.trim()) throw new Error("Prompt is required.");
-          if (prompt.value.length > T3S.promptMax) throw new Error("Prompt is over " + T3S.promptMax + " characters.");
-          patch.prompt = prompt.value;
-        }
-        if (enabled.checked !== !!orig.enabled) patch.enabled = enabled.checked;
-        if (kind !== "webhook") {
-          const sched = buildSchedule();
-          if (canonical(sched) !== canonical(orig.schedule)) patch.schedule = sched;
-        }
-      } catch (e) { err.textContent = e.message; return; }
-      if (!Object.keys(patch).length) { dlg.close(); t3Toast("No changes to save.", ""); return; }
-      save.disabled = true;
-      try {
-        await t3Call("PATCH", T3S.editing, patch);
-        dlg.close();
-        t3Toast("Saved “" + (patch.title || orig.title) + "”. " + T3S.timingNote, "ok");
-        await t3Refresh();
-      } catch (e) {
-        err.textContent = "Save failed: " + e.message;
-      } finally {
-        save.disabled = false;
-      }
-    });
-
-    dlg.t3Load = function (task) {
-      orig = task;
-      T3S.editing = task.task_id;
-      err.textContent = "";
-      name.value = String(task.title || "");
-      prompt.value = String(task.prompt || "");
-      enabled.checked = !!task.enabled;
-      const s = task.schedule || {};
-      const ms = Number(s.everyMs) > 0 ? Number(s.everyMs) : 3600000;
-      const best = T3S.units.slice().reverse().find(([, u]) => ms % u === 0) || T3S.units[0];
-      unit.value = String(best[1]);
-      num.value = String(Math.max(1, Math.round(ms / best[1])));
-      tod.value = typeof s.timeOfDay === "string" ? s.timeOfDay : "09:00";
-      const days = Array.isArray(s.weekdays) && s.weekdays.length ? s.weekdays : [0, 1, 2, 3, 4, 5, 6];
-      dayBoxes.forEach((b) => { b.checked = days.includes(Number(b.value)); });
-      runAt.value = t3LocalInput(s.runAt) || t3LocalInput(new Date(Date.now() + 3600000).toISOString());
-      setKind(["interval", "fixed_time", "once", "webhook"].includes(s.type) ? s.type : "interval");
-      updateHint();
-    };
-    return dlg;
-  }
-  async function t3OpenEdit(id, btn) {
-    if (btn) btn.disabled = true;
-    try {
-      const data = await t3Call("GET", id);
-      const dlg = t3BuildDialog();
-      dlg.t3Load(data.task);
-      try { dlg.showModal(); } catch (_) { dlg.open = true; }
-      const first = dlg.querySelector(".fws-input");
-      if (first) setTimeout(() => first.focus(), 30);
-    } catch (err) {
-      t3Toast("Couldn't open the task: " + err.message, "bad");
-    } finally {
-      if (btn) btn.disabled = false;
-    }
   }
   /* ═════════ 7b. FW-NATIVE SCHEDULES — create / edit / pause / run / delete ═════════ */
   const FWS = {
@@ -50984,18 +50703,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (await fwsAction(del, "DELETE", "/" + encodeURIComponent(item.id), undefined, "Deleted “" + name + "”")) dlg.close();
       });
       acts.append(toggle, run, edit, del);
-    } else if (item.task_id && !FWX_W4_DEMO) {
-      const id = item.task_id;
-      const toggle = fwsBtn(item.enabled ? "Pause" : "Resume", item.enabled ? "" : "is-accent", async () => {
-        if (await t3Action(toggle, "PATCH", id, { enabled: !item.enabled }, item.enabled ? "Paused “" + name + "”" : "Resumed “" + name + "” (T3 picks it up within 10 min)")) dlg.close();
-      });
-      const edit = fwsBtn("Edit", "", () => { dlg.close(); t3OpenEdit(id, edit); });
-      const del = fwsBtn("Delete", "is-danger", async () => {
-        if (!window.confirm("Delete T3 scheduled task “" + name + "”?\n\nIt is removed from T3 Code. A backup of the row is kept in Fleet Watch's backups folder.")) return;
-        if (await t3Action(del, "DELETE", id, undefined, "Deleted “" + name + "”")) dlg.close();
-      });
-      if (running) [toggle, edit, del].forEach((b) => { b.disabled = true; });
-      acts.append(toggle, edit, del);
+    } else {
+      acts.appendChild(el("p", "section-sub", T3S.note));
     }
     wrap.appendChild(acts);
     dlg.appendChild(wrap);
@@ -51352,18 +51061,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     fwsMsg.setAttribute("role", "status");
     fwsMsg.setAttribute("aria-live", "polite");
     fwsSec.append(fwsHead, fwsMsg, el("div", "stack fws-list"));
-    // T3 Code schedules (editable: PATCH/DELETE /api/t3-schedules/<id> writes T3's own rows)
     const t3Sec = el("div", "fws-t3-section");
     const t3Head = el("div", "panel-head");
     const t3Hw = el("div");
-    t3Hw.append(el("h3", "fws-h3", "T3 Code Schedules"), el("p", "section-sub", "Recurring T3 agent tasks. Pause, resume, edit or delete them here; T3 picks up changes within 10 minutes (pauses apply at once)."));
+    t3Hw.append(el("h3", "fws-h3", "T3 Code Schedules"), el("p", "section-sub", T3S.note));
     const tag = el("span", "tag mono fw4-sched-tag", "loading…");
     t3Head.append(t3Hw, tag);
     const list = el("div", "stack fw4-sched-list");
-    const t3Msg = el("div", "t3s-msg");
-    t3Msg.setAttribute("role", "status");
-    t3Msg.setAttribute("aria-live", "polite");
-    t3Sec.append(t3Head, t3Msg, list);
+    t3Sec.append(t3Head, list);
     const customSchedSection = el("div", "fw-custom-cfg-section");
     customSchedSection.setAttribute("data-custom-config-list", "schedules");
     card.append(head, customSchedSection, fwsSec, t3Sec);
@@ -51384,7 +51089,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   /* Live data: active-agent badge + scheduled tasks */
   function onLive(data) {
     if (!data || typeof data !== "object") return;
-    if (data.scheduled_tasks && typeof data.scheduled_tasks === "object") renderSched(data.scheduled_tasks);
+    renderSched(data.scheduled_tasks);
     else if (FWX_W4_DEMO) renderSched(DEMO_TASKS);
     if (data.fw_schedules && typeof data.fw_schedules === "object") renderFws(data.fw_schedules);
   }
@@ -60631,14 +60336,6 @@ function subsCardPreview(item) {
   .ie-item-sub[data-tone="warn"] { color: var(--amber, #D9A13B); }
   .ie-file { font-size: 13px; min-height: 40px; }
   .ie-dlg-text { font-size: 13px; line-height: 1.45; color: var(--ink-2, #C9CDD3); margin: 0; }
-  .t3s-msg { font-size: 12px; min-height: 1em; color: var(--ink-3, #9097A1); }
-  .t3s-msg[data-tone="ok"] { color: var(--ok, #34B37E); }
-  .t3s-msg[data-tone="bad"] { color: var(--danger, #E05252); }
-  .t3s-days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
-  .t3s-day { min-width: 64px; }
-  .t3s-time { max-width: 180px; }
-  .t3s-time-row[hidden], #fwT3SchedDialog [hidden] { display: none !important; }
-  #fwT3SchedDialog .fws-hint { align-self: stretch; }
   @media (max-width: 520px) {
     .ie-row-acts, .ie-row-acts .fws-btn { width: 100%; }
     .ie-sub { margin-left: 12px; }
@@ -71541,9 +71238,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       t3Status.textContent = ["Bridge " + state, bridge?.port != null && "Port " + bridge.port,
         bridge?.latency_ms != null && bridge.latency_ms + " ms"].filter(Boolean).join(" · ");
       const projects = data?.t3_projects;
-      t3List("t3ProjectList", Array.isArray(projects) ? projects.map(p => p?.title || p?.id || "Unknown") : ["Unknown"], "No projects");
+      const inventory = data?.inventory;
+      const reason = inventory?.reason ? " (" + inventory.reason + ")" : "";
+      const labels = Array.isArray(projects) ? projects.map(p => p?.title || p?.id || "Unknown") : ["Unknown" + reason];
+      if (inventory?.projects_truncated) labels.push("Additional projects omitted");
+      t3List("t3ProjectList", labels, "No projects");
 
-      // Open runs cover all pages. Recent threads supply titles and live subagent counts.
       const leases = data?.t3_leases;
       const runs = new Map();
       if (Array.isArray(leases)) {
@@ -71572,7 +71272,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       t3Snapshot = Array.from(snapshot.values());
       t3Connected = bridge?.up === true || Array.isArray(leases) || Array.isArray(page?.threads);
       t3PublishAgents();
-      if (!Array.isArray(leases)) rows.push("Open runs unknown");
+      if (!Array.isArray(leases)) rows.push("Open runs unknown" + reason);
+      else if (inventory?.leases_truncated) rows.push("Additional open runs omitted");
       if (!Array.isArray(page?.threads)) rows.push("Thread details and subagents unknown");
       else if (page.next_offset != null) rows.push("Subagent counts cover recent threads only");
       t3List("t3Activity", rows, "No active threads or subagents");

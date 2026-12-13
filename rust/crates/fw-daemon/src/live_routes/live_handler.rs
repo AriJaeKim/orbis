@@ -272,17 +272,20 @@ pub(crate) fn respond_live(
     let team_gate = effective_daemon_dir
         .and_then(read_team_gate)
         .unwrap_or(Value::Null);
-    let scheduled_tasks_items = read_scheduled_tasks(
+    let scheduled_tasks = match read_scheduled_tasks(
         live.and_then(|s| s.t3_schedules_path.as_deref()),
         effective_daemon_dir,
-    );
-    let scheduled_tasks_enabled = scheduled_tasks_items.iter().filter(|t| t.enabled).count();
-    let scheduled_tasks = json!({
-        "source": if scheduled_tasks_items.is_empty() { Value::Null } else { json!("t3_schedules_file") },
-        "count": scheduled_tasks_items.len(),
-        "enabled_count": scheduled_tasks_enabled,
-        "items": scheduled_tasks_items,
-    });
+    ) {
+        Ok(items) => json!({
+            "available":true, "status":"available", "mutations_supported":false,
+            "source":"t3_schedules_file", "count":items.len(),
+            "enabled_count":items.iter().filter(|t| t.enabled).count(), "items":items
+        }),
+        Err(reason) => json!({
+            "available":false, "status":"unavailable", "reason":reason,
+            "mutations_supported":false, "items":[]
+        }),
+    };
     let hardware = match live.and_then(|s| s.hardware_prober.as_ref()) {
         Some(prober) => prober.probe_hardware(),
         None => LocalHardwareProber.probe_hardware(),

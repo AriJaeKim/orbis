@@ -117,7 +117,7 @@ test("Fleet keeps full native and T3 names, destinations and run summaries", () 
     $:()=>({querySelector:sel=>sel.endsWith("list") ? list : el("span")}),
     t3SchedLabel:()=>"daily", fwsCadenceLabel:()=>"daily", fwsOutputLabel:s=>s.output_thread,
     fwsEnabled:()=>false, fwsIsoFrom:()=>null, FWS:{nameMax:96} };
-  const render = vm.runInNewContext(slice("function renderSched(st,", "function t3LocalInput(")+"renderSched",context);
+  const render = vm.runInNewContext(slice("function renderSched(st,", "/* ═════════ 7b.")+"renderSched",context);
   render({items:[{task_id:"t3",title:name,output_thread:output}]});
   const native = vm.runInNewContext(slice("const renderRow = (s) =>", "const validItems = items.filter")+"renderRow",context);
   for (const row of [list.children[0],native({id:"fw",name,output_thread:output})]) {
@@ -131,4 +131,19 @@ test("Fleet keeps full native and T3 names, destinations and run summaries", () 
       { el, wrap, isFw, item:isFw ? {last_run_summary:summary} : {last_run_error:summary} });
     assert.equal(wrap.children[0].textContent,summary);
   }
+});
+
+test("T3 schedules are read-only and distinguish unavailable from empty", () => {
+  const list = el("div"), tag = el("span");
+  const render = vm.runInNewContext(slice("const T3S = {", "/* ═════════ 7b.")+"renderSched", {
+    el, CFG:{schedMax:10}, $:()=>({querySelector:sel=>sel.endsWith("list") ? list : tag})
+  });
+  render({available:true, mutations_supported:false, items:[{task_id:"one",schedule:{type:"once"}}]});
+  assert.match(list.children[0].title,/Read-only.*T3 Code owns/);
+  assert.equal(list.children[0].children[1].children.length,1);
+  assert.ok(!html.includes("/api/t3-schedules/"));
+  render({available:true, items:[]});
+  assert.equal(tag.textContent,"0/0 enabled");
+  render({available:false, status:"unavailable", items:[]});
+  assert.equal(tag.textContent,"unavailable");
 });

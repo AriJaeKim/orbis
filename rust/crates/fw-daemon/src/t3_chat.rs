@@ -53,21 +53,56 @@ fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Re
         })?
         .collect()
 }
-pub(crate) fn inventory(live: Option<&LiveServices>) -> Option<Value> {
-    let db = open(live?.bridge_userdata.as_deref()?).ok()?;
-    let projects=rows(&db,
- "SELECT json_object('id',project_id,'title',substr(title,1,?1),'root',workspace_root,'source','t3') FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title",
- [MAX_TITLE_CHARS],
- ).ok()?;
-    let leases=rows(&db,
+const MAX_PROJECTS: usize = 500;
+const MAX_OPEN_RUNS: usize = 500;
+
+#[derive(Debug, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InventoryError {
+    Offline,
+    Unconfigured,
+    Busy,
+    Corrupt,
+    Schema,
+    ReadFailed,
+}
+
+impl From<rusqlite::Error> for InventoryError {
+    fn from(error: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode::*;
+        match error.sqlite_error_code() {
+            Some(DatabaseBusy | DatabaseLocked) => Self::Busy,
+            Some(DatabaseCorrupt | NotADatabase) => Self::Corrupt,
+            Some(SchemaChanged) => Self::Schema,
+            Some(Unknown) if error.to_string().contains("no such table") || error.to_string().contains("no such column") => Self::Schema,
+            _ => Self::ReadFailed,
+        }
+    }
+}
+
+pub(crate) fn inventory(live: Option<&LiveServices>) -> Result<Value, InventoryError> {
+    let dir = live.and_then(|s| s.bridge_userdata.as_deref()).ok_or(InventoryError::Unconfigured)?;
+    // open starts a read transaction. Keep it for all three projections.
+    read_inventory(&open(dir)?)
+}
+
+fn read_inventory(db: &Connection) -> Result<Value, InventoryError> {
+    let mut projects=rows(db,
+ "SELECT json_object('id',project_id,'title',substr(title,1,?1),'root',workspace_root,'source','t3') FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title,project_id LIMIT ?2",
+ [MAX_TITLE_CHARS, MAX_PROJECTS as i64 + 1],
+ )?;
+    let mut leases=rows(db,
  "SELECT json_object('source','t3','thread_id',r.thread_id,'run_id',r.run_id,'status',r.status,'root',coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root))
- FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id LEFT JOIN projection_projects p ON p.project_id=t.project_id WHERE r.completed_at IS NULL",
- [],
- ).ok()?;
+ FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id LEFT JOIN projection_projects p ON p.project_id=t.project_id WHERE r.completed_at IS NULL ORDER BY r.run_id LIMIT ?1",
+ [MAX_OPEN_RUNS as i64 + 1],
+ )?;
     let count: i64 = db
-        .query_row(&format!("SELECT count(*){ACTIVE}"), [], |r| r.get(0))
-        .ok()?;
-    Some(json!({"projects":projects,"leases":leases,"thread_count":count}))
+        .query_row(&format!("SELECT count(*){ACTIVE}"), [], |r| r.get(0))?;
+    let status = json!({"available":true, "projects_truncated":projects.len()>MAX_PROJECTS,
+                        "leases_truncated":leases.len()>MAX_OPEN_RUNS});
+    projects.truncate(MAX_PROJECTS);
+    leases.truncate(MAX_OPEN_RUNS);
+    Ok(json!({"projects":projects,"leases":leases,"thread_count":count,"status":status}))
 }
 fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     let mut threads=rows(db,
@@ -316,6 +351,49 @@ mod tests {
         assert!(valid("import:task%3Aone.2"));
         assert!(!valid("a%2Fb"));
         assert!(!valid("a..b"));
+    }
+
+    #[test]
+    fn inventory_failures_are_typed() {
+        let fix = TempGitFixture::new("inventory-errors");
+        let path = fix.outside.join("statev2.sqlite");
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(fix.outside.clone());
+        let read = || inventory(Some(&live)).unwrap_err();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("CREATE TABLE unrelated(x)").unwrap();
+        assert_eq!(read(), InventoryError::Schema);
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert_eq!(read(), InventoryError::Busy);
+        drop(writer);
+        std::fs::write(path, [0xff; 1024]).unwrap();
+        assert_eq!(read(), InventoryError::Corrupt);
+    }
+
+    #[test]
+    fn bounded_inventory_keeps_one_revision() {
+        let fix = TempGitFixture::new("inventory-bounds");
+        let writer = Connection::open(fix.outside.join("statev2.sqlite")).unwrap();
+        writer.execute_batch("
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,payload_json,deleted_at,archived_at);
+            CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,status,completed_at);
+            WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<10000)
+            INSERT INTO projection_projects SELECT n,'demo','root',NULL,NULL FROM ids;
+            INSERT INTO orchestration_v2_projection_threads VALUES(1,1,'{}',NULL,NULL);
+            INSERT INTO orchestration_v2_projection_runs SELECT project_id,1,'running',NULL FROM projection_projects;
+        ").unwrap();
+        let reader = open(&fix.outside).unwrap();
+        reader.execute_batch("SELECT * FROM projection_projects LIMIT 1").unwrap();
+        writer.execute_batch("UPDATE projection_projects SET archived_at=1").unwrap();
+        let result = read_inventory(&reader).unwrap();
+        assert_eq!(result["projects"].as_array().unwrap().len(), MAX_PROJECTS);
+        assert_eq!(result["leases"].as_array().unwrap().len(), MAX_OPEN_RUNS);
+        assert_eq!(result["status"]["projects_truncated"], true);
+        assert_eq!(result["status"]["leases_truncated"], true);
+        assert_eq!(result["thread_count"], 1);
+        assert_eq!(read_inventory(&open(&fix.outside).unwrap()).unwrap()["thread_count"], 0);
     }
 
     #[test]
