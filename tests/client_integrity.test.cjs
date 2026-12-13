@@ -50,3 +50,32 @@ test("delegate failures stay distinct from a verified empty response", () => {
   assert.equal(failed.totalSubagents, null);
   assert.equal(read({ok: true}, {delegates: []}, {}).totalSubagents, 0);
 });
+
+test("RAM footer and KPI preserve only measured percentages", () => {
+  const render = new Function("hw", "$",
+    snippet("// Bottom bar reflects real Disk", "// 3. Backlog panel") +
+    snippet('$("kpiRamSub").textContent = (hw.ram', "\n    }"));
+  const nodes = {};
+  const ram = {used_gb: 4, total_gb: 8};
+  for (const value of [undefined, null, NaN, Infinity, "0", 0]) {
+    ram.used_pct = ram.commit_pct = value;
+    render({ram}, id => nodes[id] ??= {style: {}});
+    const pct = value === 0 ? "0%" : "—";
+    assert.equal(nodes.ragTokenSummary.textContent, "RAM 4/8 GB (" + pct + ")");
+    ram.used_pct = 0;
+    render({ram}, id => nodes[id]);
+    assert.equal(nodes.kpiRamSub.textContent, "0% · Commit " + pct);
+  }
+});
+
+test("pipeline and floating pill distinguish delegate failure from idle", () => {
+  const render = new Function("subSnap", "runningAgents",
+    "const totalAgents = runningAgents, wtCount = null, agentSummary = {};" +
+    snippet("const agentsUnavailable =", "// 4. CORE") +
+    snippet("const recentDone = (subSnap", "return {") +
+    "return [agentsVal, floatAgentsText];");
+  const failed = {error: "503"};
+  assert.deepEqual(render(failed, 0), ["?", "Agents unavailable"]);
+  assert.deepEqual(render({}, 0), ["0 active", "Agents idle"]);
+  assert.deepEqual(render(failed, 1), ["1 active", "Agents 1 running"]);
+});

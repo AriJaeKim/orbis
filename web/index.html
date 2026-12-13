@@ -28465,7 +28465,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         : "Unknown";
     }
     if ($("kpiRamSub")) {
-      $("kpiRamSub").textContent = (hw.ram && hw.ram.used_pct != null ? (hw.ram.used_pct + "% · Commit " + hw.ram.commit_pct + "%") : "—") +
+      $("kpiRamSub").textContent = (hw.ram && Number.isFinite(hw.ram.used_pct) ? (hw.ram.used_pct + "% · Commit " + (Number.isFinite(hw.ram.commit_pct) ? hw.ram.commit_pct + "%" : "—")) : "—") +
         (hw.cpu_pct != null ? (" · CPU " + hw.cpu_pct + "%") : "");
     }
     if ($("kpiRamLed")) {
@@ -42257,11 +42257,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     // Bottom bar reflects real Disk C: & RAM utilization
-    const ramPct = hw.ram && hw.ram.used_pct != null ? Number(hw.ram.used_pct) : 0;
+    const ramPct = Number.isFinite(hw.ram?.used_pct) ? hw.ram.used_pct : null;
     const diskPct = hw.disk_c && hw.disk_c.used_pct != null ? Number(hw.disk_c.used_pct) : 0;
-    if ($("ragBarSeg")) $("ragBarSeg").style.width = Math.max(2, Math.min(100, ramPct)) + "%";
+    if ($("ragBarSeg")) $("ragBarSeg").style.width = ramPct == null ? "0%" : Math.max(2, Math.min(100, ramPct)) + "%";
     if ($("ragTokenSummary")) {
-      $("ragTokenSummary").textContent = (hw.ram ? ("RAM " + hw.ram.used_gb + "/" + hw.ram.total_gb + " GB (" + ramPct + "%)") : "RAM Unknown") +
+      $("ragTokenSummary").textContent = (hw.ram ? ("RAM " + hw.ram.used_gb + "/" + hw.ram.total_gb + " GB (" + (ramPct == null ? "—" : ramPct + "%") + ")") : "RAM Unknown") +
         (hw.disk_c ? (" · Disk C: " + hw.disk_c.free_gb + " GB free (" + diskPct + "%)") : "");
     }
 
@@ -77639,6 +77639,7 @@ html, body {
     }
 
     // 3. Agents (unified live telemetry across /v1/delegates, /api/adhoc, __fwOrchSubagents, /api/live active_agents)
+    const agentsUnavailable = !!subSnap?.error && totalAgents === 0;
     let agentsTone = "idle";
     let agentsVal = "0 active";
     let agentsSub = wtCount != null ? (wtCount + " worktree" + (wtCount === 1 ? "" : "s")) : "Standby";
@@ -77649,6 +77650,10 @@ html, body {
     } else if (totalAgents > 0) {
       agentsTone = "done";
       agentsVal = totalAgents + " recent";
+    } else if (agentsUnavailable) {
+      agentsTone = "warn";
+      agentsVal = "?";
+      agentsSub = "Delegates unavailable";
     } else if (!subSnap && !ld) {
       agentsVal = "—";
     }
@@ -77735,7 +77740,7 @@ html, body {
         ? ("Agents " + runningAgents + " running")
         : (recentDone > 0
           ? ("Agents " + recentDone + " recent")
-          : "Agents idle"));
+          : (agentsUnavailable ? "Agents unavailable" : "Agents idle")));
 
     return {
       stages,
