@@ -69,7 +69,13 @@ fn slot_refill_runs_through_local_placement() {
     }
     std::fs::write(skill.join("config.json"), config).unwrap();
     let status = dir.join("slot_refill_status.json");
-    for bad in ["{", "{}", r#"{"retry_at":"bad"}"#] {
+    for bad in [
+        "{",
+        "{}",
+        r#"{"retry_at":0}"#,
+        r#"{"schema_version":1,"retry_at":0}"#,
+        r#"{"retry_at":"bad"}"#,
+    ] {
         std::fs::write(&status, bad).unwrap();
         tick(true);
         assert_eq!(

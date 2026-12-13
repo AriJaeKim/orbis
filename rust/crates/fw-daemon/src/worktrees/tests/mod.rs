@@ -278,7 +278,7 @@ fn create_edit_bounded_diff_and_clean_teardown_leaves_parent_repo_untouched() {
     let mut content = String::from("hello world\n");
     content.push_str(&format!("secret = \"{fake_secret}\"\n"));
     for i in 0..80 {
-        content.push_str(&format!("line {i:03}: café résumé naïve 日本語\n"));
+        content.push_str(&format!("line {i:03}: cafÃ© rÃ©sumÃ© naÃ¯ve æ—¥æœ¬èªž\n"));
     }
     fs::write(wt_path.join("README.md"), &content).unwrap();
 
@@ -303,7 +303,7 @@ fn create_edit_bounded_diff_and_clean_teardown_leaves_parent_repo_untouched() {
     assert_eq!(full.max_bytes, DEFAULT_DIFF_MAX_BYTES);
     assert!(!full.diff.contains(&fake_secret));
     assert!(full.diff.contains(secrets::REDACTED));
-    assert!(full.diff.contains("café résumé"));
+    assert!(full.diff.contains("cafÃ© rÃ©sumÃ©"));
 
     // 4. Clean teardown refuses dirty worktree without force (Conflict).
     let dirty_err = remove_worktree(&fix.repo, &fix.worktree_root, "wt_slice1").unwrap_err();
@@ -607,9 +607,18 @@ fn subdirectory_of_a_repository_is_rejected_at_startup() {
 #[test]
 fn slot_refill_requires_an_allowlisted_orbis_origin() {
     let fix = TempGitFixture::new("refill-origin");
+    let other = TempGitFixture::new("refill-other");
+    run_test_git(&other.repo, &["remote", "add", "origin", "https://github.com/AriJaeKim/orbis.git"]);
+    let multi = |default| WorktreeService::with_allowed_repos(
+        &fix.worktree_root, vec![other.repo.clone(), fix.repo.clone()], default
+    ).unwrap();
+    let preferred = multi(Some(fix.repo.clone()));
+    assert!(preferred.orbis_repo().is_none());
     let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
     run_test_git(&fix.repo, &["remote", "add", "origin", "https://github.com/other/orbis"]);
     assert!(service.orbis_repo().is_none());
     run_test_git(&fix.repo, &["remote", "set-url", "origin", "https://github.com/AriJaeKim/orbis.git"]);
+    assert!(multi(None).orbis_repo().is_none());
+    assert_eq!(preferred.orbis_repo(), service.orbis_repo());
     assert_eq!(service.orbis_repo(), Some(service.project_paths()[0].as_path()));
 }

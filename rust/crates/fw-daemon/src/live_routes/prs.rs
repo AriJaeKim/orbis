@@ -243,6 +243,14 @@ struct PrCacheState {
     snapshot: Option<PrSnapshots>,
 }
 
+impl PrCacheState {
+    fn replace_open(&mut self, open_prs: OpenPrsSnapshot) {
+        self.snapshot
+            .get_or_insert_with(PrSnapshots::unavailable)
+            .open_prs = open_prs;
+    }
+}
+
 /// Default bounded, non-blocking cached PR snapshot reader.
 ///
 /// Reads optional `<daemon_dir>/open_prs_cache.json` (and `merged_prs_cache.json`) fail-closed;
@@ -641,6 +649,10 @@ impl PrSnapshotBackend for LocalPrSnapshotBackend {
                         .fetch_open_prs_json()
                         .and_then(|b| parse_open_prs_json_bytes(&b, fetched_at))
                         .unwrap_or_else(OpenPrsSnapshot::unavailable);
+                    state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace_open(open_prs);
                     let merged_prs = runner
                         .fetch_merged_prs_json()
                         .and_then(|b| parse_merged_prs_json_bytes(&b))
@@ -648,11 +660,8 @@ impl PrSnapshotBackend for LocalPrSnapshotBackend {
                     let mut guard = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if open_prs.ok || guard.snapshot.is_none() {
-                        guard.snapshot = Some(PrSnapshots {
-                            open_prs,
-                            merged_prs,
-                        });
+                    if let Some(snapshot) = guard.snapshot.as_mut() {
+                        snapshot.merged_prs = merged_prs;
                     }
                     guard.cached_at = Some(Instant::now());
                     guard.in_flight = false;
@@ -679,6 +688,11 @@ fn prs_count_exceeds_display_limit_and_capped_results_fail_closed() {
         parse(serde_json::json!({"items":rows(64),"count":99})).count,
         Some(99)
     );
-    assert!(!parse(rows(crate::auto_policy::MAX_OPEN_PRS_PER_REPO as usize)).ok);
+    let mut cache = PrCacheState::default();
+    cache.replace_open(parse(rows(1)));
+    cache.replace_open(parse(rows(
+        crate::auto_policy::MAX_OPEN_PRS_PER_REPO as usize,
+    )));
+    assert!(!cache.snapshot.unwrap().open_prs.ok);
     assert!(!parse(serde_json::json!({"items":[],"truncated":true})).ok);
 }

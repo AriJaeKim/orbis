@@ -31,7 +31,7 @@ const PROVIDER: &str = "auto";
 
 pub(crate) fn projection(dir: Option<&Path>) -> Value {
     let mut result = json!({
-        "enabled":false, "auto_dispatch":false, "last_tick_at":null,
+        "schema_version":1,"enabled":false, "auto_dispatch":false, "last_tick_at":null,
         "active_lanes":null, "available_slots":null, "last_decision":"held",
         "blocked_reason":"observation_unavailable", "task_id":null,
         "last_dispatch_at":null, "retry_at":null, "open_prs":null, "disk_free_gb":null
@@ -51,6 +51,34 @@ pub(crate) fn projection(dir: Option<&Path>) -> Value {
         let Ok(Value::Object(fields)) = serde_json::from_slice(&bytes) else {
             return corrupt();
         };
+        if fields.get("schema_version") != Some(&json!(1))
+            || result
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|key| !fields.contains_key(key))
+            || !fields["enabled"].is_boolean()
+            || !fields["auto_dispatch"].is_boolean()
+            || !fields["last_tick_at"].is_string()
+            || !matches!(
+                fields["last_decision"].as_str(),
+                Some("held" | "pending" | "dispatched")
+            )
+            || ["task_id", "blocked_reason"]
+                .iter()
+                .any(|k| !fields[*k].is_null() && !fields[*k].is_string())
+            || [
+                "active_lanes",
+                "available_slots",
+                "last_dispatch_at",
+                "open_prs",
+            ]
+            .iter()
+            .any(|k| !fields[*k].is_null() && !fields[*k].is_u64())
+            || !(fields["disk_free_gb"].is_null() || fields["disk_free_gb"].is_number())
+        {
+            return corrupt();
+        }
         match fields.get("retry_at") {
             Some(Value::Null)
                 if fields.get("last_decision").and_then(Value::as_str) == Some("held")
@@ -254,7 +282,7 @@ impl LoopbackServer {
             return;
         }
         let mut status = json!({
-            "enabled":enabled, "auto_dispatch":auto, "last_tick_at":now.to_rfc3339(),
+            "schema_version":1,"open_prs":null,"disk_free_gb":null,"enabled":enabled, "auto_dispatch":auto, "last_tick_at":now.to_rfc3339(),
             "active_lanes":null, "available_slots":null, "last_decision":"held",
             "blocked_reason":null, "retry_at":previous["retry_at"],
             "last_dispatch_at":previous["last_dispatch_at"], "task_id":previous["task_id"]
@@ -362,46 +390,53 @@ impl LoopbackServer {
             let repo = resolve_repo()
                 .and_then(Path::to_str)
                 .ok_or("repo_unresolved")?;
-            slot_refill_dispatcher(dir, &mut status, now.timestamp(), item, Ok(()), || {
-                if svc.active_delegate_count() != Some(active)
-                    || self
-                        .auto_policy
-                        .as_ref()
-                        .and_then(|store| store.load().ok())
-                        != policy
-                    || publisher::load_config(skill) != config
-                {
-                    return false;
-                }
-                let body = json!({"id":item.task_id,"parent_thread_id":parent,"provider":"auto","prompt":prompt,"isolation":"worktree","repo_path":repo});
-                let result = place_delegate(
-                    body.to_string().as_bytes(),
-                    svc,
-                    snap,
-                    self.toggles.as_ref(),
-                    self.auto_policy.as_ref(),
-                    BalanceContext {
-                        refill: true,
-                        ..Default::default()
-                    },
-                    now,
-                );
-                matches!(result,Ok(DelegatePlacement::Local(r)) if (200..300).contains(&r.status))
-            })?;
-            let running = svc.active_delegate_count();
-            status["active_lanes"] = json!(running);
-            if let Some(count) = running {
-                let mut updated = snapshot(count, ram);
-                updated
-                    .provider_gates
-                    .insert(PROVIDER.into(), ProviderGateDecision::Hold);
-                if publish(dir, &updated, &items[1..], now.timestamp()).is_err() {
-                    let _ = publisher::clear(dir);
-                }
+            let dispatch = slot_refill_dispatcher(
+                dir,
+                &mut status,
+                now.timestamp(),
+                item,
+                Ok(()),
+                || {
+                    if svc.active_delegate_count() != Some(active)
+                        || self
+                            .auto_policy
+                            .as_ref()
+                            .and_then(|store| store.load().ok())
+                            != policy
+                        || publisher::load_config(skill) != config
+                    {
+                        return false;
+                    }
+                    let body = json!({"id":item.task_id,"parent_thread_id":parent,"provider":"auto","prompt":prompt,"isolation":"worktree","repo_path":repo});
+                    let result = place_delegate(
+                        body.to_string().as_bytes(),
+                        svc,
+                        snap,
+                        self.toggles.as_ref(),
+                        self.auto_policy.as_ref(),
+                        BalanceContext {
+                            refill: true,
+                            ..Default::default()
+                        },
+                        now,
+                    );
+                    matches!(result,Ok(DelegatePlacement::Local(r)) if (200..300).contains(&r.status))
+                },
+            );
+            let remaining = if dispatch.is_ok() {
+                &items[1..]
             } else {
-                let _ = publisher::clear(dir);
-            }
-            Ok(())
+                &items[..]
+            };
+            refresh_after_attempt(
+                dir,
+                &mut status,
+                svc.active_delegate_count(),
+                ram,
+                remaining,
+                now.timestamp(),
+            );
+            dispatch
         })();
         if let Err(reason) = result {
             status["last_decision"] = json!("held");
@@ -411,6 +446,29 @@ impl LoopbackServer {
         if let Some(live) = &self.live_services {
             live.invalidate_live_cache()
         }
+    }
+}
+
+fn refresh_after_attempt(
+    dir: &Path,
+    status: &mut Value,
+    running: Option<usize>,
+    ram: Option<f64>,
+    items: &[RefillCandidate],
+    now: i64,
+) {
+    status["available_slots"] = json!(0);
+    status["active_lanes"] = json!(running);
+    if let Some(count) = running {
+        let mut updated = snapshot(count, ram);
+        updated
+            .provider_gates
+            .insert(PROVIDER.into(), ProviderGateDecision::Hold);
+        if publish(dir, &updated, items, now).is_err() {
+            let _ = publisher::clear(dir);
+        }
+    } else {
+        let _ = publisher::clear(dir);
     }
 }
 
@@ -519,9 +577,29 @@ mod tests {
         }
     }
     #[test]
+    fn rejected_start_refreshes_hook() {
+        let dir = temp_root("refill-rejected");
+        let mut status = json!({"available_slots":1,"auto_dispatch":true});
+        let item = candidate("test");
+        assert!(slot_refill_dispatcher(&dir, &mut status, 1, &item, Ok(()), || false).is_err());
+        refresh_after_attempt(&dir, &mut status, Some(1), Some(20.), &[item], 1);
+        assert_eq!(status["available_slots"], 0);
+        assert_eq!(status["active_lanes"], 1);
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(publisher::OUTPUT_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(doc["snapshot"]["provider_gates"][PROVIDER], "hold");
+        assert_eq!(doc["snapshot"]["active_conflict_keys"][0], KEY);
+        assert_eq!(doc["candidates"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn healthy_dispatch_once_and_receipt() {
         let dir = temp_root("refill-dispatch");
-        let mut status = json!({"auto_dispatch":true});
+        let mut status = projection(None);
+        status["last_tick_at"] = json!("2026-12-13T00:00:00Z");
+        status["blocked_reason"] = Value::Null;
+        status["auto_dispatch"] = json!(true);
         let mut count = 0;
         let item = candidate("run tests");
         for _ in 0..2 {

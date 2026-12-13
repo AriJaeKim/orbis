@@ -53,27 +53,39 @@ pub struct WorktreeService {
 
 impl WorktreeService {
     pub(crate) fn orbis_repo(&self) -> Option<&Path> {
-        self.allowed_repos.iter().find_map(|repo| {
-            let mut cmd = super::git::git_command(repo);
-            cmd.args(["remote", "get-url", "--all", "origin"]);
-            let out =
-                run_git_bounded_with_timeout(cmd, 4096, MAX_STDERR_BYTES, self.git_timeout).ok()?;
-            if !out.status.success() || out.stdout_truncated {
-                return None;
-            }
-            let url = std::str::from_utf8(&out.stdout)
-                .ok()?
-                .trim()
-                .to_ascii_lowercase();
-            let url = url.trim_end_matches('/');
-            matches!(
-                url.strip_suffix(".git").unwrap_or(url),
-                "https://github.com/arijaekim/orbis"
-                    | "git@github.com:arijaekim/orbis"
-                    | "ssh://git@github.com/arijaekim/orbis"
+        let mut matches = self
+            .default_repo
+            .as_slice()
+            .iter()
+            .chain(
+                self.allowed_repos
+                    .iter()
+                    .filter(|_| self.default_repo.is_none()),
             )
-            .then_some(repo.as_path())
-        })
+            .filter_map(|repo| {
+                let mut cmd = super::git::git_command(repo);
+                cmd.args(["remote", "get-url", "--all", "origin"]);
+                let out =
+                    run_git_bounded_with_timeout(cmd, 4096, MAX_STDERR_BYTES, self.git_timeout)
+                        .ok()?;
+                if !out.status.success() || out.stdout_truncated {
+                    return None;
+                }
+                let url = std::str::from_utf8(&out.stdout)
+                    .ok()?
+                    .trim()
+                    .to_ascii_lowercase();
+                let url = url.trim_end_matches('/');
+                matches!(
+                    url.strip_suffix(".git").unwrap_or(url),
+                    "https://github.com/arijaekim/orbis"
+                        | "git@github.com:arijaekim/orbis"
+                        | "ssh://git@github.com/arijaekim/orbis"
+                )
+                .then_some(repo.as_path())
+            });
+        let repo = matches.next()?;
+        matches.next().is_none().then_some(repo)
     }
 
     pub(crate) fn project_paths(&self) -> &[PathBuf] {
