@@ -10,7 +10,7 @@ from .py_scope import FUNCTIONS, PROCESS, SCOPES, body_of, mutations, parameters
 
 SHELL = {"subprocess.getoutput", "subprocess.getstatusoutput", "os.system", "os.popen"}
 LAUNCHERS = {"os", "subprocess", "pty", "asyncio", "asyncio.subprocess"}
-IMPORT_LOADERS = {"importlib.import_module", "__import__", "builtins.__import__"}
+SENSITIVE_MODULES = LAUNCHERS | {"runpy", "importlib", "importlib.util", "builtins"}
 UNSUPPORTED = ("os.exec", "os.spawn", "os.posix_spawn", "os.startfile",
                "asyncio.create_subprocess_", "asyncio.subprocess.create_subprocess_")
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
@@ -121,8 +121,8 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                if node.module == "subprocess" and alias.name == "*":
-                    g.dynamic("subprocess wildcard import")
+                if node.module in SENSITIVE_MODULES and alias.name == "*":
+                    g.dynamic(f"{node.module} wildcard import")
                 aliases[alias.asname or alias.name].add((node.module or "") + "." + alias.name)
         elif isinstance(node, ast.Attribute):
             receivers.add(node.value)
@@ -148,9 +148,9 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             for target in resolve(node):
-                if target in LAUNCHERS and node not in receivers:
+                if target in SENSITIVE_MODULES and node not in receivers:
                     references.append((node, target))
-                elif target in IMPORT_LOADERS and node not in called:
+                elif target.rpartition(".")[-1] in LOAD and node not in called:
                     g.dynamic(f"{target} reference")
                 elif target.startswith(UNSUPPORTED) or target == "pty.spawn":
                     g.dynamic(target)
@@ -342,7 +342,7 @@ def scan(g, name, source, cwd="."):
                         g.dynamic("relative import")
                         return
                     arg = package + arg
-                if method in {"__import__", "import_module"} and arg in LAUNCHERS:
+                if method in {"__import__", "import_module"} and arg in SENSITIVE_MODULES:
                     g.dynamic(f"{arg} import")
                 module(g, arg, roots, run=method == "run_module", inherited=inherited)
             else:

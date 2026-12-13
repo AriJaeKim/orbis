@@ -474,6 +474,25 @@ class Web(unittest.TestCase):
         files = {"app.js": source, "tests/main.js": "", "tests/helper.js": ""}
         self.assertIn("tests/helper.js", graph(files).seen)
 
+    def test_fork_dispatches_the_effective_interpreter_and_flags(self):
+        for options, target in (
+            ("""execArgv:["-e","require('./tests/a')"]""", "tests/a.js"),
+            ("""execPath:process.execPath, execArgv:["--print=require('./tests/a')"]""", "tests/a.js"),
+            ('execArgv:["--loader","./tests/a.mjs"]', "tests/a.mjs"),
+            ('execPath:"python", execArgv:["-c","import tests.a"]', "tests/a.py"),
+            ('execPath:"python3", execArgv:["-mtests.a"]', "tests/a/__main__.py"),
+        ):
+            for child_args in ("", '["payload"], '):
+                source = 'require("child_process").fork("main.js", ' + child_args + "{" + options + "})"
+                with self.subTest(source=source):
+                    self.assertIn(target, graph({"app.js": source, "main.js": "", target: ""}).seen)
+
+    def test_fork_rejects_unknown_exec_path(self):
+        for expr in ("binary", "process.execPath || other", '"node" + suffix'):
+            source = 'require("child_process").fork("main.js", [], {execPath:' + expr + '})'
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, "dynamic child_process execPath"):
+                graph({"app.js": source, "main.js": ""})
+
     def test_child_process_dynamic_preload_options(self):
         for options in ("execArgv: flags", "execArgv: [...flags]", 'execArgv: ["-r", mod]',
                         'execArgv: [] || flags', 'env: {NODE_OPTIONS: "--require ./a"}',
@@ -496,7 +515,8 @@ class Web(unittest.TestCase):
         self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
 
     def test_node_preloads(self):
-        for option in ("-r ", "--require ", "--import ", "--require=", "--import="):
+        for option in ("-r ", "--require ", "--import ", "--require=", "--import=",
+                       "--loader ", "--loader=", "--experimental-loader ", "--experimental-loader="):
             for ext in (".js", ".cjs", ".mjs", ".ts"):
                 files = {"build.sh": f"node {option}./tests/helper main.js", "main.js": "",
                          "tests/helper" + ext: ""}
@@ -560,6 +580,50 @@ class Web(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
+    def test_attached_interpreter_arguments(self):
+        for program, arg, target in (
+            ("node", "--eval=require('./tests/a')", "tests/a.js"),
+            ("node", "--print=require('./tests/a')", "tests/a.js"),
+            ("node", "-prequire('./tests/a')", "tests/a.js"),
+            ("python3", "-cimport tests.a", "tests/a.py"),
+            ("python", "-mtests.a", "tests/a/__main__.py"),
+        ):
+            for source in ({"build.sh": f'{program} "{arg}"'},
+                           {"app.py": f"subprocess.run({[program, arg]!r})"}):
+                with self.subTest(source=source):
+                    self.assertIn(target, graph({**source, target: ""}).seen)
+        for flag in ("-p ", "-p", "--print ", "--print=", "--eval="):
+            with self.subTest(flag=flag):
+                script = f"""node {flag}'require("./tests/a")'"""
+                self.assertIn("tests/a.js", graph({"build.sh": script, "tests/a.js": ""}).seen)
+
+    def test_environment_preloads_and_split_strings_require_mapping(self):
+        for key in ("NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP"):
+            assignment = f"{key}=value"
+            for source in ({"build.sh": f"{assignment} python -c pass"},
+                           {"build.sh": f"env -i {assignment} node -e 0"},
+                           {"app.py": f'subprocess.run(["env", "{assignment}", "node", "-e", "0"])'}):
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, "environment preload"):
+                    graph(source)
+        for flag in ("-S ", "-S", "--split-string ", "--split-string="):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "split-string"):
+                graph({"build.sh": f"env {flag}'python -c pass'"})
+        with self.assertRaisesRegex(ValueError, "split-string"):
+            graph({"app.py": 'subprocess.run(["env", "-S", "python -c pass"])'})
+
+    def test_wrapper_stops_at_script_before_interpreter_argument(self):
+        script = "timeout -k 1 5 ./tests/start.sh python -c pass"
+        files = {"build.sh": script, "tests/start.sh": "python tests/a.py", "tests/a.py": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
+    def test_command_lookup_does_not_execute_queries(self):
+        for flag in ("-v", "-V"):
+            with self.subTest(flag=flag):
+                graph({"build.sh": f"if command {flag} python3; then echo ok; fi"})
+                script = f"command {flag} python -c 'import tests.a'"
+                self.assertNotIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
+                graph({"app.py": f'subprocess.run(["command", "{flag}", "node"])'})
+
     def test_interpreter_specific_inline_flags(self):
         for shell in ("sh", "bash", "zsh", "dash"):
             with self.subTest(shell=shell):
@@ -579,7 +643,7 @@ class Commands(unittest.TestCase):
                 self.assertIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
 
     def test_wrapped_interpreters(self):
-        for wrapper in ("time -p", "exec --", "command -p", "command -v", "command -V",
+        for wrapper in ("time -p", "exec --", "command -p",
                         "builtin", "nohup", "env -i -u OLD FOO=bar", "timeout 1m", "sudo -u user",
                         "time -p sudo -u user env -i VAR=x timeout 1m", "sudo -n -u user", "time -f %s"):
             script = f"""{wrapper} python3 -c 'import tests.helper'"""

@@ -216,7 +216,7 @@ def callback(expr, declared):
     return expr[arrow:arrow+2] == ["=", ">"]
 
 
-def process_options(g, name, opts, cwd, *, inherits_env):
+def process_options(g, name, opts, cwd, *, inherits_env, fork):
     if "env" in opts:
         env = opts["env"]
         if env[:1] != ["{"] or group(env, 0)[1] != len(env) - 1:
@@ -228,21 +228,25 @@ def process_options(g, name, opts, cwd, *, inherits_env):
                 if field[1:2] != [":"] or (literal(field[:1]) or field[0]).upper() == "NODE_OPTIONS":
                     g.dynamic("child_process NODE_OPTIONS")
     if "execArgv" not in opts:
-        return
+        return []
     expr = opts["execArgv"]
     if expr[:1] != ["["] or group(expr, 0)[1] != len(expr) - 1:
         g.dynamic("child_process execArgv")
-        return
+        return []
     argv = list(map(literal, collection(expr)))
     if None in argv:
         g.dynamic("child_process execArgv")
-        return
+        return []
+    if fork:
+        return argv
+    # Preserve conservative preload checks on other child_process methods.
     index = 0
     while index < len(argv):
         if argv[index].partition("=")[0] in NODE_PRELOAD:
             index = node_preload(g, name, argv, index, cwd)
         else:
             index += 1
+    return []
 
 
 def processes(g, name, ts):
@@ -292,15 +296,18 @@ def processes(g, name, ts):
                 or len(args) == 2 and args[1][0] not in {"[", "{"}):
             g.dynamic("child_process options")
             continue
+        opts = {}
+        exec_argv = []
         for arg in args[1:]:
             if arg[0] == "{":
                 if group(arg, 0)[1] != len(arg) - 1:
                     g.dynamic("child_process options")
                     continue
-                opts = properties(arg, explicit=True)
-                if opts is None:
+                fields = properties(arg, explicit=True)
+                if fields is None:
                     g.dynamic("child_process options")
                     continue
+                opts = fields
                 if method in SHELL_METHODS and opts.get("shell", ["false"]) != ["false"]:
                     shell = True
                 if "cwd" in opts:
@@ -314,7 +321,7 @@ def processes(g, name, ts):
                 program = program_name(literal(args[0]))
                 inherits_env = (method in SHELL_METHODS and not shell and program
                                 and program != "node" and program not in WRAPPER_FLAGS)
-                process_options(g, name, opts, cwd, inherits_env=inherits_env)
+                exec_argv = process_options(g, name, opts, cwd, inherits_env=inherits_env, fork=method == "fork")
         if shell:
             source = literal(args[0])
             # Node concatenates the argument vector into the shell command.
@@ -333,7 +340,12 @@ def processes(g, name, ts):
             program = executables.get(args[0][0])
         argv = [program]
         if method == "fork":
-            argv.insert(0, "node")
+            path_expr = opts.get("execPath", EXEC_PATH)
+            exec_path = "node" if path_expr == EXEC_PATH else literal(path_expr)
+            if not exec_path:
+                g.dynamic("child_process execPath")
+                continue
+            argv = [exec_path, *exec_argv, program]
         if len(args) > 1 and args[1][0] == "[":
             argv.extend(map(literal, collection(args[1])))
         elif len(args) > 1 and args[1][0] != "{":

@@ -6,10 +6,11 @@ from .globs import path
 
 INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?|py|node|bash|sh|zsh|dash|pwsh|powershell")
 VALUE_OPTIONS = {"-X", "-W", "-ExecutionPolicy", "-WindowStyle"}
-NODE_PRELOAD = {"-r", "--require", "--import"}
+NODE_PRELOAD = {"-r", "--require", "--import", "--loader", "--experimental-loader"}
+ENV_PRELOAD = {"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP"}
 POWERSHELL = {"pwsh", "powershell"}
 ENCODED = {"-e", "-encodedcommand", "-ec"}
-NODE_INLINE = {"-e", "--eval"}
+NODE_INLINE = {"-e", "--eval", "-p", "--print"}
 INLINE_FLAGS = {"-c", "-Command", "-", *NODE_INLINE, *ENCODED}
 WRAPPER_FLAGS = {
     "time": {"-p"}, "exec": set(), "command": {"-p", "-v", "-V"}, "builtin": set(),
@@ -17,7 +18,7 @@ WRAPPER_FLAGS = {
     "timeout": {"--foreground", "--preserve-status", "--verbose"}, "xargs": {"-0", "-r"},
 }
 WRAPPER_VALUES = {
-    "time": {"-f", "-o"}, "env": {"-u", "--unset"}, "sudo": {"-u"},
+    "time": {"-f", "-o", "--format", "--output"}, "env": {"-u", "--unset"}, "sudo": {"-u"},
     "timeout": {"-k", "-s", "--kill-after", "--signal"},
     "xargs": {"-n", "-P", "-I", "-L", "-s", "-d", "--max-args", "--max-procs"},
 }
@@ -29,14 +30,19 @@ def program_name(token):
     return basename(token.replace("\\", "/")).lower().removesuffix(".exe") if isinstance(token, str) else ""
 
 
-def unwrap(args):
-    """Consume stacked command prefixes before interpreting flags and scripts."""
+def unwrap(g, args):
+    """Stop at the executable. Lookups and opaque split strings have no argv to scan."""
     index = 0
-    wrapped = lookup = False
+    wrapped = False
     while index < len(args) and isinstance(args[index], str):
         token = args[index]
         word = program_name(token)
-        if re.match(r"^[a-zA-Z_]\w*=", token) or token in COMMAND_PREFIXES and token not in WRAPPER_FLAGS:
+        if re.match(r"^[a-zA-Z_]\w*=", token):
+            if token.partition("=")[0] in ENV_PRELOAD:
+                g.dynamic("environment preload")
+            index += 1
+            continue
+        if token in COMMAND_PREFIXES and token not in WRAPPER_FLAGS:
             index += 1
             continue
         if word not in WRAPPER_FLAGS:
@@ -46,9 +52,18 @@ def unwrap(args):
         values = WRAPPER_VALUES.get(word, ())
         while index < len(args) and isinstance(args[index], str):
             option, attached, _ = args[index].partition("=")
+            if word == "command" and option in {"-v", "-V"}:
+                return None, wrapped
+            if word == "env" and (option.startswith("-S") or option == "--split-string"):
+                g.dynamic("env split-string")
+                return None, wrapped
             if option not in WRAPPER_FLAGS[word] and option not in values:
+                if any(option.startswith(flag) for flag in values if not flag.startswith("--")):
+                    index += 1
+                    continue
+                if option.startswith("-") and option != "--":
+                    g.dynamic(f"{word} option")
                 break
-            lookup |= option in {"-v", "-V"}
             index += 1
             if option in values and not attached:
                 index += 1
@@ -56,15 +71,7 @@ def unwrap(args):
             index += 1
         if word == "timeout":
             index += 1  # duration
-    if wrapped and index < len(args) and isinstance(args[index], str):
-        # Unrecognized wrapper options may precede an interpreter with its own options.
-        for i in range(index, len(args)):
-            if program_name(args[i]) in {"npm", "pnpm", "yarn"}:
-                break
-            if INTERPRETER.fullmatch(program_name(args[i])):
-                index = i
-                break
-    return args[index:], wrapped and not lookup
+    return args[index:], wrapped
 
 
 def node_preload(g, name, argv, index, cwd, *, strict=True):
@@ -92,7 +99,9 @@ def node_preload(g, name, argv, index, cwd, *, strict=True):
 def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
     from . import reachability_js as js, reachability_py as py
 
-    argv, _ = unwrap(argv)
+    argv, _ = unwrap(g, argv)
+    if argv is None:
+        return
     if not argv:
         if strict:
             g.dynamic("command")
@@ -113,11 +122,11 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
                 candidate = path(root, value)
                 if candidate in g.blobs:
                     g.promote(candidate)
-        if arg == "-m" and (not program or program.startswith("py") or not interpreter):
+        if arg == "-m" and not interpreter:
             module = argv[index + 1] if index + 1 < len(argv) else None
-            if module:
+            if isinstance(module, str) and module:
                 py.module(g, module, roots, run=True)
-            elif strict and (not program or program.startswith("py")):
+            elif strict and not program:
                 g.dynamic("module")
     if program in {"npm", "pnpm", "yarn"} and len(argv) > 1:
         from .reachability_shell import package_command
@@ -127,8 +136,6 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
     index = 1
     while index < len(argv):
         arg = argv[index]
-        if arg == "-m" and program.startswith("py"):
-            return
         if not isinstance(arg, str):
             if strict:
                 g.dynamic("script")
@@ -136,9 +143,24 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
         if program in POWERSHELL and arg.lower() in ENCODED:
             g.dynamic("powershell encoded command")
             return
+        operand = argv[index + 1] if index + 1 < len(argv) else None
+        if program.startswith("py") and arg.startswith("-m"):
+            module = arg.removeprefix("-m") or operand
+            if isinstance(module, str) and module:
+                py.module(g, module, roots, run=True)
+            elif strict:
+                g.dynamic("module")
+            return
+        if program == "node" and arg.startswith(("--eval=", "--print=")):
+            arg, _, operand = arg.partition("=")
+        elif program == "node" or program.startswith("py"):
+            for flag in ("-p", "-e") if program == "node" else ("-c",):
+                if arg.startswith(flag) and arg != flag:
+                    arg, operand = flag, arg.removeprefix(flag)
+                    break
         inline = arg in NODE_INLINE if program == "node" else arg == "-c"
         if arg == "-" or inline or (program in POWERSHELL and arg.lower() in {"-c", "-command"}):
-            body = stdin if arg == "-" else next(iter(argv[index + 1:]), None)
+            body = stdin if arg == "-" else operand
             if not isinstance(body, str):
                 if strict:
                     g.dynamic("stdin or inline code")

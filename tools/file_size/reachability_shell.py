@@ -19,7 +19,7 @@ HEREDOC = re.compile(
     r"[ \t]*\n(?P<body>.*?)^[ \t]*(?P=tag)[ \t]*$", re.M | re.S,
 )
 INLINE = re.compile(
-    r"""(?<!\S)(?P<flag>-(?:c|e|-eval|Command))\s*(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
+    r"""(?<!\S)(?P<flag>-(?:c|e|p|-eval|-print|Command))(?:=|\s*)(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
 
@@ -264,7 +264,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
             if re.search(r"\b(?:python3?|node|npm|pwsh|bash)\b", piece):
                 g.dynamic("shell quoting")
             continue
-        args, wrapped = unwrap(args)
+        args, wrapped = unwrap(g, args)
         if not args:
             continue
         prog = args[0].lower()

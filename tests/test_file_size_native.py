@@ -260,12 +260,34 @@ subprocess.run(["python", script])
             with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, "dynamic"):
                 graph({"app.py": f"subprocess.run({expr})"})
 
+    def test_launcher_and_loader_wildcards_require_mapping(self):
+        for module in ("subprocess", "os", "asyncio", "asyncio.subprocess", "pty", "runpy", "importlib",
+                       "importlib.util", "builtins"):
+            with self.subTest(module=module), self.assertRaisesRegex(ValueError, "wildcard import"):
+                graph({"app.py": f"from {module} import *"})
+        graph({"app.py": "from math import *"})
+
+    def test_loader_aliases_require_direct_calls(self):
+        for module, method in (("runpy", "run_path"), ("runpy", "run_module"),
+                               ("importlib.util", "spec_from_file_location"), ("importlib", "import_module"),
+                               ("builtins", "__import__")):
+            source = f"from {module} import {method} as load\nhelper(load)"
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "reference"):
+                graph({"app.py": source})
+        source = ('import importlib.util, builtins, runpy\n'
+                  'print(builtins.str, runpy.__name__)\n'
+                  'importlib.util.spec_from_file_location("a", "tests/a.py")')
+        self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+
     def test_module_and_import_loader_values_require_mapping(self):
-        for module in ("os", "pty", "asyncio", "asyncio.subprocess"):
+        for module in ("os", "pty", "asyncio", "asyncio.subprocess", "runpy", "importlib",
+                       "importlib.util", "builtins"):
             for use in ("run(mod)", "getattr(mod, method)", "run(module=mod)"):
                 with self.subTest(module=module, use=use), self.assertRaisesRegex(ValueError, "reference"):
                     graph({"app.py": f"import {module} as mod\n{use}"})
-        for ref in ("importlib.import_module", "__import__", "builtins.__import__", "loader"):
+        for ref in ("importlib.import_module", "__import__", "builtins.__import__", "loader",
+                    "runpy.run_path", "runpy.run_module", "importlib.util.spec_from_file_location",
+                    "loader_obj.load_module"):
             for use in (f'load = {ref}; load("subprocess")', f"run({ref})"):
                 with self.subTest(use=use), self.assertRaisesRegex(ValueError, "reference"):
                     graph({"app.py": "from importlib import import_module as loader\n" + use})
