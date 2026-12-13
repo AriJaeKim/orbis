@@ -12,6 +12,37 @@ class InterpreterCommands(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "interpreter stdin"):
             graph({"build.sh": "python -v"})
 
+    def test_redirected_information_queries(self):
+        for query in ("python3 -V", "node --version", *(f"{shell} {flag}"
+                      for shell in ("bash", "sh", "pwsh", "powershell")
+                      for flag in ("--version", "-v", "-V", "--help"))):
+            for redirect in ("", "2>&1", ">/dev/null", "2>/dev/null", ">nul", "1>&2", ">&2", "> out 2>&1"):
+                with self.subTest(query=query, redirect=redirect):
+                    graph({"build.sh": f"{query} {redirect}"})
+        with self.assertRaisesRegex(ValueError, "missing script"):
+            graph({"build.sh": "bash -v missing.sh 2>&1"})
+
+    def test_guarded_shell_bindings(self):
+        for block in ("false && SCRIPT=x.py", "true || SCRIPT=x.py", "if ok; then SCRIPT=x.py; fi",
+                      "if ok; then :; elif test x; then SCRIPT=x.py; else :; fi",
+                      "for x in a; do SCRIPT=x.py; done", "while ok; do SCRIPT=x.py; done",
+                      "until ok; do SCRIPT=x.py; done", "case $x in a) SCRIPT=x.py;; esac",
+                      "case $x in\na) SCRIPT=x.py;;\nesac", "unset SCRIPT",
+                      *(f"{cmd} SCRIPT=x.py" for cmd in ("export", "declare", "local", "readonly", "typeset"))):
+            with self.subTest(block=block), self.assertRaisesRegex(ValueError, "dynamic script"):
+                graph({"build.sh": f'SCRIPT=tests/helper.py; {block}; python3 "$SCRIPT"',
+                       "tests/helper.py": "", "x.py": ""})
+        for block in ('if ($flag) { $script = "x.py" }', 'false && $script = "x.py"', 'true || $script = "x.py"'):
+            with self.subTest(block=block), self.assertRaisesRegex(ValueError, "dynamic script"):
+                graph({"build.ps1": f'$script = "tests/helper.py"; {block}; python $script',
+                       "tests/helper.py": "", "x.py": ""})
+
+    def test_powershell_literal_arguments(self):
+        for cmd, script in (("python", "tests/run.py"), ("pwsh -File", "tests/run.ps1")):
+            with self.subTest(cmd=cmd):
+                source = f'$script = "{script}"; {cmd} $Script'
+                self.assertIn(script, graph({"build.ps1": source, script: ""}).seen)
+
     def test_powershell_option_case(self):
         for args in ("-executionpolicy bypass -file tests/run.ps1",
                      '-EP bypass -windowstyle Hidden -Command "pwsh -File tests/run.ps1"'):
@@ -34,6 +65,47 @@ class InterpreterCommands(unittest.TestCase):
     def test_aliased_rust_command(self):
         source = 'use std::process::Command as Cmd; Cmd::new("python").arg("tests/helper.py");'
         self.assertIn("tests/helper.py", graph({"build.rs": source, "tests/helper.py": ""}).seen)
+
+    def test_grouped_rust_command(self):
+        for group in ("Command as Cmd, Stdio", "Stdio, Command as Cmd,"):
+            source = f'use std::process::{{{group}}}; Cmd::new("python").arg("tests/helper.py");'
+            self.assertIn("tests/helper.py", graph({"build.rs": source, "tests/helper.py": ""}).seen)
+
+    def test_python_scoped_reads(self):
+        for source in ('with open("tests/helper.py") as f: exec(f.read())',
+                       'f = open("tests/helper.py")\nexec(f.read())',
+                       'def run():\n    with open("tests/helper.py") as f: exec(f.read())',
+                       'exec(Path("tests", "helper.py").read_text())',
+                       'exec((Path(__file__).parent / "tests/helper.py").read_text())'):
+            with self.subTest(source=source):
+                self.assertIn("tests/helper.py", graph({"app.py": source, "tests/helper.py": ""}).seen)
+
+    def test_subprocess_annotations(self):
+        graph({"app.py": """import subprocess as sp
+def start(p: sp.Popen) -> Optional[sp.Popen]: pass
+async def run() -> list[sp.Popen[bytes]]: pass
+children: list[sp.Popen[bytes]] = []
+other: sp.CustomType
+"""})
+        with self.assertRaisesRegex(ValueError, "subprocess reference"):
+            graph({"app.py": "p: subprocess.Popen = subprocess.Popen"})
+
+    def test_environment_copies_and_or(self):
+        graph({"app.py": """import os, subprocess
+os.environ.pop("PYTHONPATH", None)
+os.environ.clear()
+def f(custom=None):
+    env = custom or os.environ.copy()
+    subprocess.run(["echo"], env=env)
+    subprocess.run(["echo"], env=dict(env))
+    subprocess.run(["echo"], env=dict(env, BAR="2"))
+    subprocess.run(["echo"], env=custom or os.environ.copy())
+"""})
+        with self.assertRaisesRegex(ValueError, "GITHUB_ENV"):
+            graph({"app.py": 'os.environ.pop("GITHUB_ENV", None)'})
+        with self.assertRaisesRegex(ValueError, "environment preload"):
+            graph({"app.py": 'child = {}; cfg = child or {}; cfg["NODE_PATH"] = "x"; '
+                             'subprocess.run(["echo"], env=child)'})
 
     def test_python_literal_execution(self):
         for reader in ('open("tests/helper.py").read()', 'Path("tests/helper.py").read_text()'):

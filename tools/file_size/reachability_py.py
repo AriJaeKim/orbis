@@ -131,7 +131,12 @@ def scan(g, name, source, cwd="."):
     calls = []
     receivers = set()
     references = []
+    annotations = set()
+    handles = defaultdict(list)
     for node in ast.walk(tree):
+        annotation = node.returns if isinstance(node, FUNCTIONS) else getattr(node, "annotation", None)
+        if annotation:
+            annotations.update(ast.walk(annotation))
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if node.module in SENSITIVE_MODULES and alias.name == "*":
@@ -161,6 +166,8 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             for target in resolve(node):
+                if node in annotations and target.startswith("subprocess.") and node not in called:
+                    continue
                 if target.endswith(".__dict__") and target.removesuffix(".__dict__") in SENSITIVE_MODULES:
                     g.dynamic(f"{target} reference")
                 elif target in SENSITIVE_MODULES and node not in receivers:
@@ -176,6 +183,10 @@ def scan(g, name, source, cwd="."):
                     g.dynamic("subprocess reference")
         owner = owners.get(node)
         ambiguous[owner].update(rebindings(node))
+        if isinstance(node, ast.With):
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    handles[owner, item.optional_vars.id].append((node, item.context_expr))
         if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
             declarations[owner].add(node.name)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -194,6 +205,8 @@ def scan(g, name, source, cwd="."):
                     g.dynamic("sys.path")
                 if isinstance(target, ast.Name):
                     assignments[owner].append((node, target.id))
+                    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                        handles[owner, target.id].append((node, node.value))
                 elif isinstance(target, (ast.Tuple, ast.List)):
                     ambiguous[owner].update(stored_names(target))
 
@@ -301,6 +314,24 @@ def scan(g, name, source, cwd="."):
         else:
             scan_shell(g, name, script, directory, inline_command=True)
 
+    def read_paths(source, scope):
+        reader = source.func.value
+        if source.func.attr == "read_text":
+            yield value(reader, scope)
+        elif source.func.attr == "read":
+            candidates = [reader]
+            if isinstance(reader, ast.Name):
+                for binding, expr in handles[owners.get(reader), reader.id]:
+                    if position(binding) >= position(source):
+                        continue
+                    if isinstance(binding, ast.With) and source not in ast.walk(binding):
+                        continue
+                    candidates.append(expr)
+            for expr in candidates:
+                if (isinstance(expr, ast.Call) and expr.args
+                        and resolve(expr.func) & {"open", "builtins.open"}):
+                    yield value(expr.args[0], scope)
+
     def evaluate(call, scope, target):
         method = target.split(".")[-1]
         if target.startswith("subprocess.") and (
@@ -314,11 +345,7 @@ def scan(g, name, source, cwd="."):
         if target in EXECUTION:
             source = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "source"), None)
             if isinstance(source, ast.Call) and isinstance(source.func, ast.Attribute):
-                reader = source.func.value
-                constructors = {"read": {"open", "builtins.open"}, "read_text": {"Path", "pathlib.Path"}}
-                if (isinstance(reader, ast.Call) and reader.args
-                        and resolve(reader.func) & constructors.get(source.func.attr, set())):
-                    filename = value(reader.args[0], scope)
+                for filename in read_paths(source, scope):
                     if isinstance(filename, str):
                         g.resolve([path(root, filename) for root in roots], python_roots=inherited)
         elif target in SHELL:

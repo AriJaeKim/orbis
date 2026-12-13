@@ -46,7 +46,9 @@ def known_use(node, parents, pending, value, shadowed):
         # __ior__ returns the original mapping, unlike update().
         if parent.attr == "__ior__" and not isinstance(parents[call], ast.Expr):
             return False
-        return parent.attr in READS | MUTATORS
+        if parent.attr == "pop":
+            return bool(call.args) and isinstance(value(call.args[0]), (str, bytes))
+        return parent.attr in READS | MUTATORS | {"clear"}
     if isinstance(parent, ast.Subscript) and parent.value is node:
         if isinstance(parent.ctx, (ast.Store, ast.Del)):
             return True  # checked by follow()
@@ -119,6 +121,10 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
         if isinstance(expr, ast.IfExp):
             record(dest, expr.body)
             record(dest, expr.orelse)
+            return
+        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+            for item in expr.values:
+                record(dest, item)
             return
         definitions[dest].append(expr)
         if reference(expr):
@@ -285,7 +291,8 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
         # A local function with named parameters is followed below. Unknown
         # callees and unpacked arguments can retain or mutate a child mapping.
         local = local_helper(func)
-        if not local:
+        copy = isinstance(func, ast.Name) and func.id == "dict" and "dict" not in shadowed
+        if not local and not copy:
             escapes.extend(call.args)
         else:
             escapes.extend(arg for arg in call.args if isinstance(arg, ast.Starred))
@@ -352,6 +359,8 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             pending.extend((expr.left, expr.right))
         elif isinstance(expr, ast.IfExp):
             pending.extend((expr.body, expr.orelse))
+        elif isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+            pending.extend(expr.values)
         elif isinstance(expr, ast.Call) and "dict" in resolve(expr.func):
             arguments(expr)
         elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy":

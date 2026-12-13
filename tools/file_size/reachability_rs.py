@@ -279,6 +279,8 @@ def scan(g, name, source):
                     g.promote(candidate)
     build = name in g.builds or name == "build.rs"
     commands = {"Command"}
+    for group in re.findall(r"\buse\s+(?:::)?(?:\w+\s*::\s*)+\{([^;{}]*)\}", text):
+        commands.update(re.findall(r"(?:^|,)\s*Command\s+as\s+(\w+)\s*(?=,|$)", group))
     commands.update(re.findall(r"\buse\s+(?:::)?(?:\w+\s*::\s*)+Command\s+as\s+(\w+)\s*;", text))
     constructor = r"\b(?:" + "|".join(sorted(commands)) + r")\s*::\s*new\s*"
     for match in re.finditer(constructor + r'\(([^)]*)\)([^;]*)(?:;|$)', text):

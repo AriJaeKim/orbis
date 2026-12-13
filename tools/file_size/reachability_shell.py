@@ -4,9 +4,10 @@ import re
 import shlex
 from posixpath import dirname
 
-from .commands import COMMAND_PREFIXES, ENV_PRELOAD, GITHUB_ENV, INLINE_FLAGS, POWERSHELL, PYTHON_ENTRY, command, unwrap
+from .commands import ENV_PRELOAD, GITHUB_ENV, INLINE_FLAGS, POWERSHELL, PYTHON_ENTRY, command, unwrap
 from .constants import require
 from .globs import path
+from .shell_tokens import pieces
 from .yaml_subset import loads
 
 NPM_FLAGS = {"--silent", "-s", "--quiet", "-q", "--no-audit", "--no-fund", "--ignore-scripts"}
@@ -159,125 +160,6 @@ def workflow(g, name, text):
                 persistent_environment(g, step["run"])
 
 
-def pieces(text, powershell=False, *, batch=False):
-    """Yield commands and cwd boundaries, with independent quotes per substitution."""
-    escape = "^" if batch else "`" if powershell else "\\"
-    frames = []
-    pending = []
-    stage = []
-    buf = []
-    quote = end = None
-    continued = piped = False
-
-    def finish_stage(pipe=False):
-        stage.append("".join(buf))
-        if pipe or piped:
-            pending.extend(("(", *stage, ")"))
-        else:
-            pending.extend(stage)
-        stage.clear()
-        buf.clear()
-
-    i = 0
-    while i < len(text):
-        char = text[i]
-        i += 1
-        if quote != "'" and not (batch and quote) and char == escape and i < len(text):
-            # Translate Windows escapes for the POSIX word splitter.
-            escaped = text[i]
-            i += 1
-            if escaped != "\n":
-                if not powershell or not quote or escaped in '"\\':
-                    buf.append("\\")
-                buf.append(escaped)
-            continue
-        substitution = text.startswith("$(", i-1) or char == "`" and not powershell
-        if char == quote:
-            quote = None
-        elif quote and (quote == "'" or not substitution):
-            buf.append(char)
-            continue
-        elif char in "'\"":
-            quote = char
-        elif powershell and char == "<" and text.startswith("#", i):
-            close = text.find("#>", i + 1)
-            require(close >= 0, "unclosed PowerShell block comment")
-            buf.append(" ")
-            i = close + len("#>")
-            continue
-        elif char == "#" and (not buf or buf[-1].isspace()):
-            i = text.find("\n", i)
-            if i < 0:
-                break
-            continue
-        elif char == end and (end != "}" or not "".join(buf).strip()):
-            finish_stage()
-            if end != "}":
-                pending.append(")")
-            buf, quote, end, pending_outer, stage, piped = frames.pop()
-            continued = False
-            stage.extend(pending)
-            pending = pending_outer
-            continue
-        elif (char == "{" and not (powershell or batch) and text[i:i+1].isspace()
-              and all(word.lower() in COMMAND_PREFIXES for word in "".join(buf).split())):
-            # A brace group shares cwd unless the entire stage is piped or
-            # backgrounded. Retain its commands until the next separator.
-            frames.append(([], None, end, pending, stage, piped))
-            continued = piped = False
-            pending, stage, buf, end = [], [], [], "}"
-            continue
-        elif (char in ";\n" or char == "|" and (not buf or buf[-1] != ">")
-              or char == "&" and not text.startswith(">", i) and (not buf or buf[-1] not in {"<", ">"})):
-            if char == "\n" and continued and not "".join(buf).strip():
-                continue
-            double = char in "&|" and text.startswith(char, i)
-            pipe = char == "|" and not double
-            finish_stage(pipe)
-            if powershell and char == "&" and not double:
-                buf.append("& ")  # A following quoted string names a command, not a literal expression.
-            if batch and double:
-                pending.append(None)  # The next command may never execute.
-            piped = pipe
-            continued = double or pipe
-            if continued:
-                i += int(double)
-                continue
-            # A trailing & backgrounds the whole preceding AND-OR list.
-            if char == "&" and not (powershell or batch):
-                pending = ["(", *pending, ")"]
-            if frames:
-                *_, outer_stage, _ = frames[-1]
-                outer_stage.extend(pending)
-            else:
-                yield from pending
-                if batch and char == "\n":
-                    yield "\n"
-            pending = []
-            continue
-        elif char == "(":
-            stage.extend(("".join(buf), "("))
-            frames.append(([], None, end, pending, stage, piped))
-            continued = piped = False
-            pending, stage = [], []
-            buf, end = [], ")"
-            continue
-        if substitution:
-            buf.append("$dynamic")
-            stage.append("(")
-            frames.append((buf, quote, end, pending, stage, piped))
-            continued = piped = False
-            pending, stage = [], []
-            if char == "$":
-                i += 1
-            buf, quote, end = [], None, ")" if char == "$" else "`"
-        else:
-            buf.append(char)
-    require(not frames, "unclosed shell substitution")
-    finish_stage()
-    yield from pending
-
-
 def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
     batch = powershell is None and name.endswith(BATCH)
     if powershell is None:
@@ -332,6 +214,7 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
     if batch or powershell:
         text = text.replace("\\", "/")
     conditional = False
+    blocks = []
     for piece in pieces(text, powershell, batch=batch):
         if piece == "\n":
             # cmd expands every %name% on a logical line before executing any SET.
@@ -344,6 +227,27 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
+        if powershell and piece in {"{", "}"}:
+            if piece == "{":
+                blocks.append("}")
+            elif blocks:
+                blocks.pop()
+            continue
+        if not (powershell or batch):
+            words = piece.split()
+            for index, word in enumerate(words):
+                if word in {"if", "for", "while", "until", "case"}:
+                    blocks.append({"if": "fi", "case": "esac"}.get(word, "done"))
+                    if word == "for" and index + 1 < len(words):
+                        variables.pop(words[index+1], None)
+                elif blocks and word == blocks[-1]:
+                    blocks.pop()
+                elif word not in {"then", "elif", "else", "do", "!"}:
+                    break
+            if blocks and blocks[-1] == "esac":
+                piece = re.sub(r"^(?:case\s+\S+\s+in\s+)?[^\s()]+\)\s*", "", piece)
+            piece = re.sub(r"^(?:(?:if|then|elif|else|do|while|until|!)\s+)+", "", piece)
+        guarded |= bool(blocks)
         expanded = re.sub(r"%(\w+)%", lambda m: line_variables.get(m[1].lower(), m[0]), piece)
         windows = PS_WINDOWS_ENV if powershell else WINDOWS_ENV
         if any(key is not None and (not key.isidentifier() or key.upper() in ENV_PRELOAD)
@@ -431,8 +335,9 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             wrapped |= nested
         if not args:
             continue
-        if not batch and (not powershell or piece.startswith("&")):
-            for index, arg in enumerate(args):
+        if not batch:
+            start = 1 if powershell and not piece.startswith("&") else 0
+            for index, arg in enumerate(args[start:], start):
                 if ref := SHELL_VAR.fullmatch(arg):
                     key = ref[1] or ref[2]
                     args[index] = variables.get(key.lower() if powershell else key, arg)
@@ -441,10 +346,11 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
         quoted = not (powershell or batch) and prog.startswith("$") and re.search(r"""\$(['"])eval\1""", piece)
         if EVAL.match(prog.removeprefix("$") if quoted else prog):
             g.dynamic("shell eval")
-        if prog in DECLARATIONS:
+        if prog in DECLARATIONS or prog == "unset":
             for arg in args[1:]:
                 key = arg.partition("=")[0].removesuffix("+")
-                if "$" in key or key.upper() in ENV_PRELOAD:
+                variables.pop(key, None)
+                if prog != "unset" and ("$" in key or key.upper() in ENV_PRELOAD):
                     g.dynamic("environment preload")
         if inline_command and ("$" in prog or "%" in prog):
             g.dynamic("shell inline code")

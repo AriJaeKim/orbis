@@ -148,6 +148,17 @@ def node_preload(g, name, argv, index, cwd, *, strict=True):
     return index
 
 
+def output_redirects(args):
+    """Only output redirects may follow a standalone information flag."""
+    tokens = iter(args)
+    for token in tokens:
+        if not isinstance(token, str) or not (op := re.match(r"(?:\d*|\*|&)>>?", token)):
+            return False
+        if op.end() == len(token) and not isinstance(next(tokens, None), str):
+            return False
+    return True
+
+
 def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
     from . import reachability_js as js, reachability_py as py
 
@@ -163,7 +174,9 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
     program = program_name(argv[0])
     interpreter = INTERPRETER.fullmatch(program)
     roots = {cwd or ".", dirname(name), "."}
-    if len(argv) == 2 and interpreter:
+    if interpreter and len(argv) >= 2 and output_redirects(argv[2:]):
+        if program in {"bash", "sh", *POWERSHELL} and argv[1] in {"--version", "-v", "-V", "--help"}:
+            return
         if program == "node" and argv[1] in {"-v", "--version", "-h", "--help"}:
             return
         if program.startswith("py") and argv[1] in {"-V", "-VV", "--version", "-h", "--help"}:
