@@ -1,0 +1,406 @@
+#![forbid(unsafe_code)]
+
+use crate::context_policy::ContextPolicy;
+use serde::{Deserialize, Serialize};
+use std::{fmt, io};
+
+/// Current on-disk schema version for persisted thread and delegate envelopes.
+pub const STORE_SCHEMA_VERSION: u8 = 1;
+/// Upper bound on a thread metadata file (including legacy inline records) or one log line.
+pub const MAX_THREAD_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on a thread's complete JSONL file (16 MiB).
+pub const MAX_THREAD_LOG_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on a single persisted delegate file (256 KiB).
+pub const MAX_DELEGATE_FILE_BYTES: usize = 256 * 1024;
+/// Maximum number of clear audit events retained per thread.
+pub const MAX_CLEAR_EVENTS: usize = 64;
+/// Upper bound on a single persisted clear-events sidecar file (64 KiB).
+pub const MAX_CLEAR_EVENTS_FILE_BYTES: usize = 64 * 1024;
+/// Maximum length of a path-safe record identifier.
+pub const MAX_ID_LEN: usize = 64;
+/// Maximum length of a project identifier.
+pub const MAX_PROJECT_ID_LEN: usize = 64;
+/// Maximum length of a project output kind token.
+pub const MAX_OUTPUT_KIND_LEN: usize = 64;
+/// Maximum serialized byte size of optional structured message metadata (16 KiB).
+pub const MAX_MESSAGE_METADATA_BYTES: usize = 16 * 1024;
+/// Canonical role label for a per-project output feed thread.
+pub const PROJECT_FEED_ROLE: &str = "project_feed";
+/// Canonical provider label for the single Main Orchestrator (no extra agent spawned).
+pub const MAIN_ORCHESTRATOR_PROVIDER: &str = "main_orchestrator";
+/// Canonical model label for Main Orchestrator project feed threads.
+pub const PROJECT_FEED_MODEL: &str = "orchestrator-feed";
+
+/// Fixed ID of the permanent Main Console thread (Fleet Watch's default "main" thread).
+pub const MAIN_CONSOLE_THREAD_ID: &str = "main-console";
+/// Display title of the permanent Main Console thread.
+pub const MAIN_CONSOLE_THREAD_TITLE: &str = "Main Console";
+/// Thread `role` marking the Main Console (pinned first, never deletable or archivable).
+pub const MAIN_CONSOLE_ROLE: &str = "main";
+/// Harness target recorded on the auto-created Main Console thread: the daemon's real
+/// default target, so default-config sends never hit `unknown_target`.
+pub const MAIN_CONSOLE_PROVIDER: &str = crate::harness_api::DEFAULT_HARNESS_TARGET;
+/// Harness model recorded on the auto-created Main Console thread (the default target's model).
+pub const MAIN_CONSOLE_MODEL: &str = crate::native_harness::DEFAULT_BONSAI_MODEL;
+
+/// True when `id` names the permanent Main Console thread.
+pub fn is_main_console_id(id: &str) -> bool {
+    id == MAIN_CONSOLE_THREAD_ID
+}
+
+/// True when `thread` is the permanent Main Console thread.
+pub fn is_main_console(thread: &ThreadRecord) -> bool {
+    is_main_console_id(&thread.id) || thread.role.as_deref() == Some(MAIN_CONSOLE_ROLE)
+}
+/// Maximum length of a thread title.
+pub const MAX_TITLE_LEN: usize = 256;
+/// Maximum length of a model identifier.
+pub const MAX_MODEL_LEN: usize = 128;
+/// Maximum length of a single message body (128 KiB).
+pub const MAX_MESSAGE_CONTENT_BYTES: usize = 128 * 1024;
+/// Maximum length of a delegate summary (32 KiB).
+pub const MAX_SUMMARY_BYTES: usize = 32 * 1024;
+/// Chunk size (16 KiB) for reverse-EOF seeking in bounded thread tail reads (`#48522`, `#48472`, `#48483`).
+pub const TAIL_SEEK_CHUNK_BYTES: usize = 16 * 1024;
+/// Default maximum character count for compacted settled delegate previews (`#48506`).
+pub const SETTLED_PREVIEW_MAX_CHARS: usize = 200;
+
+pub(super) const SESSIONS_DIR: &str = "sessions";
+pub(super) const THREADS_DIR: &str = "threads";
+pub(super) const DELEGATES_DIR: &str = "delegates";
+pub(super) const CLEAR_EVENTS_DIR: &str = "clear-events";
+
+/// Allowed message roles within a thread.
+pub const VALID_MESSAGE_ROLES: [&str; 4] = ["user", "assistant", "system", "delegate"];
+
+/// Windows reserved device names that must never be used as file stems.
+pub(super) const WINDOWS_RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Lifecycle state of a delegated child run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegateState {
+    Starting,
+    Working,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl DelegateState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Working => "working",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn can_transition_to(self, next: Self) -> bool {
+        match self {
+            Self::Starting => matches!(
+                next,
+                Self::Working | Self::Completed | Self::Failed | Self::Cancelled
+            ),
+            Self::Working => matches!(next, Self::Completed | Self::Failed | Self::Cancelled),
+            Self::Completed | Self::Failed | Self::Cancelled => false,
+        }
+    }
+}
+
+impl fmt::Display for DelegateState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One message recorded inside a [`ThreadRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadMessage {
+    pub id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Persistent standalone conversation thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadRecord {
+    pub id: String,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub messages: Vec<ThreadMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_events: Vec<ThreadClearEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starred: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+impl ThreadRecord {
+    pub(crate) fn post_clear_messages(&self) -> (&[ThreadMessage], bool) {
+        match self.clear_events.last() {
+            Some(clear) => match self
+                .messages
+                .iter()
+                .position(|m| m.id == clear.handoff_message_id)
+            {
+                Some(idx) => (&self.messages[idx..], true),
+                // Fail closed: if a clear boundary exists but its handoff marker is absent,
+                // never leak pre-clear messages into model context.
+                None => (&[][..], false),
+            },
+            None => (&self.messages[..], false),
+        }
+    }
+}
+
+/// Changes to a thread's display and organization metadata.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadPatch {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
+    pub starred: Option<bool>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ThreadPreferences {
+    pub(super) title: Option<String>,
+    pub(super) pinned: bool,
+    pub(super) starred: bool,
+    pub(super) archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) settled_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) snoozed_until_ms: Option<i64>,
+}
+
+/// Audit of a clear, persisted in two-phase, audit-first order with the replacement message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadClearEvent {
+    pub cleared_at: String,
+    pub cleared_count: usize,
+    pub handoff_message_id: String,
+}
+
+/// Persistent delegated child run associated with a parent thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateRun {
+    pub id: String,
+    pub parent_thread_id: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    pub state: DelegateState,
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_continuation: Option<crate::restart_continuation::ContinuationPlan>,
+}
+
+/// Bounded tail page of a thread loaded via reverse-EOF chunked seeking (`#48522`, `#48472`, `#48483`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadTailPage {
+    /// Thread record whose `messages` field holds only the requested page slice
+    /// in chronological order (oldest-to-newest within the page).
+    pub thread: ThreadRecord,
+    /// True when at least one older message exists before `thread.messages[0]`.
+    pub has_more: bool,
+    /// ID of the oldest message in this page, usable as `before_id` for the next older page.
+    pub oldest_message_id: Option<String>,
+    /// Total serialized message bytes included in this page.
+    pub page_bytes: usize,
+    /// Raw bytes read from the JSONL message log to assemble this page.
+    pub bytes_scanned: u64,
+}
+
+/// Parameters for creating a new [`ThreadRecord`].
+#[derive(Debug, Clone)]
+pub struct NewThread {
+    pub id: Option<String>,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub project_id: Option<String>,
+}
+
+/// Alias for [`NewThread`] matching request-style naming.
+pub type CreateThreadRequest = NewThread;
+
+/// Parameters for appending a new [`ThreadMessage`].
+#[derive(Debug, Clone)]
+pub struct NewMessage {
+    pub id: Option<String>,
+    pub role: String,
+    pub content: String,
+    pub finish_reason: Option<String>,
+    pub partial: bool,
+}
+
+/// Parameters for creating a new [`DelegateRun`].
+#[derive(Debug, Clone)]
+pub struct NewDelegate {
+    pub id: Option<String>,
+    pub parent_thread_id: String,
+    pub provider: String,
+    pub model: String,
+    pub worktree: Option<String>,
+}
+
+/// Errors returned by [`ThreadStore`].
+#[derive(Debug)]
+pub enum StoreError {
+    InvalidInput(String),
+    NotFound(String),
+    AlreadyExists(String),
+    HistoryChanged,
+    InvalidTransition {
+        from: DelegateState,
+        to: DelegateState,
+    },
+    Corrupt(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
+            Self::HistoryChanged => f.write_str("thread history changed since handoff"),
+            Self::InvalidTransition { from, to } => {
+                write!(f, "invalid delegate state transition: {from} -> {to}")
+            }
+            Self::Corrupt(msg) => write!(f, "corrupt store record: {msg}"),
+            Self::Io(err) => write!(f, "store I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// On-disk thread body without `clear_events`, keeping thread files readable by
+/// older `#[serde(deny_unknown_fields)]` parsers on rollback.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredThreadBody {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) created_at: String,
+    pub(super) updated_at: String,
+    pub(super) messages: Vec<ThreadMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) role: Option<String>,
+}
+
+impl From<&ThreadRecord> for StoredThreadBody {
+    fn from(thread: &ThreadRecord) -> Self {
+        Self {
+            id: thread.id.clone(),
+            title: thread.title.clone(),
+            provider: thread.provider.clone(),
+            model: thread.model.clone(),
+            created_at: thread.created_at.clone(),
+            updated_at: thread.updated_at.clone(),
+            messages: thread.messages.clone(),
+            project_id: thread.project_id.clone(),
+            role: thread.role.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredThread {
+    pub(super) schema_version: u8,
+    pub(super) thread: StoredThreadBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) message_count: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredPermissionCeiling {
+    pub(super) schema_version: u8,
+    pub(super) permission_ceiling: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredClearEvents {
+    pub(super) schema_version: u8,
+    pub(super) thread_id: String,
+    pub(super) clear_events: Vec<ThreadClearEvent>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredDelegate {
+    pub(super) schema_version: u8,
+    pub(super) delegate: DelegateRun,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredContextPolicy {
+    pub(super) schema_version: u8,
+    pub(super) context_policy: ContextPolicy,
+}
