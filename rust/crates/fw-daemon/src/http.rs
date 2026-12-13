@@ -910,6 +910,7 @@ enum Resource<'a> {
     Packs,
     Pack(&'a str),
     PackExport(&'a str),
+    ReviewProcess(crate::review_process_routes::Target<'a>),
     CustomHarnesses,
     CustomProviders,
     CustomProvider(&'a str),
@@ -1153,6 +1154,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/providers/codex-api" | "/api/providers/codex-api" => Some(Resource::CodexApiSettings),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
         "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
+        _ if path.starts_with(crate::review_process_routes::ROOT) => {
+            crate::review_process_routes::Target::parse(path).map(Resource::ReviewProcess)
+        }
         "/v1/packs" => Some(Resource::Packs),
         _ if path.starts_with("/v1/packs/") => {
             let rest = path.strip_prefix("/v1/packs/")?;
@@ -1509,6 +1513,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Packs => "GET, POST",
         Resource::Pack(_) => "PUT, DELETE",
         Resource::PackExport(_) => "POST",
+        Resource::ReviewProcess(target) => target.allowed_methods(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
@@ -1683,6 +1688,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Packs => matches!(method, "GET" | "POST"),
         Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
         Resource::PackExport(_) => method == "POST",
+        Resource::ReviewProcess(target) => target.allows(method),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
@@ -1855,6 +1861,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
         Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
+        Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
@@ -2395,6 +2402,7 @@ fn representation(
         | Resource::ProviderPacingMode
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::ReviewProcess(_)
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
         | Resource::ProviderIngest
@@ -2857,6 +2865,7 @@ fn preflight_head<'a>(
         res,
         Resource::CustomHarnesses
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+            | Resource::ReviewProcess(_)
             | Resource::WakeStatus
             | Resource::WakePoll
             | Resource::WakeDelivery
@@ -2930,6 +2939,7 @@ fn preflight_head<'a>(
                 | Resource::ProviderPacingMode
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+                | Resource::ReviewProcess(_)
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
                 | Resource::ProviderIngest
@@ -6307,6 +6317,9 @@ fn respond_preflighted(
             now,
         );
     }
+    if let Resource::ReviewProcess(target) = res {
+        return crate::review_process_routes::respond(custom_providers, head.method, target, head.body);
+    }
     if let Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) = res {
         let id = match res {
             Resource::Pack(id) | Resource::PackExport(id) => Some(id),
@@ -8348,6 +8361,14 @@ mod tests {
             ("PUT", "/v1/packs/music", Resource::Pack("music")),
             ("DELETE", "/v1/packs/music", Resource::Pack("music")),
             ("POST", "/v1/packs/music/export", Resource::PackExport("music")),
+            ("GET", "/v1/review-process", Resource::ReviewProcess(crate::review_process_routes::Target::Root)),
+            ("PUT", "/v1/review-process", Resource::ReviewProcess(crate::review_process_routes::Target::Root)),
+            ("POST", "/v1/review-process/profiles", Resource::ReviewProcess(crate::review_process_routes::Target::Profiles)),
+            (
+                "DELETE",
+                "/v1/review-process/profiles/custom-a",
+                Resource::ReviewProcess(crate::review_process_routes::Target::Profile("custom-a")),
+            ),
             ("GET", "/v1/harnesses", Resource::CustomHarnesses),
             ("POST", "/api/harnesses", Resource::CustomHarnesses),
             ("DELETE", "/v1/harnesses?id=example", Resource::CustomHarnesses),
