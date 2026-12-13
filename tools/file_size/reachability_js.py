@@ -59,7 +59,7 @@ def url_path(g, folder, spec):
     if pathname.startswith("/"):
         folder = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), ".")
     normalized = path("/", folder, pathname.lstrip("/"))
-    if pathname.endswith("/") and normalized != "/":
+    if basename(pathname) in {"", ".", ".."} and normalized != "/":
         normalized += "/"
     return normalized + spec[len(pathname):]
 

@@ -4,18 +4,12 @@ import re
 import shlex
 from posixpath import dirname
 
-from .commands import INLINE_FLAGS, INTERPRETER, command
+from .commands import COMMAND_PREFIXES, INLINE_FLAGS, command, unwrap
 from .constants import require
 from .globs import path
 from .yaml_subset import loads
 
 NPM_FLAGS = {"--silent", "-s", "--quiet", "-q", "--no-audit", "--no-fund", "--ignore-scripts"}
-WRAPPERS = {
-    "time": {"-p"}, "exec": set(), "command": {"-p", "-v", "-V"}, "builtin": set(),
-    "nohup": set(), "env": {"-i", "-u"}, "timeout": set(), "sudo": {"-u", "-n"},
-}
-COMMAND_PREFIXES = {"&", "call", "if", "then", "elif", "else", "do", "while", "until", "!", "{",
-                    *WRAPPERS}
 INSTALL = (
     "preinstall", "install", "postinstall", "prepublish", "prepublishOnly",
     "preprepare", "prepare", "postprepare",
@@ -204,37 +198,6 @@ def pieces(text, powershell=False, *, batch=False):
     require(not frames, "unclosed shell substitution")
     finish_stage()
     yield from pending
-
-
-def unwrap(args):
-    """Consume stacked command prefixes before interpreting flags and scripts."""
-    index = 0
-    wrapped = lookup = False
-    while index < len(args):
-        word = args[index]
-        if word not in COMMAND_PREFIXES and not re.match(r"^[a-zA-Z_]\w*=", word):
-            break
-        index += 1
-        if word not in WRAPPERS:
-            continue
-        wrapped = True
-        while index < len(args) and args[index] in WRAPPERS[word]:
-            option = args[index]
-            lookup |= option in {"-v", "-V"}
-            index += 1
-            if option == "-u":
-                index += 1
-        if args[index:index+1] == ["--"]:
-            index += 1
-        if word == "timeout":
-            index += 1
-    if wrapped and index < len(args) and not INTERPRETER.fullmatch(args[index].lower()):
-        # An unfamiliar wrapper option may precede an inline interpreter.
-        for i in range(index, len(args) - 1):
-            if INTERPRETER.fullmatch(args[i].lower()) and args[i+1] in INLINE_FLAGS:
-                index = i
-                break
-    return args[index:], wrapped and not lookup
 
 
 def scan(g, name, text, cwd, *, inline_command=False):

@@ -4,12 +4,13 @@ import shlex
 from collections import defaultdict
 from posixpath import dirname
 
-from .commands import command
+from .commands import INTERPRETER, command, program_name
 from .globs import path
 from .py_scope import FUNCTIONS, PROCESS, SCOPES, body_of, mutations, parameters, rebindings, stored_names
 
 SHELL = {"subprocess.getoutput", "subprocess.getstatusoutput", "os.system", "os.popen"}
 LAUNCHERS = {"os", "subprocess", "pty", "asyncio", "asyncio.subprocess"}
+IMPORT_LOADERS = {"importlib.import_module", "__import__", "builtins.__import__"}
 UNSUPPORTED = ("os.exec", "os.spawn", "os.posix_spawn", "os.startfile",
                "asyncio.create_subprocess_", "asyncio.subprocess.create_subprocess_")
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
@@ -116,7 +117,7 @@ def scan(g, name, source, cwd="."):
     conditional = {}
     calls = []
     receivers = set()
-    module_values = set()
+    references = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
@@ -125,10 +126,6 @@ def scan(g, name, source, cwd="."):
                 aliases[alias.asname or alias.name].add((node.module or "") + "." + alias.name)
         elif isinstance(node, ast.Attribute):
             receivers.add(node.value)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.Return)):
-            module_values.add(node.value)
-        elif isinstance(node, (ast.Tuple, ast.List, ast.Dict, ast.Set, ast.IfExp, ast.BoolOp)):
-            module_values.update(ast.iter_child_nodes(node))
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.partition(".")[0]
@@ -151,8 +148,9 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             for target in resolve(node):
-                if target in LAUNCHERS and (node in module_values or
-                                            target == "subprocess" and node not in receivers):
+                if target in LAUNCHERS and node not in receivers:
+                    references.append((node, target))
+                elif target in IMPORT_LOADERS and node not in called:
                     g.dynamic(f"{target} reference")
                 elif target.startswith(UNSUPPORTED) or target == "pty.spawn":
                     g.dynamic(target)
@@ -184,6 +182,14 @@ def scan(g, name, source, cwd="."):
     shadowed = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     shadowed.update(n.arg for n in ast.walk(tree) if isinstance(n, ast.arg))
     shadowed.update(*declarations.values())
+    if "getattr" not in shadowed:
+        # Portable file opens probe optional os.O_* flags with a literal name.
+        for call in calls:
+            if (symbol(call.func) == "getattr" and len(call.args) > 1
+                    and isinstance(call.args[1], ast.Constant)
+                    and isinstance(call.args[1].value, str) and call.args[1].value.startswith("O_")
+                    and resolve(call.args[0]) == {"os"}):
+                receivers.add(call.args[0])
     changed, escaped = mutations(tree, resolve, shadowed)
     for owner, writes in assignments.items():
         writes.sort(key=lambda pair: position(pair[0]))
@@ -277,6 +283,10 @@ def scan(g, name, source, cwd="."):
 
     def evaluate(call, scope, target):
         method = target.split(".")[-1]
+        if target.startswith("subprocess.") and (
+                len(call.args) > 1 or any(isinstance(arg, ast.Starred) for arg in call.args)):
+            g.dynamic("subprocess positional arguments")
+            return
         args = [value(a, scope) for a in call.args]
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
         if target.startswith("subprocess.") and None in kwargs:
@@ -298,14 +308,22 @@ def scan(g, name, source, cwd="."):
                 g.dynamic("subprocess argument")
             argv = args[0] if args else kwargs.get("args")
             directory = kwargs.get("cwd", cwd)
+            executable = kwargs.get("executable")
             shell = next((kw.value for kw in call.keywords if kw.arg == "shell"), None)
             if shell is not None and not (isinstance(shell, ast.Constant) and shell.value is False):
-                shell_command(argv, directory)
+                if executable is None:
+                    shell_command(argv, directory)
+                elif (not isinstance(shell, ast.Constant) or shell.value is not True
+                      or not INTERPRETER.fullmatch(program_name(executable))):
+                    g.dynamic("subprocess executable")
+                else:
+                    # POSIX shell=True supplies the command as a single -c operand.
+                    command(g, name, [executable, "-c", argv], directory)
                 return
             if isinstance(argv, str):
                 argv = shlex.split(argv)
-            if kwargs.get("executable") is not None and isinstance(argv, (tuple, list)) and argv:
-                argv = [kwargs["executable"], *argv[1:]]
+            if executable is not None and isinstance(argv, (tuple, list)) and argv:
+                argv = [executable, *argv[1:]]
             command(g, name, argv if isinstance(argv, (list, tuple)) else [], directory)
         elif target.startswith("subprocess."):
             g.dynamic("subprocess call")
@@ -361,3 +379,12 @@ def scan(g, name, source, cwd="."):
                 scope = bind(env.copy(), owner, call, arguments)
             for target in targets:
                 evaluate(call, scope, target)
+
+    for node, target in references:
+        if node in receivers:
+            continue
+        # A function-local import alias can share a name with a static path
+        # outside that scope. Check it after the path loader's own validation.
+        if isinstance(node, ast.Name) and isinstance(local_scope(node).get(node.id), str):
+            continue
+        g.dynamic(f"{target} reference")

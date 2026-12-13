@@ -1,7 +1,7 @@
 """Static Node child_process call sites, including ESM and destructured aliases."""
 from posixpath import dirname
 
-from .commands import command
+from .commands import NODE_PRELOAD, WRAPPER_FLAGS, command, node_preload, program_name
 from .globs import path
 from .js_tokens import FunctionDeclaration, LineStart, PAIRS, collection, group, literal, properties
 
@@ -216,6 +216,35 @@ def callback(expr, declared):
     return expr[arrow:arrow+2] == ["=", ">"]
 
 
+def process_options(g, name, opts, cwd, *, inherits_env):
+    if "env" in opts:
+        env = opts["env"]
+        if env[:1] != ["{"] or group(env, 0)[1] != len(env) - 1:
+            g.dynamic("child_process NODE_OPTIONS")
+        else:
+            for field in collection(env):
+                if inherits_env and "execArgv" not in opts and field == ["...", "process", ".", "env"]:
+                    continue
+                if field[1:2] != [":"] or (literal(field[:1]) or field[0]).upper() == "NODE_OPTIONS":
+                    g.dynamic("child_process NODE_OPTIONS")
+    if "execArgv" not in opts:
+        return
+    expr = opts["execArgv"]
+    if expr[:1] != ["["] or group(expr, 0)[1] != len(expr) - 1:
+        g.dynamic("child_process execArgv")
+        return
+    argv = list(map(literal, collection(expr)))
+    if None in argv:
+        g.dynamic("child_process execArgv")
+        return
+    index = 0
+    while index < len(argv):
+        if argv[index].partition("=")[0] in NODE_PRELOAD:
+            index = node_preload(g, name, argv, index, cwd)
+        else:
+            index += 1
+
+
 def processes(g, name, ts):
     from .reachability_shell import scan
     from .reachability_js import static_path
@@ -259,17 +288,16 @@ def processes(g, name, ts):
         shell = method in {"exec", "execSync"}
         if method in {"execFile", "exec"} and len(args) > 1 and callback(args[-1], declared):
             args.pop()
-        explicit = method in SHELL_METHODS or method == "exec"
-        if explicit and (len(args) >= 3 and args[2][0] != "{"
-                         or len(args) == 2 and args[1][0] not in {"[", "{"}):
+        if (len(args) >= 3 and args[2][0] != "{"
+                or len(args) == 2 and args[1][0] not in {"[", "{"}):
             g.dynamic("child_process options")
             continue
         for arg in args[1:]:
             if arg[0] == "{":
-                if explicit and group(arg, 0)[1] != len(arg) - 1:
+                if group(arg, 0)[1] != len(arg) - 1:
                     g.dynamic("child_process options")
                     continue
-                opts = properties(arg, explicit=explicit)
+                opts = properties(arg, explicit=True)
                 if opts is None:
                     g.dynamic("child_process options")
                     continue
@@ -281,6 +309,12 @@ def processes(g, name, ts):
                     if value:
                         local = path(dirname(name), value)
                         cwd = local if any(p.startswith(local + "/") for p in g.blobs) else value
+                # An ordinary native command may forward the parent environment
+                # unchanged alongside explicit overrides (e.g. Cargo's Rust flags).
+                program = program_name(literal(args[0]))
+                inherits_env = (method in SHELL_METHODS and not shell and program
+                                and program != "node" and program not in WRAPPER_FLAGS)
+                process_options(g, name, opts, cwd, inherits_env=inherits_env)
         if shell:
             source = literal(args[0])
             # Node concatenates the argument vector into the shell command.

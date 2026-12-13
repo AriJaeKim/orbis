@@ -461,6 +461,40 @@ class Web(unittest.TestCase):
             source = prefix + binding + 'cp.spawn(exe, ["-e", \'require("./tests/a")\'])'
             self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
 
+    def test_child_process_preload_options(self):
+        for call in ('fork("main.js", ', 'spawn("node", ["main.js"], ',
+                     'execFile("node", ["main.js"], ', 'exec("node main.js", '):
+            with self.subTest(call=call):
+                opts = ('{execArgv:["-r","./tests/a","--require=./tests/b","--import","./tests/c"],'
+                        'env:{MODE:"test"}}')
+                files = {"app.js": 'import cp from "child_process"; cp.' + call + opts + ")",
+                         "main.js": "", "tests/a.js": "", "tests/b.cjs": "", "tests/c.mjs": ""}
+                self.assertEqual(graph(files).seen, set(files))
+        source = 'require("child_process").fork("main.js", [], {execArgv:["-r","./helper"], cwd:"tests"})'
+        files = {"app.js": source, "tests/main.js": "", "tests/helper.js": ""}
+        self.assertIn("tests/helper.js", graph(files).seen)
+
+    def test_child_process_dynamic_preload_options(self):
+        for options in ("execArgv: flags", "execArgv: [...flags]", 'execArgv: ["-r", mod]',
+                        'execArgv: [] || flags', 'env: {NODE_OPTIONS: "--require ./a"}',
+                        'env: {"NODE_OPTIONS": value}', 'env: {...process.env}', 'execArgv: [], env: vars',
+                        'env: {[key]: value}', 'env: vars'):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "dynamic child_process"):
+                graph({"app.js": 'require("child_process").fork("main.js", {' + options + '})', "main.js": ""})
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            graph({"app.js": 'require("child_process").fork("main.js", {execArgv:["--import=./missing"]})',
+                   "main.js": ""})
+        prefix = 'require("child_process").spawnSync("cargo", [], '
+        graph({"app.js": prefix + '{env:{...process.env, MODE:flag}})'})
+        for fields in ("execArgv: [], env: {...process.env}", "env: {...process.env, NODE_OPTIONS: flag}"):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "dynamic child_process"):
+                graph({"app.js": prefix + "{" + fields + "})"})
+
+    def test_node_spawn_wrapper_vector(self):
+        source = """import cp from "child_process";
+                    cp.spawn("timeout", ["10", "node", "-e", "require('./tests/a')"])"""
+        self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
+
     def test_node_preloads(self):
         for option in ("-r ", "--require ", "--import ", "--require=", "--import="):
             for ext in (".js", ".cjs", ".mjs", ".ts"):
@@ -493,6 +527,13 @@ class Web(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dynamic child_process options"):
                 graph({"app.js": prefix + code})
 
+    def test_dot_base_preserves_document_directory(self):
+        for base in (".", ".?v=1#fragment", "./", "child/.."):
+            with self.subTest(base=base):
+                page = f'<base href="{base}"><script src="tests/a.js"></script>'
+                files = {"web/index.html": page, "web/tests/a.js": "", "tests/a.js": ""}
+                self.assertEqual(graph(files).seen, {"web/index.html", "web/tests/a.js"})
+
     def test_html_base_applies_to_importmaps_and_links(self):
         page = ('<base href="app/"><script type="importmap">'
                 '{"imports":{"helper":"../tests/mapped.js"}}</script>'
@@ -519,6 +560,24 @@ class Web(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
+    def test_interpreter_specific_inline_flags(self):
+        for shell in ("sh", "bash", "zsh", "dash"):
+            with self.subTest(shell=shell):
+                source = f'{shell} -e -c "python tests/a.py"'
+                self.assertIn("tests/a.py", graph({"build.sh": source, "tests/a.py": ""}).seen)
+        for shell in ("pwsh", "powershell.exe"):
+            for flag in ("-e", "-EncodedCommand", "-EC"):
+                with self.subTest(shell=shell, flag=flag), self.assertRaisesRegex(
+                        ValueError, "dynamic powershell encoded command"):
+                    graph({"build.sh": f"{shell} {flag} YQ=="})
+
+    def test_absolute_wrappers_and_intervening_options(self):
+        for prefix in ("/usr/bin/env -i", "timeout -k 1 5", "timeout -s TERM --kill-after=1 5",
+                       "xargs -0 -n 1", "time -f %s", "time --format %s", "exec sudo -n nohup /usr/bin/env -i"):
+            with self.subTest(prefix=prefix):
+                script = f"{prefix} /usr/bin/python3 -B -c 'import tests.a'"
+                self.assertIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
+
     def test_wrapped_interpreters(self):
         for wrapper in ("time -p", "exec --", "command -p", "command -v", "command -V",
                         "builtin", "nohup", "env -i -u OLD FOO=bar", "timeout 1m", "sudo -u user",

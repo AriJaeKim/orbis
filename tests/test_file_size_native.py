@@ -233,6 +233,48 @@ subprocess.run(["python", script])
                 with self.subTest(loader=loader, name=name), self.assertRaisesRegex(ValueError, "dynamic"):
                     graph({"app.py": f'ops = {loader}("{name}")'})
 
+    def test_wrappers_in_subprocess_vectors(self):
+        for argv in (["env", "bash", "-e", "-c", "python tests/a.py"],
+                     ["/usr/bin/env", "-i", "time", "-p", "python3", "-B", "-c", "import tests.a"],
+                     ("timeout", "-k", "1", "-s", "TERM", "5", "python", "-B", "-c", "import tests.a"),
+                     ["xargs", "-n", "1", "/usr/bin/python3", "-B", "-c", "import tests.a"]):
+            with self.subTest(argv=argv):
+                source = f"subprocess.run({argv!r})"
+                self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+        with self.assertRaisesRegex(ValueError, "dynamic executable"):
+            graph({"app.py": 'subprocess.run(["env", pick(), "-c", "pass"])'})
+
+    def test_subprocess_positional_overrides(self):
+        for call in ('Popen(["echo", "-c", "import tests.a"], -1, "python")',
+                     'run(*[["echo"]])', 'getoutput("echo", extra)'):
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, "subprocess positional arguments"):
+                graph({"app.py": "import subprocess as sp\nsp." + call})
+
+    def test_shell_executable_selects_interpreter(self):
+        for exe, body in (("/usr/bin/python3", "import tests.a"), ("/bin/bash", "python tests/a.py")):
+            with self.subTest(exe=exe):
+                source = f"subprocess.run({body!r}, shell=True, executable={exe!r})"
+                self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+        for expr in ('"pass", shell=True, executable=pick()', 'code, shell=True, executable="python"',
+                     '"pass", shell=True, executable="unknown"'):
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, "dynamic"):
+                graph({"app.py": f"subprocess.run({expr})"})
+
+    def test_module_and_import_loader_values_require_mapping(self):
+        for module in ("os", "pty", "asyncio", "asyncio.subprocess"):
+            for use in ("run(mod)", "getattr(mod, method)", "run(module=mod)"):
+                with self.subTest(module=module, use=use), self.assertRaisesRegex(ValueError, "reference"):
+                    graph({"app.py": f"import {module} as mod\n{use}"})
+        for ref in ("importlib.import_module", "__import__", "builtins.__import__", "loader"):
+            for use in (f'load = {ref}; load("subprocess")', f"run({ref})"):
+                with self.subTest(use=use), self.assertRaisesRegex(ValueError, "reference"):
+                    graph({"app.py": "from importlib import import_module as loader\n" + use})
+        graph({"app.py": "import os, asyncio, pty\nprint(os.path.join(os.getcwd(), os.sep), os.environ)\n"
+                          "asyncio.run(main()); pty.openpty(); getattr(os, 'O_BINARY', 0)"})
+        for code in ('getattr(os, "system")', 'def getattr(mod, key): pass\ngetattr(os, "O_BINARY")'):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "os reference"):
+                graph({"app.py": code})
+
     def test_effective_python_executable(self):
         for method in ("run", "Popen", "check_call", "check_output", "call"):
             source = f'subprocess.{method}(["echo", "-c", "import tests.a"], executable="python")'
