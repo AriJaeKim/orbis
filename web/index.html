@@ -14441,9 +14441,7 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
 .fw-chats-thread-title {
   font-size: 12.5px;
   font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   flex: 1;
 }
 .fw-chats-thread-meta {
@@ -14457,10 +14455,14 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
 .fw-chats-thread-snippet {
   font-size: 11.5px;
   color: var(--ink-2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.is-scheduled :is(.fw-chats-thread-title, .fw-chats-thread-snippet, .fw-chats-thread-meta),
+.fws-compact-row :is(.list-row-title, .list-row-sub) {
+  white-space: normal; overflow-wrap: anywhere; line-height: 1.35;
+  overflow: visible; text-overflow: clip;
+}
+.fw-schedule-heading { display: block; white-space: normal; overflow-wrap: anywhere; max-height: 25dvh; overflow-y: auto; }
 .fw-chats-main {
   display: flex;
   flex-direction: column;
@@ -14509,9 +14511,7 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
   font-size: 13.5px;
   font-weight: 600;
   color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .fw-chats-stream {
   flex: 1;
@@ -50022,15 +50022,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   .fws-compact-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: nowrap; cursor: pointer; padding: 11px 13px; transition: border-color 140ms ease, background 140ms ease; }
   .fws-compact-row:hover { border-color: var(--accent, #ec4899); }
   .fws-compact-row .list-row-main { min-width: 0; flex: 1; }
-  .fws-compact-row .list-row-title { font-weight: 600; font-size: 13.5px; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
-  .fws-compact-row .list-row-sub { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .fws-compact-row .list-row-title { font-weight: 600; font-size: 13.5px; display: block; }
+  .fws-compact-row .list-row-sub { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
   .fws-compact-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .fws-menu-meta { font-size: 12px; color: var(--ink-2); line-height: 1.5; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); }
   .fws-menu-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
   .fws-row .list-row-main { flex: 1 1 260px; min-width: 0; }
   .fws-row .list-row-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .fws-row .list-row-sub { overflow-wrap: anywhere; }
-  .fws-summary { margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--ink-3, #9097A1); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .fws-summary { max-height: 35dvh; overflow-y: auto; flex: none; margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--ink-3, #9097A1); white-space: pre-wrap; overflow-wrap: anywhere; }
   .fws-summary[data-tone="bad"] { color: var(--danger, #E05252); }
   .fws-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex: 0 1 auto; }
   .fws-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; border-radius: var(--radius-lg, 10px); border: 1px solid var(--line-strong, rgba(255,255,255,.13)); background: color-mix(in srgb, var(--bg-card, #14161A) 92%, transparent); color: var(--ink, #EDEFF2); box-shadow: 0 24px 64px rgba(0,0,0,.55), var(--inset-top, none); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
@@ -50038,7 +50038,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   .fws-form { display: flex; flex-direction: column; gap: 12px; padding: 16px; overflow-y: auto; max-height: calc(100dvh - 34px); box-sizing: border-box; }
   .fws-dlg-head, .fws-dlg-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .fws-dlg-foot { justify-content: flex-end; padding-top: 4px; }
-  .fws-dlg-title { font-size: 1.05rem; }
+  .fws-dlg-title, .fws-menu-meta { overflow-wrap: anywhere; } .fws-dlg-title { font-size: 1.05rem; }
   .fws-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .fws-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3, #9097A1); }
   .fws-label-inline { font-size: 13px; color: var(--ink-2, #C9CDD3); }
@@ -50576,7 +50576,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     items.forEach((it) => {
       if (!it || typeof it !== "object") return;
       const id = typeof it.task_id === "string" ? it.task_id : "";
-      const name = String(it.title || id || "task").slice(0, 120);
+      const name = String(it.title || id || "task");
       const running = it.last_run_status === "running";
       const stv = running ? ["amber", "RUNNING"] : !it.enabled ? ["", "PAUSED"] : it.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"];
       const sched = it.schedule || {};
@@ -50960,7 +50960,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     const summaryText = isFw ? (item.last_run_summary || item.last_outcome) : item.last_run_error;
     if (summaryText) {
-      const sum = el("div", "fws-summary", String(summaryText).slice(0, 600));
+      const sum = el("div", "fws-summary", String(summaryText));
       if (item.last_run_status === "failed" || !isFw) sum.dataset.tone = "bad";
       wrap.appendChild(sum);
     }
@@ -51023,7 +51023,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return /^(15-min sync|hourly auto-sync|daily disk|daily morning review|daily coach loop|30m daemon|6h staged|12h refresh|clean old merged worktrees|notify once at 5 colab)/.test(n);
     };
     const renderRow = (s) => {
-      const name = String(s.name || s.id).slice(0, FWS.nameMax);
+      const name = String(s.name || s.id);
       const isOn = fwsEnabled(s);
       const nextIso = fwsIsoFrom(s.next_run_at, s.next_run_at_ms);
       const running = s.running || s.last_run_status === "running";
@@ -71417,7 +71417,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         title: String(s.name || s.title || sid),
         status: isRunningNow ? "running" : (paused ? "paused" : (lastSt === "failed" ? "failed" : "scheduled")),
         source: (s.provider ? (s.provider + " · ") : "") + cadence + " · " + runCountDisplay + " runs",
-        snippet: String((lastRun && lastRun.summary) || s.last_outcome || s.prompt || "").slice(0, 120)
+        snippet: String((lastRun && lastRun.summary) || s.last_outcome || s.prompt || "")
       });
     });
     // 3. Fallback: window.liveData.scheduled_tasks (T3 / live snapshot)
@@ -71448,7 +71448,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         title: String(s.name || s.title || sid),
         status: enabled ? "scheduled" : "paused",
         source: "Schedule · " + cadence,
-        snippet: String(s.next_run_at ? ("next " + s.next_run_at) : (s.prompt || "")).slice(0, 120)
+        snippet: String(s.next_run_at ? ("next " + s.next_run_at) : (s.prompt || ""))
       });
     });
     return out;
@@ -71594,7 +71594,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const T3_RECENT_ROWS = 3;
   function t3Row(thread) {
     const row = t3Button("", () => t3Open(thread));
-    row.className = "fw-chats-thread-item";
+    row.className = "fw-chats-thread-item" + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
       esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
       esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
@@ -71851,7 +71851,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const led = (isRunningStatus(st) || st === "scheduled") ? "accent" : (isFailedStatus(st) ? "danger" : (st === "paused" ? "warn" : "ok"));
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";
-      const activeCls = tid && tid === activeThreadId ? " is-active" : "";
+      const activeCls = (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
       const isSchedAttr = t._isScheduleEntry ? ' data-chat-is-sched="1" data-chat-target-tid="' + esc(t._targetThreadId || "") + '"' : '';
       const isDelAttr = t._isDelegateEntry ? ' data-chat-is-delegate="1" data-chat-delegate-id="' + esc(t._delegateId || "") + '" data-chat-delegate-tid="' + esc(t._delegateThreadId || "") + '"' : '';
       const isActAttr = t._isActivePrompt ? ' data-chat-is-active-prompt="1"' : '';
@@ -71946,9 +71946,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     const prevTid = activeThreadId;
-    if (prevTid === MAIN_CONSOLE_ID || !prevTid) {
-      saveMainConsoleSnapshot();
-    }
+    if (prevTid === MAIN_CONSOLE_ID || !prevTid) saveMainConsoleSnapshot();
     const sched = (allSchedules || []).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId)
       || collectScheduledItems().map((x) => x._scheduleObj).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId);
     activeThreadId = "schedule:" + schedId;
@@ -71958,8 +71956,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     renderThreadList(allThreads, false);
     setDrawerOpen(false);
     const sName = (sched && (sched.name || sched.title)) || schedId;
-    if (titleEl) titleEl.textContent = sName;
-    if (orchTitleEl) orchTitleEl.textContent = sName;
+    for (const header of [titleEl, orchTitleEl]) if (header) {
+      const heading = Object.assign(document.createElement("span"), { className: "fw-schedule-heading", textContent: sName });
+      header.replaceChildren(heading);
+    }
     if (srcTagEl) srcTagEl.textContent = (sched && sched.provider) ? ("Schedule · " + sched.provider) : "Schedule";
     const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!targetStream) return;
