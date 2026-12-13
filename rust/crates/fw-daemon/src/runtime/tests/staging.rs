@@ -1,0 +1,349 @@
+use super::*;
+
+#[test]
+fn default_skills_dirs_includes_home_and_skill_dir_without_duplicates() {
+    let home = PathBuf::from("example-home");
+    let skill_dir = PathBuf::from("example-skill");
+    let dirs = default_skills_dirs_from_home(Some(&home), &skill_dir);
+    assert_eq!(
+        dirs,
+        vec![
+            home.join("Documents").join(".agents").join("skills"),
+            home.join(".agents").join("skills"),
+            skill_dir.join(".agents").join("skills"),
+        ]
+    );
+    // Deduplicates when skill_dir == home.
+    let dedup = default_skills_dirs_from_home(Some(&home), &home);
+    assert_eq!(
+        dedup,
+        vec![
+            home.join("Documents").join(".agents").join("skills"),
+            home.join(".agents").join("skills"),
+        ]
+    );
+}
+
+#[test]
+fn staging_default_http_port_never_collides_with_production_default() {
+    let prod_default = Options::default();
+    assert!(!prod_default.http.enabled);
+    assert_eq!(prod_default.http.port, DEFAULT_HTTP_PORT);
+    assert_ne!(STAGING_DEFAULT_HTTP_PORT, prod_default.http.port);
+    assert!(STAGING_DEFAULT_HTTP_PORT > prod_default.http.port);
+}
+
+#[test]
+fn apply_runtime_overrides_enables_staging_port_and_respects_explicit_overrides() {
+    const EXPLICIT_CONFIG_PORT: u16 = 41234;
+    const EXPLICIT_CLI_PORT: u16 = 42345;
+
+    // Staging defaults to STAGING_DEFAULT_HTTP_PORT when no explicit port is set.
+    let mut opts = Options::default();
+    opts.apply_runtime_overrides(true, None);
+    assert!(opts.http.enabled);
+    assert_eq!(opts.http.port, STAGING_DEFAULT_HTTP_PORT);
+    assert_eq!(opts.environment, RuntimeEnvironment::Staging);
+
+    // Explicit non-zero config.json port is preserved in staging mode.
+    let mut configured = Options {
+        http: HttpConfig {
+            enabled: true,
+            port: EXPLICIT_CONFIG_PORT,
+        },
+        ..Options::default()
+    };
+    configured.apply_runtime_overrides(true, None);
+    assert!(configured.http.enabled);
+    assert_eq!(configured.http.port, EXPLICIT_CONFIG_PORT);
+    assert_eq!(configured.environment, RuntimeEnvironment::Staging);
+
+    // Explicit CLI --port override takes precedence over both staging and config defaults.
+    configured.apply_runtime_overrides(true, Some(EXPLICIT_CLI_PORT));
+    assert!(configured.http.enabled);
+    assert_eq!(configured.http.port, EXPLICIT_CLI_PORT);
+    assert_eq!(configured.environment, RuntimeEnvironment::Staging);
+
+    // Non-staging with no --port override leaves production defaults untouched.
+    let mut prod = Options::default();
+    prod.apply_runtime_overrides(false, None);
+    assert!(!prod.http.enabled);
+    assert_eq!(prod.http.port, DEFAULT_HTTP_PORT);
+    assert_eq!(prod.environment, RuntimeEnvironment::Production);
+}
+
+#[test]
+fn shared_state_serves_separate_bundles_and_shares_edits_without_dispatch() {
+    let root = temp_root("shared-state");
+    let dir = root.join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(root.join("prod.html"), "<html>primary</html>").unwrap();
+    fs::write(root.join("dev.html"), "<html>dev</html>").unwrap();
+    let config = json!({
+        "daemon_http": {"enabled": true, "port": 39180},
+        "daemon_web_host": {"enabled": true, "index_html_path": "prod.html"},
+        "daemon_schedules": {"enabled": true}
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let mut primary = Options::for_daemon_dir(&dir).unwrap();
+    assert!(primary.schedules.enabled);
+    primary.http.port = 0;
+    let mut args = RunOverrides {
+        staging: true,
+        shared_state: true,
+        web_index: Some(root.join("dev.html")),
+        ..RunOverrides::default()
+    };
+    assert_eq!(
+        Options::for_run(&dir, &args).unwrap().http.port,
+        STAGING_DEFAULT_HTTP_PORT
+    );
+    args.port = Some(0);
+    let dev = Options::for_run(&dir, &args).unwrap();
+    assert!(!dev.schedules.enabled);
+    assert_eq!(dev.http.port, 0);
+    with_live_daemon(&dir, primary, |prod, prod_token| {
+        with_live_daemon(&dir, dev, |stage, stage_token| {
+            assert_ne!(prod, stage);
+            assert_ne!(prod_token, stage_token);
+            for name in ["daemon.lock", "daemon.staging.lock"] {
+                assert!(dir.join(name).is_file());
+                assert!(lock(&dir.join(name)).unwrap().is_none());
+            }
+            for name in ["daemon.log", "daemon.staging.log"] {
+                assert!(dir.join(name).is_file());
+            }
+            for (port, token, wrong, env, descriptor) in [
+                (
+                    prod,
+                    prod_token,
+                    stage_token,
+                    "production",
+                    "local-api.json",
+                ),
+                (
+                    stage,
+                    stage_token,
+                    prod_token,
+                    "staging",
+                    "local-api.staging.json",
+                ),
+            ] {
+                let endpoint: Value =
+                    serde_json::from_slice(&fs::read(dir.join(descriptor)).unwrap()).unwrap();
+                assert_eq!(endpoint["token"], token);
+                assert_eq!(endpoint["http_port"], port);
+                assert_eq!(raw_http_get(port, "/v1/status", Some(wrong)).0, 401);
+                for path in ["/v1/status", "/v1/dashboard"] {
+                    let (code, body) = http_exchange(port, "GET", path, Some(token), "");
+                    assert_eq!(code, 200, "{body}");
+                    assert_eq!(body["environment"], env);
+                }
+            }
+            assert_eq!(raw_http_get(prod, "/", None).2, "<html>primary</html>");
+            assert_eq!(raw_http_get(stage, "/", None).2, "<html>dev</html>");
+            let (code, body) = http_exchange(
+                prod,
+                "POST",
+                "/v1/projects",
+                Some(prod_token),
+                r#"{"id":"demo","name":"Demo"}"#,
+            );
+            assert_eq!(code, 201, "{body}");
+            assert!(dir.join("projects.json").is_file());
+            let (_, body) = http_exchange(stage, "GET", "/v1/projects", Some(stage_token), "");
+            assert_eq!(body["projects"][0]["id"], "demo", "{body}");
+            let (code, body) = http_exchange(
+                stage,
+                "POST",
+                "/v1/schedules",
+                Some(stage_token),
+                r#"{"name":"Test","prompt":"test","cadence":{"kind":"interval","interval_secs":3600}}"#,
+            );
+            assert_eq!(code, 201, "{body}");
+            let id = body["schedule"]["id"].as_str().unwrap();
+            let run = format!("/v1/schedules/{id}/run");
+            assert_eq!(
+                http_exchange(stage, "POST", &run, Some(stage_token), "").0,
+                503
+            );
+            let (_, list) = http_exchange(prod, "GET", "/v1/schedules", Some(prod_token), "");
+            assert_eq!(list["schedules"][0]["id"], id, "{list}");
+        });
+    });
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn custom_config_controls_web_index_and_port_without_changing_the_state_root() {
+    let root = temp_root("shared-state-config");
+    let path = root.join("alternate.json");
+    fs::write(root.join("ui.html"), "<html>test</html>").unwrap();
+    fs::write(
+        &path,
+        json!({
+            "daemon_http": {"enabled": true, "port": 39500},
+            "daemon_web_host": {"enabled": true, "index_html_path": "ui.html"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let args = RunOverrides {
+        config: Some(path),
+        ..RunOverrides::default()
+    };
+    let options = Options::for_run(&root.join("daemon"), &args).unwrap();
+    assert_eq!(options.http.port, 39500);
+    assert_eq!(options.web_host.index_html_path, Some(root.join("ui.html")));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn staging_daemon_run_isolates_local_api_and_lock_from_production() {
+    let root = temp_root("staging-isolation");
+    let prod_daemon = root.join("daemon");
+    let staging_daemon = prod_daemon.join(STAGING_STATE_SUBDIR);
+    fs::create_dir_all(&prod_daemon).unwrap();
+
+    let mut opts = Options::for_daemon_dir(&staging_daemon).unwrap();
+    opts.apply_runtime_overrides(true, Some(DEFAULT_HTTP_PORT));
+
+    with_live_daemon(&staging_daemon, opts, |port, token| {
+        let (code, _, hz_body) = raw_http_get(port, "/healthz", Some(token));
+        assert_eq!(code, 200);
+        let hz_json: Value = serde_json::from_str(&hz_body).unwrap();
+        assert_eq!(hz_json["environment"], ENVIRONMENT_STAGING);
+
+        let (health_code, _, health_body) = raw_http_get(port, "/v1/health", None);
+        assert_eq!(health_code, 200);
+        let health_json: Value = serde_json::from_str(&health_body).unwrap();
+        assert_eq!(health_json["environment"], ENVIRONMENT_STAGING);
+
+        let (status_code, _, status_body) = raw_http_get(port, "/v1/status", Some(token));
+        assert_eq!(status_code, 200);
+        let status_json: Value = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(status_json["environment"], ENVIRONMENT_STAGING);
+        assert_eq!(status_json["status"]["environment"], ENVIRONMENT_STAGING);
+
+        let (dash_code, _, dash_body) = raw_http_get(port, "/v1/dashboard/snapshot", Some(token));
+        assert_eq!(dash_code, 200);
+        let dash_json: Value = serde_json::from_str(&dash_body).unwrap();
+        assert_eq!(dash_json["environment"], ENVIRONMENT_STAGING);
+
+        assert!(staging_daemon.join("local-api.json").exists());
+        assert!(staging_daemon.join("daemon.lock").exists());
+        assert!(!prod_daemon.join("local-api.json").exists());
+        assert!(!prod_daemon.join("daemon.lock").exists());
+    });
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn staging_state_dir_loads_skill_config_from_skill_root() {
+    const CONFIGURED_HTTP_PORT: u16 = 39444;
+    let root = temp_root("staging-skill-config");
+    let skill_dir = root.join("usage-ledger");
+    let prod_daemon = skill_dir.join("daemon");
+    let staging_daemon = prod_daemon.join(STAGING_STATE_SUBDIR);
+    fs::create_dir_all(&staging_daemon).unwrap();
+
+    assert_eq!(
+        resolve_skill_dir_for_state_dir(&prod_daemon),
+        Some(skill_dir.clone())
+    );
+    assert_eq!(
+        resolve_skill_dir_for_state_dir(&staging_daemon),
+        Some(skill_dir.clone())
+    );
+    assert_eq!(resolve_skill_dir_for_state_dir(Path::new("staging")), None);
+    assert_eq!(
+        resolve_skill_dir_for_state_dir(Path::new("daemon/staging")),
+        None
+    );
+
+    fs::write(
+        skill_dir.join(CONFIG_FILE),
+        json!({
+            "daemon_http": {"enabled": true, "port": CONFIGURED_HTTP_PORT},
+            "daemon_schedules": {"enabled": true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let opts = Options::for_daemon_dir(&staging_daemon).unwrap();
+    assert!(opts.http.enabled);
+    assert_eq!(opts.http.port, CONFIGURED_HTTP_PORT);
+    assert!(opts.schedules.enabled);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn staging_and_production_daemons_isolate_state_ports_tokens_and_environment() {
+    let root = temp_root("staging-vs-prod-isolation");
+    let prod_daemon = root.join("daemon");
+    let staging_daemon = prod_daemon.join(STAGING_STATE_SUBDIR);
+    fs::create_dir_all(&prod_daemon).unwrap();
+
+    let mut prod_opts = Options::for_daemon_dir(&prod_daemon).unwrap();
+    prod_opts.apply_runtime_overrides(false, Some(DEFAULT_HTTP_PORT));
+
+    let mut staging_opts = Options::for_daemon_dir(&staging_daemon).unwrap();
+    staging_opts.apply_runtime_overrides(true, Some(DEFAULT_HTTP_PORT));
+
+    with_live_daemon(&prod_daemon, prod_opts, |prod_port, prod_token| {
+        with_live_daemon(
+            &staging_daemon,
+            staging_opts,
+            |staging_port, staging_token| {
+                // Distinct loopback ports and bearer tokens.
+                assert_ne!(prod_port, staging_port);
+                assert_ne!(prod_token, staging_token);
+
+                // Distinct state dirs with separate locks and local-api.json files.
+                assert!(prod_daemon.join("local-api.json").exists());
+                assert!(prod_daemon.join("daemon.lock").exists());
+                assert!(staging_daemon.join("local-api.json").exists());
+                assert!(staging_daemon.join("daemon.lock").exists());
+
+                // Cross-environment bearer tokens must be rejected (401).
+                let (wrong_on_staging, _, _) =
+                    raw_http_get(staging_port, "/v1/status", Some(prod_token));
+                assert_eq!(wrong_on_staging, 401);
+                let (wrong_on_prod, _, _) =
+                    raw_http_get(prod_port, "/v1/status", Some(staging_token));
+                assert_eq!(wrong_on_prod, 401);
+
+                // /v1/health reports distinct environments without authentication.
+                let (prod_h_code, _, prod_h_body) = raw_http_get(prod_port, "/v1/health", None);
+                assert_eq!(prod_h_code, 200);
+                let prod_health: Value = serde_json::from_str(&prod_h_body).unwrap();
+                assert_eq!(prod_health["environment"], ENVIRONMENT_PRODUCTION);
+
+                let (stg_h_code, _, stg_h_body) = raw_http_get(staging_port, "/v1/health", None);
+                assert_eq!(stg_h_code, 200);
+                let stg_health: Value = serde_json::from_str(&stg_h_body).unwrap();
+                assert_eq!(stg_health["environment"], ENVIRONMENT_STAGING);
+
+                // /v1/status reports distinct environments with matching tokens.
+                let (prod_s_code, _, prod_s_body) =
+                    raw_http_get(prod_port, "/v1/status", Some(prod_token));
+                assert_eq!(prod_s_code, 200);
+                let prod_status: Value = serde_json::from_str(&prod_s_body).unwrap();
+                assert_eq!(prod_status["environment"], ENVIRONMENT_PRODUCTION);
+                assert_eq!(prod_status["status"]["environment"], ENVIRONMENT_PRODUCTION);
+
+                let (stg_s_code, _, stg_s_body) =
+                    raw_http_get(staging_port, "/v1/status", Some(staging_token));
+                assert_eq!(stg_s_code, 200);
+                let stg_status: Value = serde_json::from_str(&stg_s_body).unwrap();
+                assert_eq!(stg_status["environment"], ENVIRONMENT_STAGING);
+                assert_eq!(stg_status["status"]["environment"], ENVIRONMENT_STAGING);
+            },
+        );
+    });
+
+    let _ = fs::remove_dir_all(&root);
+}
