@@ -207,7 +207,7 @@ mod schedule_routes {
     }
 
     #[test]
-    fn schedule_direct_retries_transient_failure_without_claim() {
+    fn schedule_direct_releases_claim_before_transient_retry() {
         struct Transient(AtomicUsize);
         impl PromptExecutor for Transient {
             fn execute(
@@ -238,13 +238,10 @@ mod schedule_routes {
         let service = access.service().unwrap();
         service.request_run(id, 1).unwrap();
         assert_eq!(service.tick(1).retried, 1);
+        let marker = dir.join("schedule-outputs").join(id).join("1.started");
+        assert!(!marker.exists());
         assert_eq!(service.tick(60001).succeeded, 1);
-        assert!(
-            !dir.join("schedule-outputs")
-                .join(id)
-                .join("1.started")
-                .exists()
-        );
+        assert!(marker.exists());
     }
 
     #[test]
@@ -323,6 +320,12 @@ mod schedule_routes {
             &reopened,
             &get(&schedule_item(id), &schedule_auth()),
         ));
+        let receipt = &detail["schedule"]["run_history"][0];
+        let expected = format!("[codex/fake] {}", "🪐".repeat(20000));
+        assert_eq!(receipt["original_bytes"], expected.len());
+        assert_eq!(receipt["truncated"], true);
+        let artifact = dir.join(receipt["artifact_ref"].as_str().unwrap());
+        assert_eq!(std::fs::read_to_string(artifact).unwrap(), expected);
         let output = detail["schedule"]["run_history"][0]["output"]
             .as_str()
             .unwrap();
