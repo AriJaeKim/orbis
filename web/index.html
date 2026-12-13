@@ -70355,6 +70355,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   let allDelegates = [];
   let delegatesLoadedOnce = false;
   let activeFilter = "all";
+  let activeSidebarTab = "threads";
   let activeThreadId = null;
   let searchTimer = null;
   const MAIN_CONSOLE_ID = "main-console";
@@ -73685,7 +73686,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const sbWorkersRefreshBtn = document.getElementById("fwSidebarWorkersRefreshBtn");
   const sbWorkersInspectorBtn = document.getElementById("fwSidebarWorkersInspectorBtn");
 
-  let activeSidebarTab = "threads";
   let activeWorkerFilter = "all";
   let selectedWorkerKey = null;
   let allAdhocThreads = [];
