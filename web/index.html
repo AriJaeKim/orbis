@@ -98384,9 +98384,9 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 :root[data-fw-surface="transparent"] body .fw-card,
 :root[data-fw-surface="transparent"] body .fwm-card,
 :root[data-fw-surface="transparent"] body .fw-section-card,
-:root[data-fw-surface="transparent"] body .fw-proj-card,
-:root[data-fw-surface="transparent"] body .fw-proj-detail-card,
-:root[data-fw-surface="transparent"] body .fw-proj-detail-top,
+:root[data-fw-surface="transparent"] body :is(.fw-proj-card, .fw-proj-detail-card, .fw-proj-detail-top),
+/* Match the Projects tab ID so its opaque card fill yields to the theme. */
+:root[data-fw-surface="transparent"] #tab-quotas :is(.fw-proj-card, .fw-proj-detail-card, .fw-proj-detail-top),
 :root[data-fw-surface="transparent"] body .fw-wave-card,
 :root[data-fw-surface="transparent"] body .fw-ov-pin-card,
 :root[data-fw-surface="transparent"] body .overview-prov-card,
