@@ -6318,7 +6318,7 @@ fn provider_aliases(provider: ProviderKind) -> &'static [&'static str] {
     match provider {
         ProviderKind::Claude => &["claude", "anthropic"],
         ProviderKind::Codex => &["codex", "openai"],
-        ProviderKind::Antigravity => &["antigravity", "gemini"],
+        ProviderKind::Antigravity => &["antigravity", "gemini", "agy"],
         ProviderKind::Bonsai => &["bonsai"],
     }
 }
@@ -6337,7 +6337,7 @@ fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
     match provider {
         "claude" | "anthropic" => &["claude", "anthropic"],
         "codex" | "openai" => &["codex", "openai"],
-        "antigravity" | "gemini" => &["antigravity", "gemini"],
+        "antigravity" | "gemini" | "agy" => &["antigravity", "gemini", "agy"],
         "bonsai" => &["bonsai"],
         "qwen4" | "qwen4_local" => &["qwen4", "qwen4_local", "local"],
         "local" => &["local", "qwen4", "qwen4_local", "bonsai"],

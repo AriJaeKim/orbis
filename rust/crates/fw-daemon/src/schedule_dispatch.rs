@@ -176,12 +176,14 @@ impl LoopbackServer {
         }
         let completions = Arc::new(Completions::default());
         svc.subscribe(completions.clone());
+        let mut web = private_web
+            .unwrap_or_else(|| self.web_host.clone())
+            .for_schedule()
+            .with_prompt_threads(svc.thread_store())
+            .with_prompt_wake_inbox(svc.wake_inbox());
+        web.t3_quota = self.t3_quota.clone();
         let _ = routes.set(ScheduleRoutes {
-            web: private_web
-                .unwrap_or_else(|| self.web_host.clone())
-                .for_schedule()
-                .with_prompt_threads(svc.thread_store())
-                .with_prompt_wake_inbox(svc.wake_inbox()),
+            web,
             sessions: svc,
             policy: self.auto_policy.clone(),
             eval: self.provider_eval.clone(),
