@@ -128,7 +128,7 @@ class ObjectChecks(unittest.TestCase):
         candidate = self.tree({"two.js": "y\n"})
         Path("two.js").write_bytes(b"\xff")
         command = [
-            sys.executable, "-I", "-X", "utf8", "-c",
+            sys.executable, "-I", "-B", "-X", "utf8", "-c",
             "import sys,runpy; sys.path.insert(0,sys.argv.pop(1)); "
             "runpy.run_module('file_size',run_name='__main__')",
             str(ROOT / "tools"), "--candidate-tree", candidate.tree.oid,
