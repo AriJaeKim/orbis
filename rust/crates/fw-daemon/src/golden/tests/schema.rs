@@ -83,7 +83,7 @@ fn rejects_untrusted_content_without_echo_or_partial_bundle() {
         r#""Bearer test""#,
         r#""C:\\private""#,
         r#""\u0073k-test""#,
-        r#""a@b.com""#,
+        r#""a@example.com""#,
         r#""/tmp/data""#,
         r#""https://example.org""#,
         r#""ghp_fake""#,

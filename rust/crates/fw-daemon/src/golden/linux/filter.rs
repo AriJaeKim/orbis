@@ -36,7 +36,7 @@ fn ret(value: u32) -> sock_filter {
     op(BPF_RET | BPF_K, value, 0, 0)
 }
 
-pub(super) fn install(probe: bool) -> bool {
+pub(in crate::golden) fn install(probe: bool) -> bool {
     if !cfg!(all(target_pointer_width = "64", target_endian = "little")) {
         return false;
     }

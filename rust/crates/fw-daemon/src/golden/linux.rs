@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod filter;
+pub(super) mod filter;
 const CONTROL: i32 = 3;
 const PROBE: &str = "--probe";
 const CASE: &str = "--case";
@@ -26,9 +26,9 @@ use super::worker::{self, DONE};
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const PIPE_CHUNK_BYTES: usize = 4096;
 
-fn confined_case(mut input: File, mut output: File) -> Result<()> {
-    let mut bytes = Vec::new();
-    (&mut input)
+fn confined_case(input: &mut File, output: &mut File) -> Result<()> {
+    let mut bytes = Vec::with_capacity(MAX_GOLDEN_BODY_BYTES + 1);
+    input
         .take(MAX_GOLDEN_BODY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| HELD)?;
@@ -50,8 +50,6 @@ fn confined_case(mut input: File, mut output: File) -> Result<()> {
         return Err(HELD);
     }
     output.write_all(&bytes).map_err(|_| HELD)?;
-    // Do not close descriptors inside the filter. exit_group releases them.
-    std::mem::forget((input, output));
     Ok(())
 }
 
@@ -77,14 +75,15 @@ pub fn child() -> ExitCode {
         }
         libc::close(libc::STDERR_FILENO);
         let mut control = File::from_raw_fd(CONTROL);
-        let input = File::from_raw_fd(libc::STDIN_FILENO);
-        let output = File::from_raw_fd(libc::STDOUT_FILENO);
+        // Keep all descriptors alive until _exit, even on parse or write failure.
+        let mut input = File::from_raw_fd(libc::STDIN_FILENO);
+        let mut output = File::from_raw_fd(libc::STDOUT_FILENO);
         let ok = filter::install(probe)
             && control.write_all(handshake()).is_ok()
             && if probe {
                 filter::challenge() && worker::deny_effect(&mut control).is_err()
             } else {
-                confined_case(input, output).is_ok()
+                confined_case(&mut input, &mut output).is_ok()
             }
             && control.write_all(&[DONE]).is_ok();
         libc::_exit(if ok {
@@ -149,7 +148,7 @@ pub fn invoke(
     if payload.len() > MAX_GOLDEN_BODY_BYTES {
         return Err(HELD);
     }
-    let (mut monitor, channel) = io::pipe().map_err(|_| UNAVAILABLE)?;
+    let (monitor, channel) = io::pipe().map_err(|_| UNAVAILABLE)?;
     let image = pin(&install.image).map_err(|_| UNAVAILABLE)?;
     let control_fd = channel.as_raw_fd();
     let executable = image.as_raw_fd();
@@ -177,6 +176,16 @@ pub fn invoke(
     }
     let mut child = cmd.spawn().map_err(|_| UNAVAILABLE)?;
     drop(channel);
+    supervise(&mut child, monitor, req.is_none(), &payload, stop)
+}
+
+pub(super) fn supervise(
+    child: &mut std::process::Child,
+    mut monitor: io::PipeReader,
+    probe: bool,
+    payload: &[u8],
+    stop: Instant,
+) -> Result<Option<Output>> {
     let result = (|| {
         let mut input = child.stdin.take();
         let mut output = child.stdout.take().ok_or(HELD)?;
@@ -189,7 +198,7 @@ pub fn invoke(
         // The disposable probe must demonstrate that even a caught denial is
         // observable. Case workers have no probe phase or denial exemptions.
         let mut identity = handshake().to_vec();
-        if req.is_none() {
+        if probe {
             identity.push(worker::VIOLATION);
         }
         let ready = identity.as_slice();
@@ -226,7 +235,7 @@ pub fn invoke(
             }
             std::thread::sleep(POLL_INTERVAL);
         }
-        if req.is_none() {
+        if probe {
             return if data.is_empty() { Ok(None) } else { Err(HELD) };
         }
         if sent != payload.len() {

@@ -6,7 +6,11 @@ import math
 import os
 import re
 import sys
-from pathlib import PureWindowsPath
+import stat
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path, PureWindowsPath
 
 MAX_MANIFEST_BYTES = 1 << 20
 
@@ -317,16 +321,27 @@ def verify_golden(files, profile, pub):
     raise Refused('invalid golden sidecar')
 
 
-def sign_golden(root, profile, seed, pub, record=None):
-    def read(name, limit):
-        path = os.path.join(root, name)
-        if os.path.islink(path) or not os.path.isfile(path):
-            raise Refused('missing or linked golden input ' + name)
-        return read_bytes(path, name, limit)
+def regular(path, directory=False):
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise Refused('missing golden input ' + path.name) from exc
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise Refused('invalid or linked golden input ' + path.name)
+    return path
 
-    identity = record if record is not None else read(BUILD_RECORD, MAX_FRAME_BYTES)
-    files = {n: read(n, MAX_IMAGE_BYTES) for b in GOLDEN_BINS for n in (b, b + '.exe')
-             if os.path.lexists(os.path.join(root, n))}
+
+def sign_golden(root, profile, seed, pub):
+    root = regular(Path(root), directory=True)
+    identity = read_bytes(regular(root / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES)
+    golden_identity(identity)
+    files = {n: read_bytes(regular(root / n), n, MAX_IMAGE_BYTES)
+             for b in GOLDEN_BINS for n in (b, b + '.exe') if os.path.lexists(root / n)}
+    return sign_images(files, profile, seed, pub, identity)
+
+
+def sign_images(files, profile, seed, pub, identity):
     doc = golden_fields(files, profile, identity)
     doc['signature'] = ED.to_hex(ED.sign(seed, canonical_json(doc)))
     files[GOLDEN_FILE] = canonical_json(doc)
@@ -352,44 +367,87 @@ def golden_profile(spec, entries=None, zip_bytes=None):
     return spec
 
 
-def clean_export():
-    """Export the pinned commit for a locked build, excluding ignored local files."""
-    import subprocess
-    import tarfile
-    import tempfile
-    from pathlib import Path
+NATIVE_TARGETS = {
+    'x86_64-unknown-linux-gnu': 'linux-x86_64',
+    'x86_64-pc-windows-msvc': 'windows-x86_64',
+    'aarch64-apple-darwin': 'macos-arm64',
+    'x86_64-apple-darwin': 'macos-x86_64',
+}
+
+
+def clean_export(targets=None):
+    """Create a fresh build tree, or recheck it against git before signing."""
     sha = os.environ['GITHUB_SHA']
+    status = subprocess.check_output(['git', 'status', '--porcelain', '-z', '--untracked-files=all'])
+    allowed = (b'?? staging/', b'?? release-out/') if targets is None else ()
     if (not re.fullmatch('[0-9a-f]{40}', sha)
             or subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() != sha
-            or subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'])):
+            or any(line and not line.startswith(allowed) for line in status.split(b'\0'))):
         raise Refused('release requires a clean pinned checkout')
     export = Path(os.environ['RUNNER_TEMP']) / 'orbis-native'
-    export.mkdir(mode=0o700)
+    output = export.with_name('orbis-native-target')
     with tempfile.TemporaryFile() as archive:
         subprocess.run(['git', 'archive', '--format=tar', sha], stdout=archive, check=True)
         archive.seek(0)
         with tarfile.open(fileobj=archive) as bundle:
-            bundle.extractall(export, filter='data')
+            if targets is not None:
+                if not targets or not set(targets) <= NATIVE_TARGETS.keys():
+                    raise Refused('invalid native build targets')
+                export.mkdir(mode=0o700)
+                bundle.extractall(export, filter='data')
+                output.mkdir(mode=0o700)
+                for target in targets:
+                    (output / target).mkdir()
+                    (output / target / BUILD_RECORD).write_bytes(canonical_json(
+                        dict(clean=True, commit_sha=sha, target=target, protocol=1)))
+                return
+            regular(export, directory=True)
+            expected = set()
+            for member in bundle:
+                path = regular(export / member.name, directory=member.isdir())
+                expected.add(path)
+                if not member.isdir() and (not member.isfile() or
+                        read_bytes(path, member.name, member.size) != bundle.extractfile(member).read()):
+                    raise Refused('modified native build source')
+            if set(export.rglob('*')) != expected:
+                raise Refused('unexpected native build source')
+    return regular(output, directory=True)
 
 
-def native_archive(root, target, seed):
+def native_archive(root, output, seed):
     """Sign staged final bytes only, then independently read back the archive."""
-    import tarfile
     import zipfile
-    from pathlib import Path
-    root = Path(root)
-    pub = load_public_key(os.path.join(PKG, 'rust', 'assets', 'update_key.pub'))
-    record = canonical_json(dict(clean=True, commit_sha=os.environ['GITHUB_SHA'], target=target, protocol=1))
-    sidecar = sign_golden(root, 'full', seed, pub, record)
-    with (root / GOLDEN_FILE).open('xb') as stream:
-        stream.write(sidecar)
+    regular(root, directory=True)
+    raw = read_bytes(regular(root / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES)
+    doc = golden_identity(raw)
+    target = doc['target']
+    if (doc['commit_sha'] != os.environ['GITHUB_SHA'] or target not in NATIVE_TARGETS
+            or root.name != f"fleet-watch-{os.environ['RELEASE_TAG']}-{NATIVE_TARGETS[target]}"):
+        raise Refused('native build identity does not match pinned release')
+    build = regular(output / target, directory=True)
+    if read_bytes(regular(build / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES) != raw:
+        raise Refused('native build record differs from clean export')
+    binaries = regular(build / 'release', directory=True)
     suffix = '.exe' if '-windows-' in target else ''
     names = [b + suffix for b in (*GOLDEN_BINS, 'fleet-watch', 'fw-hook-shim', 'fw-mcp')]
+    files = {}
+    for name in names:
+        staged = read_bytes(regular(root / name), name, MAX_IMAGE_BYTES)
+        if not staged or staged != read_bytes(regular(binaries / name), name, MAX_IMAGE_BYTES):
+            raise Refused('staged binary differs from build output')
+        if name.removesuffix('.exe') in GOLDEN_BINS:
+            files[name] = staged
+    for name in ('LICENSE', 'NOTICE'):
+        regular(root / name)
+    pub = load_public_key(os.path.join(PKG, 'rust', 'assets', 'update_key.pub'))
+    sidecar = sign_images(files, 'full', seed, pub, raw)
+    del files, staged
+    with (root / GOLDEN_FILE).open('xb') as stream:
+        stream.write(sidecar)
     names.extend([GOLDEN_FILE, 'LICENSE', 'NOTICE'])
-    if any((root / n).is_symlink() or not (root / n).is_file() for n in names):
-        raise Refused('unexpected native stage')
     dest = Path('release-out') / (root.name + ('.zip' if suffix else '.tar.gz'))
     dest.parent.mkdir(exist_ok=True)
+    regular(dest.parent, directory=True)
     if suffix:
         with zipfile.ZipFile(dest, 'x', zipfile.ZIP_DEFLATED) as z:
             for name in names:
@@ -403,22 +461,27 @@ def native_archive(root, target, seed):
         with tarfile.open(dest) as tar:
             files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
     verify_golden(files, 'full', pub)
-    Path(str(dest) + '.sha256').write_text(sha256_file(dest) + '  ' + dest.name + '\n', encoding='ascii')
+    with Path(str(dest) + '.sha256').open('x', encoding='ascii') as checksum:
+        checksum.write(sha256_file(dest) + '  ' + dest.name + '\n')
+
+
+def sign_native():
+    try:
+        key = ED.from_hex(os.environ.pop('ORBIS_GOLDEN_RELEASE_SEED', ''), ED.SEED_LEN)
+    except ValueError:
+        raise SystemExit('missing or invalid release signing key') from None
+    stages = list(regular(Path('staging'), directory=True).glob('fleet-watch-*'))
+    if not stages:
+        raise Refused('missing native staging directory')
+    output = clean_export()
+    for directory in stages:
+        native_archive(directory, output, key)
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['export']:
-        clean_export()
+    if sys.argv[1:2] == ['export']:
+        clean_export(sys.argv[2:])
     elif sys.argv[1:] == ['sign-native']:
-        from pathlib import Path
-        try:
-            key = ED.from_hex(os.environ.pop('ORBIS_GOLDEN_RELEASE_SEED', ''), ED.SEED_LEN)
-        except ValueError:
-            raise SystemExit('missing or invalid release signing key') from None
-        stages = list(Path('staging').glob('fleet-watch-*'))
-        if not stages:
-            raise Refused('missing native staging directory')
-        for directory in stages:
-            native_archive(directory, (directory / BUILD_RECORD).read_text(encoding='ascii').strip(), key)
+        sign_native()
     else:
-        raise SystemExit('expected export or sign-native')
+        raise SystemExit('expected export TARGET... or sign-native')

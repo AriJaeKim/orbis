@@ -545,15 +545,16 @@ fn trigram_overlap(
             window[1] = window[2];
             window[2] = ch;
         }
-        if !window[0].is_whitespace() && !window[1].is_whitespace() && !window[2].is_whitespace() {
-            if let Some(&id) = query_trigrams.get(&window)
-                && !seen_query_trigrams[id]
-            {
-                seen_query_trigrams[id] = true;
-                overlap += 1;
-                if overlap == target {
-                    break;
-                }
+        if !window[0].is_whitespace()
+            && !window[1].is_whitespace()
+            && !window[2].is_whitespace()
+            && let Some(&id) = query_trigrams.get(&window)
+            && !seen_query_trigrams[id]
+        {
+            seen_query_trigrams[id] = true;
+            overlap += 1;
+            if overlap == target {
+                break;
             }
         }
     }

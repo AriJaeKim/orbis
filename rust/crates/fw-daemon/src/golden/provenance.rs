@@ -61,7 +61,7 @@ fn name(bin: &str) -> String {
     format!("{bin}{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn verify(raw: &[u8]) -> Result<Signed> {
+fn verify(raw: &[u8], commit: &str, public_key: &[u8]) -> Result<Signed> {
     let value = trace(raw, MAX_GOLDEN_BODY_BYTES)?;
     let s: Signed = serde_json::from_value(value).map_err(|_| UNAVAILABLE)?;
     if encode(&s)? != raw
@@ -69,8 +69,8 @@ fn verify(raw: &[u8]) -> Result<Signed> {
         || s.version != VERSION
         || s.protocol != VERSION
         || !s.clean
-        || COMMIT.is_empty()
-        || s.commit_sha != COMMIT
+        || commit.is_empty()
+        || s.commit_sha != commit
         || s.target != TARGET
         || !matches!(
             s.profile.as_str(),
@@ -81,7 +81,7 @@ fn verify(raw: &[u8]) -> Result<Signed> {
     {
         return Err(UNAVAILABLE);
     }
-    let pubkey = std::str::from_utf8(EMBEDDED_UPDATE_KEY)
+    let pubkey = std::str::from_utf8(public_key)
         .map_err(|_| UNAVAILABLE)?
         .trim();
     let key = hex::decode(pubkey).map_err(|_| UNAVAILABLE)?;
@@ -138,13 +138,13 @@ pub fn check(local: bool) -> Result<Install> {
         return Err(UNAVAILABLE);
     }
     let (signed, manifest) = if local {
-        if dir.join(SIDECAR).try_exists().map_err(|_| UNAVAILABLE)? {
+        if storage::regular_exists_no_follow(&dir.join(SIDECAR)).map_err(|_| UNAVAILABLE)? {
             return Err(UNAVAILABLE);
         }
         (None, None)
     } else {
         let raw = read(&dir.join(SIDECAR), MAX_GOLDEN_BODY_BYTES)?;
-        let s = verify(&raw).map_err(|_| UNAVAILABLE)?;
+        let s = verify(&raw, COMMIT, EMBEDDED_UPDATE_KEY).map_err(|_| UNAVAILABLE)?;
         binary(dir, DAEMON, Some(&s))?;
         (Some(s), Some(hash(&raw)))
     };
@@ -185,4 +185,98 @@ pub fn check(local: bool) -> Result<Install> {
 #[cfg(target_os = "linux")]
 pub fn handshake() -> &'static [u8] {
     &FRAME
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::fs;
+
+    const REV: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn fixture() -> Signed {
+        let artifacts = [DAEMON, CLI, WORKER]
+            .into_iter()
+            .map(|bin| {
+                let bytes = [bin.as_bytes(), &FRAME].concat();
+                (
+                    bin.to_owned(),
+                    Artifact {
+                        file: name(bin),
+                        bytes: bytes.len() as u64,
+                        sha256: hash(&bytes),
+                    },
+                )
+            })
+            .collect();
+        Signed {
+            version: VERSION,
+            kind: "orbis-golden".into(),
+            commit_sha: REV.into(),
+            clean: true,
+            target: TARGET.into(),
+            profile: "full".into(),
+            protocol: VERSION,
+            artifacts,
+            signature: String::new(),
+        }
+    }
+
+    fn sign(doc: &mut Signed, key: &SigningKey) -> Vec<u8> {
+        let sig = key.sign(&excluding(doc, "signature").unwrap());
+        doc.signature = hex::encode(sig.to_bytes());
+        encode(doc).unwrap()
+    }
+
+    #[test]
+    fn signature_covers_canonical_sidecar_and_all_artifacts() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = hex::encode(key.verifying_key().as_bytes());
+        let check = |raw: &[u8]| verify(raw, REV, public.as_bytes());
+        let mut doc = fixture();
+        let mut raw = sign(&mut doc, &key);
+        assert!(check(&raw).is_ok());
+        raw.push(b'\n');
+        assert!(check(&raw).is_err());
+        doc.artifacts.get_mut(WORKER).unwrap().bytes += 1;
+        assert!(check(&encode(&doc).unwrap()).is_err());
+        assert!(check(&sign(&mut doc, &SigningKey::from_bytes(&[8; 32]))).is_err());
+    }
+
+    #[test]
+    fn valid_signature_cannot_override_build_identity_or_profile_policy() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let public = hex::encode(key.verifying_key().as_bytes());
+        let mut doc = fixture();
+        let raw = sign(&mut doc, &key);
+        assert!(verify(&raw, &"b".repeat(40), public.as_bytes()).is_err());
+        assert!(verify(&raw, "", public.as_bytes()).is_err());
+        doc.target.push_str("-wrong");
+        assert!(verify(&sign(&mut doc, &key), REV, public.as_bytes()).is_err());
+        doc.target = TARGET.into();
+        doc.profile = "unknown".into();
+        assert!(verify(&sign(&mut doc, &key), REV, public.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn binary_requires_one_frame_and_matching_signed_bytes() {
+        let dir = storage::tests::temp_root("golden-image");
+        let path = dir.join(name(CLI));
+        let doc = fixture();
+        let image = [CLI.as_bytes(), &FRAME].concat();
+        fs::write(&path, &image).unwrap();
+        assert_eq!(binary(&dir, CLI, Some(&doc)).unwrap(), image);
+        for bad in [b"no frame".to_vec(), FRAME.repeat(2)] {
+            fs::write(&path, bad).unwrap();
+            assert!(binary(&dir, CLI, None).is_err());
+        }
+        // Same size and valid frame, different executable bytes.
+        let swapped = [DAEMON.as_bytes(), &FRAME].concat();
+        assert_eq!(swapped.len(), image.len());
+        fs::write(&path, swapped).unwrap();
+        assert!(binary(&dir, CLI, None).is_ok());
+        assert!(binary(&dir, CLI, Some(&doc)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

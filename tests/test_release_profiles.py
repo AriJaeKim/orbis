@@ -4,6 +4,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import subprocess
 from pathlib import Path
 import re
 import tempfile
@@ -308,30 +310,109 @@ class ReleaseProfileTests(unittest.TestCase):
             with self.assertRaises(uu.Refused):
                 uu.verify_golden({**files, key: changed}, "full", pub)
 
+    @contextlib.contextmanager
+    def native_build(self, targets):
+        uu = release.UU
+        repo = self.root / "repo"
+        repo.mkdir()
+        seed = release.read_seed(str(self.seed))
+        with contextlib.chdir(repo), patch.dict(os.environ, RUNNER_TEMP=str(self.root),
+                RELEASE_TAG="v1", ORBIS_GOLDEN_RELEASE_SEED=uu.ED.to_hex(seed)), \
+                patch.object(uu, "load_public_key", return_value=uu.ED.public_key(seed)):
+            subprocess.check_call(["git", "init", "-q"])
+            Path("src").mkdir()
+            Path("src/lib.rs").write_bytes(b"fixture")
+            subprocess.check_call(["git", "add", "src"])
+            subprocess.check_call(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.com",
+                                   "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"])
+            os.environ["GITHUB_SHA"] = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
+            uu.clean_export(targets)
+            stages = []
+            for target in targets:
+                build = self.root / "orbis-native-target" / target
+                stage = Path("staging") / ("fleet-watch-v1-" + uu.NATIVE_TARGETS[target])
+                stage.mkdir(parents=True)
+                stages.append(stage)
+                identity = (build / uu.BUILD_RECORD).read_bytes()
+                (stage / uu.BUILD_RECORD).write_bytes(identity)
+                (build / "release").mkdir()
+                for name in release.BINARIES:
+                    file = name + (".exe" if "-windows-" in target else "")
+                    image = name.encode() + uu.FRAME_START + identity + uu.FRAME_END
+                    (build / "release" / file).write_bytes(image)
+                    (stage / file).write_bytes(image)
+                for name in ["LICENSE", "NOTICE"]:
+                    (stage / name).write_text("test")
+            yield stages
+
     def test_native_archives_use_staged_bytes_and_exclude_build_control(self):
-        import os
         import tarfile
         import zipfile
         uu = release.UU
-        seed = release.read_seed(str(self.seed))
-        pub = uu.ED.public_key(seed)
-        with contextlib.chdir(self.root), patch.dict(os.environ, GITHUB_SHA="a"*40), \
-                patch.object(uu, "load_public_key", return_value=pub):
-            for suffix, target in [(".exe", "x86_64-pc-windows-msvc"), ("", "aarch64-apple-darwin")]:
-                root = self.root / target
-                root.mkdir()
-                identity = uu.canonical_json(dict(clean=True, commit_sha="a"*40, protocol=1, target=target))
-                for name in release.BINARIES:
-                    (root / (name + suffix)).write_bytes(name.encode() + uu.FRAME_START + identity + uu.FRAME_END)
-                for name in ["LICENSE", "NOTICE", uu.BUILD_RECORD]:
-                    (root / name).write_text("test")
-                uu.native_archive(root, target, seed)
-                archive = self.root / "release-out" / (target + (".zip" if suffix else ".tar.gz"))
-                with (zipfile.ZipFile(archive) if suffix else tarfile.open(archive)) as z:
-                    names = z.namelist() if suffix else z.getnames()
-                    self.assertIn(target + "/" + uu.GOLDEN_FILE, names)
-                    self.assertNotIn(target + "/" + uu.BUILD_RECORD, names)
+        with self.native_build(["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]) as stages:
+            uu.sign_native()
+            for stage, suffix in zip(stages, [".zip", ".tar.gz"]):
+                archive = Path("release-out") / (stage.name + suffix)
+                with (zipfile.ZipFile(archive) if suffix == ".zip" else tarfile.open(archive)) as z:
+                    names = z.namelist() if suffix == ".zip" else z.getnames()
+                    self.assertIn(stage.name + "/" + uu.GOLDEN_FILE, names)
+                    self.assertNotIn(stage.name + "/" + uu.BUILD_RECORD, names)
                 self.assertEqual(Path(str(archive) + ".sha256").read_text().split()[0], uu.sha256_file(archive))
+
+    def test_native_refuses_unverified_builds_before_signing(self):
+        uu = release.UU
+        target = "x86_64-unknown-linux-gnu"
+        with self.native_build([target]) as (stage,), patch.object(uu.ED, "sign") as sign:
+            record = stage / uu.BUILD_RECORD
+            raw = record.read_bytes()
+            doc = uu.golden_identity(raw)
+            seed = os.environ["ORBIS_GOLDEN_RELEASE_SEED"]
+            def reject():
+                os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
+                with self.assertRaises(uu.Refused):
+                    uu.sign_native()
+                sign.assert_not_called()
+                self.assertFalse((stage / uu.GOLDEN_FILE).exists())
+
+            for path, bad in [
+                (record, target.encode()), (record, raw + b"\n"), (record, b"x" * (uu.MAX_FRAME_BYTES + 1)),
+                (record, uu.canonical_json(dict(doc, clean=False))),
+                (record, uu.canonical_json(dict(doc, commit_sha="b"*40))),
+                (record, uu.canonical_json(dict(doc, target="aarch64-apple-darwin"))),
+                (self.root / "orbis-native-target" / target / uu.BUILD_RECORD, b"{}"),
+                (Path("src/lib.rs"), b"dirty"), (self.root / "orbis-native/src/lib.rs", b"modified"),
+                (stage / "fw-golden", b"swapped" + uu.FRAME_START + raw + uu.FRAME_END),
+            ]:
+                with self.subTest(path=path):
+                    original = path.read_bytes()
+                    path.write_bytes(bad)
+                    reject()
+                    path.write_bytes(original)
+            record.unlink()
+            reject()
+            record.mkdir()
+            reject()
+
+    def test_native_rejects_linked_stage_and_build_record(self):
+        uu = release.UU
+        with self.native_build(["x86_64-unknown-linux-gnu"]) as (stage,):
+            seed = os.environ["ORBIS_GOLDEN_RELEASE_SEED"]
+            for path in [stage, stage / uu.BUILD_RECORD]:
+                original = path.rename(self.root / path.name)
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(original if original.is_dir() else self.root / "package"),
+                                           str(path.absolute()))
+                else:
+                    path.symlink_to(original, target_is_directory=original.is_dir())
+                os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
+                with self.assertRaises(uu.Refused):
+                    uu.sign_native()
+                if os.name == "nt":
+                    path.rmdir()
+                else:
+                    path.unlink()
+                original.rename(path)
 
     def test_unknown_profile_rejected(self):
         with self.assertRaises(release.Stop):
