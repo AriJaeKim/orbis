@@ -16608,6 +16608,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span class="fw-min-summary">26 Nodes · Interactive 3D/2D Map</span>
               </div>
               <div class="orb-stage-header-actions">
+                <div class="orb-view-switch" id="orbViewSwitch" role="tablist" aria-label="Orbis view">
+                  <button type="button" class="orb-bar-btn is-active" id="orb-view-orbit" role="tab" data-orb-view="orbit" aria-selected="true" aria-controls="orb-stage-wrap" title="Show the live 3D orbit of your fleet">3D Orbit</button>
+                  <button type="button" class="orb-bar-btn" id="orb-view-tokecon" role="tab" data-orb-view="tokecon" aria-selected="false" aria-controls="orbTokEconMount" tabindex="-1" title="Show live Token Economics graphs">Token Economics</button>
+                </div>
                 <button type="button" class="orb-density-pill is-calm" id="orb-btn-density" aria-pressed="true" title="Switch Orbis between Calm (at-a-glance) and Detailed density">
                   <span class="orb-density-dot" aria-hidden="true"></span>
                   <span id="orb-density-label">Calm</span>
@@ -16669,6 +16673,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
             <div class="orb-stage-canvas-wrap" id="orb-stage-wrap">
               <div id="orbFlowchartMount" class="orb-flowchart-mount" hidden></div>
+              <div id="orbTokEconMount" class="orb-tokecon-mount" role="tabpanel" aria-label="Token Economics graphs" hidden></div>
               <div class="orb-stage-grid-bg" aria-hidden="true"></div>
               <span class="orb-reticle tl" aria-hidden="true"></span>
               <span class="orb-reticle tr" aria-hidden="true"></span>
@@ -46025,6 +46030,526 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   if (typeof module === "object" && module && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this));
 </script>
+<style id="fwTokenEconChartsStyle">
+  /* Token Economics SVG charts (window.FwTokenEconCharts). Theme tokens only, so Dark / Light / Glass / High-Contrast all work. */
+  .fwte-root { display: grid; gap: 14px; color: var(--ink, #e2e8f0); font-size: 12px; min-width: 0; }
+  .fwte-card { border: 1px solid var(--line, rgba(148,163,184,.25)); border-radius: 8px; padding: 10px 12px; background: transparent; min-width: 0; }
+  .fwte-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .fwte-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; color: var(--ink-2, #94a3b8); }
+  .fwte-badge { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; border: 1px solid rgba(245,158,11,.55); color: var(--ink, #e2e8f0); background: rgba(245,158,11,.12); white-space: nowrap; }
+  .fwte-svg { display: block; width: 100%; height: auto; max-width: 100%; overflow: visible; }
+  .fwte-text { fill: var(--ink-2, #94a3b8); font: 10px var(--font-mono, ui-monospace, monospace); }
+  .fwte-text-strong { fill: var(--ink, #e2e8f0); font: 600 11px var(--font-mono, ui-monospace, monospace); }
+  .fwte-text-big { fill: var(--ink, #e2e8f0); font: 700 16px var(--font-mono, ui-monospace, monospace); }
+  .fwte-grid { stroke: var(--line, rgba(148,163,184,.25)); stroke-width: 1; }
+  .fwte-axis { stroke: var(--line-strong, rgba(148,163,184,.45)); stroke-width: 1; }
+  .fwte-bar { fill: var(--accent, #38bdf8); opacity: .8; }
+  .fwte-col:hover .fwte-bar, .fwte-col:focus .fwte-bar { opacity: 1; }
+  .fwte-hit { fill: transparent; }
+  .fwte-col:hover .fwte-hit { fill: var(--accent-soft, rgba(56,189,248,.14)); }
+  .fwte-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .fwte-dot-partial { fill: var(--bg-card, #0b1220); stroke-width: 2; }
+  .fwte-unpriced-mark { stroke: var(--ink-2, #94a3b8); stroke-width: 1.5; }
+  .fwte-track { fill: none; stroke: var(--line-strong, rgba(148,163,184,.35)); }
+  .fwte-hbar-track { fill: var(--line, rgba(148,163,184,.2)); }
+  .fwte-hbar { fill: var(--accent, #38bdf8); opacity: .85; }
+  .fwte-row:hover .fwte-hbar { opacity: 1; }
+  .fwte-badge-rect { fill: rgba(245,158,11,.14); stroke: rgba(245,158,11,.6); }
+  .fwte-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 6px; font-size: 11.5px; color: var(--ink-2, #94a3b8); }
+  .fwte-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .fwte-swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .fwte-compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 220px); gap: 14px; align-items: start; }
+  .fwte-gauge { min-width: 0; display: grid; gap: 4px; justify-items: center; }
+  .fwte-donut-wrap { display: grid; grid-template-columns: minmax(150px, 210px) minmax(0, 1fr); gap: 14px; align-items: center; }
+  .fwte-donut-legend { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .fwte-donut-legend li { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto auto; gap: 8px; align-items: center; font-size: 12px; }
+  .fwte-donut-legend .fwte-num { font-family: var(--font-mono, ui-monospace, monospace); color: var(--ink, #e2e8f0); }
+  .fwte-donut-legend .fwte-dim { color: var(--ink-2, #94a3b8); font-family: var(--font-mono, ui-monospace, monospace); }
+  .fwte-empty { border: 1px dashed var(--line-strong, rgba(148,163,184,.4)); border-radius: 8px; padding: 16px 14px; color: var(--ink-2, #94a3b8); font-size: 12.5px; line-height: 1.5; }
+  .fwte-empty strong { color: var(--ink, #e2e8f0); display: block; margin-bottom: 4px; }
+  .fwte-empty-inline { padding: 10px 4px; color: var(--ink-2, #94a3b8); font-size: 12px; }
+  .fwte-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .fwte-range { display: inline-flex; gap: 4px; }
+  .fwte-btn { background: transparent; border: 1px solid var(--line-strong, rgba(148,163,184,.3)); color: var(--ink-2, inherit); border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; }
+  .fwte-btn:hover { color: var(--ink, #e2e8f0); }
+  .fwte-btn.is-active { color: var(--ink, #e2e8f0); border-color: var(--accent, #38bdf8); background: var(--accent-soft, rgba(56,189,248,.14)); font-weight: 600; }
+  .fwte-btn:focus-visible { outline: 2px solid var(--accent, #38bdf8); outline-offset: 2px; }
+  .fwte-meta { font-size: 11px; color: var(--ink-2, #94a3b8); font-family: var(--font-mono, ui-monospace, monospace); }
+  @media (max-width: 720px) { .fwte-compare, .fwte-donut-wrap { grid-template-columns: minmax(0, 1fr); } }
+
+  /* Orbis page Visualizer: 3D Orbit | Token Economics view switcher. */
+  .orb-view-switch { display: inline-flex; gap: 4px; align-items: center; }
+  .orb-view-switch .orb-bar-btn[aria-selected="true"] { color: var(--orb-text, var(--ink)); border-color: var(--orb-accent, var(--accent)); }
+  #orbTokEconMount { position: absolute; inset: 0; z-index: 12; overflow: auto; overscroll-behavior: contain; padding: 12px; box-sizing: border-box; background: var(--orb-bg-inset, var(--bg-card, #0b1220)); color: var(--orb-text, var(--ink, #e2e8f0)); }
+  #orbTokEconMount[hidden] { display: none !important; }
+  #orb-stage-wrap.orb-stage-canvas-wrap.is-tokecon { height: clamp(420px, 78vh, 760px); }
+  #orb-stage-wrap.orb-stage-canvas-wrap.is-tokecon > :not(#orbTokEconMount) { visibility: hidden !important; pointer-events: none !important; }
+  #orbStageShell[data-orb-view="tokecon"] .orb-stage-header-actions > :not(.orb-view-switch) { display: none !important; }
+</style>
+<script id="fwTokenEconChartsScript">
+(() => {
+  "use strict";
+  /* Reusable, dependency-free SVG chart module for /v1/token-economics.
+   * Honest data only: unknown cost is never drawn as $0, partial pricing is badged, and with no daemon payload
+   * the charts show an empty state (nothing is ever synthesized). One shared store feeds every mount, so the
+   * Token Economics panel and the Orbis visualizer never fetch twice. */
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const MAX_PERCENT = 100;
+  const RANGE_KEYS = ["7d", "30d", "all"];
+  const DEFAULT_RANGE = "all";
+
+  const GEOM = Object.freeze({
+    trend: Object.freeze({ w: 640, h: 230, padL: 54, padR: 54, padT: 14, padB: 28, barFill: 0.72, barMinPx: 1.5, yTicks: 4, xLabelsMax: 5, lineWidth: 2, markerR: 3.2, unpricedMarkHalf: 3 }),
+    donut: Object.freeze({ size: 200, outerR: 88, innerR: 56, sliceGapRad: 0.015, maxGapShare: 0.4 }),
+    bars: Object.freeze({ w: 520, rowH: 26, headH: 22, labelW: 150, valueW: 184, barH: 12, topN: 6, labelMaxChars: 22, badgeH: 15, badgeW: 56 }),
+    gauge: Object.freeze({ w: 220, h: 128, r: 84, stroke: 14, padTop: 14 })
+  });
+  const THRESH = Object.freeze({ cacheGood: 80, cacheOk: 50, fullCircleEps: 1e-6, minBarShare: 0.004 });
+  const COLORS = Object.freeze({
+    input: "#38bdf8", cacheRead: "#34d399", cacheWrite: "#f59e0b", output: "#a78bfa", unsplit: "#94a3b8",
+    cost: "#f59e0b", good: "#34d399", ok: "#f59e0b", bad: "#f87171"
+  });
+  const COST_TYPES = Object.freeze([
+    ["Input", "input", COLORS.input],
+    ["Cache read", "cache_read", COLORS.cacheRead],
+    ["Cache write", "cache_write", COLORS.cacheWrite],
+    ["Output", "output", COLORS.output],
+    ["Unsplit", "unsplit", COLORS.unsplit]
+  ]);
+  const MESSAGES = Object.freeze({
+    idle: ["Token economics not loaded", "Waiting for the Token & Cache Economics panel to read local telemetry."],
+    off: ["Token & Cache Economics is off", "Turn on the Token & Cache Economics switch on the Overview tab to read your local telemetry. Nothing is fetched or estimated until you do."],
+    loading: ["Reading local telemetry…", "Waiting for the daemon's /v1/token-economics summary."],
+    unavailable: ["Telemetry unavailable", "The daemon has no readable token summary. Charts stay empty instead of showing invented numbers."],
+    error: ["Cannot read daemon telemetry", "Check your connection and refresh. No data is shown until the daemon answers."]
+  });
+
+  const USD = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+  const measured = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  const money = (n) => (measured(n) ? USD.format(n) : "—");
+  const pct = (n) => (measured(n) && n <= MAX_PERCENT ? (Number.isInteger(n) ? String(n) : n.toFixed(1)) + "%" : "—");
+  const compact = (n) => {
+    if (!measured(n)) return "—";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  };
+  const num = (n) => String(Math.round(n * 100) / 100);
+  const clip = (s, max) => { const t = String(s == null ? "" : s); return t.length > max ? t.slice(0, max - 1) + "…" : t; };
+
+  /* ---------- tiny DOM helpers (SVG + HTML) ---------- */
+  function svgEl(tag, attrs, kids) {
+    const n = document.createElementNS(SVG_NS, tag);
+    if (attrs) for (const k of Object.keys(attrs)) if (attrs[k] != null) n.setAttribute(k, String(attrs[k]));
+    if (kids) for (const kid of kids) if (kid) n.append(kid);
+    return n;
+  }
+  function svgText(text, attrs) { const n = svgEl("text", attrs); n.textContent = text; return n; }
+  function svgTitle(text) { const n = svgEl("title"); n.textContent = text; return n; }
+  function htmlEl(tag, className, text) {
+    const n = document.createElement(tag);
+    if (className) n.className = className;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function svgRoot(w, h, label) {
+    return svgEl("svg", { class: "fwte-svg", viewBox: "0 0 " + w + " " + h, role: "img", "aria-label": label, preserveAspectRatio: "xMidYMid meet" });
+  }
+
+  /* ---------- honest data model ---------- */
+  function resolveScope(data, rangeKey) {
+    const d = data && typeof data === "object" ? data : {};
+    const r = d.by_range && typeof d.by_range === "object" ? d.by_range[rangeKey] : null;
+    if (r && r.totals && typeof r.totals === "object") {
+      return {
+        totals: r.totals, cost_by_type: r.cost_by_type || null, priced_cost_by_type: r.priced_cost_by_type || null,
+        by_provider: Array.isArray(r.by_provider) ? r.by_provider : [], by_model: Array.isArray(r.by_model) ? r.by_model : [],
+        daily: Array.isArray(r.daily) ? r.daily : []
+      };
+    }
+    return {
+      totals: d, cost_by_type: d.cost_by_type || null, priced_cost_by_type: d.priced_cost_by_type || null,
+      by_provider: Array.isArray(d.by_provider) ? d.by_provider : [], by_model: Array.isArray(d.by_model) ? d.by_model : [],
+      daily: Array.isArray(d.daily) ? d.daily : []
+    };
+  }
+  function availableRanges(data) {
+    const br = data && data.by_range && typeof data.by_range === "object" ? data.by_range : null;
+    return br ? RANGE_KEYS.filter((k) => br[k] && br[k].totals) : [];
+  }
+  function pickRange(data, wanted) {
+    const have = availableRanges(data);
+    if (!have.length) return DEFAULT_RANGE;
+    return have.includes(wanted) ? wanted : (have.includes(DEFAULT_RANGE) ? DEFAULT_RANGE : have[have.length - 1]);
+  }
+  /* Cost of one row: "full" (complete & measured), "partial" (priced subset only) or "unknown" (never $0). */
+  function costOf(row) {
+    const t = row && typeof row === "object" ? row : {};
+    if (t.cost_complete !== false && measured(t.total_cost_usd)) return { kind: "full", usd: t.total_cost_usd };
+    if (t.cost_complete === false && measured(t.priced_cost_usd)) return { kind: "partial", usd: t.priced_cost_usd };
+    return { kind: "unknown", usd: null };
+  }
+  function costText(c) {
+    return c.kind === "full" ? money(c.usd) : c.kind === "partial" ? money(c.usd) + " (priced subset)" : "unpriced (cost unknown)";
+  }
+  function niceCeil(max) {
+    if (!(max > 0)) return 1;
+    const exp = Math.pow(10, Math.floor(Math.log10(max)));
+    const f = max / exp;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * exp;
+  }
+  const cacheColor = (p) => (!measured(p) ? COLORS.unsplit : p >= THRESH.cacheGood ? COLORS.good : p >= THRESH.cacheOk ? COLORS.ok : COLORS.bad);
+
+  function emptyState(kind, detail) {
+    const m = MESSAGES[kind] || MESSAGES.idle;
+    const box = htmlEl("div", "fwte-empty");
+    box.setAttribute("role", "status");
+    box.dataset.state = kind;
+    box.append(htmlEl("strong", "", m[0]), document.createTextNode(detail || m[1]));
+    return box;
+  }
+  function card(title, badge) {
+    const root = htmlEl("section", "fwte-card");
+    const head = htmlEl("div", "fwte-card-head");
+    head.append(htmlEl("span", "fwte-title", title));
+    if (badge) head.append(htmlEl("span", "fwte-badge", badge));
+    root.append(head);
+    return root;
+  }
+  function legend(items) {
+    const row = htmlEl("div", "fwte-legend");
+    for (const [label, color, shape] of items) {
+      const it = htmlEl("span", "fwte-legend-item");
+      const sw = htmlEl("span", "fwte-swatch");
+      sw.style.background = shape === "ring" ? "transparent" : color;
+      if (shape === "ring") { sw.style.border = "2px solid " + color; sw.style.borderRadius = "50%"; }
+      if (shape === "line") { sw.style.height = "3px"; }
+      it.append(sw, document.createTextNode(label));
+      row.append(it);
+    }
+    return row;
+  }
+  function unpricedBadgeText(t) {
+    if (t.cost_complete !== false) return "";
+    return measured(t.unpriced_pct) ? "partial pricing · " + (t.unpriced_pct < 0.01 ? "<0.01" : t.unpriced_pct.toFixed(t.unpriced_pct < 10 ? 2 : 1)) + "% unpriced" : "partial pricing";
+  }
+
+  /* ---------- (a) Daily tokens & cost trend ---------- */
+  function trendChart(scope) {
+    const G = GEOM.trend;
+    const c = card("Daily tokens & cost" + (scope.daily.length ? " · " + scope.daily.length + " days" : ""), unpricedBadgeText(scope.totals || {}));
+    if (!scope.daily.length) { c.append(htmlEl("div", "fwte-empty-inline", "No daily rows reported for this range.")); return c; }
+    const days = scope.daily.filter((d) => d && typeof d.day === "string");
+    if (!days.length) { c.append(htmlEl("div", "fwte-empty-inline", "No daily rows reported for this range.")); return c; }
+    const plotW = G.w - G.padL - G.padR, plotH = G.h - G.padT - G.padB, base = G.padT + plotH;
+    const slot = plotW / days.length, barW = Math.max(G.barMinPx, slot * G.barFill);
+    const maxTok = niceCeil(Math.max(...days.map((d) => (measured(d.processed_tokens) ? d.processed_tokens : 0)), 0));
+    const costs = days.map(costOf);
+    const maxCost = niceCeil(Math.max(...costs.map((k) => (k.usd == null ? 0 : k.usd)), 0));
+    const anyCost = costs.some((k) => k.kind !== "unknown");
+    const svg = svgRoot(G.w, G.h, "Daily processed tokens (bars) and USD cost (line) across " + days.length + " days");
+    for (let i = 0; i <= G.yTicks; i++) {
+      const y = base - (plotH * i) / G.yTicks;
+      svg.append(svgEl("line", { class: i === 0 ? "fwte-axis" : "fwte-grid", x1: G.padL, x2: G.w - G.padR, y1: num(y), y2: num(y) }));
+      svg.append(svgText(compact((maxTok * i) / G.yTicks), { class: "fwte-text", x: G.padL - 6, y: num(y + 3), "text-anchor": "end" }));
+      if (anyCost) svg.append(svgText(money((maxCost * i) / G.yTicks), { class: "fwte-text", x: G.w - G.padR + 6, y: num(y + 3), "text-anchor": "start" }));
+    }
+    const pts = [];
+    days.forEach((d, i) => {
+      const x = G.padL + slot * i, cx = x + slot / 2;
+      const tok = measured(d.processed_tokens) ? d.processed_tokens : null;
+      const h = tok == null ? 0 : Math.max(tok > 0 ? 1 : 0, (tok / maxTok) * plotH);
+      const col = svgEl("g", { class: "fwte-col", "data-day": d.day });
+      const tip = d.day + " · " + (tok == null ? "tokens unknown" : compact(tok) + " tok") + " · cache hit " + pct(d.cache_hit_pct) + " · " + costText(costs[i]);
+      col.setAttribute("aria-label", tip);
+      col.append(svgTitle(tip));
+      col.append(svgEl("rect", { class: "fwte-hit", x: num(x), y: G.padT, width: num(slot), height: num(plotH) }));
+      if (h > 0) col.append(svgEl("rect", { class: "fwte-bar", x: num(cx - barW / 2), y: num(base - h), width: num(barW), height: num(h) }));
+      svg.append(col);
+      const k = costs[i];
+      if (k.kind === "unknown") {
+        const m = G.unpricedMarkHalf;
+        svg.append(svgEl("path", { class: "fwte-unpriced-mark", d: "M" + num(cx - m) + " " + num(base - 2 * m - 2) + " L" + num(cx + m) + " " + num(base - 2) + " M" + num(cx + m) + " " + num(base - 2 * m - 2) + " L" + num(cx - m) + " " + num(base - 2) }));
+        pts.push(null);
+      } else {
+        pts.push({ x: cx, y: base - (k.usd / maxCost) * plotH, partial: k.kind === "partial" });
+      }
+    });
+    /* Cost line breaks at unknown days instead of dropping to $0. */
+    let seg = [];
+    const flush = () => { if (seg.length > 1) svg.append(svgEl("path", { class: "fwte-line", stroke: COLORS.cost, d: seg.map((p, i) => (i ? "L" : "M") + num(p.x) + " " + num(p.y)).join(" ") })); seg = []; };
+    for (const p of pts) { if (p) seg.push(p); else flush(); }
+    flush();
+    for (const p of pts) {
+      if (!p) continue;
+      svg.append(svgEl("circle", p.partial
+        ? { class: "fwte-dot-partial", cx: num(p.x), cy: num(p.y), r: GEOM.trend.markerR, stroke: COLORS.cost }
+        : { cx: num(p.x), cy: num(p.y), r: GEOM.trend.markerR, fill: COLORS.cost }));
+    }
+    const labelIdx = new Set();
+    const n = Math.min(G.xLabelsMax, days.length);
+    for (let i = 0; i < n; i++) labelIdx.add(n === 1 ? 0 : Math.round((i * (days.length - 1)) / (n - 1)));
+    for (const i of labelIdx) {
+      const anchor = i === 0 ? "start" : i === days.length - 1 ? "end" : "middle";
+      svg.append(svgText(days[i].day.slice(5), { class: "fwte-text", x: num(G.padL + slot * i + (anchor === "start" ? 0 : anchor === "end" ? slot : slot / 2)), y: G.h - 8, "text-anchor": anchor }));
+    }
+    c.append(svg);
+    const items = [["Tokens (left axis)", "var(--accent, #38bdf8)", "box"]];
+    if (anyCost) items.push(["Cost USD (right axis)", COLORS.cost, "line"]);
+    if (costs.some((k) => k.kind === "partial")) items.push(["Priced subset only", COLORS.cost, "ring"]);
+    if (costs.some((k) => k.kind === "unknown")) items.push(["× Unpriced day (no cost plotted)", "var(--ink-2, #94a3b8)", "box"]);
+    c.append(legend(items));
+    return c;
+  }
+
+  /* ---------- (b) Cost breakdown donut + legend ---------- */
+  function polar(cx, cy, r, a) { return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; }
+  function slicePath(cx, cy, rO, rI, a0, a1) {
+    const p = (r, a) => polar(cx, cy, r, a).map(num).join(" ");
+    if (a1 - a0 >= Math.PI * 2 - THRESH.fullCircleEps) {
+      const ring = (r) => "M" + p(r, a0) + " A" + r + " " + r + " 0 1 1 " + p(r, a0 + Math.PI) + " A" + r + " " + r + " 0 1 1 " + p(r, a0) + " Z";
+      return ring(rO) + " " + ring(rI);
+    }
+    const large = a1 - a0 > Math.PI ? 1 : 0;
+    return "M" + p(rO, a0) + " A" + rO + " " + rO + " 0 " + large + " 1 " + p(rO, a1) + " L" + p(rI, a1) + " A" + rI + " " + rI + " 0 " + large + " 0 " + p(rI, a0) + " Z";
+  }
+  function donutChart(scope) {
+    const t = scope.totals || {};
+    const complete = t.cost_complete !== false;
+    const split = complete ? (scope.cost_by_type || scope.priced_cost_by_type) : (scope.priced_cost_by_type || scope.cost_by_type);
+    const c = card("Cost by token type" + (complete ? "" : " (priced subset)"), unpricedBadgeText(t));
+    const parts = split && typeof split === "object" ? COST_TYPES.map(([label, key, color]) => ({ label, color, v: split[key] })) : [];
+    const sum = parts.reduce((a, p) => a + (measured(p.v) ? p.v : 0), 0);
+    if (!(sum > 0)) { c.append(htmlEl("div", "fwte-empty-inline", "No cost split reported for this range (cost is unknown, not $0).")); return c; }
+    const G = GEOM.donut, mid = G.size / 2;
+    const svg = svgRoot(G.size, G.size, "Cost by token type donut" + (complete ? "" : " (priced subset only)"));
+    const slices = parts.filter((p) => measured(p.v) && p.v > 0);
+    const gap = slices.length > 1 ? G.sliceGapRad : 0;
+    let a = -Math.PI / 2;
+    for (const p of slices) {
+      const sweep = (p.v / sum) * Math.PI * 2;
+      const g = Math.min(gap, sweep * G.maxGapShare);
+      const path = svgEl("path", { d: slicePath(mid, mid, G.outerR, G.innerR, a + g / 2, a + sweep - g / 2), fill: p.color, "fill-rule": "evenodd", "data-type": p.label });
+      path.append(svgTitle(p.label + ": " + money(p.v) + " · " + (p.v / sum * 100).toFixed(1) + "%" + (complete ? "" : " of priced subset")));
+      svg.append(path);
+      a += sweep;
+    }
+    svg.append(svgText(money(sum), { class: "fwte-text-big", x: mid, y: mid + 2, "text-anchor": "middle" }));
+    svg.append(svgText(complete ? "total" : "priced subset", { class: "fwte-text", x: mid, y: mid + 18, "text-anchor": "middle" }));
+    const wrap = htmlEl("div", "fwte-donut-wrap");
+    wrap.append(svg);
+    const ul = htmlEl("ul", "fwte-donut-legend");
+    for (const p of parts) {
+      const li = htmlEl("li");
+      const sw = htmlEl("span", "fwte-swatch");
+      sw.style.background = p.color;
+      li.append(sw, htmlEl("span", "", p.label), htmlEl("span", "fwte-num", money(p.v)), htmlEl("span", "fwte-dim", measured(p.v) && p.v > 0 ? (p.v / sum * 100).toFixed(1) + "%" : "—"));
+      ul.append(li);
+    }
+    wrap.append(ul);
+    c.append(wrap);
+    if (!complete && measured(t.unpriced_tokens) && t.unpriced_tokens > 0) {
+      c.append(htmlEl("div", "fwte-empty-inline", "Excludes " + compact(t.unpriced_tokens) + " tokens from unpriced models (never treated as $0)."));
+    }
+    return c;
+  }
+
+  /* ---------- (c) Provider & model comparison bars + cache hit gauge ---------- */
+  function gaugeChart(scope) {
+    const t = scope.totals || {};
+    const G = GEOM.gauge, cx = G.w / 2, cy = G.h - G.padTop;
+    const c = htmlEl("div", "fwte-gauge");
+    c.append(htmlEl("span", "fwte-title", "Cache hit rate"));
+    const svg = svgRoot(G.w, G.h, "Cache hit gauge: " + pct(t.cache_hit_pct));
+    const left = [cx - G.r, cy], right = [cx + G.r, cy];
+    svg.append(svgEl("path", { class: "fwte-track", "stroke-width": G.stroke, "stroke-linecap": "round", d: "M" + left.map(num).join(" ") + " A" + G.r + " " + G.r + " 0 0 1 " + right.map(num).join(" ") }));
+    const known = measured(t.cache_hit_pct) && t.cache_hit_pct <= MAX_PERCENT;
+    if (known && t.cache_hit_pct > 0) {
+      const theta = Math.PI * (1 - t.cache_hit_pct / MAX_PERCENT);
+      const end = [cx + G.r * Math.cos(theta), cy - G.r * Math.sin(theta)];
+      svg.append(svgEl("path", { fill: "none", stroke: cacheColor(t.cache_hit_pct), "stroke-width": G.stroke, "stroke-linecap": "round", d: "M" + left.map(num).join(" ") + " A" + G.r + " " + G.r + " 0 0 1 " + end.map(num).join(" ") }));
+    }
+    svg.append(svgText(pct(t.cache_hit_pct), { class: "fwte-text-big", x: cx, y: cy - 8, "text-anchor": "middle" }));
+    svg.append(svgText(known ? "of input served from cache" : "unknown (not 0%)", { class: "fwte-text", x: cx, y: cy + 8, "text-anchor": "middle" }));
+    c.append(svg);
+    return c;
+  }
+  function compareBars(title, rows, labelFn, totalTokens) {
+    const G = GEOM.bars;
+    const sorted = rows.filter((r) => r && r.totals).slice().sort((a, b) => (measured(b.totals.processed_tokens) ? b.totals.processed_tokens : 0) - (measured(a.totals.processed_tokens) ? a.totals.processed_tokens : 0));
+    const top = sorted.slice(0, G.topN);
+    const g = svgEl("g");
+    if (!top.length) return { g, h: 0 };
+    const maxTok = Math.max(...top.map((r) => (measured(r.totals.processed_tokens) ? r.totals.processed_tokens : 0)), 1);
+    const barX = G.labelW, barMax = G.w - G.labelW - G.valueW;
+    g.append(svgText(title + (sorted.length > top.length ? " · top " + top.length + " of " + sorted.length : ""), { class: "fwte-text-strong", x: 0, y: 12 }));
+    top.forEach((r, i) => {
+      const y = G.headH + i * G.rowH, tt = r.totals, k = costOf(tt);
+      const label = labelFn(r), tok = measured(tt.processed_tokens) ? tt.processed_tokens : null;
+      const w = tok == null ? 0 : Math.max(tok > 0 ? 2 : 0, (tok / maxTok) * barMax);
+      const share = tok != null && measured(totalTokens) && totalTokens > 0 ? (tok / totalTokens * 100).toFixed(1) + "%" : "—";
+      const row = svgEl("g", { class: "fwte-row" });
+      row.append(svgTitle(label + " · " + (tok == null ? "tokens unknown" : compact(tok) + " tok (" + share + ")") + " · cache hit " + pct(tt.cache_hit_pct) + " · " + costText(k) + (k.kind !== "full" && measured(tt.unpriced_tokens) ? " · " + compact(tt.unpriced_tokens) + " unpriced tokens" : "")));
+      row.append(svgText(clip(label, G.labelMaxChars), { class: "fwte-text-strong", x: 0, y: y + G.barH }));
+      row.append(svgEl("rect", { class: "fwte-hbar-track", x: barX, y: y + 2, width: barMax, height: G.barH, rx: 3 }));
+      if (w > 0) row.append(svgEl("rect", { class: "fwte-hbar", x: barX, y: y + 2, width: num(w), height: G.barH, rx: 3 }));
+      const vx = barX + barMax + 8;
+      row.append(svgText(compact(tok) + " · " + pct(tt.cache_hit_pct), { class: "fwte-text", x: vx, y: y + G.barH }));
+      const cx = G.w;
+      if (k.kind === "unknown") {
+        row.append(svgEl("rect", { class: "fwte-badge-rect", x: cx - G.badgeW, y: y + 1, width: G.badgeW, height: G.badgeH, rx: 7 }));
+        row.append(svgText("unpriced", { class: "fwte-text", x: cx - G.badgeW / 2, y: y + 12, "text-anchor": "middle" }));
+      } else {
+        row.append(svgText(money(k.usd) + (k.kind === "partial" ? "*" : ""), { class: "fwte-text-strong", x: cx, y: y + G.barH, "text-anchor": "end" }));
+      }
+      g.append(row);
+    });
+    return { g, h: G.headH + top.length * G.rowH };
+  }
+  function comparisonChart(scope) {
+    const G = GEOM.bars, t = scope.totals || {};
+    const c = card("Provider & model comparison");
+    const total = measured(t.processed_tokens) && t.processed_tokens > 0 ? t.processed_tokens : null;
+    const prov = compareBars("By provider", scope.by_provider, (r) => r.provider || "unknown", total);
+    const model = compareBars("By model", scope.by_model, (r) => (r.provider ? r.provider + " / " : "") + (r.model || "unknown"), total);
+    const body = htmlEl("div", "fwte-compare");
+    const bars = htmlEl("div", "fwte-compare-bars");
+    if (!prov.h && !model.h) {
+      bars.append(htmlEl("div", "fwte-empty-inline", "No provider or model rows reported for this range."));
+    } else {
+      const gap = 14, totalH = prov.h + (prov.h && model.h ? gap : 0) + model.h;
+      const svg = svgRoot(G.w, totalH, "Provider and model comparison by processed tokens, with cache hit and USD cost");
+      if (prov.h) svg.append(prov.g);
+      if (model.h) { model.g.setAttribute("transform", "translate(0 " + (prov.h + (prov.h ? gap : 0)) + ")"); svg.append(model.g); }
+      bars.append(svg);
+      const hasPartial = [...scope.by_provider, ...scope.by_model].some((r) => r && r.totals && costOf(r.totals).kind === "partial");
+      bars.append(legend([["Bar = processed tokens", "var(--accent, #38bdf8)", "box"], ["Right: cache hit · cost" + (hasPartial ? " (* priced subset)" : ""), "var(--ink-2, #94a3b8)", "box"]]));
+    }
+    body.append(bars, gaugeChart(scope));
+    c.append(body);
+    return c;
+  }
+
+  /* ---------- assembled chart set ---------- */
+  function buildCharts(data, rangeKey) {
+    const root = htmlEl("div", "fwte-root");
+    root.dataset.fwteCharts = "1";
+    if (!data || typeof data !== "object" || data.available === false) {
+      root.append(emptyState("unavailable"));
+      return root;
+    }
+    const scope = resolveScope(data, pickRange(data, rangeKey));
+    root.append(trendChart(scope));
+    root.append(donutChart(scope), comparisonChart(scope));
+    return root;
+  }
+
+  /* ---------- shared live store: one daemon read (owned by the panel) feeds every mount ---------- */
+  let state = { status: "idle", data: null, message: "" };
+  let refresher = null;
+  const subs = new Set();
+  function publish(next) {
+    const s = next && typeof next === "object" ? next : {};
+    state = { status: s.status || "idle", data: s.status === "ready" ? s.data || null : null, message: typeof s.message === "string" ? s.message : "" };
+    for (const fn of Array.from(subs)) { try { fn(state); } catch (_) { /* a broken mount must not block the others */ } }
+  }
+  function subscribe(fn) { subs.add(fn); return () => subs.delete(fn); }
+  function setRefresher(fn) { refresher = typeof fn === "function" ? fn : null; }
+  function requestRefresh() { if (refresher) refresher(); return !!refresher; }
+
+  /* A mount owns its own range controls and re-renders whenever the shared state changes. */
+  function mount(container, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let range = o.range || DEFAULT_RANGE;
+    const render = () => {
+      const kids = [];
+      const data = state.status === "ready" ? state.data : null;
+      const have = availableRanges(data);
+      const bar = htmlEl("div", "fwte-toolbar");
+      const tabs = htmlEl("div", "fwte-range");
+      tabs.setAttribute("role", "group");
+      tabs.setAttribute("aria-label", "Token economics range");
+      if (have.length > 1) {
+        range = pickRange(data, range);
+        for (const rk of have) {
+          const b = htmlEl("button", "fwte-btn" + (rk === range ? " is-active" : ""), rk === "all" ? "All" : rk);
+          b.type = "button";
+          b.dataset.range = rk;
+          b.setAttribute("aria-pressed", String(rk === range));
+          b.addEventListener("click", () => { range = rk; render(); });
+          tabs.append(b);
+        }
+      }
+      bar.append(tabs);
+      const right = htmlEl("span", "fwte-meta");
+      if (data && data.window && data.window.since_day && data.window.until_day) right.textContent = data.window.since_day + " → " + data.window.until_day;
+      const refresh = htmlEl("button", "fwte-btn", "Refresh");
+      refresh.type = "button";
+      refresh.dataset.fwteRefresh = "1";
+      refresh.disabled = state.status === "off" || state.status === "loading";
+      refresh.addEventListener("click", requestRefresh);
+      const side = htmlEl("span", "fwte-range");
+      side.append(right, refresh);
+      bar.append(side);
+      kids.push(bar);
+      if (state.status === "ready" && data) kids.push(buildCharts(data, range));
+      else kids.push(emptyState(state.status, state.message));
+      const wrap = htmlEl("div", "fwte-root");
+      wrap.append(...kids);
+      container.replaceChildren(wrap);
+    };
+    const off = subscribe(render);
+    render();
+    return { render, setRange: (r) => { range = r; render(); }, getRange: () => range, destroy: () => { off(); container.replaceChildren(); } };
+  }
+
+  /* ---------- Orbis page Visualizer: 3D Orbit | Token Economics ---------- */
+  function bindOrbisView() {
+    const sw = document.getElementById("orbViewSwitch"), wrap = document.getElementById("orb-stage-wrap");
+    const shell = document.getElementById("orbStageShell"), host = document.getElementById("orbTokEconMount");
+    const tabOrbit = document.getElementById("orb-view-orbit"), tabEcon = document.getElementById("orb-view-tokecon");
+    if (!sw || !wrap || !host || !tabOrbit || !tabEcon) return null;
+    let ctl = null, view = "orbit", flowWas = false;
+    function setView(next) {
+      const on = next === "tokecon";
+      if (on === (view === "tokecon")) return view;
+      view = on ? "tokecon" : "orbit";
+      if (on) {
+        flowWas = wrap.classList.contains("is-flowchart");
+        if (flowWas) wrap.classList.remove("is-flowchart");
+      } else if (flowWas) { wrap.classList.add("is-flowchart"); flowWas = false; }
+      wrap.classList.toggle("is-tokecon", on);
+      if (shell) shell.dataset.orbView = view;
+      host.hidden = !on;
+      for (const [btn, key] of [[tabOrbit, "orbit"], [tabEcon, "tokecon"]]) {
+        const sel = key === view;
+        btn.classList.toggle("is-active", sel);
+        btn.setAttribute("aria-selected", String(sel));
+        btn.tabIndex = sel ? 0 : -1;
+      }
+      if (on) { if (!ctl) ctl = mount(host, { range: DEFAULT_RANGE }); else ctl.render(); }
+      /* Let the 3D stage re-measure itself after the stage height changes back. */
+      try { window.dispatchEvent(new Event("resize")); } catch (_) { /* non-browser host */ }
+      return view;
+    }
+    tabOrbit.addEventListener("click", () => setView("orbit"));
+    tabEcon.addEventListener("click", () => setView("tokecon"));
+    sw.addEventListener("keydown", (ev) => {
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      const next = view === "orbit" ? "tokecon" : "orbit";
+      setView(next);
+      (next === "orbit" ? tabOrbit : tabEcon).focus();
+    });
+    return { setView, getView: () => view, getMount: () => ctl };
+  }
+
+  const api = { SVG_NS, GEOM, THRESH, COLORS, COST_TYPES, MESSAGES, buildCharts, trendChart, donutChart, comparisonChart, gaugeChart, emptyState, resolveScope, availableRanges, costOf, publish, subscribe, getState: () => state, setRefresher, requestRefresh, mount, bindOrbisView, orbisView: null };
+  window.FwTokenEconCharts = api;
+  const boot = () => { try { api.orbisView = bindOrbisView(); } catch (err) { console.warn("[FW] token economics orbis view failed", err); } };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();
+})();
+</script>
 <script id="fwUxW2Script">
 (() => {
   "use strict";
@@ -46154,6 +46679,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       };
     }
 
+    const charts = () => window.FwTokenEconCharts || null;
+    const share = (next) => { try { charts()?.publish(next); } catch { /* charts are additive; never break the panel */ } };
+
     function render(data) {
       lastData = data;
       const frag = document.createDocumentFragment();
@@ -46210,6 +46738,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           "Partial pricing: " + tokens(t.unpriced_tokens) + " tokens" + share +
           " are from unpriced models and excluded from cost totals (never treated as $0)."));
       }
+
+      try {
+        const graphs = charts()?.buildCharts(data, activeRange);
+        if (graphs) {
+          const sec = el("div", "tok-subsec");
+          sec.dataset.tokGraphs = "1";
+          sec.append(el("div", "tok-section-title", "Interactive charts"), graphs);
+          frag.append(sec);
+        }
+      } catch { /* chart failure leaves KPIs and tables intact */ }
 
       const split = scope.cost_by_type || scope.priced_cost_by_type;
       if (split && typeof split === "object") {
@@ -46315,6 +46853,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       pending = controller;
       refresh.disabled = true;
       status.textContent = "Reading local telemetry…";
+      share({ status: "loading" });
       body.replaceChildren();
       try {
         const response = await fetch(ENDPOINT, {
@@ -46325,13 +46864,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (controller.signal.aborted) return;
         if (data?.available !== true) {
           status.textContent = "Telemetry unavailable. The display is on, but the daemon has no readable summary. Set token_economics.enabled to true and point token_economics.summary_path to a valid local summary in config.json. Restart the daemon after configuration changes, then refresh.";
+          share({ status: "unavailable" });
           return;
         }
         render(data);
+        share({ status: "ready", data });
         if (typeof window.refreshPaceGoalEvidence === "function") window.refreshPaceGoalEvidence();
         status.textContent = "";
       } catch {
-        if (!controller.signal.aborted) status.textContent = "Cannot read daemon telemetry. Check your connection and refresh.";
+        if (!controller.signal.aborted) {
+          status.textContent = "Cannot read daemon telemetry. Check your connection and refresh.";
+          share({ status: "error" });
+        }
       } finally {
         if (pending === controller) {
           pending = null;
@@ -46350,6 +46894,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       pending = null;
       refresh.disabled = false;
       body.replaceChildren();
+      share({ status: "off" });
     }
 
     function remember(enabled) {
@@ -46357,6 +46902,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     refresh.addEventListener("click", load);
+    try { charts()?.setRefresher(() => { if (toggle.checked) load(); }); } catch { /* optional */ }
     toggle.addEventListener("change", async () => {
       const enabled = toggle.checked;
       toggle.disabled = true;
