@@ -960,24 +960,6 @@
       "lineage_id": "rust/crates/fw-meters/src/process.rs",
       "mode": "advisory"
     },
-    "tools/gate_receipt.py": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 911,
-      "lineage_id": "tools/gate_receipt.py",
-      "mode": "advisory"
-    },
-    "tools/release.py": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 935,
-      "lineage_id": "tools/release.py",
-      "mode": "advisory"
-    },
-    "tools/rust_live_doctor.py": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1045,
-      "lineage_id": "tools/rust_live_doctor.py",
-      "mode": "advisory"
-    },
     "web/index.html": {
       "advisory_until": "2027-03-31",
       "initial_lines": 99572,
@@ -997,6 +979,9 @@
     "rust/crates/fw-mcp/src/tools/collab_tools.rs": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
     "rust/crates/fw-mcp/src/tools/lesson_tools.rs": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",
     "rust/crates/fw-mcp/tests/lesson_tools_tests.rs": "rust/crates/fw-mcp/tests/lesson_tools_tests.rs",
-    "tests/test_gate_receipt.py": "tests/test_gate_receipt.py"
+    "tests/test_gate_receipt.py": "tests/test_gate_receipt.py",
+    "tools/gate_receipt.py": "tools/gate_receipt.py",
+    "tools/release.py": "tools/release.py",
+    "tools/rust_live_doctor.py": "tools/rust_live_doctor.py"
   }
 }
