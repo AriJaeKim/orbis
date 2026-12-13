@@ -7,6 +7,7 @@ from .commands import ENV_PRELOAD, GITHUB_ENV
 from .py_scope import FUNCTIONS, PROCESS, SCOPES, parameters, rebindings
 
 ENVIRON = {"os.environ", "os.environb", "posix.environ", "nt.environ"}
+GETENV = {"os.getenv", "os.getenvb"} | {name + ".get" for name in ENVIRON}
 PUTENV = {"os.putenv", "posix.putenv", "nt.putenv"}
 PATH_CALLS = {"os.path.expandvars", "expandvars", "open", "builtins.open", "Path", "pathlib.Path"}
 ENV_PATH = re.compile(r"(?i)GITHUB_ENV")
@@ -82,6 +83,13 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
     def check_expr(expr):
         check(expr.value if isinstance(expr, ast.Constant) else value(expr))
 
+    def check_github_key(expr):
+        if isinstance(expr, ast.Constant):
+            return  # Literal references are checked globally below.
+        key = value(expr)
+        if isinstance(key, str) and GITHUB_ENV.fullmatch(key):
+            g.dynamic("GITHUB_ENV write")
+
     def reference(expr):
         return isinstance(expr, ast.Name) or not ENVIRON.isdisjoint(resolve(expr))
 
@@ -151,6 +159,8 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
             parent = parents[node]
             if PUTENV.intersection(targets) and not (isinstance(parent, ast.Call) and parent.func is node):
                 g.dynamic("environment preload")
+        if isinstance(node, ast.Subscript) and ENVIRON.intersection(resolve(node.value)):
+            check_github_key(node.slice)
         # Storing the object exposes it through another access path. Unpacking
         # a mapping copies its entries, and assignment targets hold no values.
         if isinstance(node, ast.Dict):
@@ -202,6 +212,12 @@ def check_environment(g, tree, owners, calls, resolve, value, shadowed):
 
     for call in calls:
         targets = resolve(call.func)
+        if GETENV.intersection(targets):
+            if call.args:
+                check_github_key(call.args[0])
+            for kw in call.keywords:
+                if kw.arg == "key":
+                    check_github_key(kw.value)
         if PUTENV.intersection(targets):
             check_expr(call.args[0] if call.args else None)
         if any(target.startswith("subprocess.") for target in targets):

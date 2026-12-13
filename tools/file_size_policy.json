@@ -32,68 +32,67 @@
     },
     "rust/crates/fw-core/src/direct_cli_runner.rs": {
       "environment_sha256": [
-        "7b6e041373a9bee3c214dd437639e690d448ab786d3658c1370c20b49a9949ab"
+        "4c09e8f50f97d1e2cf3e34bdbf4efc31c0c020a1183e252dad469ff635c5f03a"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/codex_api.rs": {
       "environment_sha256": [
-        "b1d734b9d155e8b3eaee4474a53450ab78a861901b66df1b8990aea94ac2de68"
+        "cf9fd20fbb98aa8698c25bb840e62928def76a2e11e0994cf1711a843da8e48b"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/custom_scripts.rs": {
       "environment_sha256": [
-        "7f8a9395db63ffcfa9594bdf51ab5b4a860011e6f0aec2b15bd615ec62c539b4"
+        "1562976650dc4cd1ab58dfe1b75c9e225ba84fe3a89d2eebeb52a27b2a96f703"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/gemini.rs": {
       "environment_sha256": [
-        "735139629d9bd575779ef72ee98f405c05a974335f99517edeab21cc98e00985"
+        "e9148f528ee0105c9236371f53fec03185608fc4d29337a83876a5203cd998c1"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/hook_timers.rs": {
       "environment_sha256": [
-        "f8135b82fb36440e5ae7c14b9136ecb6278f7249b5435221cbfdd9f170b523f7"
+        "89ceabe1e68578ef118fa785b369600c57ce2f9793aa174e38a3068ffdd72e4d"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/runner.rs": {
       "environment_sha256": [
-        "b71647f4386bf51810b9dac81fdb42ce4b736030dda8f4a3ff776f2ec3b6b13e"
+        "d7584f7b899569b2d30a7bb3d60fb94715bf5d961293a91cba8be5d8b3f42593"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/shell_env.rs": {
       "environment_sha256": [
-        "92549f2e267ed9734daa881735390cafe4f85d81f04b32c6e9f6f904a8dc13e6"
+        "9dadb5237af021b160302acec9fa3ee43e6ee3b26d67b30b704a476b32b25855"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/subprocess_runner.rs": {
       "environment_sha256": [
-        "97e7be38b8d3205b3b326885f3c88dba10e0c9eb45f5976651b9b04d172e8bd5"
+        "da5ec05cb164ab8c2fbac0927a5a764eee2aca7149e93e125e59119ca73229af"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/web_host_routes.rs": {
       "environment_sha256": [
-        "204052f1ba4c3569803574e00cab57afd3e09dbc45a978548449da46fa6000d0",
-        "501088b66d0c018d41ef8db5b7796d94120f6bc9e4e4033a01077aad4869f54e"
+        "311b5da1d907a7675584ac2bd6caf9576ef78bc5fb09365c8f0c0b3a79ffea98"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/workspace_routes.rs": {
       "environment_sha256": [
-        "cee2f9ece62e1e18757022d3aa086e9bab233e4a7ca0c2d9c2147e97f1950b6e"
+        "b67e778c3868339fc2a426d1d4c7b4952db8683e42941016ae3b781dff50e16b"
       ],
       "targets": []
     },
     "rust/crates/fw-daemon/src/worktrees.rs": {
       "environment_sha256": [
-        "b05d03db4f9c04e29706b692f092bc3b5db091dbd71f3aca4efdeb0417a8d82f"
+        "b67e778c3868339fc2a426d1d4c7b4952db8683e42941016ae3b781dff50e16b"
       ],
       "targets": []
     },

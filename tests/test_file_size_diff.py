@@ -51,14 +51,16 @@ class ObjectChecks(unittest.TestCase):
         Path(BASELINE).write_bytes(canonical(dict(files={}, retired_lineages={})))
         Path(WAIVERS).write_bytes(canonical(dict(active={}, history={})))
 
-    def tree(self, files):
+    def tree_oid(self, files):
         for name, data in files.items():
             target = Path(name)
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_text(data, encoding="utf8", newline="\n")
         git("-c", "core.autocrlf=false", "add", "-A")
-        oid = git("write-tree").decode().strip()
-        return Snapshot.read(Tree(oid), POLICY_DATA)
+        return git("write-tree").decode().strip()
+
+    def tree(self, files):
+        return Snapshot.read(Tree(self.tree_oid(files)), POLICY_DATA)
 
     def test_crlf_edit(self):
         old = self.tree({"a.js": "old\r\n"})
@@ -216,21 +218,38 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             verify(old, new, NOW)
 
-    def test_cli_without_head_or_worktree(self):
-        original = self.tree({"one.js": "x\n"})
-        candidate = self.tree({"two.js": "y\n"})
-        Path("two.js").write_bytes(b"\xff")
+    def run_gate(self, candidate, *mode):
         command = [
             sys.executable, "-I", "-B", "-X", "utf8", "-c",
             "import sys,runpy; sys.path.insert(0,sys.argv.pop(1)); "
             "runpy.run_module('file_size',run_name='__main__')",
-            str(ROOT / "tools"), "--candidate-tree", candidate.tree.oid,
+            str(ROOT / "tools"), "--candidate-tree", candidate, *mode,
         ]
+        return subprocess.run(command, capture_output=True, text=True)
+
+    def test_pinned_rust_environment_allows_unrelated_edits_only(self):
+        name = "rust/crates/fw-daemon/src/web_host_routes.rs"
+        source = 'cmd.env(CHILD, "1");\n'
+        base = self.tree_oid({name: source})
+        benign = source + "// unrelated\nfn helper() {}\n"
+        result = self.run_gate(self.tree_oid({name: benign}), "--base-sha", base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for change in (source + "cmd.env(k, v);", source + source, source.replace("CHILD", "OTHER"),
+                       source.replace('"1"', '"2"')):
+            with self.subTest(change=change):
+                result = self.run_gate(self.tree_oid({name: change}), "--base-sha", base)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unmapped dynamic environment preload", result.stderr)
+
+    def test_cli_without_head_or_worktree(self):
+        original = self.tree({"one.js": "x\n"})
+        candidate = self.tree({"two.js": "y\n"})
+        Path("two.js").write_bytes(b"\xff")
         for mode in [
             ["--base-sha", original.tree.oid, "--main-ref", original.tree.oid],
             ["--release-mode", "--dev-sha", original.tree.oid, "--main-sha", original.tree.oid],
         ]:
-            result = subprocess.run(command + mode, capture_output=True, text=True)
+            result = self.run_gate(candidate.tree.oid, *mode)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("2 capped files", result.stdout)
 

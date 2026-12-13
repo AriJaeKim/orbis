@@ -1,6 +1,7 @@
 """Cargo targets, file modules, inclusions and process invocations."""
 import re
 import tomllib
+from hashlib import sha256
 from posixpath import basename, dirname, splitext
 
 from .commands import ENV_PRELOAD, command
@@ -90,6 +91,7 @@ ENV_CALL = re.compile(
     r"(?:\s*(?:::\s*<[^;]*?>\s*)?(?P<open>\())?", re.S
 )
 ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[][(){},]", re.S)
+SITE_TOKEN = re.compile(RUST_TEXT.pattern + r"|\w+|\S", re.S)
 ENV_KEY = re.compile(r'(?:r(?P<marks>#*))?"(?P<key>[^"\\]*)"(?(marks)(?P=marks))')
 CLOSE = {"(": ")", "[": "]", "{": "}"}
 
@@ -128,39 +130,49 @@ def safe_key(expr):
     return literal and literal["key"].upper() not in ENV_PRELOAD
 
 
-def environment_preload(text):
+def safe_environment(method, args):
+    if not args:
+        return False
+    if method != "envs":
+        return safe_key(args[0])
+    pairs = literal_list(args[0], "[")
+    if pairs is None or len(args) != 1:
+        return False
+    for pair in pairs:
+        entries = literal_list(pair, "(")
+        if not entries or len(entries) != 2 or not safe_key(entries[0]):
+            return False
+    return True
+
+
+def environment_digest(text):
+    """Pin a multiset of dynamic calls in comment-free Rust, preserving literal contents."""
+    sites = []
     # Scan receivers independently of construction: helpers also take &mut Command.
     for call in ENV_CALL.finditer(text):
         if not (call["method"] or call["setter"]):
             continue
         # Renamed imports and function pointers can escape without a visible key.
-        if not call["open"]:
-            if call["setter"] or call["ufcs"]:
-                return True
+        if call["open"]:
+            args, end = fields(text, call.start("open"))
+            if args and call["ufcs"]:
+                args = args[1:]  # explicit &mut Command receiver
+            if safe_environment(call["method"], args):
+                continue
+        elif call["setter"] or call["ufcs"]:
+            end = call.end()
+        else:
             continue  # a field read such as input.env.iter()
-        args, _ = fields(text, call.start("open"))
-        if args and call["ufcs"]:
-            args = args[1:]  # explicit &mut Command receiver
-        if not args:
-            return True
-        if call["method"] != "envs":
-            if not safe_key(args[0]):
-                return True
-            continue
-        pairs = literal_list(args[0], "[")
-        if pairs is None or len(args) != 1:
-            return True
-        for pair in pairs:
-            entries = literal_list(pair, "(")
-            if not entries or len(entries) != 2 or not safe_key(entries[0]):
-                return True
-    return False
+        tokens = SITE_TOKEN.finditer(text[call.start():end])
+        sites.append(" ".join(token[0] for token in tokens))
+    if sites:
+        return sha256("\n".join(sorted(sites)).encode("utf-8")).hexdigest()
 
 
 def scan(g, name, source):
     text = clean(source)
-    if environment_preload(text):
-        g.dynamic("environment preload")
+    if digest := environment_digest(text):
+        g.dynamic("environment preload", environment_digest=digest)
     folder = dirname(name)
     for test, candidates in modules(name, text, g.roots):
         if not test:

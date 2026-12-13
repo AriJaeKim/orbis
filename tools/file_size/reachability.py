@@ -1,5 +1,4 @@
 """Transitive production closure. No code from a candidate is imported or executed."""
-from hashlib import sha256
 from posixpath import basename, dirname
 
 from . import reachability_rs as rust
@@ -45,14 +44,14 @@ class Graph:
         for hit in hits:
             self.promote(hit, data, python_roots=python_roots)
 
-    def dynamic(self, action):
+    def dynamic(self, action, *, environment_digest=None):
         mapping = self.policy["dynamic_loads"].get(self.source)
         error = f"{self.source}: unmapped dynamic {action}"
         require(mapping is not None, error)
         # Environment exceptions and general dynamic loads are disjoint.
         if action == "environment preload":
             pins = mapping.get("environment_sha256")
-            require(isinstance(pins, list) and sha256(self.blobs[self.source]).hexdigest() in pins, error)
+            require(environment_digest is not None and isinstance(pins, list) and environment_digest in pins, error)
         else:
             require("environment_sha256" not in mapping, error)
         for target in mapping["targets"]:

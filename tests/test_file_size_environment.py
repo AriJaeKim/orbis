@@ -183,6 +183,23 @@ if ({ref}.MODE != null) log({ref}["NODE_PATH"]);
             self.reject(name, *sources, reason="GITHUB_ENV write")
             self.reject(".github/workflows/ci.yml", *(run + s for s in sources), reason="GITHUB_ENV write")
 
+    def test_folded_github_env_keys(self):
+        for key in ('"GITHUB_" + "ENV"', 'f"GITHUB_{\'ENV\'}"'):
+            self.reject("app.py", f"os.environ[{key}]", f"os.environ.get({key})", f"os.getenv({key})",
+                        f"os.getenv(key={key})", reason="GITHUB_ENV write")
+        graph({"app.py": 'os.environ.get("GITHUB_" + "WORKSPACE")'})
+
+    def test_workflow_github_env_context(self):
+        step = "jobs:\n  build:\n    steps:\n      - "
+        run = step + "run: |\n          "
+        script = step + "with:\n          script: |\n            "
+        for workflow in ("ci", "release"):
+            name = f".github/workflows/{workflow}.yml"
+            self.reject(name, run + 'echo "NODE_OPTIONS=x" >> ${{ github.env }}',
+                        run + 'cat data >> "${{github.env}}"',
+                        script + "write('${{ github.env }}')", reason="GITHUB_ENV write")
+            graph({name: run + 'echo "MODE=ok" >> "${{ github.env }}"'})
+
     def test_wrappers_and_windows_key_resolution(self):
         for flags in ("--yes", "-y", "--no", "-q", "--quiet", "--no-install", "--yes -q"):
             for wrapper in ("cross-env", "cross-env-shell"):
@@ -210,13 +227,15 @@ cmd.envs([("MODE", make(x, y)), (r"TAG", "PYTHONPATH"),]);
 
     def test_existing_dynamic_rust_commands_are_bound_to_reviewed_content(self):
         name = "src/example.rs"
-        source = "cmd.envs(&self.env);"
-        digest = hashlib.sha256(source.encode()).hexdigest()
+        source = 'cmd.envs(&self.env); std::env::set_var(k, "a  b");'
+        digest = hashlib.sha256(b'. envs ( & self . env )\nset_var ( k , "a  b" )').hexdigest()
         mappings = {name: {"targets": [], "environment_sha256": [digest]}}
         graph({name: source}, dynamic_loads=mappings)
-        with self.assertRaisesRegex(ValueError, "environment preload"):
-            graph({name: source + 'cmd.env("PYTHONPATH", path);'}, dynamic_loads=mappings)
-        other = "include!(unknown);"
-        mappings[name]["environment_sha256"] = [hashlib.sha256(other.encode()).hexdigest()]
+        reordered = 'std::env::set_var(k,"a  b");\ncmd.envs( /* note */ &self.env );'
+        graph({name: reordered}, dynamic_loads=mappings)
+        for changed in (source + 'cmd.env("PYTHONPATH", path);', source.replace("a  b", "a b"),
+                        source.replace("self.env", "self.other"), source + "let setter = env::set_var;"):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "environment preload"):
+                graph({name: changed}, dynamic_loads=mappings)
         with self.assertRaisesRegex(ValueError, "Rust include"):
-            graph({name: other}, dynamic_loads=mappings)
+            graph({name: source + "include!(unknown);"}, dynamic_loads=mappings)

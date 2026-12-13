@@ -36,7 +36,9 @@ WINDOWS_ENV = re.compile(
 # Skip quoted examples, but let a real command consume its quoted path operand.
 PS_WINDOWS_ENV = re.compile(r"""'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|""" + WINDOWS_ENV.pattern, re.I)
 PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
-ENV_TARGET = r'(?:\$(?:env:)?GITHUB_ENV|\$\{(?:env:)?GITHUB_ENV\}|%GITHUB_ENV%)'
+ENV_CONTEXT = r"\$\{\{\s*github\.env\s*\}\}"
+ENV_REFERENCE = re.compile(GITHUB_ENV.pattern + "|" + ENV_CONTEXT, re.I)
+ENV_TARGET = r'(?:\$(?:env:)?GITHUB_ENV|\$\{(?:env:)?GITHUB_ENV\}|%GITHUB_ENV%|' + ENV_CONTEXT + ')'
 ENV_WRITE = re.compile(
     r"""(?:(?:echo|Write-Output)\s+)?(?P<quote>["']?)(?P<key>[a-z_]\w*)="""
     r"""(?:[\w./:+-]|\$\w+|\$\{\w+\})*(?P=quote)\s*"""
@@ -109,10 +111,10 @@ def workflow_env(g, obj):
 def persistent_environment(g, text):
     # Only a single known output key is safe. The value may vary (RELEASE_TAG=$TAG).
     for line in re.sub(r"[\\`^]\n", "", text).splitlines():
-        if not GITHUB_ENV.search(line):
+        if not ENV_REFERENCE.search(line):
             continue
         write = ENV_WRITE.fullmatch(line.strip())
-        if not write or write["key"].upper() in ENV_PRELOAD or len(GITHUB_ENV.findall(line)) != 1:
+        if not write or write["key"].upper() in ENV_PRELOAD or len(ENV_REFERENCE.findall(line)) != 1:
             g.dynamic("GITHUB_ENV write")
 
 
@@ -131,7 +133,7 @@ def workflow(g, name, text):
             inputs = step.get("with")
             script = inputs.get("script") if isinstance(inputs, dict) else None
             if isinstance(script, str):
-                if GITHUB_ENV.search(script):
+                if ENV_REFERENCE.search(script):
                     g.dynamic("GITHUB_ENV write")
                 if ENV_PRELOAD.intersection(re.findall(r"\w+", script.upper())):
                     g.dynamic("environment preload")
