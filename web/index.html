@@ -46752,9 +46752,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     ];
     const builtins = new Set(["api_pay_per_token", "subscription_quota", "agentic_cache_optimal", "balanced"]);
     const MAX_PROFILES = 26, MAX_NAME_CHARS = 48;
-    let targets = null, saving = false;
+    let targets = null, saving = false, liveMessage;
 
-    function costComparison(split, complete) {
+    function costComparison(split, complete, pricedCost) {
       const sec = el("div", "tok-subsec");
       const header = el("div", "tok-target-controls");
       header.append(el("div", "tok-section-title", "Cost by token type" + (complete ? "" : " (priced subset)")));
@@ -46764,9 +46764,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const enabled = active && targets.enabled;
       const fields = [...buckets, ["unsplit", "Unsplit", "#94a3b8"]];
       const sum = fields.reduce((n, [key]) => n + (measured(split?.[key]) ? split[key] : 0), 0);
-      const known = measured(sum) && sum > 0 && buckets.every(([key]) => measured(split[key]))
+      const known = measured(pricedCost) && pricedCost > 0 && measured(sum) && sum > 0 && buckets.every(([key]) => measured(split[key]))
         && measured(split.unsplit ?? 0) && (split.unsplit ?? 0) <= Number.EPSILON * sum * buckets.length;
       const message = el("span", "tok-target-message");
+      liveMessage = message;
       message.setAttribute("role", "status");
 
       function button(label, action) {
@@ -46794,9 +46795,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           if (toggle.checked && !pending && lastData) render(lastData);
         } catch {
           saving = false;
-          message.textContent = "Could not save target ratios. Try again.";
-          controlsToRestore.forEach(n => { n.disabled = false; });
-          if (selector) selector.value = active.id;
+          if (liveMessage !== message) {
+            render(lastData);
+          } else {
+            controlsToRestore.forEach(n => { n.disabled = false; });
+            if (selector) selector.value = active.id;
+          }
+          liveMessage.textContent = "Could not save target ratios. Try again.";
         }
       }
       const switcher = button("Target Ratios", () => save({ enabled: !enabled }));
@@ -47004,7 +47009,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       } catch { /* chart failure leaves KPIs and tables intact */ }
 
-      frag.append(costComparison(scope.cost_by_type || scope.priced_cost_by_type, complete));
+      frag.append(costComparison(scope.cost_by_type || scope.priced_cost_by_type, complete, complete ? t.total_cost_usd : t.priced_cost_usd));
 
       if (scope.daily.length > 0) {
         const sec = el("div", "tok-subsec");

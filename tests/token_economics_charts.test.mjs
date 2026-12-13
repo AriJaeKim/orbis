@@ -275,7 +275,7 @@ test("the complete script enclosing the economics panel parses", () => {
   new vm.Script(html.slice(html.indexOf(">", start) + 1, html.indexOf("</script>", initStart)));
 });
 
-async function panel(split, enabled = true) {
+async function panel(split, enabled = true, total = 100, patchResponse) {
   const body = new Node("div"), writes = [];
   const ids = { tokenEconomicsBody: body };
   for (const id of ["tokEconEnabled", "tokEconRefresh", "tokEconStatus", "tokEconSub"]) ids[id] = new Node("div");
@@ -286,11 +286,12 @@ async function panel(split, enabled = true) {
     enabled, active_profile_id: profile.id, profiles: [profile, { ...profile, id: "subscription_quota", name: "Subscription · Quota-Weighted", input_pct: 5, cache_read_pct: 50, output_pct: 30 }]
   }};
   const fetch = async (url, opts) => {
-    if (url === "/v1/token-economics") return { ok: true, json: async () => ({ available: true, cost_by_type: split }) };
+    if (url === "/v1/token-economics") return { ok: true, json: async () => ({ available: true, total_cost_usd: total, cost_by_type: split, by_range: patchResponse && { all: { cost_by_type: split }, "7d": { cost_by_type: split } } }) };
     assert.equal(url, "/api/toggles");
     assert.equal(opts.method, "PATCH");
     const patch = JSON.parse(opts.body);
     writes.push(patch);
+    if (patchResponse) return patchResponse;
     Object.assign(settings, patch);
     return { ok: true, json: async () => ({ toggles: settings }) };
   };
@@ -356,4 +357,26 @@ test("custom profile requires a valid sum, saves only targets, and can be delete
   assert.equal(writes.at(-1).token_cost_targets.profiles.length, 2);
   button("Edit").click();
   assert.equal(button("Delete"), undefined);
+});
+
+test("zero total suppresses shares and deltas despite a rounding residual", async () => {
+  const { body } = await panel({ input: 0.0000005, output: 0, cache_read: 0, cache_write: 0 }, true, 0);
+  assert.doesNotMatch(body.textContent, /100%/);
+  assert.deepEqual(byClass(body, "tok-delta").map(n => n.textContent), Array(4).fill("\u2014"));
+});
+
+test("failed save restores live controls after a range switch", async () => {
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  const { body, button } = await panel(mix, true, 100, response);
+  const original = button("Target Ratios");
+  original.click();
+  button("7D").click();
+  assert.notEqual(button("Target Ratios"), original);
+  assert.equal(button("Target Ratios").disabled, true);
+  finish({ ok: false });
+  await settle();
+  assert.equal(button("Target Ratios").disabled, false);
+  assert.equal(body.querySelectorAll("select")[0].disabled, false);
+  assert.match(byClass(body, "tok-target-message")[0].textContent, /Could not save/);
 });
