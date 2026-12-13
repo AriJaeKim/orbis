@@ -51150,7 +51150,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     modelSel.setAttribute("aria-label", "Schedule model");
     function populateModels(prov, selectedModel) {
       modelSel.replaceChildren();
-      const list = FWS_MODEL_PRESETS[prov] || FWS_MODEL_PRESETS.auto;
+      const list = Object.prototype.hasOwnProperty.call(FWS_MODEL_PRESETS, prov)
+        ? FWS_MODEL_PRESETS[prov] : FWS_MODEL_PRESETS.auto;
       list.forEach(([val, lbl]) => {
         const o = el("option", "", lbl);
         o.value = val;

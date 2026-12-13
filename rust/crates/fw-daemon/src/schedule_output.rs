@@ -153,6 +153,11 @@ impl ScheduleService {
                             report
                                 .store_error
                                 .get_or_insert_with(|| format_error_outcome(&rec_err));
+                            self.lock_retries().waiting.push(RetryEntry {
+                                run: run.clone(),
+                                ready_at_ms: now_ms
+                                    .saturating_add(self.limits.transient_retry_backoff_ms.max(1)),
+                            });
                         }
                         continue;
                     }

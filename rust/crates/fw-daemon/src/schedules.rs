@@ -1955,27 +1955,31 @@ fn is_transient_cli_failure(reason: &str) -> bool {
 
 impl ScheduleService {
     pub fn new(store: ScheduleStore, dispatcher: Box<dyn ScheduleDispatcher>) -> Self {
-        let mut recovered = VecDeque::new();
+        let mut recovered = Vec::new();
         if let Ok(records) = store.list() {
             for record in records {
                 for entry in &record.run_history {
                     if entry.status != OccurrenceStatus::Pending {
                         continue;
                     }
-                    recovered.push_back(DueScheduleRun {
-                        core_id: record.core_id.clone(),
-                        category: record.category,
-                        schedule_id: record.id.clone(),
-                        name: record.name.clone(),
-                        prompt: record.prompt.clone(),
-                        legacy_target: record.legacy_target, execution_mode: record.execution_mode,
-                        target_thread_id: record.target_thread_id.clone(),
-                        provider: record.provider.clone(),
-                        model: record.model.clone(),
-                        reasoning_effort: record.reasoning_effort.clone(),
-                        scheduled_for_ms: entry.scheduled_for_ms,
-                        run_number: entry.run_number,
-                        occurrence_id: entry.occurrence_id.clone(),
+                    recovered.push(RetryEntry {
+                        run: DueScheduleRun {
+                            core_id: record.core_id.clone(),
+                            category: record.category,
+                            schedule_id: record.id.clone(),
+                            name: record.name.clone(),
+                            prompt: record.prompt.clone(),
+                            legacy_target: record.legacy_target,
+                            execution_mode: record.execution_mode,
+                            target_thread_id: record.target_thread_id.clone(),
+                            provider: record.provider.clone(),
+                            model: record.model.clone(),
+                            reasoning_effort: record.reasoning_effort.clone(),
+                            scheduled_for_ms: entry.scheduled_for_ms,
+                            run_number: entry.run_number,
+                            occurrence_id: entry.occurrence_id.clone(),
+                        },
+                        ready_at_ms: 0,
                     });
                 }
             }
@@ -1983,7 +1987,7 @@ impl ScheduleService {
         Self {
             store,
             dispatcher,
-            pending: Mutex::new(recovered),
+            pending: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             last_tick: Mutex::new(None),
             modular_choices: None,
@@ -1992,7 +1996,10 @@ impl ScheduleService {
             limits: ScheduleResourceLimits::default(),
             ram_probe: None,
             last_deferred_reason: Mutex::new(None),
-            retries: Mutex::new(RetryState::default()),
+            retries: Mutex::new(RetryState {
+                waiting: recovered,
+                ..RetryState::default()
+            }),
         }
     }
 
@@ -2142,9 +2149,11 @@ impl ScheduleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Manual runs accepted and not yet dispatched.
+    /// Manual and recovered runs accepted and not yet dispatched.
     pub fn pending_runs(&self) -> usize {
-        self.lock_pending().len()
+        self.lock_pending()
+            .len()
+            .saturating_add(self.lock_retries().waiting.len())
     }
 
     /// Record a manual run and queue it for the next tick. Never dispatches on
@@ -2406,8 +2415,11 @@ impl ScheduleService {
     /// Drain only already-queued pending runs (used during graceful shutdown so
     /// accepted manual runs are not dropped without firing new cadence slots).
     pub fn drain_pending(&self, now_ms: i64) -> ScheduleTickReport {
-        let runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
-        self.dispatch_runs(runs, now_ms, ScheduleTickReport::default())
+        let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
+        let mut report = ScheduleTickReport::default();
+        let ram_blocked = || self.ram_above_ceiling();
+        runs.extend(self.take_ready_retries(now_ms, self.limits.max_dispatches_per_tick, &mut report, &ram_blocked));
+        self.dispatch_runs(runs, now_ms, report)
     }
 
     /// Block until a manual run is queued, `stop` is set, or `timeout` passes.
