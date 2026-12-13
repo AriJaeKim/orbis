@@ -1,4 +1,4 @@
-import type { ThreadFilter, ThreadSummaryView } from "./threadsWorkspaceModel";
+import type { ThreadFilter, ThreadSummaryView } from "./threadsWorkspaceTypes";
 
 function safeLower(value: unknown): string {
   return typeof value === "string" ? value.toLowerCase() : "";

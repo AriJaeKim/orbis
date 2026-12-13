@@ -1,18 +1,10 @@
+import type { ThreadRunState, ThreadSummaryView } from "./threadsWorkspaceTypes";
+
+export type { ThreadFilter, ThreadRunState, ThreadSummaryView } from "./threadsWorkspaceTypes";
 export * from "./threadFilters";
 // Pure view-model logic for the standalone T3-style Threads Workspace drawer.
 // Mirrors fw-daemon's `GET /v1/threads` (and optional delegate lineage records)
 // plus live run status. Fail-closed on unknown/invalid timestamps, counts, and fields.
-
-export type ThreadRunState =
-  | "starting"
-  | "working"
-  | "waiting"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "idle";
-
-export type ThreadFilter = "all" | "active" | "completed" | "archived";
 
 /** Fixed ID of the permanent Main Console thread (mirrors fw-daemon `MAIN_CONSOLE_THREAD_ID`). */
 export const MAIN_CONSOLE_THREAD_ID = "main-console";
@@ -37,26 +29,6 @@ export function resolveSelectedThreadId(
   if (selectedId && threadIds.includes(selectedId)) return selectedId;
   if (threadIds.includes(MAIN_CONSOLE_THREAD_ID)) return MAIN_CONSOLE_THREAD_ID;
   return threadIds[0] ?? null;
-}
-
-export interface ThreadSummaryView {
-  id: string;
-  title: string;
-  provider: string;
-  model: string;
-  createdAtEpochS: number;
-  updatedAtEpochS: number;
-  messageCount: number | null;
-  runState: ThreadRunState;
-  parentThreadId: string | null;
-  unreadCount: number;
-  category?: string;
-  /** True for the permanent Main Console thread (pinned first, shown with a "Main" pill). */
-  isMain?: boolean;
-  pinned?: boolean;
-  starred?: boolean;
-  archived?: boolean;
-  persisted?: boolean;
 }
 
 /** Wire payload returned by `fw-daemon` `GET /v1/threads` or summary projections. */
