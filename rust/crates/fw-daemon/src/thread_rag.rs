@@ -45,13 +45,13 @@ pub const MIN_SUBSTANTIVE_TERM_CHARS: usize = 3;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
 /// Title match multiplier applied to BM25 term contribution.
-const TITLE_MATCH_BOOST: f64 = 1.35;
+pub(crate) const TITLE_MATCH_BOOST: f64 = 1.35;
 /// Bonus added when an exact multi-term phrase appears in a lexically eligible document.
-const EXACT_PHRASE_BONUS: f64 = 2.0;
+pub(crate) const EXACT_PHRASE_BONUS: f64 = 2.0;
 /// Minimum character-trigram overlap ratio required before awarding a trigram bonus.
 const MIN_TRIGRAM_OVERLAP_RATIO: f64 = 0.35;
 /// Multiplier applied to qualifying character-trigram overlap ratios.
-const TRIGRAM_BONUS_WEIGHT: f64 = 1.25;
+pub(crate) const TRIGRAM_BONUS_WEIGHT: f64 = 1.25;
 /// Decimal rounding factor for serialized hit scores (3 decimal places).
 const SCORE_ROUND_SCALE: f64 = 1000.0;
 /// Minimum distinct substantive terms that must match when a query has 2+ substantive terms.

@@ -23,6 +23,7 @@
 
 mod auth;
 mod projects;
+mod status;
 
 const AUTH_STATUS: &str = "/v1/auth/status";
 const AUTH_LOGIN: &str = "/v1/auth/login";
@@ -75,6 +76,9 @@ use crate::{
     dynamic_rag::{
         DYNAMIC_RAG_POLICY_PATH, LEGACY_DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES,
         RagPolicyStore, respond_rag_policy,
+    },
+    experiment_routes::{
+        EXPERIMENTS_ITEM_PREFIX, EXPERIMENTS_PATH, EXPERIMENTS_SETTINGS_PATH, Route as ExperimentRoute,
     },
     feature_requests::{
         CreateFeatureRequest, FeatureRequestDispatcher, FeatureRequestError, FeatureRequestPatch,
@@ -799,7 +803,7 @@ impl Response {
     /// `Connection: close` so reverse proxies (such as Tailscale) never pool stale
     /// keep-alive sockets against the single-request loopback server.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status)).into_bytes();
+        let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, status::reason(self.status)).into_bytes();
         let sse = self.is_sse();
         let mut has_close = false;
         for (name, value) in &self.headers {
@@ -818,33 +822,6 @@ impl Response {
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&self.body);
         out
-    }
-}
-
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        410 => "Gone",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        505 => "HTTP Version Not Supported",
-        _ => "Error",
     }
 }
 
@@ -911,6 +888,7 @@ enum Resource<'a> {
     Pack(&'a str),
     PackExport(&'a str),
     ReviewProcess(crate::review_process_routes::Target<'a>),
+    Experiments(ExperimentRoute<'a>),
     CustomHarnesses,
     CustomProviders,
     CustomProvider(&'a str),
@@ -1058,6 +1036,11 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         });
     }
     match path {
+        EXPERIMENTS_PATH => Some(Resource::Experiments(ExperimentRoute::Collection)),
+        EXPERIMENTS_SETTINGS_PATH => Some(Resource::Experiments(ExperimentRoute::Settings)),
+        p if p.starts_with(EXPERIMENTS_ITEM_PREFIX) => {
+            ExperimentRoute::item(p.strip_prefix(EXPERIMENTS_ITEM_PREFIX)?).map(Resource::Experiments)
+        }
         "/v1/integrations/t3/threads" => Some(Resource::T3Threads),
         WEB_UI_INDEX_PATH => Some(Resource::WebUiIndex),
         APK_DOWNLOAD_PATH => Some(Resource::ApkDownload),
@@ -1514,6 +1497,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Pack(_) => "PUT, DELETE",
         Resource::PackExport(_) => "POST",
         Resource::ReviewProcess(target) => target.allowed_methods(),
+        Resource::Experiments(route) => route.allow(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
@@ -1689,6 +1673,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
         Resource::PackExport(_) => method == "POST",
         Resource::ReviewProcess(target) => target.allows(method),
+        Resource::Experiments(route) => route.allows(method),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
@@ -1862,6 +1847,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
         Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
+        Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
@@ -2400,6 +2386,7 @@ fn representation(
         | Resource::McpServer(_)
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
+        | Resource::Experiments(_)
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
         | Resource::ReviewProcess(_)
@@ -2859,11 +2846,12 @@ fn preflight_head<'a>(
         }
         None => return Err(error(404, "not_found")),
     };
-    // MCP configs can configure processes that provider CLIs may launch. Require the
-    // private local API bearer even when this listener also accepts browser cookies.
+    // Configuration and control routes require the private local API bearer even when
+    // this listener also accepts browser cookies.
     if matches!(
         res,
-        Resource::CustomHarnesses
+        Resource::Experiments(_)
+            | Resource::CustomHarnesses
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::ReviewProcess(_)
             | Resource::WakeStatus
@@ -6326,6 +6314,10 @@ fn respond_preflighted(
             _ => None,
         };
         return crate::packs::respond(custom_providers, head.method, id, head.body);
+    }
+    if let Resource::Experiments(route) = res {
+        let dir = live_services.and_then(|services| services.daemon_dir.as_deref());
+        return crate::experiment_routes::respond(head, route, dir, now);
     }
     if res == Resource::CustomHarnesses {
         return crate::custom_harnesses::respond(custom_providers, head.method, head.query, head.body);
