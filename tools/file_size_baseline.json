@@ -936,12 +936,6 @@
       "lineage_id": "rust/crates/fw-mcp/src/tools/delegate_tools.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-mcp/src/tools/lesson_tools.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 4221,
-      "lineage_id": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-mcp/src/tools/rag_search.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1228,
@@ -970,12 +964,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 1659,
       "lineage_id": "rust/crates/fw-mcp/tests/collab_tools_tests.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-mcp/tests/lesson_tools_tests.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1229,
-      "lineage_id": "rust/crates/fw-mcp/tests/lesson_tools_tests.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-mcp/tests/mcp_tests.rs": {
@@ -1022,6 +1010,8 @@
     "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
+    "rust/crates/fw-mcp/src/tools/lesson_tools.rs": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",
+    "rust/crates/fw-mcp/tests/lesson_tools_tests.rs": "rust/crates/fw-mcp/tests/lesson_tools_tests.rs",
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py"
   }
 }
