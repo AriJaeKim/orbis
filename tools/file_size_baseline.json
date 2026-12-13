@@ -912,12 +912,6 @@
       "lineage_id": "rust/crates/fw-mcp/src/sources.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-mcp/src/tools/collab_tools.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 3205,
-      "lineage_id": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-mcp/src/tools/delegate_tools.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1428,
@@ -1000,6 +994,7 @@
     "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
+    "rust/crates/fw-mcp/src/tools/collab_tools.rs": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
     "rust/crates/fw-mcp/src/tools/lesson_tools.rs": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",
     "rust/crates/fw-mcp/tests/lesson_tools_tests.rs": "rust/crates/fw-mcp/tests/lesson_tools_tests.rs",
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py"
