@@ -1,6 +1,6 @@
 use super::*;
 use crate::storage;
-use fw_core::secrets::redact_string;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -16,16 +16,14 @@ impl ReceiptStore {
         self.write(d, outcome, MAX_BYTES)
     }
     pub(super) fn write(&self, d: &Decision, outcome: Option<&str>, limit: u64) -> io::Result<()> {
-        let clean = |s: &str| {
-            if s.is_empty()
-                || s.len() > MAX_LABEL_BYTES
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                "[REDACTED]".to_owned()
-            } else {
-                redact_string(s)
+        let clean = |s: &str| match s {
+            "routine" | "complex" | "restricted" | "review" | "coding" | "research" | "fast"
+            | "escalate" | "accept" | "revise" | "pass" | "fail" | "unknown" | "light" => {
+                s.to_owned()
+            }
+            _ => {
+                let digest = format!("{:x}", Sha256::digest(s.as_bytes()));
+                format!("hash:{}", &digest[..16])
             }
         };
         let mut row = serde_json::to_vec(&serde_json::json!({

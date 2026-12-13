@@ -181,6 +181,23 @@ fn receipt_identifiers_reject_freeform_values() {
         .append(&d, Some("opaque@xyz"))
         .unwrap();
     let row = std::fs::read_to_string(dir.join("decision_receipts.jsonl")).unwrap();
-    assert_eq!(row.matches("[REDACTED]").count(), 3);
+    assert_eq!(row.matches("hash:").count(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn receipt_hashes_opaque_alphanumeric_secrets() {
+    let dir = crate::storage::tests::temp_root("receipt-opaque");
+    let secret = "Ab12Cd34".repeat(5);
+    let mut d = one(&Fake(0.9, "light"));
+    d.question_id = secret.clone();
+    d.predicted_label = Some(secret.clone());
+    ReceiptStore(dir.clone()).append(&d, Some(&secret)).unwrap();
+    let row = std::fs::read_to_string(dir.join("decision_receipts.jsonl")).unwrap();
+    assert!(!row.contains(&secret));
+    let parsed: serde_json::Value = serde_json::from_str(&row).unwrap();
+    for field in ["question_id", "predicted_label", "actual_outcome"] {
+        assert_eq!(parsed[field], "hash:2d87de27b0e8dcbb");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
