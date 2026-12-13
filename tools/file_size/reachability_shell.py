@@ -191,6 +191,8 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
 
     def inline(m):
         body = m[2]
+        if batch and body is not None:
+            return m[0]
         if body is None:
             # Leave substitutions visible to pieces(), even for flags such
             # as echo -e that do not introduce interpreter code.
@@ -201,6 +203,10 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             body = re.sub(r'\\(["$\\`])', r"\1", m[3])
         return m[1] + " " + save(body)
 
+    if batch:
+        # Remove comment text before parsing quotes and groups. A following
+        # command after an unescaped separator still executes in cmd.
+        text = re.sub(r"(?im)^[ \t]*@?[ \t]*(?:rem(?=[ \t\r\n]|$)|::)(?:\^.|[^&|\n])*", "", text)
     persistent_environment(g, text)
     text = HEREDOC.sub(heredoc, text)
     text = INLINE.sub(inline, text)
@@ -225,7 +231,7 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             continue
         guarded, conditional = conditional, False
         piece = piece.strip().lstrip("@")
-        if not piece or piece.startswith(("#", "rem ", "::")):
+        if not piece or piece.startswith("#") or batch and re.match(r"(?i)(?:rem(?:\s|$)|::)", piece):
             continue
         if powershell and piece in {"{", "}"}:
             if piece == "{":
@@ -317,7 +323,12 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
             if PS_LITERAL.fullmatch(piece):
                 continue
         try:
-            args = shlex.split(piece, comments=True)
+            lexer = shlex.shlex(piece, posix=True)
+            lexer.whitespace_split = True
+            if batch:
+                lexer.quotes = '"'
+                lexer.commenters = ""
+            args = list(lexer)
         except ValueError:
             if re.search(r"\b(?:python3?|node|npm|pwsh|bash)\b", piece):
                 g.dynamic("shell quoting")
@@ -380,7 +391,11 @@ def scan(g, name, text, cwd, *, inline_command=False, powershell=None):
         argv = []
         for arg in args:
             arg = arg.replace("__ROOT__", ".").replace("__CALLER__", folder)
-            if "$" in arg or "%" in arg:
+            if powershell and (re.fullmatch(r"(?i)(?:\d*|\*)>>?\$null", arg)
+                               or arg.lower() == "$null" and argv and isinstance(argv[-1], str)
+                               and re.fullmatch(r"(?:\d*|\*)>>?", argv[-1])):
+                argv.append(arg)
+            elif "$" in arg or "%" in arg:
                 argv.append(None)
             else:
                 argv.append(bodies.get(arg, arg))

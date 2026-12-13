@@ -14,8 +14,12 @@ def self_check(tree):
     policy = tree.json(POLICY)
     seed = Snapshot.read(Tree(BOOTSTRAP_PRE_GATE_SHA), policy, seed=True)
     candidate = Snapshot.read(tree, policy)
-    require(len(seed.files) == EXPECTED_SEED and seed.files == candidate.files, "incorrect seed")
-    require(not (candidate.retired or candidate.active or candidate.history), "unexpected bootstrap state")
+    # A seeded file brought under its cap during bootstrap must retire in
+    # place. verify() independently checks the transition and tombstones.
+    retired = {p: p for p in seed.files if p in candidate.caps and candidate.lines[p] <= candidate.caps[p]}
+    remaining = {p: entry for p, entry in seed.files.items() if p not in retired}
+    require(len(seed.files) == EXPECTED_SEED and remaining == candidate.files, "incorrect seed")
+    require(candidate.retired == retired and not (candidate.active or candidate.history), "unexpected bootstrap state")
     verify(seed, candidate, datetime.now(timezone.utc), bootstrap=True)
     print(f"PASS: {len(seed.files)} seeded, {len(seed.caps)} original, "
           f"{len(candidate.caps)} candidate capped files, whole tree and anti-cramming")

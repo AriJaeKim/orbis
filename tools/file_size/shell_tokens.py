@@ -41,7 +41,7 @@ def pieces(text, powershell=False, *, batch=False):
         elif quote and (quote == "'" or not substitution):
             buf.append(char)
             continue
-        elif char in "'\"":
+        elif char == '"' or (not batch and char == "'"):
             quote = char
         elif powershell and char == "<" and text.startswith("#", i):
             close = text.find("#>", i + 1)

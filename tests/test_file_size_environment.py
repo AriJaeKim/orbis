@@ -356,13 +356,25 @@ configure(env=child)
 subprocess.run(["echo"], env=child)
 """})
 
+    def test_process_data_and_unrelated_exports(self):
+        for source in ('export type Kind = "thread" | "process" | "agent";', '<Badge kind="process" />',
+                       'log("node:process", globalThis)', 'if (typeof process !== "undefined") log(process.pid)',
+                       'const opts = { process: true }', 'interface Config { id: string; process: boolean }',
+                       'const env = "prod"; export { env };', 'export { env }'):
+            with self.subTest(source=source):
+                graph({"app.tsx": source})
+        self.reject("app.js", 'import "process"', 'await import("process")',
+                    'createRequire(url)("node:process")', 'process.getBuiltinModule("process")',
+                    'const load = createRequire(url); load("process")',
+                    'typeof process.env.NODE_OPTIONS++', 'use(flag ? process : other)')
+
     def test_node_process_paths_and_exports(self):
         for ref in ("global.process", "(globalThis).process", 'module.require("process")',
                     'module.require("node:process")'):
             self.reject("app.js", f"{ref}.env.NODE_OPTIONS = opts", f"configure({ref}.env)")
             graph({"app.js": f"console.log({ref}.env.MODE)"})
         self.reject("app.js", "export const { env } = process", "export const { env: shared } = process",
-                    "export { env }", "const { env } = process; export { env }",
+                    "export { env }; const { env } = process", "const { env } = process; export { env }",
                     "const { env } = module.require('process'); export { env }",
                     "import { env as e } from 'process'; export { e as shared }")
 

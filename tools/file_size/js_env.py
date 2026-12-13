@@ -41,11 +41,22 @@ def bindings(g, ts):
     """Bind supported imports. Every other module reference needs review."""
     modules, environments = {"process"}, set()
     bound, requires = set(), {}
-    imports = {i for i, word in enumerate(ts) if literal([word]) in PROCESS}
-    for pos in tuple(imports):
-        if ts[pos+1:pos+2] == ["in"]:
-            imports.remove(pos)
+    loaders = {"require", "import", "getBuiltinModule", "createRequire"}
+    factories = set()
+    for i, word in enumerate(ts):
+        if word == "createRequire" and ts[i+1:i+2] == ["("]:
+            _, close = group(ts, i + 1)
+            factories.add(close)
+            if i >= 2 and ts[i-1] == "=":
+                loaders.add(ts[i-2])
+    imports = set()
+    for pos, word in enumerate(ts):
+        if literal([word]) not in PROCESS:
             continue
+        if not (pos and ts[pos-1] in {"from", "import"} or pos >= 2 and ts[pos-1] == "("
+                and (ts[pos-2] in loaders or pos-2 in factories)):
+            continue
+        imports.add(pos)
         if pos >= 2 and ts[pos-2:pos] == ["require", "("] and ts[pos+1:pos+2] == [")"]:
             start = pos - 2
             if start >= 2 and ts[start-2:start] == ["module", "."]:
@@ -167,20 +178,18 @@ def root_test(ts, start, end):
 def inherited_environment(g, ts):
     if any(GITHUB_ENV.fullmatch(literal([t]) or t) for t in ts):
         g.dynamic("GITHUB_ENV write")
-    # A named export can precede the binding or come from a re-export.
-    if "env" in ts and "export" in ts:
-        for i, word in enumerate(ts):
-            if word == "export" and ts[i+1:i+2] == ["{"]:
-                fields, _ = group(ts, i + 1)
-                if any(field[:1] == ["env"] for field in fields):
-                    g.dynamic("environment preload")
-    has_process = "process" in ts or any(literal([t]) in PROCESS for t in ts)
-    if not has_process and not any(t == "valueOf" or literal([t]) == "valueOf" for t in ts):
+    if not any(t in {"process", "valueOf"} or literal([t]) in PROCESS | {"valueOf"} for t in ts):
         return
     modules, environments, bound, requires, imports = bindings(g, ts)
+    has_process = bool(imports or requires or environments or modules - {"process"}) or any(
+        word == "process" or (i and ts[i-1] == "[" and literal([word]) == "process")
+        for i, word in enumerate(ts)
+    )
     objects, targets = contexts(ts)
     for i, word in enumerate(ts):
         if i in bound or i and ts[i-1] == ".":
+            continue
+        if word == "process" and i and ts[i-1] in {"{", ",", ";"} and ts[i+1:i+2] == [":"]:
             continue
         start = i
         if word in ROOTS:
@@ -202,7 +211,10 @@ def inherited_environment(g, ts):
             continue
         start, end = unwrap(ts, start, end)
         if word not in environments:
-            key, end = member(ts, end)
+            key, after = member(ts, end)
+            if after == end and start and ts[start-1] == "typeof":
+                continue
+            end = after
             if key == "default":
                 key, end = member(ts, end)
             if key is None:

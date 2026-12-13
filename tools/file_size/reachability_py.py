@@ -4,7 +4,7 @@ import shlex
 from collections import defaultdict
 from posixpath import dirname
 
-from .commands import INTERPRETER, command, program_name
+from .commands import ASSIGNMENT, COMMAND_PREFIXES, INTERPRETER, command, program_name
 from .globs import path
 from .py_environment import check_environment
 from .py_scope import FUNCTIONS, PROCESS, SCOPES, body_of, mutations, parameters, rebindings, stored_names
@@ -17,7 +17,7 @@ SUBPROCESS_VALUES = {"subprocess." + name for name in (
     "DETACHED_PROCESS", "STARTUPINFO", "ABOVE_NORMAL_PRIORITY_CLASS", "BELOW_NORMAL_PRIORITY_CLASS",
     "HIGH_PRIORITY_CLASS", "IDLE_PRIORITY_CLASS", "NORMAL_PRIORITY_CLASS", "REALTIME_PRIORITY_CLASS",
     "CREATE_NEW_CONSOLE", "CREATE_BREAKAWAY_FROM_JOB", "CREATE_DEFAULT_ERROR_MODE", "SW_HIDE",
-    "STD_INPUT_HANDLE", "STD_OUTPUT_HANDLE", "STD_ERROR_HANDLE",
+    "list2cmdline", "STD_INPUT_HANDLE", "STD_OUTPUT_HANDLE", "STD_ERROR_HANDLE",
 )}
 EXECUTION = {"exec", "builtins.exec", "compile", "builtins.compile"}
 LAUNCHERS = OS_MODULES | {"subprocess", "pty", "asyncio", "asyncio.subprocess"}
@@ -163,9 +163,14 @@ def scan(g, name, source, cwd="."):
         return node.lineno, node.col_offset
 
     called = {call.func for call in calls}
+    type_checks = {call.args[1] for call in calls if len(call.args) == 2 and resolve(call.func) <= {
+        "isinstance", "issubclass", "builtins.isinstance", "builtins.issubclass",
+    }}
     for node in ast.walk(tree):
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             for target in resolve(node):
+                if target == "subprocess.Popen" and node in type_checks:
+                    continue
                 if node in annotations and target.startswith("subprocess.") and node not in called:
                     continue
                 if target.endswith(".__dict__") and target.removesuffix(".__dict__") in SENSITIVE_MODULES:
@@ -316,7 +321,7 @@ def scan(g, name, source, cwd="."):
 
     def read_paths(source, scope):
         reader = source.func.value
-        if source.func.attr == "read_text":
+        if source.func.attr in {"read_text", "read_bytes"}:
             yield value(reader, scope)
         elif source.func.attr == "read":
             candidates = [reader]
@@ -331,6 +336,8 @@ def scan(g, name, source, cwd="."):
                 if (isinstance(expr, ast.Call) and expr.args
                         and resolve(expr.func) & {"open", "builtins.open"}):
                     yield value(expr.args[0], scope)
+                elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "open":
+                    yield value(expr.func.value, scope)
 
     def evaluate(call, scope, target):
         method = target.split(".")[-1]
@@ -356,18 +363,24 @@ def scan(g, name, source, cwd="."):
                                              and (override.value is None or isinstance(override.value, str))):
                 g.dynamic("subprocess executable")
                 return
-            # An ambiguous executable can otherwise look like an unrelated
-            # program and bypass the interpreter-specific argument checks.
-            operands = list(call.args)
-            operands.extend(kw.value for kw in call.keywords if kw.arg in {"args", "cwd", "executable", "shell"})
-            if any(isinstance(n, ast.Name) and n.id in scope and scope[n.id] is None
-                   for arg in operands for n in ast.walk(arg)):
-                g.dynamic("subprocess argument")
             argv = args[0] if args else kwargs.get("args")
             directory = kwargs.get("cwd", cwd)
             executable = kwargs.get("executable")
             shell = next((kw.value for kw in call.keywords if kw.arg == "shell"), None)
-            if shell is not None and not (isinstance(shell, ast.Constant) and shell.value is False):
+            use_shell = shell is not None and not (isinstance(shell, ast.Constant) and (
+                shell.value is False or isinstance(argv, (list, tuple)) and not shell.value))
+            program = program_name(argv[0]) if isinstance(argv, (list, tuple)) and argv else ""
+            # Only opaque tools can tolerate unresolved operands. Still scan
+            # their literal file arguments below for production dependencies.
+            if (use_shell or executable is not None or not program or INTERPRETER.fullmatch(program)
+                    or program in COMMAND_PREFIXES | {"cmd", "npm", "pnpm", "yarn"}
+                    or ASSIGNMENT.match(argv[0])):
+                operands = list(call.args)
+                operands.extend(kw.value for kw in call.keywords if kw.arg in {"args", "cwd", "executable", "shell"})
+                if any(isinstance(n, ast.Name) and n.id in scope and scope[n.id] is None
+                       for arg in operands for n in ast.walk(arg)):
+                    g.dynamic("subprocess argument")
+            if use_shell:
                 if executable is None:
                     shell_command(argv, directory)
                 elif (not isinstance(shell, ast.Constant) or shell.value is not True

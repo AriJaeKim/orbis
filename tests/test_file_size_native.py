@@ -4,6 +4,45 @@ from file_size_support import graph
 
 
 class InterpreterCommands(unittest.TestCase):
+    def test_non_launcher_arguments_and_cwd(self):
+        for exe in ("git", "cargo", "adb"):
+            source = f'def probe(branch, repo): subprocess.run(["{exe}", "rev-parse", branch], cwd=repo)'
+            with self.subTest(exe=exe):
+                graph({"app.py": source})
+        graph({"app.py": 'def probe(repo): subprocess.run(args=["git", "status"], cwd=repo, shell=0)'})
+        for args in ('[arg]', '[]', '["git", arg], shell=True', '["git", arg], executable="git"',
+                     *(f'["{exe}", arg]' for exe in ("python", "cmd.exe", "env", "npm", "pnpm", "yarn"))):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "dynamic"):
+                graph({"app.py": f"def probe(arg): subprocess.run({args})"})
+
+    def test_subprocess_utilities_and_types(self):
+        graph({"app.py": """import subprocess as sp
+sp.list2cmdline(args)
+isinstance(p, sp.Popen)
+issubclass(cls, sp.Popen)
+"""})
+        with self.assertRaisesRegex(ValueError, "subprocess reference"):
+            graph({"app.py": "send(p, subprocess.Popen)"})
+
+    def test_path_exec_readers(self):
+        for code in ('exec(compile(p.read_bytes(), str(p), "exec"))', 'with p.open() as f: exec(f.read())'):
+            with self.subTest(code=code):
+                source = 'from pathlib import Path\np = Path("tests/a.py")\n' + code
+                self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+
+    def test_batch_comments_and_apostrophes(self):
+        for line in ("REM don't edit", "  @Rem Step (1", "rem Step (1", ":: don't edit", ':: "(',
+                     "echo don't fail", "echo don't & python tests/a.py & echo done"):
+            with self.subTest(line=line):
+                source = line if "&" in line else line + "\npython tests/a.py"
+                self.assertIn("tests/a.py", graph({"build.cmd": source, "tests/a.py": ""}).seen)
+
+    def test_powershell_null_redirects(self):
+        for exe in ("pwsh", "python"):
+            for redirect in ("2>$null", "2> $NULL"):
+                with self.subTest(exe=exe, redirect=redirect):
+                    graph({"build.ps1": f"{exe} --version {redirect}"})
+
     def test_interpreter_information(self):
         for args in ("node -v", "node --version", "python3 -V", "python3 -VV", "python3 --version",
                      "python --help", "node -h"):
