@@ -756,6 +756,9 @@ fn pace_models() -> Vec<serde_json::Value> {
     rows
 }
 
+mod token_cost_targets;
+pub use token_cost_targets::{TokenCostRatioProfile, TokenCostTargets};
+
 /// Persisted live toggle state at `<state_dir>/toggles.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -767,6 +770,8 @@ pub struct ToggleState {
     pub gate_queue_enabled: bool,
     #[serde(default)]
     pub token_cache_economics_enabled: bool,
+    #[serde(default)]
+    pub token_cost_targets: TokenCostTargets,
     #[serde(default = "default_true")]
     pub auto_dispatch_feature_requests: bool,
     #[serde(default = "default_true")]
@@ -810,6 +815,7 @@ impl Default for ToggleState {
             ad_hoc_mode: false,
             gate_queue_enabled: false,
             token_cache_economics_enabled: false,
+            token_cost_targets: TokenCostTargets::default(),
             auto_dispatch_feature_requests: true,
             share_tailscale_local_llms: true,
             fleet_sharing: FleetSharingConfig::default(),
@@ -834,6 +840,7 @@ impl Default for ToggleState {
 impl ToggleState {
     /// Validate schema version, provider count/keys, and per-provider settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        self.token_cost_targets.validate()?;
         if let Some(goal) = &self.pace_goal {
             goal.validate()?;
         }
@@ -1084,6 +1091,8 @@ pub struct TogglePatch {
     pub gate_queue_enabled: Option<bool>,
     #[serde(default)]
     pub token_cache_economics_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_cost_targets: Option<TokenCostTargets>,
     #[serde(default)]
     pub auto_dispatch_feature_requests: Option<bool>,
     #[serde(default)]
@@ -1134,6 +1143,9 @@ where
 impl TogglePatch {
     /// Validate provider keys, provider patch count, fleet sharing keys, and numeric CU cap bounds.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(targets) = &self.token_cost_targets {
+            targets.validate()?;
+        }
         if let Some(goal) = &self.pace_goal {
             goal.validate()?;
         }
@@ -1337,6 +1349,9 @@ impl ToggleStore {
         if let Some(v) = patch.ad_hoc_mode {
             next.ad_hoc_mode = v;
         }
+        if let Some(targets) = &patch.token_cost_targets {
+            next.token_cost_targets.clone_from(targets);
+        }
         if let Some(v) = patch.token_cache_economics_enabled {
             next.token_cache_economics_enabled = v;
         }
@@ -1538,6 +1553,9 @@ impl ToggleStore {
         let path = self.path();
         let _ = regular_exists_no_follow(&path).map_err(|_| ToggleError::StoreUnavailable)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(|_| ToggleError::StoreUnavailable)?;
+        if bytes.len() > MAX_TOGGLES_FILE_BYTES {
+            return Err(ToggleError::InvalidInput("toggles_too_large"));
+        }
         atomic(&path, &bytes, None).map_err(|_| ToggleError::StoreUnavailable)?;
         Ok(next)
     }
@@ -1558,7 +1576,10 @@ fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     if !value.is_object() {
         return Err(error(400, "invalid_request"));
     }
-    if value.get("pq_tls").is_some_and(serde_json::Value::is_null) {
+    if ["pq_tls", "token_cost_targets"]
+        .iter()
+        .any(|key| value.get(*key).is_some_and(serde_json::Value::is_null))
+    {
         return Err(error(400, "invalid_request"));
     }
     let patch: TogglePatch =

@@ -46746,6 +46746,164 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return node;
     }
 
+    const buckets = [
+      ["input", "Input", "#38bdf8"], ["cache_read", "Cache read", "#34d399"],
+      ["cache_write", "Cache write", "#f59e0b"], ["output", "Output", "#a78bfa"]
+    ];
+    const builtins = new Set(["agentic_cache_optimal", "balanced"]);
+    const MAX_PROFILES = 24, MAX_NAME_CHARS = 48;
+    let targets = null, saving = false;
+
+    function costComparison(split, complete) {
+      const sec = el("div", "tok-subsec");
+      const header = el("div", "tok-target-controls");
+      header.append(el("div", "tok-section-title", "Cost by token type" + (complete ? "" : " (priced subset)")));
+      sec.append(header);
+      let selector;
+      const active = targets?.profiles.find(p => p.id === targets.active_profile_id);
+      const enabled = active && targets.enabled;
+      const fields = [...buckets, ["unsplit", "Unsplit", "#94a3b8"]];
+      const sum = fields.reduce((n, [key]) => n + (measured(split?.[key]) ? split[key] : 0), 0);
+      const known = measured(sum) && sum > 0 && buckets.every(([key]) => measured(split[key]))
+        && measured(split.unsplit ?? 0) && (split.unsplit ?? 0) <= Number.EPSILON * sum * buckets.length;
+      const message = el("span", "tok-target-message");
+      message.setAttribute("role", "status");
+
+      function button(label, action) {
+        const btn = el("button", "tok-range-btn", label);
+        btn.type = "button";
+        btn.addEventListener("click", action);
+        btn.disabled = saving;
+        return btn;
+      }
+      async function save(changes) {
+        if (saving) return;
+        saving = true;
+        const controlsToRestore = [...sec.querySelectorAll("button, input, select")].filter(n => !n.disabled);
+        controlsToRestore.forEach(n => { n.disabled = true; });
+        message.textContent = "Saving...";
+        try {
+          const response = await fetch("/api/toggles", {
+            method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token_cost_targets: { ...targets, ...changes } })
+          });
+          const saved = response.ok && (await response.json()).toggles?.token_cost_targets;
+          if (!saved?.profiles?.some(p => p.id === saved.active_profile_id)) throw new Error();
+          targets = saved;
+          saving = false;
+          if (toggle.checked && !pending && lastData) render(lastData);
+        } catch {
+          saving = false;
+          message.textContent = "Could not save target ratios. Try again.";
+          controlsToRestore.forEach(n => { n.disabled = false; });
+          if (selector) selector.value = active.id;
+        }
+      }
+      const switcher = button("Target Ratios", () => save({ enabled: !enabled }));
+      switcher.disabled = !active || saving;
+      switcher.setAttribute("aria-pressed", String(!!enabled));
+      if (enabled) switcher.classList.add("is-active");
+      if (!active) switcher.title = "Target settings unavailable";
+      header.append(switcher, message);
+
+      const actual = el("div", "tok-split-bar"), target = el("div", "tok-split-bar");
+      const legend = el("div", "tok-split-legend");
+      function segment(track, width, color, title) {
+        const seg = el("div", "tok-split-seg");
+        seg.style.width = width + "%";
+        seg.style.background = color;
+        seg.title = title;
+        track.append(seg);
+      }
+      for (const [key, label, color] of fields) {
+        const cost = split?.[key], compare = enabled && key !== "unsplit";
+        if (!compare && !(measured(cost) && cost > 0)) continue;
+        const share = sum > 0 && measured(cost) ? cost / sum * MAX_PERCENT : null;
+        if (share > 0) segment(actual, share, color, label + ": " + money(cost));
+        const item = el("span", "tok-split-item");
+        const dot = el("span", "tok-split-dot");
+        dot.style.background = color;
+        item.append(dot, label + " " + money(cost));
+        if (compare) {
+          const goal = active[key + "_pct"];
+          segment(target, goal, color, label + ": " + pct(goal));
+          const delta = known ? (share - goal).toFixed(1).replace(/^-0\.0$/, "0.0") : null;
+          const chip = known ? (Number(delta) > 0 ? "+" : "") + delta + "pp" : "—";
+          item.append((known ? pct(share) : "—") + " vs " + pct(goal), el("span", "tok-delta mono", chip));
+        }
+        legend.append(item);
+      }
+      if (enabled) {
+        const bars = el("div", "tok-comparison");
+        bars.append("Actual", sum > 0 ? actual : el("span", "", "—"), "Target Ratio", target);
+        sec.append(bars);
+        if (!known) sec.append(el("small", "", "Deltas need positive priced cost fully split by type."));
+      } else if (sum > 0) sec.append(actual);
+      else sec.append(el("small", "", "Actual —"));
+      sec.append(legend);
+      if (!enabled) return sec;
+
+      const controls = el("div", "tok-target-controls");
+      selector = el("select");
+      selector.setAttribute("aria-label", "Target ratio profile");
+      for (const p of targets.profiles) {
+        const option = el("option", "", p.name);
+        option.value = p.id;
+        selector.append(option);
+      }
+      selector.value = active.id;
+      selector.disabled = saving;
+      selector.addEventListener("change", () => save({ active_profile_id: selector.value }));
+      const custom = button("+ Custom Profile", () => edit(true));
+      custom.disabled = saving || targets.profiles.length >= MAX_PROFILES;
+      controls.append(selector, button("Edit", () => edit(false)), custom);
+      sec.append(controls);
+
+      function edit(create) {
+        const name = el("input");
+        name.setAttribute("aria-label", "Profile name");
+        name.placeholder = "Profile name";
+        name.value = create ? "" : active.name;
+        const inputs = buckets.map(([key, label]) => {
+          const input = el("input");
+          input.type = "number";
+          input.min = "0";
+          input.max = String(MAX_PERCENT);
+          input.value = String(active[key + "_pct"]);
+          const field = el("label", "", label + " % ");
+          field.append(input);
+          return field;
+        });
+        const total = el("span", "mono");
+        total.setAttribute("aria-live", "polite");
+        const submit = button("Save", () => {
+          if (!validate()) return;
+          const id = create ? "custom-" + crypto.getRandomValues(new Uint32Array(3)).join("-") : active.id;
+          const profile = { id, name: name.value.trim() };
+          buckets.forEach(([key], i) => { profile[key + "_pct"] = inputs[i].lastChild.valueAsNumber; });
+          const profiles = create ? [...targets.profiles, profile] : targets.profiles.map(p => p.id === id ? profile : p);
+          save({ active_profile_id: id, profiles });
+        });
+        function validate() {
+          const values = inputs.map(field => field.lastChild.valueAsNumber);
+          const sum = values.reduce((n, v) => n + v, 0);
+          const valid = values.every(v => Number.isInteger(v) && v >= 0 && v <= MAX_PERCENT);
+          total.textContent = valid ? sum + " / " + MAX_PERCENT + "%" : "Use whole percentages from 0 to " + MAX_PERCENT;
+          submit.disabled = !valid || sum !== MAX_PERCENT || !name.value.trim() || [...name.value.trim()].length > MAX_NAME_CHARS;
+          return !submit.disabled;
+        }
+        controls.replaceChildren(name, ...inputs, total, submit, button("Cancel", () => render(lastData)));
+        if (!create && !builtins.has(active.id)) controls.append(button("Delete", () => {
+          const profiles = targets.profiles.filter(p => p.id !== active.id);
+          save({ active_profile_id: profiles[0].id, profiles });
+        }));
+        controls.addEventListener("input", validate);
+        validate();
+        name.focus();
+      }
+      return sec;
+    }
+
     function scopeFor(data, rangeKey) {
       const r = data?.by_range && typeof data.by_range === "object" ? data.by_range[rangeKey] : null;
       if (r && r.totals && typeof r.totals === "object") {
@@ -46838,37 +46996,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       } catch { /* chart failure leaves KPIs and tables intact */ }
 
-      const split = scope.cost_by_type || scope.priced_cost_by_type;
-      if (split && typeof split === "object") {
-        const parts = [
-          ["Input", split.input, "#38bdf8"],
-          ["Cache read", split.cache_read, "#34d399"],
-          ["Cache write", split.cache_write, "#f59e0b"],
-          ["Output", split.output, "#a78bfa"],
-          ["Unsplit", split.unsplit, "#94a3b8"]
-        ].filter(([, v]) => measured(v) && v > 0);
-        const sum = parts.reduce((acc, [, v]) => acc + v, 0);
-        if (sum > 0) {
-          const sec = el("div", "tok-subsec");
-          sec.append(el("div", "tok-section-title", "Cost by token type" + (complete ? "" : " (priced subset)")));
-          const track = el("div", "tok-split-bar");
-          const legend = el("div", "tok-split-legend");
-          for (const [lbl, v, color] of parts) {
-            const seg = el("div", "tok-split-seg");
-            seg.style.width = (v / sum * 100).toFixed(2) + "%";
-            seg.style.background = color;
-            seg.title = lbl + ": " + money(v);
-            track.append(seg);
-            const item = el("span", "tok-split-item");
-            const dot = el("span", "tok-split-dot");
-            dot.style.background = color;
-            item.append(dot, document.createTextNode(lbl + " " + money(v)));
-            legend.append(item);
-          }
-          sec.append(track, legend);
-          frag.append(sec);
-        }
-      }
+      frag.append(costComparison(scope.cost_by_type || scope.priced_cost_by_type, complete));
 
       if (scope.daily.length > 0) {
         const sec = el("div", "tok-subsec");
@@ -47004,7 +47132,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ [KEY]: enabled })
         });
-        if (!response.ok || (await response.json()).toggles?.[KEY] !== enabled) throw new Error();
+        const settings = response.ok && (await response.json()).toggles;
+        if (settings?.[KEY] !== enabled) throw new Error();
+        targets = settings.token_cost_targets;
         remember(enabled);
         display(enabled);
       } catch {
@@ -47022,6 +47152,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     toggle.disabled = true;
     serverToggles().then(settings => {
       toggle.disabled = false;
+      targets = settings?.token_cost_targets;
       if (settings?.[KEY] === true) display(true);
       else if (!settings) status.textContent = "Could not verify daemon settings. Economics remains off.";
       else remember(false);
@@ -49151,6 +49282,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   #tokenEconomicsBody .tok-note { margin-top: 8px; padding: 7px 10px; border-radius: 6px; font-size: 12px; background: rgba(245,158,11,.10); border-left: 2px solid #f59e0b; }
   #tokenEconomicsBody .tok-subsec { margin-top: 14px; }
   #tokenEconomicsBody .tok-section-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; opacity: .72; margin-bottom: 6px; font-weight: 600; }
+  #tokenEconomicsBody .tok-target-controls { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:8px 0; font-size:12px; }
+  #tokenEconomicsBody .tok-target-controls .tok-section-title { margin:0 auto 0 0; }
+  #tokenEconomicsBody .tok-target-controls :is(input,select) { max-width:100%; padding:4px; background:var(--bg); color:inherit; border:1px solid var(--border); border-radius:5px; }
+  #tokenEconomicsBody .tok-target-controls input[type=number] { width:5em; }
+  #tokenEconomicsBody .tok-comparison { display:grid; grid-template-columns:auto 1fr; gap:5px 10px; align-items:center; font-size:11px; }
+  #tokenEconomicsBody .tok-delta { padding:2px 5px; background:rgba(148,163,184,.16); border-radius:5px; }
   #tokenEconomicsBody .tok-split-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: rgba(148,163,184,.18); }
   #tokenEconomicsBody .tok-split-seg { height: 100%; }
   #tokenEconomicsBody .tok-split-legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; font-size: 11.5px; opacity: .88; }

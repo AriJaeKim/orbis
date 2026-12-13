@@ -34,6 +34,9 @@ class Node {
   dispatch(type, ev = {}) { for (const fn of this.listeners[type] || []) fn({ ...ev, type, target: this }); }
   click() { if (!this.disabled) this.dispatch("click"); }
   focus() { this.focused = true; }
+  get lastChild() { return this.children.at(-1); }
+  get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); }
+  querySelectorAll(selector) { return findAll(this, n => selector.split(", ").includes(n.tag)); }
 }
 const text = value => { const n = new Node("#text"); n._text = String(value); return n; };
 const walk = (node, fn) => { fn(node); node.children.forEach(c => walk(c, fn)); };
@@ -261,4 +264,94 @@ test("Orbis toggle preserves a flowchart view it interrupted", () => {
   assert.ok(!ids["orb-stage-wrap"].classList.contains("is-flowchart"), "flowchart rule would hide the mount");
   api.orbisView.setView("orbit");
   assert.ok(ids["orb-stage-wrap"].classList.contains("is-flowchart"), "flowchart restored");
+});
+
+const initStart = html.indexOf("function initTokenEconomics()");
+const initPanel = html.slice(initStart, html.indexOf("function toast(", initStart));
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("the complete script enclosing the economics panel parses", () => {
+  const start = html.lastIndexOf("<script", initStart);
+  new vm.Script(html.slice(html.indexOf(">", start) + 1, html.indexOf("</script>", initStart)));
+});
+
+async function panel(split, enabled = true) {
+  const body = new Node("div"), writes = [];
+  const ids = { tokenEconomicsBody: body };
+  for (const id of ["tokEconEnabled", "tokEconRefresh", "tokEconStatus", "tokEconSub"]) ids[id] = new Node("div");
+  const { document } = load({ ids });
+  document.createDocumentFragment = () => new Node("fragment");
+  const profile = { id: "agentic_cache_optimal", name: "Agentic", input_pct: 10, cache_read_pct: 45, cache_write_pct: 15, output_pct: 30 };
+  const settings = { token_cache_economics_enabled: true, token_cost_targets: {
+    enabled, active_profile_id: profile.id, profiles: [profile, { ...profile, id: "balanced", name: "Balanced", input_pct: 20, cache_read_pct: 35 }]
+  }};
+  const fetch = async (url, opts) => {
+    if (url === "/v1/token-economics") return { ok: true, json: async () => ({ available: true, cost_by_type: split }) };
+    assert.equal(url, "/api/toggles");
+    assert.equal(opts.method, "PATCH");
+    const patch = JSON.parse(opts.body);
+    writes.push(patch);
+    Object.assign(settings, patch);
+    return { ok: true, json: async () => ({ toggles: settings }) };
+  };
+  vm.runInNewContext(initPanel + "initTokenEconomics()", {
+    document, window: {}, fetch, AbortController, crypto: globalThis.crypto,
+    serverToggles: async () => settings, localStorage: { getItem: () => "true" }
+  });
+  await settle();
+  const button = label => findAll(body, n => n.tag === "button" && n.textContent === label)[0];
+  return { body, writes, button };
+}
+
+const mix = { input: 20, cache_read: 35, cache_write: 15, output: 30 };
+test("opt in, compare aligned cost segments, select a profile, opt out", async () => {
+  const { body, writes, button } = await panel(mix, false);
+  assert.equal(byClass(body, "tok-split-bar").length, 1);
+  button("Target Ratios").click();
+  await settle();
+  const [actual, target] = byClass(body, "tok-split-bar");
+  assert.deepEqual(actual.children.map(n => n.style.background), target.children.map(n => n.style.background));
+  assert.deepEqual(target.children.map(n => n.style.width), ["10%", "45%", "15%", "30%"]);
+  assert.deepEqual(byClass(body, "tok-delta").map(n => n.textContent), ["+10.0pp", "-10.0pp", "0.0pp", "0.0pp"]);
+  const [select] = body.querySelectorAll("select");
+  select.value = "balanced";
+  select.dispatch("change");
+  await settle();
+  assert.equal(writes.at(-1).token_cost_targets.active_profile_id, "balanced");
+  button("Target Ratios").click();
+  await settle();
+  assert.equal(writes.at(-1).token_cost_targets.enabled, false);
+  assert.equal(byClass(body, "tok-delta").length, 0);
+});
+
+test("no invented shares for missing, zero or unsplit costs", async () => {
+  for (const split of [null, { input: 0, output: 0, cache_read: 0, cache_write: 0 }, { ...mix, unsplit: 5 }]) {
+    const { body } = await panel(split);
+    assert.deepEqual(byClass(body, "tok-delta").map(n => n.textContent), Array(4).fill("\u2014"));
+  }
+});
+
+test("custom profile requires a valid sum, saves only targets, and can be deleted", async () => {
+  const { body, writes, button } = await panel(mix);
+  button("+ Custom Profile").click();
+  const [name, input, read] = body.querySelectorAll("input");
+  const controls = byClass(body, "tok-target-controls").at(-1);
+  name.value = "Local";
+  input.value = "15";
+  controls.dispatch("input");
+  assert.equal(button("Save").disabled, true);
+  read.value = "40";
+  controls.dispatch("input");
+  button("Save").click();
+  await settle();
+  assert.deepEqual(Object.keys(writes[0]), ["token_cost_targets"]);
+  const saved = writes[0].token_cost_targets;
+  assert.match(saved.active_profile_id, /^custom-/);
+  assert.deepEqual(saved.profiles.at(-1), { id: saved.active_profile_id, name: "Local", input_pct: 15, cache_read_pct: 40, cache_write_pct: 15, output_pct: 30 });
+  button("Edit").click();
+  button("Delete").click();
+  await settle();
+  assert.equal(writes.at(-1).token_cost_targets.profiles.length, 2);
+  button("Edit").click();
+  assert.equal(button("Delete"), undefined);
 });
