@@ -168,6 +168,21 @@ fn logs(c: &mut Criterion) {
             b.iter(|| body_mentions(black_box(&body[..bytes]), "Target"))
         });
     }
+
+    let plain = "The team completed the review and sent a follow-up.\n".repeat(80);
+    let early = format!("@Target completed the review.\n{plain}");
+    let mixed = BODY.repeat(49);
+    for (name, body, expected) in [
+        ("no_at_sign", plain.as_str(), false),
+        ("quoted_mention", mixed.as_str(), false),
+        ("early_mention", early.as_str(), true),
+    ] {
+        assert_eq!(body_mentions(body, "Target"), expected);
+        group.throughput(Throughput::Bytes(body.len() as u64));
+        group.bench_function(BenchmarkId::new("collab_mention_small", name), |b| {
+            b.iter(|| body_mentions(black_box(body), "Target"))
+        });
+    }
 }
 
 fn hashing(c: &mut Criterion) {
