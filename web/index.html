@@ -19057,6 +19057,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <div id="packStatus" class="setting-desc" role="status"></div>
             </section>
+            <section id="reviewProcessPanel" style="display:grid;gap:10px;margin:16px 0">
+              <div class="setting-row">
+                <div class="setting-group-label">FW Review Process</div>
+                <label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Review process on</label>
+                <button type="button" class="mini-btn" id="rpLoad">Load</button>
+                <button type="button" class="mini-btn is-accent" id="rpNew" disabled>+ New custom profile</button>
+              </div>
+              <div class="setting-desc">Connect with the private daemon bearer above, then Load.
+                Built-in profiles can be edited or reset; custom profiles can be created and deleted.
+                Saved to review-process.json in the daemon state folder; the raw JSON below is exactly what is stored.</div>
+              <label>Default profile <select id="rpDefault" disabled></select></label>
+              <div id="rpScopes" style="display:grid;gap:6px" aria-label="Per-scope overrides"></div>
+              <label>Profile <select id="rpProfile" disabled></select></label>
+              <div id="rpEditor" hidden></div>
+              <details><summary>Raw JSON</summary><pre id="rpJson" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre></details>
+              <div id="rpStatus" class="setting-desc" role="status"></div>
+            </section>
             <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
             <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Custom providers"></div>
             <form class="custom-prov-form" id="settingsAddCustomProviderForm" novalidate>
@@ -22062,6 +22079,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     .fw-route-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 0.6fr); }
   }
 </style>
+<script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
 <script>
 (function () {
   "use strict";
@@ -23907,6 +23925,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
      ────────────────────────────────────────────────────────── */
   const $ = (id) => document.getElementById(id);
   setupPolymathPacks();
+  window.fwReviewProcess?.setup({ headers: harnessHeaders });
   setupAutomation();
   setupHarnesses();
   let toastTimer = null;

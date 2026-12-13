@@ -79,6 +79,8 @@ mod rag_golden_eval;
 pub mod regression;
 pub mod restart_continuation;
 pub mod repo_updater;
+mod review_process;
+mod review_process_routes;
 mod reviews;
 pub mod runner;
 pub mod runtime;
