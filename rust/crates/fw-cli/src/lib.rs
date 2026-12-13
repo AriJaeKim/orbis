@@ -9,6 +9,8 @@
 pub mod compact;
 pub mod compact_output;
 pub mod diagnostics;
+#[cfg(feature = "host-auth")]
+mod auth;
 pub mod doctor;
 mod harness;
 pub mod json_strict;
@@ -147,6 +149,7 @@ fn global_help() -> String {
            providers    Inspect and validate the BYO-subscription/BYOK/local provider registry\n\
            license      Verify offline signed license status\n\
            diagnostics  Inspect or export a read-only, redacted diagnostics bundle\n\
+           auth         Manage local browser login and recovery codes\n\
            doctor       Check setup readiness (config, providers, daemon, binaries); --plan previews setup\n\
            harness      Check native harness status or submit a prompt\n\
            compact-output  Wrap a command or filter output with deterministic compaction\n\
@@ -733,7 +736,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 pub fn run_args(args: &[String]) -> CliOutput {
     if args.is_empty() {
         return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, doctor, harness, compact-output, version)",
+            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)",
             false,
         );
     }
@@ -757,11 +760,13 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "license" => run_license_cmd(&args[1..]),
         "update" => update::run_update_cmd(&args[1..]),
         "diagnostics" => run_diagnostics_cmd(&args[1..]),
+        #[cfg(feature = "host-auth")]
+        "auth" => auth::run(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
         "harness" => harness::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, doctor, harness, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)"),
             has_json_flag(args),
         ),
     }

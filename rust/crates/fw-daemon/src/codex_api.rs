@@ -316,7 +316,7 @@ pub(crate) fn save(dir: &Path, body: &[u8]) -> Response {
 
 // Bind the entire private document to the Windows login. No UI or machine-wide key.
 #[cfg(windows)]
-fn dpapi(bytes: &[u8], protect: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn dpapi(bytes: &[u8], protect: bool) -> io::Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,
