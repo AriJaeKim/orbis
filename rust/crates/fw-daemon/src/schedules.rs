@@ -2346,10 +2346,10 @@ impl ScheduleService {
         let waiting = self.store.count_due(now_ms);
         if waiting > 0 && ram_blocked() {
             report.deferred_ram += waiting;
-        } else if waiting > 0 {
+        } else if waiting > 0 || self.modular_choices.is_some() {
             let mut spent = 0;
             loop {
-                if budget != Some(0) {
+                if waiting > 0 && budget != Some(0) {
                     match self.store.tick_due_capped(now_ms, quota_windows, budget) {
                         Ok(due) => {
                             if let Some(b) = budget.as_mut() {
@@ -2364,7 +2364,7 @@ impl ScheduleService {
                     }
                 }
                 // A refused Console admission spends no dispatch slot. Only refill
-                // from fresh cadence work, never from this tick's retry queue.
+                // from due schedules or catalog loops, never from the retry queue.
                 if budget != Some(0) || !runs.iter().any(|r| r.execution_mode == ExecutionMode::Console) {
                     break;
                 }
@@ -2377,7 +2377,7 @@ impl ScheduleService {
                     break;
                 }
             }
-            if budget.is_some() {
+            if waiting > 0 && budget.is_some() {
                 report.deferred_cap = self.store.count_due(now_ms);
             }
         }

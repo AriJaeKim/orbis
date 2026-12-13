@@ -116,3 +116,41 @@
         }
         assert_eq!(service.store().get(id).unwrap().unwrap().run_count, 2);
     }
+
+    #[test]
+    fn schedule_busy_console_retry_leaves_one_dispatch_for_due_catalog_loop() {
+        use crate::modular_choices::{CALIBRATION_ID, LoopToggleRequest, ModularChoicesStore};
+        use crate::schedules::{CONSOLE_BUSY, DueScheduleRun, ExecutionMode, ScheduleDispatcher, ScheduleResourceLimits};
+        struct BusyConsole;
+        impl ScheduleDispatcher for BusyConsole {
+            fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+                if run.execution_mode == ExecutionMode::Console {
+                    return Err(CONSOLE_BUSY.into());
+                }
+                assert_eq!(run.schedule_id, format!("loop:{CALIBRATION_ID}"));
+                Ok("done".into())
+            }
+        }
+        let dir = crate::storage::tests::temp_root("busy-console-catalog");
+        let access = ScheduleAccess::open_with_limits(
+            &dir,
+            Box::new(BusyConsole),
+            ScheduleResourceLimits::daemon_default(),
+            Some(Arc::new(|| Some(50.0))),
+        );
+        let service = access.service().unwrap();
+        ModularChoicesStore::new(&dir).toggle_loop(&LoopToggleRequest {
+            id: CALIBRATION_ID.into(),
+            enabled: Some(true),
+            ..Default::default()
+        }, 0).unwrap();
+        service.tick(0);
+        let due = chrono::TimeDelta::hours(4).num_milliseconds();
+        let console = create_schedule(&access, &hourly_schedule("busy"));
+        service.request_run(console["id"].as_str().unwrap(), due - 1).unwrap();
+        assert_eq!(service.tick(due - 1).deferred_busy, 1);
+        assert_eq!(service.store().count_due(due), 0);
+        let report = service.tick(due);
+        assert_eq!((report.deferred_busy, report.succeeded, report.deferred_cap), (1, 1, 0), "{report:?}");
+        assert_eq!(service.tick(due + 1).succeeded, 0);
+    }

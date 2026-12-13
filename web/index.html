@@ -83506,7 +83506,7 @@ function openServerOrigin(raw) {
         } else if (res.status >= 400 && res.status < 500) {
           const error = res.data?.error;
           const detail = error?.message || res.data?.message || error?.code || (typeof error === "string" && error) || (typeof res.data === "string" && res.data);
-          setFeedback("Schedule rejected (HTTP " + res.status + ")" + (detail ? " ? " + detail : ""), "is-err");
+          setFeedback("Schedule rejected (HTTP " + res.status + ")" + (detail ? " — " + detail : ""), "is-err");
           return;
         } else {
           nextEntry.sync_target = "local";
