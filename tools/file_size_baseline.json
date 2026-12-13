@@ -792,12 +792,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/runtime.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/schedules.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 6130,
-      "lineage_id": "rust/crates/fw-daemon/src/schedules.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/secrets_prompt.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1100,
@@ -1024,6 +1018,7 @@
   "retired_lineages": {
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
+    "rust/crates/fw-daemon/src/schedules.rs": "rust/crates/fw-daemon/src/schedules.rs",
     "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",

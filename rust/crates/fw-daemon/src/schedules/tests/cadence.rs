@@ -1,0 +1,275 @@
+use super::*;
+
+#[test]
+fn cron_step_matches_quarter_hour_boundaries() {
+    let cron = ParsedCron::parse("*/15 * * * *").expect("valid cron");
+    // 2026-12-07T15:01:30Z -> next is 15:15:00Z
+    let base = DateTime::parse_from_rfc3339("2026-12-07T15:01:30Z")
+        .unwrap()
+        .timestamp_millis();
+    let expected = DateTime::parse_from_rfc3339("2026-12-07T15:15:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(cron.next_after_ms(base).unwrap(), expected);
+
+    // Exactly on 15:15:00Z -> strictly after -> 15:30:00Z
+    let expected2 = DateTime::parse_from_rfc3339("2026-12-07T15:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(cron.next_after_ms(expected).unwrap(), expected2);
+}
+
+#[test]
+fn cron_rejects_malformed_and_out_of_range_expressions() {
+    assert!(ParsedCron::parse("*/15 * * *").is_err());
+    assert!(ParsedCron::parse("60 * * * *").is_err());
+    assert!(ParsedCron::parse("0 24 * * *").is_err());
+    assert!(ParsedCron::parse("*/0 * * * *").is_err());
+    assert!(ParsedCron::parse("10-5 * * * *").is_err());
+}
+
+#[test]
+fn cron_finds_next_gregorian_leap_day() {
+    let cron = ParsedCron::parse("0 0 29 2 *").expect("valid leap-day cron");
+    let cases = [
+        ("2025-03-01T00:00:00Z", "2028-02-29T00:00:00Z"),
+        ("2097-03-01T00:00:00Z", "2104-02-29T00:00:00Z"),
+        ("1997-03-01T00:00:00Z", "2000-02-29T00:00:00Z"),
+        ("2397-03-01T00:00:00Z", "2400-02-29T00:00:00Z"),
+    ];
+
+    for (after, expected) in cases {
+        let after_ms = DateTime::parse_from_rfc3339(after)
+            .unwrap()
+            .timestamp_millis();
+        let expected_ms = DateTime::parse_from_rfc3339(expected)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            cron.next_after_ms(after_ms).unwrap(),
+            expected_ms,
+            "after {after}"
+        );
+    }
+}
+
+#[test]
+fn cron_rejects_impossible_calendar_dates_with_bounded_search() {
+    let after_ms = DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    for expression in ["0 0 30 2 *", "0 0 31 4 *"] {
+        let cron = ParsedCron::parse(expression).expect("valid cron fields");
+        assert!(
+            cron.next_after_ms(after_ms).is_err(),
+            "expression {expression}"
+        );
+    }
+}
+
+#[test]
+fn interval_tick_fires_once_advances_and_honors_max_iterations() {
+    let store = ScheduleStore::in_memory();
+    let mut req = sample_req(ScheduleCadence::Interval { interval_secs: 900 });
+    req.max_iterations = Some(2);
+    let created = store.create(req, 1_000_000).unwrap();
+    assert_eq!(created.next_run_at_ms, Some(1_900_000));
+
+    // Before due time: nothing fires.
+    assert!(store.tick_due(1_899_999).unwrap().is_empty());
+
+    // First fire at 1_900_000.
+    let due1 = store.tick_due(1_900_000).unwrap();
+    assert_eq!(due1.len(), 1);
+    assert_eq!(due1[0].run_number, 1);
+
+    // Same timestamp again does not double-fire.
+    assert!(store.tick_due(1_900_000).unwrap().is_empty());
+
+    // Second fire reaches max_iterations=2 and marks Completed.
+    let due2 = store.tick_due(2_800_000).unwrap();
+    assert_eq!(due2.len(), 1);
+    assert_eq!(due2[0].run_number, 2);
+
+    let done = store.get(&created.id).unwrap().unwrap();
+    assert_eq!(done.status, ScheduleStatus::Completed);
+    assert_eq!(done.next_run_at_ms, None);
+    assert!(store.tick_due(9_999_999).unwrap().is_empty());
+}
+
+#[test]
+fn rejects_invalid_interval_and_control_chars() {
+    let store = ScheduleStore::in_memory();
+    assert!(
+        store
+            .create(
+                sample_req(ScheduleCadence::Interval { interval_secs: 10 }),
+                0
+            )
+            .is_err()
+    );
+
+    let mut bad_name = sample_req(ScheduleCadence::Interval { interval_secs: 60 });
+    bad_name.name = "bad\nname".into();
+    assert!(store.create(bad_name, 0).is_err());
+}
+
+#[test]
+fn tick_due_isolates_leap_day_and_invalid_schedule_errors() {
+    let dir = temp_test_dir("fw-sched-p1a");
+    let file = dir.join("schedules.json");
+
+    // Created on 2024-02-28T12:00:00Z: leap-day cron is initially schedulable
+    // for 2024-02-29T00:00:00Z and then advances to the next real leap day.
+    let feb_28_ms = DateTime::parse_from_rfc3339("2024-02-28T12:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let feb_29_ms = DateTime::parse_from_rfc3339("2024-02-29T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+
+    let store = ScheduleStore::open(&file).unwrap();
+    let valid_interval = store
+        .create(
+            sample_req(ScheduleCadence::Interval { interval_secs: 300 }),
+            feb_28_ms,
+        )
+        .unwrap();
+    let leap_day = store
+        .create(
+            sample_req(ScheduleCadence::Cron {
+                expression: "0 0 29 2 *".into(),
+            }),
+            feb_28_ms,
+        )
+        .unwrap();
+    let valid_hourly = store
+        .create(
+            sample_req(ScheduleCadence::Cron {
+                expression: "0 * * * *".into(),
+            }),
+            feb_28_ms,
+        )
+        .unwrap();
+    drop(store);
+
+    // Also inject an invalid persisted cron record due at feb_29_ms.
+    let mut persisted: PersistedSchedules =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let invalid_id = "sched-0000000000000000".to_owned();
+    persisted.items.push(ScheduleRecord {
+        core_id: None,
+        id: invalid_id.clone(),
+        name: "corrupt-cron".into(),
+        prompt: "should be isolated".into(),
+        cadence: ScheduleCadence::Cron {
+            expression: "not a cron".into(),
+        },
+        status: ScheduleStatus::Active,
+        category: ScheduleCategory::Custom,
+        legacy_target: false,
+        execution_mode: ExecutionMode::Direct,
+        target_thread_id: None,
+        provider: None,
+        model: None,
+        reasoning_effort: None,
+        max_iterations: None,
+        timezone: None,
+        run_count: 0,
+        created_at_ms: feb_28_ms,
+        next_run_at_ms: Some(feb_29_ms),
+        last_run_at_ms: None,
+        last_outcome: None,
+        run_history: Vec::new(),
+    });
+    fs::write(&file, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
+
+    let reopened = ScheduleStore::open(&file).unwrap();
+    let due = reopened.tick_due(feb_29_ms).unwrap();
+    let due_ids: Vec<&str> = due.iter().map(|d| d.schedule_id.as_str()).collect();
+    assert_eq!(due.len(), 3);
+    assert!(due_ids.contains(&valid_interval.id.as_str()));
+    assert!(due_ids.contains(&valid_hourly.id.as_str()));
+    assert!(due_ids.contains(&leap_day.id.as_str()));
+
+    let leap_after = reopened.get(&leap_day.id).unwrap().unwrap();
+    assert_eq!(leap_after.status, ScheduleStatus::Active);
+    assert_eq!(leap_after.run_count, 1);
+    assert_eq!(
+        leap_after.next_run_at_ms,
+        Some(
+            DateTime::parse_from_rfc3339("2028-02-29T00:00:00Z")
+                .unwrap()
+                .timestamp_millis()
+        )
+    );
+
+    let invalid_after = reopened.get(&invalid_id).unwrap().unwrap();
+    assert_eq!(invalid_after.status, ScheduleStatus::Paused);
+    assert_eq!(invalid_after.run_count, 0);
+    assert_eq!(invalid_after.next_run_at_ms, None);
+    assert!(
+        invalid_after
+            .last_outcome
+            .as_deref()
+            .is_some_and(|s| s.starts_with("error:"))
+    );
+
+    // Next tick continues cleanly for valid schedules without re-failing on paused ones.
+    let next_due = reopened.tick_due(feb_29_ms + 300_000).unwrap();
+    assert_eq!(next_due.len(), 1);
+    assert_eq!(next_due[0].schedule_id, valid_interval.id);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tick_due_skips_idle_scans_via_due_hint_and_invalidates_on_write() {
+    let store = ScheduleStore::in_memory();
+    // Empty store: first tick scans once and caches idle hint.
+    assert!(store.tick_due(1_000).unwrap().is_empty());
+    assert_eq!(store.scan_count.load(Ordering::SeqCst), 1);
+    assert!(store.tick_due(2_000).unwrap().is_empty());
+    assert!(store.tick_due(3_000).unwrap().is_empty());
+    assert_eq!(
+        store.scan_count.load(Ordering::SeqCst),
+        1,
+        "idle ticks within DueHint window must skip locking/scanning"
+    );
+
+    // Creating a schedule invalidates the hint immediately.
+    let created = store
+        .create(
+            CreateScheduleRequest {
+                core_id: None,
+                name: "hint-check".into(),
+                prompt: "ping".into(),
+                cadence: ScheduleCadence::Interval { interval_secs: 60 },
+                timezone: None,
+                status: Some(ScheduleStatus::Active),
+                category: None,
+                execution_mode: ExecutionMode::Direct,
+                target_thread_id: None,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                max_iterations: None,
+            },
+            10_000,
+        )
+        .unwrap();
+    let due_ms = created.next_run_at_ms.unwrap();
+    assert_eq!(due_ms, 70_000);
+
+    // First tick after write scans and records due_ms = 70_000.
+    assert!(store.tick_due(20_000).unwrap().is_empty());
+    assert_eq!(store.scan_count.load(Ordering::SeqCst), 2);
+    // Subsequent idle ticks before 70_000 skip scanning.
+    assert!(store.tick_due(69_999).unwrap().is_empty());
+    assert_eq!(store.scan_count.load(Ordering::SeqCst), 2);
+
+    // At due_ms = 70_000, the hint expires and the schedule fires.
+    let fired = store.tick_due(70_000).unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].schedule_id, created.id);
+    assert_eq!(store.scan_count.load(Ordering::SeqCst), 3);
+}
