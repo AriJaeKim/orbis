@@ -84,14 +84,23 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         # A subsequent Git rename moves the journal, not the tombstone.
         origins = base.tree.renames_from(main.tree)
         destinations = {old: p for p, old in origins.items()}
+        moved_journals = {
+            dest: main.history[source] for dest, source in origins.items()
+            if source in main.history and source not in main.files and source not in main.retired.values()
+            and dest not in base.files
+        }
         for identity, last in base.retired.items():
             origin = main_ids.get(identity, main.retired.get(identity))
             if identity in main.retired and origin not in main.history:
-                # Main renamed the file after retirement. Only Git can link the
-                # dev path to a moved journal without a live lineage entry.
-                origin = origins.get(last)
-                if origin in main.files or origin in main.retired.values():
-                    continue
+                # Both branches may have moved the journal past its tombstone.
+                # Only accept Git-linked paths not claimed by another lineage.
+                if last in moved_journals:
+                    retired_sources[last] = moved_journals[last]
+                elif last not in base.tree.entries:
+                    for dest, history in moved_journals.items():
+                        if dest not in base.retired.values():
+                            retired_sources[dest] = history
+                continue
             if origin in main.history:
                 retired_sources[destinations.get(origin, last)] = main.history[origin]
     paths = new.caps.keys() | new.files.keys() | new.history.keys() | {

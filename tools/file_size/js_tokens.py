@@ -4,15 +4,16 @@ import re
 from .constants import require
 
 TOKEN = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[\w$]+|\.\.\.|[^\s]""",
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[\w$]+|\.\.\.|\+\+|--|[^\s]""",
     re.S,
 )
 REGEX = re.compile(r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+/[a-z]*")
 REGEX_AFTER = set("([{=,:;!?&|+-*%^~<>") | {
-    "return", "throw", "case", "yield", "typeof", "void", "else", "do", "await", "delete", "in", "of",
+    "return", "throw", "case", "yield", "typeof", "void", "else", "do", "await", "delete", "in", "default",
 }
 BLOCK_AFTER = {";", "else", "do", "try", "finally", "catch"}
-CONDITIONS = {"if", "while", "for", "with", "catch"}
+CONDITIONS = {"if", "while", "for", "with", "catch", "switch"}
+DECLARATION_AFTER = {";", "{", "}", "export", "default"}
 PAIRS = {"(": ")", "{": "}", "[": "]"}
 
 
@@ -51,6 +52,7 @@ def scan_tokens(text, pos, *, interpolation=False):
     result = []
     conditions = []
     blocks = []
+    declarations = set()
     previous = None
     while item := next_token(text, pos, previous):
         token, pos = item
@@ -61,19 +63,29 @@ def scan_tokens(text, pos, *, interpolation=False):
             continue
         if token == "}" and interpolation and not blocks:
             return result, pos
+        depth = len(conditions), len(blocks)
+        if token in {"function", "class"}:
+            prefix = len(result)
+            if token == "function" and previous == "async":
+                prefix -= 1
+            if (not prefix and not interpolation) or (prefix and result[prefix-1] in DECLARATION_AFTER):
+                declarations.add(depth)
         if token == "{":
             # A statement can start after a block. An object can be a division operand.
             statement = previous is None and (bool(result) or not interpolation)
-            blocks.append(statement or previous in BLOCK_AFTER)
+            nested = previous == "{" and blocks[-1]
+            blocks.append(statement or previous in BLOCK_AFTER or depth in declarations or nested)
+            declarations.discard(depth)
         closes_block = token == "}" and blocks and blocks.pop()
         if token == "(":
             control = previous in CONDITIONS and result[-2:-1] != ["."]
-            declaration = result[-2:-1] == ["function"] and (
-                len(result) == 2 or result[-3] in {";", "{", "}", "export", "default"}
-            )
-            conditions.append(control or declaration)
+            conditions.append(previous if control else None)
+        for_of = (token == "of" and conditions and conditions[-1] == "for"
+                  and previous not in {"(", "let", "const", "var", ".", "="})
+        if conditions and conditions[-1] == "for" and (for_of or token == ";"):
+            conditions[-1] = "loop"
         closes_condition = token == ")" and conditions and conditions.pop()
-        previous = None if closes_condition or closes_block else token
+        previous = None if closes_condition or closes_block or for_of else token
         if token in REGEX_AFTER and result[-1:] == ["."]:
             previous = "property"
         result.append(token)
@@ -119,10 +131,13 @@ def collection(items):
     return fields
 
 
-def properties(items):
+def properties(items, *, explicit=False):
     require(items[0] == "{", "expected JS object")
     out = {}
-    for field in collection(items):
+    fields = collection(items)
+    if explicit and not all(field[1:2] == [":"] for field in fields):
+        return None
+    for field in fields:
         key = literal(field[:1]) or field[0]
         out[key] = field[2:] if field[1:2] == [":"] else field
     return out

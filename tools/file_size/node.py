@@ -60,6 +60,11 @@ def bindings(ts):
         else:
             if ts[end+1:rhs] != ["="] or rhs >= len(ts):
                 continue
+            while ts[rhs] == "(":
+                args, close = group(ts, rhs)
+                if len(args) != 1 or ts[close+1:close+3] == ["=", ">"]:
+                    break
+                rhs += 1
             if start == end:
                 expr = ts[rhs:rhs+3]
                 executable = "node" if expr == ["process", ".", "execPath"] else literal(expr[:1])

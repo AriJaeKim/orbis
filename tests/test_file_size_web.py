@@ -39,13 +39,18 @@ class Web(unittest.TestCase):
     def test_regex_after_keyword_or_statement_block(self):
         for expr in ("if (ok) {} else /'/", "do /`/; while (ok)", "await /`/", "delete /`/",
                      "key in /`/", "for (let x of /`/) {}", "if (ok) {} /`/",
-                     "if (ok) { const x = {}; } /`/", "function f() {} /`/"):
+                     "if (ok) { const x = {}; } /`/", "function f() {} /`/",
+                     "async function f() {} /`/", "function* f() {} /`/",
+                     "export async function* f() {} /`/", "class C {} /`/",
+                     "class C extends B {} /`/", "switch (x) {} /`/",
+                     "if (ok) { {} /`/; }", "export default /`/"):
             with self.subTest(expr=expr):
                 source = expr + """; import "./tests/next.js"; /'/"""
                 self.assertIn("tests/next.js", graph({"a.js": source, "tests/next.js": ""}).seen)
 
     def test_division_does_not_hide_imports(self):
-        for left in ("{}", "function() {}", "obj.of"):
+        for left in ("{}", "function() {}", "obj.of", "a++", "a--", "of",
+                     "async function f() {}", "function* f() {}", "class C {}"):
             source = f'const ratio = {left} / import("./tests/hidden.js") / n'
             with self.subTest(left=left):
                 self.assertIn("tests/hidden.js", graph({"a.js": source, "tests/hidden.js": ""}).seen)
@@ -78,6 +83,12 @@ class Web(unittest.TestCase):
                       '{rollupOptions:{input:"app.js", ...opts}}'):
             with self.subTest(build=build), self.assertRaisesRegex(ValueError, "dynamic Vite config"):
                 graph({"vite.config.ts": "export default {build:" + build + "}", "app.js": ""})
+
+    def test_vite_requires_explicit_nested_fields(self):
+        for obj in ("resolve:{...opts}", 'resolve:{["alias"]:aliases}', "build:{rollupOptions}",
+                    "build:{get rollupOptions(){return opts}}", 'build:{rollupOptions:{["input"]:x}}'):
+            with self.subTest(obj=obj), self.assertRaisesRegex(ValueError, "dynamic Vite config"):
+                graph({"vite.config.ts": "export default {" + obj + "}"})
 
     def test_vite_callback_object(self):
         config = """export default defineConfig(({ mode }) => ({
@@ -145,6 +156,21 @@ class Web(unittest.TestCase):
             with self.subTest(default=default):
                 self.assertEqual(graph(files).seen, set(files))
 
+    def test_importmap_remaps_relative_imports_before_lookup(self):
+        mapping = {"imports": {"./a.js": "./tests/default.js"},
+                   "scopes": {"./": {"./a.js": "./tests/scoped.js"}}}
+        files = {"index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
+                 "entry.js": 'import "./a.js"', "tests/default.js": "", "tests/scoped.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+        files["a.js"] = ""
+        self.assertEqual(graph(files).seen, set(files))
+
+    def test_relative_importmap_key_uses_page_base(self):
+        mapping = {"scopes": {"./lib/": {"./lib/a.js": "./tests/scoped.js"}}}
+        files = {"web/index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
+                 "web/lib/entry.js": 'import "./a.js"', "web/tests/scoped.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
     def test_importmap_applies_to_sibling_script_and_its_imports(self):
         files = {"pages/index.html": '<script type="importmap">{"imports":{"local":"../tests/x.js"}}'
                  '</script><script type="module" src="../scripts/main.js"></script>',
@@ -197,7 +223,8 @@ class Web(unittest.TestCase):
 
     def test_child_process_comma_declarations(self):
         for keyword in ("const", "let", "var"):
-            for binding in ("run = cp.exec", "{exec: run} = cp", "exe = process.execPath, run = cp.spawn"):
+            for binding in ("run = cp.exec", "run = (cp.exec)", "run = ((cp.exec))",
+                            "{exec: run} = cp", "exe = process.execPath, run = cp.spawn"):
                 call = 'run(exe, ["tests/x.js"])' if "spawn" in binding else 'run("node tests/x.js")'
                 source = f'{keyword} cp = require("child_process"), {binding}; {call}'
                 with self.subTest(source=source):
@@ -274,6 +301,7 @@ class Commands(unittest.TestCase):
         for script in ["npm --prefix web run check", "npm --prefix=web run check",
                        "npm --silent --prefix=web run check", "npm -s --prefix web --loglevel=warn run check",
                        "cd web && npm --silent -s run check",
+                       "npm -q -C web --quiet --no-audit --no-fund run check",
                        "cd web && npm run-script check",
                        "cd web && pnpm check"]:
             with self.subTest(script=script):
@@ -282,6 +310,22 @@ class Commands(unittest.TestCase):
         wrapper = 'subprocess.run(["npm", "--prefix", "web", "run", "check"])'
         self.assertIn("web/tests/helper.js", graph({"app.py": wrapper, "web/package.json": package,
                                                    "web/tests/helper.js": ""}).seen)
+
+    def test_unsupported_npm_commands_are_dynamic(self):
+        for args in ("--loglevel warn --prefix=web run check", "-w web run check",
+                     "--unknown=web run check", "test", "start", "exec node"):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "dynamic npm command"):
+                graph({"build.sh": "npm " + args})
+
+    def test_backtick_substitutions(self):
+        for script in ("echo `python tests/a.py`", 'result="`python tests/a.py`"'):
+            with self.subTest(script=script):
+                self.assertIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
+        graph({"build.sh": "echo '`python missing.py`'"})
+
+    def test_powershell_backslash_does_not_escape_expansion(self):
+        with self.assertRaisesRegex(ValueError, "dynamic .*inline code"):
+            graph({"build.ps1": r'node -e "void 0; \$CODE"'})
 
     def test_quoted_shell_separators_are_data(self):
         for message in ["'zsh or (bash)'", '"ready && bash"']:

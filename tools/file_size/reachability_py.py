@@ -1,6 +1,7 @@
 """Static Python import, path and wrapper analysis with no candidate execution."""
 import ast
 import shlex
+from collections import defaultdict
 from posixpath import dirname
 
 from .commands import command
@@ -100,56 +101,56 @@ def value(node, env):
 def scan(g, name, source, cwd="."):
     tree = ast.parse(source, filename=name)
     inherited = g.python_roots.get(name, set()).copy()
-    aliases = {}
-    # Imports in another scope cannot cancel a possible path mutation.
-    path_names = {"sys.path"}
-
-    def resolve(node):
-        first, dot, rest = symbol(node).partition(".")
-        return aliases.get(first, first) + dot + rest
-
-    env = {"__file__": name}
-    calls = []
+    aliases = defaultdict(set)
+    aliases["__import__"].add("__import__")
     owners = {}
+    assignments = defaultdict(list)
+    calls = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                binding = alias.asname or alias.name
-                aliases[binding] = (node.module or "") + "." + alias.name
-                if aliases[binding] == "sys.path":
-                    path_names.add(binding)
-        if isinstance(node, ast.Import):
+                aliases[alias.asname or alias.name].add((node.module or "") + "." + alias.name)
+        elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.asname:
-                    aliases[alias.asname] = alias.name
-                    if alias.name == "sys":
-                        path_names.add(alias.asname + ".path")
-                    elif alias.name == "sys.path":
-                        path_names.add(alias.asname)
-    # ast.walk is breadth-first. Nested imports can follow their uses in the walk.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef):
+                root = alias.name.partition(".")[0]
+                aliases[alias.asname or root].add(alias.name if alias.asname else root)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for sub in ast.walk(node):
                 owners[sub] = node
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    env[target.id] = value(node.value, env)
-                if symbol(target) in path_names or (
-                    isinstance(target, ast.Subscript) and symbol(target.value) in path_names
-                ):
-                    g.dynamic("sys.path")
-        if isinstance(node, ast.Call):
+        elif isinstance(node, ast.Call):
             calls.append(node)
-        if isinstance(node, ast.AugAssign) and symbol(node.target) in path_names:
-            g.dynamic("sys.path")
+
+    def resolve(node):
+        first, dot, rest = symbol(node).partition(".")
+        return {target + dot + rest for target in aliases.get(first, {first})}
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                base = target.value if isinstance(target, ast.Subscript) else target
+                if "sys.path" in resolve(base):
+                    g.dynamic("sys.path")
+                if isinstance(node, ast.Assign) and isinstance(target, ast.Name):
+                    assignments[owners.get(node)].append((node, target.id))
+
+    def bind(scope, owner=None, before=None):
+        for assignment, key in assignments[owner]:
+            if before is None or assignment.lineno <= before.lineno:
+                scope[key] = value(assignment.value, scope)
+        return scope
+
+    env = bind({"__file__": name})
+
+    def local_scope(call):
+        owner = owners.get(call)
+        return bind(env.copy(), owner, call) if owner else env
+
     for call in calls:
-        target = resolve(call.func)
-        owner, _, method = symbol(call.func).rpartition(".")
-        if owner in path_names:
-            target = "sys.path." + method
-        if target.startswith("sys.path."):
-            directory = value(call.args[-1], env) if call.args else None
+        for target in resolve(call.func):
+            if not target.startswith("sys.path."):
+                continue
+            directory = value(call.args[-1], local_scope(call)) if call.args else None
             if target in {"sys.path.insert", "sys.path.append"} and isinstance(directory, str):
                 inherited.add(directory)
             else:
@@ -174,8 +175,7 @@ def scan(g, name, source, cwd="."):
                         if p in g.blobs:
                             g.promote(p, python_roots=inherited)
 
-    def evaluate(call, scope):
-        target = resolve(call.func)
+    def evaluate(call, scope, target):
         method = target.split(".")[-1]
         args = [value(a, scope) for a in call.args]
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
@@ -203,23 +203,23 @@ def scan(g, name, source, cwd="."):
                 g.resolve([path(root, arg) for root in roots], python_roots=inherited)
 
     for call in calls:
-        target = resolve(call.func)
-        if not (target.startswith("subprocess.") or target.split(".")[-1] in LOAD):
+        targets = {t for t in resolve(call.func)
+                   if t.startswith("subprocess.") or t.split(".")[-1] in LOAD}
+        if not targets:
             continue
         owner = owners.get(call)
         sites = [site for site in calls if owner and symbol(site.func) == owner.name]
-        if not sites:
-            evaluate(call, env)
-        for site in sites:
-            scope = env.copy()
-            params = [a.arg for a in owner.args.args]
-            defaults = owner.args.defaults
-            scope.update(zip(params[len(params)-len(defaults):], (value(d, env) for d in defaults)))
-            scope.update(zip(params, (value(a, env) for a in site.args)))
-            scope.update({kw.arg: value(kw.value, env) for kw in site.keywords})
-            for node in ast.walk(owner):
-                if isinstance(node, ast.Assign) and node.lineno < call.lineno:
-                    for binding in node.targets:
-                        if isinstance(binding, ast.Name):
-                            scope[binding.id] = value(node.value, scope)
-            evaluate(call, scope)
+        for site in sites or [None]:
+            if site is None:
+                scope = local_scope(call)
+            else:
+                caller = local_scope(site)
+                scope = env.copy()
+                params = [a.arg for a in owner.args.args]
+                defaults = owner.args.defaults
+                scope.update(zip(params[len(params)-len(defaults):], (value(d, env) for d in defaults)))
+                scope.update(zip(params, (value(a, caller) for a in site.args)))
+                scope.update({kw.arg: value(kw.value, caller) for kw in site.keywords})
+                bind(scope, owner, call)
+            for target in targets:
+                evaluate(call, scope, target)

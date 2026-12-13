@@ -27,7 +27,7 @@ def ancestors(folder):
     yield "."
 
 
-def resolve(g, target, data=(), glob=False):
+def resolve(g, target, data=(), glob=False, *, optional=False):
     if glob or "*" in target:
         g.resolve([p for p in g.blobs if matches(p, target)], data)
         return
@@ -37,7 +37,9 @@ def resolve(g, target, data=(), glob=False):
     if target not in g.blobs:
         for prefix in (target, path(target, "index")):
             candidates.extend(prefix + platform + ext for platform in PLATFORMS for ext in JS)
-    g.resolve(candidates, data)
+    # A different page may import the same file without the remap.
+    if not optional or any(p in g.blobs for p in candidates):
+        g.resolve(candidates, data)
 
 
 def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
@@ -48,21 +50,26 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
     if spec.startswith(("https:", "http:", "//", "data:", "blob:")):
         return
     folder = dirname(name) if folder is None else folder
-    if spec.startswith("/"):
-        root = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), folder)
-        resolve(g, path(root, spec.lstrip("/")), data)
-    elif direct or spec.startswith("."):
-        resolve(g, path(folder, spec), data)
-    else:
+    mapped_import = False
+    if not direct:
         # An HTML import map follows the module graph across directories.
         # Conservatively include all matching maps, relative to their own HTML.
-        mapped_import = False
         for key, targets in g.importmaps.items():
-            if spec == key or key.endswith("/") and spec.startswith(key):
-                mapped_import = True
-                for base, target in targets:
+            for base, target in targets:
+                match, request = key, spec
+                if key.startswith(".") and spec.startswith(".") and spec != key:
+                    match = path(base, key) + ("/" if key.endswith("/") else "")
+                    request = path(folder, spec)
+                if request == match or match.endswith("/") and request.startswith(match):
+                    mapped_import = True
                     if not target.startswith(("http:", "https:", "//", "data:", "blob:")):
-                        resolve(g, path(base, target + spec[len(key):]), data)
+                        resolve(g, path(base, target + request[len(match):]), data)
+    if spec.startswith("/"):
+        root = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), folder)
+        resolve(g, path(root, spec.lstrip("/")), data, optional=mapped_import)
+    elif direct or spec.startswith("."):
+        resolve(g, path(folder, spec), data, optional=mapped_import)
+    else:
         for base in ancestors(folder):
             aliases = sorted(g.aliases.get(base, []),
                              key=lambda alias: ("*" in alias[0], -len(alias[0])))
@@ -166,7 +173,10 @@ def vite(g, name, source):
         return
     _, end = group(parts, start)
     config = properties(parts[start:end+1])
-    resolve_config = properties(config.get("resolve", ["{", "}"]))
+    resolve_config = properties(config.get("resolve", ["{", "}"]), explicit=True)
+    if resolve_config is None:
+        g.dynamic("Vite config")
+        return
     if "alias" in resolve_config:
         aliases = resolve_config["alias"]
         if aliases[0] == "[":
@@ -180,8 +190,8 @@ def vite(g, name, source):
             g.aliases.setdefault(root, []).append((key, [target], True))
     options = config
     for key in ("build", "rollupOptions"):
-        options = properties(options.get(key, ["{", "}"]))
-        if "..." in options:
+        options = properties(options.get(key, ["{", "}"]), explicit=True)
+        if options is None:
             g.dynamic("Vite config")
             return
     if "input" not in options:

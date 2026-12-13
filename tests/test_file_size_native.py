@@ -103,6 +103,33 @@ class Python(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "dynamic sys.path"):
                     graph({"entry.py": source + "(expr)"})
 
+    def test_local_imports_cannot_hide_process_or_loader_aliases(self):
+        for binding, call in (("import subprocess as sp", 'sp.run(["python", "tests/a.py"])'),
+                              ("from subprocess import run as sp", 'sp(["python", "tests/a.py"])'),
+                              ("from runpy import run_path as sp", 'sp("tests/a.py")')):
+            source = f"{binding}\ndef helper(): import math as sp\n{call}"
+            with self.subTest(binding=binding):
+                self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+
+    def test_local_alias_does_not_mask_builtin_loader(self):
+        source = 'def helper(): import math as __import__\n__import__("tests.leaf")'
+        self.assertIn("tests/leaf.py", graph({"entry.py": source, "tests/leaf.py": ""}).seen)
+
+    def test_path_assignments_stay_in_their_function(self):
+        source = """import sys as s
+root = "tests"
+script = "tests/a.py"
+def other():
+    root = "elsewhere"
+    script = "tests/b.py"
+    runpy.run_path(script)
+s.path.append(root)
+import leaf
+subprocess.run(["python", script])
+"""
+        files = {"app.py": source, "tests/a.py": "", "tests/b.py": "", "tests/leaf.py": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
     def test_path_loaders_propagate_search_paths(self):
         for load in ('runpy.run_path("tests/entry.py")',
                      'importlib.util.spec_from_file_location("entry", "tests/entry.py")'):

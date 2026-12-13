@@ -9,6 +9,7 @@ from .constants import require
 from .globs import path
 from .yaml_subset import loads
 
+NPM_FLAGS = {"--silent", "-s", "--quiet", "-q", "--no-audit", "--no-fund", "--ignore-scripts"}
 INSTALL = (
     "preinstall", "install", "postinstall", "prepublish", "prepublishOnly",
     "preprepare", "prepare", "postprepare",
@@ -20,7 +21,7 @@ HEREDOC = re.compile(
 INLINE = re.compile(
     r"""(?<!\S)(?P<flag>-(?:c|e|-eval|Command))\s*(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
-SHELL_PART = re.compile(r"""'[^']*'|"(?:\\.|[^"\\$]|\$(?!\())*"|(?P<sep>&&|\|\||[;|()])""")
+SHELL_PART = re.compile(r"""'[^']*'|"(?:\\.|[^"\\$`]|\$(?!\())*"|(?P<sep>&&|\|\||[;|()`])""")
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
 
 
@@ -41,8 +42,11 @@ def package_command(g, prog, args, cwd):
         option = args[index]
         index += 1
         flag, attached, prefix = option.partition("=")
-        if flag != "--prefix":
+        if option in NPM_FLAGS or (flag == "--loglevel" and attached and prefix):
             continue
+        if flag != "--prefix" and option != "-C":
+            g.dynamic("npm command")
+            return
         if not attached:
             require(index < len(args), "missing npm prefix")
             prefix = args[index]
@@ -62,6 +66,8 @@ def package_command(g, prog, args, cwd):
         npm(g, cwd, args[1])
     elif prog in {"pnpm", "yarn"}:
         npm(g, cwd, args[0])
+    else:
+        g.dynamic("npm command")
 
 
 def workflow(g, name, text):
@@ -80,10 +86,14 @@ def workflow(g, name, text):
 
 def pieces(line):
     start = 0
+    backtick = False
     for match in SHELL_PART.finditer(line):
         if match["sep"]:
             yield line[start:match.start()]
-            if match["sep"] in {"(", ")"}:
+            if match["sep"] == "`":
+                yield ")" if backtick else "("
+                backtick = not backtick
+            elif match["sep"] in {"(", ")"}:
                 yield match["sep"]
             start = match.end()
     yield line[start:]
@@ -101,6 +111,8 @@ def scan(g, name, text, cwd, *, inline_command=False):
         return key
 
     def expands(body):
+        if name.endswith(".ps1"):
+            return re.search(r"[$`]", body)
         # Strip escaped pairs first so an even number of slashes still expands.
         return re.search(r"[$`]", re.sub(r"\\.", "", body, flags=re.S))
 
