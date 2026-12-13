@@ -771,6 +771,7 @@ pub struct ToggleState {
     #[serde(default)]
     pub token_cache_economics_enabled: bool,
     #[serde(default)]
+    #[serde(deserialize_with = "TokenCostTargets::load_saved")]
     pub token_cost_targets: TokenCostTargets,
     #[serde(default = "default_true")]
     pub auto_dispatch_feature_requests: bool,

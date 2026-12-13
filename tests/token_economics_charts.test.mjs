@@ -281,9 +281,9 @@ async function panel(split, enabled = true) {
   for (const id of ["tokEconEnabled", "tokEconRefresh", "tokEconStatus", "tokEconSub"]) ids[id] = new Node("div");
   const { document } = load({ ids });
   document.createDocumentFragment = () => new Node("fragment");
-  const profile = { id: "agentic_cache_optimal", name: "Agentic", input_pct: 10, cache_read_pct: 45, cache_write_pct: 15, output_pct: 30 };
+  const profile = { id: "api_pay_per_token", name: "API · Pay-Per-Token", input_pct: 10, cache_read_pct: 35, cache_write_pct: 15, output_pct: 40 };
   const settings = { token_cache_economics_enabled: true, token_cost_targets: {
-    enabled, active_profile_id: profile.id, profiles: [profile, { ...profile, id: "balanced", name: "Balanced", input_pct: 20, cache_read_pct: 35 }]
+    enabled, active_profile_id: profile.id, profiles: [profile, { ...profile, id: "subscription_quota", name: "Subscription · Quota-Weighted", input_pct: 5, cache_read_pct: 50, output_pct: 30 }]
   }};
   const fetch = async (url, opts) => {
     if (url === "/v1/token-economics") return { ok: true, json: async () => ({ available: true, cost_by_type: split }) };
@@ -311,13 +311,15 @@ test("opt in, compare aligned cost segments, select a profile, opt out", async (
   await settle();
   const [actual, target] = byClass(body, "tok-split-bar");
   assert.deepEqual(actual.children.map(n => n.style.background), target.children.map(n => n.style.background));
-  assert.deepEqual(target.children.map(n => n.style.width), ["10%", "45%", "15%", "30%"]);
-  assert.deepEqual(byClass(body, "tok-delta").map(n => n.textContent), ["+10.0pp", "-10.0pp", "0.0pp", "0.0pp"]);
+  assert.deepEqual(target.children.map(n => n.style.width), ["10%", "35%", "15%", "40%"]);
+  assert.deepEqual(byClass(body, "tok-delta").map(n => n.textContent), ["+10.0pp", "0.0pp", "0.0pp", "-10.0pp"]);
   const [select] = body.querySelectorAll("select");
-  select.value = "balanced";
+  assert.match(byClass(body, "tok-target-message").at(-1).textContent, /API dollars/);
+  select.value = "subscription_quota";
   select.dispatch("change");
   await settle();
-  assert.equal(writes.at(-1).token_cost_targets.active_profile_id, "balanced");
+  assert.equal(writes.at(-1).token_cost_targets.active_profile_id, "subscription_quota");
+  assert.match(byClass(body, "tok-target-message").at(-1).textContent, /weekly quotas/);
   button("Target Ratios").click();
   await settle();
   assert.equal(writes.at(-1).token_cost_targets.enabled, false);
@@ -340,14 +342,14 @@ test("custom profile requires a valid sum, saves only targets, and can be delete
   input.value = "15";
   controls.dispatch("input");
   assert.equal(button("Save").disabled, true);
-  read.value = "40";
+  read.value = "30";
   controls.dispatch("input");
   button("Save").click();
   await settle();
   assert.deepEqual(Object.keys(writes[0]), ["token_cost_targets"]);
   const saved = writes[0].token_cost_targets;
   assert.match(saved.active_profile_id, /^custom-/);
-  assert.deepEqual(saved.profiles.at(-1), { id: saved.active_profile_id, name: "Local", input_pct: 15, cache_read_pct: 40, cache_write_pct: 15, output_pct: 30 });
+  assert.deepEqual(saved.profiles.at(-1), { id: saved.active_profile_id, name: "Local", input_pct: 15, cache_read_pct: 30, cache_write_pct: 15, output_pct: 40 });
   button("Edit").click();
   button("Delete").click();
   await settle();

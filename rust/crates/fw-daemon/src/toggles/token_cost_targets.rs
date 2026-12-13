@@ -6,9 +6,11 @@ use std::collections::BTreeSet;
 const RATIO_SUM_TARGET_PCT: u16 = 100;
 const MIN_PCT: u8 = 0;
 const MAX_PCT: u8 = 100;
-const MAX_PROFILES: usize = 24;
+const MAX_PROFILES: usize = 26;
 const MAX_ID_BYTES: usize = 48;
 const MAX_NAME_CHARS: usize = 48;
+const API: &str = "api_pay_per_token";
+const QUOTA: &str = "subscription_quota";
 const AGENTIC: &str = "agentic_cache_optimal";
 const BALANCED: &str = "balanced";
 
@@ -35,8 +37,24 @@ impl Default for TokenCostTargets {
     fn default() -> Self {
         Self {
             enabled: false,
-            active_profile_id: AGENTIC.into(),
+            active_profile_id: API.into(),
             profiles: vec![
+                TokenCostRatioProfile {
+                    id: API.into(),
+                    name: "API · Pay-Per-Token".into(),
+                    input_pct: 10,
+                    cache_read_pct: 35,
+                    cache_write_pct: 15,
+                    output_pct: 40,
+                },
+                TokenCostRatioProfile {
+                    id: QUOTA.into(),
+                    name: "Subscription · Quota-Weighted".into(),
+                    input_pct: 5,
+                    cache_read_pct: 50,
+                    cache_write_pct: 15,
+                    output_pct: 30,
+                },
                 TokenCostRatioProfile {
                     id: AGENTIC.into(),
                     name: "Agentic cache optimal".into(),
@@ -59,6 +77,18 @@ impl Default for TokenCostTargets {
 }
 
 impl TokenCostTargets {
+    pub(super) fn load_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut saved = Self::deserialize(d)?;
+        for preset in Self::default().profiles {
+            if matches!(preset.id.as_str(), API | QUOTA)
+                && !saved.profiles.iter().any(|p| p.id == preset.id)
+            {
+                saved.profiles.push(preset);
+            }
+        }
+        Ok(saved)
+    }
+
     pub(super) fn validate(&self) -> Result<(), ToggleError> {
         let invalid = ToggleError::InvalidInput("invalid_token_cost_targets");
         if self.profiles.len() > MAX_PROFILES {
@@ -88,7 +118,7 @@ impl TokenCostTargets {
                 return Err(invalid);
             }
         }
-        if ![AGENTIC, BALANCED, &self.active_profile_id]
+        if ![API, QUOTA, AGENTIC, BALANCED, &self.active_profile_id]
             .iter()
             .all(|id| ids.contains(*id))
         {
@@ -112,9 +142,24 @@ mod tests {
             .unwrap()
             .token_cost_targets;
         assert!(!targets.enabled);
-        assert_eq!(targets.active_profile_id, AGENTIC);
-        assert_eq!(targets.profiles.len(), 2);
+        assert_eq!(targets.active_profile_id, API);
+        assert_eq!(targets.profiles.len(), 4);
         targets.validate().unwrap();
+    }
+
+    #[test]
+    fn token_economics_targets_upgrade_saved_profiles() {
+        let mut old = ToggleState::default();
+        let targets = &mut old.token_cost_targets;
+        targets.profiles.drain(..2);
+        targets.active_profile_id = BALANCED.into();
+        targets.profiles[1].name = "My balance".into();
+        let loaded = serde_json::from_value::<ToggleState>(json!(old)).unwrap();
+        let saved = loaded.token_cost_targets;
+        saved.validate().unwrap();
+        assert_eq!(saved.active_profile_id, BALANCED);
+        assert_eq!(saved.profiles[1].name, "My balance");
+        assert_eq!(saved.profiles.len(), 4);
     }
 
     #[test]

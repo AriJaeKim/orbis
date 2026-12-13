@@ -46750,8 +46750,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ["input", "Input", "#38bdf8"], ["cache_read", "Cache read", "#34d399"],
       ["cache_write", "Cache write", "#f59e0b"], ["output", "Output", "#a78bfa"]
     ];
-    const builtins = new Set(["agentic_cache_optimal", "balanced"]);
-    const MAX_PROFILES = 24, MAX_NAME_CHARS = 48;
+    const builtins = new Set(["api_pay_per_token", "subscription_quota", "agentic_cache_optimal", "balanced"]);
+    const MAX_PROFILES = 26, MAX_NAME_CHARS = 48;
     let targets = null, saving = false;
 
     function costComparison(split, complete) {
@@ -46858,6 +46858,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       custom.disabled = saving || targets.profiles.length >= MAX_PROFILES;
       controls.append(selector, button("Edit", () => edit(false)), custom);
       sec.append(controls);
+
+      const hints = new Map([
+        ["api_pay_per_token", "Limit uncached input and costly cache writes to spend more API dollars on output."],
+        ["subscription_quota", "Favor low-weight cache reads over costly output to stretch 5-hour and weekly quotas."],
+        ["agentic_cache_optimal", "Favor cache reuse across repeated agent turns."],
+        ["balanced", "Spread spend across fresh input, cache reuse and output."]
+      ]);
+      sec.append(el("div", "tok-target-message", hints.get(active.id) || "Custom spending targets by token type."));
 
       function edit(create) {
         const name = el("input");
