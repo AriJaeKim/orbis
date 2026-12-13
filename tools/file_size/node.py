@@ -3,11 +3,12 @@ from posixpath import dirname
 
 from .commands import command
 from .globs import path
-from .js_tokens import PAIRS, collection, group, literal, properties
+from .js_tokens import FunctionDeclaration, LineStart, PAIRS, collection, group, literal, properties
 
 METHODS = {"spawn", "spawnSync", "execFile", "execFileSync", "fork", "exec", "execSync"}
 
 CHILD_PROCESS = {"child_process", "node:child_process"}
+EXEC_PATH = ["process", ".", "execPath"]
 SHELL_METHODS = {"spawn", "spawnSync", "execFile", "execFileSync"}
 
 
@@ -48,7 +49,38 @@ def declarations(ts):
             yield i
 
 
-def bindings(g, ts, imports):
+def initializer_end(ts, end):
+    if end == len(ts) or ts[end] in {";", ","}:
+        return True
+    # A newline before a continuation such as +, . or [ does not end the RHS.
+    following = ts[end]
+    return (isinstance(following, (LineStart, FunctionDeclaration))
+            and following.replace("$", "_").isidentifier()
+            and following not in {"in", "instanceof", "as", "satisfies"})
+
+
+def writes(ts):
+    """Collect possible binding sites, including updates and destructuring."""
+    sites = {}
+    stack = []
+    for i, word in enumerate(ts):
+        if word in PAIRS:
+            stack.append(i)
+        start = stack.pop() if stack and word in PAIRS.values() else i
+        previous = ts[start-1] if start else None
+        end = i + 1
+        while end < len(ts) and ts[end] in "+-*/%&|^<>?":
+            end += 1
+        assignment = ts[end:end+1] == ["="] and ts[end+1:end+2] != ["="]
+        binding = previous in {"++", "--", "let", "const", "var", "function", "class", "catch"}
+        parameters = word == ")" and ts[i+1:i+2] == ["{"]
+        if assignment or binding or parameters or ts[i+1:i+2] in (["++"], ["--"], ["of"], ["in"]):
+            for pos in range(start, i + 1):
+                sites.setdefault(ts[pos], set()).add(pos)
+    return sites
+
+
+def bindings(g, ts, imports, sites):
     modules, methods = set(), {}
     bound = set()
     executables = {}
@@ -93,10 +125,12 @@ def bindings(g, ts, imports):
                     break
                 wrappers.append(close)
                 rhs += 1
-            if start == end:
-                expr = ts[rhs:rhs+3]
-                executable = "node" if expr == ["process", ".", "execPath"] else literal(expr[:1])
-                if executable:
+            if start == end and not wrappers and sites.get(ts[start]) == {start}:
+                expr = ts[rhs:rhs+len(EXEC_PATH)]
+                if expr != EXEC_PATH:
+                    expr = expr[:1]
+                executable = "node" if expr == EXEC_PATH else literal(expr)
+                if executable and initializer_end(ts, rhs + len(expr)):
                     executables[ts[start]] = executable
             if ts[rhs:rhs+2] == ["require", "("]:
                 _, rhs = group(ts, rhs + 1)
@@ -121,11 +155,11 @@ def bindings(g, ts, imports):
                 # Only a complete alias initializer consumes the reference.
                 # A call result, .bind(), or compound expression does not.
                 if (start == end and method in METHODS and not wrappers
-                        and (last + 1 == len(ts) or ts[last+1] in {";", ",", "}"})):
+                        and (initializer_end(ts, last + 1) or ts[last+1] == "}")):
                     methods[ts[start]] = method
                     bound.update((start, rhs))
                 continue
-            if wrappers or (rhs + 1 < len(ts) and ts[rhs+1] not in {";", ",", "}"}):
+            if wrappers or not (initializer_end(ts, rhs + 1) or ts[rhs+1] == "}"):
                 continue
             bound.update((reference, rhs))
         if ts[start] != "{":
@@ -161,8 +195,10 @@ def bindings(g, ts, imports):
     return methods, receivers, executables, bound
 
 
-def callback(expr):
-    """Only a function expression itself can occupy the optional callback slot."""
+def callback(expr, declared):
+    """Accept a function expression or an unmodified function declaration."""
+    if len(expr) == 1 and expr[0] in declared:
+        return True
     if expr[:1] == ["async"]:
         expr = expr[1:]
     if expr[:1] == ["function"]:
@@ -187,7 +223,10 @@ def processes(g, name, ts):
     imports = {i for i, t in enumerate(ts) if literal([t]) in CHILD_PROCESS}
     if not imports:
         return
-    methods, receivers, executables, bound = bindings(g, ts, imports)
+    sites = writes(ts)
+    methods, receivers, executables, bound = bindings(g, ts, imports, sites)
+    declared = {ts[i+1] for i, word in enumerate(ts) if isinstance(word, FunctionDeclaration)
+                and ts[i+2:i+3] == ["("] and sites.get(ts[i+1]) == {i + 1}}
     if imports:
         g.dynamic("child_process import")
     for i, word in enumerate(ts):
@@ -218,7 +257,7 @@ def processes(g, name, ts):
             continue
         cwd = dirname(name) or "."
         shell = method in {"exec", "execSync"}
-        if method in {"execFile", "exec"} and len(args) > 1 and callback(args[-1]):
+        if method in {"execFile", "exec"} and len(args) > 1 and callback(args[-1], declared):
             args.pop()
         explicit = method in SHELL_METHODS or method == "exec"
         if explicit and (len(args) >= 3 and args[2][0] != "{"
@@ -255,7 +294,7 @@ def processes(g, name, ts):
             else:
                 scan(g, name, source, cwd, inline_command=True)
             continue
-        program = "node" if args[0] == ["process", ".", "execPath"] else literal(args[0])
+        program = "node" if args[0] == EXEC_PATH else literal(args[0])
         if len(args[0]) == 1 and not program:
             program = executables.get(args[0][0])
         argv = [program]

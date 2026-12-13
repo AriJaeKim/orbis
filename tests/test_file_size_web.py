@@ -443,10 +443,70 @@ class Web(unittest.TestCase):
                 with self.subTest(source=source), self.assertRaisesRegex(ValueError, "dynamic child_process"):
                     graph({"app.js": source, "tests/b.js": ""})
 
+    def test_node_requires_complete_stable_executable(self):
+        prefix = 'import cp from "node:child_process"; '
+        for code in ('cp.spawnSync(getNode(), ["-e", code])', 'cp.execFileSync(...a)',
+                     'cp.execFileSync(exe, ["tests/helper.cjs"])',
+                     'const exe = "no" + "de"; cp.spawn(exe)',
+                     'const exe = "no"\n + "de"; cp.spawn(exe)',
+                     'let exe = "echo"; exe = "node"; cp.spawn(exe)',
+                     'let exe = "no"; exe += "de"; cp.spawn(exe)',
+                     'let exe = "echo"; (exe) = "node"; cp.spawn(exe)',
+                     'const exe = "echo"; function go(exe) { cp.spawn(exe) }',
+                     'let exe = "echo"; [exe] = config; cp.spawn(exe)',
+                     'const exe = process.execPath.slice(1); cp.spawn(exe, ["tests/a.js"])'):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "dynamic executable"):
+                graph({"app.js": prefix + code, "tests/a.js": "", "tests/helper.cjs": ""})
+        for binding in ('const exe = "node"\n', 'let exe = process.execPath, arg = 1;'):
+            source = prefix + binding + 'cp.spawn(exe, ["-e", \'require("./tests/a")\'])'
+            self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
+
+    def test_node_preloads(self):
+        for option in ("-r ", "--require ", "--import ", "--require=", "--import="):
+            for ext in (".js", ".cjs", ".mjs", ".ts"):
+                files = {"build.sh": f"node {option}./tests/helper main.js", "main.js": "",
+                         "tests/helper" + ext: ""}
+                with self.subTest(option=option, ext=ext):
+                    self.assertEqual(graph(files).seen, set(files))
+        for preload in ("$MODULE", "./tests/missing"):
+            with self.assertRaises(ValueError):
+                graph({"build.sh": f"node -r {preload} main.js", "main.js": ""})
+
+    def test_escaped_node_bindings_options_and_code(self):
+        source = (r'const {"exec\u0046ile": run} = require("node:\u0063hild_process");'
+                  r'run("n\x6fde tests/\u{61}.js", {"sh\u0065ll":true})')
+        self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
+        source = (r'''require('child_process').spawn("node", ["-e", '''
+                  r'''"require(\"./tests/a\")\n\t\rrequire(\'./tests/b\')"])''')
+        files = {"app.js": source, "tests/a.js": "", "tests/b.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+        source = r'''require("./tests/\\u0061.js")'''
+        self.assertIn("tests/u0061.js", graph({"app.js": source, "tests/u0061.js": ""}).seen)
+
+    def test_node_named_callback(self):
+        prefix = 'const cp = require("child_process")\nfunction done(err) {} '
+        for call in ('exec("node tests/a.js", done)', 'execFile("node", ["tests/a.js"], done)',
+                     'execFile("node", ["a.js"], {cwd:"tests"}, done)'):
+            self.assertIn("tests/a.js", graph({"app.js": prefix + "cp." + call, "tests/a.js": ""}).seen)
+        for code in ("done = opts; cp.execFile('echo', done)", "cp.exec('echo', opts, done)",
+                     "function go(done) { cp.exec('echo', done) }"):
+            with self.assertRaisesRegex(ValueError, "dynamic child_process options"):
+                graph({"app.js": prefix + code})
+
+    def test_html_base_applies_to_importmaps_and_links(self):
+        page = ('<base href="app/"><script type="importmap">'
+                '{"imports":{"helper":"../tests/mapped.js"}}</script>'
+                '<script type="module">import "helper"</script>'
+                '<link rel="modulepreload" href="../tests/linked.js">'
+                '<link rel="stylesheet" href="../tests/style.css">')
+        files = {"web/index.html": page, "web/tests/mapped.js": "", "web/tests/linked.js": "",
+                 "web/tests/style.css": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
     def test_node_processes(self):
         for code in ['spawnSync(process.execPath, ["tests/helper.cjs"])', 'fork("tests/helper.cjs")',
                      'spawn("node", ["helper.cjs"], {cwd:"tests"})',
-                     'execFileSync(exe, ["tests/helper.cjs"])', 'exec("node tests/helper.cjs")',
+                     'execFileSync("node", ["tests/helper.cjs"])', 'exec("node tests/helper.cjs")',
                      'run("node", ["tests/helper.cjs"])']:
             binding = "spawn:run" if code.startswith("run(") else code.partition("(")[0]
             source = f'const {{{binding}}}=require("node:child_process");' + code
@@ -459,6 +519,23 @@ class Web(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
+    def test_wrapped_interpreters(self):
+        for wrapper in ("time -p", "exec --", "command -p", "command -v", "command -V",
+                        "builtin", "nohup", "env -i -u OLD FOO=bar", "timeout 1m", "sudo -u user",
+                        "time -p sudo -u user env -i VAR=x timeout 1m", "sudo -n -u user", "time -f %s"):
+            script = f"""{wrapper} python3 -c 'import tests.helper'"""
+            with self.subTest(wrapper=wrapper):
+                self.assertIn("tests/helper.py", graph({"build.sh": script, "tests/helper.py": ""}).seen)
+                with self.assertRaisesRegex(ValueError, "dynamic"):
+                    graph({"build.sh": f"{wrapper} node -e $CODE"})
+        for body in ("sh -c 'python tests/a.py'", "bash -c 'python tests/a.py'",
+                     "pwsh -Command 'python tests/a.py'", "powershell -Command 'python tests/a.py'",
+                     "python - <<'PY'\nimport tests.a\nPY"):
+            script = "env -u OLD " + body
+            self.assertIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
+        with self.assertRaisesRegex(ValueError, "dynamic"):
+            graph({"build.sh": "env -i $EXE -c 'pass'"})
+
     def test_cmd_alias(self):
         body = '@echo off\nset "SCRIPT_DIR=%~dp0"\npowershell.exe -NoProfile -File "%SCRIPT_DIR%install.ps1"'
         g = graph({"setup/install.cmd": body, "setup/install.ps1": "node ../tests/foo.js",

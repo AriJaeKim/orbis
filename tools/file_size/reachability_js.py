@@ -352,7 +352,7 @@ class Page(HTMLParser):
             return
         if tag == "link" and ({"stylesheet", "modulepreload"} & set(attr.get("rel", "").split())
                               or attr.get("as") in {"script", "style"}):
-            dependency(self.g, self.name, attr["href"], direct=True, data=())
+            dependency(self.g, self.name, attr["href"], direct=True, data=(), folder=self.folder)
 
     def handle_endtag(self, tag):
         if tag == "script":
@@ -361,11 +361,10 @@ class Page(HTMLParser):
     def handle_data(self, data):
         if self.maps_only:
             if self.kind == "importmap":
-                base = dirname(self.name) or "."
                 mapping = json.loads(data)
                 for entries in (mapping.get("imports", {}), *mapping.get("scopes", {}).values()):
                     for key, target in entries.items():
-                        self.g.importmaps.setdefault(key, []).append((base, target))
+                        self.g.importmaps.setdefault(key, []).append((self.folder, target))
         elif self.kind in {"", "module", "text/javascript", "application/javascript"}:
             javascript(self.g, self.name, data, self.folder)
 

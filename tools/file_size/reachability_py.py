@@ -6,24 +6,13 @@ from posixpath import dirname
 
 from .commands import command
 from .globs import path
+from .py_scope import FUNCTIONS, PROCESS, SCOPES, body_of, mutations, parameters, rebindings, stored_names
 
-PROCESS = {"subprocess." + method for method in ("run", "check_call", "check_output", "call", "Popen")}
 SHELL = {"subprocess.getoutput", "subprocess.getstatusoutput", "os.system", "os.popen"}
-UNSUPPORTED = ("os.exec", "os.spawn", "asyncio.create_subprocess_")
+LAUNCHERS = {"os", "subprocess", "pty", "asyncio", "asyncio.subprocess"}
+UNSUPPORTED = ("os.exec", "os.spawn", "os.posix_spawn", "os.startfile",
+               "asyncio.create_subprocess_", "asyncio.subprocess.create_subprocess_")
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
-FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda)
-READ_ONLY = {
-    "len", "print", "repr", "str", "tuple", "list", "sorted", "bool", "type", "id",
-    "enumerate", "zip", "all", "any",
-}
-ESCAPES = (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Starred, ast.IfExp, ast.BoolOp,
-           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-MUTATORS = {
-    "append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort",
-    "__setitem__", "__delitem__", "__iadd__", "__imul__", "update", "setdefault", "popitem",
-    "add", "discard", "difference_update", "intersection_update", "symmetric_difference_update",
-}
 
 
 def module(g, dotted, roots, run=False, relative=False, inherited=None):
@@ -115,85 +104,6 @@ def value(node, env):
     return None
 
 
-def stored_names(target):
-    return (n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
-
-
-def rebindings(node):
-    """Other local bindings that shadow names in this scope."""
-    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
-        yield node.name
-    elif isinstance(node, ast.MatchMapping) and node.rest:
-        yield node.rest
-    elif isinstance(node, (ast.comprehension, ast.withitem)):
-        target = node.target if isinstance(node, ast.comprehension) else node.optional_vars
-        if target:
-            yield from stored_names(target)
-
-
-def parameters(owner):
-    if isinstance(owner, (*FUNCTIONS, ast.Lambda)):
-        args = owner.args
-        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
-            if arg:
-                yield arg.arg
-
-
-def body_of(owner):
-    return [owner.body] if isinstance(owner, ast.Lambda) else owner.body
-
-
-def mutations(tree, resolve, shadowed):
-    """Follow alias chains in both directions, regardless of statement or scope order."""
-    links = defaultdict(set)
-    changed, escaped = set(), set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Global, ast.Nonlocal)):
-            changed.update(node.names)
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            changed.add(node.target.id)
-        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            if isinstance(node.value, ast.Name):
-                changed.add(node.value.id)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names = {target.id for target in targets if isinstance(target, ast.Name)}
-            expr = node.value
-            if isinstance(expr, ast.Name):
-                names.add(expr.id)
-                if any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets):
-                    escaped.add(expr.id)
-            for key in names:
-                links[key].update(names)
-        elif isinstance(node, ast.Attribute) and node.attr in MUTATORS and isinstance(node.value, ast.Name):
-            changed.add(node.value.id)
-        elif isinstance(node, (*ESCAPES, ast.arguments)):
-            expressions = (*node.defaults, *node.kw_defaults) if isinstance(node, ast.arguments) else (node,)
-            for expr in expressions:
-                if expr:
-                    escaped.update(n.id for n in ast.walk(expr)
-                                   if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
-        elif isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name) and func.id not in shadowed and func.id in READ_ONLY:
-                continue
-            if resolve(func) <= PROCESS:
-                continue
-            for arg in (*node.args, *(kw.value for kw in node.keywords)):
-                if isinstance(arg, ast.Name):
-                    escaped.add(arg.id)
-
-    def closure(keys):
-        pending = list(keys)
-        while pending:
-            unseen = links[pending.pop()] - keys
-            pending.extend(unseen)
-            keys.update(unseen)
-        return keys
-
-    return closure(changed), closure(escaped)
-
-
 def scan(g, name, source, cwd="."):
     tree = ast.parse(source, filename=name)
     inherited = g.python_roots.get(name, set()).copy()
@@ -206,6 +116,7 @@ def scan(g, name, source, cwd="."):
     conditional = {}
     calls = []
     receivers = set()
+    module_values = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
@@ -214,6 +125,10 @@ def scan(g, name, source, cwd="."):
                 aliases[alias.asname or alias.name].add((node.module or "") + "." + alias.name)
         elif isinstance(node, ast.Attribute):
             receivers.add(node.value)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.Return)):
+            module_values.add(node.value)
+        elif isinstance(node, (ast.Tuple, ast.List, ast.Dict, ast.Set, ast.IfExp, ast.BoolOp)):
+            module_values.update(ast.iter_child_nodes(node))
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.partition(".")[0]
@@ -236,8 +151,9 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             for target in resolve(node):
-                if target == "subprocess" and node not in receivers:
-                    g.dynamic("subprocess reference")
+                if target in LAUNCHERS and (node in module_values or
+                                            target == "subprocess" and node not in receivers):
+                    g.dynamic(f"{target} reference")
                 elif target.startswith(UNSUPPORTED) or target == "pty.spawn":
                     g.dynamic(target)
                 elif node not in called and (target.startswith("subprocess.") or target in SHELL):
@@ -368,6 +284,11 @@ def scan(g, name, source, cwd="."):
         if target in SHELL:
             shell_command(args[0] if args else kwargs.get("cmd"), cwd)
         elif target in PROCESS:
+            override = next((kw.value for kw in call.keywords if kw.arg == "executable"), None)
+            if override is not None and not (isinstance(override, ast.Constant)
+                                             and (override.value is None or isinstance(override.value, str))):
+                g.dynamic("subprocess executable")
+                return
             # An ambiguous executable can otherwise look like an unrelated
             # program and bypass the interpreter-specific argument checks.
             operands = list(call.args)
@@ -383,12 +304,15 @@ def scan(g, name, source, cwd="."):
                 return
             if isinstance(argv, str):
                 argv = shlex.split(argv)
+            if kwargs.get("executable") is not None and isinstance(argv, (tuple, list)) and argv:
+                argv = [kwargs["executable"], *argv[1:]]
             command(g, name, argv if isinstance(argv, (list, tuple)) else [], directory)
         elif target.startswith("subprocess."):
             g.dynamic("subprocess call")
         elif method in LOAD:
             index = 1 if method == "spec_from_file_location" else 0
-            arg = args[index] if index < len(args) else kwargs.get("location")
+            key = "name" if method in {"__import__", "import_module"} else "location"
+            arg = args[index] if index < len(args) else kwargs.get(key)
             if not isinstance(arg, str):
                 g.dynamic(method)
             elif method in {"import_module", "run_module", "__import__"} or (
@@ -400,6 +324,8 @@ def scan(g, name, source, cwd="."):
                         g.dynamic("relative import")
                         return
                     arg = package + arg
+                if method in {"__import__", "import_module"} and arg in LAUNCHERS:
+                    g.dynamic(f"{arg} import")
                 module(g, arg, roots, run=method == "run_module", inherited=inherited)
             else:
                 g.resolve([path(root, arg) for root in roots], python_roots=inherited)

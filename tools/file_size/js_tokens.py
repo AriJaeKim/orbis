@@ -16,6 +16,16 @@ CONDITIONS = {"if", "while", "for", "with", "catch", "switch"}
 DECLARATION_AFTER = {";", "{", "}", "export", "default"}
 RESTRICTED = {"return", "throw", "break", "continue", "yield"}
 PAIRS = {"(": ")", "{": "}", "[": "]"}
+ESCAPE = re.compile(r"\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", re.S)
+CONTROLS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0", "\n": ""}
+
+
+class LineStart(str):
+    """A token after a line break, where a statement may end implicitly."""
+
+
+class FunctionDeclaration(str):
+    """A function keyword in statement position."""
 
 
 def next_token(text, pos, previous):
@@ -79,6 +89,8 @@ def scan_tokens(text, pos, *, interpolation=False):
                 async_statement = statement
             elif statement:
                 declarations.add(depth)
+                if token == "function":
+                    token = FunctionDeclaration(token)
         if token == "{":
             # A statement can start after a block. An object can be a division operand.
             statement = previous is None and (bool(result) or not interpolation)
@@ -101,7 +113,7 @@ def scan_tokens(text, pos, *, interpolation=False):
         previous = None if closes_condition or closes_block or for_of else token
         if token in REGEX_AFTER and result[-1:] == ["."]:
             previous = "property"
-        result.append(token)
+        result.append(LineStart(token) if newline and type(token) is str else token)
     require(not interpolation, "unterminated template interpolation")
     return result, pos
 
@@ -132,9 +144,16 @@ def group(items, start):
     raise ValueError(f"unclosed group near {items[start:start+4]}")
 
 
+def decode_escape(match):
+    code = match[1]
+    if code.startswith(("u", "x")) and len(code) > 1:
+        return chr(int(code[1:].strip("{}"), 16))
+    return CONTROLS.get(code, code)
+
+
 def literal(items):
     if len(items) == 1 and items[0].startswith(("'", '"')):
-        return items[0][1:-1]
+        return ESCAPE.sub(decode_escape, items[0][1:-1])
     return None
 
 

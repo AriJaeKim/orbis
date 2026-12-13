@@ -49,11 +49,14 @@ class Rust(unittest.TestCase):
         build = "desktop/src-tauri/build.rs"
         snippet = 'std::process::Command::new("python").arg("../../tests/support/usage_lock.py").status();'
         self.assertIn(helper, graph({build: snippet, helper: ""}).seen)
-        for name in ["build.rs", "src/foo.rs"]:
-            code = 'tokio::process::Command::new(exe).args(["-m","tests.support.usage_lock"]).spawn();'
+        for name, exe in [("build.rs", '"python"'), ("src/foo.rs", "exe")]:
+            code = f'tokio::process::Command::new({exe}).args(["-m","tests.support.usage_lock"]).spawn();'
             g = graph({name: code, helper: "", "tests/__init__.py": ""})
             self.assertIn(helper, g.seen)
             self.assertIn("tests/__init__.py", g.seen)
+        with self.assertRaisesRegex(ValueError, "dynamic executable"):
+            graph({"build.rs": 'Command::new(exe).args(["-m", "tests.support.usage_lock"]).spawn();',
+                   helper: ""})
         for code in ['Command::new("python").arg(script).spawn();',
                      'Command::new("node").current_dir(dir).arg("x.js").spawn();']:
             with self.assertRaises(ValueError):
@@ -215,6 +218,36 @@ subprocess.run(["python", script])
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, "dynamic"):
                 graph({"app.py": "import subprocess as sp\n" + code})
 
+    def test_process_modules_and_dynamic_launchers(self):
+        for code in ('os.posix_spawn("python", argv, env)', 'os.posix_spawnp(exe, argv, env)',
+                     'os.startfile("tests/a.py")', 'asyncio.subprocess.create_subprocess_exec(exe)',
+                     'import asyncio.subprocess as aio\naio.create_subprocess_shell(cmd)',
+                     'from asyncio import subprocess as aio\naio.create_subprocess_exec(exe)',
+                     'import os as o\nops = o; ops.system(cmd)', 'import pty\np = pty; p.spawn(cmd)',
+                     'a = asyncio; a.create_subprocess_shell(cmd)', 's = subprocess; s.run(cmd)',
+                     'subprocess.run([shutil.which("python3"), "-c", code])'):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "dynamic"):
+                graph({"app.py": code})
+        for loader in ("__import__", "importlib.import_module"):
+            for name in ("subprocess", "os", "pty", "asyncio", "asyncio.subprocess"):
+                with self.subTest(loader=loader, name=name), self.assertRaisesRegex(ValueError, "dynamic"):
+                    graph({"app.py": f'ops = {loader}("{name}")'})
+
+    def test_effective_python_executable(self):
+        for method in ("run", "Popen", "check_call", "check_output", "call"):
+            source = f'subprocess.{method}(["echo", "-c", "import tests.a"], executable="python")'
+            self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+        graph({"app.py": 'subprocess.run(["echo"], executable=None)'})
+        for override in ("pick()", "exe", "123"):
+            with self.assertRaisesRegex(ValueError, "dynamic subprocess executable"):
+                graph({"app.py": f'subprocess.run(["echo"], executable={override})'})
+
+    def test_chained_assignment_escapes_all_mutable_targets(self):
+        for target in ('box["argv"]', "box.argv", "(exe, script)"):
+            source = f'args = {target} = more = ["python", "tests/a.py"]\nsubprocess.run(more)'
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+                graph({"app.py": source, "tests/a.py": ""})
+
     def test_container_stores_escape_mutable_arguments(self):
         for target in ("box.argv", "box[0]", "box.argv: list", "alias = box[0]"):
             source = f'args = ["python", "tests/a.py"]\n{target} = args\nsubprocess.run(args)'
@@ -312,7 +345,7 @@ subprocess.run(["python", script])
             'def run(*args): subprocess.run(["python", *args])\nrun("tests/helper.py")',
             'def load(x): runpy.run_path(x)\nload("tests/helper.py")',
             'def load(x): importlib.util.spec_from_file_location("a", x)\nload("tests/helper.py")',
-            'subprocess.check_call([exe, "--flag", "tests/helper.py"])',
+            'subprocess.check_call(["runner", "--flag", "tests/helper.py"])',
             'from subprocess import run as start\nstart(["python", "tests/helper.py"])',
         ]:
             with self.subTest(code=code):
@@ -320,6 +353,7 @@ subprocess.run(["python", script])
 
     def test_dynamic_and_noncode(self):
         for code in ["sys.path.append(dynamic)", "runpy.run_module(expr)", "runpy.run_path(expr)",
+                     'subprocess.check_call([exe, "--flag", "tests/foo.py"])',
                      "subprocess.Popen([sys.executable, script])", 'subprocess.call(["py", "-m", x])',
                      'subprocess.run(["python","foo.py"],cwd=x)', 'runpy.run_path("x.txt")',
                      'subprocess.check_output(["python","x.txt"])', "import tests.missing"]:
