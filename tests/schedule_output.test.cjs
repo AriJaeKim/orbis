@@ -147,3 +147,11 @@ test("T3 schedules are read-only and distinguish unavailable from empty", () => 
   render({available:false, status:"unavailable", items:[]});
   assert.equal(tag.textContent,"unavailable");
 });
+
+test("the complete live schedules script parses", () => {
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]
+    .filter(([, source]) => source.includes("function renderSched("));
+  assert.equal(scripts.length, 1);
+  assert.match(scripts[0][1], /function onLive\(/);
+  new vm.Script(scripts[0][1], { filename: "web/index.html" });
+});

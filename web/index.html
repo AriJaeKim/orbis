@@ -51089,8 +51089,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   /* Live data: active-agent badge + scheduled tasks */
   function onLive(data) {
     if (!data || typeof data !== "object") return;
-    renderSched(data.scheduled_tasks);
-    else if (FWX_W4_DEMO) renderSched(DEMO_TASKS);
+    renderSched(data.scheduled_tasks ?? (FWX_W4_DEMO ? DEMO_TASKS : undefined));
     if (data.fw_schedules && typeof data.fw_schedules === "object") renderFws(data.fw_schedules);
   }
   function hookLive() {

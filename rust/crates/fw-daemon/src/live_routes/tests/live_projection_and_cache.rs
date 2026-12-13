@@ -164,6 +164,20 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
     assert!(fail_body["rag_contents"].is_null());
     assert!(fail_body["rag_server"].is_null());
 
+    let mut tasks = vec![json!({"id":"valid"}); 128];
+    tasks.push(Value::Null);
+    std::fs::write(&t3_sched_file, serde_json::to_vec(&tasks).unwrap()).unwrap();
+    let response = route_with_live_services(
+        &http_get(LIVE_PATH, &auth_hdr()),
+        &snap,
+        Some(&services),
+        Some(&token),
+        Utc::now(),
+    );
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["scheduled_tasks"]["available"], false);
+    assert_eq!(body["scheduled_tasks"]["reason"], "malformed");
+
     // Oversized (> 64 KiB team_gate / > 256 KiB scheduled_tasks) also fail closed.
     std::fs::write(
         daemon_dir.join("team_gate.json"),

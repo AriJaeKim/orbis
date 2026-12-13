@@ -294,6 +294,9 @@ pub fn read_scheduled_tasks(
         _ => return Err("malformed"),
     };
 
+    if items.iter().any(|item| !item.is_object()) {
+        return Err("malformed");
+    }
     let mut out = Vec::with_capacity(items.len().min(MAX_T3_SCHEDULE_ITEMS));
     for item in items.iter().take(MAX_T3_SCHEDULE_ITEMS) {
         let Some(obj) = item.as_object() else {
@@ -372,6 +375,16 @@ pub fn read_scheduled_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_task_after_projection_limit() {
+        let fix = crate::worktrees::tests::TempGitFixture::new("schedule-tail");
+        let path = fix.outside.join("tasks.json");
+        let mut tasks = vec![serde_json::json!({"id":"valid"}); 128];
+        tasks.push(Value::Null);
+        std::fs::write(&path, serde_json::to_vec(&tasks).unwrap()).unwrap();
+        assert_eq!(read_scheduled_tasks(Some(&path), None).unwrap_err(), "malformed");
+    }
+
     #[test]
     fn snapshot_availability() {
         let fix = crate::worktrees::tests::TempGitFixture::new("schedule-reader");
