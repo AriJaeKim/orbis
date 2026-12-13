@@ -207,7 +207,7 @@ mod schedule_routes {
     }
 
     #[test]
-    fn schedule_direct_releases_claim_before_transient_retry() {
+    fn schedule_direct_keeps_claim_after_provider_exit() {
         struct Transient(AtomicUsize);
         impl PromptExecutor for Transient {
             fn execute(
@@ -237,10 +237,11 @@ mod schedule_routes {
         );
         let service = access.service().unwrap();
         service.request_run(id, 1).unwrap();
-        assert_eq!(service.tick(1).retried, 1);
+        let report = service.tick(1);
+        assert_eq!((report.failed, report.retried), (1, 0));
         let marker = dir.join("schedule-outputs").join(id).join("1.started");
-        assert!(!marker.exists());
-        assert_eq!(service.tick(60001).succeeded, 1);
+        assert!(marker.exists());
+        assert_eq!(service.tick(60001).succeeded, 0);
         assert!(marker.exists());
     }
 
