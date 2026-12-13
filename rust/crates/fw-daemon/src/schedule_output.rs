@@ -114,6 +114,15 @@ impl ScheduleService {
                     report
                         .store_error
                         .get_or_insert_with(|| format_error_outcome(&err));
+                    if let Some(path) = self.store.path.as_deref() {
+                        for item in &outcomes {
+                            if let Ok(file) = output_path(path, &item.schedule_id, &item.occurrence_id) {
+                                let marker = file.with_extension("started");
+                                let _ = crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
+                                    .and_then(|()| crate::storage::atomic(&marker, b"", None));
+                            }
+                        }
+                    }
                     self.lock_retries()
                         .pending_commits
                         .extend(outcomes.into_iter().zip(outputs));
@@ -124,22 +133,43 @@ impl ScheduleService {
         if !pending_out.is_empty()
             && let Some(path) = self.store.path.as_deref()
         {
-            let mut still_failed = Vec::new();
-            for (schedule_id, occurrence_id, output) in pending_out {
-                let res = output_path(path, &schedule_id, &occurrence_id).and_then(|file| {
-                    crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-                    crate::storage::atomic(&file, output.as_bytes(), None)?;
-                    Ok(())
-                });
-                if let Err(err) = res {
+            match self.store.mutate_and_persist(|staged| {
+                let mut still_failed = Vec::new();
+                for (schedule_id, occurrence_id, output) in pending_out {
+                    let retained = staged.get(&schedule_id).is_some_and(|r| {
+                        r.run_history
+                            .iter()
+                            .any(|e| e.occurrence_id == occurrence_id)
+                    });
+                    if !retained {
+                        continue;
+                    }
+                    let res = output_path(path, &schedule_id, &occurrence_id).and_then(|file| {
+                        crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+                        crate::storage::atomic(&file, output.as_bytes(), None)?;
+                        Ok(())
+                    });
+                    if let Err(err) = res {
+                        still_failed.push((schedule_id, occurrence_id, output, err.to_string()));
+                    }
+                }
+                Ok((false, still_failed))
+            }) {
+                Ok(still_failed) => {
+                    for (schedule_id, occurrence_id, output, err) in still_failed {
+                        report
+                            .store_error
+                            .get_or_insert_with(|| format_error_outcome(&ScheduleError::Io(err)));
+                        self.lock_retries()
+                            .pending_outputs
+                            .push((schedule_id, occurrence_id, output));
+                    }
+                }
+                Err(err) => {
                     report
                         .store_error
-                        .get_or_insert_with(|| format_error_outcome(&ScheduleError::Io(err.to_string())));
-                    still_failed.push((schedule_id, occurrence_id, output));
+                        .get_or_insert_with(|| format_error_outcome(&err));
                 }
-            }
-            if !still_failed.is_empty() {
-                self.lock_retries().pending_outputs.extend(still_failed);
             }
         }
     }
@@ -371,6 +401,15 @@ impl ScheduleService {
                     report
                         .store_error
                         .get_or_insert_with(|| format_error_outcome(&err));
+                    if let Some(path) = self.store.path.as_deref() {
+                        for item in &outcomes {
+                            if let Ok(file) = output_path(path, &item.schedule_id, &item.occurrence_id) {
+                                let marker = file.with_extension("started");
+                                let _ = crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
+                                    .and_then(|()| crate::storage::atomic(&marker, b"", None));
+                            }
+                        }
+                    }
                     self.lock_retries()
                         .pending_commits
                         .extend(outcomes.into_iter().zip(outputs));
