@@ -1,6 +1,10 @@
 //! Advisory routing only. Callers must independently enforce permissions,
 //! grants, file visibility, confirmations and resource limits.
 mod local;
+#[cfg(feature = "onnx-decision")]
+mod onnx_gliclass;
+#[cfg(feature = "onnx-decision")]
+pub use onnx_gliclass::OnnxGliClassClassifier;
 mod receipts;
 #[cfg(test)]
 mod tests;
@@ -64,6 +68,7 @@ pub trait DecisionClassifier {
 }
 trait Backend {
     const KIND: DecisionBackendKind;
+    const MIN_CONFIDENCE: f64 = 0.0;
     fn predict(&self, q: &Question) -> Option<(String, f64)>;
 }
 impl<B: Backend> DecisionClassifier for B {
@@ -98,7 +103,7 @@ impl<B: Backend> DecisionClassifier for B {
                 .filter(|(label, p)| q.allowed_labels.contains(label) && (0.0..=1.0).contains(p));
                 let confidence = prediction.as_ref().map_or(0., |p| p.1);
                 let predicted_label = prediction.map(|p| p.0);
-                let escalated = confidence < policy.min_confidence
+                let escalated = confidence < policy.min_confidence.max(B::MIN_CONFIDENCE)
                     || predicted_label
                         .as_ref()
                         .is_none_or(|l| l == &q.escalate_label);

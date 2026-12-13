@@ -19,7 +19,12 @@ path = "src/bin/fw-golden.rs"
 name = "fw-golden-worker"
 path = "src/bin/fw-golden-worker.rs"
 
+[features]
+onnx-decision = ["dep:ort", "dep:tokenizers"]
+
 [dependencies]
+ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["load-dynamic", "api-24"] }
+tokenizers = { version = "=0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
 blake3 = "=1.8.9"
 memchr = "=2.8.3"
 webpki-roots = "=1.0.12"

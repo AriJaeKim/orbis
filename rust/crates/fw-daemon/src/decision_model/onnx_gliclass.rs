@@ -1,0 +1,157 @@
+//! Prompt-first GLiClass (ModernBERT v2). Single-label routing, one row per
+//! question. Use a blocking worker for loading and synchronous classification.
+use super::{Backend, DecisionBackendKind, MIN_CONFIDENCE_THRESHOLD, Question};
+use crate::storage;
+use ort::{session::Session, value::Tensor};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
+use tokenizers::Tokenizer;
+
+const INTRA_OP_NUM_THREADS: usize = 1;
+const INTER_OP_NUM_THREADS: usize = 1;
+const MAX_POSITIONS: usize = 8192; // ModernBERT maximum position embeddings
+const MAX_MODEL_BYTES: usize = 1024 * 1024 * 1024; // single-file base fp32 export
+const MAX_TOKENIZER_BYTES: usize = 32 * 1024 * 1024;
+const LABEL: &str = "<<LABEL>>";
+const SEP: &str = "<<SEP>>";
+
+/// Load only a trusted, self-contained model.onnx and tokenizer.json under
+/// an absolute directory. Pins are raw SHA-256 digests. ORT_DYLIB_PATH must
+/// name a trusted absolute ORT 1.24+ library. Failure leaves an abstaining backend.
+pub struct OnnxGliClassClassifier(Option<Model>);
+
+struct Model {
+    tokenizer: Tokenizer,
+    session: Mutex<Session>,
+}
+
+fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>> {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let bytes = storage::read(path, limit).ok()?;
+    if let Some(expected) = pin {
+        if Sha256::digest(&bytes)[..] != expected {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+impl OnnxGliClassClassifier {
+    pub fn load(
+        root: &Path,
+        model_sha256: Option<[u8; 32]>,
+        tokenizer_sha256: Option<[u8; 32]>,
+    ) -> Self {
+        Self(Model::load(root, model_sha256, tokenizer_sha256))
+    }
+}
+
+impl Model {
+    fn load(
+        root: &Path,
+        model_pin: Option<[u8; 32]>,
+        tokenizer_pin: Option<[u8; 32]>,
+    ) -> Option<Self> {
+        let json = artifact(
+            &root.join("tokenizer.json"),
+            MAX_TOKENIZER_BYTES,
+            tokenizer_pin,
+        )?;
+        let mut tokenizer = Tokenizer::from_bytes(json).ok()?;
+        tokenizer.with_truncation(None).ok()?.with_padding(None);
+        let bytes = artifact(&root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
+        let runtime = PathBuf::from(std::env::var_os("ORT_DYLIB_PATH")?);
+        if !runtime.is_absolute() {
+            return None;
+        }
+        ort::init_from(runtime).ok()?.commit();
+        let session = Session::builder()
+            .ok()?
+            .with_intra_threads(INTRA_OP_NUM_THREADS)
+            .ok()?
+            .with_inter_threads(INTER_OP_NUM_THREADS)
+            .ok()?
+            .commit_from_memory(&bytes)
+            .ok()?;
+        Some(Self {
+            tokenizer,
+            session: Mutex::new(session),
+        })
+    }
+}
+
+impl Backend for OnnxGliClassClassifier {
+    const KIND: DecisionBackendKind = DecisionBackendKind::OnnxEncoder;
+    const MIN_CONFIDENCE: f64 = MIN_CONFIDENCE_THRESHOLD;
+
+    fn predict(&self, q: &Question) -> Option<(String, f64)> {
+        let model = self.0.as_ref()?;
+        let mut text = String::new();
+        for label in &q.allowed_labels {
+            text.push_str(LABEL);
+            text.push_str(label);
+        }
+        text.push_str(SEP);
+        text.push_str(&q.prompt);
+        let encoded = model.tokenizer.encode(text, true).ok()?;
+        let ids = encoded.get_ids();
+        let count = q.allowed_labels.len();
+        // Reject injected markers and incompatible tokenizers instead of
+        // shifting the association between output columns and labels.
+        let label_id = model.tokenizer.token_to_id(LABEL)?;
+        let sep_id = model.tokenizer.token_to_id(SEP)?;
+        if ids.len() > MAX_POSITIONS
+            || ids.iter().filter(|&&id| id == label_id).count() != count
+            || ids.iter().filter(|&&id| id == sep_id).count() != 1
+        {
+            return None;
+        }
+        let tensor = |data: &[u32]| {
+            Tensor::from_array((
+                [1, data.len()],
+                data.iter().copied().map(i64::from).collect::<Vec<_>>(),
+            ))
+            .ok()
+        };
+        let mut session = model.session.lock().ok()?;
+        let outputs = session
+            .run(ort::inputs![
+                "input_ids" => tensor(ids)?,
+                "attention_mask" => tensor(encoded.get_attention_mask())?
+            ])
+            .ok()?;
+        let (shape, logits) = outputs.get("logits")?.try_extract_tensor::<f32>().ok()?;
+        if **shape != [1, count as i64] {
+            return None;
+        }
+        let (index, confidence) = best(logits)?;
+        Some((q.allowed_labels.get(index)?.clone(), confidence))
+    }
+}
+
+// Stable single-label softmax. A sole candidate requires independent
+// sigmoid evidence, since a one-element softmax always returns one.
+fn best(logits: &[f32]) -> Option<(usize, f64)> {
+    if !logits.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let (index, &max) = logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    let max = f64::from(max);
+    let denominator = if logits.len() == 1 {
+        1.0 + (-max).exp()
+    } else {
+        logits.iter().map(|&x| (f64::from(x) - max).exp()).sum()
+    };
+    Some((index, denominator.recip()))
+}
+
+#[cfg(test)]
+mod tests;
