@@ -151,8 +151,13 @@ class ReleaseProfileTests(unittest.TestCase):
     def test_build_default_matches_full_and_preserves_legacy_archive_name(self):
         self.run_cli(
             0, "build", "--out", str(self.out), "--key", str(self.seed),
-            "--version", "1.0.0", "--artifacts", str(self.package),
+            "--version", "1.0.0", "--artifacts", str(self.package), "--commit", "a" * 40,
         )
+        _, mismatch_err = self.run_cli(
+            1, "build", "--out", str(self.root / "mismatch"), "--key", str(self.seed),
+            "--version", "1.0.0", "--artifacts", str(self.package), "--commit", "b" * 40,
+        )
+        self.assertIn("commit", mismatch_err)
         manifest = json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["full"]["file"], "fleet-watch-1.0.0.zip")
         self.assertEqual(manifest["profile"]["id"], "full")
@@ -166,7 +171,7 @@ class ReleaseProfileTests(unittest.TestCase):
         out_dir = self.root / "releases-headless"
         self.run_cli(
             0, "build", "--profile", "headless", "--out", str(out_dir),
-            "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package),
+            "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package), "--commit", "a" * 40,
         )
         zip_path = out_dir / "fleet-watch-headless-1.0.0.zip"
         self.assertTrue(zip_path.is_file())
@@ -189,7 +194,7 @@ class ReleaseProfileTests(unittest.TestCase):
         self.run_cli(
             0, "build", "--profile", "headless", "--out", str(out_dir),
             "--key", str(self.seed), "--version", "2.0.0", "--from", "1.0.0",
-            "--artifacts", str(self.package),
+            "--artifacts", str(self.package), "--commit", "a" * 40,
         )
         manifest_v2 = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest_v2["patches"][0]["file"], "patch-headless-1.0.0-to-2.0.0.zip")
@@ -200,7 +205,7 @@ class ReleaseProfileTests(unittest.TestCase):
                 fail_out = self.root / f"fail-{profile}"
                 _, err = self.run_cli(
                     1, "build", "--profile", profile, "--out", str(fail_out),
-                    "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package),
+                    "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package), "--commit", "a" * 40,
                 )
                 self.assertIn("fw-hook-shim", err)
 
@@ -208,13 +213,13 @@ class ReleaseProfileTests(unittest.TestCase):
         # Build full v1.0.0 and v2.0.0 (with patch) into self.out.
         self.run_cli(
             0, "build", "--profile", "full", "--out", str(self.out),
-            "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package),
+            "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package), "--commit", "a" * 40,
         )
         (self.package / "fleet-watch").write_text("v2\n", encoding="utf-8")
         self.run_cli(
             0, "build", "--profile", "full", "--out", str(self.out),
             "--key", str(self.seed), "--version", "2.0.0", "--from", "1.0.0",
-            "--artifacts", str(self.package),
+            "--artifacts", str(self.package), "--commit", "a" * 40,
         )
         full_manifest_path = self.out / "manifest.json"
         full_manifest_bytes = full_manifest_path.read_bytes()
@@ -227,13 +232,13 @@ class ReleaseProfileTests(unittest.TestCase):
         (self.package / "fleet-watch").write_text("fixture for fleet-watch\n", encoding="utf-8")
         self.run_cli(
             0, "build", "--profile", "headless", "--out", str(self.out),
-            "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package),
+            "--key", str(self.seed), "--version", "1.0.0", "--artifacts", str(self.package), "--commit", "a" * 40,
         )
         (self.package / "fleet-watch").write_text("v2\n", encoding="utf-8")
         self.run_cli(
             0, "build", "--profile", "headless", "--out", str(self.out),
             "--key", str(self.seed), "--version", "2.0.0", "--from", "1.0.0",
-            "--artifacts", str(self.package),
+            "--artifacts", str(self.package), "--commit", "a" * 40,
         )
 
         # Full's manifest.json and patch entries must remain byte-for-byte untouched.
@@ -271,7 +276,7 @@ class ReleaseProfileTests(unittest.TestCase):
                 out_dir = self.root / f"win-{profile}"
                 self.run_cli(
                     0, "build", "--profile", profile, "--out", str(out_dir),
-                    "--key", str(self.seed), "--version", "0.1.0", "--artifacts", str(win_pkg),
+                    "--key", str(self.seed), "--version", "0.1.0", "--artifacts", str(win_pkg), "--commit", "a" * 40,
                 )
                 manifest = json.loads((out_dir / release.manifest_filename(profile)).read_text(encoding="utf-8"))
                 self.assertEqual(manifest["profile"]["id"], profile)
@@ -308,14 +313,14 @@ class ReleaseProfileTests(unittest.TestCase):
         for binary in uu.GOLDEN_BINS:
             (bad_pkg / binary).write_bytes(binary.encode() + uu.FRAME_START + bad_id + uu.FRAME_END)
         with self.assertRaises(uu.Refused):
-            uu.sign_golden(bad_pkg, "full", seed, pub)
+            uu.sign_golden(bad_pkg, "full", seed, pub, "a" * 40)
         image = files["fw-golden-worker"]
         for mutated in [b"", image + image, image[:-1], image.replace(b"a"*40, b"b"*40),
                         image.replace(b"true", b"false"), image.replace(b"{", b"{ "),
                         image.replace(b"{", b'{"other":0,')]:
             (self.package / "fw-golden-worker").write_bytes(mutated)
             with self.assertRaises(uu.Refused):
-                uu.sign_golden(self.package, "full", seed, pub)
+                uu.sign_golden(self.package, "full", seed, pub, "a" * 40)
         for key, changed in [("fw-daemon", files["fw-daemon"] + b"!"),
                              ("fw-golden", files["fw-golden-worker"]),
                              (uu.GOLDEN_FILE, raw + b" "), (uu.GOLDEN_FILE, b"{}")]:

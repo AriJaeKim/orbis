@@ -56,7 +56,7 @@ class ReleaseAtomicTests(unittest.TestCase):
         return log
 
     def build(self, version, *from_versions, expected=0):
-        args = ["build", "--out", str(self.out), "--key", str(self.seed), "--version", version, "--artifacts", str(self.package)]
+        args = ["build", "--out", str(self.out), "--key", str(self.seed), "--version", version, "--artifacts", str(self.package), "--commit", "a" * 40]
         for previous in from_versions:
             args.extend(("--from", previous))
         return self.assert_command(expected, *args)

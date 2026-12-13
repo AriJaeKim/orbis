@@ -332,14 +332,14 @@ def regular(path, directory=False):
     return path
 
 
-def sign_golden(root, profile, seed, pub, expected_commit=None):
+def sign_golden(root, profile, seed, pub, expected_commit):
     root = regular(Path(root), directory=True)
     identity = read_bytes(regular(root / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES)
     doc = golden_identity(identity)
     if doc['target'] not in NATIVE_TARGETS:
         raise Refused('unsupported golden target ' + doc['target'])
-    if expected_commit is not None and (not re.fullmatch('[0-9a-f]{40}', expected_commit)
-                                        or doc['commit_sha'] != expected_commit):
+    if (not isinstance(expected_commit, str) or not re.fullmatch('[0-9a-f]{40}', expected_commit)
+            or doc['commit_sha'] != expected_commit):
         raise Refused('golden build commit does not match expected commit')
     files = {n: read_bytes(regular(root / n), n, MAX_IMAGE_BYTES)
              for b in GOLDEN_BINS for n in (b, b + '.exe') if os.path.lexists(root / n)}

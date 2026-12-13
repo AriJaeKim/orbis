@@ -550,7 +550,7 @@ def build_signed(a, out, old, version, oldest, kept, froms, seed, root, profile=
     manifest_name = manifest_filename(profile)
     old_patches = old.get('patches') if isinstance(old.get('patches'), list) else []
     with tempfile.TemporaryDirectory(prefix='release-', dir=out) as stage:
-        sidecar = UU.sign_golden(root, profile, seed, UU.load_public_key(PUBKEY_FILE))
+        sidecar = UU.sign_golden(root, profile, seed, UU.load_public_key(PUBKEY_FILE), a.commit)
         full_zip = build_full_zip(stage, version, root, profile, sidecar)
         new_entries = zip_entries(full_zip)
         full = file_entry(full_zip)
@@ -886,8 +886,8 @@ def main(argv=None):
     p.add_argument('--out', help='releases folder (default %s)' % DEFAULT_OUT)
     p.add_argument('--min-supported', help='oldest installed version the channel still updates (default: unchanged)')
     p.add_argument('--artifacts', required=True, help='directory holding the native executables for the selected profile')
-    p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE,
-                   help='release profile to package (default: %s)' % DEFAULT_PROFILE)
+    p.add_argument('--commit', required=True, help='expected 40-char git commit SHA embedded in golden binaries')
+    p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE, help='release profile to package (default: %s)' % DEFAULT_PROFILE)
     p = sub.add_parser('verify', help='check a releases folder with the public key only')
     p.add_argument('--out', help='releases folder (default %s)' % DEFAULT_OUT)
     p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE,
