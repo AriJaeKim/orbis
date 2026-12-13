@@ -8209,7 +8209,6 @@ impl Drop for LoopbackServer {
 mod tests {
     use std::net::TcpStream;
     use super::*;
-    mod delegates;
 
     #[test]
     fn file_policy_http_persistence_and_workspace_enforcement() {

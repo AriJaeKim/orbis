@@ -74,6 +74,10 @@ fn http_exchange(port: u16, method: &str, path: &str, extra: &str, body: &[u8]) 
         .unwrap()
         .parse::<u16>()
         .unwrap();
+    if method == "HEAD" {
+        assert!(body_str.is_empty());
+        return (status, Value::Null);
+    }
     let json_body: Value = serde_json::from_str(body_str).unwrap();
     (status, json_body)
 }
@@ -415,8 +419,31 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
         pre_clear_count
     );
 
+    check_delegate_reads_with_newer_toggles(&state, port2, &bearer2);
     stop2.store(true, Ordering::Relaxed);
     daemon2.join().unwrap().unwrap();
+}
+
+fn check_delegate_reads_with_newer_toggles(state: &TempState, port: u16, bearer: &str) {
+    let list = || http_exchange(port, "GET", "/v1/delegates", bearer, b"");
+    let (status, baseline) = list();
+    assert_eq!(status, 200);
+    assert!(!baseline["delegates"].as_array().unwrap().is_empty());
+
+    // Simulate an additive setting written by a newer daemon sharing this directory.
+    let store = fw_daemon::toggles::ToggleStore::new(&state.0);
+    let mut settings = serde_json::to_value(store.load().unwrap()).unwrap();
+    settings["future_setting"] = json!(true);
+    let bytes = serde_json::to_vec(&settings).unwrap();
+    fs::write(store.path(), &bytes).unwrap();
+
+    assert_eq!(list(), (200, baseline));
+    let (status, _) = http_exchange(port, "HEAD", "/v1/delegates", bearer, b"");
+    assert_eq!(status, 200);
+    let (status, error) = http_exchange(port, "GET", "/v1/pacing", bearer, b"");
+    assert_eq!(status, 503);
+    assert_eq!(error["error"]["code"], "pacing_settings_unavailable");
+    assert_eq!(fs::read(store.path()).unwrap(), bytes);
 }
 
 #[test]
