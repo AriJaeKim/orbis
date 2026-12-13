@@ -56,6 +56,7 @@ pub const STREAM_RESET_EVENT: &str = "stream_reset";
 pub const RESNAPSHOT_REQUIRED_EVENT: &str = "resnapshot_required";
 pub const LAGGED_EVENT: &str = "lagged";
 
+const MAX_CORRELATION_ID_BYTES: usize = 128;
 const TRUNCATED_FIELD_MAX_BYTES: usize = 128;
 const TRUNCATED_SHORT_FIELD_MAX_BYTES: usize = 64;
 
@@ -480,6 +481,13 @@ pub struct SequencedEvent {
     pub event: LiveEvent,
 }
 
+#[derive(Serialize)]
+struct WirePayload<'a> {
+    #[serde(flatten)]
+    event: &'a LiveEvent,
+    transport: Value,
+}
+
 impl SequencedEvent {
     /// Wire `id:` value formatted as `<epoch>-<seq>`.
     pub fn wire_id(&self) -> String {
@@ -490,20 +498,31 @@ impl SequencedEvent {
     pub fn to_sse_frame(&self) -> String {
         let cursor = self.wire_id();
         let event = self.event.sanitized();
-        let correlation = match &event {
+        let mut data = serde_json::to_string(&self.payload(&event, &cursor)).unwrap();
+        if data.len() > MAX_EVENT_PAYLOAD_BYTES {
+            let bounded = truncate_oversized_event(event, MAX_EVENT_PAYLOAD_BYTES);
+            data = serde_json::to_string(&self.payload(&bounded, &cursor)).unwrap();
+        }
+        format_sse_frame(Some(&cursor), Some(self.event.event_name()), &data)
+    }
+
+    fn payload<'a>(&self, event: &'a LiveEvent, cursor: &str) -> WirePayload<'a> {
+        let correlation = match event {
             LiveEvent::ThreadMessageDelta { message_id, .. } => message_id,
             LiveEvent::DelegateStateChanged { task_id, .. } => task_id,
             LiveEvent::HarnessPromptStarted { request_id, .. }
             | LiveEvent::HarnessPromptFinished { request_id, .. } => request_id,
-            _ => &cursor,
+            _ => cursor,
         };
-        let mut data = serde_json::to_value(&event).expect("serializable event");
-        data["transport"] = serde_json::json!({
-            "domain": event.domain(), "revision": self.revision, "cursor": cursor,
-            "origin": "fw-daemon", "correlation_id": correlation,
-            "freshness": {"published_at_ms": self.published_at_ms}
-        });
-        format_sse_frame(Some(&cursor), Some(event.event_name()), &data.to_string())
+        WirePayload {
+            event,
+            transport: serde_json::json!({
+                "domain": event.domain(), "revision": self.revision, "cursor": cursor,
+                "origin": "fw-daemon",
+                "correlation_id": truncate_utf8(correlation, MAX_CORRELATION_ID_BYTES),
+                "freshness": {"published_at_ms": self.published_at_ms}
+            }),
+        }
     }
 }
 
@@ -747,7 +766,7 @@ impl Write for BoundedByteCounter {
     }
 }
 
-fn exceeds_payload_limit(event: &LiveEvent, limit: usize) -> bool {
+fn exceeds_payload_limit(event: &impl Serialize, limit: usize) -> bool {
     let mut counter = BoundedByteCounter { written: 0, limit };
     serde_json::to_writer(&mut counter, event).is_err()
 }
@@ -853,7 +872,7 @@ fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> LiveEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecvOutcome {
     /// Next sequenced event (replayed or live).
-    Event(SequencedEvent),
+    Event(Box<SequencedEvent>),
     /// Wait deadline elapsed without a new event.
     Timeout,
     /// Subscriber fell behind its bounded queue and was cleanly evicted.
@@ -1026,13 +1045,7 @@ impl EventBus {
     /// Publish a sanitized event, rejecting payloads whose serialized JSON exceeds
     /// [`MAX_EVENT_PAYLOAD_BYTES`] before entering the replay ring or subscriber queues.
     pub fn try_publish(&self, event: LiveEvent) -> Result<SequencedEvent, PublishError> {
-        let sanitized = event.into_sanitized();
-        if exceeds_payload_limit(&sanitized, MAX_EVENT_PAYLOAD_BYTES) {
-            return Err(PublishError::PayloadTooLarge {
-                max_bytes: MAX_EVENT_PAYLOAD_BYTES,
-            });
-        }
-        Ok(self.publish_bounded(sanitized))
+        self.publish_checked(event.into_sanitized(), false)
     }
 
     /// Publish a sanitized event to the replay ring buffer and all live subscribers.
@@ -1044,27 +1057,35 @@ impl EventBus {
     /// Subscribers whose bounded queue is already full are marked lagged, cleared to
     /// bound RAM, notified to disconnect cleanly, and removed from the bus.
     pub fn publish(&self, event: LiveEvent) -> SequencedEvent {
-        let sanitized = event.into_sanitized();
-        let bounded = if exceeds_payload_limit(&sanitized, MAX_EVENT_PAYLOAD_BYTES) {
-            truncate_oversized_event(sanitized, MAX_EVENT_PAYLOAD_BYTES)
-        } else {
-            sanitized
-        };
-        self.publish_bounded(bounded)
+        self.publish_checked(event.into_sanitized(), true)
+            .expect("oversized events are truncated")
     }
 
-    fn publish_bounded(&self, event: LiveEvent) -> SequencedEvent {
+    fn publish_checked(
+        &self,
+        event: LiveEvent,
+        truncate: bool,
+    ) -> Result<SequencedEvent, PublishError> {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.next_id = state.next_id.saturating_add(1);
-        let revision = state.revisions.entry(event.domain()).or_default();
-        *revision = revision.saturating_add(1);
-        let sequenced = SequencedEvent {
-            revision: *revision,
+        let domain = event.domain();
+        let mut sequenced = SequencedEvent {
+            revision: state.revisions.get(domain).copied().unwrap_or(0).saturating_add(1),
             published_at_ms: Utc::now().timestamp_millis(),
             epoch: self.inner.epoch.clone(),
-            id: state.next_id,
+            id: state.next_id.saturating_add(1),
             event,
         };
+        let payload = sequenced.payload(&sequenced.event, &sequenced.wire_id());
+        if exceeds_payload_limit(&payload, MAX_EVENT_PAYLOAD_BYTES) {
+            if !truncate {
+                return Err(PublishError::PayloadTooLarge {
+                    max_bytes: MAX_EVENT_PAYLOAD_BYTES,
+                });
+            }
+            sequenced.event = truncate_oversized_event(sequenced.event, MAX_EVENT_PAYLOAD_BYTES);
+        }
+        state.next_id = sequenced.id;
+        state.revisions.insert(domain, sequenced.revision);
         if self.inner.config.replay_capacity > 0 {
             if state.replay.len() >= self.inner.config.replay_capacity {
                 state.replay.pop_front();
@@ -1097,7 +1118,7 @@ impl EventBus {
         for sub_id in evict {
             state.subscribers.remove(&sub_id);
         }
-        sequenced
+        Ok(sequenced)
     }
 
     /// Register a new bounded subscriber, atomically capturing any missed replay events
@@ -1321,10 +1342,10 @@ impl EventSubscription {
             return Some(RecvOutcome::Lagged);
         }
         if let Some(ev) = self.replay_backlog.pop_front() {
-            return Some(RecvOutcome::Event(ev));
+            return Some(RecvOutcome::Event(Box::new(ev)));
         }
         if let Some(ev) = state.queue.pop_front() {
-            return Some(RecvOutcome::Event(ev));
+            return Some(RecvOutcome::Event(Box::new(ev)));
         }
         if state.closed {
             return Some(RecvOutcome::Closed);
@@ -1358,10 +1379,10 @@ impl EventSubscription {
                 return RecvOutcome::Lagged;
             }
             if let Some(ev) = self.replay_backlog.pop_front() {
-                return RecvOutcome::Event(ev);
+                return RecvOutcome::Event(Box::new(ev));
             }
             if let Some(ev) = state.queue.pop_front() {
-                return RecvOutcome::Event(ev);
+                return RecvOutcome::Event(Box::new(ev));
             }
             if state.closed {
                 return RecvOutcome::Closed;
@@ -2421,7 +2442,7 @@ mod tests {
         assert_eq!(seq.event, normal);
         assert_eq!(bus.latest_id(), 1);
         assert_eq!(bus.replay_len(), 1);
-        assert_eq!(sub.try_recv(), Some(RecvOutcome::Event(seq)));
+        assert_eq!(sub.try_recv(), Some(RecvOutcome::Event(Box::new(seq))));
     }
 
     #[test]
@@ -2468,7 +2489,7 @@ mod tests {
 
             match sub.try_recv() {
                 Some(RecvOutcome::Event(received)) => {
-                    assert_eq!(received, published);
+                    assert_eq!(*received, published);
                     let recv_bytes = serde_json::to_vec(&received.event).unwrap();
                     assert!(recv_bytes.len() <= MAX_EVENT_PAYLOAD_BYTES);
                 }
@@ -2486,35 +2507,51 @@ mod tests {
             total_replay_bytes += len;
         }
         assert!(total_replay_bytes <= bus.config().replay_capacity * MAX_EVENT_PAYLOAD_BYTES);
+    }
 
-        // Verify exact-limit event passes through unchanged while limit+1 is bounded.
-        let template = LiveEvent::ThreadMessageDelta {
+    #[test]
+    fn transport_counts_toward_payload_limit_and_bounds_correlation() {
+        let bus = EventBus::new();
+        let delta_event = |delta| LiveEvent::ThreadMessageDelta {
             thread_id: "t".into(),
-            message_id: "m".into(),
-            delta: String::new(),
+            message_id: "x".repeat(MAX_CORRELATION_ID_BYTES - 1) + "\u{1f30a}",
+            delta,
             done: false,
         };
-        let overhead = serde_json::to_vec(&template).unwrap().len();
-        let exact_delta = "k".repeat(MAX_EVENT_PAYLOAD_BYTES - overhead);
-        let exact_event = LiveEvent::ThreadMessageDelta {
-            thread_id: "t".into(),
-            message_id: "m".into(),
-            delta: exact_delta,
-            done: false,
-        };
+        let overhead = serde_json::to_vec(&delta_event(String::new())).unwrap().len();
+        let exact_event = delta_event("k".repeat(MAX_EVENT_PAYLOAD_BYTES - overhead));
         assert_eq!(
             serde_json::to_vec(&exact_event).unwrap().len(),
             MAX_EVENT_PAYLOAD_BYTES
         );
-        let exact_published = bus.publish(exact_event.clone());
-        assert_eq!(exact_published.event, exact_event);
+        assert!(matches!(
+            bus.try_publish(exact_event.clone()),
+            Err(PublishError::PayloadTooLarge { .. })
+        ));
+        let published = bus.publish(exact_event);
+        assert_eq!((published.id, published.revision), (1, 1));
+        let frame = published.to_sse_frame();
+        let data = frame.split_once("data: ").unwrap().1.trim_end();
+        assert!(data.len() <= MAX_EVENT_PAYLOAD_BYTES);
+        let json: Value = serde_json::from_str(data).unwrap();
+        assert!(json["delta"].as_str().unwrap().contains("truncated"));
+        assert_eq!(json["transport"]["cursor"], published.wire_id());
 
-        let one_over = LiveEvent::ThreadMessageDelta {
-            thread_id: "t".into(),
-            message_id: "m".into(),
-            delta: "k".repeat(MAX_EVENT_PAYLOAD_BYTES - overhead + 1),
-            done: false,
-        };
+        let normal = delta_event("ok".into());
+        let frame = bus.try_publish(normal).unwrap().to_sse_frame();
+        let data = frame.split_once("data: ").unwrap().1.trim_end();
+        let json: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(
+            json["transport"]["correlation_id"],
+            "x".repeat(MAX_CORRELATION_ID_BYTES - 1)
+        );
+
+        // Both publications use single-digit IDs and revisions.
+        let full = delta_event("k".repeat(MAX_EVENT_PAYLOAD_BYTES - data.len() + 2));
+        let frame = bus.try_publish(full).unwrap().to_sse_frame();
+        assert_eq!(frame.split_once("data: ").unwrap().1.trim_end().len(), MAX_EVENT_PAYLOAD_BYTES);
+
+        let one_over = delta_event("k".repeat(MAX_EVENT_PAYLOAD_BYTES - overhead + 1));
         assert_eq!(
             serde_json::to_vec(&one_over).unwrap().len(),
             MAX_EVENT_PAYLOAD_BYTES + 1
