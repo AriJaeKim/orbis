@@ -4,15 +4,18 @@ import shlex
 from collections import defaultdict
 from posixpath import dirname
 
-from .commands import INTERPRETER, command, program_name
+from .commands import ENV_PRELOAD, INTERPRETER, command, program_name
 from .globs import path
 from .py_scope import FUNCTIONS, PROCESS, SCOPES, body_of, mutations, parameters, rebindings, stored_names
 
-SHELL = {"subprocess.getoutput", "subprocess.getstatusoutput", "os.system", "os.popen"}
-LAUNCHERS = {"os", "subprocess", "pty", "asyncio", "asyncio.subprocess"}
-SENSITIVE_MODULES = LAUNCHERS | {"runpy", "importlib", "importlib.util", "builtins"}
-UNSUPPORTED = ("os.exec", "os.spawn", "os.posix_spawn", "os.startfile",
-               "asyncio.create_subprocess_", "asyncio.subprocess.create_subprocess_")
+OS_MODULES = {"os", "posix", "nt"}
+SHELL = {"subprocess.getoutput", "subprocess.getstatusoutput", "os.popen"} | {m + ".system" for m in OS_MODULES}
+LAUNCHERS = OS_MODULES | {"subprocess", "pty", "asyncio", "asyncio.subprocess"}
+SENSITIVE_MODULES = LAUNCHERS | {"runpy", "importlib", "importlib.util", "importlib.machinery", "builtins"}
+UNSUPPORTED = (
+    *(m + suffix for m in OS_MODULES for suffix in (".exec", ".spawn", ".posix_spawn", ".startfile")),
+    "asyncio.create_subprocess_", "asyncio.subprocess.create_subprocess_",
+)
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
 
 
@@ -148,8 +151,12 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             for target in resolve(node):
-                if target in SENSITIVE_MODULES and node not in receivers:
+                if target.endswith(".__dict__") and target.removesuffix(".__dict__") in SENSITIVE_MODULES:
+                    g.dynamic(f"{target} reference")
+                elif target in SENSITIVE_MODULES and node not in receivers:
                     references.append((node, target))
+                elif target in {"SourceFileLoader", "importlib.machinery.SourceFileLoader"}:
+                    g.dynamic(target)
                 elif target.rpartition(".")[-1] in LOAD and node not in called:
                     g.dynamic(f"{target} reference")
                 elif target.startswith(UNSUPPORTED) or target == "pty.spawn":
@@ -244,6 +251,10 @@ def scan(g, name, source, cwd="."):
             return bind(env.copy(), owner, call)
         return bind({"__file__": name}, before=call)
 
+    def preload(key, scope):
+        key = value(key, scope)
+        return isinstance(key, str) and key.upper() in ENV_PRELOAD
+
     for call in calls:
         for target in resolve(call.func):
             if not target.startswith("sys.path."):
@@ -255,6 +266,9 @@ def scan(g, name, source, cwd="."):
                 g.dynamic("sys.path")
     roots = {".", dirname(name), cwd or "."} | inherited
     for node in ast.walk(tree):
+        if (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+                and "os.environ" in resolve(node.value) and preload(node.slice, local_scope(node))):
+            g.dynamic("environment preload")
         if isinstance(node, ast.Import):
             for item in node.names:
                 module(g, item.name, roots, inherited=inherited)
@@ -289,8 +303,13 @@ def scan(g, name, source, cwd="."):
             return
         args = [value(a, scope) for a in call.args]
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
-        if target.startswith("subprocess.") and None in kwargs:
-            g.dynamic("subprocess keywords")
+        if target.startswith("subprocess."):
+            if None in kwargs:
+                g.dynamic("subprocess keywords")
+            for kw in call.keywords:
+                if (kw.arg == "env" and isinstance(kw.value, ast.Dict)
+                        and any(preload(key, scope) for key in kw.value.keys)):
+                    g.dynamic("environment preload")
         if target in SHELL:
             shell_command(args[0] if args else kwargs.get("cmd"), cwd)
         elif target in PROCESS:

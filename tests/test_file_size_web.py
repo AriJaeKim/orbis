@@ -584,7 +584,6 @@ class Commands(unittest.TestCase):
         for program, arg, target in (
             ("node", "--eval=require('./tests/a')", "tests/a.js"),
             ("node", "--print=require('./tests/a')", "tests/a.js"),
-            ("node", "-prequire('./tests/a')", "tests/a.js"),
             ("python3", "-cimport tests.a", "tests/a.py"),
             ("python", "-mtests.a", "tests/a/__main__.py"),
         ):
@@ -592,7 +591,7 @@ class Commands(unittest.TestCase):
                            {"app.py": f"subprocess.run({[program, arg]!r})"}):
                 with self.subTest(source=source):
                     self.assertIn(target, graph({**source, target: ""}).seen)
-        for flag in ("-p ", "-p", "--print ", "--print=", "--eval="):
+        for flag in ("-p ", "-pe ", "--print ", "--print=", "--eval="):
             with self.subTest(flag=flag):
                 script = f"""node {flag}'require("./tests/a")'"""
                 self.assertIn("tests/a.js", graph({"build.sh": script, "tests/a.js": ""}).seen)

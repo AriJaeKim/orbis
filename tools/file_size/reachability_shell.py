@@ -4,7 +4,7 @@ import re
 import shlex
 from posixpath import dirname
 
-from .commands import COMMAND_PREFIXES, INLINE_FLAGS, command, unwrap
+from .commands import COMMAND_PREFIXES, ENV_PRELOAD, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
 from .constants import require
 from .globs import path
 from .yaml_subset import loads
@@ -19,7 +19,8 @@ HEREDOC = re.compile(
     r"[ \t]*\n(?P<body>.*?)^[ \t]*(?P=tag)[ \t]*$", re.M | re.S,
 )
 INLINE = re.compile(
-    r"""(?<!\S)(?P<flag>-(?:c|e|p|-eval|-print|Command))(?:=|\s*)(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
+    rf"(?<!\S)(?P<flag>{PYTHON_ENTRY.pattern}|-(?:e|p|pe)(?=\s)|--eval|--print|-Command)"
+    r"""(?:=|\s*)(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
 
@@ -247,6 +248,10 @@ def scan(g, name, text, cwd, *, inline_command=False):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
+        windows_env = re.match(r'(?i)(?:set\s+"?|\$env:)(\w+)\s*=', piece)
+        if windows_env and windows_env[1].upper() in ENV_PRELOAD:
+            g.dynamic("environment preload")
+            continue
         assignment = re.fullmatch(r'(?i:set)\s+"?(\w+)=([^"]*)"?', piece)
         if assignment:
             variables[assignment[1].lower()] = assignment[2]
@@ -268,6 +273,8 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not args:
             continue
         prog = args[0].lower()
+        if prog == "export" and any(arg.partition("=")[0] in ENV_PRELOAD for arg in args[1:] if "=" in arg):
+            g.dynamic("environment preload")
         if inline_command and ("$" in prog or "%" in prog):
             g.dynamic("shell inline code")
         if prog == "echo":

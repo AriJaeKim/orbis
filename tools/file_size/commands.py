@@ -10,7 +10,9 @@ NODE_PRELOAD = {"-r", "--require", "--import", "--loader", "--experimental-loade
 ENV_PRELOAD = {"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP"}
 POWERSHELL = {"pwsh", "powershell"}
 ENCODED = {"-e", "-encodedcommand", "-ec"}
-NODE_INLINE = {"-e", "--eval", "-p", "--print"}
+NODE_INLINE = {"-e", "--eval", "-p", "-pe", "--print"}
+# Only switches without operands may precede -c or -m in the same word.
+PYTHON_ENTRY = re.compile(r"-[bBdEhiIOPqRsStuVvx]*[cm]")
 INLINE_FLAGS = {"-c", "-Command", "-", *NODE_INLINE, *ENCODED}
 WRAPPER_FLAGS = {
     "time": {"-p"}, "exec": set(), "command": {"-p", "-v", "-V"}, "builtin": set(),
@@ -18,6 +20,7 @@ WRAPPER_FLAGS = {
     "timeout": {"--foreground", "--preserve-status", "--verbose"}, "xargs": {"-0", "-r"},
 }
 WRAPPER_VALUES = {
+    "exec": {"-a"},
     "time": {"-f", "-o", "--format", "--output"}, "env": {"-u", "--unset"}, "sudo": {"-u"},
     "timeout": {"-k", "-s", "--kill-after", "--signal"},
     "xargs": {"-n", "-P", "-I", "-L", "-s", "-d", "--max-args", "--max-procs"},
@@ -144,20 +147,17 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
             g.dynamic("powershell encoded command")
             return
         operand = argv[index + 1] if index + 1 < len(argv) else None
-        if program.startswith("py") and arg.startswith("-m"):
-            module = arg.removeprefix("-m") or operand
-            if isinstance(module, str) and module:
-                py.module(g, module, roots, run=True)
-            elif strict:
-                g.dynamic("module")
-            return
+        if program.startswith("py") and (entry := PYTHON_ENTRY.match(arg)):
+            operand = arg[entry.end():] or operand
+            arg = "-" + entry.group()[-1]
+            if arg == "-m":
+                if isinstance(operand, str) and operand:
+                    py.module(g, operand, roots, run=True)
+                elif strict:
+                    g.dynamic("module")
+                return
         if program == "node" and arg.startswith(("--eval=", "--print=")):
             arg, _, operand = arg.partition("=")
-        elif program == "node" or program.startswith("py"):
-            for flag in ("-p", "-e") if program == "node" else ("-c",):
-                if arg.startswith(flag) and arg != flag:
-                    arg, operand = flag, arg.removeprefix(flag)
-                    break
         inline = arg in NODE_INLINE if program == "node" else arg == "-c"
         if arg == "-" or inline or (program in POWERSHELL and arg.lower() in {"-c", "-command"}):
             body = stdin if arg == "-" else operand

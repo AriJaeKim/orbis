@@ -1,7 +1,7 @@
 """Static Node child_process call sites, including ESM and destructured aliases."""
 from posixpath import dirname
 
-from .commands import NODE_PRELOAD, WRAPPER_FLAGS, command, node_preload, program_name
+from .commands import ENV_PRELOAD, NODE_PRELOAD, WRAPPER_FLAGS, command, node_preload, program_name
 from .globs import path
 from .js_tokens import FunctionDeclaration, LineStart, PAIRS, collection, group, literal, properties
 
@@ -220,13 +220,13 @@ def process_options(g, name, opts, cwd, *, inherits_env, fork):
     if "env" in opts:
         env = opts["env"]
         if env[:1] != ["{"] or group(env, 0)[1] != len(env) - 1:
-            g.dynamic("child_process NODE_OPTIONS")
+            g.dynamic("child_process environment preload")
         else:
             for field in collection(env):
                 if inherits_env and "execArgv" not in opts and field == ["...", "process", ".", "env"]:
                     continue
-                if field[1:2] != [":"] or (literal(field[:1]) or field[0]).upper() == "NODE_OPTIONS":
-                    g.dynamic("child_process NODE_OPTIONS")
+                if field[1:2] != [":"] or (literal(field[:1]) or field[0]).upper() in ENV_PRELOAD:
+                    g.dynamic("child_process environment preload")
     if "execArgv" not in opts:
         return []
     expr = opts["execArgv"]

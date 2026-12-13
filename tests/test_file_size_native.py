@@ -1,5 +1,60 @@
+import json
 import unittest
 from file_size_support import graph
+
+
+class InterpreterCommands(unittest.TestCase):
+    def test_inline_arguments_across_launchers(self):
+        for program, flags, target in (
+            ("node", ["-pe", "require('./tests/a')"], "tests/a.js"),
+            ("python", ["-Bcimport tests.a"], "tests/a.py"),
+            ("python", ["-IBc", "import tests.a"], "tests/a.py"),
+            ("python3", ["-uBc", "import tests.a"], "tests/a.py"),
+            ("python", ["-Bmtests.a"], "tests/a/__main__.py"),
+            ("python", ["-IBm", "tests.a"], "tests/a/__main__.py"),
+        ):
+            options = json.dumps({"execPath": program, "execArgv": flags})
+            for source in ({"app.py": f"subprocess.run({[program, *flags]!r})"},
+                           {"app.js": f'require("child_process").fork("main.js", {options})', "main.js": ""}):
+                with self.subTest(source=source):
+                    self.assertIn(target, graph({**source, target: ""}).seen)
+
+    def test_python_short_flags_in_shell(self):
+        for args, target in (("-Bc'import tests.a'", "tests/a.py"), ("-IBc 'import tests.a'", "tests/a.py"),
+                             ("-uBc 'import tests.a'", "tests/a.py"), ("-Bmtests.a", "tests/a/__main__.py"),
+                             ("-IBm tests.a", "tests/a/__main__.py")):
+            with self.subTest(args=args):
+                script = f"exec -a name python {args}"
+                self.assertIn(target, graph({"build.sh": script, target: ""}).seen)
+        graph({"build.sh": "python -Xdev -Wignore::DeprecationWarning -c pass"})
+
+    def test_node_short_flags_do_not_consume_attached_code(self):
+        for flag in ("-p", "-e"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "interpreter stdin"):
+                graph({"build.sh": f"""node {flag}'require("./tests/a")'""", "tests/a.js": ""})
+
+    def test_environment_preloads_across_launchers(self):
+        for key in ("NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP"):
+            for name, source in (
+                ("build.sh", f"export MODE=ok {key}=value"),
+                ("build.cmd", f"set {key}=value"),
+                ("build.cmd", f'@SET "{key.lower()}=value"'),
+                ("build.ps1", f"$env:{key} = 'value'"),
+                ("build.ps1", f"$Env:{key.lower()}='value'"),
+                ("app.js", f'require("child_process").spawn("python", ["-c", "pass"], {{env:{{{key}:flag}}}})'),
+                ("app.py", f'import subprocess as sp\nsp.run(["echo"], env={{**os.environ, "{key}": value}})'),
+                ("app.py", f'import os\nos.environ["{key}"] = value'),
+                ("app.py", f'from os import environ as env\nenv["{key}"] = value'),
+            ):
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, "environment preload"):
+                    graph({name: source})
+
+    def test_ordinary_environment_access_is_safe(self):
+        graph({"build.sh": 'export MODE=NODE_OPTIONS\necho "export PYTHONPATH=value"',
+               "build.cmd": 'set "MODE=PYTHONSTARTUP"',
+               "build.ps1": "$env:MODE = $env:NODE_OPTIONS",
+               "app.py": 'import os\nos.environ["MODE"] = os.environ["PYTHONPATH"]\n'
+                         'subprocess.run(["echo"], env={"MODE": "NODE_OPTIONS"})'})
 
 
 class Rust(unittest.TestCase):
@@ -262,10 +317,29 @@ subprocess.run(["python", script])
 
     def test_launcher_and_loader_wildcards_require_mapping(self):
         for module in ("subprocess", "os", "asyncio", "asyncio.subprocess", "pty", "runpy", "importlib",
-                       "importlib.util", "builtins"):
+                       "importlib.util", "importlib.machinery", "posix", "nt", "builtins"):
             with self.subTest(module=module), self.assertRaisesRegex(ValueError, "wildcard import"):
                 graph({"app.py": f"from {module} import *"})
         graph({"app.py": "from math import *"})
+
+    def test_platform_launchers_and_source_loaders(self):
+        for module in ("posix", "nt"):
+            source = f'import {module} as platform\nplatform.system("python tests/a.py")'
+            with self.subTest(module=module):
+                self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+        for loader in ("SourceFileLoader", "from importlib.machinery import SourceFileLoader as load\nload",
+                       "import importlib.machinery\nimportlib.machinery.SourceFileLoader"):
+            with self.subTest(loader=loader), self.assertRaisesRegex(ValueError, "SourceFileLoader"):
+                graph({"app.py": loader + '("a", "tests/a.py").exec_module(mod)', "tests/a.py": ""})
+
+    def test_sensitive_module_dictionaries_require_mapping(self):
+        for module, method in (("runpy", "run_path"), ("os", "system"), ("importlib.machinery", "SourceFileLoader"),
+                               ("posix", "system"), ("nt", "system"), ("subprocess", "run")):
+            with self.subTest(module=module), self.assertRaisesRegex(ValueError, "dynamic"):
+                graph({"app.py": f'import {module} as mod\nmod.__dict__["{method}"](arg)'})
+        with self.assertRaisesRegex(ValueError, "dynamic"):
+            graph({"app.py": 'from os import __dict__ as attrs\nattrs["system"](cmd)'})
+        graph({"app.py": "import math\nprint(math.__dict__)"})
 
     def test_loader_aliases_require_direct_calls(self):
         for module, method in (("runpy", "run_path"), ("runpy", "run_module"),
