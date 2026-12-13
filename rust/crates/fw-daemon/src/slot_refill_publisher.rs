@@ -35,7 +35,7 @@ const MAX_INPUT_AGE_S: f64 = 60.0;
 /// Tolerated sample timestamp lead over `now` (clock skew); anything later is rejected.
 const MAX_FUTURE_SKEW_S: f64 = 2.0;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
-const MAX_CANDIDATES: usize = 64;
+pub(crate) const MAX_CANDIDATES: usize = 64;
 const MAX_MAP_ENTRIES: usize = 32;
 const MAX_KEYS: usize = 256;
 const MAX_LABEL_BYTES: usize = 64;
@@ -48,12 +48,16 @@ pub(crate) fn enabled_in_config(config: &Value) -> bool {
 }
 
 pub(crate) fn load_enabled(skill_dir: &Path) -> bool {
+    enabled_in_config(&load_config(skill_dir))
+}
+
+pub(crate) fn load_config(skill_dir: &Path) -> Value {
     let limits = fw_core::json::Limits::default();
     verify_dir_no_reparse(skill_dir)
         .and_then(|()| read(&skill_dir.join("config.json"), limits.max_bytes))
         .ok()
         .and_then(|b| fw_core::json::parse_strict(&b, limits).ok())
-        .is_some_and(|config| enabled_in_config(&config))
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize)]

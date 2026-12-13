@@ -551,11 +551,15 @@ where
                 }
                 server.refresh_token_economics();
             }
-            // Advisory data only: a publish failure must not stop the daemon.
-            // Run every tick regardless of the startup flag: `tick` re-reads the
-            // config, so enabling publishes and disabling clears, both live.
             if !options.shared_state {
-                let _ = slot_refill_publisher::tick(dir);
+                if let (Some(server), Some(svc)) = (&http, &sessions) {
+                    server.tick_slot_refill(dir, svc, worktrees.as_ref().map(|w| w.worktree_root()), &Snapshot {
+                        status: &status,
+                        providers: &options.providers,
+                    });
+                } else {
+                    let _ = slot_refill_publisher::tick(dir);
+                }
             }
             next = Instant::now() + interval;
         }

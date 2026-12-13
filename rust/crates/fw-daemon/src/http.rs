@@ -6819,6 +6819,9 @@ fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ActiveSl
     }
 }
 
+#[path = "slot_refill_producer.rs"]
+pub(crate) mod slot_refill_producer;
+
 impl LoopbackServer {
     /// Bind `127.0.0.1:port`; port 0 selects an ephemeral port. `token: None` serves
     /// read routes unauthenticated and is meant for tests and embedding callers that
@@ -10822,6 +10825,8 @@ mod tests {
             }
         }
     }
+
+    include!("slot_refill_integration.rs");
 
     #[test]
     fn auto_delegate_uses_persisted_task_model_and_effort_without_upgrading() {

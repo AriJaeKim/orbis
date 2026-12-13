@@ -352,6 +352,8 @@ pub(crate) fn respond_live(
         "merged_prs".into(),
         serde_json::to_value(&pr_snapshots.merged_prs).unwrap_or(Value::Null),
     );
+    payload.insert("slot_refill".into(),
+        crate::http::slot_refill_producer::projection(effective_daemon_dir));
     payload.insert(
         "backlog".into(),
         serde_json::to_value(backlog).unwrap_or(Value::Null),

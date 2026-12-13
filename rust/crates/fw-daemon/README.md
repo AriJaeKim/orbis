@@ -245,3 +245,25 @@ failures hide automated events for the affected recipient for 15 minutes.
 Consult `delivery_holds` before advancing that recipient's cursor so
 still-retained events can be retried. After recovery, send the same scope with
 `"outcome":"cleared"` to release it early. Holds are in memory.
+
+## Live refill lanes
+
+On the primary daemon with HTTP sessions enabled, set `slot_refill.enabled` to
+`true` in the skill's config.json to observe the local queue. The daemon reads
+this section on each poll. The separate `slot_refill.auto_dispatch` boolean
+defaults to false. To allow starts, enable both flags and configure a managed
+worktree root with Orbis as the default repository, a usable auto route, and a
+non-Off auto-delegate policy. Set `slot_refill.parent_thread_id` to an authorized
+parent thread or use the default `main-console`.
+
+Only To-Do entries qualify. The queue lacks complete file ownership metadata,
+so all local work shares one repository conflict key. Even in Full Fleet mode
+these starts stay local. The daemon requires live runner occupancy, RAM,
+worktree disk space and a fresh GitHub reading for AriJaeKim/orbis. It uses a
+one-minute cooldown after success and five minutes after rejection. A retained
+delegate with the same normalized queue title prevents a repeat start.
+
+Inspect `GET /v1/live` under `slot_refill` for the last decision and reason.
+The daemon writes the hook observation to `daemon/slot_refill.json` and the
+latest receipt to `daemon/slot_refill_status.json`. Turning observation off
+clears the hook file and stops new starts. Existing workers continue.
