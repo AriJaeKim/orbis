@@ -4877,17 +4877,16 @@ impl HarnessPromptExecutor {
         Some((self.clone().with_loopback_endpoints(vec![endpoint.clone()]), endpoint.model.clone()))
     }
 
-    pub(crate) fn execute_via_loopback(
-        &self,
-        request: &ResolvedPromptRequest,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_via_loopback_with_policy(request, None)
+    pub(crate) fn reserve_pinned_local(&self, limit: usize) -> Option<LocalConcurrencyPermit> {
+        let [endpoint] = self.loopback_endpoints.as_slice() else { return None };
+        self.local_concurrency.reserve_local_delegate(&endpoint.base_url, limit)
     }
 
-    fn execute_via_loopback_with_policy(
+    pub(crate) fn execute_via_loopback_with_policy(
         &self,
         request: &ResolvedPromptRequest,
         auto_policy: Option<&AutoRoutePolicy>,
+        mut reserved: Option<LocalConcurrencyPermit>,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let Some(runner) = self.loopback_runner.as_ref() else {
             return Err(PromptError::Unavailable(format!(
@@ -4954,9 +4953,8 @@ impl HarnessPromptExecutor {
             }
             let _slot_permit: Option<LocalConcurrencyPermit> =
                 if is_local_provider(&endpoint.provider) {
-                    match self
-                        .local_concurrency
-                        .try_acquire_with_limit(&endpoint.base_url, local_limit)
+                    match reserved.take().or_else(|| self.local_concurrency
+                        .try_acquire_with_limit(&endpoint.base_url, local_limit))
                     {
                         Some(permit) => Some(permit),
                         None => {
@@ -5349,10 +5347,7 @@ impl HarnessPromptExecutor {
                 ),
             );
         }
-        let result = match auto_policy {
-            Some(policy) => self.execute_via_loopback_with_policy(request, Some(policy)),
-            None => self.execute_via_loopback(request),
-        };
+        let result = self.execute_via_loopback_with_policy(request, auto_policy, None);
         if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
             match &result {
                 Ok(out) => store.push_event(

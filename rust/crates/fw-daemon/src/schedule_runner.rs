@@ -74,6 +74,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             } else {
                 None
             };
+        let requested_auto = explicit_provider.is_none();
         let provider = explicit_provider
             .or_else(|| {
                 toggle_defaults
@@ -160,6 +161,8 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             return route.dispatch(
                 run,
                 &req,
+                requested_auto,
+                is_orchestrator,
                 &Snapshot {
                     status: &status,
                     providers: &providers,
