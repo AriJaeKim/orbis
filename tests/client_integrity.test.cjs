@@ -57,6 +57,8 @@ test("RAM footer and KPI preserve only measured percentages", () => {
     snippet('$("kpiRamSub").textContent = (hw.ram', "\n    }"));
   const nodes = {};
   const ram = {used_gb: 4, total_gb: 8};
+  render({ram: {commit_pct: 0}}, id => nodes[id] ??= {style: {}});
+  assert.equal(nodes.kpiRamSub.textContent, "— · Commit 0%");
   for (const value of [undefined, null, NaN, Infinity, "0", 0]) {
     ram.used_pct = ram.commit_pct = value;
     render({ram}, id => nodes[id] ??= {style: {}});
@@ -78,4 +80,19 @@ test("pipeline and floating pill distinguish delegate failure from idle", () => 
   assert.deepEqual(render(failed, 0), ["?", "Agents unavailable"]);
   assert.deepEqual(render({}, 0), ["0 active", "Agents idle"]);
   assert.deepEqual(render(failed, 1), ["1 active", "Agents 1 running"]);
+});
+
+test("live machine percentages preserve measured zero and mark missing readings", () => {
+  const build = new Function(snippet("function buildLiveMachines(data)", "function renderTeamGatePoolsMarkup") +
+    "return buildLiveMachines;")();
+  for (const value of [undefined, null, NaN, Infinity, "0", 0]) {
+    const ram = {used_gb: 4, total_gb: 8, used_pct: value, commit_pct: value};
+    const [card] = build({fleet: {nodes: [{is_self: true}]},
+      hardware: {ram, cpu_pct: value, disk_c: {...ram, free_gb: 4}}});
+    const pct = value === 0 ? "0%" : "—";
+    assert.equal(card.sys.ram, `4 / 8 GB (${pct}) · Commit ${pct}`);
+    assert.equal(card.sys.disk, `4 GB free · 4 / 8 GB (${pct})`);
+    assert.equal(card.sys.cpu, pct);
+    assert.equal(card.load, `RAM ${pct} · CPU ${pct}`);
+  }
 });

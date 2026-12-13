@@ -28465,7 +28465,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         : "Unknown";
     }
     if ($("kpiRamSub")) {
-      $("kpiRamSub").textContent = (hw.ram && Number.isFinite(hw.ram.used_pct) ? (hw.ram.used_pct + "% · Commit " + (Number.isFinite(hw.ram.commit_pct) ? hw.ram.commit_pct + "%" : "—")) : "—") +
+      $("kpiRamSub").textContent = (hw.ram && Number.isFinite(hw.ram.used_pct) ? hw.ram.used_pct + "%" : "—") +
+        (hw.ram && (Number.isFinite(hw.ram.used_pct) || Number.isFinite(hw.ram.commit_pct))
+          ? " · Commit " + (Number.isFinite(hw.ram.commit_pct) ? hw.ram.commit_pct + "%" : "—") : "") +
         (hw.cpu_pct != null ? (" · CPU " + hw.cpu_pct + "%") : "");
     }
     if ($("kpiRamLed")) {
@@ -42064,6 +42066,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function buildLiveMachines(data) {
+    const pct = value => Number.isFinite(value) ? value + "%" : "—";
     const nodes = (data && data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : [];
     const hw = (data && data.hardware) || {};
     const gq = (data && data.gate_queue) || {};
@@ -42074,11 +42077,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const status = n.online ? "ONLINE" : "OFFLINE";
       if (isSelf) {
         const ramStr = hw.ram && hw.ram.total_gb != null
-          ? (hw.ram.used_gb + " / " + hw.ram.total_gb + " GB (" + hw.ram.used_pct + "%) · Commit " + hw.ram.commit_pct + "%")
+          ? (hw.ram.used_gb + " / " + hw.ram.total_gb + " GB (" + pct(hw.ram.used_pct) + ") · Commit " + pct(hw.ram.commit_pct))
           : "Unknown";
-        const cpuStr = (hw.cpu_cores ? hw.cpu_cores + " Cores · " : "") + (hw.cpu_pct != null ? hw.cpu_pct + "%" : "Unknown");
+        const cpuStr = (hw.cpu_cores ? hw.cpu_cores + " Cores · " : "") + pct(hw.cpu_pct);
         const diskStr = hw.disk_c && hw.disk_c.total_gb != null
-          ? (hw.disk_c.free_gb + " GB free · " + hw.disk_c.used_gb + " / " + hw.disk_c.total_gb + " GB (" + hw.disk_c.used_pct + "%)")
+          ? (hw.disk_c.free_gb + " GB free · " + hw.disk_c.used_gb + " / " + hw.disk_c.total_gb + " GB (" + pct(hw.disk_c.used_pct) + ")")
           : "Unknown";
         const svcStr = [
           "T3 Code " + (svcs.t3_code && svcs.t3_code.up ? ("UP " + svcs.t3_code.latency_ms + "ms") : "OFF"),
@@ -42093,7 +42096,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           simpleName: (n.host || "This PC") + " (This Host)",
           role: "Primary Host · " + (n.ip || "local") + (n.dns ? " · " + n.dns : ""),
           status: status,
-          load: "RAM " + fmtPctOrUnknown(hw.ram && hw.ram.used_pct) + " · CPU " + fmtPctOrUnknown(hw.cpu_pct),
+          load: "RAM " + pct(hw.ram && hw.ram.used_pct) + " · CPU " + pct(hw.cpu_pct),
           isSelf: true,
           sys: {
             cpu: cpuStr,
