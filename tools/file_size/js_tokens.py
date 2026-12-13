@@ -83,7 +83,8 @@ def scan_tokens(text, pos, *, interpolation=False):
             # A statement can start after a block. An object can be a division operand.
             statement = previous is None and (bool(result) or not interpolation)
             nested = previous == "{" and blocks[-1]
-            blocks.append(statement or previous in BLOCK_AFTER or depth in declarations or nested)
+            arrow = result[-2:] == ["=", ">"]
+            blocks.append(statement or previous in BLOCK_AFTER or depth in declarations or nested or arrow)
             declarations.discard(depth)
         closes_block = token == "}" and blocks and blocks.pop()
         if token == "(":

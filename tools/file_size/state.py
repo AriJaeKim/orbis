@@ -53,6 +53,11 @@ class Snapshot:
     def identities(self):
         return {entry["lineage_id"]: p for p, entry in self.files.items()}
 
+    def retired_paths(self):
+        # A tombstone records a historical location. A live lineage at
+        # that location owns the journal, even if it later retires on dev.
+        return {key: last for key, last in self.retired.items() if last not in self.files}
+
     def effective(self, name):
         cap = self.caps[name]
         initial = self.files[name]["initial_lines"]
@@ -89,8 +94,9 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         for identity, last in base.retired.items():
             retired_owners.setdefault(last, set()).add(identity)
 
+        retired_paths = main.retired_paths()
         for identity, last in base.retired.items():
-            origin = main_ids.get(identity, main.retired.get(identity))
+            origin = main_ids.get(identity, retired_paths.get(identity))
             dest = destinations.get(origin, last)
             owners = retired_owners.get(dest)
             if origin in main.history and dest not in base.files and (not owners or owners == {identity}):
@@ -101,7 +107,7 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         # side before trusting the Git rename. A replacement at the old dev
         # path does not own the journal. Never guess among missing lineages.
         orphans = main.history.keys() - main.files.keys() - set(main.retired.values())
-        missing = {key for key, last in main.retired.items() if last not in main.history}
+        missing = main.retired.keys() - {key for key, last in retired_paths.items() if last in main.history}
         if len(orphans) == len(missing) == 1:
             source, = orphans
             dest = destinations.get(source)

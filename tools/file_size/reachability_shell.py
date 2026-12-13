@@ -10,6 +10,7 @@ from .globs import path
 from .yaml_subset import loads
 
 NPM_FLAGS = {"--silent", "-s", "--quiet", "-q", "--no-audit", "--no-fund", "--ignore-scripts"}
+COMMAND_PREFIXES = {"&", "env", "call", "if", "then", "elif", "else", "do", "while", "until", "!", "{"}
 INSTALL = (
     "preinstall", "install", "postinstall", "prepublish", "prepublishOnly",
     "preprepare", "prepare", "postprepare",
@@ -93,10 +94,11 @@ def workflow(g, name, text):
                 scan(g, name, step["run"], WORKSPACE.sub(".", cwd))
 
 
-def pieces(text, powershell=False):
+def pieces(text, powershell=False, *, batch=False):
     """Yield commands and cwd boundaries, with independent quotes per substitution."""
     escape = "`" if powershell else "\\"
     frames = []
+    pending = []
     buf = []
     quote = end = None
     i = 0
@@ -126,33 +128,48 @@ def pieces(text, powershell=False):
                 break
             continue
         elif char == end:
-            yield "".join(buf)
-            yield ")"
-            buf, quote, end = frames.pop()
+            pending.extend(("".join(buf), ")"))
+            buf, quote, end, outer = frames.pop()
+            outer.extend(pending)
+            pending = outer
             continue
         elif char in ";\n|" or (char == "&" and not text.startswith(">", i)
                                 and (not buf or buf[-1] not in {"<", ">"})):
+            pending.append("".join(buf))
+            buf = []
             if char in "&|" and text.startswith(char, i):
                 i += 1
-            yield "".join(buf)
-            buf = []
+                continue
+            if char == "|":
+                continue
+            # A trailing & backgrounds the whole preceding AND-OR list.
+            if char == "&" and not (powershell or batch):
+                pending = ["(", *pending, ")"]
+            if frames:
+                *_, outer = frames[-1]
+                outer.extend(pending)
+            else:
+                yield from pending
+            pending = []
             continue
         elif char == "(":
-            yield "".join(buf)
-            yield "("
-            frames.append(([], None, end))
+            pending.extend(("".join(buf), "("))
+            frames.append(([], None, end, pending))
+            pending = []
             buf, end = [], ")"
             continue
         if substitution:
             buf.append("$dynamic")
-            frames.append((buf, quote, end))
-            yield "("
+            pending.append("(")
+            frames.append((buf, quote, end, pending))
+            pending = []
             if char == "$":
                 i += 1
             buf, quote, end = [], None, ")" if char == "$" else "`"
         else:
             buf.append(char)
     require(not frames, "unclosed shell substitution")
+    yield from pending
     yield "".join(buf)
 
 
@@ -198,7 +215,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         text = text.replace("^\n", " ")
     if name.endswith((".cmd", ".ps1")):
         text = text.replace("\\", "/")
-    for piece in pieces(text, name.endswith(".ps1")):
+    for piece in pieces(text, name.endswith(".ps1"), batch=name.endswith(".cmd")):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
@@ -221,7 +238,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
             continue
         if not args:
             continue
-        while len(args) > 1 and (args[0] in {"&", "then", "do", "env", "call"} or "=" in args[0]):
+        while len(args) > 1 and (args[0] in COMMAND_PREFIXES or "=" in args[0]):
             args.pop(0)
         prog = args[0].lower()
         if inline_command and ("$" in prog or "%" in prog):

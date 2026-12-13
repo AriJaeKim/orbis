@@ -8,6 +8,22 @@ from .js_tokens import PAIRS, collection, group, literal, properties
 METHODS = {"spawn", "spawnSync", "execFile", "execFileSync", "fork", "exec", "execSync"}
 
 CHILD_PROCESS = {"child_process", "node:child_process"}
+SHELL_METHODS = {"spawn", "spawnSync", "execFile", "execFileSync"}
+
+
+def call_start(ts, start, end):
+    """Unwrap grouping parentheses, never a call that consumes the reference."""
+    while start and ts[start-1] == "(" and ts[end+1:end+2] == [")"]:
+        if start > 1:
+            previous = ts[start-2]
+            identifier = previous.replace("$", "_").isidentifier()
+            if previous in {")", "]"} or (identifier and previous not in {"return", "await", "void"}):
+                return None
+        start -= 1
+        end += 1
+    if ts[end+1:end+2] == ["("]:
+        return end + 1
+    return None
 
 
 def declarations(ts):
@@ -29,6 +45,7 @@ def declarations(ts):
 
 def bindings(ts):
     modules, methods = set(), {}
+    bound = set()
     executables = {}
     receivers = {}
     for i, word in enumerate(ts):
@@ -72,25 +89,38 @@ def bindings(ts):
                 executable = "node" if expr == ["process", ".", "execPath"] else literal(expr[:1])
                 if executable:
                     executables[ts[start]] = executable
-            if start == end and ts[rhs] in methods and ts[rhs+1:rhs+2] not in (["("], ["."]):
-                methods[ts[start]] = methods[ts[rhs]]
-                continue
             if ts[rhs:rhs+2] == ["require", "("]:
                 _, rhs = group(ts, rhs + 1)
-            if rhs not in receivers and ts[rhs] not in modules:
+            if ts[rhs] in methods:
+                method = methods[ts[rhs]]
+            elif rhs in receivers or ts[rhs] in modules:
+                while wrappers and wrappers[-1] == rhs + 1:
+                    rhs = wrappers.pop()
+                method = None
+                if ts[rhs+1:rhs+2] == ["."]:
+                    rhs += 2
+                    method = ts[rhs]
+            else:
                 continue
-            while wrappers and wrappers[-1] == rhs + 1:
-                rhs = wrappers.pop()
-            if ts[rhs+1:rhs+2] == ["."]:
-                method = ts[rhs+2]
-                if method in METHODS:
-                    methods[ts[end]] = method
+            if method is not None:
+                last = rhs
+                while wrappers and wrappers[-1] == last + 1:
+                    last = wrappers.pop()
+                # Only a complete alias initializer consumes the reference.
+                # A call result, .bind(), or compound expression does not.
+                if (start == end and method in METHODS and not wrappers
+                        and (last + 1 == len(ts) or ts[last+1] in {";", ",", "}"})):
+                    methods[ts[start]] = method
+                    bound.update((start, rhs))
                 continue
         if not names:
             modules.add(ts[end])
+        field_start = start + 1
         for field in names:
             if field[0] in METHODS:
                 methods[field[-1]] = field[0]
+                bound.update((field_start, field_start + len(field) - 1))
+            field_start += len(field) + 1
     # Track the full receiver span so only matching, adjacent parentheses
     # extend it. This also covers direct calls without a declaration.
     for end, word in enumerate(ts):
@@ -100,7 +130,7 @@ def bindings(ts):
             start = receivers[end - 1]
             if start and ts[start-1] == "(":
                 receivers[end] = start - 1
-    return methods, receivers, executables
+    return methods, receivers, executables, bound
 
 
 def processes(g, name, ts):
@@ -109,8 +139,10 @@ def processes(g, name, ts):
 
     if not any(literal([t]) in CHILD_PROCESS for t in ts):
         return
-    methods, receivers, executables = bindings(ts)
+    methods, receivers, executables, bound = bindings(ts)
     for i, word in enumerate(ts):
+        if i in bound:
+            continue
         if i in receivers and (ts[i+1:i+2] == ["["] or ts[i+1:i+3] == ["?", "."]):
             g.dynamic("child_process access")
             continue
@@ -119,31 +151,47 @@ def processes(g, name, ts):
             if word not in METHODS or receiver not in receivers:
                 continue
             method = word
+            start = receivers[receiver]
         elif word in methods:
             method = methods[word]
+            start = i
         else:
             continue
-        if ts[i+1:i+4] == ["?", ".", "("]:
-            g.dynamic("child_process call")
-        if ts[i+1:i+2] != ["("]:
+        opening = call_start(ts, start, i)
+        if opening is None:
+            g.dynamic("child_process reference")
             continue
-        args, _ = group(ts, i + 1)
+        args, _ = group(ts, opening)
+        if not args:
+            g.dynamic("child_process call")
+            continue
         cwd = dirname(name) or "."
+        shell = method in {"exec", "execSync"}
         for arg in args[1:]:
             if arg[0] == "{":
                 opts = properties(arg)
+                if method in SHELL_METHODS and ("..." in opts or "[" in opts):
+                    g.dynamic("child_process options")
+                if method in SHELL_METHODS and opts.get("shell", ["false"]) != ["false"]:
+                    shell = True
                 if "cwd" in opts:
                     value = static_path(opts["cwd"])
                     cwd = None
                     if value:
                         local = path(dirname(name), value)
                         cwd = local if any(p.startswith(local + "/") for p in g.blobs) else value
-        if method in {"exec", "execSync"}:
+        if shell:
             source = literal(args[0])
+            # Node concatenates the argument vector into the shell command.
+            if method in SHELL_METHODS and len(args) > 1 and args[1][0] == "[":
+                words = [source, *map(literal, collection(args[1]))]
+                source = " ".join(words) if None not in words else None
+            elif method in SHELL_METHODS and len(args) > 1 and args[1][0] != "{":
+                source = None
             if source is None or cwd is None:
                 g.dynamic("exec")
             else:
-                scan(g, name, source, cwd)
+                scan(g, name, source, cwd, inline_command=True)
             continue
         program = "node" if args[0] == ["process", ".", "execPath"] else literal(args[0])
         if len(args[0]) == 1 and not program:

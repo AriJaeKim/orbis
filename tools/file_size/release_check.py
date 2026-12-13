@@ -25,7 +25,7 @@ def reconcile(dev, main, origins):
             require(previous["mode"] != "strict" or entry["mode"] == "strict",
                     f"{name}: strict downgrade")
     destinations = {v: k for k, v in origins.items()}
-    for identity, last in main.retired.items():
+    for identity, last in main.retired_paths().items():
         if last in main.history:
             destinations.setdefault(last, dev.retired[identity])
     for old, history in main.history.items():

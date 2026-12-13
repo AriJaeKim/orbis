@@ -62,6 +62,10 @@ class Web(unittest.TestCase):
                 source = keyword + '\nclass C {} /"/.test(x); import "./tests/next.js"'
                 self.assertIn("tests/next.js", graph({"a.js": source, "tests/next.js": ""}).seen)
 
+    def test_regex_after_arrow_block(self):
+        source = 'const f = () => {}\n/"/.test(s); import("./tests/b.js")'
+        self.assertIn("tests/b.js", graph({"app.js": source, "tests/b.js": ""}).seen)
+
     def test_division_does_not_hide_imports(self):
         for left in ("{}", "function() {}", "obj.of", "a++", "a--", "of",
                      "async function f() {}", "function* f() {}", "class C {}",
@@ -120,6 +124,16 @@ class Web(unittest.TestCase):
         files = {"vite.config.ts": config, "tests/app.ts": 'import "@/helper"',
                  "tests/helper.ts": "", "tests/setup.ts": "import(dynamic)"}
         self.assertEqual(graph(files).seen, set(files) - {"tests/setup.ts"})
+
+    def test_worker_urls_without_dot_are_relative(self):
+        for worker in ("Worker", "SharedWorker"):
+            for entry in ("web/entry.js", "web/index.html"):
+                code = f'new {worker}("tests/worker.js?v=1")'
+                if entry.endswith("html"):
+                    code = f"<script>{code}</script>"
+                with self.subTest(entry=entry, worker=worker):
+                    files = {entry: code, "web/tests/worker.js": ""}
+                    self.assertEqual(graph(files).seen, set(files))
 
     def test_worker_and_glob(self):
         files = {"a.ts": 'new Worker(new URL("./tests/a.ts?worker",import.meta.url));'
@@ -222,6 +236,16 @@ class Web(unittest.TestCase):
         files = {"lib/entry.js": 'import "/tests/plain.js?v=1"', "tests/plain.js": ""}
         self.assertEqual(graph(files).seen, set(files))
 
+    def test_nested_package_cannot_change_importmap_site_root(self):
+        for key in ("/a.js", "./a.js", "/"):
+            mapping = {"imports": {key: "/tests/" if key == "/" else "/tests/a.js"}}
+            files = {"web/index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
+                     "web/package.json": "{}", "web/lib/package.json": "{}",
+                     "web/lib/entry.js": 'import "/a.js"', "web/lib/a.js": "",
+                     "web/tests/a.js": ""}
+            with self.subTest(key=key):
+                self.assertIn("web/tests/a.js", graph(files).seen)
+
     def test_relative_importmap_key_uses_page_base(self):
         mapping = {"scopes": {"./lib/": {"./lib/a.js": "./tests/scoped.js"}}}
         files = {"web/index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
@@ -298,6 +322,41 @@ class Web(unittest.TestCase):
                 self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
                 direct = f'const cp=require("child_process"); {receiver}.execFile("node", ["tests/b.js"])'
                 self.assertIn("tests/b.js", graph({"app.js": direct, "tests/b.js": ""}).seen)
+
+    def test_parenthesized_process_methods(self):
+        for callee in ("(cp.execFile)", "(((cp).execFile))", "((run))"):
+            source = ('import cp, {execFile as run} from "child_process"; '
+                      f'const result = {callee}("node", ["tests/child.js"])')
+            with self.subTest(callee=callee):
+                self.assertIn("tests/child.js", graph({"app.js": source, "tests/child.js": ""}).seen)
+
+    def test_unanalyzed_process_references_require_mapping(self):
+        for ref in ("cp.execFile", "run"):
+            for expr in ("promisify({})", "{}.call(ctx, cmd)", "Reflect.apply({}, ctx, args)",
+                         "({{r: {}}})", "let r; r = {}", "const r = {}.bind(cp)",
+                         "promisify({})(cmd)", "const r = ({}) || fallback"):
+                source = 'import cp, {execFile as run} from "child_process"; ' + expr.format(ref)
+                with self.subTest(source=source), self.assertRaisesRegex(
+                        ValueError, "dynamic child_process reference"):
+                    graph({"app.js": source})
+
+    def test_process_shell_options(self):
+        for method in ("spawn", "execFile", "spawnSync", "execFileSync"):
+            for option in ("true", '"/bin/sh"', "flag"):
+                prefix = f'import cp from "child_process"; cp.{method}'
+                with self.subTest(method=method, option=option):
+                    source = prefix + f'("node tests/child.js", {{shell: {option}}})'
+                    self.assertIn("tests/child.js", graph({"app.js": source, "tests/child.js": ""}).seen)
+                    with self.assertRaisesRegex(ValueError, "dynamic"):
+                        graph({"app.js": prefix + f'(cmd, [], {{shell: {option}}})'})
+        source = 'import cp from "child_process"; cp.spawn("node", ["tests/child.js"], {shell:true})'
+        self.assertIn("tests/child.js", graph({"app.js": source, "tests/child.js": ""}).seen)
+        for options in ("{...opts}", "{[key]: true}"):
+            source = 'import cp from "child_process"; cp.spawn("node tests/child.js", ' + options + ')'
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "dynamic child_process"):
+                graph({"app.js": source})
+        source = 'import cp from "child_process"; cp.spawn("node tests/child.js", {shell:false})'
+        self.assertNotIn("tests/child.js", graph({"app.js": source, "tests/child.js": ""}).seen)
 
     def test_indirect_child_process_access_requires_mapping(self):
         for receiver in ('cp', '((cp))', 'require("child_process")', '(require("node:child_process"))'):
@@ -398,6 +457,22 @@ class Commands(unittest.TestCase):
                 files = {"build.sh": script, "web/package.json": package, "web/tests/helper.js": "",
                          "a/web/package.json": '{"scripts":{"check":"echo unrelated"}}'}
                 self.assertIn("web/tests/helper.js", graph(files).seen)
+
+    def test_background_directory_is_private_to_command_list(self):
+        for script in ("cd web & npm run check", "cd web && echo ready & npm run check",
+                       "cd web & if npm run check; then echo ready; fi",
+                       "(cd web; echo ready) & npm run check"):
+            files = {"build.sh": script, "web/package.json": '{"scripts":{"check":"echo unrelated"}}',
+                     "package.json": '{"scripts":{"check":"node tests/helper.js"}}', "tests/helper.js": ""}
+            with self.subTest(script=script):
+                self.assertIn("tests/helper.js", graph(files).seen)
+
+    def test_shell_condition_and_group_prefixes(self):
+        for prefix in ("if", "then", "elif", "else", "do", "while", "until", "!", "{", "if !"):
+            files = {"build.sh": prefix + " npm run check; then echo ready; fi",
+                     "package.json": '{"scripts":{"check":"node tests/helper.js"}}', "tests/helper.js": ""}
+            with self.subTest(prefix=prefix):
+                self.assertIn("tests/helper.js", graph(files).seen)
 
     def test_ampersand_redirections_and_quotes_are_not_separators(self):
         from file_size.reachability_shell import pieces

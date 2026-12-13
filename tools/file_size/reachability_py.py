@@ -1,5 +1,6 @@
 """Static Python import, path and wrapper analysis with no candidate execution."""
 import ast
+import builtins
 import shlex
 from collections import defaultdict
 from posixpath import dirname
@@ -10,10 +11,11 @@ from .globs import path
 PROCESS = {"run", "check_call", "check_output", "call", "Popen"}
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-SCOPES = (*FUNCTIONS, ast.ClassDef)
+SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda)
 MUTATORS = {
     "append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort",
     "__setitem__", "__delitem__", "__iadd__", "__imul__", "update", "setdefault", "popitem",
+    "add", "discard", "difference_update", "intersection_update", "symmetric_difference_update",
 }
 
 
@@ -78,7 +80,7 @@ def value(node, env):
                 items.extend(value(el.value, env) or [None])
             else:
                 items.append(value(el, env))
-        return items
+        return tuple(items) if isinstance(node, ast.Tuple) else items
     if isinstance(node, ast.JoinedStr):
         parts = [value(x.value if isinstance(x, ast.FormattedValue) else x, env) for x in node.values]
         if all(isinstance(part, str) for part in parts):
@@ -87,14 +89,16 @@ def value(node, env):
         left, right = value(node.left, env), value(node.right, env)
         if isinstance(left, str) and isinstance(right, str) and isinstance(node.op, ast.Div):
             return path(left, right)
-        if isinstance(node.op, ast.Add) and isinstance(left, (list, str)) and type(left) is type(right):
+        if isinstance(node.op, ast.Add) and isinstance(left, (list, tuple, str)) and type(left) is type(right):
             return left + right
     if isinstance(node, ast.Call):
         func = symbol(node.func).split(".")[-1]
         args = [value(n, env) for n in node.args]
         if func in {"resolve", "absolute"} and isinstance(node.func, ast.Attribute):
             return value(node.func.value, env)
-        if args and func in {"str", "list", "abspath", "realpath", "normpath"}:
+        if args and func == "list" and isinstance(args[0], (list, tuple)):
+            return list(args[0])
+        if args and func in {"str", "abspath", "realpath", "normpath"}:
             return args[0]
         if args and all(isinstance(x, str) for x in args):
             if func in {"Path", "join"}:
@@ -109,7 +113,7 @@ def stored_names(target):
 
 
 def rebindings(node):
-    """Names written outside ordinary assignments, including in-place changes."""
+    """Other local bindings that shadow names in this scope."""
     if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
         yield node.name
     elif isinstance(node, ast.MatchMapping) and node.rest:
@@ -118,12 +122,62 @@ def rebindings(node):
         target = node.target if isinstance(node, ast.comprehension) else node.optional_vars
         if target:
             yield from stored_names(target)
-    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
-        if isinstance(node.value, ast.Name):
-            yield node.value.id
-    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if node.func.attr in MUTATORS and isinstance(node.func.value, ast.Name):
-            yield node.func.value.id
+
+
+def parameters(owner):
+    if isinstance(owner, (*FUNCTIONS, ast.Lambda)):
+        args = owner.args
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+            if arg:
+                yield arg.arg
+
+
+def body_of(owner):
+    return [owner.body] if isinstance(owner, ast.Lambda) else owner.body
+
+
+def mutations(tree, resolve, shadowed):
+    """Follow alias chains in both directions, regardless of statement or scope order."""
+    links = defaultdict(set)
+    changed, escaped = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            changed.update(node.names)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            changed.add(node.target.id)
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if isinstance(node.value, ast.Name):
+                changed.add(node.value.id)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = {target.id for target in targets if isinstance(target, ast.Name)}
+            expr = node.value
+            if isinstance(expr, ast.Name):
+                names.add(expr.id)
+            for key in names:
+                links[key].update(names)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr in MUTATORS and isinstance(func.value, ast.Name):
+                changed.add(func.value.id)
+            if isinstance(func, ast.Name) and func.id not in shadowed and hasattr(builtins, func.id):
+                continue
+            if all(target.startswith("subprocess.") and target.split(".")[-1] in PROCESS
+                   for target in resolve(func)):
+                continue
+            for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                if isinstance(arg, ast.Name):
+                    escaped.add(arg.id)
+
+    def closure(keys):
+        pending = list(keys)
+        while pending:
+            unseen = links[pending.pop()] - keys
+            pending.extend(unseen)
+            keys.update(unseen)
+        return keys
+
+    return closure(changed), closure(escaped)
 
 
 def scan(g, name, source, cwd="."):
@@ -146,7 +200,7 @@ def scan(g, name, source, cwd="."):
                 root = alias.name.partition(".")[0]
                 aliases[alias.asname or root].add(alias.name if alias.asname else root)
         elif isinstance(node, SCOPES):
-            for statement in node.body:
+            for statement in body_of(node):
                 for sub in ast.walk(statement):
                     owners[sub] = node
         elif isinstance(node, ast.Call):
@@ -162,14 +216,11 @@ def scan(g, name, source, cwd="."):
     for node in ast.walk(tree):
         owner = owners.get(node)
         ambiguous[owner].update(rebindings(node))
-        if isinstance(node, SCOPES):
+        if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
             declarations[owner].add(node.name)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             declarations[owner].update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
-        if isinstance(node, ast.Global):
-            ambiguous[None].update(node.names)
-            ambiguous[owner].update(node.names)
-        if isinstance(node, ast.If) and node in (owner or tree).body:
+        if isinstance(node, ast.If) and node in body_of(owner or tree):
             for branch in (node.body, node.orelse):
                 for statement in branch:
                     if isinstance(statement, (ast.Assign, ast.AnnAssign)):
@@ -186,12 +237,15 @@ def scan(g, name, source, cwd="."):
                 elif isinstance(target, (ast.Tuple, ast.List)):
                     ambiguous[owner].update(stored_names(target))
 
+    shadowed = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    shadowed.update(n.arg for n in ast.walk(tree) if isinstance(n, ast.arg))
+    shadowed.update(*declarations.values())
+    changed, escaped = mutations(tree, resolve, shadowed)
     for owner, writes in assignments.items():
         writes.sort(key=lambda pair: position(pair[0]))
-        body = set((owner or tree).body)
+        body = set(body_of(owner or tree))
         seen = declarations[owner].copy()
-        if isinstance(owner, FUNCTIONS):
-            seen.update(arg.arg for arg in ast.walk(owner.args) if isinstance(arg, ast.arg))
+        seen.update(parameters(owner))
         for assignment, key in writes:
             # A conditional write may never execute. No write in this
             # scope can supply a unique value if the name is rebound.
@@ -200,21 +254,33 @@ def scan(g, name, source, cwd="."):
                 ambiguous[owner].add(key)
             seen.add(key)
 
-    def bind(scope, owner=None, before=None):
+    def safe_value(key, item):
+        # Lists are the only mutable containers value() can resolve. Other
+        # mutable expressions already return None. Check wrapper arguments too.
+        return None if key in escaped and isinstance(item, list) else item
+
+    def bind(scope, owner=None, before=None, arguments=None):
         # Invalidate inherited values and wrapper arguments without turning
         # unrelated imports (e.g. sys in sys.executable) into unknown paths.
-        scope.update(dict.fromkeys(ambiguous[owner] | declarations[owner].intersection(scope)))
+        enclosing = owner
+        while enclosing:
+            scope.update(dict.fromkeys(parameters(enclosing)))
+            enclosing = owners.get(enclosing)
+        if arguments:
+            scope.update({key: safe_value(key, item) for key, item in arguments.items()})
+        unknown = ambiguous[owner] | changed
+        scope.update(dict.fromkeys(unknown | declarations[owner].intersection(scope)))
         for assignment, key in assignments[owner]:
             if before is not None and position(assignment) >= position(before):
                 break
-            if key not in ambiguous[owner]:
+            if key not in unknown:
                 # A single if-local write is definite only for subsequent
                 # statements in that same arm, never after the join.
                 branch = conditional.get(assignment)
                 definite = not branch or before and any(
                     position(stmt) > position(assignment) and before in ast.walk(stmt) for stmt in branch
                 )
-                scope[key] = value(assignment.value, scope) if definite else None
+                scope[key] = safe_value(key, value(assignment.value, scope)) if definite else None
         return scope
 
     env = bind({"__file__": name})
@@ -269,7 +335,7 @@ def scan(g, name, source, cwd="."):
             argv = args[0] if args else kwargs.get("args")
             if isinstance(argv, str):
                 argv = shlex.split(argv)
-            command(g, name, argv if isinstance(argv, list) else [], kwargs.get("cwd", cwd))
+            command(g, name, argv if isinstance(argv, (list, tuple)) else [], kwargs.get("cwd", cwd))
         elif method in LOAD:
             index = 1 if method == "spec_from_file_location" else 0
             arg = args[index] if index < len(args) else kwargs.get("location")
@@ -300,12 +366,21 @@ def scan(g, name, source, cwd="."):
                 scope = local_scope(call)
             else:
                 caller = local_scope(site)
-                scope = env.copy()
-                params = [a.arg for a in owner.args.args]
+                params = [a.arg for a in (*owner.args.posonlyargs, *owner.args.args)]
                 defaults = owner.args.defaults
-                scope.update(zip(params[len(params)-len(defaults):], (value(d, env) for d in defaults)))
-                scope.update(zip(params, (value(a, caller) for a in site.args)))
-                scope.update({kw.arg: value(kw.value, caller) for kw in site.keywords})
-                bind(scope, owner, call)
+                arguments = dict(zip(params[len(params)-len(defaults):], (value(d, env) for d in defaults)))
+                arguments.update({arg.arg: value(d, env) for arg, d in
+                                  zip(owner.args.kwonlyargs, owner.args.kw_defaults)})
+                positional = [value(a, caller) for a in site.args]
+                arguments.update(zip(params, positional))
+                if owner.args.vararg:
+                    arguments[owner.args.vararg.arg] = tuple(positional[len(params):])
+                named = {arg.arg for arg in (*owner.args.args, *owner.args.kwonlyargs)}
+                arguments.update({kw.arg: value(kw.value, caller) for kw in site.keywords if kw.arg in named})
+                if any(isinstance(a, ast.Starred) for a in site.args) or any(
+                    kw.arg is None for kw in site.keywords
+                ):
+                    arguments.clear()
+                scope = bind(env.copy(), owner, call, arguments)
             for target in targets:
                 evaluate(call, scope, target)

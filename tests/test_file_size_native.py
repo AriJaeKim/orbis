@@ -149,6 +149,49 @@ subprocess.run(["python", script])
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
                 graph({"app.py": source, "tests/a.py": "", "tests/b.py": ""})
 
+    def test_mutation_and_escape_invalidate_every_alias_across_scopes(self):
+        for mutation in ('def change(): args[1] = path', 'def change(): args.extend(extra)',
+                         'other = args\nother[1] = path', 'other = args\nthird = other\nthird.pop()',
+                         'other = args\ndef change(): other += extra',
+                         'other = args\nchange(other)', 'change(argv=args)', 'helper.change(args)',
+                         'def change(items): items.clear()\nchange(args)',
+                         'def len(items): items.clear()\nlen(args)', 'def change(): global args'):
+            source = f'args = ["python", "tests/a.py"]\n{mutation}\nsubprocess.run(args)'
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+                graph({"app.py": source, "tests/a.py": ""})
+        source = ('def outer():\n    s = "tests/a.py"\n    def inner():\n'
+                  '        nonlocal s\n        s = path\n    runpy.run_path(s)')
+        with self.assertRaisesRegex(ValueError, "dynamic run_path"):
+            graph({"app.py": source, "tests/a.py": ""})
+
+    def test_immutable_path_and_read_only_builtin_remain_static(self):
+        source = ('s = "tests/a.py"\nreport(s)\nargs = ["python", s]\n'
+                  'print(len(args))\nsubprocess.run(args)')
+        self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+        source = 'args = ("python", "tests/a.py")\nreport(args)\nsubprocess.run(args)'
+        self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+
+    def test_escape_of_derived_and_wrapper_lists_is_dynamic(self):
+        for source in ('a = ["python"]\nb = ["tests/a.py"]\nargs = a + b\nchange(args)\nsubprocess.run(args)',
+                       'def go(args): change(args); subprocess.run(args)\ngo(["python", "tests/a.py"])'):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+                graph({"app.py": source, "tests/a.py": ""})
+
+    def test_unmatched_parameters_shadow_module_paths(self):
+        for params in ("s", "s, /", "*, s", "*s", "**s"):
+            for wrapper in (f"def go({params}): runpy.run_path(s)",
+                            f"class C:\n    def go(self, {params}): runpy.run_path(s)",
+                            f"go = lambda {params}: runpy.run_path(s)",
+                            f"def go({params}):\n    def inner(): runpy.run_path(s)"):
+                with self.subTest(wrapper=wrapper), self.assertRaisesRegex(ValueError, "dynamic run_path"):
+                    graph({"app.py": 's = "tests/b.py"\n' + wrapper, "tests/b.py": ""})
+
+    def test_matched_parameters_are_bound_after_shadowing(self):
+        source = ('s = "tests/b.py"\ndef go(s, /, *, t="tests/c.py"):\n'
+                  '    runpy.run_path(s)\n    runpy.run_path(t)\ngo("tests/a.py")')
+        seen = graph({"app.py": source, "tests/a.py": "", "tests/b.py": "", "tests/c.py": ""}).seen
+        self.assertEqual(seen, {"app.py", "tests/a.py", "tests/c.py"})
+
     def test_other_bindings_cannot_reuse_a_static_path(self):
         for binding in ('[runpy.run_path(p) for p in paths]', 'with ctx as p: runpy.run_path(p)',
                         'try: pass\nexcept Error as p: runpy.run_path(p)',
@@ -200,6 +243,7 @@ subprocess.run(["python", script])
             'cwd=os.path.join(HERE,"..","tests"))',
             'def run(cmd): subprocess.run(cmd)\nexe=sys.executable\nrun([exe,"tests/helper.py"])',
             'def run(cmd): subprocess.Popen(cmd)\nrun([sys.executable,"tests/helper.py"])',
+            'def run(*args): subprocess.run(["python", *args])\nrun("tests/helper.py")',
             'def load(x): runpy.run_path(x)\nload("tests/helper.py")',
             'def load(x): importlib.util.spec_from_file_location("a", x)\nload("tests/helper.py")',
             'subprocess.check_call([exe, "--flag", "tests/helper.py"])',

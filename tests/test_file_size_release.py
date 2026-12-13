@@ -70,6 +70,22 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "history"):
             release(dev, main, dev, NOW)
 
+    def test_active_main_lineage_owns_journal_at_reused_tombstone(self):
+        main = issue(snapshot(identity="B"), grant())
+        main.retired = {"A": "a.py"}
+        base = snapshot(480, name="y.py", mode=None)
+        base.retired = {"A": "x.py", "B": "y.py"}
+        dev = snapshot(480, name="y.py", mode=None)
+        dev.retired = base.retired.copy()
+        dev.history["y.py"] = [grant()]
+        verify(base, dev, NOW, main=main)
+        release(dev, main, dev, NOW)
+        dev.history = {"x.py": [grant()]}
+        with self.assertRaisesRegex(ValueError, "invalid retired history"):
+            verify(base, dev, NOW, main=main)
+        with self.assertRaisesRegex(ValueError, "erased main history"):
+            release(dev, main, dev, NOW)
+
     def test_rename_after_retirement_moves_history_only(self):
         main = snapshot(480, mode=None)
         main.retired["a.py"] = "a.py"

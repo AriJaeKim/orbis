@@ -74,7 +74,9 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
                 match, request = key, spec
                 if key.startswith(("./", "../", "/")) and spec.startswith(("./", "../", "/")):
                     match = url_path(g, base, key)
-                    request = url_path(g, folder, spec)
+                    # Absolute requests share the document's site root even
+                    # when the importing module is inside a nested package.
+                    request = url_path(g, base if spec.startswith("/") else folder, spec)
                 if request == match or match.endswith("/") and request.startswith(match):
                     mapped_import = True
                     if not target.startswith(("http:", "https:", "//", "data:", "blob:")):
@@ -265,7 +267,9 @@ def javascript(g, name, source, cwd=None):
             expr = args[0]
             if expr[:3] == ["new", "URL", "("]:
                 expr = group(expr, 2)[0][0]
-            dependency(g, name, literal(expr), data=(), folder=cwd)
+            spec = literal(expr)
+            if spec is None or not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", spec):
+                dependency(g, name, spec, direct=True, data=(), folder=cwd)
         elif (word == "import" and following[:3] == [".", "meta", "."]
               and following[3:4] in (["glob"], ["globEager"])):
             args, _ = group(ts, i + 5)
