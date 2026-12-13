@@ -7490,6 +7490,24 @@ pub(crate) fn respond_web_ui_asset_conditional(
     let Some(cfg) = config else {
         return error(404, "not_found");
     };
+    // Single-file dashboard installs have no assets directory. Ship the editor with its API.
+    if rel_path == "review_process_ui.js" && cfg.has_web_ui() {
+        let script = include_bytes!("../../../../web/assets/review_process_ui.js");
+        if script.len() > cfg.max_web_ui_asset_bytes {
+            return error(503, "web_ui_asset_too_large");
+        }
+        return Response {
+            status: 200,
+            headers: vec![
+                ("Cache-Control", WEB_UI_INDEX_CACHE_CONTROL.into()),
+                ("X-Content-Type-Options", "nosniff".into()),
+                ("Connection", "close".into()),
+                ("Content-Type", WEB_UI_CONTENT_TYPE_JS.into()),
+                ("Content-Length", script.len().to_string()),
+            ],
+            body: script.to_vec(),
+        };
+    }
     let Some(ui_dir) = cfg.ui_dir.as_deref() else {
         return error(404, "not_found");
     };
@@ -18461,6 +18479,19 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         )
         .unwrap_err();
         assert_eq!(err, "no_eligible_provider");
+    }
+
+    #[test]
+    fn review_process_script_is_available_to_single_file_dashboards() {
+        let cfg = WebHostConfig::new().with_web_ui_index_path("index.html");
+        let serve = |cfg: &WebHostConfig| respond_web_ui_asset("review_process_ui.js", None, Some(cfg), None, None);
+        let response = serve(&cfg);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, include_bytes!("../../../../web/assets/review_process_ui.js").as_slice());
+        assert_eq!(response.header("Content-Type"), Some(WEB_UI_CONTENT_TYPE_JS));
+        assert_eq!(response.header("Cache-Control"), Some(WEB_UI_INDEX_CACHE_CONTROL));
+        assert_eq!(serve(&WebHostConfig::new()).status, 404);
+        assert_eq!(serve(&cfg.with_max_web_ui_asset_bytes(1)).status, 503);
     }
 
     #[test]

@@ -9,9 +9,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const html = readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
-const OPEN = '<script id="fwReviewProcessScript">';
+const OPEN = '<script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>';
 const start = html.indexOf(OPEN);
-const source = html.slice(start + OPEN.length, html.indexOf("</script>", start));
+const source = readFileSync(path.join(__dirname, "..", "web", "assets", "review_process_ui.js"), "utf8");
 const SEED_ID = "three-model-blind";
 const LIMITS = {
   efforts: ["low", "medium", "high", "xhigh", "max"],
