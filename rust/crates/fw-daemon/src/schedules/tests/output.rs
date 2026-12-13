@@ -1,5 +1,55 @@
 use super::*;
 
+#[cfg(any(unix, windows))]
+#[test]
+fn schedule_trim_and_delete_preserve_output_symlinks() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    let dir = crate::storage::tests::temp_root("schedule-prune");
+    let path = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(path.clone()).unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "name":"daily","prompt":"work","cadence":{"kind":"interval","interval_secs":3600}
+    }))
+    .unwrap();
+    let id = store.create(req, 1).unwrap().id;
+    let (_, run) = store.run_now(&id, 2).unwrap();
+    let file = output_path(&path, &id, &run.occurrence_id).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let link = file.with_extension("full");
+    let outside = dir.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let target = outside.join("unrelated");
+    std::fs::write(&target, "keep").unwrap();
+    match symlink(&target, &link) {
+        // Without symlink privileges, exercise the Windows reparse-point guard.
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            crate::storage::tests::create_dir_redirect(&link, &outside).unwrap();
+        }
+        result => result.unwrap(),
+    }
+    let destination = std::fs::read_link(&link).unwrap();
+
+    let mut trimmed = store.get(&id).unwrap().unwrap();
+    let old = BTreeMap::from([(id.clone(), trimmed.clone())]);
+    trimmed.run_count += 1;
+    trimmed.run_history.clear();
+    std::fs::write(&file, "preview").unwrap();
+    store.prune_outputs(&old, &BTreeMap::from([(id.clone(), trimmed)]));
+    assert!(!file.exists());
+    assert_eq!(std::fs::read_link(&link).unwrap(), destination);
+
+    std::fs::write(&file, "preview").unwrap();
+    store.delete(&id).unwrap();
+    assert!(!file.exists());
+    assert_eq!(std::fs::read_link(&link).unwrap(), destination);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+}
+
 #[test]
 fn schedule_claim_distinguishes_active_and_interrupted_without_replay() {
     let dir = crate::storage::tests::temp_root("schedule-claim");

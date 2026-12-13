@@ -593,6 +593,9 @@ impl ScheduleStore {
                     &file.with_extension("full"),
                     &file.with_extension("meta"),
                 ] {
+                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) {
+                        continue;
+                    }
                     if let Err(e) = crate::storage::remove_if_present(artifact)
                         && e.kind() != io::ErrorKind::NotFound
                     {
