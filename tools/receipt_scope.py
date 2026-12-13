@@ -1,0 +1,258 @@
+"""Validate receipt rows, suite totals and execution scope."""
+import ntpath
+import re
+from receipt_input import (SHA, SUITES, COUNT_KEYS, FIXED_MODULES, FULL_CORE, FAST_CORE_TESTS,
+    FAST_CORE_COMMANDS, CORE_LANE_FIELDS, GUI_MODULE, MODULE_STATUS, TEST_ID, RUNNER_LINE, FULL_SHA,
+    InputError, clean_text, safe_path, _strict_loads, _positive)
+
+
+def _receipt_row(data):
+    try:
+        row = _strict_loads(data)
+    except (ValueError, RecursionError):
+        raise InputError("invalid_receipt_json") from None
+    if (not isinstance(row, dict) or not isinstance(row.get("head"), str)
+            or not SHA.fullmatch(row["head"]) or type(row.get("dirty")) is not bool
+            or row.get("status") not in ("passed", "failed")):
+        raise InputError("invalid_receipt_schema")
+    return row
+
+
+def _validated_receipt(data):
+    """(row, effective status, suite scope, suite totals) of receipt bytes parsed and checked once."""
+    row = _receipt_row(data)
+    scope, totals = _suite_scope(row)
+    status = "failed" if _bytecode_failed(row) else row["status"]
+    return row, status, scope, totals
+
+
+def _receipt(data, *, include_suite_totals=False):
+    row, status, scope, totals = _validated_receipt(data)
+    parsed = (row["head"].lower(), row["dirty"], status, scope, _receipt_last_test(row["modules"]))
+    return (*parsed, totals) if include_suite_totals else parsed
+
+
+def _bytecode_failed(row):
+    caches = row.get("new_bytecode_caches")
+    files = row.get("new_bytecode_files")
+    error = row.get("bytecode_scan_error")
+    if ("bytecode_scan_error" not in row or (error is not None and not clean_text(error))
+            or any(not isinstance(paths, list) or any(not safe_path(path) for path in paths)
+                   for paths in (caches, files))):
+        raise InputError("invalid_receipt_schema")
+    return bool(caches or files or error)
+
+
+def _counts(row):
+    if (not isinstance(row, dict) or any(type(row.get(key)) is not int or row[key] < 0 for key in COUNT_KEYS)
+            or row["skipped"] > row["ran"]):
+        raise InputError("invalid_receipt_scope")
+    return {key: row[key] for key in COUNT_KEYS}
+
+
+def _module_counts(module, selected, names, receipt_status, fast_commands):
+    if not isinstance(module, dict):
+        raise InputError("invalid_receipt_scope")
+    suite, name, status = module.get("suite"), module.get("name"), module.get("status")
+    if (suite not in selected or not isinstance(name, str) or status not in MODULE_STATUS
+            or (receipt_status == "passed" and status != "passed")):
+        raise InputError("invalid_receipt_scope")
+    if suite == "gui":
+        valid_name = clean_text(name) and GUI_MODULE.fullmatch(name)
+    elif suite == "core" and fast_commands:
+        valid_name = name in fast_commands
+    else:
+        valid_name = name == FIXED_MODULES[suite]
+    if not valid_name or (suite, name) in names or not _valid_seconds(module):
+        raise InputError("invalid_receipt_scope")
+    names.add((suite, name))
+
+    counts = _counts(module)
+    attempts = module.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        raise InputError("invalid_receipt_scope")
+    for attempt in attempts:
+        attempt_counts = _counts(attempt)
+        attempt_status = attempt.get("status")
+        returncode = attempt.get("returncode")
+        if (attempt_status not in MODULE_STATUS or not _valid_seconds(attempt)
+                or (returncode is not None and type(returncode) is not int)
+                or (attempt_status == "passed" and (returncode != 0 or attempt_counts["failed"]))):
+            raise InputError("invalid_receipt_scope")
+    final = attempts[-1]
+    if _counts(final) != counts or final.get("status") != status:
+        raise InputError("invalid_receipt_scope")
+    if fast_commands:
+        cwd, command = fast_commands[name]
+        argv = final.get("argv")
+        if (len(attempts) != 1 or final.get("cwd") != cwd or not isinstance(argv, list)
+                or not argv or not all(clean_text(arg) and arg for arg in argv)):
+            raise InputError("invalid_receipt_scope")
+        executable = command[0]
+        if executable == "python" and (not safe_path(argv[0]) or not re.fullmatch(
+                r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", ntpath.basename(argv[0]), re.I)):
+            raise InputError("invalid_receipt_scope")
+        if (executable != "python" and argv[0] not in (executable, executable + ".cmd")
+                or name == "vitest run" and (not safe_path(argv[-1]) or ntpath.basename(argv[-1]) != "vitest.json")
+                or tuple(argv[1:-1] if name == "vitest run" else argv[1:]) != command[1:]
+                or status == "passed" and name in FAST_CORE_TESTS and executed(counts) <= 0):
+            raise InputError("invalid_receipt_scope")
+    return suite, counts
+
+
+def _valid_seconds(record):
+    return "seconds" not in record or (type(record["seconds"]) in (int, float)
+                                       and (record["seconds"] == 0 or _positive(record["seconds"])))
+
+
+def _suite_scope(row):
+    selected = row.get("selected_suites")
+    suites, modules = row.get("suites"), row.get("modules")
+    changed = row.get("changed_base")
+    if (not isinstance(selected, list) or not selected or any(suite not in SUITES for suite in selected)
+            or len(set(selected)) != len(selected)
+            or not isinstance(suites, dict) or suites.keys() != set(selected) or not isinstance(modules, list)
+            or "changed_base" not in row
+            or (changed is not None and (not clean_text(changed) or not changed or "gui" not in selected))):
+        raise InputError("invalid_receipt_scope")
+
+    lane = row.get("core_lane", FULL_CORE)
+    if not isinstance(lane, str) or lane not in (FULL_CORE, *FAST_CORE_COMMANDS):
+        raise InputError("invalid_receipt_scope")
+    fast_commands = {name: (cwd, argv) for name, cwd, argv in FAST_CORE_COMMANDS.get(lane, ())}
+    if fast_commands:
+        count = row.get("changed_path_count")
+        if (selected != ["core"] or type(count) is not int or count <= 0
+                or any(not isinstance(row.get(key), str) or not FULL_SHA.fullmatch(row[key])
+                       for key in ("core_pr_base", "core_pr_head"))):
+            raise InputError("invalid_receipt_scope")
+
+    # Keep only verifier-owned suite labels and counts in the result.
+    ordered = [suite for suite in SUITES if suite in selected]
+    module_counts = dict.fromkeys(ordered, 0)
+    totals = {suite: dict.fromkeys(COUNT_KEYS, 0) for suite in ordered}
+    names = set()
+    for module in modules:
+        suite, counts = _module_counts(module, selected, names, row["status"], fast_commands)
+        module_counts[suite] += 1
+        for key in COUNT_KEYS:
+            totals[suite][key] += counts[key]
+
+    for suite in ordered:
+        if _counts(suites[suite]) != totals[suite] or (module_counts[suite] == 0 and changed is None):
+            raise InputError("invalid_receipt_scope")
+        if suite != "gui" and not fast_commands and module_counts[suite] != 1:
+            raise InputError("invalid_receipt_scope")
+        # An empty --changed GUI selection is represented by no modules.
+        if row["status"] == "passed" and module_counts[suite] and totals[suite]["ran"] == 0:
+            raise InputError("invalid_receipt_scope")
+
+    if fast_commands:
+        actual = [module["name"] for module in modules]
+        expected = list(fast_commands)
+        commands = [{key: module["attempts"][0][key] for key in ("argv", "cwd")} for module in modules]
+        if (actual != expected[:len(actual)] or (row["status"] == "passed" and actual != expected)
+                or row.get("core_commands") != commands):
+            raise InputError("invalid_receipt_scope")
+        return {"kind": "fast_core", "selected_suites": ordered, "module_counts": module_counts,
+                "changed_gui": False, **{key: row[key] for key in CORE_LANE_FIELDS}}, totals
+
+    changed_gui = changed is not None
+    scope = {"kind": "full" if ordered == list(SUITES) and not changed_gui else "partial",
+             "selected_suites": ordered, "module_counts": module_counts, "changed_gui": changed_gui}
+    if "core_lane" in row:
+        count = row.get("changed_path_count")
+        if "core" not in selected or (count is not None and (type(count) is not int or count < 0)):
+            raise InputError("invalid_receipt_scope")
+        scope.update(core_lane=lane, changed_path_count=count)
+    return scope, totals
+
+
+def _receipt_last_test(modules):
+    for module in modules:
+        if module["suite"] == "core" and module["status"] == "timed_out":
+            test = module["attempts"][-1].get("last_test")
+            if isinstance(test, str) and len(test) <= 512 and test.isascii() and TEST_ID.fullmatch(test.encode("ascii")):
+                return test
+    return None
+
+
+def _last_test(data, mid_line):
+    lines = data.split(b"\n")
+    for line in reversed(lines[int(mid_line):-1]):
+        line = line.removesuffix(b"\r")
+        if len(line) > 512:
+            continue
+        if TEST_ID.fullmatch(line):
+            return line.decode("ascii")
+        match = RUNNER_LINE.fullmatch(line)
+        if match and (match["action"] == b"FINISH") == bool(match["finish"]):
+            return (match["core"] or match["integration"] or match["gui"]).decode("ascii")
+    return None
+
+
+def required_suite_scope(suite):
+    """The receipt coverage a slot running `suite` needs: that suite, complete (no --changed GUI filter)."""
+    return {"suites": [suite], "complete": True}
+
+
+def _valid_required_scope(scope):
+    return (isinstance(scope, dict) and set(scope) == {"suites", "complete"} and type(scope["complete"]) is bool
+            and isinstance(scope["suites"], list) and bool(scope["suites"])
+            and all(suite in SUITES for suite in scope["suites"]) and len(set(scope["suites"])) == len(scope["suites"]))
+
+
+def executed(counts):
+    """Tests that actually ran in one suite's {ran, failed, skipped} totals: a skipped test is counted in ran but
+    proves nothing, so an all-skipped suite executed none."""
+    return counts["ran"] - counts["skipped"]
+
+
+def passed_scenarios(data):
+    """The suites and module names (verify.py's selected_suites and modules[].name) that one clean, passed receipt's
+    bytes show ran and passed with tests that executed, sorted; [] for a dirty or failed receipt. Raises InputError
+    for bytes that are not a valid receipt, like inspect_gate."""
+    # Read the modules from the row that was validated, never from a second, unchecked parse of the bytes.
+    row, status, scope, totals = _validated_receipt(data)
+    if row["dirty"] or status != "passed":
+        return []
+    suites = {suite for suite, counts in totals.items() if not counts["failed"] and executed(counts) > 0}
+    if scope["kind"] == "fast_core":
+        suites.discard("core")
+    modules = set()
+    for module in row["modules"]:
+        counts = _counts(module)
+        if module["status"] == "passed" and not counts["failed"] and executed(counts) > 0:
+            modules.add(module["name"])
+    return sorted(suites | modules)
+
+
+def scope_problem(suite_scope, totals, required, *, allow_fast_core=False):
+    """Why a receipt's coverage cannot satisfy `required`, or None when it does. A required suite the receipt did not
+    run is wrong_scope; a --changed GUI selection against a complete GUI requirement is focused_scope; a required
+    suite with a failure is failed_tests and one in which no test executed (all skipped, or none ran) is zero_tests.
+    Extra suites are fine: a complete CORE-only receipt satisfies a CORE-only requirement, and so does an all-suite
+    receipt, even one whose GUI suite was a --changed selection (the filter narrows GUI only). Malformed totals for a
+    required suite are invalid_receipt_scope, never an exception."""
+    if not _valid_required_scope(required):
+        return "invalid_required_scope"
+    if isinstance(suite_scope, dict) and suite_scope.get("kind") == "fast_core" and not allow_fast_core:
+        return "focused_scope"
+    selected = suite_scope.get("selected_suites", []) if isinstance(suite_scope, dict) else []
+    selected = selected if isinstance(selected, list) else []  # a string would match suites as substrings
+    totals = totals if isinstance(totals, dict) else {}
+    if any(suite not in selected or suite not in totals for suite in required["suites"]):
+        return "wrong_scope"
+    try:
+        for suite in required["suites"]:
+            _counts(totals[suite])
+    except InputError:
+        return "invalid_receipt_scope"
+    if required["complete"] and "gui" in required["suites"] and suite_scope.get("changed_gui") is not False:
+        return "focused_scope"
+    for suite in required["suites"]:
+        if totals[suite]["failed"]:
+            return "failed_tests"
+        if executed(totals[suite]) <= 0:
+            return "zero_tests"
+    return None
