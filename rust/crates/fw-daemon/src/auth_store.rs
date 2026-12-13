@@ -1,6 +1,7 @@
 //! Optional single-owner browser login. The host CLI and daemon serialize all
 //! read/modify/write transactions under the same OS file lock.
 #![forbid(unsafe_code)]
+use crate::http::RuntimeEnvironment;
 use crate::storage::{self, invalid};
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -101,6 +102,9 @@ fn wrap(bytes: &[u8], _: bool) -> io::Result<Vec<u8>> {
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    // Legacy records have no trusted issuer. Keep the store readable but require a new login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<RuntimeEnvironment>,
     digest: Hash,
     epoch: u64,
     start: u64,
@@ -364,6 +368,7 @@ pub(crate) enum AuthResult<T> {
 }
 pub(crate) fn login(
     root: &Path,
+    environment: RuntimeEnvironment,
     source: &str,
     now: u64,
     username: &str,
@@ -395,6 +400,7 @@ pub(crate) fn login(
         s.sessions.remove(0);
     }
     s.sessions.push(Session {
+        environment: Some(environment),
         digest: digest(&id),
         epoch: s.session_epoch,
         start: now,
@@ -438,6 +444,7 @@ pub(crate) fn recover(
 }
 pub(crate) fn session(
     root: &Path,
+    environment: RuntimeEnvironment,
     source: &str,
     now: u64,
     id: Option<&str>,
@@ -451,7 +458,9 @@ pub(crate) fn session(
         if let Some(index) = s
             .sessions
             .iter()
-            .position(|v| equal(&v.digest, &hash).is_ok() && s.active(v, now))
+            .position(|v| {
+                v.environment == Some(environment) && equal(&v.digest, &hash).is_ok() && s.active(v, now)
+            })
         {
             if logout {
                 s.sessions.remove(index);
@@ -470,6 +479,7 @@ pub(crate) fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use RuntimeEnvironment::{Production, Staging};
     const USER: &str = "owner";
     const PASS: &str = "first test password";
     fn fixture() -> (PathBuf, Vec<String>) {
@@ -478,7 +488,7 @@ mod tests {
         (root, codes)
     }
     fn issue(root: &Path) -> String {
-        let AuthResult::Granted(id) = login(root, "a", 1, USER, PASS).unwrap() else {
+        let AuthResult::Granted(id) = login(root, Production, "a", 1, USER, PASS).unwrap() else {
             panic!("login failed")
         };
         id
@@ -523,9 +533,9 @@ mod tests {
         let epoch = before.state.session_epoch;
         let key = before.key;
         drop(before);
-        assert!(session(&root, "a", 2, Some(&id), false).unwrap().0);
+        assert!(session(&root, Production, "a", 2, Some(&id), false).unwrap().0);
         assert!(matches!(
-            login(&root, "a", 3, "wrong", PASS).unwrap(),
+            login(&root, Production, "a", 3, "wrong", PASS).unwrap(),
             AuthResult::Denied
         ));
         assert!(matches!(
@@ -547,11 +557,11 @@ mod tests {
             AuthResult::Locked
         ));
         assert!(matches!(
-            login(&root, "b", 5, USER, "new").unwrap(),
+            login(&root, Production, "b", 5, USER, "new").unwrap(),
             AuthResult::Locked
         ));
         assert_eq!(
-            session(&root, "a", 4, Some(&id), false).unwrap(),
+            session(&root, Production, "a", 4, Some(&id), false).unwrap(),
             (false, 0)
         );
         let after = Transaction::load(&root).unwrap();
@@ -564,19 +574,19 @@ mod tests {
         let mut now = 1;
         for delay in [30, 60, 120, 240, 480, 900, 900] {
             assert!(matches!(
-                login(&root, "a", now, USER, "wrong").unwrap(),
+                login(&root, Production, "a", now, USER, "wrong").unwrap(),
                 AuthResult::Denied
             ));
             assert!(matches!(
-                login(&root, "a", now, USER, PASS).unwrap(),
+                login(&root, Production, "a", now, USER, PASS).unwrap(),
                 AuthResult::Locked
             ));
-            assert_eq!(session(&root, "a", now, None, false).unwrap().1, delay);
-            assert_eq!(session(&root, "b", now, None, false).unwrap().1, 0);
+            assert_eq!(session(&root, Production, "a", now, None, false).unwrap().1, delay);
+            assert_eq!(session(&root, Production, "b", now, None, false).unwrap().1, 0);
             now += delay;
         }
         reset_password(&root, "new").unwrap();
-        assert_eq!(session(&root, "a", now - 1, None, false).unwrap().1, 0);
+        assert_eq!(session(&root, Production, "a", now - 1, None, false).unwrap().1, 0);
         disable(&root).unwrap();
         assert!(!enabled(&root).unwrap());
     }
@@ -622,15 +632,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_store_rejects_foreign_and_unscoped_sessions() {
+        let (root, _) = fixture();
+        for (issuer, other) in [(Production, Staging), (Staging, Production)] {
+            let AuthResult::Granted(id) = login(&root, issuer, "a", 1, USER, PASS).unwrap() else {
+                panic!("login failed")
+            };
+            let valid = |env| session(&root, env, "a", 2, Some(&id), false).unwrap().0;
+            assert!(!valid(other));
+            session(&root, other, "a", 2, Some(&id), true).unwrap();
+            assert!(valid(issuer));
+
+            // Serialize a record without the environment field, as before the migration.
+            let mut tx = Transaction::load(&root).unwrap();
+            tx.state.sessions.last_mut().unwrap().environment = None;
+            tx.save().unwrap();
+            drop(tx);
+            assert!(!valid(issuer));
+            assert!(!valid(other));
+        }
+    }
+
+    #[test]
     fn session_touch_is_throttled() {
         let (root, _) = fixture();
         let id = issue(&root);
         let path = directory(&root).join(STORE);
         let before = fs::read(&path).unwrap();
         let due = 1 + SESSION_TOUCH_INTERVAL_SECS;
-        assert!(session(&root, "a", due - 1, Some(&id), false).unwrap().0);
+        assert!(session(&root, Production, "a", due - 1, Some(&id), false).unwrap().0);
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(session(&root, "a", due, Some(&id), false).unwrap().0);
+        assert!(session(&root, Production, "a", due, Some(&id), false).unwrap().0);
         assert_eq!(
             Transaction::load(&root).unwrap().state.sessions[0].last,
             due
@@ -641,7 +673,7 @@ mod tests {
         let (root, _) = fixture();
         let id = issue(&root);
         assert!(
-            !session(&root, "a", 1 + IDLE_SECS, Some(&id), false)
+            !session(&root, Production, "a", 1 + IDLE_SECS, Some(&id), false)
                 .unwrap()
                 .0
         );

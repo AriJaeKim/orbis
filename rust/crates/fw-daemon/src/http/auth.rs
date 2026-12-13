@@ -1,7 +1,7 @@
 //! Browser sessions are checked once per request before normal API preflight.
 //! Never turn a browser login into a bearer credential.
 #![forbid(unsafe_code)]
-use super::{BearerToken, Head, Response, error, json_response, parse};
+use super::{BearerToken, Head, Response, RuntimeEnvironment, error, json_response, parse};
 use crate::auth_store::{self, AuthResult};
 use serde::Deserialize;
 use serde_json::json;
@@ -12,14 +12,13 @@ use super::{
     AUTH_LOGIN as LOGIN, AUTH_LOGOUT as LOGOUT, AUTH_RESET as RESET, AUTH_STATUS as STATUS,
 };
 const MAX_BODY: u64 = 8 * 1024;
-const COOKIE: &str = "fw_session";
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Browser {
     Legacy,
     Denied,
     Session([u8; auth_store::DIGEST_BYTES]),
 }
-pub(super) fn credential(header: Option<&str>) -> Option<&str> {
+pub(super) fn credential<'a>(header: Option<&'a str>, cookie_name: &str) -> Option<&'a str> {
     let mut id = None;
     for pair in header?.split(';') {
         let pair = pair.trim_matches([' ', '\t']);
@@ -27,7 +26,7 @@ pub(super) fn credential(header: Option<&str>) -> Option<&str> {
             continue;
         }
         let (name, value) = pair.split_once('=')?;
-        if name == COOKIE && id.replace(value).is_some() {
+        if name == cookie_name && id.replace(value).is_some() {
             return None;
         }
     }
@@ -47,8 +46,8 @@ pub(super) fn scoped(
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
     if !token.authorizes(head.authorization)
-        && let Some(id) = credential(head.cookie)
-        && let Ok((true, _)) = auth_store::session(root, source, now, Some(id), false)
+        && let Some(id) = credential(head.cookie, token.environment.session_cookie())
+        && let Ok((true, _)) = auth_store::session(root, token.environment, source, now, Some(id), false)
     {
         scoped.browser = Browser::Session(Sha256::digest(id).into());
     }
@@ -78,12 +77,12 @@ pub(super) fn preflight(head: &Head<'_>) -> Result<usize, Response> {
     }
     Ok(n as usize)
 }
-fn cookie(response: &mut Response, id: &str, secure: bool) {
+fn cookie(response: &mut Response, cookie_name: &str, id: &str, secure: bool) {
     let secure = if secure { "; Secure" } else { "" };
     let expiry = if id.is_empty() { "; Max-Age=0" } else { "" };
     response.headers.push((
         "Set-Cookie",
-        format!("{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict{secure}{expiry}"),
+        format!("{cookie_name}={id}; Path=/; HttpOnly; SameSite=Strict{secure}{expiry}"),
     ))
 }
 #[derive(Deserialize)]
@@ -105,6 +104,7 @@ pub(super) fn respond(
     source: &str,
     now: u64,
     tls: bool,
+    environment: RuntimeEnvironment,
 ) -> Response {
     let head = match parse(raw) {
         Ok(h) => h,
@@ -113,7 +113,6 @@ pub(super) fn respond(
     if let Err(e) = preflight(&head) {
         return e;
     }
-    let mut secure = tls;
     let mut origin = None;
     let mut host = None;
     let mut json_type = None;
@@ -132,9 +131,6 @@ pub(super) fn respond(
             && origin.replace(v.trim()).is_some()
         {
             return error(403, "origin_mismatch");
-        }
-        if k.eq_ignore_ascii_case("x-forwarded-proto") && v.trim().eq_ignore_ascii_case("https") {
-            secure = true
         }
         if k.eq_ignore_ascii_case("content-type")
             && json_type
@@ -159,7 +155,8 @@ pub(super) fn respond(
     {
         return error(400, "expected_json");
     }
-    handle(&head, root, source, now, secure).unwrap_or_else(|_| error(503, "auth_unavailable"))
+    handle(&head, root, source, now, tls || head.secure_cookie, environment)
+        .unwrap_or_else(|_| error(503, "auth_unavailable"))
 }
 fn handle(
     head: &Head<'_>,
@@ -167,6 +164,7 @@ fn handle(
     source: &str,
     now: u64,
     secure: bool,
+    environment: RuntimeEnvironment,
 ) -> io::Result<Response> {
     let Some(root) = root.filter(|p| !matches!(auth_store::enabled(p), Ok(false))) else {
         return Ok(if head.path == STATUS {
@@ -178,10 +176,11 @@ fn handle(
             error(409, "auth_disabled")
         });
     };
-    let id = credential(head.cookie);
+    let cookie_name = environment.session_cookie();
+    let id = credential(head.cookie, cookie_name);
     Ok(match head.path {
         STATUS => {
-            let (authenticated, remaining) = auth_store::session(root, source, now, id, false)?;
+            let (authenticated, remaining) = auth_store::session(root, environment, source, now, id, false)?;
             json_response(
                 200,
                 &json!({"enabled":true,"authenticated":authenticated,"lockout_remaining_s":remaining}),
@@ -191,10 +190,10 @@ fn handle(
             let Ok(c) = serde_json::from_slice::<Credentials>(head.body) else {
                 return Ok(error(400, "invalid_login"));
             };
-            match auth_store::login(root, source, now, &c.username, &c.password)? {
+            match auth_store::login(root, environment, source, now, &c.username, &c.password)? {
                 AuthResult::Granted(id) => {
                     let mut r = json_response(200, &json!({"authenticated":true}));
-                    cookie(&mut r, &id, secure);
+                    cookie(&mut r, cookie_name, &id, secure);
                     r
                 }
                 AuthResult::Denied => error(401, "unauthorized"),
@@ -202,9 +201,9 @@ fn handle(
             }
         }
         LOGOUT => {
-            auth_store::session(root, source, now, id, true)?;
+            auth_store::session(root, environment, source, now, id, true)?;
             let mut r = json_response(200, &json!({"authenticated":false}));
-            cookie(&mut r, "", secure);
+            cookie(&mut r, cookie_name, "", secure);
             r
         }
         RESET => {
@@ -217,7 +216,7 @@ fn handle(
             match auth_store::recover(root, source, now, &c.recovery_code, &c.new_password)? {
                 AuthResult::Granted(codes) => {
                     let mut r = json_response(200, &json!({"recovery_codes":codes}));
-                    cookie(&mut r, "", secure);
+                    cookie(&mut r, cookie_name, "", secure);
                     r
                 }
                 AuthResult::Denied => error(401, "unauthorized"),

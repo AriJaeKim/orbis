@@ -1,0 +1,276 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+const html = fs.readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+function between(start, end) {
+  const a = html.indexOf(start);
+  const b = html.indexOf(end, a);
+  assert.ok(a >= 0 && b > a, start);
+  return html.slice(a, b);
+}
+const network = between('<script id="fwNetwork">', "</script>").split("\n").slice(1).join("\n");
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const response = (status, data) => ({ status, ok: status === 200, json: async () => data });
+const hang = () => new Promise(() => {});
+
+function setup(t, fetch) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const window = new EventTarget();
+  const document = new EventTarget();
+  Object.assign(window, { fetch, document, location: { origin: "https://example.test" },
+    setTimeout, clearTimeout, URL, AbortController, DOMException, CustomEvent, window });
+  const ctx = vm.createContext(window);
+  vm.runInContext(network, ctx);
+  return ctx;
+}
+
+test("a rejected login or reset is submitted once without cookie refresh", async t => {
+  const calls = [];
+  const ctx = setup(t, async input => {
+    calls.push(input);
+    return response(input === "/" ? 200 : 401);
+  });
+  const inputs = ["/v1/auth/login", "https://example.test/v1/auth/reset",
+    new Request("https://example.test/v1/auth/login", { method: "POST" }),
+    new URL("https://example.test/v1/auth/login"), "/v1/other/../auth/reset"];
+  for (const input of inputs) {
+    const result = await ctx.fetch(input, { method: "POST", body: "{}" });
+    assert.equal(result.status, 401);
+  }
+  assert.deepEqual(calls, inputs);
+});
+
+test("a hung HEAD releases the shared refresh at the deadline and the next 401 recovers", async t => {
+  const heads = [];
+  let requests = 0;
+  const ctx = setup(t, async (url, init) => {
+    if (url !== "/") return response(++requests <= 2 ? 401 : 200);
+    heads.push(init);
+    return heads.length === 1 ? hang() : response(200);
+  });
+  const pending = ctx.fetch("/v1/threads");
+  await tick();
+  assert.equal(heads[0].method, "HEAD");
+  const timeout = Number(network.match(/AUTH_REFRESH_TIMEOUT_MS = (\d+)/)[1]);
+  t.mock.timers.tick(timeout - 1);
+  assert.equal(heads[0].signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal((await pending).status, 401);
+  assert.equal(heads[0].signal.aborted, true);
+  assert.equal((await ctx.fetch("/v1/threads")).status, 200);
+  assert.equal(heads.length, 2);
+  assert.equal(requests, 3);
+});
+
+test("aborting one waiter leaves a single refresh and one retry for the other", async t => {
+  let release;
+  const calls = [];
+  const ctx = setup(t, async url => {
+    calls.push(url);
+    if (url === "/") return new Promise(resolve => { release = resolve; });
+    return response(calls.length > 3 ? 200 : 401);
+  });
+  const controller = new AbortController();
+  const cancelled = ctx.fetch("/api/status", { signal: controller.signal });
+  const other = ctx.fetch("/v1/threads");
+  await tick();
+  controller.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  release(response(200));
+  assert.equal((await other).status, 200);
+  assert.deepEqual(calls, ["/api/status", "/v1/threads", "/", "/v1/threads"]);
+});
+
+function chats(t, fetch) {
+  const ctx = setup(t, fetch);
+  const retry = new EventTarget();
+  const banner = { hidden: true, querySelector: () => retry };
+  ctx.document.getElementById = id => id === "chatsThreadError" ? banner : null;
+  Object.assign(ctx, {
+    banner, retry, searchInput: null, pendingThreadPress: null, renderedThreads: new Map(),
+    listEl: { innerHTML: "Loading threads…", querySelectorAll: () => [], querySelector: () => null },
+    collectRunningIdSet: () => new Set(), collectSubagentEntries: () => [], normStatus: () => "idle",
+    isRunningStatus: () => false, isFailedStatus: () => false, formatThreadSource: () => "Native",
+    esc: String, t3Recent() {}, updateFloatingPill() {}, renderSideChatsBar() {}, loadThread() {},
+    fetchSchedulesForChats() {}, demo: false, isOrchVisible: () => false, setStatus(text) { ctx.status = text; }
+  });
+  vm.runInContext([
+    between("let allThreads = [];", "const LONG_PRESS_MS"),
+    between("const THREAD_LIST_LIMIT =", "const threadActionDialog"),
+    "let archivedThreads = [];",
+    between("let lastThreadMarkup =", "function openScheduleAsThread"),
+    between("const THREAD_FETCH_TIMEOUT_MS =", "function updateFloatingPill()"),
+    between("const CHAT_STATUS_TIMEOUT_MS =", "function copySelectOptions"),
+  ].join("\n"), ctx);
+  return ctx;
+}
+
+for (const failure of ["hang", "503"]) {
+  test("threads render during overlapping polls with delegates " + failure, async t => {
+    let release, delegateSignal, count = 0;
+    const ctx = chats(t, async (url, init) => {
+      if (url.startsWith("/v1/delegates")) {
+        delegateSignal = init.signal;
+        return failure === "hang" ? hang() : response(503);
+      }
+      count++;
+      return new Promise(resolve => { release = resolve; });
+    });
+    const pending = ctx.fetchThreads();
+    ctx.fetchThreads();
+    ctx.fetchThreads(true);
+    assert.equal(count, 1);
+    release(response(200, { threads: [{ id: "ok", title: "Healthy thread" }] }));
+    await pending;
+    assert.match(ctx.listEl.innerHTML, /Healthy thread/);
+    assert.equal(ctx.banner.hidden, true);
+    if (failure === "hang") {
+      t.mock.timers.tick(vm.runInContext("THREAD_FETCH_TIMEOUT_MS", ctx));
+      await tick();
+      assert.ok(delegateSignal.aborted);
+      assert.match(ctx.listEl.innerHTML, /Healthy thread/);
+    }
+  });
+}
+
+for (const failure of ["503", "body timeout", "network", "malformed"]) {
+  test("thread " + failure + " offers Retry and a successful retry clears it", async t => {
+    let attempts = 0;
+    const ctx = chats(t, async url => {
+      if (url.startsWith("/v1/delegates")) return response(200, { delegates: [] });
+      if (attempts++) return response(200, [{ id: "back", title: "Recovered" }]);
+      if (failure === "malformed") return response(200, { threads: [null] });
+      if (failure === "network") throw new Error("offline");
+      return failure === "503" ? response(503) : { ok: true, json: hang };
+    });
+    const pending = ctx.fetchThreads();
+    await tick();
+    if (failure === "body timeout") t.mock.timers.tick(vm.runInContext("THREAD_FETCH_TIMEOUT_MS", ctx));
+    await pending;
+    assert.equal(ctx.banner.hidden, false);
+    assert.doesNotMatch(ctx.listEl.innerHTML, /Loading threads/);
+    ctx.retry.dispatchEvent(new Event("click"));
+    await tick();
+    assert.equal(attempts, 2);
+    assert.equal(ctx.banner.hidden, true);
+    assert.match(ctx.listEl.innerHTML, /Recovered/);
+  });
+}
+
+test("online, pageshow, bfcache restore, visibility and resume recover status and threads", async t => {
+  const calls = [];
+  const ctx = chats(t, async url => {
+    calls.push(url.split("?")[0]);
+    return response(200, { connected: true, threads: [], delegates: [] });
+  });
+  for (const [target, type, persisted] of [[ctx, "online"], [ctx, "pageshow", false],
+    [ctx, "pageshow", true], [ctx.document, "visibilitychange"], [ctx.document, "resume"]]) {
+    calls.length = 0;
+    target.dispatchEvent(Object.assign(new Event(type), { persisted }));
+    assert.ok(calls.includes("/api/status") && calls.includes("/v1/threads"));
+    await tick();
+    assert.equal(ctx.status, "Connected");
+  }
+});
+
+test("reconnect during stale status and thread reads queues just one fresh read of each", async t => {
+  const status = [], threads = [];
+  const ctx = chats(t, async url => {
+    if (url.startsWith("/v1/delegates")) return response(200, []);
+    const pending = url === "/api/status" ? status : threads;
+    return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+  });
+  ctx.isOrchVisible = () => true;
+  ctx.refreshOrchLiveStatus();
+  ctx.fetchThreads();
+  const reconnect = () => {
+    ctx.dispatchEvent(new Event("online"));
+    ctx.dispatchEvent(new Event("pageshow"));
+    ctx.document.dispatchEvent(new Event("resume"));
+  };
+  reconnect();
+  assert.deepEqual([status.length, threads.length], [1, 1]);
+  status[0].reject(new Error("stale socket"));
+  await tick();
+  assert.deepEqual([status.length, threads.length], [2, 1]);
+  threads[0].reject(new Error("stale socket"));
+  await tick();
+  assert.deepEqual([status.length, threads.length], [2, 2]);
+  reconnect();
+  status[1].resolve(response(200, { connected: true }));
+  threads[1].resolve(response(200, [{ id: "fresh", title: "After resume" }]));
+  await tick();
+  assert.deepEqual([status.length, threads.length], [2, 2]);
+  assert.equal(ctx.status, "Connected");
+  assert.equal(ctx.banner.hidden, true);
+  assert.match(ctx.listEl.innerHTML, /After resume/);
+});
+
+test("a slow schedule poll cannot overwrite a newer refresh", async t => {
+  const pending = [];
+  const ctx = chats(t, async url => {
+    assert.equal(url, "/v1/schedules");
+    return new Promise(resolve => pending.push(resolve));
+  });
+  vm.runInContext(between("let allSchedules = [];", "function normStatus") +
+    between("async function fetchSchedulesForChats", "window.__fwRefreshChatThreadsList ="), ctx);
+  const older = ctx.fetchSchedulesForChats();
+  const newer = ctx.fetchSchedulesForChats(true);
+  pending[1](response(200, { items: [{ id: "new" }] }));
+  await newer;
+  assert.equal(vm.runInContext("allSchedules[0].id", ctx), "new");
+  pending[0](response(200, { items: [{ id: "old" }] }));
+  await older;
+  assert.equal(vm.runInContext("allSchedules[0].id", ctx), "new");
+});
+
+test("an uncertain prompt stays out of the offline queue and retries once in its original thread", async t => {
+  const ctx = setup(t, async () => response(200));
+  const receipt = { setAttribute() {}, append(button) { this.retry = button; } };
+  const entry = { row: { querySelector: () => receipt, append() {} } };
+  const sent = [], queued = [];
+  ctx.document.createElement = () => new EventTarget();
+  Object.assign(ctx, {
+    navigator: { onLine: false }, draft: {}, inline: {}, stream: { contains: () => true },
+    isAdhocRoutingActive: () => false, addEntry: () => entry, afterSendPaint() {}, jumpToLatest() {},
+    setOrchSendRunning() {}, setStatus() {}, $: () => null, __fwActiveChatThreadId: "one",
+    __fwPromotePendingPrompt: (...args) => queued.push(args),
+    submitComposer: async (_, opts) => {
+      sent.push([opts.promptId, opts.targetThreadId]);
+      return sent.length === 1 ? { ok: false, networkError: true } : { ok: true };
+    }
+  });
+  vm.runInContext(between("const liveDispatchKeys = new Set();", "window.__fwOrchAddEntry = addEntry;"), ctx);
+  await ctx.dispatchLiveOrchPrompt("once", { promptId: "same-id" });
+  assert.equal(queued.length, 0);
+  assert.match(receipt.textContent, /Delivery unknown/);
+  assert.equal(receipt.retry.textContent, "Retry");
+  ctx.navigator.onLine = true;
+  ctx.dispatchEvent(new Event("online"));
+  ctx.dispatchEvent(new Event("fw:live-connected"));
+  await tick();
+  assert.deepEqual(sent, [["same-id", undefined]]);
+  receipt.retry.dispatchEvent(new Event("click"));
+  receipt.retry.dispatchEvent(new Event("click"));
+  await tick();
+  assert.deepEqual(sent, [["same-id", undefined], ["same-id", "one"]]);
+  assert.equal(receipt.textContent, "Sent");
+});
+
+test("a successful response from before a thread edit cannot undo the edit", async t => {
+  let release;
+  const ctx = chats(t, async url => {
+    if (url.startsWith("/v1/delegates")) return response(503);
+    if (release) return response(200, [{ id: "one", title: "Edited" }]);
+    return new Promise(resolve => { release = resolve; });
+  });
+  const first = ctx.fetchThreads();
+  vm.runInContext("threadPolls.clear()", ctx);
+  await ctx.fetchThreads(true);
+  release(response(200, [{ id: "one", title: "Old title" }]));
+  await first;
+  assert.match(ctx.listEl.innerHTML, /Edited/);
+  assert.doesNotMatch(ctx.listEl.innerHTML, /Old title/);
+});
