@@ -52,6 +52,10 @@ use crate::{
     design_docs::{
         DESIGN_DOC_ALLOW, DesignDocStore, MAX_DESIGN_DOC_BODY_BYTES, respond_design_doc,
     },
+    memory_files::{
+        MAX_MEMORY_FILE_BODY_BYTES, MEMORY_LIST_ALLOW, MEMORY_SLOT_ALLOW, MemoryFileStore,
+        respond_memory_list, respond_memory_slot,
+    },
     device_routes::{
         DEVICE_ACTION_SUFFIX, DEVICE_SCREENSHOT_SUFFIX, DEVICES_ITEM_PREFIX, DEVICES_PATH,
         MAX_CONCURRENT_DEVICE_OPS, MAX_DEVICE_BODY_BYTES,
@@ -952,6 +956,8 @@ enum Resource<'a> {
     Projects,
     Project(&'a str),
     ProjectDesignDoc(&'a str),
+    MemoryFiles,
+    MemoryFile(&'a str),
     FilePolicy,
     FileCheck,
     FileSession,
@@ -1325,6 +1331,18 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
+            if path == "/v1/memory-files" || path == "/api/memory-files" {
+                return Some(Resource::MemoryFiles);
+            }
+            if let Some(slot_key) = path
+                .strip_prefix("/v1/memory-files/")
+                .or_else(|| path.strip_prefix("/api/memory-files/"))
+            {
+                if !slot_key.is_empty() && !slot_key.contains('/') {
+                    return Some(Resource::MemoryFile(slot_key));
+                }
+                return None;
+            }
             if let Some(rest) = path
                 .strip_prefix(PROJECTS_PREFIX)
                 .or_else(|| path.strip_prefix(API_PROJECTS_PREFIX))
@@ -1531,6 +1549,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Projects => "GET, HEAD, POST",
         Resource::Project(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
+        Resource::MemoryFiles => MEMORY_LIST_ALLOW,
+        Resource::MemoryFile(_) => MEMORY_SLOT_ALLOW,
         Resource::WakeStatus => "GET, HEAD",
         Resource::WakePoll | Resource::WakeDelivery => "POST",
         Resource::T3Detail(_) => ALLOW,
@@ -1694,6 +1714,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Projects => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Project(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
+        Resource::MemoryFiles => matches!(method, "GET" | "HEAD"),
+        Resource::MemoryFile(_) => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
         Resource::T3Detail(_) => matches!(method, "GET" | "HEAD"),
@@ -1806,6 +1828,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
         Resource::Projects | Resource::Project(_) => projects::LIMIT,
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
+        Resource::MemoryFile(_) => MAX_MEMORY_FILE_BODY_BYTES,
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
         Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
         Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
@@ -2357,6 +2380,8 @@ fn representation(
         | Resource::Projects
         | Resource::Project(_)
         | Resource::ProjectDesignDoc(_)
+        | Resource::MemoryFiles
+        | Resource::MemoryFile(_)
         | Resource::WorkspaceTree
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -2829,6 +2854,8 @@ fn preflight_head<'a>(
                 | Resource::Projects
                 | Resource::Project(_)
                 | Resource::ProjectDesignDoc(_)
+                | Resource::MemoryFiles
+                | Resource::MemoryFile(_)
                 | Resource::WorkspaceTree
                 | Resource::WorkspaceFile
                 | Resource::WorkspaceGit
@@ -6278,6 +6305,20 @@ fn respond_preflighted(
     }
     if let Resource::ProjectDesignDoc(project_id) = res {
         return respond_design_doc(head, project_id, design_docs, now);
+    }
+    if res == Resource::MemoryFiles {
+        let store = design_docs
+            .and_then(|d| d.root().parent())
+            .or_else(|| rag_policy.map(RagPolicyStore::state_dir))
+            .map(MemoryFileStore::new);
+        return respond_memory_list(head, store.as_ref());
+    }
+    if let Resource::MemoryFile(slot_key) = res {
+        let store = design_docs
+            .and_then(|d| d.root().parent())
+            .or_else(|| rag_policy.map(RagPolicyStore::state_dir))
+            .map(MemoryFileStore::new);
+        return respond_memory_slot(head, slot_key, store.as_ref(), now);
     }
     if res == Resource::FileSession {
         return match token {
