@@ -65567,16 +65567,16 @@ function subsCardPreview(item) {
     loading.textContent = "Loading live repo, PRs & worktrees…";
     gBody.appendChild(loading);
 
-    let gitInfo = { ok: false, branch: "main", dirty: 0, ahead: 0, behind: 0, root: "fleet-watch" };
+    let gitInfo = { ok: false, root: null, branch: null, dirty: null, ahead: null, behind: null };
     let liveSnap = null;
     try { liveSnap = (typeof liveData !== "undefined" && liveData) ? liveData : null; } catch (_) {}
 
     if (!isDemo) {
       const [gr, lr] = await Promise.all([
-        fetch("/api/workspace/git?root=" + encodeURIComponent(curRoot || ""), { credentials: "same-origin", cache: "no-store" }).then((r) => r.json()).catch(() => gitInfo),
+        fetch("/api/workspace/git?root=" + encodeURIComponent(curRoot || ""), { credentials: "same-origin", cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => null),
         liveSnap ? Promise.resolve(liveSnap) : fetch("/api/live", { credentials: "same-origin", cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => ({}))
       ]);
-      gitInfo = gr || gitInfo;
+      if (gr?.ok === true) gitInfo = gr;
       liveSnap = lr || {};
     } else {
       gitInfo = { ok: true, root: "fleet-watch-demo", branch: "main", dirty: 0, ahead: 0, behind: 0 };
@@ -65597,7 +65597,7 @@ function subsCardPreview(item) {
     bTop.className = "orch-t3-card-top";
     const bName = document.createElement("span");
     bName.className = "orch-t3-card-title";
-    bName.textContent = (gitInfo.root || "repo") + " · " + (gitInfo.branch || "unknown");
+    bName.textContent = gitInfo.ok ? (gitInfo.root || "?") + " · " + (gitInfo.branch || "?") : "Unavailable";
     const bPill = document.createElement("span");
     const dirty = typeof gitInfo.dirty === "number" ? gitInfo.dirty : null;
     bPill.className = "orch-t3-pill " + (dirty === 0 ? "is-ok" : "is-warn");
@@ -65651,7 +65651,7 @@ function subsCardPreview(item) {
     }
 
     // Active Worktrees
-    const wts = items(liveSnap.worktrees);
+    const wts = liveSnap.worktrees?.ok === false ? null : items(liveSnap.worktrees);
     const secW = document.createElement("div");
     secW.className = "orch-t3-section";
     secW.textContent = "Active Worktrees (" + (wts ? liveSnap.worktrees.total_count ?? wts.length : "?") + ")";

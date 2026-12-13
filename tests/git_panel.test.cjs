@@ -21,7 +21,7 @@ function element() {
   };
 }
 
-async function render(snapshot, response) {
+async function render(snapshot, response, gitResponse) {
   const gBody = element();
   const requests = [];
   await panel.runInNewContext({
@@ -32,7 +32,8 @@ async function render(snapshot, response) {
         if (!response) throw new Error("offline");
         return response;
       }
-      return { json: async () => ({ root: "orbis", branch: "dev" }) };
+      if (!gitResponse) throw new Error("offline");
+      return gitResponse;
     },
   });
   if (!snapshot) assert.deepEqual(requests, [{ credentials: "same-origin", cache: "no-store" }]);
@@ -42,7 +43,7 @@ async function render(snapshot, response) {
 test("live drawer uses the total, repo and path, and PR head branch", async () => {
   const text = await render(null, { ok: true, json: async () => ({
     open_prs: { ok: true, items: [{ number: 7, title: "Fix", headRefName: "fix/drawer" }] },
-    worktrees: { total_count: 19, shown_count: 1, items: [{ name: "drawer", repo: "orbis", path: "/wt/drawer" }] },
+    worktrees: { ok: true, total_count: 19, shown_count: 1, items: [{ name: "drawer", repo: "orbis", path: "/wt/drawer" }] },
   }) });
   for (const label of ["Open PRs (1)", "#7 Fix", "fix/drawer", "Active Worktrees (19)", "orbis \u00b7 /wt/drawer"]) {
     assert.ok(text.includes(label), text);
@@ -72,4 +73,24 @@ test("known empty arrays stay zero and missing PRs leave worktrees visible", asy
   assert.match(partial, /Open PRs \(\?\)/);
   assert.match(partial, /Active Worktrees \(1\)/);
   assert.match(partial, /feature/);
+});
+
+test("failed worktree scans hide zero and partial counts", async () => {
+  for (const items of [[], [{ name: "partial" }]]) {
+    const text = await render({ worktrees: { ok: false, items, total_count: items.length } });
+    assert.match(text, /Active Worktrees \(\?\)\nWorktree status unavailable\./);
+    assert.doesNotMatch(text, /No active|partial/);
+  }
+});
+
+test("Git failures cannot claim a clean checkout or zero divergence", async () => {
+  const clean = { ok: true, root: "orbis", branch: "dev", dirty: 0, ahead: 0, behind: 0 };
+  for (const response of [undefined, { ok: false, json: async () => clean },
+    { ok: true, json: async () => ({ ...clean, ok: false }) }]) {
+    const text = await render({}, null, response);
+    assert.match(text, /Unavailable\nUNKNOWN\nAhead \? \u00b7 Behind \?/);
+    assert.doesNotMatch(text, /fleet-watch|CLEAN|orbis/);
+  }
+  const text = await render({}, null, { ok: true, json: async () => clean });
+  assert.match(text, /orbis \u00b7 dev\nCLEAN\nAhead 0 \u00b7 Behind 0/);
 });

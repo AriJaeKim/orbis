@@ -201,7 +201,7 @@ fn resolve_github_repo(get: impl Fn(&str) -> Option<String>) -> String {
         .filter_map(get)
         .find(|repo| {
             let valid = |part: &str| {
-                !part.is_empty()
+                part.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
                     && part
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -681,7 +681,9 @@ mod tests {
             })
         };
         assert_eq!(resolve("org_1/project.v2-rc"), "org_1/project.v2-rc");
+        assert_eq!(resolve("9Org/2project_v1"), "9Org/2project_v1");
         for bad in [
+            "--help/repo", "../repo", "owner/..", "./repo", "owner/-flag", "_org/repo", "a/.git",
             "", "owner", "/repo", "org/", "a/b/c", "a/b c", "a/b?", "a/\u{e9}", "a/b\n",
         ] {
             assert_eq!(resolve(bad), "legacy/repo");
