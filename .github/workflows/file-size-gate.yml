@@ -49,6 +49,10 @@ jobs:
           if [[ "$BASE_REF" == main && "$HEAD_REPO" == "$GITHUB_REPOSITORY" &&
                 ( "$HEAD_REF" == dev || "$HEAD_REF" == release/* ) ]] &&
              git merge-base --is-ancestor "$HEAD_SHA" origin/dev; then
+            if [[ "$(git rev-parse HEAD^2)" != "$HEAD_SHA" ]]; then
+              echo "Release merge parent differs from the pull request head SHA"
+              exit 1
+            fi
             run_gate origin/dev --release-mode --dev-sha origin/dev --main-sha origin/main
           elif [[ "$BASE_REF" == dev && "$BASE_SHA" == "$BOOTSTRAP_PRE_GATE_SHA" ]] &&
                ! git cat-file -e "$BASE_SHA:tools/file_size/__main__.py" &&

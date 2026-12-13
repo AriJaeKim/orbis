@@ -74,6 +74,8 @@ def verify(base, new, now, *, bootstrap=False, main=None):
     diff_check.compare(base, new, renames)
     retired = base.retired.copy()
     moved = {old: p for p, old in renames.items()}
+    for destination in renames:
+        require(destination not in base.history, f"{destination}: rename destination has waiver history")
     expected_history = {moved.get(p, p) for p in base.history}
     require(expected_history <= new.history.keys(), "history key removed")
     main_ids = main.identities() if main else {}

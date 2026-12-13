@@ -15,6 +15,16 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "strict ceiling"):
             release(dev, snapshot(570), dev, NOW)
 
+    def test_release_honors_both_active_ceilings(self):
+        main = issue(snapshot(610), grant(allowance=10))
+        dev = issue(changed(main, 640), grant(kind="renew"))
+        with self.assertRaisesRegex(ValueError, "strict ceiling 610"):
+            release(dev, main, dev, NOW)
+        release(dev, main, changed(dev, 610), NOW)
+        release(dev, snapshot(), changed(dev, 630), NOW)
+        with self.assertRaisesRegex(ValueError, "strict ceiling 610"):
+            release(dev, snapshot(560), dev, NOW)
+
     def test_expired_debt_on_both_parents(self):
         dev = issue(snapshot(630), grant())
         later = NOW + timedelta(days=15)
@@ -39,6 +49,18 @@ class Release(unittest.TestCase):
         main = snapshot(480, name="b.py", mode=None)
         main.retired["a.py"] = "b.py"
         with self.assertRaisesRegex(ValueError, "retired"):
+            release(dev, main, dev, NOW)
+
+    def test_retired_identity_survives_divergent_paths(self):
+        main = snapshot(480, mode=None)
+        dev = snapshot(480, name="b.py", mode=None)
+        main.retired["a.py"] = "a.py"
+        dev.retired["a.py"] = "b.py"
+        main.history["a.py"] = [grant()]
+        dev.history["b.py"] = [grant()]
+        release(dev, main, dev, NOW)
+        dev.history.clear()
+        with self.assertRaisesRegex(ValueError, "history"):
             release(dev, main, dev, NOW)
 
     def test_no_resurrection_or_erasure(self):

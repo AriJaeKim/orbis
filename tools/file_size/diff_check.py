@@ -75,10 +75,9 @@ def hunks(base, tree, old, new):
                 yield removed, added
             expected = tuple(int(n or 1) for n in match.groups())
             removed, added = [], []
-        elif expected and line.startswith(b"+"):
-            added.append(measured(decode(line[1:])))
-        elif expected and line.startswith(b"-"):
-            removed.append(measured(decode(line[1:])))
+        elif expected and line.startswith((b"+", b"-")):
+            target = added if line.startswith(b"+") else removed
+            target.append(measured(decode(line[1:].removesuffix(b"\r"))))
     require(expected == (len(removed), len(added)), f"{new}: missing or malformed diff")
     yield removed, added
 

@@ -9,8 +9,8 @@ def controls(tree):
 
 
 def reconcile(dev, main, origins):
-    for identity, last in main.retired.items():
-        require(dev.retired.get(identity) == last, f"{identity}: retired lineage lost")
+    for identity in main.retired:
+        require(identity in dev.retired, f"{identity}: retired lineage lost")
     dev_ids = dev.identities()
     for old, entry in main.files.items():
         identity = entry["lineage_id"]
@@ -25,6 +25,9 @@ def reconcile(dev, main, origins):
             require(previous["mode"] != "strict" or entry["mode"] == "strict",
                     f"{name}: strict downgrade")
     destinations = {v: k for k, v in origins.items()}
+    for identity, last in main.retired.items():
+        if last in main.history:
+            destinations[last] = dev.retired[identity]
     for old, history in main.history.items():
         name = destinations.get(old, old)
         if old in main.files:
@@ -63,13 +66,16 @@ def release(dev, main, candidate, now, *, main_has_state=True):
         history = dev.history.get(name, [])
         require(not history or lines >= waivers.minimum(history, float("inf")),
                 f"{name}: missing release ratchet")
-        limit = dev.effective(name)
+        # Snapshot.effective is the ratcheted base, before any waiver.
+        extra = waivers.allowance(dev.active.get(name), now)
+        limit = dev.effective(name) + extra
         old = main_names.get(name, name)
         if main.files.get(old, {}).get("mode") == "strict":
-            limit = min(limit, main.effective(old))
-        extra = waivers.allowance(dev.active.get(name), now)
-        if lines > limit + extra:
+            main_extra = waivers.allowance(main.active.get(old), now)
+            transferable = min(extra, main_extra) if main_extra else extra
+            limit = min(limit, main.effective(old) + transferable)
+        if lines > limit:
             expired = history and not extra and waivers.minimum(history, tip) < tip
             require(expired and lines <= min(tip, main.lines.get(old, 0)),
-                    f"{name}: release exceeds strict ceiling {limit + extra}")
+                    f"{name}: release exceeds strict ceiling {limit}")
             print(f"warning: {name}: existing waiver debt on both parents")

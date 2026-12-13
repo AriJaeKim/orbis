@@ -43,7 +43,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(options["persist-credentials"], "false")
         body = steps[-1]["run"]
         positions = [body.index(marker) for marker in [
-            "Base branch advanced", "--release-mode", "--self-check", "--base-sha"]]
+            "Base branch advanced", "git rev-parse HEAD^2", "--release-mode", "--self-check", "--base-sha"]]
         self.assertEqual(positions, sorted(positions))
         self.assertIn(BOOTSTRAP_PRE_GATE_SHA, body)
         self.assertIn("git merge-base --is-ancestor", body)

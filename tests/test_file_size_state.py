@@ -2,7 +2,7 @@ import copy
 from datetime import timedelta
 import unittest
 
-from file_size_support import NOW, changed, grant, issue, ratchet, snapshot
+from file_size_support import CAP, NOW, changed, grant, issue, ratchet, snapshot
 from file_size.state import verify
 
 
@@ -77,6 +77,23 @@ class Transitions(unittest.TestCase):
         renewed.history["a.py"][0]["allowance"] = 3
         with self.assertRaises(ValueError):
             verify(shrunk, renewed, NOW)
+
+    def test_retirement_preserves_history_without_ratchet(self):
+        base = issue(snapshot(630), grant())
+        for size in (0, CAP):
+            retired = changed(base, size)
+            retired.active.clear()
+            retired.files.clear()
+            retired.retired["a.py"] = "a.py"
+            if not size:
+                retired.tree.entries.clear()
+                retired.caps.clear()
+                retired.lines.clear()
+            with self.subTest(size=size):
+                verify(base, retired, NOW)
+                retired.history.clear()
+                with self.assertRaisesRegex(ValueError, "history"):
+                    verify(base, retired, NOW)
 
     def test_atomic_main_import_and_followup(self):
         base = snapshot(550)

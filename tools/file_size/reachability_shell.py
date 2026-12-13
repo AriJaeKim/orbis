@@ -15,19 +15,41 @@ INSTALL = (
 )
 HEREDOC = re.compile(r"""<<-?\s*['"]?(\w+)['"]?[ \t]*\n(.*?)^[ \t]*\1[ \t]*$""", re.M | re.S)
 INLINE = re.compile(
-    r"""(?P<flag>-(?:c|e|-eval|Command))\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
+    r"""(?<!\S)(?P<flag>-(?:c|e|-eval|Command))\s*(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
+SHELL_PART = re.compile(r"""'[^']*'|"(?:\\.|[^"\\$]|\$(?!\())*"|(?P<sep>&&|\|\||[;|()])""")
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
 
 
 def npm(g, cwd, script, required=True):
     manifest = path(cwd, "package.json")
+    require(manifest in g.blobs, f"{manifest}: missing npm manifest")
     scripts = json.loads(g.blobs[manifest].decode("utf-8-sig")).get("scripts", {})
     require(not required or script in scripts, f"{manifest}: unknown npm script {script}")
     for label in ("pre" + script, script, "post" + script):
         if label in scripts and (manifest, label) not in g.scripts:
             g.scripts.add((manifest, label))
             scan(g, manifest, scripts[label], cwd)
+
+
+def package_command(g, prog, args, cwd):
+    if args[0] == "--prefix":
+        require(len(args) > 1, "missing npm prefix")
+        _, prefix, *args = args
+        cwd = path(cwd, prefix) if cwd and isinstance(prefix, str) else None
+    if not args or not isinstance(args[0], str):
+        g.dynamic("npm command")
+        return
+    if not cwd:
+        g.dynamic("npm cwd")
+    elif args[0] in {"ci", "install"}:
+        for label in INSTALL:
+            npm(g, cwd, label, required=False)
+    elif args[0] in {"run", "run-script"}:
+        require(len(args) > 1 and isinstance(args[1], str), "missing npm script")
+        npm(g, cwd, args[1])
+    elif prog in {"pnpm", "yarn"}:
+        npm(g, cwd, args[0])
 
 
 def workflow(g, name, text):
@@ -44,7 +66,18 @@ def workflow(g, name, text):
                 scan(g, name, step["run"], WORKSPACE.sub(".", cwd))
 
 
-def scan(g, name, text, cwd):
+def pieces(line):
+    start = 0
+    for match in SHELL_PART.finditer(line):
+        if match["sep"]:
+            yield line[start:match.start()]
+            if match["sep"] in {"(", ")"}:
+                yield match["sep"]
+            start = match.end()
+    yield line[start:]
+
+
+def scan(g, name, text, cwd, *, inline_command=False):
     bodies = {}
     variables = {}
     stack = []
@@ -67,7 +100,7 @@ def scan(g, name, text, cwd):
     text = re.sub(r"[\\^\x60]\n", " ", text)
     for line in text.split("\n"):
         line = line.strip().lstrip("@")
-        if not line or line.startswith(("#", "rem ", "::", "echo ")):
+        if not line or line.startswith(("#", "rem ", "::")):
             continue
         assignment = re.fullmatch(r'(?i:set)\s+"?(\w+)=([^"]*)"?', line)
         if assignment:
@@ -76,14 +109,12 @@ def scan(g, name, text, cwd):
         line = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), line)
         if name.endswith((".cmd", ".ps1")):
             line = line.replace("\\", "/")
-        for piece in re.split(r"(&&|\|\||[;|()])", line):
+        for piece in pieces(line):
             if piece == "(":
                 stack.append(cwd)
                 continue
             if piece == ")":
                 cwd = stack.pop() if stack else cwd
-                continue
-            if not piece.strip() or piece in {"&&", "||", "|", ";"}:
                 continue
             try:
                 args = shlex.split(piece, comments=True)
@@ -96,6 +127,10 @@ def scan(g, name, text, cwd):
             while len(args) > 1 and (args[0] in {"&", "then", "do", "env", "call"} or "=" in args[0]):
                 args.pop(0)
             prog = args[0].lower()
+            if inline_command and ("$" in prog or "%" in prog):
+                g.dynamic("shell inline code")
+            if prog == "echo":
+                continue
             if prog in {"cd", "pushd", "set-location"}:
                 if prog == "pushd":
                     stack.append(cwd)
@@ -110,14 +145,6 @@ def scan(g, name, text, cwd):
             if prog == "popd":
                 cwd = stack.pop()
                 continue
-            if prog in {"npm", "pnpm", "yarn"} and len(args) > 1:
-                if not cwd:
-                    g.dynamic("npm cwd")
-                elif args[1] in {"ci", "install"}:
-                    for label in INSTALL:
-                        npm(g, cwd, label, required=False)
-                elif args[1] == "run" or prog == "yarn":
-                    npm(g, cwd, args[2] if args[1] == "run" else args[1])
             stdin = None
             if "<<" in args:
                 index = args.index("<<")

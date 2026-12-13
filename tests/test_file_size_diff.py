@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from file_size_support import POLICY_DATA, NOW, ROOT
+from file_size_support import CEILING, POLICY_DATA, NOW, ROOT, grant, snapshot
 from file_size import diff_check
 from file_size.constants import BASELINE, WAIVERS, POLICY
 from file_size.git_io import git, Tree, canonical
@@ -60,6 +60,14 @@ class ObjectChecks(unittest.TestCase):
         oid = git("write-tree").decode().strip()
         return Snapshot.read(Tree(oid), POLICY_DATA)
 
+    def test_crlf_edit(self):
+        old = self.tree({"a.js": "old\r\n"})
+        verify(old, self.tree({"a.js": "new\r\n"}), NOW)
+        with self.assertRaisesRegex(ValueError, "chars"):
+            verify(old, self.tree({"a.js": "x" * (diff_check.MAX_LINE + 1) + "\r\n"}), NOW)
+        with self.assertRaisesRegex(ValueError, "bare carriage return"):
+            self.tree({"a.js": "bad\rline\r\n"})
+
     def test_uncommitted_tree_and_legacy_edit(self):
         old = self.tree({"a.js": "x" * 230})
         new = self.tree({"a.js": "x" * 229})
@@ -84,6 +92,21 @@ class ObjectChecks(unittest.TestCase):
                              "docs/a.html": "x" * 220 + "\n" + suffix})
             with self.assertRaisesRegex(ValueError, "chars"):
                 verify(old, new, NOW)
+
+    def test_rename_cannot_replace_retired_waiver_history(self):
+        def metadata(path):
+            baseline = dict(files=snapshot(name=path).files, retired_lineages={"b.py": "b.py"})
+            journal = dict(active={}, history={path: [grant()]})
+            if path != "b.py":
+                journal["history"]["b.py"] = [grant(allowance=10)]
+            return {BASELINE: canonical(baseline).decode(), WAIVERS: canonical(journal).decode()}
+
+        base = self.tree({"a.py": "pass\n" * CEILING, **metadata("a.py")})
+        Path("a.py").rename("b.py")
+        candidate = self.tree(metadata("b.py"))
+        self.assertEqual(candidate.tree.renames_from(base.tree), {"b.py": "a.py"})
+        with self.assertRaisesRegex(ValueError, "destination.*history"):
+            verify(base, candidate, NOW)
 
     def test_dual_parent_renamed_main_cramming(self):
         lines = "short\n" * 100

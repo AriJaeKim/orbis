@@ -36,6 +36,14 @@ class Rust(unittest.TestCase):
         self.assertEqual(g.caps["docs/a.html"], 500)
         self.assertNotIn("x.pub", g.caps)
 
+    def test_rust_literals_and_include_delimiters(self):
+        for prefix in ['r"//"', 'br"/*"', 'cr"//"', """'"'"""]:
+            for macro, arg in [('include', '["tests/x.rs"]'), ('include_str', '{"tests/x.rs"}'),
+                               ('include_bytes', '(r"tests/x.rs")')]:
+                with self.subTest(prefix=prefix, macro=macro):
+                    code = f"let _ = {prefix}; {macro}!{arg};"
+                    self.assertIn("tests/x.rs", graph({"app.rs": code, "tests/x.rs": ""}).seen)
+
     def test_build_and_runtime_commands(self):
         helper = "tests/support/usage_lock.py"
         build = "desktop/src-tauri/build.rs"
@@ -68,6 +76,18 @@ class Python(unittest.TestCase):
         files = {"entry.py": 'runpy.run_module("tests.a")', "tests/a/__init__.py": "",
                  "tests/a/__main__.py": "", "tests/__init__.py": ""}
         self.assertEqual(graph(files).seen, set(files))
+
+    def test_inherited_search_paths_and_aliases(self):
+        for mutation in ['import sys; sys.path.append("tests")',
+                         'import sys as s; s.path.insert(0, "tests")',
+                         'from sys import path; path.insert(0, "tests")']:
+            with self.subTest(mutation=mutation):
+                files = {"entry.py": mutation + "; import pkg.middle",
+                         "pkg/middle.py": "from . import leaf",
+                         "pkg/leaf.py": "import helper", "tests/helper.py": ""}
+                self.assertIn("tests/helper.py", graph(files).seen)
+        with self.assertRaisesRegex(ValueError, "dynamic sys.path"):
+            graph({"entry.py": "from sys import path as p; p.append(expr)"})
 
     def test_static_paths_and_wrappers(self):
         for code in [

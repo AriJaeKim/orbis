@@ -17,15 +17,21 @@ class Graph:
         self.seen = set()
         self.scripts = set()
         self.aliases = {}
+        self.python_roots = {}
         self.source = "manifest"
         for name in cargo:
             self.promote(name)
 
-    def promote(self, name, data=()):
+    def promote(self, name, data=(), *, python_roots=None):
         require(name in self.blobs, f"{self.source}: missing {name}")
         if data and name.endswith(data):
             return
         require(name in self.code, f"{self.source}: executable non-code {name}")
+        if python_roots:
+            known = self.python_roots.setdefault(name, set())
+            if not python_roots <= known:
+                known.update(python_roots)
+                self.pending.add(name)
         if name not in self.seen:
             self.pending.add(name)
 
@@ -44,7 +50,10 @@ class Graph:
     def walk(self):
         from . import reachability_js as js, reachability_py as py, reachability_shell as shell
 
-        for name in self.blobs:
+        for name in sorted(self.code):
+            if name.endswith(".html") and b"importmap" in self.blobs[name]:
+                js.Page(self, name, maps_only=True).parse(decode(self.blobs[name]))
+        for name in sorted(self.blobs):
             self.source = name
             if basename(name) in {"package.json", "tauri.conf.json", "tsconfig.json"}:
                 js.manifest(self, name, decode(self.blobs[name]))

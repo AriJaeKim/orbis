@@ -7,17 +7,30 @@ TOKEN = re.compile(
     r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[\w$]+|[^\s]""",
     re.S,
 )
+REGEX = re.compile(r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+/[a-z]*")
+REGEX_AFTER = set("([{=,:;!?&|+-*%^~<>") | {"return", "throw", "case", "yield", "typeof", "void"}
 PAIRS = {"(": ")", "{": "}", "[": "]"}
+
+
+def next_token(text, pos, previous):
+    while match := TOKEN.search(text, pos):
+        pos = match.end()
+        word = match[0]
+        if word.startswith(("//", "/*")):
+            continue
+        if word == "/" and (not previous or previous in REGEX_AFTER):
+            regex = REGEX.match(text, match.start())
+            if regex:
+                return "REGEX", regex.end()
+        return word, pos
+    return None
 
 
 def tokens(text):
     result = []
     pos = 0
-    while match := TOKEN.search(text, pos):
-        pos = match.end()
-        token = match[0]
-        if token.startswith(("//", "/*")):
-            continue
+    while item := next_token(text, pos, result[-1] if result else None):
+        token, pos = item
         if token == "`":
             start = pos
             dynamic = False
@@ -41,10 +54,12 @@ def tokens(text):
 
 def expression_end(text, pos):
     depth = 1
-    for match in TOKEN.finditer(text, pos):
-        depth += (match[0] == "{") - (match[0] == "}")
+    previous = None
+    while item := next_token(text, pos, previous):
+        previous, pos = item
+        depth += (previous == "{") - (previous == "}")
         if not depth:
-            return match.start()
+            return pos - 1
     raise ValueError("unterminated template interpolation")
 
 

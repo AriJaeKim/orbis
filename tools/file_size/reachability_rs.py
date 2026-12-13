@@ -13,8 +13,13 @@ ATTRIBUTES = re.compile(
     r"((?:#\s*\[[^\]]+\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;"
 )
 RUST_TEXT = re.compile(
-    r'//[^\n]*|/\*.*?\*/|r(?P<hash>#+)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"', re.S
+    r'//[^\n]*|/\*.*?\*/|[bc]?r(?P<hash>#*)".*?"(?P=hash)|"(?:[^"\\]|\\.)*"'
+    r"|b?'(?:[^'\\\n]|\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.))'", re.S
 )
+INCLUDE = re.compile(
+    RUST_TEXT.pattern + r"|\b(?P<kind>include(?:_str|_bytes)?)\s*!\s*[(\[{]\s*", re.S
+)
+INCLUDE_PATH = re.compile(r'(?:r(?P<hash>#*))?"(?P<path>[^"]+)"(?(hash)(?P=hash))\s*,?\s*[)\]}]')
 
 
 def targets(blobs):
@@ -85,10 +90,14 @@ def scan(g, name, source):
     for test, candidates in modules(name, text, g.roots):
         if not test:
             g.resolve(candidates)
-    for kind, arg in re.findall(r"\b(include(?:_str|_bytes)?)!\s*\(\s*([^)]*)\)", text):
-        literal = re.fullmatch(r'"([^"]+)"\s*,?\s*', arg)
+    for match in INCLUDE.finditer(text):
+        kind = match["kind"]
+        if not kind:
+            continue
+        literal = INCLUDE_PATH.match(text, match.end())
         if literal:
-            g.promote(path(folder, literal[1]), data=() if kind == "include" else (".json", ".md", ".pub"))
+            data = () if kind == "include" else (".json", ".md", ".pub")
+            g.promote(path(folder, literal["path"]), data=data)
         else:
             g.dynamic("Rust include")
     for use in re.findall(r"\buse\s+(?:self::|crate::)?([\w:]+)", text):

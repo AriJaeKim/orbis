@@ -107,13 +107,24 @@ def manifest(g, name, source):
                 shell.scan(g, name, step, cwd)
 
 
+def vite_object(parts):
+    start = parts.index("default") + 1
+    if parts[start:start+2] == ["defineConfig", "("]:
+        start += 2
+    if parts[start:start+1] == ["("]:
+        _, end = group(parts, start)
+        if parts[end+1:end+3] == ["=", ">"]:
+            start = end + 3
+    return parts.index("{", start)
+
+
 def vite(g, name, source):
     parts = tokens(source)
     root = dirname(name) or "."
     if "default" not in parts:
         g.dynamic("Vite config")
         return
-    start = parts.index("{", parts.index("default"))
+    start = vite_object(parts)
     _, end = group(parts, start)
     config = properties(parts[start:end+1])
     resolve_config = properties(config.get("resolve", ["{", "}"]))
@@ -167,7 +178,7 @@ def javascript(g, name, source, cwd=None):
     ts = tokens(source)
     if basename(name).startswith("vite.config.") and "default" in ts:
         # Vitest-only setup functions can contain executable imports of test helpers.
-        start = ts.index("{", ts.index("default"))
+        start = vite_object(ts)
         fields, end = group(ts, start)
         keep = [field for field in fields if (literal(field[:1]) or field[0]) != "test"]
         ts = ts[:start+1] + [t for field in keep for t in field + [","]] + ts[end:]
@@ -196,17 +207,24 @@ def javascript(g, name, source, cwd=None):
 
 
 class Page(HTMLParser):
-    def __init__(self, g, name):
+    def __init__(self, g, name, *, maps_only=False):
         super().__init__()
         self.g, self.name = g, name
         self.kind = None
+        self.maps_only = maps_only
+
+    def parse(self, source):
+        self.feed(source)
+        self.close()
 
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
         if tag == "script":
             self.kind = attr.get("type", "")
-            if attr.get("src"):
+            if not self.maps_only and attr.get("src"):
                 dependency(self.g, self.name, attr["src"], direct=True, data=())
+        if self.maps_only:
+            return
         if tag == "link" and ({"stylesheet", "modulepreload"} & set(attr.get("rel", "").split())
                               or attr.get("as") in {"script", "style"}):
             dependency(self.g, self.name, attr["href"], direct=True, data=())
@@ -216,19 +234,24 @@ class Page(HTMLParser):
             self.kind = None
 
     def handle_data(self, data):
-        if self.kind == "importmap":
-            base = dirname(self.name) or "."
-            for k, target in json.loads(data)["imports"].items():
-                self.g.aliases.setdefault(base, []).append((k, [target], k.endswith("/")))
+        if self.maps_only:
+            if self.kind == "importmap":
+                base = dirname(self.name) or "."
+                aliases = self.g.aliases.setdefault(base, [])
+                for key, target in json.loads(data)["imports"].items():
+                    for existing, targets, _ in aliases:
+                        if key == existing:
+                            targets.append(target)
+                            break
+                    else:
+                        aliases.append((key, [target], key.endswith("/")))
         elif self.kind in {"", "module", "text/javascript", "application/javascript"}:
             javascript(self.g, self.name, data)
 
 
 def scan(g, name, source):
     if name.endswith(".html"):
-        page = Page(g, name)
-        page.feed(source)
-        page.close()
+        Page(g, name).parse(source)
     elif name.endswith(".css"):
         source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
         for target in re.findall(r"""@import\s+(?:url\(\s*)?['"]?([^'"\s);]+)""", source):

@@ -7,14 +7,64 @@ from .js_tokens import collection, group, literal, properties
 
 METHODS = {"spawn", "spawnSync", "execFile", "execFileSync", "fork", "exec", "execSync"}
 
+CHILD_PROCESS = {"child_process", "node:child_process"}
+
+
+def bindings(ts):
+    modules, methods = set(), {}
+    receivers = set()
+    for i, word in enumerate(ts):
+        if word == "require" and ts[i+1:i+2] == ["("] and literal(ts[i+2:i+3]) in CHILD_PROCESS:
+            _, end = group(ts, i + 1)
+            receivers.add(end)
+    for i, word in enumerate(ts):
+        if word not in {"import", "const", "let", "var"} or i + 1 == len(ts):
+            continue
+        start = i + 1
+        default = None
+        if word == "import" and ts[start+1:start+2] == [","]:
+            default = ts[start]
+            start += 2
+        names = []
+        if ts[start] == "{":
+            names, end = group(ts, start)
+        elif ts[start:start+2] == ["*", "as"]:
+            end = start + 2
+        else:
+            end = start
+        rhs = end + 2
+        if word == "import":
+            if ts[end+1:rhs] != ["from"] or literal(ts[rhs:rhs+1]) not in CHILD_PROCESS:
+                continue
+            if default:
+                modules.add(default)
+        else:
+            if ts[end+1:rhs] != ["="] or rhs >= len(ts):
+                continue
+            if ts[rhs:rhs+2] == ["require", "("]:
+                _, rhs = group(ts, rhs + 1)
+            if rhs not in receivers and ts[rhs] not in modules:
+                continue
+            if ts[rhs+1:rhs+2] == ["."]:
+                method = ts[rhs+2]
+                if method in METHODS:
+                    methods[ts[end]] = method
+                continue
+        if not names:
+            modules.add(ts[end])
+        for field in names:
+            if field[0] in METHODS:
+                methods[field[-1]] = field[0]
+    return modules, methods, receivers
+
 
 def processes(g, name, ts):
     from .reachability_shell import scan
     from .reachability_js import static_path
 
-    if not any(literal([t]) in {"child_process", "node:child_process"} for t in ts):
+    if not any(literal([t]) in CHILD_PROCESS for t in ts):
         return
-    bindings = {k: k for k in METHODS}
+    modules, methods, receivers = bindings(ts)
     executables = {}
     for i, word in enumerate(ts):
         if word in {"const", "let", "var"} and ts[i+2:i+3] == ["="]:
@@ -23,12 +73,17 @@ def processes(g, name, ts):
             if executable:
                 executables[ts[i+1]] = executable
     for i, word in enumerate(ts):
-        if word in METHODS and ts[i+1:i+2] in ([":"], ["as"]):
-            bindings[ts[i+2]] = word
-    for i, word in enumerate(ts):
-        if word not in bindings or ts[i+1:i+2] != ["("]:
+        if ts[i+1:i+2] != ["("]:
             continue
-        method = bindings[word]
+        if i and ts[i-1] == ".":
+            receiver = i - 2
+            if word not in METHODS or (receiver not in receivers and ts[receiver] not in modules):
+                continue
+            method = word
+        elif word in methods:
+            method = methods[word]
+        else:
+            continue
         args, _ = group(ts, i + 1)
         cwd = dirname(name) or "."
         for arg in args[1:]:

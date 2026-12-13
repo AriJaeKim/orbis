@@ -24,6 +24,22 @@ class Web(unittest.TestCase):
         """
         graph({"live.ts": source, "fixture.test.ts": "import(expr)"})
 
+    def test_regex_does_not_hide_imports(self):
+        for expression in ["/`/", r"/[a/`]\//gi", "a / b / c"]:
+            with self.subTest(expression=expression):
+                code = f'const x = {expression}; import "./tests/helper"'
+                self.assertIn("tests/helper.js", graph({"a.js": code, "tests/helper.js": ""}).seen)
+
+    def test_vite_callback_object(self):
+        config = """export default defineConfig(({ mode }) => ({
+          resolve: {alias: {"@": "./tests"}},
+          build: {rollupOptions: {input: "tests/app.ts"}},
+          test: {setup: () => import("./tests/setup.ts")}
+        }))"""
+        files = {"vite.config.ts": config, "tests/app.ts": 'import "@/helper"',
+                 "tests/helper.ts": "", "tests/setup.ts": "import(dynamic)"}
+        self.assertEqual(graph(files).seen, set(files) - {"tests/setup.ts"})
+
     def test_worker_and_glob(self):
         files = {"a.ts": 'new Worker(new URL("./tests/a.ts?worker",import.meta.url));'
                  'new SharedWorker("./tests/b.ts?sharedworker"); import.meta.globEager("./tests/*.js")',
@@ -57,6 +73,18 @@ class Web(unittest.TestCase):
             with self.assertRaises(ValueError):
                 graph({"vite.config.ts": "export default {" + field + "}"})
 
+    def test_importmaps_precede_script_traversal(self):
+        files = {"app.js": 'import "local"',
+                 "z.html": '<script type="importmap">{"imports":{"local":"./tests/z.js"}}</script>',
+                 "a.html": '<script type="importmap">{"imports":{"local":"./tests/a.js"}}</script>',
+                 "tests/a.js": "", "tests/z.js": ""}
+        for order in (files, dict(reversed(files.items()))):
+            with self.subTest(first=next(iter(order))):
+                self.assertEqual(graph(order).seen, set(files))
+        files["package.json"] = json.dumps({"scripts": {"build": "node -e 'require(\"local\")'"}})
+        del files["app.js"]
+        self.assertIn("tests/a.js", graph(files).seen)
+
     def test_importmap_and_css(self):
         files = {"web/index.html": """
           <script type="importmap">{"imports":{"three":"https://cdn.example/three.js",
@@ -80,12 +108,27 @@ class Web(unittest.TestCase):
         with self.assertRaises(ValueError):
             graph({"app.js": 'import cp from "child_process";const exe=process.execPath;cp.spawn(exe,[x])'})
 
+    def test_exec_requires_child_process_binding(self):
+        for binding, call in [('import { exec as run } from "node:child_process"', "run"),
+                              ('const {exec} = require("child_process")', "exec"),
+                              ('import * as cp from "child_process"', "cp.exec"),
+                              ('const cp = require("child_process")', "cp.exec"),
+                              ('const run = require("child_process").exec', "run"),
+                              ('import cp, {exec} from "child_process"', "exec"),
+                              ('const cp = require("child_process"); const {exec:run} = cp', "run"),
+                              ('', 'require("child_process").exec')]:
+            with self.subTest(binding=binding):
+                source = f'{binding}; regex.exec(line); {call}("node tests/x.js")'
+                self.assertIn("tests/x.js", graph({"app.js": source, "tests/x.js": ""}).seen)
+        graph({"app.js": 'import {spawn} from "child_process"; exec(line); regex.exec(line)'})
+
     def test_node_processes(self):
         for code in ['spawnSync(process.execPath, ["tests/helper.cjs"])', 'fork("tests/helper.cjs")',
                      'spawn("node", ["helper.cjs"], {cwd:"tests"})',
                      'execFileSync(exe, ["tests/helper.cjs"])', 'exec("node tests/helper.cjs")',
                      'run("node", ["tests/helper.cjs"])']:
-            source = 'const {spawn:run}=require("node:child_process");' + code
+            binding = "spawn:run" if code.startswith("run(") else code.partition("(")[0]
+            source = f'const {{{binding}}}=require("node:child_process");' + code
             with self.subTest(code=code):
                 self.assertIn("tests/helper.cjs", graph({"x.js": source, "tests/helper.cjs": ""}).seen)
         for code in ['fork(foo)', 'spawn("node",[foo])', 'execFile("python",["a.py"],{cwd:x})',
@@ -125,6 +168,36 @@ class Commands(unittest.TestCase):
         for script in ["node - <<'JS'\nrequire('./tests/a.js')\nJS",
                        "node -e '\nrequire(\"./tests/a.js\")\n'"]:
             self.assertIn("tests/a.js", graph({"build.sh": script, "tests/a.js": ""}).seen)
+
+    def test_chained_and_attached_shell_commands(self):
+        for script in [f"echo ready {op} python -m tests.a" for op in ("&&", "||", ";", "|")] + [
+            'bash -c"python3 tests/a.py"', "sh -c'python tests/a.py'"
+        ]:
+            with self.subTest(script=script):
+                self.assertIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
+
+    def test_package_script_variants(self):
+        package = json.dumps({"scripts": {"check": "node tests/helper.js"}})
+        for script in ["npm --prefix web run check", "cd web && npm run-script check",
+                       "cd web && pnpm check"]:
+            with self.subTest(script=script):
+                files = {"build.sh": script, "web/package.json": package, "web/tests/helper.js": ""}
+                self.assertIn("web/tests/helper.js", graph(files).seen)
+        wrapper = 'subprocess.run(["npm", "--prefix", "web", "run", "check"])'
+        self.assertIn("web/tests/helper.js", graph({"app.py": wrapper, "web/package.json": package,
+                                                   "web/tests/helper.js": ""}).seen)
+
+    def test_quoted_shell_separators_are_data(self):
+        for message in ["'zsh or (bash)'", '"ready && bash"']:
+            script = f"printf {message} && python tests/a.py"
+            self.assertIn("tests/a.py", graph({"build.sh": script, "tests/a.py": ""}).seen)
+
+    def test_shell_interpreters_fail_closed(self):
+        graph({"build.sh": "pwsh -Command 'Compress-Archive -Path $env:DIR'"})
+        for program in ("bash", "sh", "pwsh"):
+            for arg in ("", " $SCRIPT", ' -c"$CODE"', " -c $CODE", ' -c"echo ready && $CMD"'):
+                with self.subTest(program=program, arg=arg), self.assertRaises(ValueError):
+                    graph({"build.sh": program + arg})
 
     def test_dynamic_shell(self):
         for script in ["python -", "cat foo | node -", "cat foo | python3", "node -e $SCRIPT", "python -c \"$CODE\"",

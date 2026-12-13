@@ -10,7 +10,7 @@ PROCESS = {"run", "check_call", "check_output", "call", "Popen"}
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
 
 
-def module(g, dotted, roots, run=False, relative=False):
+def module(g, dotted, roots, run=False, relative=False, inherited=None):
     if not dotted:
         return
     parts = dotted.split(".")
@@ -22,7 +22,7 @@ def module(g, dotted, roots, run=False, relative=False):
         for end in range(1, len(parts)):
             init = path(root, *parts[:end], "__init__.py")
             if init in g.blobs:
-                g.promote(init)
+                g.promote(init, python_roots=inherited)
         leaf = path(root, *parts)
         candidates = [leaf + ".py", path(leaf, "__init__.py")]
         if run:
@@ -30,7 +30,7 @@ def module(g, dotted, roots, run=False, relative=False):
         for candidate in candidates:
             if candidate in g.blobs:
                 found = True
-                g.promote(candidate)
+                g.promote(candidate, python_roots=inherited)
         if not run and any(p.startswith(leaf + "/") for p in g.blobs):
             found = True
     if local and not found:
@@ -99,9 +99,14 @@ def value(node, env):
 
 def scan(g, name, source, cwd="."):
     tree = ast.parse(source, filename=name)
-    roots = {".", dirname(name), cwd or "."}
-    env = {"__file__": name}
+    inherited = g.python_roots.get(name, set()).copy()
     aliases = {}
+
+    def resolve(node):
+        first, dot, rest = symbol(node).partition(".")
+        return aliases.get(first, first) + dot + rest
+
+    env = {"__file__": name}
     calls = []
     owners = {}
     for node in ast.walk(tree):
@@ -119,34 +124,32 @@ def scan(g, name, source, cwd="."):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     env[target.id] = value(node.value, env)
-                if symbol(target) == "sys.path" or (
-                    isinstance(target, ast.Subscript) and symbol(target.value) == "sys.path"
+                if resolve(target) == "sys.path" or (
+                    isinstance(target, ast.Subscript) and resolve(target.value) == "sys.path"
                 ):
                     g.dynamic("sys.path")
         if isinstance(node, ast.Call):
             calls.append(node)
-        if isinstance(node, ast.AugAssign) and symbol(node.target) == "sys.path":
+        if isinstance(node, ast.AugAssign) and resolve(node.target) == "sys.path":
             g.dynamic("sys.path")
     for call in calls:
-        if symbol(call.func).startswith("sys.path.") and symbol(call.func) not in {
-            "sys.path.insert", "sys.path.append",
-        }:
-            g.dynamic("sys.path")
-        if symbol(call.func) in {"sys.path.insert", "sys.path.append"}:
-            directory = value(call.args[-1], env)
-            if isinstance(directory, str):
-                roots.add(directory)
+        target = resolve(call.func)
+        if target.startswith("sys.path."):
+            directory = value(call.args[-1], env) if call.args else None
+            if target in {"sys.path.insert", "sys.path.append"} and isinstance(directory, str):
+                inherited.add(directory)
             else:
                 g.dynamic("sys.path")
+    roots = {".", dirname(name), cwd or "."} | inherited
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for item in node.names:
-                module(g, item.name, roots)
+                module(g, item.name, roots, inherited=inherited)
         if isinstance(node, ast.ImportFrom):
             search = roots
             if node.level:
                 search = {path(dirname(name), *([".."] * (node.level - 1)))}
-            module(g, node.module, search, relative=bool(node.level))
+            module(g, node.module, search, relative=bool(node.level), inherited=inherited)
             for item in node.names:
                 if item.name == "*":
                     continue
@@ -155,14 +158,10 @@ def scan(g, name, source, cwd="."):
                     target = path(root, leaf, item.name)
                     for p in (target + ".py", path(target, "__init__.py")):
                         if p in g.blobs:
-                            g.promote(p)
-
-    def resolve_call(call):
-        first, dot, rest = symbol(call.func).partition(".")
-        return aliases.get(first, first) + dot + rest
+                            g.promote(p, python_roots=inherited)
 
     def evaluate(call, scope):
-        target = resolve_call(call)
+        target = resolve(call.func)
         method = target.split(".")[-1]
         args = [value(a, scope) for a in call.args]
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
@@ -185,12 +184,12 @@ def scan(g, name, source, cwd="."):
                         g.dynamic("relative import")
                         return
                     arg = package + arg
-                module(g, arg, roots, run=method == "run_module")
+                module(g, arg, roots, run=method == "run_module", inherited=inherited)
             else:
                 g.resolve([path(root, arg) for root in roots])
 
     for call in calls:
-        target = resolve_call(call)
+        target = resolve(call.func)
         if not (target.startswith("subprocess.") or target.split(".")[-1] in LOAD):
             continue
         owner = owners.get(call)

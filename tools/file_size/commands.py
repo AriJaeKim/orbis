@@ -36,16 +36,19 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
                 py.module(g, module, roots, run=True)
             elif strict and (not program or program.startswith("py")):
                 g.dynamic("module")
+    if program in {"npm", "pnpm", "yarn"} and len(argv) > 1:
+        from .reachability_shell import package_command
+        package_command(g, program, argv[1:], cwd)
     if not interpreter:
         return
     index = 1
     while index < len(argv):
         arg = argv[index]
-        if arg == "-m":
+        if arg == "-m" and program.startswith("py"):
             return
         if arg in {"-c", "-e", "--eval", "-Command", "-"}:
             body = stdin if arg == "-" else next(iter(argv[index + 1:]), None)
-            if body is None:
+            if not isinstance(body, str):
                 if strict:
                     g.dynamic("stdin or inline code")
             elif program.startswith("py"):
@@ -54,7 +57,7 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
                 js.javascript(g, name, body, cwd)
             else:
                 from .reachability_shell import scan
-                scan(g, name, body, cwd)
+                scan(g, name, body, cwd, inline_command=strict)
             return
         if not isinstance(arg, str):
             if strict:
@@ -69,5 +72,5 @@ def command(g, name, argv, cwd=".", *, strict=True, stdin=None):
         elif strict:
             g.dynamic(f"missing script {arg}")
         return
-    if strict and program.startswith(("py", "node")):
+    if strict:
         g.dynamic("interpreter stdin")

@@ -92,6 +92,6 @@ def transition(old, new, before, active, source, ceiling, lines, tip, now, eligi
         require(active == before or active in additions, "reactivated waiver")
     elif before:
         require(lines <= ceiling or lines < tip, "premature revocation")
-    if new:
+    if eligible and new:
         require(minimum(new, float("inf")) <= target, "missing downward ratchet")
     return allowance(active, now)
