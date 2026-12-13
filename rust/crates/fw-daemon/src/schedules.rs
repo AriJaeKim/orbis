@@ -1957,13 +1957,10 @@ impl ScheduleService {
     pub fn new(store: ScheduleStore, dispatcher: Box<dyn ScheduleDispatcher>) -> Self {
         let mut recovered = VecDeque::new();
         if let Ok(records) = store.list() {
-            'outer: for record in records {
+            for record in records {
                 for entry in &record.run_history {
                     if entry.status != OccurrenceStatus::Pending {
                         continue;
-                    }
-                    if recovered.len() >= MAX_PENDING_MANUAL_RUNS {
-                        break 'outer;
                     }
                     recovered.push_back(DueScheduleRun {
                         core_id: record.core_id.clone(),

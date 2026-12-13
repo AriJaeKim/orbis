@@ -134,34 +134,20 @@ impl ScheduleService {
                     Err(err) => {
                         let msg = format_error_outcome(&err);
                         report.store_error.get_or_insert_with(|| msg.clone());
-                        let requeued = {
-                            let mut retries = self.lock_retries();
-                            if retries.waiting.len() < MAX_PENDING_MANUAL_RUNS {
-                                retries.waiting.push(RetryEntry {
-                                    run: run.clone(),
-                                    ready_at_ms: now_ms,
-                                });
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if !requeued {
-                            outputs.push(sanitize_full(&format!(
+                        outputs.push(sanitize_full(&format!(
+                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
+                        )));
+                        report.failed += 1;
+                        self.lock_retries().attempted.remove(&run.occurrence_id);
+                        outcomes.push(DispatchedOccurrenceOutcome {
+                            schedule_id: run.schedule_id.clone(),
+                            occurrence_id: run.occurrence_id.clone(),
+                            status: OccurrenceStatus::Failed,
+                            finished_at_ms: Utc::now().timestamp_millis().max(now_ms),
+                            outcome: sanitize_outcome(&format!(
                                 "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
-                            )));
-                            report.failed += 1;
-                            self.lock_retries().attempted.remove(&run.occurrence_id);
-                            outcomes.push(DispatchedOccurrenceOutcome {
-                                schedule_id: run.schedule_id.clone(),
-                                occurrence_id: run.occurrence_id.clone(),
-                                status: OccurrenceStatus::Failed,
-                                finished_at_ms: Utc::now().timestamp_millis().max(now_ms),
-                                outcome: sanitize_outcome(&format!(
-                                    "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
-                                )),
-                            });
-                        }
+                            )),
+                        });
                         continue;
                     }
                 }
@@ -203,22 +189,59 @@ impl ScheduleService {
                     if effective_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {
                         // Admission failed before recording or submitting a turn.
                         let mut release_ok = true;
+                        let mut settled_in_place = false;
                         if must_claim && let Some(path) = self.store.path.as_deref() {
                             let lock = claims.pop().expect("claimed before dispatch");
-                            let released = self.store.mutate_and_persist(|_| {
+                            let released = self.store.mutate_and_persist(|staged| {
                                 let marker =
                                     output_path(path, &run.schedule_id, &run.occurrence_id)?
                                         .with_extension("started");
                                 drop(lock);
-                                if crate::storage::regular_exists_no_follow(&marker)? {
-                                    std::fs::remove_file(marker)?;
+                                if crate::storage::regular_exists_no_follow(&marker)?
+                                    && let Err(err) = std::fs::remove_file(&marker)
+                                {
+                                    let text = sanitize_outcome(&format!(
+                                        "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                                    ));
+                                    let summary =
+                                        Some(bounded_summary(&text)).filter(|s| !s.is_empty());
+                                    if let Some(record) = staged.get_mut(&run.schedule_id)
+                                        && let Some(entry) = record.run_history.iter_mut().find(
+                                            |e| {
+                                                e.occurrence_id == run.occurrence_id
+                                                    && e.status == OccurrenceStatus::Pending
+                                            },
+                                        )
+                                    {
+                                        record.last_outcome = Some(text);
+                                        entry.status = OccurrenceStatus::Failed;
+                                        entry.finished_at_ms =
+                                            Some(Utc::now().timestamp_millis().max(now_ms));
+                                        entry.summary = summary;
+                                        return Ok((true, Some(err)));
+                                    }
+                                    return Ok((false, Some(err)));
                                 }
-                                Ok((false, ()))
+                                Ok((false, None))
                             });
-                            if let Err(err) = released {
-                                report.store_error = Some(format_error_outcome(&err));
-                                release_ok = false;
+                            match released {
+                                Ok(None) => {}
+                                Ok(Some(err)) => {
+                                    report.store_error = Some(format_error_outcome(
+                                        &ScheduleError::Io(err.to_string()),
+                                    ));
+                                    report.failed += 1;
+                                    self.lock_retries().attempted.remove(&run.occurrence_id);
+                                    settled_in_place = true;
+                                }
+                                Err(err) => {
+                                    report.store_error = Some(format_error_outcome(&err));
+                                    release_ok = false;
+                                }
                             }
+                        }
+                        if settled_in_place {
+                            continue;
                         }
                         if release_ok {
                             let deferred = {

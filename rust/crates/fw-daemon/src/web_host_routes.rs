@@ -4048,7 +4048,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let program = match provider {
             "claude" => "claude",
             "codex" => "codex",
-            "gemini" | "antigravity" => {
+            "gemini" | "antigravity" | "agy" => {
                 if self.path_override.is_none()
                     && find_authenticated_agy_home(default_user_home_dir().as_deref()).is_some()
                     && find_agy_executable(path.as_deref(), true).is_some()
@@ -4141,7 +4141,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             (cmd, Some(prompt))
         } else if matches!(
             request.provider.as_str(),
-            "gemini" | "antigravity"
+            "gemini" | "antigravity" | "agy"
         ) {
             let agy_home = if self.path_override.is_none() {
                 find_authenticated_agy_home(default_user_home_dir().as_deref())
