@@ -84,6 +84,14 @@ Grounded in **Linear / Raycast mechanical precision**, **Edward Tufte data-ink r
 
 ---
 
+### 2.9 Glass cards and tab selection in the web console
+
+In `web/index.html`, use the shared `.panel` or `.card` class for a new content card. Transparent and Ultra Clear resolve the fill through `--u-card` and the backdrop filter through `--u-surface-blur`. The theme sets both values. Keep page containers such as `.app-main` clear so adjacent cards have their own visible edges.
+
+Fleet and Monitor use `.sub-tabs > .sub-tab` for section navigation. Apply `.is-active` to the current section. Its fill uses `--u-thumb`, and its border and heavier label distinguish it from the other tabs. Drawers and sheets use their own surface rules to keep text legible above the cards.
+
+When changing either primitive, inspect the computed card fill and backdrop filter in Standard, Transparent and Ultra Clear. Switch between two sections and check that the selected appearance follows the tab in dark, light and high-contrast themes.
+
 ## 3. Component Primitives & Reuse Rules
 
 Before creating a new component, reuse these existing primitives:
