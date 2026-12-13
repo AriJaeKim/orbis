@@ -19469,7 +19469,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <!-- Auto Task Delegation -->
           <div class="setting-group" id="settingsDelegationGroup">
-            <div class="setting-group-label">Auto Task Delegation <span class="preview-pill">Preview UI</span></div>
+            <div class="setting-row" style="padding-bottom:2px;">
+              <div class="setting-group-label" style="margin:0;">Auto Task Delegation</div>
+              <span class="tag mono" id="settingsDelegationSyncTag">Syncing…</span>
+            </div>
             <div class="setting-row">
               <div>
                 <div class="setting-name">Auto-Delegate</div>
@@ -24037,6 +24040,78 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
+  let _delSyncQueue = Promise.resolve();
+  function setDelegationSyncBadge(label, ok) {
+    const tag = $("settingsDelegationSyncTag");
+    if (!tag) return;
+    tag.textContent = label;
+    tag.classList.toggle("ok", !!ok);
+  }
+  function currentDelegationPayload() {
+    const mode = DELEGATION_MODES[state.delegation.mode] ? state.delegation.mode : "smart";
+    const enabled = mode !== "off" && !!state.delegation.enabled;
+    const normMode = enabled ? mode : "off";
+    let maxStreams = String(state.delegation.maxStreams || "auto").toLowerCase();
+    if (maxStreams !== "auto" && maxStreams !== "unlimited") {
+      const n = parseInt(maxStreams, 10);
+      maxStreams = !isNaN(n) && n >= 1 ? String(Math.min(64, n)) : "auto";
+    }
+    let agentCount = String(normalizeAgentCount(state.delegation.agentCount) || "auto").toLowerCase();
+    if (agentCount !== "auto") {
+      const n = parseInt(agentCount, 10);
+      agentCount = !isNaN(n) && n >= 1 ? String(Math.min(64, n)) : "auto";
+    }
+    return { enabled, mode: normMode, max_streams: maxStreams, agent_count: agentCount };
+  }
+  function persistDelegationToDaemon() {
+    const payload = currentDelegationPayload();
+    setDelegationSyncBadge("Saving…", false);
+    _delSyncQueue = _delSyncQueue.then(async () => {
+      try {
+        const res = await fetch("/api/toggles", {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto_delegation: payload })
+        });
+        if (!res.ok) throw new Error();
+        setDelegationSyncBadge("Synced", true);
+      } catch (_) {
+        setDelegationSyncBadge("Local only", false);
+      }
+    });
+  }
+  async function hydrateDelegationFromDaemon() {
+    try {
+      const res = await fetch("/api/toggles", { cache: "no-store", credentials: "same-origin" });
+      if (!res.ok) throw new Error();
+      const body = await res.json();
+      const saved = body && body.toggles && body.toggles.auto_delegation;
+      if (saved && typeof saved === "object" && DELEGATION_MODES[saved.mode]) {
+        state.delegation.mode = saved.mode;
+        state.delegation.enabled = saved.mode !== "off" && saved.enabled !== false;
+        if (saved.mode !== "off") state.delegation.lastActiveMode = saved.mode;
+        if (typeof saved.max_streams === "string" && saved.max_streams) state.delegation.maxStreams = saved.max_streams;
+        if (typeof saved.agent_count === "string" && saved.agent_count) state.delegation.agentCount = normalizeAgentCount(saved.agent_count);
+        savePass3State();
+        try {
+          localStorage.setItem("fw_orch_delegate_mode_v1", state.delegation.mode);
+          localStorage.setItem("fw_orch_delegate_agents_v1", String(state.delegation.agentCount));
+          if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
+            window.__fwPromptRouting.delegateMode = state.delegation.mode;
+            window.__fwPromptRouting.maxAgents = String(state.delegation.agentCount);
+          }
+        } catch (_) {}
+        renderDelegation();
+        renderOverviewStatus();
+        renderUnderTheHoodCard();
+      }
+      setDelegationSyncBadge("Synced", true);
+    } catch (_) {
+      setDelegationSyncBadge("Local only", false);
+    }
+  }
+
   function setDelegationMode(nextMode, silent) {
     if (!DELEGATION_MODES[nextMode]) return;
     state.delegation.mode = nextMode;
@@ -24056,6 +24131,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     renderDelegation();
     renderOverviewStatus();
     renderUnderTheHoodCard();
+    persistDelegationToDaemon();
     if (!silent) {
       showToast("Auto-Delegate: " + DELEGATION_MODES[nextMode].label);
     }
@@ -24082,13 +24158,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } else {
       const parsed = parseInt(raw, 10);
       if (!isNaN(parsed)) {
-        valid = String(Math.max(1, parsed));
+        valid = String(Math.min(64, Math.max(1, parsed)));
       }
     }
     state.delegation.maxStreams = valid;
     savePass3State();
     renderDelegation();
     renderOverviewStatus();
+    persistDelegationToDaemon();
     if (!silent) {
       showToast("Max parallel streams set to " + formatStreamsLabel(valid));
     }
@@ -24106,6 +24183,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } catch (_) {}
     renderDelegation();
     renderOverviewStatus();
+    persistDelegationToDaemon();
     if (!silent) {
       showToast("Agent count set to " + formatAgentCountLabel(next));
     }
@@ -43059,6 +43137,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     prefsHydrating = true;
     loadCustomization();
     loadPass3State();
+    hydrateDelegationFromDaemon();
     loadProEnv();
     loadInbox();
     loadMaximizeUsage();
