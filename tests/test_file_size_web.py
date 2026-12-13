@@ -147,6 +147,27 @@ class Web(unittest.TestCase):
                     files["web/assets/tests/b.js"] = ""
                     self.assertEqual(graph(files).seen, set(files))
 
+    def test_workers_in_transitive_modules_share_all_document_bases(self):
+        for worker in ("Worker", "SharedWorker"):
+            files = {"web/index.html": '<script src="assets/main.js"></script>',
+                     "web/other.html": '<base href="public/"><script src="../assets/main.js"></script>',
+                     "web/assets/main.js": 'import "./chain.js"',
+                     "web/assets/chain.ts": 'export * from "./main.js"; import("./helper.js")',
+                     "web/assets/helper.js": f'new {worker}("tests/b.js")',
+                     "web/tests/b.js": "", "web/public/tests/b.js": ""}
+            with self.subTest(worker=worker):
+                self.assertEqual(graph(files).seen, set(files))
+                files["web/assets/tests/b.js"] = ""
+                self.assertEqual(graph(files).seen, set(files))
+
+    def test_inline_module_passes_base_to_imported_worker(self):
+        files = {"index.html": '<base href="web/"><script type="module">import "./lib/main.js"</script>',
+                 "web/lib/main.js": 'new Worker("tests/w.js")', "web/tests/w.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+        del files["web/tests/w.js"]
+        with self.assertRaisesRegex(ValueError, "unresolved worker"):
+            graph(files)
+
     def test_worker_and_glob(self):
         files = {"a.ts": 'new Worker(new URL("./tests/a.ts?worker",import.meta.url));'
                  'new SharedWorker("./tests/b.ts?sharedworker"); import.meta.globEager("./tests/*.js")',
@@ -310,6 +331,28 @@ class Web(unittest.TestCase):
                 source = f'{binding}; regex.exec(line); {call}("node tests/x.js")'
                 self.assertIn("tests/x.js", graph({"app.js": source, "tests/x.js": ""}).seen)
         graph({"app.js": 'import {spawn} from "child_process"; exec(line); regex.exec(line)'})
+
+    def test_child_process_literals_must_be_bound_individually(self):
+        for expr in ('await import("node:child_process")', 'import("child_process").then(use)',
+                     'createRequire(url)("child_process")', 'import "child_process"',
+                     'require("child_process" + suffix)', 'const name = "node:child_process"',
+                     'const {"child_process": other} = cp'):
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, "dynamic child_process import"):
+                graph({"app.js": 'import cp from "child_process"; ' + expr})
+
+    def test_node_trailing_callback_preserves_arguments_and_options(self):
+        for callback in ("(err, out) => log(out)", "function done(err) {}", "err => {}"):
+            for call in ('execFile("node", ["tests/b.js"]', 'exec("node tests/b.js"',
+                         'execFile("node", ["b.js"], {cwd:"tests"}',
+                         'exec("node b.js", {cwd:"tests"}'):
+                source = f'import cp from "child_process"; cp.{call}, {callback})'
+                with self.subTest(source=source):
+                    self.assertIn("tests/b.js", graph({"app.js": source, "tests/b.js": ""}).seen)
+            graph({"app.js": f'import cp from "child_process"; cp.execFile("echo", {callback})'})
+        for expr in ("opts", "function() {}()", "(() => opts)()"):
+            source = f'import cp from "child_process"; cp.execFile("echo", {expr})'
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, "dynamic child_process options"):
+                graph({"app.js": source})
 
     def test_child_process_local_alias(self):
         for binding in ('import {exec} from "node:child_process"', 'const {exec}=require("child_process")'):
@@ -506,9 +549,23 @@ class Commands(unittest.TestCase):
             with self.subTest(script=script):
                 self.assertIn("tests/helper.js", graph(files).seen)
 
+    def test_brace_group_cwd_depends_on_pipeline_or_background(self):
+        root, sub = "tests/root.js", "web/tests/sub.js"
+        for script, expected in (("{ cd web; echo ready; } | cat; npm run check", {root}),
+                                 ("{ cd web; echo ready; } & npm run check", {root}),
+                                 ("echo ready | { cd web; echo done; }; npm run check", {root}),
+                                 ("{ { cd web; }; npm run check; } | cat; npm run check", {root, sub}),
+                                 ("{ cd web; }; npm run check", {sub})):
+            files = {"build.sh": script, "web/package.json": '{"scripts":{"check":"node tests/sub.js"}}',
+                     "package.json": '{"scripts":{"check":"node tests/root.js"}}',
+                     "web/tests/sub.js": "", "tests/root.js": ""}
+            with self.subTest(script=script):
+                self.assertEqual(graph(files).seen & {root, sub}, expected)
+
     def test_shell_condition_and_group_prefixes(self):
-        for prefix in ("if", "then", "elif", "else", "do", "while", "until", "!", "{", "if !"):
-            files = {"build.sh": prefix + " npm run check; then echo ready; fi",
+        for prefix in ("if", "then", "elif", "else", "do", "while", "until", "!", "{", "if !", "time", "exec"):
+            suffix = " }" if prefix == "{" else ""
+            files = {"build.sh": prefix + " npm run check;" + suffix,
                      "package.json": '{"scripts":{"check":"node tests/helper.js"}}', "tests/helper.js": ""}
             with self.subTest(prefix=prefix):
                 self.assertIn("tests/helper.js", graph(files).seen)

@@ -1,7 +1,6 @@
 """Git object interface shared by the PR workflow and the local merge guard."""
 import argparse
 from datetime import datetime, timezone
-import subprocess
 import sys
 
 from .constants import BOOTSTRAP_PRE_GATE_SHA, EXPECTED_SEED, POLICY, BASELINE, WAIVERS, require
@@ -69,5 +68,5 @@ def main():
         parser.error("release requires both --dev-sha and --main-sha")
     try:
         run(args)
-    except (ValueError, KeyError, SyntaxError, TypeError, IndexError, subprocess.CalledProcessError) as exc:
+    except (ValueError, KeyError, SyntaxError, TypeError, IndexError) as exc:
         sys.exit(f"file-size gate: {exc}")

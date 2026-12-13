@@ -194,6 +194,44 @@ subprocess.run(["python", script])
             with self.subTest(escape=escape), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
                 graph({"app.py": source, "tests/a.py": ""})
 
+    def test_other_shell_launchers(self):
+        for binding, call in (("import subprocess as sp", "sp.getoutput"),
+                              ("from subprocess import getstatusoutput as launch", "launch"),
+                              ("import os", "os.system"), ("from os import popen", "popen")):
+            with self.subTest(call=call):
+                source = f'{binding}\n{call}("echo ready; python tests/b.py")'
+                self.assertIn("tests/b.py", graph({"app.py": source, "tests/b.py": ""}).seen)
+                with self.assertRaisesRegex(ValueError, "dynamic"):
+                    graph({"app.py": f"{binding}\n{call}(cmd)"})
+
+    def test_unsupported_launchers_and_escaped_subprocess_references(self):
+        for code in ('os.execvp("python", args)', 'os.spawnv(mode, exe, args)',
+                     'from os import execl as run\nrun(exe, script)',
+                     'asyncio.create_subprocess_exec(exe, path)', 'asyncio.create_subprocess_shell(cmd)',
+                     'pty.spawn(args)', 'from subprocess import *', 'f = sp.run',
+                     'functools.partial(subprocess.run)', 'getattr(sp, name)', 'other = sp',
+                     'from subprocess import run as launch\nf = launch', 'f = sp.PIPE',
+                     'sp.run(["echo"], **opts)', 'sp.getoutput("echo ready", **opts)'):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "dynamic"):
+                graph({"app.py": "import subprocess as sp\n" + code})
+
+    def test_container_stores_escape_mutable_arguments(self):
+        for target in ("box.argv", "box[0]", "box.argv: list", "alias = box[0]"):
+            source = f'args = ["python", "tests/a.py"]\n{target} = args\nsubprocess.run(args)'
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+                graph({"app.py": source, "tests/a.py": ""})
+
+    def test_nested_defaults_use_definition_scope(self):
+        for params in ("q=p", "*, q=p"):
+            inner = f'    def inner({params}): runpy.run_path(q)\n    inner()'
+            prefix = 'p = "tests/a.py"\n'
+            with self.subTest(params=params):
+                source = prefix + 'def outer():\n    p = "tests/b.py"\n' + inner
+                seen = graph({"app.py": source, "tests/a.py": "", "tests/b.py": ""}).seen
+                self.assertEqual(seen, {"app.py", "tests/b.py"})
+                with self.assertRaisesRegex(ValueError, "dynamic run_path"):
+                    graph({"app.py": prefix + "def outer(p):\n" + inner, "tests/a.py": ""})
+
     def test_subprocess_shell_commands(self):
         for flag in ("True", "enabled", "0"):
             source = f'subprocess.run(args="echo ready; python tests/b.py; echo end", shell={flag})'

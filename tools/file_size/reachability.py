@@ -19,6 +19,7 @@ class Graph:
         self.aliases = {}
         self.importmaps = {}
         self.document_bases = {}
+        self.unresolved_workers = set()
         self.python_roots = {}
         self.source = "manifest"
         for name in cargo:
@@ -76,5 +77,9 @@ class Graph:
                 shell.scan(self, name, source, dirname(name) or ".")
             elif name in {".github/workflows/release.yml", ".github/workflows/preview-builds.yml"}:
                 shell.workflow(self, name, source)
+        # Modules may be visited before their importing documents are known.
+        if self.unresolved_workers:
+            name, _, spec = min(self.unresolved_workers)
+            raise ValueError(f"{name}: unresolved worker {spec}")
         self.lines = {p: count(decode(self.blobs[p])) for p in self.caps}
         return self

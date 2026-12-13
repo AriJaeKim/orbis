@@ -7,7 +7,9 @@ from posixpath import dirname
 from .commands import command
 from .globs import path
 
-PROCESS = {"run", "check_call", "check_output", "call", "Popen"}
+PROCESS = {"subprocess." + method for method in ("run", "check_call", "check_output", "call", "Popen")}
+SHELL = {"subprocess.getoutput", "subprocess.getstatusoutput", "os.system", "os.popen"}
+UNSUPPORTED = ("os.exec", "os.spawn", "asyncio.create_subprocess_")
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda)
@@ -159,6 +161,8 @@ def mutations(tree, resolve, shadowed):
             expr = node.value
             if isinstance(expr, ast.Name):
                 names.add(expr.id)
+                if any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets):
+                    escaped.add(expr.id)
             for key in names:
                 links[key].update(names)
         elif isinstance(node, ast.Attribute) and node.attr in MUTATORS and isinstance(node.value, ast.Name):
@@ -173,8 +177,7 @@ def mutations(tree, resolve, shadowed):
             func = node.func
             if isinstance(func, ast.Name) and func.id not in shadowed and func.id in READ_ONLY:
                 continue
-            if all(target.startswith("subprocess.") and target.split(".")[-1] in PROCESS
-                   for target in resolve(func)):
+            if resolve(func) <= PROCESS:
                 continue
             for arg in (*node.args, *(kw.value for kw in node.keywords)):
                 if isinstance(arg, ast.Name):
@@ -202,10 +205,15 @@ def scan(g, name, source, cwd="."):
     declarations = defaultdict(set)
     conditional = {}
     calls = []
+    receivers = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
+                if node.module == "subprocess" and alias.name == "*":
+                    g.dynamic("subprocess wildcard import")
                 aliases[alias.asname or alias.name].add((node.module or "") + "." + alias.name)
+        elif isinstance(node, ast.Attribute):
+            receivers.add(node.value)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.partition(".")[0]
@@ -224,7 +232,16 @@ def scan(g, name, source, cwd="."):
     def position(node):
         return node.lineno, node.col_offset
 
+    called = {call.func for call in calls}
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            for target in resolve(node):
+                if target == "subprocess" and node not in receivers:
+                    g.dynamic("subprocess reference")
+                elif target.startswith(UNSUPPORTED) or target == "pty.spawn":
+                    g.dynamic(target)
+                elif node not in called and (target.startswith("subprocess.") or target in SHELL):
+                    g.dynamic("subprocess reference")
         owner = owners.get(node)
         ambiguous[owner].update(rebindings(node))
         if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
@@ -334,11 +351,23 @@ def scan(g, name, source, cwd="."):
                         if p in g.blobs:
                             g.promote(p, python_roots=inherited)
 
+    def shell_command(script, directory):
+        from .reachability_shell import scan as scan_shell
+
+        if not isinstance(script, str) or not isinstance(directory, str):
+            g.dynamic("subprocess shell")
+        else:
+            scan_shell(g, name, script, directory, inline_command=True)
+
     def evaluate(call, scope, target):
         method = target.split(".")[-1]
         args = [value(a, scope) for a in call.args]
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
-        if target.startswith("subprocess.") and method in PROCESS:
+        if target.startswith("subprocess.") and None in kwargs:
+            g.dynamic("subprocess keywords")
+        if target in SHELL:
+            shell_command(args[0] if args else kwargs.get("cmd"), cwd)
+        elif target in PROCESS:
             # An ambiguous executable can otherwise look like an unrelated
             # program and bypass the interpreter-specific argument checks.
             operands = list(call.args)
@@ -350,16 +379,13 @@ def scan(g, name, source, cwd="."):
             directory = kwargs.get("cwd", cwd)
             shell = next((kw.value for kw in call.keywords if kw.arg == "shell"), None)
             if shell is not None and not (isinstance(shell, ast.Constant) and shell.value is False):
-                from .reachability_shell import scan as scan_shell
-
-                if not isinstance(argv, str) or not isinstance(directory, str):
-                    g.dynamic("subprocess shell")
-                else:
-                    scan_shell(g, name, argv, directory, inline_command=True)
+                shell_command(argv, directory)
                 return
             if isinstance(argv, str):
                 argv = shlex.split(argv)
             command(g, name, argv if isinstance(argv, (list, tuple)) else [], directory)
+        elif target.startswith("subprocess."):
+            g.dynamic("subprocess call")
         elif method in LOAD:
             index = 1 if method == "spec_from_file_location" else 0
             arg = args[index] if index < len(args) else kwargs.get("location")
@@ -380,7 +406,7 @@ def scan(g, name, source, cwd="."):
 
     for call in calls:
         targets = {t for t in resolve(call.func)
-                   if t.startswith("subprocess.") or t.split(".")[-1] in LOAD}
+                   if t.startswith("subprocess.") or t in SHELL or t.split(".")[-1] in LOAD}
         if not targets:
             continue
         owner = owners.get(call)
@@ -392,8 +418,9 @@ def scan(g, name, source, cwd="."):
                 caller = local_scope(site)
                 params = [a.arg for a in (*owner.args.posonlyargs, *owner.args.args)]
                 defaults = owner.args.defaults
-                arguments = dict(zip(params[len(params)-len(defaults):], (value(d, env) for d in defaults)))
-                arguments.update({arg.arg: value(d, env) for arg, d in
+                definition = local_scope(owner)
+                arguments = dict(zip(params[len(params)-len(defaults):], (value(d, definition) for d in defaults)))
+                arguments.update({arg.arg: value(d, definition) for arg, d in
                                   zip(owner.args.kwonlyargs, owner.args.kw_defaults)})
                 positional = [value(a, caller) for a in site.args]
                 arguments.update(zip(params, positional))

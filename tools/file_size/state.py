@@ -94,7 +94,17 @@ def verify(base, new, now, *, bootstrap=False, main=None):
     diff_check.compare(base, new, renames)
     retired = base.retired.copy()
     owners_after = base.retired_owners.copy()
+
+    def retire(identity, p):
+        if p in retired.values():
+            owners_after[p] = identity
+        retired[identity] = p
+
     moved = {old: p for p, old in renames.items()}
+    # A rename can occupy a deleted baseline's path. The per-path loop
+    # below will only see the incoming lineage at that destination.
+    for p in (renames.keys() & base.files.keys()) - moved.keys():
+        retire(base.files[p]["lineage_id"], p)
     for destination in renames:
         require(destination not in base.history, f"{destination}: rename destination has waiver history")
     expected_history = {moved.get(p, p) for p in base.history}
@@ -157,9 +167,7 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         if invalid or lines <= cap:
             require(not entry and not active, f"{p}: retire stale baseline and waiver")
             require(cap is None or lines <= cap, f"{p}: inherited ceiling invalid")
-            if p in retired.values():
-                owners_after[p] = prev["lineage_id"]
-            retired[prev["lineage_id"]] = p
+            retire(prev["lineage_id"], p)
         else:
             require(entry == prev or entry == dict(prev, mode="strict"), f"{p}: invalid baseline transition")
         ceiling = base.effective(old)
@@ -176,5 +184,7 @@ def verify(base, new, now, *, bootstrap=False, main=None):
             require(lines <= limit or partial, f"{p}: {lines} exceeds strict limit {limit}")
         elif entry:
             advisory(entry, p, lines, tip, now)
+    require(base.identities().keys() <= new.identities().keys() | new.retired.keys(),
+            "missing lineage tombstone")
     require(new.retired == retired, "missing or changed retirement tombstone")
     require(new.retired_owners == owners_after, "missing or changed retired owner")

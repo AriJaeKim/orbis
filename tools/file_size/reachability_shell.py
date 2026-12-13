@@ -10,7 +10,8 @@ from .globs import path
 from .yaml_subset import loads
 
 NPM_FLAGS = {"--silent", "-s", "--quiet", "-q", "--no-audit", "--no-fund", "--ignore-scripts"}
-COMMAND_PREFIXES = {"&", "env", "call", "if", "then", "elif", "else", "do", "while", "until", "!", "{"}
+COMMAND_PREFIXES = {"&", "env", "call", "if", "then", "elif", "else", "do", "while", "until", "!", "{",
+                    "time", "exec"}
 INSTALL = (
     "preinstall", "install", "postinstall", "prepublish", "prepublishOnly",
     "preprepare", "prepare", "postprepare",
@@ -99,16 +100,18 @@ def pieces(text, powershell=False, *, batch=False):
     escape = "`" if powershell else "\\"
     frames = []
     pending = []
+    stage = []
     buf = []
     quote = end = None
     continued = piped = False
 
     def finish_stage(pipe=False):
-        piece = "".join(buf)
+        stage.append("".join(buf))
         if pipe or piped:
-            pending.extend(("(", piece, ")"))
+            pending.extend(("(", *stage, ")"))
         else:
-            pending.append(piece)
+            pending.extend(stage)
+        stage.clear()
         buf.clear()
 
     i = 0
@@ -137,13 +140,22 @@ def pieces(text, powershell=False, *, batch=False):
             if i < 0:
                 break
             continue
-        elif char == end:
+        elif char == end and (end != "}" or not "".join(buf).strip()):
             finish_stage()
-            pending.append(")")
-            buf, quote, end, outer, piped = frames.pop()
+            if end != "}":
+                pending.append(")")
+            buf, quote, end, pending_outer, stage, piped = frames.pop()
             continued = False
-            outer.extend(pending)
-            pending = outer
+            stage.extend(pending)
+            pending = pending_outer
+            continue
+        elif (char == "{" and not (powershell or batch) and text[i:i+1].isspace()
+              and all(word in COMMAND_PREFIXES for word in "".join(buf).split())):
+            # A brace group shares cwd unless the entire stage is piped or
+            # backgrounded. Retain its commands until the next separator.
+            frames.append(([], None, end, pending, stage, piped))
+            continued = piped = False
+            pending, stage, buf, end = [], [], [], "}"
             continue
         elif char in ";\n|" or (char == "&" and not text.startswith(">", i)
                                 and (not buf or buf[-1] not in {"<", ">"})):
@@ -161,25 +173,25 @@ def pieces(text, powershell=False, *, batch=False):
             if char == "&" and not (powershell or batch):
                 pending = ["(", *pending, ")"]
             if frames:
-                *_, outer, _ = frames[-1]
-                outer.extend(pending)
+                *_, outer_stage, _ = frames[-1]
+                outer_stage.extend(pending)
             else:
                 yield from pending
             pending = []
             continue
         elif char == "(":
-            pending.extend(("".join(buf), "("))
-            frames.append(([], None, end, pending, piped))
+            stage.extend(("".join(buf), "("))
+            frames.append(([], None, end, pending, stage, piped))
             continued = piped = False
-            pending = []
+            pending, stage = [], []
             buf, end = [], ")"
             continue
         if substitution:
             buf.append("$dynamic")
-            pending.append("(")
-            frames.append((buf, quote, end, pending, piped))
+            stage.append("(")
+            frames.append((buf, quote, end, pending, stage, piped))
             continued = piped = False
-            pending = []
+            pending, stage = [], []
             if char == "$":
                 i += 1
             buf, quote, end = [], None, ")" if char == "$" else "`"

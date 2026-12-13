@@ -234,6 +234,10 @@ class ObjectChecks(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("2 capped files", result.stdout)
 
+    def test_invalid_tree_reports_git_failure(self):
+        with self.assertRaisesRegex(ValueError, "git rev-parse failed"):
+            Tree("missing-ref")
+
     def test_malformed_state(self):
         with self.assertRaisesRegex(ValueError, "canonical"):
             self.tree({WAIVERS: '{"active":{},"history":{}}'})

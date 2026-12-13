@@ -142,6 +142,19 @@ class Transitions(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(result, snapshot(490, mode=None), NOW)
 
+    def test_rename_cannot_erase_destination_lineage(self):
+        base = snapshot()
+        other = snapshot(name="c.py", identity="c.py")
+        for target, source in ((base.tree.entries, other.tree.entries), (base.tree.blobs, other.tree.blobs),
+                               (base.files, other.files), (base.caps, other.caps), (base.lines, other.lines)):
+            target.update(source)
+        new = snapshot(identity="c.py")
+        new.tree.renames_from = lambda _: {"a.py": "c.py"}
+        with self.assertRaisesRegex(ValueError, "tombstone"):
+            verify(base, new, NOW)
+        new.retired["a.py"] = "a.py"
+        verify(base, new, NOW)
+
     def test_controls(self):
         for p in ["tools/file_size_policy.json", "tools/file_size/new.py", ".github/workflows/ci.yml"]:
             new = snapshot()

@@ -48,15 +48,17 @@ def declarations(ts):
             yield i
 
 
-def bindings(g, ts):
+def bindings(g, ts, imports):
     modules, methods = set(), {}
     bound = set()
     executables = {}
     receivers = {}
     for i, word in enumerate(ts):
         if word == "require" and ts[i+1:i+2] == ["("] and literal(ts[i+2:i+3]) in CHILD_PROCESS:
-            _, end = group(ts, i + 1)
-            receivers[end] = i
+            args, end = group(ts, i + 1)
+            if len(args) == 1 and literal(args[0]) in CHILD_PROCESS:
+                receivers[end] = i
+                imports.discard(i + 2)
     for i in declarations(ts):
         word = ts[i]
         if i + 1 == len(ts):
@@ -77,6 +79,7 @@ def bindings(g, ts):
         if word == "import":
             if ts[end+1:rhs] != ["from"] or literal(ts[rhs:rhs+1]) not in CHILD_PROCESS:
                 continue
+            imports.discard(rhs)
             if default:
                 modules.add(default)
                 bound.add(i + 1)
@@ -158,13 +161,35 @@ def bindings(g, ts):
     return methods, receivers, executables, bound
 
 
+def callback(expr):
+    """Only a function expression itself can occupy the optional callback slot."""
+    if expr[:1] == ["async"]:
+        expr = expr[1:]
+    if expr[:1] == ["function"]:
+        params = 1 if expr[1:2] == ["("] else 2
+        if expr[params:params+1] != ["("]:
+            return False
+        body = group(expr, params)[1] + 1
+        return expr[body:body+1] == ["{"] and group(expr, body)[1] == len(expr) - 1
+    if expr[:1] == ["("]:
+        arrow = group(expr, 0)[1] + 1
+    elif expr and expr[0].replace("$", "_").isidentifier():
+        arrow = 1
+    else:
+        return False
+    return expr[arrow:arrow+2] == ["=", ">"]
+
+
 def processes(g, name, ts):
     from .reachability_shell import scan
     from .reachability_js import static_path
 
-    if not any(literal([t]) in CHILD_PROCESS for t in ts):
+    imports = {i for i, t in enumerate(ts) if literal([t]) in CHILD_PROCESS}
+    if not imports:
         return
-    methods, receivers, executables, bound = bindings(g, ts)
+    methods, receivers, executables, bound = bindings(g, ts, imports)
+    if imports:
+        g.dynamic("child_process import")
     for i, word in enumerate(ts):
         if i in bound:
             continue
@@ -193,7 +218,9 @@ def processes(g, name, ts):
             continue
         cwd = dirname(name) or "."
         shell = method in {"exec", "execSync"}
-        explicit = method in SHELL_METHODS
+        if method in {"execFile", "exec"} and len(args) > 1 and callback(args[-1]):
+            args.pop()
+        explicit = method in SHELL_METHODS or method == "exec"
         if explicit and (len(args) >= 3 and args[2][0] != "{"
                          or len(args) == 2 and args[1][0] not in {"[", "{"}):
             g.dynamic("child_process options")

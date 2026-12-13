@@ -8,7 +8,10 @@ from .constants import REGULAR, require
 
 
 def git(*args, data=None):
-    return subprocess.run(["git", *args], input=data, stdout=subprocess.PIPE, check=True).stdout
+    result = subprocess.run(["git", *args], input=data, capture_output=True)
+    if result.returncode:
+        raise ValueError(f"git {args[0]} failed: {result.stderr.decode('utf-8', 'replace').strip()}")
+    return result.stdout
 
 
 def decode(blob):
