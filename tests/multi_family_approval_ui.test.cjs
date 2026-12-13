@@ -32,12 +32,14 @@ function mountBinding(fetchImpl) {
   const panel = makeEl({ open: false });
   const card = makeEl();
   const toggle = makeEl({ checked: false });
+  const adversarialToggle = makeEl({ checked: true });
   const minSelect = makeEl({ value: "2", disabled: true });
   const status = makeEl();
   const elements = {
     fwStandingGrants: panel,
     fwMultiFamilyApprovalCard: card,
     fwMultiFamilyApprovalToggle: toggle,
+    fwAdversarialReviewToggle: adversarialToggle,
     fwMultiFamilyApprovalMin: minSelect,
     fwMultiFamilyApprovalStatus: status
   };
@@ -58,7 +60,7 @@ function mountBinding(fetchImpl) {
     setStatus
   });
   vm.runInContext(snippet, ctx);
-  return { panel, card, toggle, minSelect, status };
+  return { panel, card, toggle, adversarialToggle, minSelect, status };
 }
 
 test("Standing Grants panel includes opt-in multi-family adversarial approval controls without hardcoded colors", () => {
@@ -68,11 +70,14 @@ test("Standing Grants panel includes opt-in multi-family adversarial approval co
   const section = html.slice(start, end);
   assert.match(section, /id="fwMultiFamilyApprovalCard"/);
   assert.match(section, /id="fwMultiFamilyApprovalToggle"/);
+  assert.match(section, /id="fwAdversarialReviewToggle"/);
+  assert.match(section, /Adversarial reviewing/);
   assert.match(section, /Auto-approve on multi-family adversarial sign-off/);
   assert.match(section, /id="fwMultiFamilyApprovalMin"[^>]*disabled/);
   assert.match(section, /<option value="2">2 families<\/option>/);
   assert.match(section, /<option value="3">3 families<\/option>/);
   assert.match(section, /<option value="4">4 families<\/option>/);
+  assert.match(section, /<option value="5">5 families<\/option>/);
   assert.match(section, /id="fwMultiFamilyApprovalStatus"[^>]*role="status"/);
   assert.match(section, /id="fwStandingGrantsContent"/);
 
@@ -98,7 +103,7 @@ test("multi-family approval hydrates from GET /v1/toggles and persists PATCH pay
       }
     })
   };
-  const { toggle, minSelect, status } = mountBinding(async (url, opts) => {
+  const { toggle, adversarialToggle, minSelect, status } = mountBinding(async (url, opts) => {
     calls.push([url, opts]);
     return reply;
   });
@@ -138,7 +143,7 @@ test("multi-family approval hydrates from GET /v1/toggles and persists PATCH pay
   });
   assert.equal(toggle.checked, true);
   assert.equal(minSelect.disabled, false);
-  assert.match(status.textContent, /Enabled \(min 2 families\)/);
+  assert.match(status.textContent, /Enabled \(min 2 families, adversarial review\)/);
 
   reply = {
     ok: true,
@@ -165,7 +170,35 @@ test("multi-family approval hydrates from GET /v1/toggles and persists PATCH pay
     }
   });
   assert.equal(minSelect.value, "3");
-  assert.match(status.textContent, /Enabled \(min 3 families\)/);
+  assert.match(status.textContent, /Enabled \(min 3 families, adversarial review\)/);
+
+  // Toggle adversarial reviewing off and verify PATCH payload.
+  reply = {
+    ok: true,
+    status: 200,
+    json: async () => ({
+      toggles: {
+        multi_family_approval: {
+          enabled: true,
+          min_distinct_families: 3,
+          require_adversarial: false,
+          require_flaws_fixed: true
+        }
+      }
+    })
+  };
+  adversarialToggle.checked = false;
+  await adversarialToggle.fire("change");
+  assert.deepEqual(JSON.parse(calls[3][1].body), {
+    multi_family_approval: {
+      enabled: true,
+      min_distinct_families: 3,
+      require_adversarial: false,
+      require_flaws_fixed: true
+    }
+  });
+  assert.equal(adversarialToggle.checked, false);
+  assert.match(status.textContent, /Enabled \(min 3 families, standard review\)/);
 });
 
 test("older daemon missing multi_family_approval or returning 400 shows honest error and rolls back", async () => {

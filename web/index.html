@@ -17631,8 +17631,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                     <option value="2">2 families</option>
                     <option value="3">3 families</option>
                     <option value="4">4 families</option>
+                    <option value="5">5 families</option>
                   </select>
                 </div>
+                <label for="fwAdversarialReviewToggle" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;margin:8px 0 2px">
+                  <input type="checkbox" id="fwAdversarialReviewToggle" checked>
+                  <span>Adversarial reviewing (actively hunt and fix flaws before sign-off)</span>
+                </label>
                 <p style="margin:6px 0 4px;font-size:12px;color:var(--ink-2)">When enabled, any eligible change signed off by independent adversarial reviews from multiple distinct agent families (e.g., Claude + Gemini + Codex) with all found flaws fixed can be auto-approved.</p>
                 <span id="fwMultiFamilyApprovalStatus" class="fw-wave-status" role="status"></span>
               </div>
@@ -79247,16 +79252,21 @@ function openServerOrigin(raw) {
     const panel = document.getElementById("fwStandingGrants");
     const card = document.getElementById("fwMultiFamilyApprovalCard");
     const toggle = document.getElementById("fwMultiFamilyApprovalToggle");
+    const adversarialToggle = document.getElementById("fwAdversarialReviewToggle");
     const minSelect = document.getElementById("fwMultiFamilyApprovalMin");
     const status = document.getElementById("fwMultiFamilyApprovalStatus");
     if (!card || !toggle || !minSelect) return;
-    let current = { enabled: false, min_distinct_families: 2 };
+    let current = { enabled: false, min_distinct_families: 2, require_adversarial: true };
     let loaded = false;
     let busy = false;
     let revision = 0;
 
     function syncControls() {
       toggle.checked = Boolean(current.enabled);
+      if (adversarialToggle) {
+        adversarialToggle.checked = Boolean(current.require_adversarial);
+        adversarialToggle.disabled = busy;
+      }
       minSelect.value = String(current.min_distinct_families);
       toggle.disabled = busy;
       minSelect.disabled = busy || !current.enabled;
@@ -79264,8 +79274,12 @@ function openServerOrigin(raw) {
 
     function applyConfig(cfg) {
       const minRaw = Number(cfg && cfg.min_distinct_families);
-      const validMin = Number.isInteger(minRaw) && minRaw >= 2 && minRaw <= 4 ? minRaw : 2;
-      current = { enabled: Boolean(cfg && cfg.enabled), min_distinct_families: validMin };
+      const validMin = Number.isInteger(minRaw) && minRaw >= 2 && minRaw <= 5 ? minRaw : 2;
+      current = {
+        enabled: Boolean(cfg && cfg.enabled),
+        min_distinct_families: validMin,
+        require_adversarial: cfg && typeof cfg.require_adversarial === "boolean" ? cfg.require_adversarial : true
+      };
       syncControls();
     }
 
@@ -79299,11 +79313,16 @@ function openServerOrigin(raw) {
 
     async function save() {
       if (busy) return;
-      const prev = { enabled: current.enabled, min_distinct_families: current.min_distinct_families };
+      const prev = {
+        enabled: current.enabled,
+        min_distinct_families: current.min_distinct_families,
+        require_adversarial: current.require_adversarial
+      };
       const nextEnabled = Boolean(toggle.checked);
+      const nextAdversarial = adversarialToggle ? Boolean(adversarialToggle.checked) : true;
       const parsedMin = Number.parseInt(minSelect.value, 10);
-      const nextMin = Number.isInteger(parsedMin) && parsedMin >= 2 && parsedMin <= 4 ? parsedMin : 2;
-      current = { enabled: nextEnabled, min_distinct_families: nextMin };
+      const nextMin = Number.isInteger(parsedMin) && parsedMin >= 2 && parsedMin <= 5 ? parsedMin : 2;
+      current = { enabled: nextEnabled, min_distinct_families: nextMin, require_adversarial: nextAdversarial };
       revision += 1;
       busy = true;
       syncControls();
@@ -79317,7 +79336,7 @@ function openServerOrigin(raw) {
             multi_family_approval: {
               enabled: nextEnabled,
               min_distinct_families: nextMin,
-              require_adversarial: true,
+              require_adversarial: nextAdversarial,
               require_flaws_fixed: true
             }
           }),
@@ -79325,7 +79344,13 @@ function openServerOrigin(raw) {
         });
         const body = res.ok ? await res.json() : null;
         const saved = body && body.toggles && body.toggles.multi_family_approval;
-        if (!res.ok || !saved || saved.enabled !== nextEnabled || saved.min_distinct_families !== nextMin) {
+        if (
+          !res.ok
+          || !saved
+          || saved.enabled !== nextEnabled
+          || saved.min_distinct_families !== nextMin
+          || (typeof saved.require_adversarial === "boolean" && saved.require_adversarial !== nextAdversarial)
+        ) {
           current = prev;
           setStatus(
             status,
@@ -79337,7 +79362,8 @@ function openServerOrigin(raw) {
         } else {
           loaded = true;
           applyConfig(saved);
-          setStatus(status, saved.enabled ? `Enabled (min ${saved.min_distinct_families} families).` : "Disabled.", "is-ok");
+          const advLabel = saved.require_adversarial === false ? "standard review" : "adversarial review";
+          setStatus(status, saved.enabled ? `Enabled (min ${saved.min_distinct_families} families, ${advLabel}).` : `Disabled (${advLabel}).`, "is-ok");
         }
       } catch (_) {
         current = prev;
@@ -79349,6 +79375,7 @@ function openServerOrigin(raw) {
     }
 
     toggle.addEventListener("change", save);
+    if (adversarialToggle) adversarialToggle.addEventListener("change", save);
     minSelect.addEventListener("change", save);
     if (panel) panel.addEventListener("toggle", () => { if (panel.open && !loaded) load(); });
     syncControls();
