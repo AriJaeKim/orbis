@@ -14,6 +14,7 @@ REGEX_AFTER = set("([{=,:;!?&|+-*%^~<>") | {
 BLOCK_AFTER = {";", "else", "do", "try", "finally", "catch"}
 CONDITIONS = {"if", "while", "for", "with", "catch", "switch"}
 DECLARATION_AFTER = {";", "{", "}", "export", "default"}
+RESTRICTED = {"return", "throw", "break", "continue", "yield"}
 PAIRS = {"(": ")", "{": "}", "[": "]"}
 
 
@@ -71,7 +72,7 @@ def scan_tokens(text, pos, *, interpolation=False):
             # A line break after an operand permits ASI, but an initializer
             # can continue onto the next line after an operator.
             statement = (not result and not interpolation or previous in DECLARATION_AFTER
-                         or newline and previous not in REGEX_AFTER | {".", "/"})
+                         or newline and (previous in RESTRICTED or previous not in REGEX_AFTER | {".", "/"}))
             if token == "function" and previous == "async" and not newline:
                 statement = async_statement
             if token == "async":

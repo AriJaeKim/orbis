@@ -84,10 +84,17 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         # A subsequent Git rename moves the journal, not the tombstone.
         origins = base.tree.renames_from(main.tree)
         destinations = {old: p for p, old in origins.items()}
+
+        retired_owners = {}
+        for identity, last in base.retired.items():
+            retired_owners.setdefault(last, set()).add(identity)
+
         for identity, last in base.retired.items():
             origin = main_ids.get(identity, main.retired.get(identity))
-            if origin in main.history:
-                retired_sources[destinations.get(origin, last)] = main.history[origin]
+            dest = destinations.get(origin, last)
+            owners = retired_owners.get(dest)
+            if origin in main.history and dest not in base.files and (not owners or owners == {identity}):
+                retired_sources[dest] = main.history[origin]
 
         # A journal moved after retirement has no embedded lineage ID.
         # Bind a single orphan to a uniquely identifiable tombstone on each
@@ -99,7 +106,7 @@ def verify(base, new, now, *, bootstrap=False, main=None):
             source, = orphans
             dest = destinations.get(source)
             if dest and dest not in base.files:
-                owners = {key for key, last in base.retired.items() if last == dest}
+                owners = retired_owners.get(dest)
                 if not owners:
                     owners = {key for key, last in base.retired.items() if last not in base.history}
                 if owners == missing:

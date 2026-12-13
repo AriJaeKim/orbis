@@ -42,11 +42,26 @@ def resolve(g, target, data=(), glob=False, *, optional=False):
         g.resolve(candidates, data)
 
 
+def url_path(g, folder, spec):
+    """Normalize a local URL while preserving its query and fragment for import maps."""
+    pathname = spec.partition("?")[0].partition("#")[0]
+    if pathname.startswith("/"):
+        folder = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), ".")
+    normalized = path("/", folder, pathname.lstrip("/"))
+    if pathname.endswith("/") and normalized != "/":
+        normalized += "/"
+    return normalized + spec[len(pathname):]
+
+
+def file_path(spec):
+    # A leading # can be a package imports alias, not a fragment.
+    return spec[:1] + spec[1:].partition("?")[0].partition("#")[0]
+
+
 def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
     if spec is None:
         g.dynamic("JS dependency")
         return
-    spec = spec.partition("?")[0]
     if spec.startswith(("https:", "http:", "//", "data:", "blob:")):
         return
     folder = dirname(name) if folder is None else folder
@@ -58,19 +73,16 @@ def dependency(g, name, spec, *, direct=False, data=(".json",), folder=None):
             for base, target in targets:
                 match, request = key, spec
                 if key.startswith(("./", "../", "/")) and spec.startswith(("./", "../", "/")):
-                    # Compare URL paths with a common root, including the root prefix itself.
-                    match = path("/", base, key)
-                    if key.endswith("/") and match != "/":
-                        match += "/"
-                    request = path("/", folder, spec)
+                    match = url_path(g, base, key)
+                    request = url_path(g, folder, spec)
                 if request == match or match.endswith("/") and request.startswith(match):
                     mapped_import = True
                     if not target.startswith(("http:", "https:", "//", "data:", "blob:")):
-                        mapped = path("/", base, target + request[len(match):])
-                        resolve(g, mapped.lstrip("/"), data)
+                        mapped = url_path(g, base, target + request[len(match):])
+                        resolve(g, file_path(mapped).lstrip("/"), data)
+    spec = file_path(spec)
     if spec.startswith("/"):
-        root = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), folder)
-        resolve(g, path(root, spec.lstrip("/")), data, optional=mapped_import)
+        resolve(g, url_path(g, folder, spec).lstrip("/"), data, optional=mapped_import)
     elif direct or spec.startswith("."):
         resolve(g, path(folder, spec), data, optional=mapped_import)
     else:

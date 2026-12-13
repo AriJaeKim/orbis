@@ -36,6 +36,7 @@ def npm(g, cwd, script, required=True):
 
 
 def package_command(g, prog, args, cwd):
+    original_cwd = cwd
     index = 0
     positional = []
     while index < len(args):
@@ -59,7 +60,7 @@ def package_command(g, prog, args, cwd):
             require(index < len(args), "missing npm prefix")
             prefix = args[index]
             index += 1
-        cwd = path(cwd, prefix) if cwd and isinstance(prefix, str) else None
+        cwd = path(original_cwd, prefix) if original_cwd and isinstance(prefix, str) else None
     args = positional
     if not args:
         g.dynamic("npm command")
@@ -129,7 +130,8 @@ def pieces(text, powershell=False):
             yield ")"
             buf, quote, end = frames.pop()
             continue
-        elif char in ";\n|" or text.startswith("&&", i-1):
+        elif char in ";\n|" or (char == "&" and not text.startswith(">", i)
+                                and (not buf or buf[-1] not in {"<", ">"})):
             if char in "&|" and text.startswith(char, i):
                 i += 1
             yield "".join(buf)
@@ -180,7 +182,11 @@ def scan(g, name, text, cwd, *, inline_command=False):
     def inline(m):
         body = m[2]
         if body is None:
+            # Leave substitutions visible to pieces(), even for flags such
+            # as echo -e that do not introduce interpreter code.
             if expands(m[3]) or (name.endswith(".cmd") and "%" in m[3]):
+                if "$(" in m[3] or "`" in m[3]:
+                    return m[1] + ' "' + m[3] + '"'
                 return m[1] + " $dynamic"
             body = re.sub(r'\\(["$\\`])', r"\1", m[3])
         return m[1] + " " + save(body)

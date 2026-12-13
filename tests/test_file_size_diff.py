@@ -128,6 +128,21 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid retired history"):
             verify(base, dev, NOW, main=main)
 
+    def test_rename_cannot_import_another_retired_lineages_journal(self):
+        def metadata(retired, history):
+            return {BASELINE: canonical(dict(files={}, retired_lineages=retired)).decode(),
+                    WAIVERS: canonical(dict(active={}, history=history)).decode()}
+
+        main = self.tree({"a.py": "pass\n", **metadata({"A": "a.py", "B": "gone.py"},
+                                                      {"a.py": [grant()]})})
+        Path("a.py").rename("b.py")
+        retired = {"A": "other.py", "B": "b.py"}
+        base = self.tree(metadata(retired, {}))
+        dev = self.tree(metadata(retired, {"b.py": [grant()]}))
+        self.assertEqual(base.tree.renames_from(main.tree), {"b.py": "a.py"})
+        with self.assertRaisesRegex(ValueError, "invalid retired history"):
+            verify(base, dev, NOW, main=main)
+
     def test_import_journal_after_both_branches_rename_retired_file(self):
         baseline = dict(files={}, retired_lineages={"a.py": "a.py"})
 

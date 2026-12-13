@@ -56,6 +56,12 @@ class Web(unittest.TestCase):
                 source = prefix + ' /`/; import "./tests/next.js"'
                 self.assertIn("tests/next.js", graph({"a.js": source, "tests/next.js": ""}).seen)
 
+    def test_regex_after_restricted_production_and_declaration(self):
+        for keyword in ("return", "throw", "break", "continue", "yield"):
+            with self.subTest(keyword=keyword):
+                source = keyword + '\nclass C {} /"/.test(x); import "./tests/next.js"'
+                self.assertIn("tests/next.js", graph({"a.js": source, "tests/next.js": ""}).seen)
+
     def test_division_does_not_hide_imports(self):
         for left in ("{}", "function() {}", "obj.of", "a++", "a--", "of",
                      "async function f() {}", "function* f() {}", "class C {}",
@@ -192,6 +198,30 @@ class Web(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(graph(files).seen, set(files))
 
+    def test_importmap_matches_full_url_before_filesystem_lookup(self):
+        for suffix in ("?v=1", "#part", "?v=1#part"):
+            mapping = {"imports": {"./a.js" + suffix: "./tests/mapped.js?raw#x",
+                                   "./a.js": "./tests/other.js"}}
+            files = {"index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
+                     "entry.js": f'import "./a.js{suffix}"', "a.js": "",
+                     "tests/mapped.js": "", "tests/other.js": ""}
+            with self.subTest(suffix=suffix):
+                self.assertEqual(graph(files).seen, set(files) - {"tests/other.js"})
+
+    def test_package_and_repository_root_urls_agree(self):
+        for key, spec in (("/a.js", "../a.js"), ("../a.js", "/a.js")):
+            mapping = {"imports": {key: "/tests/mapped.js"}}
+            files = {"web/package.json": "{}", "web/pages/index.html":
+                     f'<script type="importmap">{json.dumps(mapping)}</script>',
+                     "web/lib/entry.js": f'import "{spec}"; import "/tests/plain.js#part"',
+                     "web/tests/mapped.js": "", "web/tests/plain.js": ""}
+            with self.subTest(key=key):
+                seen = graph(files).seen
+                self.assertIn("web/tests/mapped.js", seen)
+                self.assertIn("web/tests/plain.js", seen)
+        files = {"lib/entry.js": 'import "/tests/plain.js?v=1"', "tests/plain.js": ""}
+        self.assertEqual(graph(files).seen, set(files))
+
     def test_relative_importmap_key_uses_page_base(self):
         mapping = {"scopes": {"./lib/": {"./lib/a.js": "./tests/scoped.js"}}}
         files = {"web/index.html": f'<script type="importmap">{json.dumps(mapping)}</script>',
@@ -213,8 +243,11 @@ class Web(unittest.TestCase):
           <script type="application/json">import(expr)</script>
           <link rel="stylesheet" href="./tests/a.css"><script src="/tests/b.js"></script>
         """, "web/tests/controls/OrbitControls.js": "", "web/tests/impl.js": "",
-                 "web/tests/b.js": "", "web/tests/a.css": '@import "./b.css";', "web/tests/b.css": ""}
+                 "tests/b.js": "", "web/tests/a.css": '@import "./b.css";', "web/tests/b.css": ""}
         self.assertEqual(graph(files).seen, set(files))
+        files["web/package.json"] = "{}"
+        files["web/tests/b.js"] = files.pop("tests/b.js")
+        self.assertEqual(graph(files).seen, set(files) - {"web/package.json"})
 
     def test_vitest_block_is_not_a_production_entry(self):
         config = 'export default {test:{setup:()=>import("./tests/setup.js")}}'
@@ -263,6 +296,15 @@ class Web(unittest.TestCase):
                 source = f'const cp=require("child_process"); const run={receiver}.execFile;'
                 source += 'run("node", ["tests/a.js"])'
                 self.assertIn("tests/a.js", graph({"app.js": source, "tests/a.js": ""}).seen)
+                direct = f'const cp=require("child_process"); {receiver}.execFile("node", ["tests/b.js"])'
+                self.assertIn("tests/b.js", graph({"app.js": direct, "tests/b.js": ""}).seen)
+
+    def test_indirect_child_process_access_requires_mapping(self):
+        for receiver in ('cp', '((cp))', 'require("child_process")', '(require("node:child_process"))'):
+            for access in ('?.execFile', '["execFile"]', '[expr]', '?.[expr]', '.execFile?.'):
+                source = f'import cp from "child_process"; {receiver}{access}("node", ["tests/b.js"])'
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, "dynamic child_process"):
+                    graph({"app.js": source, "tests/b.js": ""})
 
     def test_node_processes(self):
         for code in ['spawnSync(process.execPath, ["tests/helper.cjs"])', 'fork("tests/helper.cjs")',
@@ -345,6 +387,31 @@ class Commands(unittest.TestCase):
         wrapper = 'subprocess.run(["npm", "--prefix", "web", "run", "check"])'
         self.assertIn("web/tests/helper.js", graph({"app.py": wrapper, "web/package.json": package,
                                                    "web/tests/helper.js": ""}).seen)
+
+    def test_background_commands_and_last_npm_prefix(self):
+        package = json.dumps({"scripts": {"check": "node tests/helper.js"}})
+        for script in ("echo ready & npm run check --prefix web",
+                       "echo ready&npm run check -C web",
+                       "npm --prefix a run check --prefix=web",
+                       "npm -C a -C web run check", "npm --prefix=a run check -C web"):
+            with self.subTest(script=script):
+                files = {"build.sh": script, "web/package.json": package, "web/tests/helper.js": "",
+                         "a/web/package.json": '{"scripts":{"check":"echo unrelated"}}'}
+                self.assertIn("web/tests/helper.js", graph(files).seen)
+
+    def test_ampersand_redirections_and_quotes_are_not_separators(self):
+        from file_size.reachability_shell import pieces
+        for op in ("2>&1", "<&0", "&>out", "&>>log", '"&"', "'&'", r"\&"):
+            with self.subTest(op=op):
+                script = f"echo ready {op}"
+                self.assertEqual(list(pieces(script)), [script])
+
+    def test_inline_flags_preserve_quoted_substitutions(self):
+        for body in ('$(python tests/b.py)', '`python tests/b.py`', '$(python "tests/b.py")'):
+            with self.subTest(body=body):
+                files = {"build.sh": f'echo -e "{body}"', "tests/b.py": ""}
+                self.assertEqual(graph(files).seen, set(files))
+        graph({"build.sh": "echo -e '$(python missing.py)'"})
 
     def test_unsupported_npm_commands_are_dynamic(self):
         for args in ("run check -w web", "run check --workspace=web",

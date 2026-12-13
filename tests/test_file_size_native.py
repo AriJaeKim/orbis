@@ -141,6 +141,35 @@ subprocess.run(["python", script])
                 with self.subTest(writes=writes, call=call), self.assertRaisesRegex(ValueError, "dynamic"):
                     graph({"app.py": writes + "\n" + call, "tests/a.py": "", "tests/b.py": ""})
 
+    def test_mutated_subprocess_arguments_require_mapping(self):
+        for mutation in ('args[1] = "tests/b.py"', 'args[:] = other', 'args.append(path)',
+                         'args.extend(extra)', 'args.insert(1, path)', 'args.pop()',
+                         'args.__setitem__(1, path)', 'del args[1]', 'args.reverse()'):
+            source = f'args = ["python", "tests/a.py"]\n{mutation}\nsubprocess.run(args)'
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+                graph({"app.py": source, "tests/a.py": "", "tests/b.py": ""})
+
+    def test_other_bindings_cannot_reuse_a_static_path(self):
+        for binding in ('[runpy.run_path(p) for p in paths]', 'with ctx as p: runpy.run_path(p)',
+                        'try: pass\nexcept Error as p: runpy.run_path(p)',
+                        'match obj:\n    case {"path": p}: runpy.run_path(p)',
+                        'match obj:\n    case [*p]: runpy.run_path(p)',
+                        'match obj:\n    case {**p}: runpy.run_path(p)',
+                        'def p(): pass', 'class p: pass', 'import os as p', 'from os import path as p',
+                        'def change():\n    global p\n    p = "tests/b.py"\nchange()'):
+            source = f'p = "tests/a.py"\n{binding}\nrunpy.run_path(p)'
+            with self.subTest(binding=binding), self.assertRaisesRegex(ValueError, "dynamic run_path"):
+                graph({"app.py": source, "tests/a.py": "", "tests/b.py": ""})
+
+    def test_local_rebindings_stay_in_their_scope(self):
+        source = 'p = "tests/a.py"\ndef other():\n    import os as p\nrunpy.run_path(p)'
+        self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+        source = 'def launch(p):\n    def p(): pass\n    runpy.run_path(p)\nlaunch("tests/a.py")'
+        with self.assertRaisesRegex(ValueError, "dynamic run_path"):
+            graph({"app.py": source, "tests/a.py": ""})
+        with self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+            graph({"app.py": '[subprocess.run([exe, script]) for exe in programs]'})
+
     def test_ambiguous_executable_requires_mapping(self):
         source = 'exe = "python"; exe = "echo"; subprocess.run([exe, "tests/a.py"])'
         with self.assertRaisesRegex(ValueError, "dynamic subprocess"):

@@ -9,6 +9,12 @@ from .globs import path
 
 PROCESS = {"run", "check_call", "check_output", "call", "Popen"}
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+SCOPES = (*FUNCTIONS, ast.ClassDef)
+MUTATORS = {
+    "append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort",
+    "__setitem__", "__delitem__", "__iadd__", "__imul__", "update", "setdefault", "popitem",
+}
 
 
 def module(g, dotted, roots, run=False, relative=False, inherited=None):
@@ -98,6 +104,28 @@ def value(node, env):
     return None
 
 
+def stored_names(target):
+    return (n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+
+
+def rebindings(node):
+    """Names written outside ordinary assignments, including in-place changes."""
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+        yield node.name
+    elif isinstance(node, ast.MatchMapping) and node.rest:
+        yield node.rest
+    elif isinstance(node, (ast.comprehension, ast.withitem)):
+        target = node.target if isinstance(node, ast.comprehension) else node.optional_vars
+        if target:
+            yield from stored_names(target)
+    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        if isinstance(node.value, ast.Name):
+            yield node.value.id
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr in MUTATORS and isinstance(node.func.value, ast.Name):
+            yield node.func.value.id
+
+
 def scan(g, name, source, cwd="."):
     tree = ast.parse(source, filename=name)
     inherited = g.python_roots.get(name, set()).copy()
@@ -106,6 +134,7 @@ def scan(g, name, source, cwd="."):
     owners = {}
     assignments = defaultdict(list)
     ambiguous = defaultdict(set)
+    declarations = defaultdict(set)
     conditional = {}
     calls = []
     for node in ast.walk(tree):
@@ -116,9 +145,10 @@ def scan(g, name, source, cwd="."):
             for alias in node.names:
                 root = alias.name.partition(".")[0]
                 aliases[alias.asname or root].add(alias.name if alias.asname else root)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for sub in ast.walk(node):
-                owners[sub] = node
+        elif isinstance(node, SCOPES):
+            for statement in node.body:
+                for sub in ast.walk(statement):
+                    owners[sub] = node
         elif isinstance(node, ast.Call):
             calls.append(node)
 
@@ -130,14 +160,22 @@ def scan(g, name, source, cwd="."):
         return node.lineno, node.col_offset
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.If) and node in (owners.get(node) or tree).body:
+        owner = owners.get(node)
+        ambiguous[owner].update(rebindings(node))
+        if isinstance(node, SCOPES):
+            declarations[owner].add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            declarations[owner].update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
+        if isinstance(node, ast.Global):
+            ambiguous[None].update(node.names)
+            ambiguous[owner].update(node.names)
+        if isinstance(node, ast.If) and node in (owner or tree).body:
             for branch in (node.body, node.orelse):
                 for statement in branch:
                     if isinstance(statement, (ast.Assign, ast.AnnAssign)):
                         conditional[statement] = branch
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr,
                              ast.For, ast.AsyncFor)):
-            owner = owners.get(node)
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 base = target.value if isinstance(target, ast.Subscript) else target
@@ -146,13 +184,14 @@ def scan(g, name, source, cwd="."):
                 if isinstance(target, ast.Name):
                     assignments[owner].append((node, target.id))
                 elif isinstance(target, (ast.Tuple, ast.List)):
-                    ambiguous[owner].update(n.id for n in ast.walk(target)
-                                            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                    ambiguous[owner].update(stored_names(target))
 
     for owner, writes in assignments.items():
         writes.sort(key=lambda pair: position(pair[0]))
         body = set((owner or tree).body)
-        seen = {arg.arg for arg in ast.walk(owner.args) if isinstance(arg, ast.arg)} if owner else set()
+        seen = declarations[owner].copy()
+        if isinstance(owner, FUNCTIONS):
+            seen.update(arg.arg for arg in ast.walk(owner.args) if isinstance(arg, ast.arg))
         for assignment, key in writes:
             # A conditional write may never execute. No write in this
             # scope can supply a unique value if the name is rebound.
@@ -162,7 +201,9 @@ def scan(g, name, source, cwd="."):
             seen.add(key)
 
     def bind(scope, owner=None, before=None):
-        scope.update(dict.fromkeys(ambiguous[owner]))
+        # Invalidate inherited values and wrapper arguments without turning
+        # unrelated imports (e.g. sys in sys.executable) into unknown paths.
+        scope.update(dict.fromkeys(ambiguous[owner] | declarations[owner].intersection(scope)))
         for assignment, key in assignments[owner]:
             if before is not None and position(assignment) >= position(before):
                 break
@@ -253,7 +294,7 @@ def scan(g, name, source, cwd="."):
         if not targets:
             continue
         owner = owners.get(call)
-        sites = [site for site in calls if owner and symbol(site.func) == owner.name]
+        sites = [site for site in calls if isinstance(owner, FUNCTIONS) and symbol(site.func) == owner.name]
         for site in sites or [None]:
             if site is None:
                 scope = local_scope(call)

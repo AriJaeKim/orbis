@@ -30,11 +30,11 @@ def declarations(ts):
 def bindings(ts):
     modules, methods = set(), {}
     executables = {}
-    receivers = set()
+    receivers = {}
     for i, word in enumerate(ts):
         if word == "require" and ts[i+1:i+2] == ["("] and literal(ts[i+2:i+3]) in CHILD_PROCESS:
             _, end = group(ts, i + 1)
-            receivers.add(end)
+            receivers[end] = i
     for i in declarations(ts):
         word = ts[i]
         if i + 1 == len(ts):
@@ -81,7 +81,6 @@ def bindings(ts):
                 continue
             while wrappers and wrappers[-1] == rhs + 1:
                 rhs = wrappers.pop()
-                receivers.add(rhs)
             if ts[rhs+1:rhs+2] == ["."]:
                 method = ts[rhs+2]
                 if method in METHODS:
@@ -92,7 +91,16 @@ def bindings(ts):
         for field in names:
             if field[0] in METHODS:
                 methods[field[-1]] = field[0]
-    return modules, methods, receivers, executables
+    # Track the full receiver span so only matching, adjacent parentheses
+    # extend it. This also covers direct calls without a declaration.
+    for end, word in enumerate(ts):
+        if word in modules:
+            receivers[end] = end
+        elif word == ")" and end - 1 in receivers:
+            start = receivers[end - 1]
+            if start and ts[start-1] == "(":
+                receivers[end] = start - 1
+    return methods, receivers, executables
 
 
 def processes(g, name, ts):
@@ -101,18 +109,23 @@ def processes(g, name, ts):
 
     if not any(literal([t]) in CHILD_PROCESS for t in ts):
         return
-    modules, methods, receivers, executables = bindings(ts)
+    methods, receivers, executables = bindings(ts)
     for i, word in enumerate(ts):
-        if ts[i+1:i+2] != ["("]:
+        if i in receivers and (ts[i+1:i+2] == ["["] or ts[i+1:i+3] == ["?", "."]):
+            g.dynamic("child_process access")
             continue
         if i and ts[i-1] == ".":
             receiver = i - 2
-            if word not in METHODS or (receiver not in receivers and ts[receiver] not in modules):
+            if word not in METHODS or receiver not in receivers:
                 continue
             method = word
         elif word in methods:
             method = methods[word]
         else:
+            continue
+        if ts[i+1:i+4] == ["?", ".", "("]:
+            g.dynamic("child_process call")
+        if ts[i+1:i+2] != ["("]:
             continue
         args, _ = group(ts, i + 1)
         cwd = dirname(name) or "."
