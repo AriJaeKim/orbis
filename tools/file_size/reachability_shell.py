@@ -101,6 +101,16 @@ def pieces(text, powershell=False, *, batch=False):
     pending = []
     buf = []
     quote = end = None
+    continued = piped = False
+
+    def finish_stage(pipe=False):
+        piece = "".join(buf)
+        if pipe or piped:
+            pending.extend(("(", piece, ")"))
+        else:
+            pending.append(piece)
+        buf.clear()
+
     i = 0
     while i < len(text):
         char = text[i]
@@ -128,25 +138,30 @@ def pieces(text, powershell=False, *, batch=False):
                 break
             continue
         elif char == end:
-            pending.extend(("".join(buf), ")"))
-            buf, quote, end, outer = frames.pop()
+            finish_stage()
+            pending.append(")")
+            buf, quote, end, outer, piped = frames.pop()
+            continued = False
             outer.extend(pending)
             pending = outer
             continue
         elif char in ";\n|" or (char == "&" and not text.startswith(">", i)
                                 and (not buf or buf[-1] not in {"<", ">"})):
-            pending.append("".join(buf))
-            buf = []
-            if char in "&|" and text.startswith(char, i):
-                i += 1
+            if char == "\n" and continued and not "".join(buf).strip():
                 continue
-            if char == "|":
+            double = char in "&|" and text.startswith(char, i)
+            pipe = char == "|" and not double
+            finish_stage(pipe)
+            piped = pipe
+            continued = double or pipe
+            if continued:
+                i += int(double)
                 continue
             # A trailing & backgrounds the whole preceding AND-OR list.
             if char == "&" and not (powershell or batch):
                 pending = ["(", *pending, ")"]
             if frames:
-                *_, outer = frames[-1]
+                *_, outer, _ = frames[-1]
                 outer.extend(pending)
             else:
                 yield from pending
@@ -154,14 +169,16 @@ def pieces(text, powershell=False, *, batch=False):
             continue
         elif char == "(":
             pending.extend(("".join(buf), "("))
-            frames.append(([], None, end, pending))
+            frames.append(([], None, end, pending, piped))
+            continued = piped = False
             pending = []
             buf, end = [], ")"
             continue
         if substitution:
             buf.append("$dynamic")
             pending.append("(")
-            frames.append((buf, quote, end, pending))
+            frames.append((buf, quote, end, pending, piped))
+            continued = piped = False
             pending = []
             if char == "$":
                 i += 1
@@ -169,14 +186,15 @@ def pieces(text, powershell=False, *, batch=False):
         else:
             buf.append(char)
     require(not frames, "unclosed shell substitution")
+    finish_stage()
     yield from pending
-    yield "".join(buf)
 
 
 def scan(g, name, text, cwd, *, inline_command=False):
     bodies = {}
     variables = {}
     stack = []
+    directories = []
     folder = dirname(name) or "."
 
     def save(body):
@@ -225,10 +243,10 @@ def scan(g, name, text, cwd, *, inline_command=False):
             continue
         piece = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), piece)
         if piece == "(":
-            stack.append(cwd)
+            stack.append((cwd, directories.copy()))
             continue
         if piece == ")":
-            cwd = stack.pop() if stack else cwd
+            cwd, directories = stack.pop()
             continue
         try:
             args = shlex.split(piece, comments=True)
@@ -247,7 +265,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
             continue
         if prog in {"cd", "pushd", "set-location"}:
             if prog == "pushd":
-                stack.append(cwd)
+                directories.append(cwd)
             target = args[-1]
             if target.startswith("__ROOT__"):
                 cwd = target.replace("__ROOT__", ".")
@@ -257,7 +275,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
                 cwd = path(cwd, target)
             continue
         if prog == "popd":
-            cwd = stack.pop()
+            cwd = directories.pop()
             continue
         stdin = None
         if "<<" in args:

@@ -86,6 +86,34 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "erased main history"):
             release(dev, main, dev, NOW)
 
+    def test_double_retirement_journal_belongs_to_last_owner(self):
+        live = issue(snapshot(identity="B"), grant())
+        live.retired = {"A": "a.py"}
+        main = changed(live, 480)
+        main.active.clear()
+        main.files.clear()
+        main.retired["B"] = "a.py"
+        for owner in ({}, {"a.py": "A"}):
+            main.retired_owners = owner
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "retired owner"):
+                verify(live, main, NOW)
+        main.retired_owners = {"a.py": "B"}
+        verify(live, main, NOW)
+        base = snapshot(480, name="y.py", mode=None)
+        base.retired = {"A": "x.py", "B": "y.py"}
+        dev = snapshot(480, name="y.py", mode=None)
+        dev.retired = base.retired.copy()
+        for order in (("A", "B"), ("B", "A")):
+            main.retired = dict.fromkeys(order, "a.py")
+            dev.history = {"y.py": [grant()]}
+            verify(base, dev, NOW, main=main)
+            release(dev, main, dev, NOW)
+            dev.history = {"x.py": [grant()]}
+            with self.assertRaisesRegex(ValueError, "invalid retired history"):
+                verify(base, dev, NOW, main=main)
+            with self.assertRaisesRegex(ValueError, "erased main history"):
+                release(dev, main, dev, NOW)
+
     def test_rename_after_retirement_moves_history_only(self):
         main = snapshot(480, mode=None)
         main.retired["a.py"] = "a.py"

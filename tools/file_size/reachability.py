@@ -18,6 +18,7 @@ class Graph:
         self.scripts = set()
         self.aliases = {}
         self.importmaps = {}
+        self.document_bases = {}
         self.python_roots = {}
         self.source = "manifest"
         for name in cargo:
@@ -52,7 +53,7 @@ class Graph:
         from . import reachability_js as js, reachability_py as py, reachability_shell as shell
 
         for name in sorted(self.code):
-            if name.endswith(".html") and b"importmap" in self.blobs[name]:
+            if name.endswith(".html"):
                 js.Page(self, name, maps_only=True).parse(decode(self.blobs[name]))
         for name in sorted(self.blobs):
             self.source = name

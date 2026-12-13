@@ -135,6 +135,18 @@ class Web(unittest.TestCase):
                     files = {entry: code, "web/tests/worker.js": ""}
                     self.assertEqual(graph(files).seen, set(files))
 
+    def test_external_worker_uses_script_and_document_bases(self):
+        for worker in ("Worker", "SharedWorker"):
+            for base, src, folder in (("", "assets/main.js", "web"),
+                                      ('<base href="public/">', "../assets/main.js", "web/public")):
+                files = {"web/index.html": f'{base}<script src="{src}"></script>',
+                         "web/assets/main.js": f'new {worker}("tests/b.js?v=1")',
+                         f"{folder}/tests/b.js": ""}
+                with self.subTest(worker=worker, base=base):
+                    self.assertEqual(graph(files).seen, set(files))
+                    files["web/assets/tests/b.js"] = ""
+                    self.assertEqual(graph(files).seen, set(files))
+
     def test_worker_and_glob(self):
         files = {"a.ts": 'new Worker(new URL("./tests/a.ts?worker",import.meta.url));'
                  'new SharedWorker("./tests/b.ts?sharedworker"); import.meta.globEager("./tests/*.js")',
@@ -358,6 +370,29 @@ class Web(unittest.TestCase):
         source = 'import cp from "child_process"; cp.spawn("node tests/child.js", {shell:false})'
         self.assertNotIn("tests/child.js", graph({"app.js": source, "tests/child.js": ""}).seen)
 
+    def test_process_options_must_be_explicit(self):
+        for method in ("spawn", "spawnSync", "execFile", "execFileSync"):
+            for options in ("opts", "[], opts", "{get shell(){return true}}", "{shell}", "[], {...opts}",
+                            '[], {["shell"]: true}', '{} && opts'):
+                source = f'import cp from "child_process"; cp.{method}("node tests/b.js", {options})'
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, "dynamic child_process options"):
+                    graph({"app.js": source, "tests/b.js": ""})
+
+    def test_process_module_and_destructuring(self):
+        prefix = 'const cp = require("node:child_process"); '
+        for ref in ('const {"execFile": run} = cp; run', 'cp.default.execFile',
+                    'const m = cp; m.default.execFile', 'const run = cp.default.execFile; run'):
+            source = prefix + ref + '("node", ["tests/b.js"])'
+            with self.subTest(ref=ref):
+                self.assertIn("tests/b.js", graph({"app.js": source, "tests/b.js": ""}).seen)
+        for field in ('execFile = null', 'execFile: run = null', '...rest', '["execFile"]: run'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "dynamic child_process destructuring"):
+                graph({"app.js": prefix + f'const {{{field}}} = cp'})
+        for escape in ('let m; m = cp', 'run(cp)', 'run((cp))', 'const m = cp || other',
+                       'run(require("child_process"))', 'run(cp).execFile("node", args)'):
+            with self.subTest(escape=escape), self.assertRaisesRegex(ValueError, "dynamic child_process reference"):
+                graph({"app.js": prefix + escape})
+
     def test_indirect_child_process_access_requires_mapping(self):
         for receiver in ('cp', '((cp))', 'require("child_process")', '(require("node:child_process"))'):
             for access in ('?.execFile', '["execFile"]', '[expr]', '?.[expr]', '.execFile?.'):
@@ -461,7 +496,11 @@ class Commands(unittest.TestCase):
     def test_background_directory_is_private_to_command_list(self):
         for script in ("cd web & npm run check", "cd web && echo ready & npm run check",
                        "cd web & if npm run check; then echo ready; fi",
-                       "(cd web; echo ready) & npm run check"):
+                       "(cd web; echo ready) & npm run check", "cd web | cat; npm run check",
+                       "cd web | npm run check", "echo ready | cd web; npm run check",
+                       "(pushd web; cd sub) | cat; npm run check",
+                       "cd web &&\n  echo ready & npm run check", "cd web ||\n echo ready & npm run check",
+                       "cd web && echo ready |\n cat & npm run check"):
             files = {"build.sh": script, "web/package.json": '{"scripts":{"check":"echo unrelated"}}',
                      "package.json": '{"scripts":{"check":"node tests/helper.js"}}', "tests/helper.js": ""}
             with self.subTest(script=script):

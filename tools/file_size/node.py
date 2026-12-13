@@ -11,14 +11,19 @@ CHILD_PROCESS = {"child_process", "node:child_process"}
 SHELL_METHODS = {"spawn", "spawnSync", "execFile", "execFileSync"}
 
 
+def grouping(ts, start):
+    if not start or ts[start-1] != "(":
+        return False
+    if start == 1:
+        return True
+    previous = ts[start-2]
+    identifier = previous.replace("$", "_").isidentifier()
+    return previous not in {")", "]"} and (not identifier or previous in {"return", "await", "void"})
+
+
 def call_start(ts, start, end):
     """Unwrap grouping parentheses, never a call that consumes the reference."""
-    while start and ts[start-1] == "(" and ts[end+1:end+2] == [")"]:
-        if start > 1:
-            previous = ts[start-2]
-            identifier = previous.replace("$", "_").isidentifier()
-            if previous in {")", "]"} or (identifier and previous not in {"return", "await", "void"}):
-                return None
+    while grouping(ts, start) and ts[end+1:end+2] == [")"]:
         start -= 1
         end += 1
     if ts[end+1:end+2] == ["("]:
@@ -43,7 +48,7 @@ def declarations(ts):
             yield i
 
 
-def bindings(ts):
+def bindings(g, ts):
     modules, methods = set(), {}
     bound = set()
     executables = {}
@@ -74,6 +79,7 @@ def bindings(ts):
                 continue
             if default:
                 modules.add(default)
+                bound.add(i + 1)
         else:
             if ts[end+1:rhs] != ["="] or rhs >= len(ts):
                 continue
@@ -91,12 +97,15 @@ def bindings(ts):
                     executables[ts[start]] = executable
             if ts[rhs:rhs+2] == ["require", "("]:
                 _, rhs = group(ts, rhs + 1)
+            reference = rhs
             if ts[rhs] in methods:
                 method = methods[ts[rhs]]
             elif rhs in receivers or ts[rhs] in modules:
                 while wrappers and wrappers[-1] == rhs + 1:
                     rhs = wrappers.pop()
                 method = None
+                if ts[rhs+1:rhs+3] == [".", "default"]:
+                    rhs += 2
                 if ts[rhs+1:rhs+2] == ["."]:
                     rhs += 2
                     method = ts[rhs]
@@ -113,13 +122,25 @@ def bindings(ts):
                     methods[ts[start]] = method
                     bound.update((start, rhs))
                 continue
-        if not names:
+            if wrappers or (rhs + 1 < len(ts) and ts[rhs+1] not in {";", ",", "}"}):
+                continue
+            bound.update((reference, rhs))
+        if ts[start] != "{":
             modules.add(ts[end])
+            bound.add(end)
         field_start = start + 1
         for field in names:
-            if field[0] in METHODS:
-                methods[field[-1]] = field[0]
-                bound.update((field_start, field_start + len(field) - 1))
+            separator = "as" if word == "import" else ":"
+            if not (len(field) == 1 or len(field) == 3 and field[1] == separator
+                    and field[-1].replace("$", "_").isidentifier()):
+                g.dynamic("child_process destructuring")
+                break
+            key = literal(field[:1]) or field[0]
+            if key in METHODS:
+                methods[field[-1]] = key
+            elif key == "default":
+                modules.add(field[-1])
+            bound.update((field_start, field_start + len(field) - 1))
             field_start += len(field) + 1
     # Track the full receiver span so only matching, adjacent parentheses
     # extend it. This also covers direct calls without a declaration.
@@ -128,8 +149,12 @@ def bindings(ts):
             receivers[end] = end
         elif word == ")" and end - 1 in receivers:
             start = receivers[end - 1]
-            if start and ts[start-1] == "(":
+            if grouping(ts, start):
                 receivers[end] = start - 1
+                bound.add(end - 1)
+        elif word == "default" and end - 2 in receivers and ts[end-1] == ".":
+            receivers[end] = receivers[end - 2]
+            bound.add(end - 2)
     return methods, receivers, executables, bound
 
 
@@ -139,12 +164,13 @@ def processes(g, name, ts):
 
     if not any(literal([t]) in CHILD_PROCESS for t in ts):
         return
-    methods, receivers, executables, bound = bindings(ts)
+    methods, receivers, executables, bound = bindings(g, ts)
     for i, word in enumerate(ts):
         if i in bound:
             continue
-        if i in receivers and (ts[i+1:i+2] == ["["] or ts[i+1:i+3] == ["?", "."]):
-            g.dynamic("child_process access")
+        if i in receivers:
+            if ts[i+1:i+2] != ["."] or i + 2 >= len(ts) or ts[i+2] not in METHODS:
+                g.dynamic("child_process reference")
             continue
         if i and ts[i-1] == ".":
             receiver = i - 2
@@ -167,11 +193,20 @@ def processes(g, name, ts):
             continue
         cwd = dirname(name) or "."
         shell = method in {"exec", "execSync"}
+        explicit = method in SHELL_METHODS
+        if explicit and (len(args) >= 3 and args[2][0] != "{"
+                         or len(args) == 2 and args[1][0] not in {"[", "{"}):
+            g.dynamic("child_process options")
+            continue
         for arg in args[1:]:
             if arg[0] == "{":
-                opts = properties(arg)
-                if method in SHELL_METHODS and ("..." in opts or "[" in opts):
+                if explicit and group(arg, 0)[1] != len(arg) - 1:
                     g.dynamic("child_process options")
+                    continue
+                opts = properties(arg, explicit=explicit)
+                if opts is None:
+                    g.dynamic("child_process options")
+                    continue
                 if method in SHELL_METHODS and opts.get("shell", ["false"]) != ["false"]:
                     shell = True
                 if "cwd" in opts:

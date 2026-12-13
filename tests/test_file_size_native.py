@@ -177,6 +177,34 @@ subprocess.run(["python", script])
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
                 graph({"app.py": source, "tests/a.py": ""})
 
+    def test_nested_scope_cannot_reuse_shadowed_global_path(self):
+        for binding in ('s = "tests/b.py"', 's, = other', 'import s', 'def s(): pass'):
+            for nested in ('def inner(): runpy.run_path(s)', 'inner = lambda: runpy.run_path(s)'):
+                source = f's = "tests/a.py"\ndef outer():\n    {binding}\n    {nested}'
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, "dynamic run_path"):
+                    graph({"app.py": source, "tests/a.py": "", "tests/b.py": ""})
+        source = 's = "tests/a.py"\nclass C:\n    s = None\n    def go(self): runpy.run_path(s)'
+        self.assertIn("tests/a.py", graph({"app.py": source, "tests/a.py": ""}).seen)
+
+    def test_mutator_capture_and_container_escape(self):
+        for escape in ('push = args.append', 'other, = (args,)', 'box = [args]', 'box = {"k": args}',
+                       'other = args if flag else []', 'other = args or []', 'def edit(a=args): pass',
+                       'edit = lambda *, a=args: a', 'setattr(obj, "argv", args)', 'edit(*args)'):
+            source = f'args = ["python", "tests/a.py"]\n{escape}\nsubprocess.run(args)'
+            with self.subTest(escape=escape), self.assertRaisesRegex(ValueError, "dynamic subprocess"):
+                graph({"app.py": source, "tests/a.py": ""})
+
+    def test_subprocess_shell_commands(self):
+        for flag in ("True", "enabled", "0"):
+            source = f'subprocess.run(args="echo ready; python tests/b.py; echo end", shell={flag})'
+            with self.subTest(flag=flag):
+                self.assertIn("tests/b.py", graph({"app.py": source, "tests/b.py": ""}).seen)
+        for arg in ("cmd", '"$cmd"', '["python tests/b.py"]'):
+            with self.subTest(arg=arg), self.assertRaisesRegex(ValueError, "dynamic"):
+                graph({"app.py": f'subprocess.run({arg}, shell=True)'})
+        source = 'subprocess.run("echo ready; python tests/b.py; echo end", shell=False)'
+        self.assertNotIn("tests/b.py", graph({"app.py": source, "tests/b.py": ""}).seen)
+
     def test_unmatched_parameters_shadow_module_paths(self):
         for params in ("s", "s, /", "*, s", "*s", "**s"):
             for wrapper in (f"def go({params}): runpy.run_path(s)",

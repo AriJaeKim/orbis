@@ -108,6 +108,18 @@ class ObjectChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "destination.*history"):
             verify(base, candidate, NOW)
 
+    def test_retired_owner_is_required_only_for_colliding_tombstones(self):
+        baseline = dict(files={}, retired_lineages={"B": "a.py", "A": "a.py"})
+        for owner in (None, {"a.py": "unrelated"}, {"a.py": "B", "x.py": "A"}):
+            if owner:
+                baseline["retired_owners"] = owner
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "retired owner"):
+                self.tree({BASELINE: canonical(baseline).decode()})
+        baseline["retired_owners"] = {"a.py": "B"}
+        main = self.tree({BASELINE: canonical(baseline).decode(),
+                          WAIVERS: canonical(dict(active={}, history={"a.py": [grant()]})).decode()})
+        self.assertEqual(main.retired_paths(), {"B": "a.py"})
+
     def test_import_journal_renamed_after_retirement_on_main(self):
         baseline = dict(files={}, retired_lineages={"original.py": "a.py"})
         base = self.tree({"a.py": "pass\n", BASELINE: canonical(baseline).decode()})

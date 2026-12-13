@@ -27,16 +27,20 @@ def ancestors(folder):
     yield "."
 
 
-def resolve(g, target, data=(), glob=False, *, optional=False):
+def candidates_for(g, target, glob=False):
     if glob or "*" in target:
-        g.resolve([p for p in g.blobs if matches(p, target)], data)
-        return
+        return [p for p in g.blobs if matches(p, target)]
     candidates = [target]
     if target.endswith(".js"):
         candidates += [target.removesuffix(".js") + ext for ext in (".ts", ".tsx")]
     if target not in g.blobs:
         for prefix in (target, path(target, "index")):
             candidates.extend(prefix + platform + ext for platform in PLATFORMS for ext in JS)
+    return candidates
+
+
+def resolve(g, target, data=(), glob=False, *, optional=False):
+    candidates = candidates_for(g, target, glob)
     # A different page may import the same file without the remap.
     if not optional or any(p in g.blobs for p in candidates):
         g.resolve(candidates, data)
@@ -268,8 +272,14 @@ def javascript(g, name, source, cwd=None):
             if expr[:3] == ["new", "URL", "("]:
                 expr = group(expr, 2)[0][0]
             spec = literal(expr)
-            if spec is None or not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", spec):
-                dependency(g, name, spec, direct=True, data=(), folder=cwd)
+            if spec is None:
+                g.dynamic("JS dependency")
+            elif not re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", spec):
+                # Worker strings use the document URL. Keep script-relative
+                # candidates too, including bundler and import.meta.url forms.
+                folders = {cwd or dirname(name)} | g.document_bases.get(name, set())
+                g.resolve([candidate for folder in sorted(folders)
+                           for candidate in local_candidates(g, folder, spec)])
         elif (word == "import" and following[:3] == [".", "meta", "."]
               and following[3:4] in (["glob"], ["globEager"])):
             args, _ = group(ts, i + 5)
@@ -285,12 +295,19 @@ def javascript(g, name, source, cwd=None):
             dependency(g, name, literal(following[:1]), folder=cwd)
 
 
+def local_candidates(g, folder, spec):
+    target = file_path(url_path(g, folder, spec)).lstrip("/")
+    return candidates_for(g, target)
+
+
 class Page(HTMLParser):
     def __init__(self, g, name, *, maps_only=False):
         super().__init__()
         self.g, self.name = g, name
         self.kind = None
         self.maps_only = maps_only
+        self.folder = dirname(name) or "."
+        self.has_base = False
 
     def parse(self, source):
         self.feed(source)
@@ -298,10 +315,23 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
+        if tag == "base" and not self.has_base and attr.get("href"):
+            self.has_base = True
+            href = attr["href"]
+            if not href.startswith(("https:", "http:", "//")):
+                base = url_path(self.g, self.folder, href)
+                self.folder = dirname(file_path(base)).lstrip("/") or "."
         if tag == "script":
             self.kind = attr.get("type", "")
-            if not self.maps_only and attr.get("src"):
-                dependency(self.g, self.name, attr["src"], direct=True, data=())
+            src = attr.get("src")
+            if src and not src.startswith(("https:", "http:", "//", "data:", "blob:")):
+                candidates = local_candidates(self.g, self.folder, src)
+                if self.maps_only:
+                    # A script can be scanned before any of its HTML pages.
+                    for script in self.g.blobs.keys() & set(candidates):
+                        self.g.document_bases.setdefault(script, set()).add(self.folder)
+                else:
+                    self.g.resolve(candidates)
         if self.maps_only:
             return
         if tag == "link" and ({"stylesheet", "modulepreload"} & set(attr.get("rel", "").split())
@@ -321,7 +351,7 @@ class Page(HTMLParser):
                     for key, target in entries.items():
                         self.g.importmaps.setdefault(key, []).append((base, target))
         elif self.kind in {"", "module", "text/javascript", "application/javascript"}:
-            javascript(self.g, self.name, data)
+            javascript(self.g, self.name, data, self.folder)
 
 
 def scan(g, name, source):

@@ -1,5 +1,5 @@
 """Load a snapshot and validate all state transitions against the trusted parent."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 from . import diff_check, waivers
@@ -19,6 +19,7 @@ class Snapshot:
     history: dict
     caps: dict
     lines: dict
+    retired_owners: dict = field(default_factory=dict)
 
     @classmethod
     def read(cls, tree, policy, *, seed=False, pre_gate=False):
@@ -33,7 +34,9 @@ class Snapshot:
             return cls(tree, policy, files, {}, {}, {}, graph.caps, graph.lines)
         baseline = tree.json(BASELINE, sorted_state=True)
         journal = tree.json(WAIVERS, sorted_state=True)
-        require(set(baseline) == {"files", "retired_lineages"}, "invalid baseline")
+        require(set(baseline) - {"retired_owners"} == {"files", "retired_lineages"}, "invalid baseline")
+        owners = baseline.get("retired_owners", {})
+        require(isinstance(owners, dict), "invalid retired owners")
         require(set(journal) == {"active", "history"}, "invalid waivers")
         files, retired = baseline["files"], baseline["retired_lineages"]
         active, history = journal["active"], journal["history"]
@@ -48,15 +51,27 @@ class Snapshot:
         for p, event in active.items():
             require(files[p]["mode"] == "strict" and waivers.grants(history[p])[-1] == event,
                     f"{p}: invalid waiver")
-        return cls(tree, policy, files, retired, active, history, graph.caps, graph.lines)
+        result = cls(tree, policy, files, retired, active, history, graph.caps, graph.lines, owners)
+        result.retired_paths()
+        return result
 
     def identities(self):
         return {entry["lineage_id"]: p for p, entry in self.files.items()}
 
     def retired_paths(self):
-        # A tombstone records a historical location. A live lineage at
-        # that location owns the journal, even if it later retires on dev.
-        return {key: last for key, last in self.retired.items() if last not in self.files}
+        # A live lineage takes precedence. Canonical JSON sorts by ID, so
+        # collisions need an explicit record of which lineage retired last.
+        paths = {}
+        collisions = set()
+        for identity, last in self.retired.items():
+            if last in paths:
+                collisions.add(last)
+            paths[last] = identity
+        require(collisions == self.retired_owners.keys(), "missing or extraneous retired owner")
+        for last, identity in self.retired_owners.items():
+            require(self.retired.get(identity) == last, f"{last}: invalid retired owner")
+            paths[last] = identity
+        return {identity: last for last, identity in paths.items() if last not in self.files}
 
     def effective(self, name):
         cap = self.caps[name]
@@ -78,6 +93,7 @@ def verify(base, new, now, *, bootstrap=False, main=None):
                 require(base.tree.entries.get(p) == new.tree.entries.get(p), f"{p}: owner-only control")
     diff_check.compare(base, new, renames)
     retired = base.retired.copy()
+    owners_after = base.retired_owners.copy()
     moved = {old: p for p, old in renames.items()}
     for destination in renames:
         require(destination not in base.history, f"{destination}: rename destination has waiver history")
@@ -90,16 +106,14 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         origins = base.tree.renames_from(main.tree)
         destinations = {old: p for p, old in origins.items()}
 
-        retired_owners = {}
-        for identity, last in base.retired.items():
-            retired_owners.setdefault(last, set()).add(identity)
-
+        base_paths = base.retired_paths()
+        retired_owners = {last: identity for identity, last in base_paths.items()}
         retired_paths = main.retired_paths()
-        for identity, last in base.retired.items():
+        for identity, last in base_paths.items():
             origin = main_ids.get(identity, retired_paths.get(identity))
             dest = destinations.get(origin, last)
-            owners = retired_owners.get(dest)
-            if origin in main.history and dest not in base.files and (not owners or owners == {identity}):
+            if (origin in main.history and dest not in base.files
+                    and retired_owners.get(dest, identity) == identity):
                 retired_sources[dest] = main.history[origin]
 
         # A journal moved after retirement has no embedded lineage ID.
@@ -112,9 +126,10 @@ def verify(base, new, now, *, bootstrap=False, main=None):
             source, = orphans
             dest = destinations.get(source)
             if dest and dest not in base.files:
-                owners = retired_owners.get(dest)
-                if not owners:
-                    owners = {key for key, last in base.retired.items() if last not in base.history}
+                if dest in retired_owners:
+                    owners = {retired_owners[dest]}
+                else:
+                    owners = {key for key, last in base_paths.items() if last not in base.history}
                 if owners == missing:
                     retired_sources[dest] = main.history[source]
     paths = new.caps.keys() | new.files.keys() | new.history.keys() | {
@@ -142,6 +157,8 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         if invalid or lines <= cap:
             require(not entry and not active, f"{p}: retire stale baseline and waiver")
             require(cap is None or lines <= cap, f"{p}: inherited ceiling invalid")
+            if p in retired.values():
+                owners_after[p] = prev["lineage_id"]
             retired[prev["lineage_id"]] = p
         else:
             require(entry == prev or entry == dict(prev, mode="strict"), f"{p}: invalid baseline transition")
@@ -160,3 +177,4 @@ def verify(base, new, now, *, bootstrap=False, main=None):
         elif entry:
             advisory(entry, p, lines, tip, now)
     require(new.retired == retired, "missing or changed retirement tombstone")
+    require(new.retired_owners == owners_after, "missing or changed retired owner")

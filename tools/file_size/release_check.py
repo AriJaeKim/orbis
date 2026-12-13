@@ -25,9 +25,13 @@ def reconcile(dev, main, origins):
             require(previous["mode"] != "strict" or entry["mode"] == "strict",
                     f"{name}: strict downgrade")
     destinations = {v: k for k, v in origins.items()}
+    dev_retired = dev.retired_paths()
     for identity, last in main.retired_paths().items():
         if last in main.history:
-            destinations.setdefault(last, dev.retired[identity])
+            target = destinations.get(last, dev.retired[identity])
+            if target in dev.retired.values():
+                require(dev_retired.get(identity) == target, f"{last}: conflicting retired owner")
+            destinations[last] = target
     for old, history in main.history.items():
         name = destinations.get(old, old)
         if old in main.files and old not in destinations:

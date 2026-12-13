@@ -1,6 +1,5 @@
 """Static Python import, path and wrapper analysis with no candidate execution."""
 import ast
-import builtins
 import shlex
 from collections import defaultdict
 from posixpath import dirname
@@ -12,6 +11,12 @@ PROCESS = {"run", "check_call", "check_output", "call", "Popen"}
 LOAD = {"spec_from_file_location", "run_path", "load_module", "import_module", "__import__", "run_module"}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda)
+READ_ONLY = {
+    "len", "print", "repr", "str", "tuple", "list", "sorted", "bool", "type", "id",
+    "enumerate", "zip", "all", "any",
+}
+ESCAPES = (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Starred, ast.IfExp, ast.BoolOp,
+           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 MUTATORS = {
     "append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort",
     "__setitem__", "__delitem__", "__iadd__", "__imul__", "update", "setdefault", "popitem",
@@ -156,11 +161,17 @@ def mutations(tree, resolve, shadowed):
                 names.add(expr.id)
             for key in names:
                 links[key].update(names)
+        elif isinstance(node, ast.Attribute) and node.attr in MUTATORS and isinstance(node.value, ast.Name):
+            changed.add(node.value.id)
+        elif isinstance(node, (*ESCAPES, ast.arguments)):
+            expressions = (*node.defaults, *node.kw_defaults) if isinstance(node, ast.arguments) else (node,)
+            for expr in expressions:
+                if expr:
+                    escaped.update(n.id for n in ast.walk(expr)
+                                   if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
         elif isinstance(node, ast.Call):
             func = node.func
-            if isinstance(func, ast.Attribute) and func.attr in MUTATORS and isinstance(func.value, ast.Name):
-                changed.add(func.value.id)
-            if isinstance(func, ast.Name) and func.id not in shadowed and hasattr(builtins, func.id):
+            if isinstance(func, ast.Name) and func.id not in shadowed and func.id in READ_ONLY:
                 continue
             if all(target.startswith("subprocess.") and target.split(".")[-1] in PROCESS
                    for target in resolve(func)):
@@ -264,7 +275,10 @@ def scan(g, name, source, cwd="."):
         # unrelated imports (e.g. sys in sys.executable) into unknown paths.
         enclosing = owner
         while enclosing:
-            scope.update(dict.fromkeys(parameters(enclosing)))
+            if not isinstance(enclosing, ast.ClassDef):
+                local = {key for _, key in assignments[enclosing]}
+                local.update(parameters(enclosing))
+                scope.update(dict.fromkeys(local | ambiguous[enclosing] | declarations[enclosing]))
             enclosing = owners.get(enclosing)
         if arguments:
             scope.update({key: safe_value(key, item) for key, item in arguments.items()})
@@ -328,14 +342,24 @@ def scan(g, name, source, cwd="."):
             # An ambiguous executable can otherwise look like an unrelated
             # program and bypass the interpreter-specific argument checks.
             operands = list(call.args)
-            operands.extend(kw.value for kw in call.keywords if kw.arg in {"args", "cwd", "executable"})
+            operands.extend(kw.value for kw in call.keywords if kw.arg in {"args", "cwd", "executable", "shell"})
             if any(isinstance(n, ast.Name) and n.id in scope and scope[n.id] is None
                    for arg in operands for n in ast.walk(arg)):
                 g.dynamic("subprocess argument")
             argv = args[0] if args else kwargs.get("args")
+            directory = kwargs.get("cwd", cwd)
+            shell = next((kw.value for kw in call.keywords if kw.arg == "shell"), None)
+            if shell is not None and not (isinstance(shell, ast.Constant) and shell.value is False):
+                from .reachability_shell import scan as scan_shell
+
+                if not isinstance(argv, str) or not isinstance(directory, str):
+                    g.dynamic("subprocess shell")
+                else:
+                    scan_shell(g, name, argv, directory, inline_command=True)
+                return
             if isinstance(argv, str):
                 argv = shlex.split(argv)
-            command(g, name, argv if isinstance(argv, (list, tuple)) else [], kwargs.get("cwd", cwd))
+            command(g, name, argv if isinstance(argv, (list, tuple)) else [], directory)
         elif method in LOAD:
             index = 1 if method == "spec_from_file_location" else 0
             arg = args[index] if index < len(args) else kwargs.get("location")
