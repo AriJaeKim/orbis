@@ -27,7 +27,7 @@ final class MessageBubbles {
 
     static boolean available(Activity activity) {
         try {
-            return PageBubbles.allowed(activity, CHANNEL_ID, null);
+            return PageBubbles.notificationsAllowed(activity, CHANNEL_ID, null);
         } catch (RuntimeException unavailable) {
             return false;
         }
@@ -66,7 +66,9 @@ final class MessageBubbles {
         if (message == null || entry == null) return false;
         try {
             String id = BubbleMessage.shortcutId(entry, message.threadId);
-            if (!PageBubbles.allowed(activity, CHANNEL_ID, id)) return false;
+            // Post whenever notifications are allowed. Under "Selected conversations can bubble" (the Android 12+
+            // and One UI default) the notification is what lets the user pick Main Console to bubble.
+            if (!PageBubbles.notificationsAllowed(activity, CHANNEL_ID, id)) return false;
             Intent target = new Intent(activity, PageBubbleActivity.class)
                     .setAction(Intent.ACTION_VIEW).setIdentifier(id)
                     .putExtra(PageBubbles.EXTRA_PAGE, BubblePage.CHATS.id)
@@ -102,7 +104,8 @@ final class MessageBubbles {
             Notification.BubbleMetadata bubble = new Notification.BubbleMetadata.Builder(bubbleIntent, icon)
                     .setDesiredHeight(HEIGHT_DP)
                     .setAutoExpandBubble(message.autoExpand)
-                    .setSuppressNotification(activity.hasWindowFocus())
+                    .setSuppressNotification(message.autoExpand
+                            && PageBubbles.bubblesAllAllowed(activity, CHANNEL_ID, id))
                     .build();
             Notification notification = new Notification.Builder(activity, CHANNEL_ID)
                     .setStyle(style)

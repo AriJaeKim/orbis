@@ -229,9 +229,9 @@ Main tabs (first button) · `chats L15438`, `project L15439`, `constellation L15
 | fwLiveWallpaper20261210Script | 95462–96207 | — |
 | fwAutoReloadWatcher | 96208–96279 | — |
 | fwT3VisualsAndSecretsScript | 96280–96547 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 97133–97246 | — |
-| userCoreEditor | 97247–97372 | — |
-| environmentProfiles | 97601–97716 | — |
+| orchReplyDisclosure | 97151–97264 | — |
+| userCoreEditor | 97265–97390 | — |
+| environmentProfiles | 97619–97734 | — |
 
 ### Settings groups
 
@@ -351,7 +351,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | 26 files matching `tests/*.test.cjs` |
+| Web | 27 files matching `tests/*.test.cjs` |
 | Desktop | 138 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |
 | CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |

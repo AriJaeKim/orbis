@@ -92,7 +92,7 @@ public final class MainActivity extends Activity {
     private static final String TEST_BUBBLE_PREVIEW_TEXT = "Test message from Orbis";
     private static final int PIP_ASPECT_WIDTH = 2;
     private static final int PIP_ASPECT_HEIGHT = 3;
-    private static final String APP_VERSION = "0.2.0";
+    private static final String APP_VERSION = "0.2.1";
     private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
     private static final int CARD_BG_COLOR = 0xFF151D2B;
@@ -125,12 +125,15 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
+    private static final int REQUEST_STARTUP_NOTIFICATIONS = 4003;
+    private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
     private volatile boolean updating = false;
 
     private WebView webView;
     private ValueCallback<Uri[]> pendingFileChooserCallback;
     private PermissionRequest pendingAudioPermissionRequest;
     private boolean voiceRecognitionInFlight;
+    private boolean pendingFloatBubble;
     private View errorOverlay;
     private TextView errorTitle;
     private View progress;
@@ -197,6 +200,17 @@ public final class MainActivity extends Activity {
         setContentView(root);
         updatePictureInPictureParams();
         loadSavedUrl();
+        requestNotificationsOnFirstLaunch();
+    }
+
+    /** Android 13+ starts with notifications denied; ask once so the Main Console bubble can appear. */
+    private void requestNotificationsOnFirstLaunch() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !messageBubblesEnabled(this)) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_ASKED_POST_NOTIFICATIONS, false)) return;
+        prefs.edit().putBoolean(PREF_ASKED_POST_NOTIFICATIONS, true).apply();
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_STARTUP_NOTIFICATIONS);
     }
 
     private void configureWebView(WebView view) {
@@ -597,16 +611,35 @@ public final class MainActivity extends Activity {
         if (!messageBubblesEnabled(this)) {
             setMessageBubblesEnabled(true);
         }
+        if (needsNotificationPermission()) {
+            pendingFloatBubble = true;
+            requestBubbleAccess();
+            return false;
+        }
         if (postMessageBubble(new BubbleMessage(MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_TITLE, BUBBLE_SENDER_NAME,
                 FLOAT_BUBBLE_PREVIEW_TEXT, true, false))) {
+            if (PageBubbles.bubblesDisabled(this)) {
+                Toast.makeText(this, "Turn on Bubbles in Android settings to float Orbis.",
+                        Toast.LENGTH_LONG).show();
+                openBubbleSettings();
+                return true;
+            }
+            if (!PageBubbles.bubblesAllAllowed(this, MessageBubbles.CHANNEL_ID)) {
+                Toast.makeText(this, "Tap the bubble button on the Main Console notification to float it.",
+                        Toast.LENGTH_LONG).show();
+            }
             moveTaskToBack(true);
             return true;
         }
-        Toast.makeText(this,
-                "Enable Bubbles in Android notification settings to float Orbis.",
+        Toast.makeText(this, "Check the server connection and Android notification settings.",
                 Toast.LENGTH_LONG).show();
         requestBubbleAccess();
         return false;
+    }
+
+    private boolean needsNotificationPermission() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
     }
 
     private boolean testMessageBubble() {
@@ -684,10 +717,20 @@ public final class MainActivity extends Activity {
             handleAudioPermissionResult(permissions, results);
             return;
         }
-        if (code != REQUEST_BUBBLE_PERMISSION || results == null || results.length == 0) return;
+        boolean startup = code == REQUEST_STARTUP_NOTIFICATIONS;
+        if ((code != REQUEST_BUBBLE_PERMISSION && !startup) || results == null || results.length == 0) return;
+        boolean floatPending = pendingFloatBubble;
+        pendingFloatBubble = false;
         if (results[0] == PackageManager.PERMISSION_GRANTED) {
-            openBubbleSettings();
-        } else {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+            try {
+                PageBubbles.ensureChannel(this, MessageBubbles.CHANNEL_ID);
+                if (floatPending) floatAsBubble();
+                else if (!startup && PageBubbles.bubblesDisabled(this)) openBubbleSettings();
+            } catch (RuntimeException unavailable) {
+                // Notification policy can change while the permission dialog is open; settings stay reachable.
+            }
+        } else if (!startup || floatPending) {
             Toast.makeText(this, "Bubbles need notifications. You can enable them in Android settings.",
                     Toast.LENGTH_LONG).show();
         }
