@@ -1434,25 +1434,24 @@ where
         });
     let shared_prompt_executor = shared_harness.clone()
         .map(|executor| executor as Arc<dyn crate::web_host_routes::PromptExecutor>);
-    // Opened once at startup. A missing file is an empty store; an unreadable or
-    // corrupt one keeps the routes at 503 and starts no scheduler thread.
-    // When native_harness is enabled, due schedules dispatch through HarnessPromptExecutor;
-    // otherwise they fall back to RecordOnlyDispatcher.
+    let schedule_routes = crate::http::schedule_dispatch::Routes::default();
     let schedule_access = if options.shared_state && http.is_some() {
         ScheduleAccess::edit_only(dir)
     } else if options.schedules.enabled && http.is_some() {
         if let Some(ref service) = harness_service {
             ScheduleAccess::open_with_limits(
                 dir,
-                Box::new(
-                    PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
+                Box::new({
+                    let mut dispatcher = PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
                         .with_local_concurrency(Arc::clone(&shared_local_concurrency))
                         .with_toggle_store(ToggleStore::new(dir))
                         .with_cloud_fallback_snapshot(schedule_cloud_snapshot(
                             dir,
                             options.providers.clone(),
-                        )),
-                ),
+                        ));
+                    dispatcher.routes = schedule_routes.clone();
+                    dispatcher
+                }),
                 options.schedule_limits,
                 Some(host_ram_probe()),
             )
@@ -1633,10 +1632,6 @@ where
         }
     });
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
-    let mut scheduler = schedule_access
-        .service()
-        .map(|service| SchedulerWorker::spawn(Arc::clone(service), options.schedules.tick_interval))
-        .transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()
         .filter(|_| !options.shared_state)
@@ -1723,10 +1718,15 @@ where
             sessions.set_pr_watcher(Some(Arc::clone(&watcher)));
             pr_watcher = Some(watcher);
         }
+        let sessions = Arc::new(sessions);
+        if let Some(server) = &http { server.attach_schedule_routes(&schedule_routes, sessions.clone()); }
         Some(sessions)
     } else {
         None
     };
+    let mut scheduler = schedule_access.service()
+        .map(|service| SchedulerWorker::spawn(Arc::clone(service), options.schedules.tick_interval))
+        .transpose()?;
     let path = dir.join("status.json");
     let mut status = match read(&path, 192 * 1024)
         .ok()
@@ -1812,7 +1812,7 @@ where
                     status: &status,
                     providers: &options.providers,
                 },
-                sessions.as_ref(),
+                sessions.as_deref(),
                 worktrees.as_deref(),
                 verifier,
             )?;

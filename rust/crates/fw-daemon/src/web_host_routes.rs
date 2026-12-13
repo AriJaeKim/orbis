@@ -5503,6 +5503,7 @@ pub struct WebHostConfig {
     pub prompt_trace_store: Arc<PromptTraceStore>,
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
+    scheduled_turn: bool,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
@@ -5711,6 +5712,14 @@ impl WebHostConfig {
         json_response(202, &json!({"thread_id":id,"interrupt_requested":true}))
     }
 
+    // A scheduled turn already has a durable occurrence claim. It must not be
+    // resubmitted independently by interactive quota recovery.
+    pub(crate) fn for_schedule(mut self) -> Self {
+        self.scheduled_turn = true;
+        self.held_prompts = None;
+        self
+    }
+
     pub(crate) fn with_prompt_threads(mut self, store: Arc<Mutex<ThreadStore>>) -> Self {
         self.prompt_threads = Some(store);
         self
@@ -5740,6 +5749,7 @@ impl WebHostConfig {
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
+            scheduled_turn: false,
             held_prompts: None,
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
@@ -6020,6 +6030,7 @@ impl SchedulePromptExecutor {
 pub type ScheduleCloudSnapshot = dyn Fn() -> Option<(Value, Value)> + Send + Sync;
 
 pub struct PromptExecutorScheduleDispatcher {
+    pub(crate) routes: crate::http::schedule_dispatch::Routes,
     executor: SchedulePromptExecutor,
     cli_timeout: Option<Duration>,
     toggles: Option<crate::toggles::ToggleStore>,
@@ -6048,6 +6059,7 @@ impl PromptExecutorScheduleDispatcher {
             executor: SchedulePromptExecutor::Custom(executor),
             cli_timeout: None,
             toggles: None,
+            routes: Default::default(),
             cloud_snapshot: None,
             now_fn: Utc::now,
         }
@@ -6111,6 +6123,7 @@ impl PromptExecutorScheduleDispatcher {
             executor: SchedulePromptExecutor::Harness(executor),
             cli_timeout: Some(cli_timeout),
             toggles: None,
+            routes: Default::default(),
             cloud_snapshot: None,
             now_fn: Utc::now,
         }
@@ -6254,154 +6267,8 @@ fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     }
 }
 
-impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
-    fn quota_windows(&self, now_ms: i64) -> crate::schedules::ScheduleQuotaWindows {
-        let mut windows = crate::schedules::ScheduleQuotaWindows::default();
-        let Some(now) = DateTime::from_timestamp_millis(now_ms) else {
-            return windows;
-        };
-        let Some((status, providers)) =
-            self.cloud_snapshot.as_ref().and_then(|snapshot| snapshot())
-        else {
-            return windows;
-        };
-        windows.default_provider = self
-            .toggles
-            .as_ref()
-            .and_then(|store| store.load().ok())
-            .and_then(|toggles| toggles.default_schedule_provider)
-            .map(|provider| provider.trim().to_ascii_lowercase())
-            .filter(|provider| !provider.is_empty());
-        let mut auto_resets = Vec::new();
-        for provider in SCHEDULE_TOOL_CAPABLE_PROVIDERS {
-            let reset_ms =
-                crate::dispatch_eval::schedule_quota_reset_ms(&status, provider.as_str(), now);
-            if let Some(reset_ms) = reset_ms {
-                windows.reset_by_provider_ms.extend(
-                    provider_aliases(provider)
-                        .iter()
-                        .map(|alias| ((*alias).to_owned(), reset_ms)),
-                );
-            }
-            if !crate::dispatch_eval::provider_is_disabled(&providers, provider) {
-                auto_resets.push(reset_ms);
-            }
-        }
-        // Auto may route to another provider. Wait only when every enabled
-        // candidate has a known reset, and retry at the earliest of those.
-        if let Some(resets) = auto_resets.into_iter().collect::<Option<Vec<_>>>()
-            && let Some(first_reset) = resets.into_iter().min()
-        {
-            windows
-                .reset_by_provider_ms
-                .insert("auto".to_owned(), first_reset);
-        }
-        windows
-    }
-
-    fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
-        let calibration = run.category == crate::schedules::ScheduleCategory::ModelCalibration;
-        if calibration {
-            crate::calibration::check_memory(crate::host::sample_memory())?;
-        }
-        let explicit_provider = run
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase)
-            .filter(|s| s != "auto");
-        let explicit_model = run
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        // Calibration must never inherit a toolless default from unrelated schedules.
-        let toggle_defaults = if !calibration
-            && (explicit_provider.is_none() || explicit_model.is_none())
-        {
-            self.toggles.as_ref().and_then(|store| store.load().ok())
-        } else {
-            None
-        };
-        let provider = explicit_provider
-            .or_else(|| {
-                toggle_defaults
-                    .as_ref()
-                    .and_then(|t| t.default_schedule_provider.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase)
-            })
-            .unwrap_or_else(|| "auto".to_owned());
-        let model = explicit_model.or_else(|| {
-            toggle_defaults
-                .as_ref()
-                .and_then(|t| t.default_schedule_model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-        let req = ResolvedPromptRequest {
-            prompt: if calibration {
-                format!("{}\n{}", run.prompt, crate::calibration::OUTPUT_CONTRACT)
-            } else {
-                run.prompt.clone()
-            },
-            provider,
-            model,
-            effort: run.reasoning_effort.clone(),
-            project: None,
-            attachments: Vec::new(),
-            history: Vec::new(),
-            prompt_id: None,
-            permission_mode: None,
-        };
-        let is_auto = req.provider == "auto";
-        if calibration
-            && !is_auto
-            && !SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                .iter()
-                .any(|&kind| provider_aliases(kind).contains(&req.provider.as_str()))
-        {
-            return Err(NO_TOOL_CAPABLE_PROVIDER.into());
-        }
-        let is_orchestrator = !calibration
-            && crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
-        if !is_auto
-            && !is_orchestrator
-            && let Some((status, providers)) = self.cloud_snapshot.as_ref().and_then(|f| f())
-        {
-            if endpoint_is_held(&status, &providers, None, &req.provider) {
-                return Err(format!("provider '{}' is on pacing hold", req.provider));
-            }
-            if let Some(kind) = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity]
-                .into_iter()
-                .find(|&kind| provider_aliases(kind).contains(&req.provider.as_str()))
-                && crate::dispatch_eval::known_quota_exhausted(&status, kind, (self.now_fn)())
-            {
-                return Err(format!("provider '{}' has used all of its quota", req.provider));
-            }
-        }
-        let result = if is_auto {
-            self.execute_auto_on_tool_capable_cli(&req, is_orchestrator)
-        } else {
-            self.executor.execute(&req)
-        };
-        match result {
-            Ok(out) if calibration => {
-                let store = self
-                    .toggles
-                    .as_ref()
-                    .ok_or("calibration_store_unavailable")?;
-                crate::calibration::record(store.state_dir(), &out.reply, (self.now_fn)())
-            }
-            Ok(out) => Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply)),
-            Err(err) => Err(err.to_string()),
-        }
-    }
-}
+#[path = "schedule_runner.rs"]
+mod schedule_runner;
 
 /// [`crate::feature_requests::DispatchSink`] backed by a [`PromptExecutor`] (such as
 /// [`HarnessPromptExecutor`]). Dispatches queued feature requests through `"auto"`
@@ -9164,6 +9031,11 @@ fn respond_api_prompt_inner(
         // Project feeds carry a role and a placeholder model. Use the selected
         // project target, subject to the normal prompt validation below.
         if thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
+            if config.is_some_and(|cfg| cfg.scheduled_turn)
+                && schedule_runner::check_provider(snap.status, snap.providers, &thread.provider, now).is_err()
+            {
+                return error(503, "scheduled_thread_provider_unavailable");
+            }
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
         }
@@ -15344,7 +15216,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "audit".into(),
             prompt: "Run audit".into(),
-            target_thread_id: None,
+            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: None,
             model: None,
             reasoning_effort: Some("low".into()),
@@ -15496,7 +15368,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "nightly".into(),
             prompt: "Run nightly check".into(),
-            target_thread_id: None,
+            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: provider.map(str::to_owned),
             model: model.map(str::to_owned),
             reasoning_effort: None,
@@ -17316,7 +17188,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-fb".into(),
             name: "fallback".into(),
             prompt: "Inspect repo and summarise".into(),
-            target_thread_id: None,
+            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("auto".into()),
             model: None,
             reasoning_effort: None,
@@ -19199,7 +19071,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-local-slot".into(),
             name: "local-autopilot".into(),
             prompt: "Run scheduled local turn".into(),
-            target_thread_id: None,
+            execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("local".into()),
             model: None,
             reasoning_effort: None,

@@ -1605,11 +1605,7 @@ impl AgentRunner for SubprocessAgentRunner {
                 // Drop ChildGuard immediately on completion (releases handle and terminates
                 // any surviving grandchildren in the Windows Job Object / Unix process group).
                 // Drop the mutex guard before dropping ChildGuard (which runs kill_and_wait).
-                let guard = monitor_entry
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
+                let guard = monitor_entry.child.lock().ok().and_then(|mut slot| slot.take());
                 drop(guard);
                 drop(monitor_workspace);
 
@@ -1651,6 +1647,10 @@ impl AgentRunner for SubprocessAgentRunner {
                     }
                 };
 
+                // wait_and_snapshot already redacted stdout. Keep the normal
+                // 32 KiB delegate summary independent of scheduled output.
+                let reply = (state == DelegateState::Completed && run_id.starts_with("sched-"))
+                    .then(|| stdout.clone());
                 let run_output = RunOutput {
                     run_id: run_id.clone(),
                     state,
@@ -1684,7 +1684,7 @@ impl AgentRunner for SubprocessAgentRunner {
                 let _ = drained_rx
                     .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
                 stop_output.store(true, Ordering::Release);
-                sink.emit(event);
+                sink.emit_with_reply(event, reply.as_deref());
             });
 
         if let Err(err) = monitor_spawn {

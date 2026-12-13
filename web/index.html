@@ -50907,6 +50907,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return ["ok", "ACTIVE"];
   }
   function fwsOutputLabel(s) {
+    if (s.execution_mode) return s.execution_mode === "direct" ? "Direct CLI" : (s.execution_mode === "delegate" ? "Delegate · " : "") + s.target_thread_id;
     if (s.output_thread) return s.output_thread;
     const p = String(s.prompt || "");
     if (/t3_thread_send|2915274ba83b0f4af5c9ccfeeee0060a7c88d1e2a213321ba4801b5ddab895d7/i.test(p)) return "Main Orchestrator (queued)";
@@ -51164,31 +51165,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     provider.addEventListener("change", () => populateModels(provider.value, ""));
     populateModels(provider.value, "");
-    const targetThread = el("select", "fws-input");
-    async function populateThreads(selectedId) {
-      targetThread.replaceChildren();
-      [
-        ["", "Auto / FW Server Log (headless)"],
-        ["collab.md", "collab.md (shared board)"]
-      ].forEach(([val, lbl]) => { const o = el("option", "", lbl); o.value = val; targetThread.appendChild(o); });
-      try {
-        const res = await fetch("/api/threads?limit=30", { cache: "no-store" });
-        const data = await res.json();
-        const threads = (data && Array.isArray(data.threads)) ? data.threads : [];
-        threads.forEach((t) => {
-          if (!t || !t.thread_id) return;
-          const o = el("option", "", (t.title || t.thread_id).slice(0, 80));
-          o.value = t.thread_id;
-          targetThread.appendChild(o);
-        });
-      } catch (_) {}
-      if (selectedId && !Array.from(targetThread.options).some((o) => o.value === selectedId)) {
-        const o = el("option", "", selectedId.slice(0, 64));
-        o.value = selectedId;
-        targetThread.appendChild(o);
-      }
-      targetThread.value = selectedId || "";
+    const mode = el("select", "fws-input");
+    for (const [value, label] of [["console", "Main Console"], ["delegate", "Subagent (Delegate)"], ["direct", "Direct CLI"]]) {
+      const option = el("option", "", label);
+      option.value = value;
+      mode.appendChild(option);
     }
+    const targetThread = el("input", "fws-input");
+    targetThread.placeholder = "main-console";
+    targetThread.maxLength = 64;
     const enabled = el("input");
     enabled.type = "checkbox"; enabled.checked = true;
     const enWrap = el("label", "fws-check");
@@ -51209,7 +51194,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       fwsField("Prompt", prompt, promptHint),
       fwsField("Provider", provider),
       fwsField("Model", modelSel),
-      fwsField("Output thread", targetThread),
+      fwsField("Execution Mode", mode), fwsField("Target Thread", targetThread),
       enWrap, err, foot);
     dlg.appendChild(form);
     document.body.appendChild(dlg);
@@ -51224,9 +51209,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       schedulePreview();
     }
     function cadencePayload() {
-      if (cadence === "cron") return { cadence: "cron", cron: cron.value.trim() };
+      if (cadence === "cron") return { kind: "cron", expression: cron.value.trim() };
       const n = Math.floor(Number(num.value));
-      return { cadence: "interval", every_secs: Number.isFinite(n) ? n * Number(unit.value) : 0 };
+      return { kind: "interval", interval_secs: Number.isFinite(n) ? n * Number(unit.value) : 0 };
     }
     function updatePromptHint() {
       const bytes = new TextEncoder().encode(prompt.value.trim()).length;
@@ -51240,14 +51225,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     async function runPreview() {
       const seq = ++FWS.previewSeq;
       const body = cadencePayload();
-      if (body.cadence === "interval" && body.every_secs < FWS.minEverySecs) { preview.textContent = "Interval must be at least 1 minute."; preview.dataset.tone = "bad"; return; }
-      if (body.cadence === "cron" && !body.cron) { preview.textContent = "Enter a 5-field cron expression."; preview.dataset.tone = ""; return; }
+      if (body.kind === "interval" && body.interval_secs < FWS.minEverySecs) { preview.textContent = "Interval must be at least 1 minute."; preview.dataset.tone = "bad"; return; }
+      if (body.kind === "cron" && !body.expression) { preview.textContent = "Enter a 5-field cron expression."; preview.dataset.tone = ""; return; }
       preview.textContent = "…"; preview.dataset.tone = "";
       try {
-        const res = await fwsCall("POST", "/preview", body);
+        const res = await fwsCall("POST", "/preview", { cadence: body, time_zone: "America/Los_Angeles" });
         if (seq !== FWS.previewSeq) return;
         preview.replaceChildren();
-        (res.next_runs || []).forEach((iso) => preview.appendChild(el("div", "", fwsWhenAbs(iso) + "  ·  " + when(iso))));
+        (res.occurrences || []).forEach(run => preview.appendChild(el("div", "", run.display)));
       } catch (e) {
         if (seq !== FWS.previewSeq) return;
         preview.textContent = "Invalid cadence: " + e.message;
@@ -51261,10 +51246,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       err.textContent = "";
-      const selOpt = targetThread.options[targetThread.selectedIndex];
-      const targetId = targetThread.value || null;
-      const outLabel = targetId && selOpt ? selOpt.textContent : null;
-      const payload = Object.assign({ name: name.value.trim(), prompt: prompt.value.trim(), provider: provider.value, model: modelSel.value || null, target_thread_id: targetId, output_thread: outLabel, enabled: enabled.checked }, cadencePayload());
+      const payload = { name: name.value.trim(), prompt: prompt.value.trim(), provider: provider.value, model: modelSel.value,
+        execution_mode: mode.value, target_thread_id: targetThread.value.trim() || "main-console",
+        status: enabled.checked ? "active" : "paused", cadence: cadencePayload() };
       if (!payload.name) { err.textContent = "Title is required."; name.focus(); return; }
       if (!payload.prompt) { err.textContent = "Prompt is required."; prompt.focus(); return; }
       if (new TextEncoder().encode(payload.prompt).length > FWS.promptMaxBytes) { err.textContent = "Prompt is over 8192 bytes."; prompt.focus(); return; }
@@ -51292,15 +51276,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       prompt.value = s ? String(s.prompt || "") : "";
       provider.value = s && FWS.providers.includes(s.provider) ? s.provider : "auto";
       populateModels(provider.value, s && s.model ? String(s.model) : "");
-      populateThreads(s && s.target_thread_id ? String(s.target_thread_id) : "");
-      enabled.checked = s ? !!s.enabled : true;
-      cron.value = s && s.cron ? s.cron : "0 9 * * *";
-      const secs = s && Number(s.every_secs) > 0 ? Number(s.every_secs) : 3600;
+      mode.value = s?.execution_mode || "console";
+      targetThread.value = s?.target_thread_id || "main-console";
+      enabled.checked = s ? fwsEnabled(s) : true;
+      cron.value = s?.cadence?.expression || s?.cron || "0 9 * * *";
+      const secs = Number(s?.cadence?.interval_secs || s?.every_secs) || 3600;
       const best = FWS.units.slice().reverse().find(([, u]) => secs % u === 0) || FWS.units[0];
       unit.value = String(best[1]);
       num.value = String(Math.max(1, Math.round(secs / best[1])));
       updatePromptHint();
-      setCadence(s && s.cadence === "cron" ? "cron" : "interval");
+      setCadence((s?.cadence?.kind || s?.cadence) === "cron" ? "cron" : "interval");
     };
     return dlg;
   }
@@ -51335,7 +51320,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const fwsSec = el("div", "fws-section");
     const fwsHead = el("div", "panel-head");
     const fwsHw = el("div");
-    fwsHw.append(el("h3", "fws-h3", "FW Native Schedules"), el("p", "section-sub", "Executed by the Fleet Watch server every 15 s tick; Auto routes to local Bonsai (zero quota)."));
+    fwsHw.append(el("h3", "fws-h3", "FW Native Schedules"), el("p", "section-sub", "Schedules run in Main Console by default."));
     const fwsActs = el("div", "fws-head-actions");
     const fwsTag = el("span", "tag mono fws-tag", "loading…");
     fwsActs.append(fwsTag, fwsBtn("+ New Schedule", "is-accent", () => fwsOpenDialog(null), "Create a new FW schedule"));
@@ -71395,14 +71380,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (!cadence) cadence = "scheduled";
       const runCount = parseScheduledRunCount(s, hasHist ? hist : null);
       const runCountDisplay = runCount !== null ? runCount : 0;
-      const targetTid = String(s.thread_id || s.output_thread_id || s.target_thread_id || "");
+      // Native schedules have their own history even when they share a target.
       out.push({
-        id: targetTid || ("schedule:" + sid),
-        thread_id: targetTid || ("schedule:" + sid),
+        id: "schedule:" + sid,
+        thread_id: "schedule:" + sid,
         schedule_id: sid,
         _isScheduleEntry: true,
         _scheduleObj: s,
-        _targetThreadId: targetTid,
+        _targetThreadId: "",
         _nextRunMs: firstScheduledTimestampMs(s.next_run_at, s.next_run_ms, s.next_fire_at, s.next_at),
         _lastRunMs: firstScheduledTimestampMs(s.last_run_at, s.last_run_ms, lastRun && lastRun.finished_at, lastRun && lastRun.started_at, s.updated_at),
         _runCount: runCount,
@@ -71960,6 +71945,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       targetStream.innerHTML = '<div class="live-empty-note" style="padding:16px;">Schedule details unavailable.</div>';
       return;
     }
+    const render = data => {
+      if (activeThreadId === "schedule:" + schedId) renderScheduleHistory(targetStream, data?.schedule || sched);
+    };
+    if (Array.isArray(sched.run_history)) {
+      return fetchChatList("/v1/schedules/" + encodeURIComponent(schedId)).then(render, () => render());
+    }
+    render();
+  }
+
+  function renderScheduleHistory(targetStream, sched) {
+    targetStream.replaceChildren();
     // 1. Prompt bubble
     if (sched.prompt) {
       const pRow = document.createElement("article");
@@ -71994,14 +71990,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         heading.textContent = rNum + " · " + rSt + (tsStr ? (" · " + tsStr) : "");
         const body = document.createElement("div");
         body.className = "fw-md";
-        const summaryText = String(run.summary || (rSt === "pending" ? "Currently running…" : "(no output recorded)"));
+        const summaryText = String(run.output ?? (run.summary || (rSt === "pending" ? "Currently running…" : "(no output recorded)")));
         if (typeof window.fwRenderRichText === "function") {
           window.fwRenderRichText(body, summaryText);
         } else {
           body.textContent = summaryText;
         }
         row.dataset.streaming = String(rSt === "pending" || rSt === "running");
-        row.dataset.replyId = run.id ?? run.run_number ?? "";
+        row.dataset.replyId = run.occurrence_id ?? run.id ?? run.run_number ?? "";
         row.dataset.rawMessage = summaryText;
         row.append(heading, body);
         targetStream.appendChild(row);
@@ -83058,6 +83054,8 @@ function openServerOrigin(raw) {
         { key: "name", label: "Schedule Name", type: "text", required: true, placeholder: "e.g. Morning Fleet Health Check" },
         { key: "cadence", label: "Cadence / Cron", type: "text", required: true, half: true, mono: true, defaultVal: "hourly", placeholder: "every 30m, hourly, daily, or 0 9 * * *" },
         { key: "provider", label: "Provider", type: "provider_select", required: true, half: true, defaultVal: "auto" },
+        { key: "execution_mode", label: "Execution Mode", type: "select", half: true, defaultVal: "console", options: ["console", "delegate", "direct"], labels: { console: "Main Console", delegate: "Subagent (Delegate)", direct: "Direct CLI" } },
+        { key: "target_thread_id", label: "Target Thread", type: "text", half: true, defaultVal: "main-console" },
         { key: "prompt", label: "Prompt", type: "textarea", required: true, mono: true, placeholder: "Exact prompt executed on each scheduled run…" }
       ],
       titleOf: (e) => e.name || "Untitled Schedule",
@@ -83284,7 +83282,7 @@ function openServerOrigin(raw) {
         ctrl.className = "tool-select fw-cfg-select";
         const options = f.type === "provider_select"
           ? getProviderOptions()
-          : (f.options || []).map((v) => ({ value: v, label: v }));
+          : (f.options || []).map((v) => ({ value: v, label: f.labels?.[v] || v }));
         let hasInitial = false;
         options.forEach((opt) => {
           const o = document.createElement("option");
@@ -83457,22 +83455,11 @@ function openServerOrigin(raw) {
           : { kind: "interval", interval_secs: Math.max(MIN_DAEMON_INTERVAL_SECS, Number(parsedCad.every_secs) || DEFAULT_SCHED_INTERVAL_SECS) };
 
         const hasDaemonId = Boolean(existing && existing.daemon_id);
-        const body = hasDaemonId
-          ? {
-              name: values.name,
-              prompt: values.prompt,
-              cadence: cadenceObj,
-              category: "custom",
-              status: enabled ? "active" : "paused"
-            }
-          : {
-              name: values.name,
-              provider: values.provider || "auto",
-              prompt: values.prompt,
-              cadence: cadenceObj,
-              category: "custom",
-              status: enabled ? "active" : "paused"
-            };
+        const body = {
+          name: values.name, provider: values.provider || "auto", prompt: values.prompt,
+          cadence: cadenceObj, category: "custom", status: enabled ? "active" : "paused",
+          execution_mode: values.execution_mode, target_thread_id: values.target_thread_id || "main-console"
+        };
 
         if (values.core_id || hasDaemonId) body.core_id = values.core_id;
         const res = hasDaemonId

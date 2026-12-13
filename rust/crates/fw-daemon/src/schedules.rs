@@ -289,6 +289,8 @@ pub enum ScheduleCategory {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleRequest {
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub name: String,
@@ -321,6 +323,12 @@ pub struct CreateScheduleRequest {
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "schedule_output::present", skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<ExecutionMode>,
+    #[serde(default, deserialize_with = "schedule_output::present", skip_serializing_if = "Option::is_none")]
+    pub target_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
@@ -345,6 +353,8 @@ pub struct UpdateScheduleRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub id: String,
@@ -385,6 +395,8 @@ pub struct ScheduleRecord {
 /// exposes `prompt_len` (UTF-8 byte length) plus a bounded single-line `prompt_preview`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CompactScheduleRecord {
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub id: String,
@@ -460,6 +472,7 @@ impl ScheduleRecord {
             cadence: self.cadence.clone(),
             status: self.status.clone(),
             category: self.category,
+            execution_mode: self.execution_mode,
             target_thread_id: self.target_thread_id.clone(),
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -478,6 +491,8 @@ impl ScheduleRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DueScheduleRun {
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub category: ScheduleCategory,
@@ -551,6 +566,18 @@ pub enum OccurrenceOutcomeDisposition {
     Stale,
     /// The token is malformed, names another schedule, or was never issued.
     Mismatched,
+}
+
+#[path = "schedule_output.rs"]
+mod schedule_output;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Console,
+    Delegate,
+    Direct,
 }
 
 /// Build the stable token for one firing. `run_number` is monotonic per
@@ -1045,7 +1072,10 @@ impl ScheduleStore {
             if parsed.items.len() > MAX_SCHEDULES {
                 return Err(ScheduleError::CapacityExceeded);
             }
-            for item in parsed.items {
+            for mut item in parsed.items {
+                if item.execution_mode != ExecutionMode::Direct && item.target_thread_id.as_deref().is_none_or(str::is_empty) {
+                    item.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+                }
                 if item.id.trim().is_empty() {
                     return Err(ScheduleError::Io("schedule record missing id".into()));
                 }
@@ -1107,6 +1137,9 @@ impl ScheduleStore {
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| ScheduleError::Io(format!("serialize failed: {e}")))?;
+        if bytes.len() > MAX_SCHEDULES_FILE_BYTES {
+            return Err(ScheduleError::CapacityExceeded);
+        }
         crate::storage::atomic(path, &bytes, None)?;
         Ok(())
     }
@@ -1135,6 +1168,7 @@ impl ScheduleStore {
         let (changed, result) = f(&mut staged)?;
         if changed {
             self.persist_locked(&staged)?;
+            self.prune_outputs(&map, &staged);
             *map = staged;
             self.due_hint.invalidate();
         }
@@ -1158,7 +1192,7 @@ impl ScheduleStore {
                 "max_iterations must be >= 1 when set".into(),
             ));
         }
-        let target_thread_id = validate_optional_id(req.target_thread_id, "target_thread_id")?;
+        let target_thread_id = Some(schedule_output::target(req.target_thread_id.unwrap_or_default())?);
         let provider = validate_optional_id(req.provider, "provider")?;
         let model = validate_optional_id(req.model, "model")?;
         let reasoning_effort = validate_reasoning_effort(req.reasoning_effort)?;
@@ -1177,6 +1211,7 @@ impl ScheduleStore {
                 cadence: req.cadence,
                 status,
                 category,
+                execution_mode: req.execution_mode,
                 target_thread_id,
                 provider,
                 model,
@@ -1266,6 +1301,7 @@ impl ScheduleStore {
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
         let UpdateScheduleRequest {
+            execution_mode, target_thread_id, model,
             core_id,
             name,
             prompt,
@@ -1277,7 +1313,9 @@ impl ScheduleStore {
             reasoning_effort,
         } = patch;
         validate_core_id(core_id.as_deref().filter(|v| !v.is_empty()))?;
-        if core_id.is_none()
+        let model = model.map(|raw| validate_optional_id(Some(raw), "model")).transpose()?;
+        let target = target_thread_id.map(schedule_output::target).transpose()?;
+        if core_id.is_none() && execution_mode.is_none() && target.is_none() && model.is_none()
             && name.is_none()
             && prompt.is_none()
             && cadence.is_none()
@@ -1318,6 +1356,9 @@ impl ScheduleStore {
                 .get_mut(id)
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let before = record.clone();
+            if let Some(model) = model { record.model = model; }
+            if let Some(mode) = execution_mode { record.execution_mode = mode; }
+            if let Some(id) = target { record.target_thread_id = Some(id); }
             if record.status == ScheduleStatus::Completed && (status.is_some() || cadence.is_some())
             {
                 return Err(ScheduleError::InvalidInput(
@@ -1407,6 +1448,7 @@ impl ScheduleStore {
                 schedule_id: record.id.clone(),
                 name: record.name.clone(),
                 prompt: record.prompt.clone(),
+                execution_mode: record.execution_mode,
                 target_thread_id: record.target_thread_id.clone(),
                 provider: record.provider.clone(),
                 model: record.model.clone(),
@@ -1427,57 +1469,6 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             record.last_outcome = Some(cleaned);
             Ok((true, record.clone()))
-        })
-    }
-
-    /// Apply a batch of dispatched occurrence outcomes (`last_outcome` plus the
-    /// matching `run_history` entry's terminal `status`, `finished_at_ms`, and
-    /// `summary`) in a single atomic store write.
-    pub fn record_tick_outcomes(
-        &self,
-        outcomes: &[DispatchedOccurrenceOutcome],
-    ) -> Result<(), ScheduleError> {
-        if outcomes.is_empty() {
-            return Ok(());
-        }
-        let mut prepared = Vec::with_capacity(outcomes.len());
-        for item in outcomes {
-            if item.status == OccurrenceStatus::Pending {
-                return Err(ScheduleError::InvalidInput(
-                    "occurrence outcome status must be terminal".into(),
-                ));
-            }
-            let cleaned = validate_short_label(&item.outcome, "outcome", MAX_OUTCOME_LEN)?;
-            let summary = Some(bounded_summary(&item.outcome)).filter(|s| !s.is_empty());
-            prepared.push((
-                item.schedule_id.as_str(),
-                item.occurrence_id.as_str(),
-                item.status,
-                item.finished_at_ms,
-                cleaned,
-                summary,
-            ));
-        }
-        self.mutate_and_persist(|staged| {
-            let mut changed = false;
-            for (schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary) in prepared {
-                // A schedule deleted while its run was in flight has nowhere to record.
-                let Some(record) = staged.get_mut(schedule_id) else {
-                    continue;
-                };
-                record.last_outcome = Some(cleaned);
-                if let Some(run) = record
-                    .run_history
-                    .iter_mut()
-                    .find(|run| run.occurrence_id == occurrence_id && run.status == OccurrenceStatus::Pending)
-                {
-                    run.status = status;
-                    run.finished_at_ms = Some(finished_at_ms);
-                    run.summary = summary;
-                }
-                changed = true;
-            }
-            Ok((changed, ()))
         })
     }
 
@@ -1663,6 +1654,7 @@ impl ScheduleStore {
                     schedule_id: record.id.clone(),
                     name: record.name.clone(),
                     prompt: record.prompt.clone(),
+                    execution_mode: record.execution_mode,
                     target_thread_id: record.target_thread_id.clone(),
                     provider: record.provider.clone(),
                     model: record.model.clone(),
@@ -1802,9 +1794,10 @@ pub struct SavedSchedulePreview {
 }
 
 /// The seam between the scheduler and whatever acts on a due run. `Ok` carries a
-/// short detail line (may be empty) and `Err` a short reason; both are sanitized
-/// before they are stored as the schedule's `last_outcome`.
+/// reply or error for the occurrence. List views receive a bounded preview.
 pub trait ScheduleDispatcher: Send + Sync {
+    /// Real dispatchers must claim the occurrence before any external side effect.
+    fn durable_claim(&self) -> bool { false }
     fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String>;
 
     fn quota_windows(&self, _now_ms: i64) -> ScheduleQuotaWindows {
@@ -1813,6 +1806,7 @@ pub trait ScheduleDispatcher: Send + Sync {
 }
 
 impl<T: ScheduleDispatcher + ?Sized> ScheduleDispatcher for Arc<T> {
+    fn durable_claim(&self) -> bool { (**self).durable_claim() }
     fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
         (**self).dispatch(run)
     }
@@ -1933,6 +1927,7 @@ impl ScheduleService {
                         schedule_id: record.id.clone(),
                         name: record.name.clone(),
                         prompt: record.prompt.clone(),
+                        execution_mode: record.execution_mode,
                         target_thread_id: record.target_thread_id.clone(),
                         provider: record.provider.clone(),
                         model: record.model.clone(),
@@ -2125,93 +2120,6 @@ impl ScheduleService {
         Ok(record)
     }
 
-    fn dispatch_runs(
-        &self,
-        runs: Vec<DueScheduleRun>,
-        now_ms: i64,
-        mut report: ScheduleTickReport,
-    ) -> ScheduleTickReport {
-        let _keep_awake_guard = if runs.is_empty() {
-            None
-        } else {
-            self.keep_awake.as_ref().map(|ka| ka.acquire())
-        };
-        let mut outcomes = Vec::with_capacity(runs.len());
-        for run in &runs {
-            let dispatched = catch_unwind(AssertUnwindSafe(|| {
-                if let Some(id) = run.core_id.as_deref() {
-                    let mut task = run.clone();
-                    let dir = self.store.path.as_deref().and_then(Path::parent);
-                    let evidence = crate::cores::apply(
-                        dir,
-                        id,
-                        &mut task.prompt,
-                        &mut task.provider,
-                        &mut task.model,
-                        false,
-                    )?;
-                    let reply = self.dispatcher.dispatch(&task)?;
-                    if evidence && !crate::cores::verified(&reply) {
-                        return Err("core_evidence_missing".into());
-                    }
-                    return Ok(reply);
-                }
-                self.dispatcher.dispatch(run)
-            }));
-            let (status, outcome) = match dispatched {
-                Ok(Ok(detail)) => {
-                    report.succeeded += 1;
-                    let detail = sanitize_outcome(&detail);
-                    let text = if detail.is_empty() {
-                        SCHEDULE_OUTCOME_OK.to_owned()
-                    } else {
-                        detail
-                    };
-                    (OccurrenceStatus::Succeeded, text)
-                }
-                Ok(Err(reason)) => {
-                    if self.schedule_transient_retry(run, &reason, now_ms) {
-                        // The occurrence stays Pending until its retry finishes.
-                        report.retried += 1;
-                        continue;
-                    }
-                    report.failed += 1;
-                    (
-                        OccurrenceStatus::Failed,
-                        sanitize_outcome(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}")),
-                    )
-                }
-                Err(_) => {
-                    report.failed += 1;
-                    (OccurrenceStatus::Failed, SCHEDULE_OUTCOME_PANIC.to_owned())
-                }
-            };
-            self.lock_retries().attempted.remove(&run.occurrence_id);
-            let finished_at_ms = Utc::now().timestamp_millis().max(now_ms);
-            if run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
-                eprintln!(
-                    "fw-daemon: loop run {} ({}): {:?} — {}",
-                    run.schedule_id, run.occurrence_id, status, outcome
-                );
-            }
-            outcomes.push(DispatchedOccurrenceOutcome {
-                schedule_id: run.schedule_id.clone(),
-                occurrence_id: run.occurrence_id.clone(),
-                status,
-                finished_at_ms,
-                outcome,
-            });
-        }
-        if !outcomes.is_empty()
-            && let Err(err) = self.store.record_tick_outcomes(&outcomes)
-        {
-            report
-                .store_error
-                .get_or_insert_with(|| format_error_outcome(&err));
-        }
-        self.record_last_tick(report.clone());
-        report
-    }
 
     fn collect_due_catalog_loops<'a>(
         &self,
@@ -2352,6 +2260,7 @@ impl ScheduleService {
                             entry.prompt.as_deref().unwrap_or(&entry.description),
                             BUILTIN_LOOP_PROMPT_GUARDRAIL
                         ),
+                        execution_mode: ExecutionMode::Direct,
                         target_thread_id: None,
                         provider,
                         model: None,
@@ -2928,6 +2837,7 @@ mod tests {
             prompt: "Drain CORE and refill freed slots.".into(),
             cadence,
             category: None,
+            execution_mode: ExecutionMode::Direct,
             target_thread_id: Some("neon-main".into()),
             provider: Some("gemini".into()),
             model: Some("gemini-4-neon".into()),
@@ -3278,6 +3188,7 @@ mod tests {
             },
             status: ScheduleStatus::Active,
             category: ScheduleCategory::Custom,
+            execution_mode: ExecutionMode::Direct,
             target_thread_id: None,
             provider: None,
             model: None,
@@ -3430,6 +3341,7 @@ mod tests {
                     cadence: ScheduleCadence::Interval { interval_secs: 60 },
                     status: ScheduleStatus::Active,
                     category: ScheduleCategory::Custom,
+                    execution_mode: ExecutionMode::Direct,
                     target_thread_id: None,
                     provider: None,
                     model: None,
@@ -4285,6 +4197,7 @@ mod tests {
                 },
                 status: ScheduleStatus::Active,
                 category: ScheduleCategory::Custom,
+                execution_mode: ExecutionMode::Direct,
                 target_thread_id: None,
                 provider: None,
                 model: None,
@@ -5410,6 +5323,7 @@ mod tests {
                         interval_secs: MIN_INTERVAL_SECS,
                     },
                     category: Some(ScheduleCategory::Autopilot),
+                    execution_mode: ExecutionMode::Direct,
                     target_thread_id: None,
                     provider: Some("claude".into()),
                     model: None,
@@ -5444,6 +5358,7 @@ mod tests {
                         interval_secs: MIN_INTERVAL_SECS,
                     },
                     category: None,
+                    execution_mode: ExecutionMode::Direct,
                     target_thread_id: None,
                     provider: None,
                     model: None,
@@ -5588,6 +5503,7 @@ mod tests {
                     timezone: None,
                     status: Some(ScheduleStatus::Active),
                     category: None,
+                    execution_mode: ExecutionMode::Direct,
                     target_thread_id: None,
                     provider: None,
                     model: None,

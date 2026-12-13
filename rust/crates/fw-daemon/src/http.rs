@@ -1585,7 +1585,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::T3Detail(_) => ALLOW,
         Resource::T3Send(_) => "POST",
         Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
-        Resource::Schedule(_) => "PATCH, DELETE",
+        Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ScheduleRun(_) => "POST",
         Resource::HookTimers => "GET, HEAD, POST",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
@@ -1761,7 +1761,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::T3Detail(_) => matches!(method, "GET" | "HEAD"),
         Resource::T3Send(_) => method == "POST",
         Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
-        Resource::Schedule(_) => matches!(method, "PATCH" | "DELETE"),
+        Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ScheduleRun(_) => method == "POST",
         Resource::HookTimers => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
@@ -3875,114 +3875,9 @@ fn respond_wake(
 /// Stored-schedule CRUD and run-now. Preflight has already enforced the bearer
 /// token, the method allow-list, and the per-route body cap. A run is recorded
 /// here and handed to the scheduler thread; nothing is dispatched on this thread.
-fn respond_schedules(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    access: Option<&ScheduleAccess>,
-    now: DateTime<Utc>,
-) -> Response {
-    let service = match access {
-        None | Some(ScheduleAccess::Disabled) => return error(503, "endpoint_unavailable"),
-        Some(ScheduleAccess::StoreUnavailable) => {
-            return error(503, "schedules_store_unavailable");
-        }
-        Some(ScheduleAccess::EditOnly(_)) if matches!(res, Resource::ScheduleRun(_)) => {
-            return error(503, "endpoint_unavailable");
-        }
-        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => service,
-    };
-    let now_ms = now.timestamp_millis();
-    match (res, head.method) {
-        (Resource::Schedules, "GET" | "HEAD") => {
-            let query = match schedules_list_query(head.query) {
-                Ok(parsed) => parsed,
-                Err(code) => return error(400, code),
-            };
-            match service.store().list_filtered(query.category) {
-                Ok(schedules) => {
-                    let with_status = |status| schedules.iter().filter(|s| s.status == status).count();
-                    let counts = json!({
-                        "total": schedules.len(),
-                        "active": with_status(ScheduleStatus::Active),
-                        "paused": with_status(ScheduleStatus::Paused),
-                        "completed": with_status(ScheduleStatus::Completed),
-                    });
-                    if query.compact {
-                        let compact: Vec<_> = schedules
-                            .iter()
-                            .map(crate::schedules::ScheduleRecord::to_compact)
-                            .collect();
-                        json_response(
-                            200,
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "compact": true,
-                                "schedules": compact,
-                                "counts": counts,
-                            }),
-                        )
-                    } else {
-                        json_response(
-                            200,
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "schedules": schedules,
-                                "counts": counts,
-                            }),
-                        )
-                    }
-                }
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        (Resource::Schedules, "POST") => {
-            let input: CreateScheduleRequest =
-                match parse_json_body_with_limit(head.body, MAX_SCHEDULE_WRITE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match service.store().create(input, now_ms) {
-                Ok(schedule) => schedule_response(201, "schedule", &schedule),
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        (Resource::Schedule(id), "PATCH") => {
-            let patch: UpdateScheduleRequest =
-                match parse_json_body_with_limit(head.body, MAX_SCHEDULE_WRITE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match service.store().update(id, patch, now_ms) {
-                Ok(schedule) => schedule_response(200, "schedule", &schedule),
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        (Resource::Schedule(id), "DELETE") => match service.store().delete(id) {
-            Ok(removed) => json_response(
-                200,
-                &json!({"schema_version": SCHEMA_VERSION, "deleted": true, "id": removed.id}),
-            ),
-            Err(err) => map_schedule_error(err),
-        },
-        (Resource::ScheduleRun(id), "POST") => {
-            if let Err(r) = require_empty_run_body(head.body) {
-                return r;
-            }
-            match service.request_run(id, now_ms) {
-                Ok(schedule) => json_response(
-                    202,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "schedule": schedule,
-                        "queued": true,
-                    }),
-                ),
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    }
-}
+#[path = "schedule_dispatch.rs"]
+pub(crate) mod schedule_dispatch;
+use schedule_dispatch::respond_schedules;
 
 fn respond_schedule_preview(head: &Head<'_>, now: DateTime<Utc>) -> Response {
     if head.method != "POST" {
@@ -4094,7 +3989,7 @@ fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<Stri
 }
 
 fn place_delegate(
-    head: &Head<'_>,
+    body: &[u8],
     svc: &SessionService,
     snap: &Snapshot<'_>,
     toggles: Option<&ToggleStore>,
@@ -4102,7 +3997,7 @@ fn place_delegate(
     balance: BalanceContext<'_>,
     now: DateTime<Utc>,
 ) -> Result<DelegatePlacement, Response> {
-    let mut input: CreateDelegateBody = parse_json_body(head.body)?;
+    let mut input: CreateDelegateBody = parse_json_body(body)?;
     let batch = crate::wake_inbox::DelegateBatch::from_fields(
         input.batch_group_id.take(),
         input.batch_size.take(),
@@ -4680,7 +4575,7 @@ fn respond_session(
             }
         }
         (Resource::Delegates, "POST") => {
-            match place_delegate(head, svc, snap, toggles, auto_policy, BalanceContext::default(), now) {
+            match place_delegate(head.body, svc, snap, toggles, auto_policy, BalanceContext::default(), now) {
                 Ok(DelegatePlacement::Local(response)) | Err(response) => response,
                 Ok(DelegatePlacement::Remote { .. }) => error(503, "balance_unavailable"),
             }
@@ -7963,7 +7858,7 @@ impl LoopbackServer {
             if res == Resource::Delegates && head.method == "POST" {
                 let response = match sessions {
                     Some(svc) => place_delegate(
-                        &head, svc, snap, self.toggles.as_ref(), self.auto_policy.as_ref(),
+                        head.body, svc, snap, self.toggles.as_ref(), self.auto_policy.as_ref(),
                         BalanceContext {
                             balancer: self.workload_balancer.as_ref(),
                             live: self.live_services.as_ref(),
@@ -10893,7 +10788,7 @@ mod tests {
                 "permission_mode": mode, "prompt": "Say hello",
             })).unwrap());
             let result = place_delegate(
-                &parse(&raw).unwrap(), &svc,
+                parse(&raw).unwrap().body, &svc,
                 &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
                     authenticated: true, balancer: Some(&balancer), live: peer.then_some(&live),
@@ -15109,6 +15004,8 @@ mod tests {
     const SCHEDULE_HOUR_MS: i64 = SCHEDULE_HOUR_SECS * 1000;
     const SCHEDULE_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
+    include!("schedule_tests.rs");
+
     fn ready_schedules() -> (ScheduleAccess, Arc<ScheduleService>) {
         let service = Arc::new(ScheduleService::new(
             ScheduleStore::in_memory(),
@@ -15209,6 +15106,7 @@ mod tests {
             first,
             json!({
                 "id": id,
+                "execution_mode": "console", "target_thread_id": "main-console",
                 "name": "Hourly sweep",
                 "prompt": "sweep the queue",
                 "cadence": {"kind": "interval", "interval_secs": SCHEDULE_HOUR_SECS},
@@ -15287,6 +15185,7 @@ mod tests {
             patched["schedule"],
             json!({
                 "id": id,
+                "execution_mode": "console", "target_thread_id": "main-console",
                 "name": "Top of the hour",
                 "prompt": "sweep again",
                 "cadence": {"kind": "cron", "expression": "0 * * * *"},
@@ -15675,8 +15574,7 @@ mod tests {
                 "GET, HEAD, POST",
             ),
             (delete_req(SCHEDULES_PATH, &hdr), "GET, HEAD, POST"),
-            (get(&item, &hdr), "PATCH, DELETE"),
-            (post(&item, &hdr, b"{}"), "PATCH, DELETE"),
+            (post(&item, &hdr, b"{}"), "GET, HEAD, PATCH, DELETE"),
             (get(&run, &hdr), "POST"),
             (delete_req(&run, &hdr), "POST"),
             (json_request("PATCH", &run, &hdr, b"{}"), "POST"),
@@ -16423,7 +16321,7 @@ mod tests {
                     prompt: "check fleet health".into(),
                     cadence: crate::schedules::ScheduleCadence::Interval { interval_secs: 3600 },
                     category: None,
-                    target_thread_id: None,
+                    execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
                     provider: None,
                     model: None,
                     reasoning_effort: None,
