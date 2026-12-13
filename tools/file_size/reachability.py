@@ -1,4 +1,5 @@
 """Transitive production closure. No code from a candidate is imported or executed."""
+from hashlib import sha256
 from posixpath import basename, dirname
 
 from . import reachability_rs as rust
@@ -46,6 +47,12 @@ class Graph:
 
     def dynamic(self, action):
         mapping = self.policy["dynamic_loads"].get(self.source)
+        # A pre-existing runtime environment is not a blanket exception for
+        # the module. Changed blobs and other dynamic operations need review.
+        if mapping is not None and "environment_sha256" in mapping:
+            digest = sha256(self.blobs[self.source]).hexdigest()
+            if action != "environment preload" or digest not in mapping["environment_sha256"]:
+                mapping = None
         require(mapping is not None, f"{self.source}: unmapped dynamic {action}")
         for target in mapping["targets"]:
             self.promote(target)
@@ -73,7 +80,7 @@ class Graph:
                 py.scan(self, name, source)
             elif name.endswith(JS + (".css", ".html")):
                 js.scan(self, name, source)
-            elif name.endswith((".sh", ".cmd", ".ps1")):
+            elif name.endswith((".sh", *shell.BATCH, ".ps1")):
                 shell.scan(self, name, source, dirname(name) or ".")
             elif name.startswith(WORKFLOWS) and name.endswith((".yml", ".yaml")):
                 shell.workflow(self, name, source)

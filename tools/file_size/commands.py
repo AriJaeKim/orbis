@@ -8,6 +8,7 @@ INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?|py|node|bash|sh|zsh|dash|pws
 VALUE_OPTIONS = {"-X", "-W", "-ExecutionPolicy", "-WindowStyle"}
 NODE_PRELOAD = {"-r", "--require", "--import", "--loader", "--experimental-loader"}
 ENV_PRELOAD = {"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "NODE_PATH", "BASH_ENV"}
+GITHUB_ENV = re.compile(r"\bGITHUB_ENV\b", re.I)
 ASSIGNMENT = re.compile(r"([a-zA-Z_]\w*)\+?=")
 POWERSHELL = {"pwsh", "powershell"}
 ENCODED = {"-e", "-encodedcommand", "-ec"}
@@ -15,8 +16,10 @@ NODE_INLINE = {"-e", "--eval", "-p", "-pe", "--print"}
 # Only switches without operands may precede -c or -m in the same word.
 PYTHON_ENTRY = re.compile(r"-[bBdEhiIOPqRsStuVvx]*[cm]")
 INLINE_FLAGS = {"-c", "-Command", "-", *NODE_INLINE, *ENCODED}
+CROSS_ENV = {"cross-env", "cross-env-shell"}
 WRAPPER_FLAGS = {
-    "cross-env": set(), "npx": set(),
+    **dict.fromkeys(CROSS_ENV, frozenset()),
+    "npx": {"--yes", "-y", "--no", "-q", "--quiet", "--no-install"},
     "time": {"-p"}, "exec": set(), "command": {"-p", "-v", "-V"}, "builtin": set(),
     "nohup": set(), "env": {"-i", "--ignore-environment"}, "sudo": {"-n"},
     "timeout": {"--foreground", "--preserve-status", "--verbose"}, "xargs": {"-0", "-r"},
@@ -52,8 +55,12 @@ def unwrap(g, args):
             continue
         if word not in WRAPPER_FLAGS:
             break
-        if word == "npx" and (index + 1 == len(args) or program_name(args[index + 1]) != "cross-env"):
-            break
+        if word == "npx":
+            executable = index + 1
+            while executable < len(args) and args[executable] in WRAPPER_FLAGS[word]:
+                executable += 1
+            if executable == len(args) or program_name(args[executable]) not in CROSS_ENV:
+                break
         index += 1
         wrapped = True
         values = WRAPPER_VALUES.get(word, ())

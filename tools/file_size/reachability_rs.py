@@ -83,33 +83,75 @@ def test_modules(blobs, roots):
     }
 
 
-ENV_CALL = re.compile(RUST_TEXT.pattern + r"|\.\s*(?P<method>envs?)\s*\(", re.S)
-ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[()]", re.S)
+ENV_CALL = re.compile(
+    RUST_TEXT.pattern + r"|(?:\.\s*(?:r#)?(?P<method>envs?)|\benv\s*::\s*(?:r#)?(?P<setter>set_var))"
+    r"\s*(?:::\s*<[^;()]*?>\s*)?\(", re.S
+)
+ENV_TOKEN = re.compile(RUST_TEXT.pattern + r"|[][(){},]", re.S)
+ENV_KEY = re.compile(r'(?:r(?P<marks>#*))?"(?P<key>[^"\\]*)"(?(marks)(?P=marks))')
+CLOSE = {"(": ")", "[": "]", "{": "}"}
 
 
-def environment_preload(chain):
-    for call in ENV_CALL.finditer(chain):
-        if not call["method"]:
+def fields(text, start):
+    """Split one delimited list, preserving nested expressions and quoted commas."""
+    stack = [CLOSE[text[start]]]
+    items = []
+    begin = start + 1
+    for match in ENV_TOKEN.finditer(text, begin):
+        token = match[0]
+        if token in CLOSE:
+            stack.append(CLOSE[token])
+        elif token == stack[-1]:
+            stack.pop()
+            if not stack:
+                if last := text[begin:match.start()].strip():
+                    items.append(last)
+                return items, match.end()
+        elif token == "," and len(stack) == 1:
+            items.append(text[begin:match.start()].strip())
+            begin = match.end()
+    return None, None
+
+
+def literal_list(expr, opening):
+    if expr.startswith(opening):
+        items, end = fields(expr, 0)
+        if end == len(expr):
+            return items
+    return None
+
+
+def safe_key(expr):
+    literal = ENV_KEY.fullmatch(expr)
+    return literal and literal["key"].upper() not in ENV_PRELOAD
+
+
+def environment_preload(text):
+    # Scan receivers independently of construction: helpers also take &mut Command.
+    for call in ENV_CALL.finditer(text):
+        if not (call["method"] or call["setter"]):
             continue
-        # env takes one key, while envs can contain several nested key/value pairs.
-        depth = 1
-        for token in ENV_TOKEN.finditer(chain, call.end()):
-            if token[0] == "(":
-                depth += 1
-            elif token[0] == ")":
-                depth -= 1
-                if not depth:
-                    break
-            elif literal := re.fullmatch(r'(?:r#*)?"(\w+)"#*', token[0]):
-                before = chain[call.end():token.start()].rstrip()
-                key = not before if call["method"] == "env" else not before.endswith(",")
-                if key and literal[1].upper() in ENV_PRELOAD:
-                    return True
+        args, _ = fields(text, call.end() - 1)
+        if not args:
+            return True
+        if call["method"] != "envs":
+            if not safe_key(args[0]):
+                return True
+            continue
+        pairs = literal_list(args[0], "[")
+        if pairs is None or len(args) != 1:
+            return True
+        for pair in pairs:
+            entries = literal_list(pair, "(")
+            if not entries or len(entries) != 2 or not safe_key(entries[0]):
+                return True
     return False
 
 
 def scan(g, name, source):
     text = clean(source)
+    if environment_preload(text):
+        g.dynamic("environment preload")
     folder = dirname(name)
     for test, candidates in modules(name, text, g.roots):
         if not test:
@@ -139,8 +181,6 @@ def scan(g, name, source):
             variable = assignment[1]
             following = text[match.end():].split("\n}", 1)[0]
             chain += "".join(re.findall(rf"\b{variable}\s*(\.[^;]+);", following))
-        if environment_preload(chain):
-            g.dynamic("environment preload")
         args = [literal_arg(program)]
         cwd = folder or "."
         for action, value in re.findall(r"\.(arg|args|current_dir)\s*\(([^)]*)\)", chain):

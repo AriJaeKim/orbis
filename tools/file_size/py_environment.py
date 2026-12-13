@@ -2,17 +2,66 @@
 import ast
 from collections import defaultdict
 
-from .commands import ENV_PRELOAD
-from .py_scope import FUNCTIONS, SCOPES, parameters
+from .commands import ENV_PRELOAD, GITHUB_ENV
+from .py_scope import FUNCTIONS, PROCESS, SCOPES, parameters
 
 ENVIRON = {"os.environ", "os.environb", "posix.environ", "nt.environ"}
 PUTENV = {"os.putenv", "posix.putenv", "nt.putenv"}
 MERGE = {"update", "__ior__"}
 MUTATORS = MERGE | {"setdefault", "__setitem__"}
+READS = {"get", "copy", "items", "keys", "values"}
 
 
-def check_environment(g, tree, owners, calls, resolve, value):
+def literal_keys(generator):
+    return (isinstance(generator.target, ast.Name)
+            and isinstance(generator.iter, (ast.List, ast.Tuple, ast.Set))
+            and all(isinstance(item, ast.Constant) and isinstance(item.value, (str, bytes))
+                    for item in generator.iter.elts))
+
+
+def known_use(node, parents, pending, value, shadowed):
+    """Allow only consumers whose effects on the inherited mapping we understand."""
+    parent = parents.get(node)
+    if isinstance(parent, ast.AugAssign) and parent.target is node:
+        return isinstance(parent.op, ast.BitOr)
+    if not isinstance(node.ctx, ast.Load):
+        return False
+    if isinstance(parent, ast.Attribute):
+        call = parents[parent]
+        if not isinstance(call, ast.Call) or call.func is not parent:
+            return False
+        # __ior__ returns the original mapping, unlike update().
+        if parent.attr == "__ior__" and not isinstance(parents[call], ast.Expr):
+            return False
+        return parent.attr in READS | MUTATORS
+    if isinstance(parent, ast.Subscript) and parent.value is node:
+        if isinstance(parent.ctx, ast.Store):
+            return True  # checked by follow()
+        if isinstance(parent.ctx, ast.Load):
+            key = parent.slice
+            if isinstance(key, ast.Constant):
+                return isinstance(key.value, (str, bytes))
+            comp = parents[parent]
+            if isinstance(key, ast.Name) and isinstance(comp, ast.DictComp) and len(comp.generators) == 1:
+                generator = comp.generators[0]
+                return literal_keys(generator) and generator.target.id == key.id
+            return isinstance(value(key), str)
+    if isinstance(parent, ast.Compare) and parent.comparators[-1] is node:
+        return isinstance(parent.ops[-1], (ast.In, ast.NotIn))
+    if isinstance(parent, ast.Dict) and any(k is None and v is node for k, v in zip(parent.keys, parent.values)):
+        pending.append(parent)
+        return True
+    if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "dict":
+        if "dict" not in shadowed and parent.args == [node]:
+            pending.append(parent)
+            return True
+    return False
+
+
+def check_environment(g, tree, owners, calls, resolve, value, shadowed):
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     pending = []
+    escapes = []
     writes = defaultdict(list)
     aliases = defaultdict(set)
     definitions = defaultdict(list)
@@ -62,6 +111,10 @@ def check_environment(g, tree, owners, calls, resolve, value):
 
     functions = defaultdict(list)
     for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            key = node.value if isinstance(node.value, str) else node.value.decode("ascii", "replace")
+            if GITHUB_ENV.fullmatch(key):
+                g.dynamic("GITHUB_ENV write")
         if isinstance(node, SCOPES):
             locals_by_scope[node].update(parameters(node))
         elif isinstance(node, ast.Global):
@@ -74,6 +127,9 @@ def check_environment(g, tree, owners, calls, resolve, value):
             returns[owners.get(node)].append(node.value)
 
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Name, ast.Attribute)) and ENVIRON.intersection(resolve(node)):
+            if not known_use(node, parents, pending, value, shadowed):
+                g.dynamic("environment preload")
         if isinstance(node, FUNCTIONS):
             functions[node.name].append(node)
             args = node.args
@@ -109,6 +165,16 @@ def check_environment(g, tree, owners, calls, resolve, value):
         func = call.func
         if isinstance(func, ast.Attribute) and func.attr in MUTATORS and reference(func.value):
             writes[slot(func.value)].append(call)
+        # A local function with named parameters is followed below. Unknown
+        # callees and unpacked arguments can retain or mutate a child mapping.
+        local = isinstance(func, ast.Name) and func.id in functions
+        if not local:
+            escapes.extend(call.args)
+        else:
+            escapes.extend(arg for arg in call.args if isinstance(arg, ast.Starred))
+        for kw in call.keywords:
+            if kw.arg is None or not (local or kw.arg == "env" and targets <= PROCESS):
+                escapes.append(kw.value)
         if isinstance(func, ast.Name):
             for definition in functions.get(func.id, ()):
                 params = [a.arg for a in (*definition.args.posonlyargs, *definition.args.args)]
@@ -158,8 +224,7 @@ def check_environment(g, tree, owners, calls, resolve, value):
         elif isinstance(expr, ast.DictComp):
             generator = expr.generators[0]
             if (len(expr.generators) == 1 and isinstance(expr.key, ast.Name)
-                    and isinstance(generator.target, ast.Name) and expr.key.id == generator.target.id
-                    and isinstance(generator.iter, (ast.List, ast.Tuple, ast.Set))):
+                    and literal_keys(generator) and expr.key.id == generator.target.id):
                 for item in generator.iter.elts:
                     check_expr(item)
             else:
@@ -180,3 +245,21 @@ def check_environment(g, tree, owners, calls, resolve, value):
                 pending.extend(returns[definition])
         elif not (isinstance(expr, ast.Constant) and expr.value is None):
             g.dynamic("environment preload")
+
+    # Only reject escapes of mappings that actually reach a child, including
+    # aliases carried in a container supplied later through **kwargs.
+    inspected = set()
+    while escapes:
+        expr = escapes.pop()
+        if expr in inspected:
+            continue
+        inspected.add(expr)
+        if isinstance(expr, ast.Name):
+            key = slot(expr)
+            if key is not None and key in seen:
+                g.dynamic("environment preload")
+            escapes.extend(definitions.get(key, ()))
+        elif isinstance(expr, ast.Dict):
+            escapes.extend(expr.values)
+        elif isinstance(expr, (ast.List, ast.Tuple, ast.Set, ast.Starred, ast.IfExp, ast.BoolOp)):
+            escapes.extend(ast.iter_child_nodes(expr))

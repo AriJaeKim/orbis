@@ -506,7 +506,7 @@ class Web(unittest.TestCase):
         prefix = 'require("child_process").spawnSync("cargo", [], '
         graph({"app.js": prefix + '{env:{...process.env, MODE:flag}})'})
         for fields in ("execArgv: [], env: {...process.env}", "env: {...process.env, NODE_OPTIONS: flag}"):
-            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "dynamic child_process"):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "environment preload"):
                 graph({"app.js": prefix + "{" + fields + "})"})
 
     def test_node_spawn_wrapper_vector(self):

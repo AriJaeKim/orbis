@@ -252,7 +252,7 @@ def scan(g, name, source, cwd="."):
             return bind(env.copy(), owner, call)
         return bind({"__file__": name}, before=call)
 
-    check_environment(g, tree, owners, calls, resolve, lambda node: value(node, local_scope(node)))
+    check_environment(g, tree, owners, calls, resolve, lambda node: value(node, local_scope(node)), shadowed)
 
     for call in calls:
         for target in resolve(call.func):

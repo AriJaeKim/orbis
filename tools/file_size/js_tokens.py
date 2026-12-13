@@ -4,12 +4,12 @@ import re
 from .constants import require
 
 TOKEN = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[\w$]+|\.\.\.|\+\+|--|[^\s]""",
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[\w$]+|\.\.\.|\+\+|--|!==?|[^\s]""",
     re.S,
 )
 REGEX = re.compile(r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+/[a-z]*")
 REGEX_AFTER = set("([{=,:;!?&|+-*%^~<>") | {
-    "return", "throw", "case", "yield", "typeof", "void", "else", "do", "await", "delete", "in", "default",
+    "!=", "!==", "return", "throw", "case", "yield", "typeof", "void", "else", "do", "await", "delete", "in", "default",
 }
 BLOCK_AFTER = {";", "else", "do", "try", "finally", "catch"}
 CONDITIONS = {"if", "while", "for", "with", "catch", "switch"}
@@ -173,3 +173,48 @@ def properties(items, *, explicit=False):
         key = literal(field[:1]) or field[0]
         out[key] = field[2:] if field[1:2] == [":"] else field
     return out
+
+
+def grouping(ts, start):
+    if not start or ts[start-1] != "(":
+        return False
+    if start == 1:
+        return True
+    previous = ts[start-2]
+    identifier = previous.replace("$", "_").isidentifier()
+    return previous not in {")", "]"} and (not identifier or previous in {"return", "await", "void"})
+
+
+def declarations(ts):
+    """Yield binding positions, ignoring commas nested inside initializers."""
+    declaring = [False]
+    for i, word in enumerate(ts):
+        if word in PAIRS:
+            declaring.append(False)
+        elif word in PAIRS.values() and len(declaring) > 1:
+            declaring.pop()
+        elif word == ";":
+            declaring[-1] = False
+        elif word in {"const", "let", "var"}:
+            declaring[-1] = True
+            yield i
+        elif word == "import" or (word == "," and declaring[-1]):
+            yield i
+
+
+def initializer_end(ts, end):
+    if end == len(ts) or ts[end] in {";", ","}:
+        return True
+    # A newline before a continuation such as +, . or [ does not end the RHS.
+    following = ts[end]
+    return (isinstance(following, (LineStart, FunctionDeclaration))
+            and following.replace("$", "_").isidentifier()
+            and following not in {"in", "instanceof", "as", "satisfies"})
+
+
+def assignment_at(ts, end):
+    if ts[end:end+2] in (["<", "="], [">", "="]):
+        return False
+    while end < len(ts) and ts[end] in "+-*/%&|^<>?":
+        end += 1
+    return ts[end:end+1] == ["="] and ts[end+1:end+2] != ["="]

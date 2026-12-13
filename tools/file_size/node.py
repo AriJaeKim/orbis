@@ -3,23 +3,17 @@ from posixpath import dirname
 
 from .commands import ENV_PRELOAD, NODE_PRELOAD, WRAPPER_FLAGS, command, node_preload, program_name
 from .globs import path
-from .js_tokens import FunctionDeclaration, LineStart, PAIRS, collection, group, literal, properties
+from .js_env import inherited_environment
+from .js_tokens import (
+    FunctionDeclaration, PAIRS, assignment_at, collection, declarations, group, grouping,
+    initializer_end, literal, properties,
+)
 
 METHODS = {"spawn", "spawnSync", "execFile", "execFileSync", "fork", "exec", "execSync"}
 
 CHILD_PROCESS = {"child_process", "node:child_process"}
 EXEC_PATH = ["process", ".", "execPath"]
 SHELL_METHODS = {"spawn", "spawnSync", "execFile", "execFileSync"}
-
-
-def grouping(ts, start):
-    if not start or ts[start-1] != "(":
-        return False
-    if start == 1:
-        return True
-    previous = ts[start-2]
-    identifier = previous.replace("$", "_").isidentifier()
-    return previous not in {")", "]"} and (not identifier or previous in {"return", "await", "void"})
 
 
 def call_start(ts, start, end):
@@ -30,41 +24,6 @@ def call_start(ts, start, end):
     if ts[end+1:end+2] == ["("]:
         return end + 1
     return None
-
-
-def declarations(ts):
-    """Yield binding positions, ignoring commas nested inside initializers."""
-    declaring = [False]
-    for i, word in enumerate(ts):
-        if word in PAIRS:
-            declaring.append(False)
-        elif word in PAIRS.values() and len(declaring) > 1:
-            declaring.pop()
-        elif word == ";":
-            declaring[-1] = False
-        elif word in {"const", "let", "var"}:
-            declaring[-1] = True
-            yield i
-        elif word == "import" or (word == "," and declaring[-1]):
-            yield i
-
-
-def initializer_end(ts, end):
-    if end == len(ts) or ts[end] in {";", ","}:
-        return True
-    # A newline before a continuation such as +, . or [ does not end the RHS.
-    following = ts[end]
-    return (isinstance(following, (LineStart, FunctionDeclaration))
-            and following.replace("$", "_").isidentifier()
-            and following not in {"in", "instanceof", "as", "satisfies"})
-
-
-def assignment_at(ts, end):
-    if ts[end:end+2] in (["<", "="], [">", "="]):
-        return False
-    while end < len(ts) and ts[end] in "+-*/%&|^<>?":
-        end += 1
-    return ts[end:end+1] == ["="] and ts[end+1:end+2] != ["="]
 
 
 def writes(ts):
@@ -252,93 +211,6 @@ def process_options(g, name, opts, cwd, *, inherits_env, fork):
         else:
             index += 1
     return []
-
-
-ENV_MUTATORS = {("Object", "assign"), ("Object", "defineProperty"), ("Reflect", "set")}
-
-
-def environment_end(ts, start, aliases):
-    """Return the first token after an environment reference."""
-    if start >= len(ts) or (start and ts[start-1] == "."):
-        return None
-    if ts[start] in aliases:
-        return start + 1
-    if ts[start] == "process":
-        if ts[start+1:start+3] == [".", "env"]:
-            return start + 3
-        if (ts[start+1:start+2] == ["["] and literal(ts[start+2:start+3]) == "env"
-                and ts[start+3:start+4] == ["]"]):
-            return start + 4
-    return None
-
-
-def environment_bindings(ts):
-    """Follow aliases across declarations and collect destructuring write positions."""
-    aliases, targets = set(), set()
-    links = {}
-    stack = []
-    for i, word in enumerate(ts):
-        if word in PAIRS:
-            stack.append(i)
-        elif stack and word in PAIRS.values():
-            start = stack.pop()
-            pattern = not start or ts[start-1] in {";", "(", "{", "}", "=", ",", "let", "const", "var"}
-            if pattern and word in {"}", "]"} and assignment_at(ts, i + 1):
-                targets.update(pos for pos in range(start + 1, i) if ts[pos-1] in {"[", ",", ":", "..."})
-            if word == "}" and ts[i+1:i+3] == ["=", "process"] and ts[i+3:i+4] not in (["."], ["["]):
-                for field in group(ts, start)[0]:
-                    if field and (literal(field[:1]) or field[0]) == "env":
-                        aliases.add(field[2] if len(field) > 2 and field[1] == ":" else field[0])
-        elif (word.replace("$", "_").isidentifier() and ts[i+1:i+2] == ["="]
-              and i + 2 < len(ts) and (not i or ts[i-1] != ".")):
-            end = environment_end(ts, i + 2, ())
-            if end and ts[end:end+1] not in (["."], ["["]):
-                aliases.add(word)
-            elif initializer_end(ts, i + 3):
-                links.setdefault(ts[i+2], set()).add(word)
-    pending = list(aliases)
-    while pending:
-        new = links.get(pending.pop(), set()) - aliases
-        aliases.update(new)
-        pending.extend(new)
-    return aliases, targets
-
-
-def inherited_environment(g, ts):
-    # A module may change the environment inherited by a different module's child.
-    if "process" not in ts:
-        return
-    aliases, targets = environment_bindings(ts)
-    for i, word in enumerate(ts):
-        if (i + 3 < len(ts) and ts[i+1] == "." and ts[i+3] == "("
-                and (word, ts[i+2]) in ENV_MUTATORS):
-            args, _ = group(ts, i + 3)
-            if not args or environment_end(args[0], 0, aliases) != len(args[0]):
-                continue
-            if ts[i+2] != "assign":
-                key = literal(args[1]) if len(args) > 1 else None
-                if key is None or key.upper() in ENV_PRELOAD:
-                    g.dynamic("environment preload")
-                continue
-            for source in args[1:]:
-                if source[:1] != ["{"] or group(source, 0)[1] != len(source) - 1:
-                    g.dynamic("environment preload")
-                    continue
-                for field in collection(source):
-                    key = literal(field[:1]) or field[0]
-                    if key.upper() in ENV_PRELOAD or (len(field) > 1 and field[1] != ":"):
-                        g.dynamic("environment preload")
-        elif access := environment_end(ts, i, aliases):
-            if ts[access:access+1] == ["."] and access + 1 < len(ts):
-                key, end = ts[access+1], access + 1
-            elif ts[access:access+1] == ["["]:
-                _, end = group(ts, access)
-                key = literal(ts[access+1:end])
-            else:
-                continue
-            update = (i and ts[i-1] in {"++", "--"}) or ts[end+1:end+2] in (["++"], ["--"])
-            if (key is None or key.upper() in ENV_PRELOAD) and (update or i in targets or assignment_at(ts, end + 1)):
-                g.dynamic("environment preload")
 
 
 def processes(g, name, ts):

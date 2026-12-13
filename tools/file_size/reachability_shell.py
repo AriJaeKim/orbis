@@ -4,7 +4,7 @@ import re
 import shlex
 from posixpath import dirname
 
-from .commands import ASSIGNMENT, COMMAND_PREFIXES, ENV_PRELOAD, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
+from .commands import ASSIGNMENT, COMMAND_PREFIXES, ENV_PRELOAD, GITHUB_ENV, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
 from .constants import require
 from .globs import path
 from .yaml_subset import loads
@@ -25,18 +25,22 @@ INLINE = re.compile(
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
 DECLARATIONS = {"export", "declare", "typeset", "readonly", "local"}
 PS_SET = re.compile(r"(?i)\[(?:System\.)?Environment\]::SetEnvironmentVariable\s*\(\s*([^,]*)")
+BATCH = (".cmd", ".bat")
+BATCH_SET = re.compile(r'(?i)\bset\s+"?(\w+)=([^"]*)"?$')
+BATCH_KEY = re.compile(r'(?i)\bset\s+"?([^"=]+)=')
 WINDOWS_ENV = re.compile(
-    r"""(?:\bset\s+"?(\w+)\s*=|\bsetx\s+(?:/m\s+)?"?(\w+)"?\s+|\$\{?env:(\w+)\}?\s*\+?="""
-    r"""|\b(?:Set-Item|New-Item|Set-Content)\s+.*?(?<![\w${])env:[\\/]*(?:["']?\s+-Name\s+["']?)?(\w+))""",
-    re.I,
+    r"""(?:\bsetx\s+(?:/m\s+)?"?(\w+)"?\s+|\$\{?env:(\w+)\}?\s*\+?="""
+    r"""|\b(?:Set-Item|New-Item|Set-Content)\s+.*?(?<![\w${])env:[\\/]*(?:["']?\s+-Name\s+["']?)?"""
+    r"""([^\s"']*))""", re.I,
 )
 PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
-ENV_REFERENCE = re.compile(r"\$\{?(?:env:)?(\w+)\b\}?|%(\w+)%", re.I)
-ENV_ALIAS = re.compile(r"""(?:^|[\s;"{])\$?(\w+)\s*=\s*["']?$""")
-ENV_OUTPUT = re.compile(
-    r"""(?:>>?\s*["']?|\b(?:tee|Out-File|Add-Content|Set-Content)\b.*?)$""", re.I
+ENV_TARGET = r'(?:\$(?:env:)?GITHUB_ENV|\$\{(?:env:)?GITHUB_ENV\}|%GITHUB_ENV%)'
+ENV_WRITE = re.compile(
+    r"""(?:(?:echo|Write-Output)\s+)?(?P<quote>["']?)(?P<key>[a-z_]\w*)="""
+    r"""(?:[\w./:+-]|\$\w+|\$\{\w+\})*(?P=quote)\s*"""
+    r"""(?:>>?|\|\s*(?:tee(?:\s+-a)?|Out-File(?:\s+-Append)?|Add-Content|Set-Content)\s+)\s*"""
+    rf"""(?P<target>["']?){ENV_TARGET}(?P=target)""", re.I,
 )
-ENV_LINE = re.compile(r"""(?:(?:echo|Write-Output)\s+)?(["']?)(\w+)=[^"';&|`]*\1""", re.I)
 
 
 def npm(g, cwd, script, required=True):
@@ -102,24 +106,12 @@ def workflow_env(g, obj):
 
 def persistent_environment(g, text):
     # Only a single known output key is safe. The value may vary (RELEASE_TAG=$TAG).
-    aliases = {"github_env"}
     for line in re.sub(r"[\\`^]\n", "", text).splitlines():
-        if line.lstrip().startswith("#"):
+        if not GITHUB_ENV.search(line):
             continue
-        for ref in ENV_REFERENCE.finditer(line):
-            target = (ref[1] or ref[2]).lower()
-            if target not in aliases:
-                continue
-            prefix = line[:ref.start()]
-            if alias := ENV_ALIAS.search(prefix):
-                aliases.add(alias[1].lower())
-            output = ENV_OUTPUT.search(prefix)
-            if not output:
-                continue
-            producer = line[:output.start()].strip().removesuffix("|").strip()
-            key = ENV_LINE.fullmatch(producer)
-            if not key or key[2].upper() in ENV_PRELOAD or target != "github_env" or "`" in line:
-                g.dynamic("environment preload")
+        write = ENV_WRITE.fullmatch(line.strip())
+        if not write or write["key"].upper() in ENV_PRELOAD or len(GITHUB_ENV.findall(line)) != 1:
+            g.dynamic("GITHUB_ENV write")
 
 
 def workflow(g, name, text):
@@ -278,7 +270,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if body is None:
             # Leave substitutions visible to pieces(), even for flags such
             # as echo -e that do not introduce interpreter code.
-            if expands(m[3]) or (name.endswith(".cmd") and "%" in m[3]):
+            if expands(m[3]) or (name.endswith(BATCH) and "%" in m[3]):
                 if "$(" in m[3] or "`" in m[3]:
                     return m[1] + ' "' + m[3] + '"'
                 return m[1] + " $dynamic"
@@ -293,24 +285,28 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not key.isidentifier() or key.upper() in ENV_PRELOAD:
             g.dynamic("environment preload")
     text = WORKSPACE.sub("__ROOT__", text).replace("%~dp0", "__CALLER__/")
-    if name.endswith(".cmd"):
+    if name.endswith(BATCH):
         text = text.replace("^\n", " ")
-    if name.endswith((".cmd", ".ps1")):
+    if name.endswith((*BATCH, ".ps1")):
         text = text.replace("\\", "/")
-    for piece in pieces(text, name.endswith(".ps1"), batch=name.endswith(".cmd")):
+    for piece in pieces(text, name.endswith(".ps1"), batch=name.endswith(BATCH)):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
         expanded = re.sub(r"%(\w+)%", lambda m: variables.get(m[1].lower(), m[0]), piece)
-        if any(key and key.upper() in ENV_PRELOAD for source in {piece, expanded}
+        if any(key is not None and (not key.isidentifier() or key.upper() in ENV_PRELOAD)
+               for source in {piece, expanded}
                for match in WINDOWS_ENV.finditer(source) for key in match.groups()):
             g.dynamic("environment preload")
             continue
         piece = expanded
-        assignment = re.fullmatch(r'(?i:set)\s+"?(\w+)=([^"]*)"?', piece)
-        if assignment:
-            variables[assignment[1].lower()] = assignment[2]
-            continue
+        if name.endswith(BATCH):
+            for key in BATCH_KEY.findall(piece):
+                if not key.strip().isidentifier() or key.strip().upper() in ENV_PRELOAD:
+                    g.dynamic("environment preload")
+            if assignment := BATCH_SET.search(piece):
+                variables[assignment[1].lower()] = assignment[2]
+                continue
         if piece == "(":
             stack.append((cwd, directories.copy()))
             continue

@@ -60,7 +60,8 @@ class InterpreterCommands(unittest.TestCase):
 class EnvironmentPreloads(unittest.TestCase):
     def reject(self, name, *sources):
         for source in sources:
-            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "environment preload"):
+            reason = "GITHUB_ENV write" if "GITHUB_ENV" in source else "environment preload"
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, reason):
                 graph({name: source})
 
     def test_python_inherited_environment(self):
@@ -151,9 +152,9 @@ subprocess.run(["echo"], env={k: os.environ[k] for k in ("PATH", "TEMP")})
                         f'Object.assign(process.env, {{MODE:x}}, {{"{key}": value}})')
         self.reject("app.js", 'Object.assign(process.env, options)', 'process.env[key] = x',
                     'Object.assign(process.env, {...options})', 'Object.assign(process.env, {[key]: value})')
-        graph({"app.js": """process.env.MODE = process.env.NODE_OPTIONS
-if (process.env["PYTHONPATH"] === x) Object.assign(process.env, {PATH: path})
-Object.assign({}, process.env, {BASH_ENV: x})
+        graph({"app.js": """const mode = process.env.NODE_OPTIONS
+if (process.env["PYTHONPATH"] === x) log(mode)
+const copy = {...process.env, PATH: path}
 """})
 
     def test_node_alias_writes_and_mutators(self):
@@ -172,9 +173,7 @@ Object.assign({}, process.env, {BASH_ENV: x})
         graph({"app.js": """const {env} = process;
 const flags = [env.NODE_OPTIONS];
 table[env.NODE_PATH] = flags;
-Reflect.set(env, "MODE", env.NODE_PATH);
-Object.assign(env, {TAG: flags});
-Object.defineProperty(env, "HOME", desc);
+const { HOME } = env;
 const copy = {...env}; copy.NODE_PATH = path;
 """})
 
@@ -568,7 +567,7 @@ subprocess.run(["python", script])
             for use in (f'load = {ref}; load("subprocess")', f"run({ref})"):
                 with self.subTest(use=use), self.assertRaisesRegex(ValueError, "reference"):
                     graph({"app.py": "from importlib import import_module as loader\n" + use})
-        graph({"app.py": "import os, asyncio, pty\nprint(os.path.join(os.getcwd(), os.sep), os.environ)\n"
+        graph({"app.py": "import os, asyncio, pty\nprint(os.path.join(os.getcwd(), os.sep), os.environ.get('MODE'))\n"
                           "asyncio.run(main()); pty.openpty(); getattr(os, 'O_BINARY', 0)"})
         for code in ('getattr(os, "system")', 'def getattr(mod, key): pass\ngetattr(os, "O_BINARY")'):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, "os reference"):
