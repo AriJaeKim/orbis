@@ -4,8 +4,9 @@ import shlex
 from collections import defaultdict
 from posixpath import dirname
 
-from .commands import ENV_PRELOAD, INTERPRETER, command, program_name
+from .commands import INTERPRETER, command, program_name
 from .globs import path
+from .py_environment import check_environment
 from .py_scope import FUNCTIONS, PROCESS, SCOPES, body_of, mutations, parameters, rebindings, stored_names
 
 OS_MODULES = {"os", "posix", "nt"}
@@ -251,9 +252,7 @@ def scan(g, name, source, cwd="."):
             return bind(env.copy(), owner, call)
         return bind({"__file__": name}, before=call)
 
-    def preload(key, scope):
-        key = value(key, scope)
-        return isinstance(key, str) and key.upper() in ENV_PRELOAD
+    check_environment(g, tree, owners, calls, resolve, lambda node: value(node, local_scope(node)))
 
     for call in calls:
         for target in resolve(call.func):
@@ -266,9 +265,6 @@ def scan(g, name, source, cwd="."):
                 g.dynamic("sys.path")
     roots = {".", dirname(name), cwd or "."} | inherited
     for node in ast.walk(tree):
-        if (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
-                and "os.environ" in resolve(node.value) and preload(node.slice, local_scope(node))):
-            g.dynamic("environment preload")
         if isinstance(node, ast.Import):
             for item in node.names:
                 module(g, item.name, roots, inherited=inherited)
@@ -303,13 +299,8 @@ def scan(g, name, source, cwd="."):
             return
         args = [value(a, scope) for a in call.args]
         kwargs = {kw.arg: value(kw.value, scope) for kw in call.keywords}
-        if target.startswith("subprocess."):
-            if None in kwargs:
-                g.dynamic("subprocess keywords")
-            for kw in call.keywords:
-                if (kw.arg == "env" and isinstance(kw.value, ast.Dict)
-                        and any(preload(key, scope) for key in kw.value.keys)):
-                    g.dynamic("environment preload")
+        if target.startswith("subprocess.") and None in kwargs:
+            g.dynamic("subprocess keywords")
         if target in SHELL:
             shell_command(args[0] if args else kwargs.get("cmd"), cwd)
         elif target in PROCESS:

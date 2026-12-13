@@ -4,7 +4,7 @@ import re
 import shlex
 from posixpath import dirname
 
-from .commands import COMMAND_PREFIXES, ENV_PRELOAD, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
+from .commands import ASSIGNMENT, COMMAND_PREFIXES, ENV_PRELOAD, INLINE_FLAGS, PYTHON_ENTRY, command, unwrap
 from .constants import require
 from .globs import path
 from .yaml_subset import loads
@@ -23,6 +23,14 @@ INLINE = re.compile(
     r"""(?:=|\s*)(?:'([^']*)'|"((?:\\.|[^"\\])*)")""", re.S
 )
 WORKSPACE = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?", re.I)
+DECLARATIONS = {"export", "declare", "typeset", "readonly", "local", "cross-env"}
+PS_SET = re.compile(r"(?im)(?:^|[;{(=])\s*\[(?:System\.)?Environment\]::SetEnvironmentVariable\s*\(\s*([^,]*)")
+PS_COMPARISON = re.compile(r"-(?:i|c)?(?:eq|ne|gt|ge|lt|le|(?:not)?(?:match|like|contains|in)|replace|split)", re.I)
+GITHUB_ENV = r"""\$(?:\{GITHUB_ENV\}|(?:env:)?GITHUB_ENV\b)"""
+ENV_OUTPUT = re.compile(
+    rf"""(?:>>?\s*["']?|(?:\b(?:tee|Out-File|Add-Content|Set-Content)\b).*?){GITHUB_ENV}""", re.I
+)
+ENV_LINE = re.compile(r"""(?:(?:echo|Write-Output)\s+)?["']?(\w+)=[^"';&|]*["']?""", re.I)
 
 
 def npm(g, cwd, script, required=True):
@@ -80,16 +88,36 @@ def package_command(g, prog, args, cwd):
         g.dynamic("npm command")
 
 
+def workflow_env(g, obj):
+    env = obj.get("env", {})
+    if not isinstance(env, dict) or any(key.upper() in ENV_PRELOAD for key in env):
+        g.dynamic("environment preload")
+    # Only a known output key is safe. Values such as RELEASE_TAG=$TAG
+    # may vary, but a computed key or an opaque producer can set any key.
+    for line in obj.get("run", "").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for output in ENV_OUTPUT.finditer(line):
+            producer = line[:output.start()].strip().removesuffix("|").strip()
+            key = ENV_LINE.fullmatch(producer)
+            if not key or key[1].upper() in ENV_PRELOAD:
+                g.dynamic("environment preload")
+
+
 def workflow(g, name, text):
     document = loads(text)
 
     def directory(obj, fallback):
         return obj.get("defaults", {}).get("run", {}).get("working-directory", fallback)
 
+    workflow_env(g, document)
     for job in document["jobs"].values():
+        workflow_env(g, job)
         default = directory(job, directory(document, "."))
         for step in job.get("steps", []):
-            if "run" in step:
+            workflow_env(g, step)
+            # Only shipping workflows contribute production script roots.
+            if "run" in step and name in {".github/workflows/release.yml", ".github/workflows/preview-builds.yml"}:
                 cwd = step.get("working-directory", default)
                 scan(g, name, step["run"], WORKSPACE.sub(".", cwd))
 
@@ -239,6 +267,10 @@ def scan(g, name, text, cwd, *, inline_command=False):
 
     text = HEREDOC.sub(heredoc, text)
     text = INLINE.sub(inline, text)
+    for match in PS_SET.finditer(text):
+        key = match[1].strip().strip("'\"")
+        if not key.isidentifier() or key.upper() in ENV_PRELOAD:
+            g.dynamic("environment preload")
     text = WORKSPACE.sub("__ROOT__", text).replace("%~dp0", "__CALLER__/")
     if name.endswith(".cmd"):
         text = text.replace("^\n", " ")
@@ -248,7 +280,7 @@ def scan(g, name, text, cwd, *, inline_command=False):
         piece = piece.strip().lstrip("@")
         if not piece or piece.startswith(("#", "rem ", "::")):
             continue
-        windows_env = re.match(r'(?i)(?:set\s+"?|\$env:)(\w+)\s*=', piece)
+        windows_env = re.match(r'(?i)(?:set\s+"?|\$env:)(\w+)\s*\+?=', piece)
         if windows_env and windows_env[1].upper() in ENV_PRELOAD:
             g.dynamic("environment preload")
             continue
@@ -273,8 +305,17 @@ def scan(g, name, text, cwd, *, inline_command=False):
         if not args:
             continue
         prog = args[0].lower()
-        if prog == "export" and any(arg.partition("=")[0] in ENV_PRELOAD for arg in args[1:] if "=" in arg):
-            g.dynamic("environment preload")
+        if prog in DECLARATIONS:
+            for arg in args[1:]:
+                assignment = ASSIGNMENT.match(arg)
+                if prog == "cross-env" and not assignment:
+                    break
+                if (assignment[1] if assignment else arg) in ENV_PRELOAD:
+                    g.dynamic("environment preload")
+        if prog == "set-item":
+            for arg in args[1:]:
+                if arg.lower().startswith("env:") and arg.split(":", 1)[1].lstrip("/").upper() in ENV_PRELOAD:
+                    g.dynamic("environment preload")
         if inline_command and ("$" in prog or "%" in prog):
             g.dynamic("shell inline code")
         if prog == "echo":
@@ -309,5 +350,8 @@ def scan(g, name, text, cwd, *, inline_command=False):
                 argv.append(bodies.get(arg, arg))
         # Shell pieces also include variable expressions and PowerShell comparisons.
         # Require a known program for wrappers and inline code even in those contexts.
-        strict = argv[0] is not None or wrapped or inline_command or any(a in INLINE_FLAGS for a in args)
+        comparison = name.endswith(".ps1") and len(args) > 1 and PS_COMPARISON.fullmatch(args[1])
+        strict = argv[0] is not None or wrapped or inline_command or any(
+            a in INLINE_FLAGS or (not comparison and PYTHON_ENTRY.match(a)) for a in args[1:]
+        )
         command(g, name, argv, cwd, stdin=stdin, strict=strict)

@@ -59,6 +59,14 @@ def initializer_end(ts, end):
             and following not in {"in", "instanceof", "as", "satisfies"})
 
 
+def assignment_at(ts, end):
+    if ts[end:end+2] in (["<", "="], [">", "="]):
+        return False
+    while end < len(ts) and ts[end] in "+-*/%&|^<>?":
+        end += 1
+    return ts[end:end+1] == ["="] and ts[end+1:end+2] != ["="]
+
+
 def writes(ts):
     """Collect possible binding sites, including updates and destructuring."""
     sites = {}
@@ -68,10 +76,7 @@ def writes(ts):
             stack.append(i)
         start = stack.pop() if stack and word in PAIRS.values() else i
         previous = ts[start-1] if start else None
-        end = i + 1
-        while end < len(ts) and ts[end] in "+-*/%&|^<>?":
-            end += 1
-        assignment = ts[end:end+1] == ["="] and ts[end+1:end+2] != ["="]
+        assignment = assignment_at(ts, i + 1)
         binding = previous in {"++", "--", "let", "const", "var", "function", "class", "catch"}
         parameters = word == ")" and ts[i+1:i+2] == ["{"]
         if assignment or binding or parameters or ts[i+1:i+2] in (["++"], ["--"], ["of"], ["in"]):
@@ -249,10 +254,43 @@ def process_options(g, name, opts, cwd, *, inherits_env, fork):
     return []
 
 
+PROCESS_ENV = ["process", ".", "env"]
+OBJECT_ASSIGN = ["Object", ".", "assign", "("]
+
+
+def inherited_environment(g, ts):
+    # A module may change the environment inherited by a different module's child.
+    for i, word in enumerate(ts):
+        if word == "Object" and ts[i:i+len(OBJECT_ASSIGN)] == OBJECT_ASSIGN:
+            args, _ = group(ts, i + len(OBJECT_ASSIGN) - 1)
+            if args[:1] != [PROCESS_ENV]:
+                continue
+            for source in args[1:]:
+                if source[:1] != ["{"] or group(source, 0)[1] != len(source) - 1:
+                    g.dynamic("environment preload")
+                    continue
+                for field in collection(source):
+                    key = literal(field[:1]) or field[0]
+                    if key.upper() in ENV_PRELOAD or (len(field) > 1 and field[1] != ":"):
+                        g.dynamic("environment preload")
+        elif word == "process" and ts[i:i+len(PROCESS_ENV)] == PROCESS_ENV:
+            access = i + len(PROCESS_ENV)
+            if ts[access:access+1] == ["."] and access + 1 < len(ts):
+                key, end = ts[access+1], access + 1
+            elif ts[access:access+1] == ["["]:
+                _, end = group(ts, access)
+                key = literal(ts[access+1:end])
+            else:
+                continue
+            if (key is None or key.upper() in ENV_PRELOAD) and assignment_at(ts, end + 1):
+                g.dynamic("environment preload")
+
+
 def processes(g, name, ts):
     from .reachability_shell import scan
     from .reachability_js import static_path
 
+    inherited_environment(g, ts)
     imports = {i for i, t in enumerate(ts) if literal([t]) in CHILD_PROCESS}
     if not imports:
         return

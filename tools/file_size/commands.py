@@ -7,7 +7,8 @@ from .globs import path
 INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?|py|node|bash|sh|zsh|dash|pwsh|powershell")
 VALUE_OPTIONS = {"-X", "-W", "-ExecutionPolicy", "-WindowStyle"}
 NODE_PRELOAD = {"-r", "--require", "--import", "--loader", "--experimental-loader"}
-ENV_PRELOAD = {"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP"}
+ENV_PRELOAD = {"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "NODE_PATH", "BASH_ENV"}
+ASSIGNMENT = re.compile(r"([a-zA-Z_]\w*)\+?=")
 POWERSHELL = {"pwsh", "powershell"}
 ENCODED = {"-e", "-encodedcommand", "-ec"}
 NODE_INLINE = {"-e", "--eval", "-p", "-pe", "--print"}
@@ -40,8 +41,8 @@ def unwrap(g, args):
     while index < len(args) and isinstance(args[index], str):
         token = args[index]
         word = program_name(token)
-        if re.match(r"^[a-zA-Z_]\w*=", token):
-            if token.partition("=")[0] in ENV_PRELOAD:
+        if assignment := ASSIGNMENT.match(token):
+            if assignment[1] in ENV_PRELOAD:
                 g.dynamic("environment preload")
             index += 1
             continue

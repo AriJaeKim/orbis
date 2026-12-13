@@ -3,7 +3,7 @@ from posixpath import basename, dirname
 
 from . import reachability_rs as rust
 from .classify import classify
-from .constants import JS, require
+from .constants import JS, WORKFLOWS, require
 from .git_io import count, decode
 
 
@@ -75,7 +75,7 @@ class Graph:
                 js.scan(self, name, source)
             elif name.endswith((".sh", ".cmd", ".ps1")):
                 shell.scan(self, name, source, dirname(name) or ".")
-            elif name in {".github/workflows/release.yml", ".github/workflows/preview-builds.yml"}:
+            elif name.startswith(WORKFLOWS) and name.endswith((".yml", ".yaml")):
                 shell.workflow(self, name, source)
         # Modules may be visited before their importing documents are known.
         if self.unresolved_workers:
