@@ -18,7 +18,9 @@ static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?:^|[^A-Za-z0-9_])(?:hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}|xai-[A-Za-z0-9]{16,}|r8_[A-Za-z0-9]{16,}|csk-[A-Za-z0-9]{16,})",
         r"(?:^|[^A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}",
         &["-----BEGIN ", "[A-Z0-9 ]*PRIVATE ", "KEY-----"].concat(),
-        r"(?i)\b(?:(?:bearer|basic)\s+|authorization\s*:\s*)\S+",
+        r"(?i)\b(?:bearer\s+|authorization\s*:\s*)\S+",
+        // Outside an Authorization header, "basic" is also common in rule prose.
+        r"(?i:\bbasic)\s+[A-Za-z0-9+/=]{16,}",
         r"(?:^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{1,127}=\S+",
         r"(?i)(?:^|[^A-Za-z0-9])(?:(?:api[_-]?)?key|secret(?:[_-]?key)?|token|password|passwd|private[_-]?key|authorization)[ \t]*=[ \t]*\S+",
     ]
@@ -184,6 +186,19 @@ mod tests {
             "auth_mode",
         ] {
             assert!(!is_forbidden_secret_field(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn basic_prose_survives_credential_redaction() {
+        let rule = "Run basic checks before merging";
+        assert_eq!(redact_string(rule), rule);
+        for credential in [
+            "Use Authorization: Bearer exampleCredential123",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Use Basic dXNlcjpwYXNzd29yZA==",
+        ] {
+            assert_eq!(redact_string(credential), REDACTED);
         }
     }
 
