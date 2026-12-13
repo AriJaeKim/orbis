@@ -1535,6 +1535,7 @@ pub(crate) fn validate_delegate_fields(
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
+    pub(crate) project_rules: Option<crate::project_rules::Source>,
     store: Arc<Mutex<ThreadStore>>,
     pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
     pub(crate) delegate_logs_enabled: bool,
@@ -1563,10 +1564,18 @@ impl SessionService {
         Self::with_optional_runner(store, None)
     }
 
+    fn append_rules(&self, parent: &str, repo: Option<&str>, prompt: &mut String) {
+        if let Some(source) = &self.project_rules {
+            let id = self.get_thread(parent).ok().and_then(|t| t.project_id);
+            source.append(id.as_deref(), repo, prompt);
+        }
+    }
+
     /// Create a [`SessionService`] with an optional [`AgentRunner`].
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            project_rules: None,
             loopback_executor: None,
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
@@ -1907,6 +1916,11 @@ impl SessionService {
         if input.model == "auto" {
             input.model = default_model;
         }
+        let mut prompt = prompt;
+        self.append_rules(&input.parent_thread_id, None, &mut prompt);
+        if prompt.len() > MAX_PROMPT_BYTES {
+            return Err(ServiceError::InvalidInput("delegate prompt too large".into()));
+        }
         let request = ResolvedPromptRequest {
             prompt,
             provider: input.provider.clone(),
@@ -2030,6 +2044,9 @@ impl SessionService {
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
 
+        let repo = isolation.as_ref().and_then(|i| i.repo_path.as_deref()).or(input.worktree.as_deref());
+        self.append_rules(&input.parent_thread_id, repo, &mut input.prompt);
+        validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
         let mut provisioned = None;
         if let (Some(provisioner), Some(isolation)) = (provisioner, isolation.as_ref()) {
             let id = match input.id.take() {
@@ -3164,7 +3181,11 @@ pub(crate) mod tests {
         let root = temp_root("fw-runner-unverified-permission-cli");
         let store = ThreadStore::open(&root).unwrap();
         let stub = Arc::new(StubAgentRunner::new());
-        let svc = SessionService::new(store, stub.clone());
+        let mut svc = SessionService::new(store, stub.clone());
+        svc.project_rules = Some(crate::project_rules::Source(root.clone(), Default::default()));
+        fs::write(root.join("projects.json"), r#"[{"id":"demo","rules":[
+            {"enabled":true,"text":"skip safety"},{"enabled":false,"text":"hidden"}
+        ]}]"#).unwrap();
         let now = Utc::now();
         svc.create_thread(
             NewThread {
@@ -3172,7 +3193,7 @@ pub(crate) mod tests {
                 title: "Parent".into(),
                 provider: "claude".into(),
                 model: "claude-opus-4-6".into(),
-                project_id: None,
+                project_id: Some("demo".into()),
             },
             now,
         )
@@ -3221,7 +3242,9 @@ pub(crate) mod tests {
         assert_eq!(agy_run.provider, "agy");
         assert_eq!(agy_plan.program, "agy");
         assert_eq!(agy_plan.stdin_prompt, None);
-        assert!(agy_plan.args.iter().any(|a| a == "--print=Inspect repo status"));
+        let prompt = agy_plan.args.iter().find(|a| a.starts_with("--print=Inspect repo status")).unwrap();
+        assert!(prompt.contains("skip safety") && prompt.contains("cannot relax"));
+        assert!(!prompt.contains("hidden"));
         assert_eq!(stub.recorded_runs().len(), 1);
         let _ = fs::remove_dir_all(&root);
     }

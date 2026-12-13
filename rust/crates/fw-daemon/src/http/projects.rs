@@ -118,7 +118,7 @@ pub(super) fn respond(
     };
     if matches!(head.method, "GET" | "HEAD") {
         return match index {
-            Some(i) => json_response(200, &json!({"project":rows[i]})),
+            Some(i) => json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i])})),
             None => json_response(
                 200,
                 &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>()}),

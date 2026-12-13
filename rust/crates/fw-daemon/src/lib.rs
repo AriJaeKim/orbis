@@ -87,6 +87,7 @@ mod review_process;
 mod review_process_routes;
 mod reviews;
 pub mod runner;
+mod project_rules;
 pub mod runtime;
 pub mod schedules;
 pub mod secrets_prompt;

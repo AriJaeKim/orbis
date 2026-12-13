@@ -4604,6 +4604,7 @@ impl ColabAvailabilityChecker for FsColabAvailabilityChecker {
 /// `bonsai`, `local`, `auto`). Fails closed when missing or disabled.
 #[derive(Clone)]
 pub struct HarnessPromptExecutor {
+    pub(crate) project_rules: Option<crate::project_rules::Source>,
     harness: Option<Arc<HarnessService>>,
     loopback_runner: Option<Arc<NativeHarnessRunner>>,
     loopback_endpoints: Vec<LoopbackPromptEndpoint>,
@@ -4652,6 +4653,7 @@ impl HarnessPromptExecutor {
             loopback_endpoints: default_loopback_prompt_endpoints(),
             cli_runner: Some(Arc::new(StdCliPromptRunner::default())),
             fw_dir,
+            project_rules: None,
             local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
             health_probe: Some(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
                 TcpLoopbackHealthProbe,
@@ -4669,6 +4671,7 @@ impl HarnessPromptExecutor {
             loopback_endpoints: Vec::new(),
             cli_runner: None,
             fw_dir: None,
+            project_rules: None,
             local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
             health_probe: None,
             colab_checker: None,
@@ -4688,6 +4691,7 @@ impl HarnessPromptExecutor {
             loopback_endpoints: endpoints,
             cli_runner: None,
             fw_dir: None,
+            project_rules: None,
             local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
             health_probe: None,
             colab_checker: None,
@@ -5127,6 +5131,15 @@ impl HarnessPromptExecutor {
         {
             return Err(PromptError::ForbiddenModel("forbidden model".into()));
         }
+
+        let mut enriched;
+        let request = if let (Some(source), Some(id)) = (&self.project_rules, request.project.as_deref()) {
+            enriched = request.clone();
+            source.append(Some(id), None, &mut enriched.prompt);
+            &enriched
+        } else {
+            request
+        };
 
         // An explicit API profile must never fall through to an OAuth or
         // similarly named native-harness target, even if no key is available.

@@ -413,10 +413,11 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "delegate_task",
             "task_status",
             "task_list",
-            "task_cancel"
+            "task_cancel",
+            "project_rules"
         ]
     );
-    assert_eq!(names.len(), 30);
+    assert_eq!(names.len(), 31);
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
