@@ -84,11 +84,18 @@ test("deferred hydration clears cached success before returning", () => {
   const a = html.indexOf("  function hydrateFromLive(");
   const b = html.indexOf("    try { if (window.fwUx5", a);
   assert.ok(a > 0 && b > a);
-  window.__fwColabPacingCache = { ok: true };
-  window.__fwColabPacingAt = Date.now();
-  vm.runInNewContext(html.slice(a, b) + "} hydrateFromLive({ colab: { ok: false } });", {
+  const hydrate = vm.runInNewContext(html.slice(a, b) + "} hydrateFromLive", {
     window, currentColabReading, hydrateDelegatePreference() {}, renderFallbackModels() {},
     shouldSkipBackgroundHydrate: () => true, updateLiveHeaderStatus() {}
   });
+  const catchUp = { ok: true, used_pct: 8, pace_level: "under_pace",
+    available_headroom_cu: 10, dispatch_recommended: true };
+  window.__fwColabPacingCache = catchUp;
+  window.__fwColabPacingAt = Date.now();
+  assert.equal(colabProvider(currentColabReading({})).pace, "Catch Up");
+  hydrate({ colab: { ...catchUp, available_headroom_cu: 0, dispatch_recommended: false } });
+  hydrate({});
+  assert.equal(colabProvider(currentColabReading({})).pace, "Hold");
+  hydrate({ colab: { ok: false } });
   assert.equal(currentColabReading({}), null);
 });

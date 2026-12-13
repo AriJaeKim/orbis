@@ -41416,10 +41416,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // Keep each snapshot intact. A fresh hold supersedes cached success.
     for (const live of [data?.colab, data?.providers?.colab]) {
       if (live && typeof live.ok === "boolean") {
-        if (!live.ok) {
-          window.__fwColabPacingCache = null;
-          window.__fwColabPacingAt = 0;
-        }
+        window.__fwColabPacingCache = live.ok ? live : null;
+        window.__fwColabPacingAt = live.ok ? Date.now() : 0;
         return live;
       }
     }
@@ -43068,7 +43066,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function hydrateFromLive(data, opts) {
-    currentColabReading(data); // Invalidate cached success even when rendering is deferred.
+    currentColabReading(data); // Refresh the cache even when rendering is deferred.
     hydrateDelegatePreference(data?.toggles);
     renderFallbackModels(data);
     const forceRender = !!(opts && opts.force);
