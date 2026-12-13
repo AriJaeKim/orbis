@@ -647,6 +647,51 @@ pub struct MaximizeUsageSettings {
 
 const MAX_GOAL_PROFILES: usize = 32;
 const MAX_GOAL_NAME_BYTES: usize = 80;
+const MAX_DELEGATION_CONCURRENCY: u32 = 64;
+
+fn default_delegation_streams() -> String {
+    "auto".into()
+}
+
+fn default_delegation_agents() -> String {
+    "auto".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoDelegationSettings {
+    pub enabled: bool,
+    pub mode: String,
+    #[serde(default = "default_delegation_streams")]
+    pub max_streams: String,
+    #[serde(default = "default_delegation_agents")]
+    pub agent_count: String,
+}
+
+impl AutoDelegationSettings {
+    fn valid_bound(value: &str, allow_unlimited: bool) -> bool {
+        if value == "auto" || (allow_unlimited && value == "unlimited") {
+            return true;
+        }
+        value
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|n| (1..=MAX_DELEGATION_CONCURRENCY).contains(&n) && n.to_string() == value)
+    }
+
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        let valid_mode = matches!(self.mode.as_str(), "off" | "smart" | "full");
+        let mode_consistent = if self.mode == "off" { !self.enabled } else { self.enabled };
+        if !valid_mode
+            || !mode_consistent
+            || !Self::valid_bound(&self.max_streams, true)
+            || !Self::valid_bound(&self.agent_count, false)
+        {
+            return Err(ToggleError::InvalidInput("invalid_auto_delegation"));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -731,6 +776,8 @@ pub struct ToggleState {
     pub providers: BTreeMap<String, ProviderToggleSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_goal: Option<PaceGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_delegation: Option<AutoDelegationSettings>,
     #[serde(default)]
     pub pq_tls: crate::tls::Mode,
     #[serde(default)]
@@ -766,6 +813,7 @@ impl Default for ToggleState {
             fleet_sharing: FleetSharingConfig::default(),
             providers: BTreeMap::new(),
             pace_goal: None,
+            auto_delegation: None,
             pq_tls: Default::default(),
             provider_pacing: BTreeMap::new(),
             burn_mode_models: BTreeMap::new(),
@@ -785,6 +833,9 @@ impl ToggleState {
     pub fn validate(&self) -> Result<(), ToggleError> {
         if let Some(goal) = &self.pace_goal {
             goal.validate()?;
+        }
+        if let Some(delegation) = &self.auto_delegation {
+            delegation.validate()?;
         }
         if self.schema_version != TOGGLES_SCHEMA_VERSION {
             return Err(ToggleError::StoreUnavailable);
@@ -1035,6 +1086,8 @@ pub struct TogglePatch {
     pub providers: Option<BTreeMap<String, Option<ProviderTogglePatch>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_goal: Option<PaceGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_delegation: Option<AutoDelegationSettings>,
     #[serde(default)]
     pub provider_pacing: Option<BTreeMap<String, Option<ProviderPacingPatch>>>,
     #[serde(default)]
@@ -1073,6 +1126,9 @@ impl TogglePatch {
     pub fn validate(&self) -> Result<(), ToggleError> {
         if let Some(goal) = &self.pace_goal {
             goal.validate()?;
+        }
+        if let Some(delegation) = &self.auto_delegation {
+            delegation.validate()?;
         }
         if let Some(rules) = &self.auto_routing_rules {
             validate_rules(rules).map_err(ToggleError::InvalidInput)?;
@@ -1363,6 +1419,9 @@ impl ToggleStore {
         if let Some(goal) = &patch.pace_goal {
             next.pace_goal = Some(goal.clone());
         }
+        if let Some(delegation) = &patch.auto_delegation {
+            next.auto_delegation = Some(delegation.clone());
+        }
         if let Some(pacing) = &patch.provider_pacing {
             for (key, maybe_patch) in pacing {
                 match maybe_patch {
@@ -1571,6 +1630,33 @@ mod tests {
         assert_eq!(store.load().unwrap().pace_goal, patch.pace_goal);
         body["pace_goal"]["profiles"][0]["weight"] = json!(101);
         assert!(parse_toggle_patch(body.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn auto_delegation_round_trip_and_bounds() {
+        let store = ToggleStore::new(temp_root("fw-auto-delegation"));
+        let valid = json!({
+            "auto_delegation": {
+                "enabled": true,
+                "mode": "full",
+                "max_streams": "12",
+                "agent_count": "auto"
+            }
+        });
+        let patch = parse_toggle_patch(valid.to_string().as_bytes()).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        assert_eq!(store.load().unwrap().auto_delegation, patch.auto_delegation);
+
+        for invalid in [
+            json!({"auto_delegation": {"enabled": true, "mode": "off", "max_streams": "auto", "agent_count": "auto"}}),
+            json!({"auto_delegation": {"enabled": false, "mode": "smart", "max_streams": "auto", "agent_count": "auto"}}),
+            json!({"auto_delegation": {"enabled": true, "mode": "bogus", "max_streams": "auto", "agent_count": "auto"}}),
+            json!({"auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "0", "agent_count": "auto"}}),
+            json!({"auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "65", "agent_count": "auto"}}),
+            json!({"auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "auto", "agent_count": "unlimited"}}),
+        ] {
+            assert!(parse_toggle_patch(invalid.to_string().as_bytes()).is_err());
+        }
     }
 
     #[test]
