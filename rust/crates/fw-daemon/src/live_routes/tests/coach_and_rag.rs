@@ -120,7 +120,7 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
 fn coach_activity_requires_recent_success_and_configuration() {
     let now = Utc::now();
     let ts = now.timestamp();
-    let mut tick = json!({"outcome":"success","attempt_at":ts,"last_success_at":ts});
+    let mut tick = json!({"version":1,"outcome":"success","attempt_at":ts,"last_success_at":ts});
     assert_eq!(coach_tick_state(&tick, now, true), "active");
     assert_eq!(coach_tick_state(&tick, now, false), "idle");
     tick["attempt_at"] = json!(ts as f64 - COACH_TICK_STALE_SECS);
@@ -130,6 +130,71 @@ fn coach_activity_requires_recent_success_and_configuration() {
     assert_eq!(coach_tick_state(&tick, now, true), "stale");
     tick["outcome"] = json!("off");
     assert_eq!(coach_tick_state(&tick, now, true), "off");
+}
+
+#[test]
+fn coach_snapshot_source_and_health_are_independent() {
+    let root = crate::storage::tests::temp_root("coach-source");
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"workflow_rules":{"coach":{"mode":"on","loop":{"tick_enabled":true,"refresh_enabled":true}}}}"#,
+    )
+    .unwrap();
+    let now = Utc::now();
+    let ts = now.timestamp();
+    let project = || {
+        super::super::coach_stores::build_coach_loop_projection(
+            now,
+            Some(&root),
+            Some(&root),
+            None,
+            None,
+            BTreeMap::new(),
+        )
+    };
+    let path = root.join("coach_tick.json");
+    let manual = root.join("coach_manual_tick.json");
+    let success = json!({"version":1,"source":"auto","outcome":"success",
+        "attempt_at":ts,"last_success_at":ts});
+    for (source, file) in [("manual", &manual), ("auto", &path)] {
+        for (outcome, age, state) in [
+            ("error", 0, "idle"),
+            ("retry", 0, "idle"),
+            ("skipped", 0, "idle"),
+            ("success", COACH_TICK_STALE_SECS as i64, "stale"),
+        ] {
+            let mut tick = success.clone();
+            tick["source"] = json!(source);
+            tick["outcome"] = json!(outcome);
+            tick["attempt_at"] = json!(ts - age);
+            std::fs::write(file, tick.to_string()).unwrap();
+            let view = project();
+            assert_eq!(view["tick_source"], source);
+            assert_eq!(view["tick_state"], state);
+            assert_eq!(view["last_outcome"], outcome);
+            assert_eq!(view["closed_loop"], false);
+        }
+    }
+    std::fs::write(&path, success.to_string()).unwrap();
+    assert_eq!(project()["closed_loop"], true);
+    for (key, invalid) in [
+        ("source", Value::Null),
+        ("source", json!("other")),
+        ("source", json!(42)),
+        ("version", json!(2)),
+        ("version", json!("1")),
+        ("attempt_at", json!("bad")),
+    ] {
+        let mut tick = success.clone();
+        tick[key] = invalid;
+        std::fs::write(&path, tick.to_string()).unwrap();
+        assert_eq!(project()["closed_loop"], false, "{tick}");
+    }
+    std::fs::write(&path, b"{").unwrap();
+    assert_eq!(project()["closed_loop"], false);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(project()["closed_loop"], false);
 }
 
 #[test]

@@ -23,8 +23,8 @@ function card(fetch) {
   return { elements, poll };
 }
 
-const live = (tick_state, last_outcome) => ({ ok: true, json: async () => ({
-  coach_loop: { enabled: true, closed_loop: true, tick_state, last_outcome,
+const live = (tick_state, last_outcome, tick_source) => ({ ok: true, json: async () => ({
+  coach_loop: { enabled: true, closed_loop: true, tick_source, tick_state, last_outcome,
     active_count: 0, approved_count: 0, pending_l2_count: 0 },
 }) });
 
@@ -61,6 +61,18 @@ test("manual refresh is distinct from automatic intake", async () => {
   const { elements, poll } = card(async () => live("manual", "success"));
   await poll();
   assert.match(elements.fwCoachSummary.textContent, /No automatic intake recorded.*Manual refresh: success/);
+});
+
+test("failed and stale refreshes retain their source", async () => {
+  for (const [state, outcome, badge] of [["idle", "error", "IDLE"], ["stale", "success", "STALE"]]) {
+    for (const source of ["manual", "auto"]) {
+      const { elements, poll } = card(async () => live(state, outcome, source));
+      await poll();
+      assert.equal(elements.fwCoachModeTag.textContent, badge);
+      const label = source === "manual" ? "Manual refresh" : "Last tick";
+      assert.ok(elements.fwCoachSummary.textContent.includes(label + ": " + outcome));
+    }
+  }
 });
 
 test("tick button and live status share a spaced wrapping row", () => {

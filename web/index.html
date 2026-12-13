@@ -59572,7 +59572,8 @@ function subsCardPreview(item) {
           return reconnecting();
         }
         hasCounts = true;
-        const active = cl.enabled && cl.closed_loop && cl.tick_state === "active" && cl.last_outcome === "success";
+        const manual = cl.tick_source === "manual" || cl.tick_state === "manual";
+        const active = !manual && cl.enabled && cl.closed_loop && cl.tick_state === "active" && cl.last_outcome === "success";
         const state = cl.last_outcome === "off" ? "TICKER OFF"
           : cl.tick_state === "stale" ? "STALE"
           : cl.tick_state === "manual" ? "MANUAL REFRESH"
@@ -59598,10 +59599,10 @@ function subsCardPreview(item) {
           : cl.mode === "off" ? "Coach mode is off"
           : cl.tick_enabled === false ? "Automatic ticks are disabled"
           : cl.refresh_enabled === false ? "Automatic refresh is disabled"
-          : cl.tick_state === "manual" ? "No automatic intake recorded"
+          : manual ? "No automatic intake recorded"
           : "Automatic tick & refresh unconfirmed";
         if (summary) summary.textContent = automatic
-          + (cl.tick_state === "manual" ? " · Manual refresh: " : " · Last tick: ") + outcomeText
+          + (manual ? " · Manual refresh: " : " · Last tick: ") + outcomeText
           + (cl.last_success_at > 0 ? " · Last success: " + new Date(cl.last_success_at * COACH_MS_PER_SECOND).toLocaleString() : "");
         if (pendHdr) pendHdr.textContent = "Pending L2 Approvals (" + pendCount + ")";
         if (pendList) {

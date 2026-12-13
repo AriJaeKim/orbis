@@ -118,6 +118,19 @@ pub(crate) fn run_coach_tick(
     json_response(if ok { 200 } else { 503 }, &tick)
 }
 
+fn coach_tick_source(tick: &Value) -> Option<&'static str> {
+    if tick["source"] == "manual" {
+        return Some("manual");
+    }
+    // Version 1 scheduler snapshots originally omitted source. Explicit null is invalid.
+    if tick["version"] == COACH_TICK_VERSION
+        && (tick.get("source").is_none() || tick["source"] == "auto")
+    {
+        return Some("auto");
+    }
+    None
+}
+
 pub(super) fn coach_tick_state(tick: &Value, now: DateTime<Utc>, configured: bool) -> &'static str {
     if tick["outcome"] == "off" {
         return "off";
@@ -133,10 +146,11 @@ pub(super) fn coach_tick_state(tick: &Value, now: DateTime<Utc>, configured: boo
     if !fresh(&tick["attempt_at"]) || !fresh(&tick["last_success_at"]) {
         return "stale";
     }
-    if tick["source"] == "manual" {
-        return "manual";
+    match coach_tick_source(tick) {
+        Some("manual") => "manual",
+        Some("auto") if configured => "active",
+        _ => "idle",
     }
-    if configured { "active" } else { "idle" }
 }
 
 pub(super) fn build_coach_loop_projection(
@@ -233,6 +247,7 @@ pub(super) fn build_coach_loop_projection(
         "mode": mode,
         "closed_loop": tick_state == "active",
         "tick_state": tick_state,
+        "tick_source": coach_tick_source(&tick),
         "last_success_at": tick["last_success_at"].as_f64(),
         "lessons_enabled": lessons_enabled,
         "tick_enabled": tick_enabled,
