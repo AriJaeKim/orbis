@@ -1,0 +1,329 @@
+use super::{
+    CANCEL_WAIT_DEADLINE_MS, POLL_INTERVAL,
+    capture::{ExitReason, count_in_flight},
+    config::{
+        ActiveRun, RunOutput, RunsState, SubprocessRunnerConfig, idle_reap_timeout_secs,
+        is_idle_reap_due,
+    },
+};
+use crate::{
+    runner::{AgentRunner, CancelOutcome, RunnerError},
+    threads::DelegateState,
+};
+use fw_meters::ChildGuard;
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+static NEXT_RUNNER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Production-grade, shell-free [`AgentRunner`] that spawns allowlisted external agent CLIs
+/// directly via [`std::process::Command`].
+pub struct SubprocessAgentRunner {
+    pub(crate) bridge_db: Option<PathBuf>,
+    pub(super) instance_id: u64,
+    pub(super) config: SubprocessRunnerConfig,
+    pub(super) runs: Arc<Mutex<RunsState>>,
+    pub(super) live_output_threads: Arc<AtomicUsize>,
+}
+
+impl Default for SubprocessAgentRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubprocessAgentRunner {
+    pub fn new() -> Self {
+        Self::with_config(SubprocessRunnerConfig::default())
+    }
+
+    pub fn with_config(config: SubprocessRunnerConfig) -> Self {
+        Self {
+            bridge_db: None,
+            instance_id: NEXT_RUNNER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            config,
+            runs: Arc::new(Mutex::new(RunsState {
+                next_seq: 1,
+                reserved_slots: 0,
+                entries: HashMap::new(),
+                finished_order: VecDeque::new(),
+            })),
+            live_output_threads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn config(&self) -> &SubprocessRunnerConfig {
+        &self.config
+    }
+
+    /// Return captured output once a run has reached a terminal state.
+    pub fn output(&self, run_id: &str) -> Option<RunOutput> {
+        let entry = {
+            let runs = self.runs.lock().ok()?;
+            runs.entries.get(run_id)?.clone()
+        };
+        let ctrl = entry.control.lock().ok()?;
+        ctrl.output.clone()
+    }
+
+    /// Number of currently active (non-terminal) subprocess runs.
+    pub fn active_count(&self) -> usize {
+        let Ok(runs) = self.runs.lock() else {
+            return 0;
+        };
+        runs.entries
+            .values()
+            .filter(|entry| {
+                entry
+                    .control
+                    .lock()
+                    .map(|c| c.terminal_state.is_none() && !c.done)
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// Total number of run entries currently retained in memory (active + finished).
+    pub fn retained_count(&self) -> usize {
+        self.runs.lock().map(|r| r.entries.len()).unwrap_or(0)
+    }
+
+    /// Reap active subprocess runs whose idle duration at `now` has reached or exceeded
+    /// [`idle_reap_timeout_secs`] for their provider and persisted session state (`#49083`).
+    ///
+    /// Returns the IDs of runs that were cancelled by this sweep.
+    pub fn reap_idle_runs_at(&self, now: Instant) -> Vec<String> {
+        let candidates: Vec<String> = {
+            let Ok(runs) = self.runs.lock() else {
+                return Vec::new();
+            };
+            runs.entries
+                .iter()
+                .filter_map(|(run_id, entry)| {
+                    let is_active = entry
+                        .control
+                        .lock()
+                        .map(|c| c.terminal_state.is_none() && !c.done)
+                        .unwrap_or(false);
+                    if !is_active {
+                        return None;
+                    }
+                    let idle_for = entry
+                        .last_activity
+                        .lock()
+                        .map(|last| now.saturating_duration_since(*last))
+                        .unwrap_or(Duration::ZERO);
+                    is_idle_reap_due(entry.provider.as_str(), entry.has_session_id, idle_for)
+                        .then(|| run_id.clone())
+                })
+                .collect()
+        };
+        let mut reaped = Vec::new();
+        for run_id in candidates {
+            if matches!(self.cancel(&run_id), Ok(CancelOutcome::Cancelled)) {
+                reaped.push(run_id);
+            }
+        }
+        reaped
+    }
+
+    /// Reap active subprocess runs that are currently idle past their policy timeout.
+    pub fn reap_idle_runs(&self) -> Vec<String> {
+        self.reap_idle_runs_at(Instant::now())
+    }
+
+    pub(super) fn check_capacity(&self, runs: &RunsState) -> Result<(), RunnerError> {
+        let execution_limit = self.config.max_concurrent_runs;
+        if count_in_flight(runs) + runs.reserved_slots >= execution_limit {
+            return Err(RunnerError::AtCapacity {
+                limit: execution_limit,
+            });
+        }
+
+        let completion_limit = self
+            .config
+            .max_retained_finished_runs
+            .max(execution_limit)
+            .max(2);
+        // Every admitted run can reach completion delivery. Count it until monitor cleanup
+        // adds it to finished_order (or a failed start removes it), even after process exit.
+        let unfinished = runs.entries.len() - runs.finished_order.len();
+        if unfinished + runs.reserved_slots >= completion_limit {
+            return Err(RunnerError::AtCapacity {
+                limit: completion_limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SubprocessAgentRunner {
+    fn drop(&mut self) {
+        let active: Vec<Arc<ActiveRun>> = self
+            .runs
+            .lock()
+            .map(|g| g.entries.values().cloned().collect())
+            .unwrap_or_default();
+        let mut to_wait = Vec::new();
+        for entry in active {
+            let should_wait = {
+                let Ok(mut ctrl) = entry.control.lock() else {
+                    continue;
+                };
+                if ctrl.done {
+                    false
+                } else {
+                    ctrl.cancel_requested = true;
+                    entry.cvar.notify_all();
+                    true
+                }
+            };
+            if should_wait {
+                if let Ok(mut slot) = entry.child.lock()
+                    && let Some(guard) = slot.as_mut()
+                {
+                    guard.terminate_tree();
+                }
+                to_wait.push(entry);
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        for entry in to_wait {
+            let Ok(mut ctrl) = entry.control.lock() else {
+                continue;
+            };
+            while !ctrl.done {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                match entry.cvar.wait_timeout(ctrl, remaining) {
+                    Ok((guard, _)) => ctrl = guard,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn abort_reserved_run(
+    runs: &Arc<Mutex<RunsState>>,
+    run_id: &str,
+    seq: u64,
+    entry: &Arc<ActiveRun>,
+) {
+    kill_and_reap(&entry.child);
+    if let Ok(mut ctrl) = entry.control.lock() {
+        ctrl.terminal_state = Some(DelegateState::Failed);
+        ctrl.done = true;
+        entry.cvar.notify_all();
+    }
+    if let Ok(mut state) = runs.lock()
+        && state.entries.get(run_id).is_some_and(|e| e.seq == seq)
+    {
+        state.entries.remove(run_id);
+    }
+}
+
+pub(super) fn record_and_prune_finished(
+    runs: &mut RunsState,
+    run_id: String,
+    seq: u64,
+    cap: usize,
+) {
+    if runs.entries.get(&run_id).is_some_and(|e| e.seq == seq) {
+        runs.finished_order.push_back((run_id, seq));
+    }
+    while runs.finished_order.len() > cap {
+        let (old_id, _) = runs.finished_order.pop_front().expect("queue exceeds cap");
+        runs.entries.remove(&old_id);
+    }
+}
+
+pub(super) fn monitor_child(entry: &ActiveRun, deadline: Instant) -> ExitReason {
+    loop {
+        if entry
+            .control
+            .lock()
+            .map(|c| c.cancel_requested)
+            .unwrap_or(false)
+        {
+            kill_and_reap(&entry.child);
+            return ExitReason::Cancelled;
+        }
+
+        let wait_result = {
+            let Ok(mut slot) = entry.child.lock() else {
+                return ExitReason::WaitError(io::Error::other("child lock poisoned"));
+            };
+            let Some(guard) = slot.as_mut() else {
+                return ExitReason::Cancelled;
+            };
+            guard.try_wait_exited()
+        };
+
+        match wait_result {
+            Ok(Some(status)) => {
+                // If cancellation was requested concurrently before terminal state was published,
+                // honor cancellation consistently so cancel() observes Cancelled.
+                if let Ok(ctrl) = entry.control.lock()
+                    && ctrl.cancel_requested
+                {
+                    return ExitReason::Cancelled;
+                }
+                return ExitReason::Exited(status);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                kill_and_reap(&entry.child);
+                return ExitReason::WaitError(err);
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            kill_and_reap(&entry.child);
+            return ExitReason::TimedOut;
+        }
+        let idle_timeout_secs =
+            idle_reap_timeout_secs(entry.provider.as_str(), entry.has_session_id);
+        let idle_for = entry
+            .last_activity
+            .lock()
+            .map(|last| now.saturating_duration_since(*last))
+            .unwrap_or(Duration::ZERO);
+        if is_idle_reap_due(entry.provider.as_str(), entry.has_session_id, idle_for) {
+            kill_and_reap(&entry.child);
+            return ExitReason::IdleReaped(idle_timeout_secs);
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        let idle_remaining = Duration::from_secs(idle_timeout_secs).saturating_sub(idle_for);
+        let sleep_for = remaining.min(idle_remaining).min(POLL_INTERVAL);
+        if let Ok(ctrl) = entry.control.lock() {
+            if ctrl.cancel_requested {
+                drop(ctrl);
+                kill_and_reap(&entry.child);
+                return ExitReason::Cancelled;
+            }
+            let _ = entry.cvar.wait_timeout(ctrl, sleep_for);
+        }
+    }
+}
+
+pub(super) fn kill_and_reap(child_lock: &Mutex<Option<ChildGuard>>) {
+    let guard = child_lock.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut guard) = guard {
+        guard.kill_and_wait();
+    }
+}
