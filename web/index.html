@@ -17525,8 +17525,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   </div>
                 </fieldset>
               </form>
-              <div style="overflow:auto;max-height:24rem">
-                <table style="width:100%;text-align:left">
+              <div class="fw-vc-wrap">
+                <table class="fw-vc-table" style="width:100%;text-align:left">
                   <thead><tr><th>Project</th><th>Domain</th><th>Name</th><th>Vectors</th><th>Bytes</th><th>Updated</th><th>State</th><th></th></tr></thead>
                   <tbody id="fwVectorRows"></tbody>
                 </table>
@@ -17539,7 +17539,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <form class="panel-body">
               <strong>Auto-Clear &gt; Auto-Compact</strong>
               <p>At the clear threshold, only the current prompt, system instructions, pinned context and active restore handoff remain in the request.</p>
-              <fieldset disabled>
+              <fieldset disabled hidden>
                 <label><input type="checkbox" name="auto_clear_enabled"> Auto-Clear</label>
                 <label><input type="checkbox" name="auto_compact_enabled"> Auto-Compact</label>
                 <label><input type="checkbox" name="auto_select_window"> Optimal windows by task, model and effort</label>
@@ -17553,7 +17553,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <button type="submit" class="keycap-btn is-accent">Save windows</button>
               </fieldset>
               <button type="button" class="keycap-btn" data-reload>Reload</button>
-              <output role="status"></output>
+              <output role="status" style="display:block">Open this card to load context window settings.</output>
             </form>
           </details>
 
@@ -71725,8 +71725,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     } finally { chat.sending = false; }
   };
 
-  async function loadThread(tid, bubbleReplies, t3Thread) {
+  async function loadThread(tid, bubbleReplies, t3Thread, opts) {
     if (!tid) return;
+    // Any user navigation to a chat (e.g. the left drawer opened from RAG & Stores, Fleet, Monitor,
+    // Project, Orbis or Settings) must land on the Chats tab, even for the Main Console early return below.
+    // Background/default selection passes { silent: true } so it never hijacks the current tab.
+    if (!(opts && opts.silent) && typeof window.switchTab === "function"
+        && !document.getElementById("tab-overview")?.classList.contains("is-active")) {
+      window.switchTab("chats");
+    }
     // Live prompts may only exist in the original WebView. Use its bounded preview if the server has no transcript.
     if (Array.isArray(bubbleReplies) && bubbleReplies.length && !localThreadsCache.has(tid)) {
       localThreadsCache.set(tid, bubbleReplies.map(([model, content]) => ({ role: "assistant", model, content })));
@@ -72254,7 +72261,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (!mainConsoleDefaultApplied && data) {
         mainConsoleDefaultApplied = true;
         if (!activeThreadId && !(typeof getDeepLinkedThreadId === "function" && getDeepLinkedThreadId())) {
-          loadThread(MAIN_CONSOLE_ID);
+          loadThread(MAIN_CONSOLE_ID, null, null, { silent: true });
         }
       }
     } catch (_) {}
@@ -77292,6 +77299,31 @@ function openServerOrigin(raw) {
   color: var(--ink-2, #9aa0a6);
   line-height: 1.4;
 }
+/* Vector collections: table on desktop, stacked cards on phones (no clipped actions) */
+.fw-vc-wrap { overflow: auto; max-height: 24rem; }
+.fw-vc-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 720px) {
+  .fw-vc-wrap { overflow: visible; max-height: none; }
+  .fw-vc-table, .fw-vc-table tbody { display: block; width: 100% !important; }
+  .fw-vc-table thead { display: none; }
+  .fw-vc-table tr.fw-vc-row {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px;
+    padding: 12px; margin: 0 0 10px; box-sizing: border-box; min-width: 0;
+    border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 12px;
+  }
+  .fw-vc-table td { display: block; min-width: 0; padding: 0; overflow-wrap: anywhere; word-break: break-word; }
+  .fw-vc-table td.fw-vc-name { grid-column: 1 / 3; font-weight: 600; }
+  .fw-vc-table td.fw-vc-state { grid-column: 3; justify-self: end; text-align: right; font-size: 11px; }
+  .fw-vc-table td.fw-vc-project, .fw-vc-table td.fw-vc-domain { grid-row: 2; font-size: 11px; color: var(--ink-2, #9aa0a6); }
+  .fw-vc-table td.fw-vc-project { grid-column: 1 / 3; }
+  .fw-vc-table td.fw-vc-domain { grid-column: 3; justify-self: end; }
+  .fw-vc-table td.fw-vc-stat::before {
+    content: attr(data-label); display: block; font-size: 10px; text-transform: uppercase;
+    letter-spacing: .04em; color: var(--ink-2, #9aa0a6);
+  }
+  .fw-vc-table td.fw-vc-actions { grid-column: 1 / -1; }
+  .fw-vc-table td.fw-vc-actions .mini-btn { flex: 1 1 calc(50% - 6px); min-width: 0; min-height: 36px; white-space: normal; }
+}
 .fw-wave-status.is-ok { color: var(--ok, #34b37e); }
 .fw-wave-status.is-warn { color: var(--amber, #e89b3c); }
 .fw-wave-status.is-err { color: var(--danger, #e05252); }
@@ -78589,19 +78621,38 @@ function openServerOrigin(raw) {
       const number = n => Number.isFinite(n) ? n.toLocaleString() : "Unknown";
       collections.forEach(row => {
         const tr = rows.insertRow();
+        tr.className = "fw-vc-row";
         const state = !row.enabled ? "Disabled" :
           row.domain === "personal" && !res.data.personal_enabled ? "Personal RAG off" : "Enabled";
         const updated = row.updated_at ? new Date(row.updated_at).toLocaleString() : "Unknown";
-        [row.project_id || "Shared", row.domain, row.name + (row.id ? " (" + row.id + ")" : ""),
-          number(row.vectors), number(row.on_disk_bytes), updated, state].forEach(value => {
-          tr.insertCell().textContent = value;
+        [["project", "Project", row.project_id || "Shared"], ["domain", "Domain", row.domain],
+          ["name", "Name", row.name + (row.id ? " (" + row.id + ")" : "")],
+          ["stat", "Vectors", number(row.vectors)], ["stat", "Bytes", number(row.on_disk_bytes)],
+          ["stat", "Updated", updated], ["state", "State", state]].forEach(([kind, label, value]) => {
+          const cell = tr.insertCell();
+          cell.className = "fw-vc-" + kind;
+          cell.dataset.label = label;
+          cell.textContent = value;
         });
+        const actions = tr.insertCell();
+        actions.className = "fw-vc-actions";
         const button = document.createElement("button");
         button.className = "mini-btn";
         button.type = "button";
         button.textContent = "Edit";
         button.addEventListener("click", () => edit(row));
-        tr.insertCell().appendChild(button);
+        const toggle = document.createElement("button");
+        toggle.className = "mini-btn";
+        toggle.type = "button";
+        toggle.textContent = row.enabled ? "Disable" : "Enable";
+        toggle.addEventListener("click", async () => {
+          if (busy) return;
+          toggle.disabled = true;
+          const ok = await setVectorCollectionEnabled(row, !row.enabled);
+          if (!ok) setStatus(status, "Could not change this collection. Check the daemon connection.", "is-err");
+          await refresh(ok);
+        });
+        actions.append(button, toggle);
       });
       setStatus(status, saved ? "Collection saved." : "Unknown means no index or count available.", "");
     }
@@ -78636,6 +78687,15 @@ function openServerOrigin(raw) {
     document.getElementById("fwVectorCancel").addEventListener("click", () => { form.hidden = true; });
     document.getElementById("fwVectorReload").addEventListener("click", () => refresh(false));
     panel.addEventListener("toggle", () => { if (panel.open) refresh(false); });
+    window.__fwRefreshVectorCatalog = () => (panel.open ? refresh(false) : undefined);
+  }
+
+  // Enable or disable one collection through the existing configure endpoint.
+  async function setVectorCollectionEnabled(row, enabled) {
+    const key = { project_id: row.project_id, domain: row.domain, id: row.id || null };
+    const res = await apiJson("/v1/rag/collections", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "configure", collection: { key, name: row.name, enabled } }) });
+    return !!(res.ok && res.data && res.data.ok);
   }
 
   function windowUpdate(policy, flags, rows) {
@@ -78720,6 +78780,7 @@ function openServerOrigin(raw) {
     async function sync(update) {
       if (reload.disabled) return;
       fields.disabled = reload.disabled = true;
+      if (!data) status.textContent = "Loading context window settings\u2026";
       const path = "/v1/context-policy";
       try {
         const res = await (update ? putSettings(path, update) : apiJsonLive(path));
@@ -78739,6 +78800,8 @@ function openServerOrigin(raw) {
       } finally {
         reload.disabled = false;
         fields.disabled = !data;
+        // Never show a dead empty form: the controls appear only once the daemon returned real settings.
+        fields.hidden = !data;
       }
     }
     reload.onclick = () => sync();
@@ -78812,6 +78875,11 @@ function openServerOrigin(raw) {
       if (res.ok && res.data && res.data.policy) {
         policy = res.data.policy;
         setStatus(status, "Personal RAG settings saved.", "is-ok");
+        if (policy.pc_indexing_enabled === true) {
+          // Best effort: never blocks or fails the save on older daemons.
+          const turnedOn = await enablePersonalVectorCollections();
+          if (turnedOn > 0) setStatus(status, "Personal RAG settings saved. Personal vector collection enabled.", "is-ok");
+        }
       } else {
         setStatus(status, res.status === 400
           ? "Check the absolute paths and shorten long lists before saving."
@@ -78819,6 +78887,20 @@ function openServerOrigin(raw) {
       }
       setBusy(false);
     });
+  }
+
+  // Personal RAG on => the `personal` vector collection should be on too; returns how many were enabled.
+  async function enablePersonalVectorCollections() {
+    let enabledCount = 0;
+    try {
+      const res = await apiJsonLive("/v1/rag/collections");
+      const list = res && res.ok && res.data && Array.isArray(res.data.collections) ? res.data.collections : [];
+      for (const row of list) {
+        if (row && row.domain === "personal" && !row.enabled && await setVectorCollectionEnabled(row, true)) enabledCount++;
+      }
+      if (enabledCount && typeof window.__fwRefreshVectorCatalog === "function") window.__fwRefreshVectorCatalog();
+    } catch (_) {}
+    return enabledCount;
   }
 
   function bindStandingGrants() {
