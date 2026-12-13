@@ -4,6 +4,12 @@
 //! wire framing with strict CR/LF injection sanitization, bounded `Last-Event-ID`
 //! ring-buffer replay for reconnecting clients, and bounded per-subscriber queues
 //! that cleanly disconnect slow consumers instead of growing RAM unboundedly.
+//!
+//! Subscribe before fetching a snapshot. Discard events through its cursor and
+//! apply later IDs once, in order. Sequenced payloads include transport metadata
+//! with per-domain revisions and publication time. On resnapshot_required,
+//! invalidate the old baseline and repeat the snapshot handshake. The oldest
+//! available cursor names the first retained event, or null for an empty ring.
 #![forbid(unsafe_code)]
 
 use crate::http::{self, BearerToken, Response};
@@ -24,13 +30,9 @@ use std::{
 /// Canonical route for the bearer-authenticated SSE event stream.
 pub const SSE_STREAM_PATH: &str = "/v1/events/stream";
 /// Default number of recent sequenced events retained for `Last-Event-ID` replay.
-/// Bounded to keep retained event payloads small on constrained hosts; a client
-/// that falls further behind either resumes cleanly via the bounded delta key ring
-/// or receives a `stream_reset` event.
+/// Gaps beyond this window require a fresh snapshot.
 pub const DEFAULT_REPLAY_CAPACITY: usize = 32;
-/// Maximum number of distinct entity keys tracked in the SSE delta resume map.
-/// Prevents streaming bursts on a handful of active entities from forcing
-/// `stream_reset` full-reload storms when a client reconnects within the key window.
+/// The changed-key index is advisory and cannot prove continuity of incremental events.
 pub const SSE_DELTA_KEY_RING_CAPACITY: usize = 50;
 /// Default maximum number of unread live events buffered per subscriber before eviction.
 pub const DEFAULT_SUBSCRIBER_QUEUE_CAPACITY: usize = 64;
@@ -50,7 +52,8 @@ const SHUTDOWN_POLL_INTERVAL_MS: u64 = 250;
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Control SSE `event:` name emitted when `Last-Event-ID` cannot be seamlessly resumed.
 pub const STREAM_RESET_EVENT: &str = "stream_reset";
-/// Terminal SSE `event:` name emitted before closing a slow consumer evicted for lag.
+/// Recovery metadata for a missing cursor or slow reader.
+pub const RESNAPSHOT_REQUIRED_EVENT: &str = "resnapshot_required";
 pub const LAGGED_EVENT: &str = "lagged";
 
 const TRUNCATED_FIELD_MAX_BYTES: usize = 128;
@@ -387,6 +390,16 @@ impl LiveEvent {
         }
     }
 
+    fn domain(&self) -> &'static str {
+        match self {
+            Self::ThreadMessageDelta { .. } => "thread",
+            Self::DelegateStateChanged { .. } => "delegate",
+            Self::LocalReadingUpdated { .. } => "reading",
+            Self::Heartbeat { .. } => "heartbeat",
+            Self::HarnessPromptStarted { .. } | Self::HarnessPromptFinished { .. } => "harness",
+        }
+    }
+
     /// Deterministic SSE `event:` name for this variant.
     pub fn event_name(&self) -> &'static str {
         match self {
@@ -458,6 +471,10 @@ impl LiveEvent {
 /// A published [`LiveEvent`] assigned a bus-instance epoch and strictly increasing sequence ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SequencedEvent {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub published_at_ms: i64,
     pub epoch: String,
     pub id: u64,
     pub event: LiveEvent,
@@ -471,7 +488,22 @@ impl SequencedEvent {
 
     /// Encode this event as a deterministic `text/event-stream` wire frame ending in `\n\n`.
     pub fn to_sse_frame(&self) -> String {
-        format_live_event_frame(Some(&self.wire_id()), &self.event)
+        let cursor = self.wire_id();
+        let event = self.event.sanitized();
+        let correlation = match &event {
+            LiveEvent::ThreadMessageDelta { message_id, .. } => message_id,
+            LiveEvent::DelegateStateChanged { task_id, .. } => task_id,
+            LiveEvent::HarnessPromptStarted { request_id, .. }
+            | LiveEvent::HarnessPromptFinished { request_id, .. } => request_id,
+            _ => &cursor,
+        };
+        let mut data = serde_json::to_value(&event).expect("serializable event");
+        data["transport"] = serde_json::json!({
+            "domain": event.domain(), "revision": self.revision, "cursor": cursor,
+            "origin": "fw-daemon", "correlation_id": correlation,
+            "freshness": {"published_at_ms": self.published_at_ms}
+        });
+        format_sse_frame(Some(&cursor), Some(event.event_name()), &data.to_string())
     }
 }
 
@@ -558,6 +590,11 @@ pub fn format_lagged_frame() -> String {
 pub struct LastEventId {
     pub epoch: Option<String>,
     pub seq: u64,
+}
+
+// A supplied but unreadable cursor must fail the epoch check, never start live-only.
+pub(crate) fn request_cursor(raw: Option<&str>) -> Option<LastEventId> {
+    raw.map(|value| parse_last_event_id(Some(value)).unwrap_or_else(|| LastEventId::legacy(0)))
 }
 
 impl LastEventId {
@@ -851,6 +888,7 @@ impl SubscriberInner {
 
 struct BusState {
     next_id: u64,
+    revisions: HashMap<&'static str, u64>,
     next_sub_id: u64,
     closed: bool,
     replay: VecDeque<SequencedEvent>,
@@ -879,50 +917,6 @@ fn record_delta_key(state: &mut BusState, key: DeltaKey, seq: u64, capacity: usi
         state.delta_evicted_through_seq = state.delta_evicted_through_seq.max(oldest_seq);
     }
     state.delta_keys.insert(key, seq);
-}
-
-/// Attempt a clean key-delta resume when `cursor_seq` fell off the bounded replay ring.
-///
-/// Succeeds only when:
-/// 1. The replay ring is non-empty (`replay_capacity == 0` always fails closed).
-/// 2. No key updated after `cursor_seq` has been evicted from the bounded delta key map.
-/// 3. Every entity key with `last_seq > cursor_seq` still has its latest event inside
-///    `state.replay`, proving every evicted event after `cursor_seq` was superseded by a
-///    newer event for the same key.
-fn try_delta_resume(state: &BusState, cursor_seq: u64) -> Option<Vec<SequencedEvent>> {
-    let oldest_replay_id = state.replay.front()?.id;
-    if cursor_seq < state.delta_evicted_through_seq {
-        return None;
-    }
-
-    let mut changed_seqs = Vec::new();
-    for &last_seq in state.delta_keys.values() {
-        if last_seq > cursor_seq {
-            if last_seq < oldest_replay_id {
-                return None;
-            }
-            changed_seqs.push(last_seq);
-        }
-    }
-
-    if changed_seqs.is_empty() {
-        // Only stateless heartbeats occurred since cursor_seq; advance cleanly without reset.
-        return state.replay.back().cloned().map(|ev| vec![ev]);
-    }
-
-    changed_seqs.sort_unstable();
-    let mut out = Vec::with_capacity(changed_seqs.len());
-    let mut needed_idx = 0usize;
-    for ev in &state.replay {
-        if needed_idx < changed_seqs.len() && ev.id == changed_seqs[needed_idx] {
-            out.push(ev.clone());
-            needed_idx += 1;
-        }
-    }
-    if needed_idx != changed_seqs.len() {
-        return None;
-    }
-    Some(out)
 }
 
 static NEXT_EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1005,6 +999,7 @@ impl EventBus {
                 config,
                 state: Mutex::new(BusState {
                     next_id: 0,
+                    revisions: HashMap::new(),
                     next_sub_id: 0,
                     closed: false,
                     replay: VecDeque::with_capacity(
@@ -1061,7 +1056,11 @@ impl EventBus {
     fn publish_bounded(&self, event: LiveEvent) -> SequencedEvent {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.next_id = state.next_id.saturating_add(1);
+        let revision = state.revisions.entry(event.domain()).or_default();
+        *revision = revision.saturating_add(1);
         let sequenced = SequencedEvent {
+            revision: *revision,
+            published_at_ms: Utc::now().timestamp_millis(),
             epoch: self.inner.epoch.clone(),
             id: state.next_id,
             event,
@@ -1124,7 +1123,6 @@ impl EventBus {
 
         let mut replay_backlog = VecDeque::new();
         let mut replay_truncated = false;
-        let mut delta_resumed = false;
         let mut stream_reset_reason = None;
         if let Some(cursor) = last_event_id {
             if cursor.epoch.as_deref() != Some(self.inner.epoch.as_str()) {
@@ -1139,24 +1137,11 @@ impl EventBus {
                     .replay
                     .front()
                     .is_some_and(|oldest| oldest.id <= first_needed);
-                if ring_covers {
-                    for ev in &state.replay {
-                        if ev.id > cursor.seq {
-                            replay_backlog.push_back(ev.clone());
-                        }
-                    }
-                } else if let Some(delta_events) = try_delta_resume(&state, cursor.seq) {
-                    delta_resumed = true;
-                    replay_backlog.extend(delta_events);
-                } else {
+                if !ring_covers {
                     replay_truncated = true;
                     stream_reset_reason = Some(StreamResetReason::ReplayEvicted);
-                    for ev in &state.replay {
-                        if ev.id > cursor.seq {
-                            replay_backlog.push_back(ev.clone());
-                        }
-                    }
                 }
+                replay_backlog.extend(state.replay.iter().filter(|ev| ev.id > cursor.seq).cloned());
             }
         }
 
@@ -1173,7 +1158,6 @@ impl EventBus {
             inner: sub_inner,
             replay_backlog,
             replay_truncated,
-            delta_resumed,
             stream_reset_reason,
             reset_frame_emitted: false,
         })
@@ -1286,22 +1270,34 @@ pub struct EventSubscription {
     inner: Arc<SubscriberInner>,
     replay_backlog: VecDeque<SequencedEvent>,
     replay_truncated: bool,
-    delta_resumed: bool,
     stream_reset_reason: Option<StreamResetReason>,
     reset_frame_emitted: bool,
 }
 
+#[derive(Serialize)]
+struct ResnapshotRequired {
+    reason: &'static str,
+    oldest_available_cursor: Option<String>,
+    current_cursor: String,
+}
+
 impl EventSubscription {
+    fn recovery_frame(&self, reason: &'static str) -> String {
+        let state = self.bus.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let recovery = ResnapshotRequired {
+            reason,
+            oldest_available_cursor: state.replay.front().map(SequencedEvent::wire_id),
+            current_cursor: format_event_id(self.bus.epoch(), state.next_id),
+        };
+        drop(state);
+        let data = serde_json::to_string(&recovery).expect("serializable recovery");
+        format_sse_frame(None, Some(RESNAPSHOT_REQUIRED_EVENT), &data)
+    }
+
     /// True when the requested `Last-Event-ID` could not be seamlessly resumed (epoch
     /// mismatch/missing, future sequence ID, or evicted/disabled replay ring).
     pub fn replay_truncated(&self) -> bool {
         self.replay_truncated
-    }
-
-    /// True when `Last-Event-ID` fell off the replay ring but resumed cleanly via the
-    /// bounded 50-key delta map without emitting `stream_reset`.
-    pub fn delta_resumed(&self) -> bool {
-        self.delta_resumed
     }
 
     /// Reason a `stream_reset` control frame is required for this subscription, if any.
@@ -1484,7 +1480,7 @@ pub fn authorize_stream_request(raw: &[u8], token: Option<&BearerToken>) -> Stre
     }
     match head.method {
         "GET" => StreamRequestOutcome::Stream {
-            last_event_id: parse_last_event_id(head.last_event_id),
+            last_event_id: request_cursor(head.last_event_id),
         },
         "HEAD" => StreamRequestOutcome::Head(sse_handshake_response()),
         _ => StreamRequestOutcome::Reject(http::error(405, "method_not_allowed")),
@@ -1536,7 +1532,7 @@ pub fn stream_to_writer<W: Write>(
     let mut last_activity = Instant::now();
 
     if let Some(reason) = subscription.take_pending_reset_reason() {
-        let frame = format_stream_reset_frame(reason);
+        let frame = format_stream_reset_frame(reason) + &subscription.recovery_frame(reason.as_str());
         if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
             return StreamExit::IoError;
         }
@@ -1572,7 +1568,7 @@ pub fn stream_to_writer<W: Write>(
                 }
             }
             RecvOutcome::Lagged => {
-                let frame = format_lagged_frame();
+                let frame = format_lagged_frame() + &subscription.recovery_frame("subscriber_lagged");
                 let _ = writer.write_all(frame.as_bytes());
                 let _ = writer.flush();
                 return StreamExit::Lagged;
@@ -1615,6 +1611,61 @@ mod tests {
     use std::thread;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn recovery_data(text: &str) -> Value {
+        let marker = "event: resnapshot_required\ndata: ";
+        assert_eq!(text.matches(marker).count(), 1);
+        serde_json::from_str(text.split_once(marker).unwrap().1.lines().next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn malformed_cursor_requires_recovery_but_absent_cursor_starts_live() {
+        let bus = EventBus::new();
+        assert!(bus.subscribe(request_cursor(Some("broken"))).unwrap().replay_truncated());
+        assert!(!bus.subscribe(request_cursor(None)).unwrap().replay_truncated());
+    }
+
+    #[test]
+    fn replay_and_live_share_stable_domain_metadata_without_duplicates() {
+        let bus = EventBus::new();
+        let first = bus.publish(LiveEvent::heartbeat_now());
+        let second = bus.publish(LiveEvent::LocalReadingUpdated {
+            snapshot: json!({}), updated_at: None,
+        });
+        let mut sub = bus.subscribe(Some(LastEventId::with_epoch(bus.epoch(), first.id))).unwrap();
+        let third = bus.publish(LiveEvent::heartbeat_now());
+        assert_eq!((first.revision, second.revision, third.revision), (1, 1, 2));
+        for expected in [second, third] {
+            let Some(RecvOutcome::Event(actual)) = sub.try_recv() else { panic!("missing event") };
+            assert_eq!(actual.to_sse_frame(), expected.to_sse_frame());
+            let frame = actual.to_sse_frame();
+            let data: Value = serde_json::from_str(frame.split_once("data: ").unwrap().1).unwrap();
+            assert_eq!(data["transport"]["cursor"], actual.wire_id());
+            assert_eq!(data["transport"]["revision"], actual.revision);
+        }
+        assert_eq!(sub.try_recv(), None);
+    }
+
+    #[test]
+    fn default_slots_reclaim_on_disconnect_and_overflow() {
+        let bus = EventBus::new();
+        let mut slots: Vec<_> = (0..64).map(|_| bus.subscribe(None).unwrap()).collect();
+        assert!(matches!(bus.subscribe(None), Err(SubscribeError::TooManySubscribers)));
+        slots.pop();
+        slots.push(bus.subscribe(None).unwrap());
+        for _ in 0..DEFAULT_SUBSCRIBER_QUEUE_CAPACITY {
+            bus.publish(LiveEvent::heartbeat_now());
+        }
+        assert_eq!(slots[0].inner.state.lock().unwrap().queue.len(), DEFAULT_SUBSCRIBER_QUEUE_CAPACITY);
+        bus.publish(LiveEvent::heartbeat_now());
+        assert!(slots[0].inner.state.lock().unwrap().queue.is_empty());
+        assert_eq!(bus.subscriber_count(), 0);
+        let replacement = bus.subscribe(None).unwrap();
+        drop(slots);
+        assert_eq!(bus.subscriber_count(), 1);
+        drop(replacement);
+        assert_eq!(bus.subscriber_count(), 0);
+    }
 
     fn bearer() -> BearerToken {
         BearerToken::new(TOKEN).unwrap()
@@ -1668,6 +1719,8 @@ mod tests {
             let seq = SequencedEvent {
                 epoch: "0123456789abcdef".into(),
                 id,
+                revision: 1,
+                published_at_ms: 1_797_000_005_000,
                 event: event.clone(),
             };
             let frame = seq.to_sse_frame();
@@ -2043,6 +2096,9 @@ mod tests {
             StreamExit::Lagged
         );
         let text = String::from_utf8(out).unwrap();
+        let metadata = recovery_data(&text);
+        assert_eq!(metadata["reason"], "subscriber_lagged");
+        assert_eq!(metadata["current_cursor"], format_event_id(bus_lag.epoch(), 2));
         assert!(
             text.contains("\r\n\r\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
             "{text:?}"
@@ -2515,7 +2571,7 @@ mod tests {
     }
 
     #[test]
-    fn delta_key_ring_resumes_streaming_bursts_without_stream_reset() {
+    fn delta_keys_cannot_reconstruct_missing_message_chunks() {
         const {
             assert!(SSE_DELTA_KEY_RING_CAPACITY == 50);
         }
@@ -2553,7 +2609,7 @@ mod tests {
         assert_eq!(bus.delta_key_len(), 3);
 
         // Client last saw seq 5, well behind the 32-event replay ring (29..=60).
-        // Delta resume recovers the latest state for each changed key with no stream_reset.
+        // The index knows the newest keys but cannot recover incremental text.
         let changed = bus.delta_keys_since(5).expect("within 50-key delta window");
         let changed_names: Vec<String> = changed.iter().map(|(k, _)| k.as_key_string()).collect();
         assert_eq!(
@@ -2568,9 +2624,8 @@ mod tests {
         let mut sub = bus
             .subscribe(Some(LastEventId::with_epoch(&epoch, 5)))
             .unwrap();
-        assert!(!sub.replay_truncated());
-        assert!(sub.delta_resumed());
-        assert_eq!(sub.stream_reset_reason(), None);
+        assert!(sub.replay_truncated());
+        assert_eq!(sub.stream_reset_reason(), Some(StreamResetReason::ReplayEvicted));
 
         bus.close();
         let mut out = Vec::new();
@@ -2585,15 +2640,10 @@ mod tests {
         );
         assert_eq!(exit, StreamExit::BusClosed);
         let text = String::from_utf8(out).unwrap();
-        assert!(
-            !text.contains("event: stream_reset"),
-            "streaming burst within key delta window must not trigger stream_reset: {text:?}"
-        );
-        assert!(text.contains(&format!("id: {epoch}-{}\n", total - 2)));
-        assert!(text.contains(&format!("id: {epoch}-{}\n", total - 1)));
-        assert!(text.contains(&format!("id: {epoch}-{total}\n")));
-        // Only the 3 latest per-key events should be emitted, not all 32 ring entries.
-        assert_eq!(text.matches("\nid: ").count(), 3, "{text:?}");
+        let recovery = recovery_data(&text);
+        assert_eq!(recovery["oldest_available_cursor"], format!("{epoch}-29"));
+        assert_eq!(recovery["current_cursor"], format!("{epoch}-{total}"));
+        assert_eq!(recovery["reason"], "replay_evicted");
     }
 
     #[test]
@@ -2619,7 +2669,6 @@ mod tests {
             .subscribe(Some(LastEventId::with_epoch(&epoch, 5)))
             .unwrap();
         assert!(evicted.replay_truncated());
-        assert!(!evicted.delta_resumed());
         assert_eq!(
             evicted.stream_reset_reason(),
             Some(StreamResetReason::ReplayEvicted)
@@ -2648,7 +2697,6 @@ mod tests {
             )))
             .unwrap();
         assert!(sub_mixed.replay_truncated());
-        assert!(!sub_mixed.delta_resumed());
         assert_eq!(
             sub_mixed.stream_reset_reason(),
             Some(StreamResetReason::ReplayEvicted)
