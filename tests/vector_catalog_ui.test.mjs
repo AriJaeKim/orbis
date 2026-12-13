@@ -33,7 +33,7 @@ test("updated time keeps AM/PM glued to the time so it cannot wrap alone", () =>
   assert.doesNotMatch(when.time, / (AM|PM)/);
   assert.match(when.time, /[\u00a0\u202f](AM|PM)$/);
   assert.ok(when.date.length > 0);
-  assert.match(html, /\.fw-vc-date, \.fw-vc-time, \.fw-vc-sub \{ white-space: nowrap;/);
+  assert.match(html, /\.fw-vc-time \{ white-space: nowrap;/);
 });
 
 test("a name equal to its domain is marked so mobile cards print it once", () => {

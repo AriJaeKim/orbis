@@ -363,7 +363,7 @@ fn docs_index_stats(entry: &Entry, root: &Path, deadline: Instant) -> Option<Val
     }
     let (size, modified) = vector_file_stats(&path)?;
     let probe = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
-        .then(|| rag_sqlite::probe_sqlite_stats_native(&path))
+        .then(|| rag_sqlite::probe_sqlite_stats_native_until(&path, deadline))
         .flatten();
     Some(json!({
         "vectors": probe.as_ref().and_then(|p| p.vectors),
