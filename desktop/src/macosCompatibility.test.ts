@@ -1,3 +1,4 @@
+import { readCss } from "./__tests__/readCss";
 import { beforeAll, expect, it, vi } from "vitest";
 
 let html: string;
@@ -31,9 +32,9 @@ it.each(["sc", "mount"])("zooms %s with Command or Control and leaves ordinary s
   expect(zoom.mock.calls[1]).toEqual(zoom.mock.calls[0]);
 });
 
-it("pairs backdrop filters with identical WebKit values, including resets", () => {
+it("pairs backdrop filters with identical WebKit values, including resets", async () => {
   const styles = Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi), m => m[1]);
-  styles.push(read("src/components/theme-studio/theme-studio.css"),
+  styles.push(await readCss("components/theme-studio/theme-studio.css"),
     read("src/components/orbis-flowchart/orbisFlowchart.css"));
   let checked = 0;
   for (const css of styles) {

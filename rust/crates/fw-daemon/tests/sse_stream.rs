@@ -436,11 +436,12 @@ fn tcp_sse_slow_consumer_backpressure_evicts_and_closes_cleanly() {
         assert!(received.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(
             received
-                .ends_with("\r\n\r\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
+                .contains("\r\n\r\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
             "lagged subscriber must receive terminal lagged frame and disconnect: {received:?}"
         );
         assert!(
-            !received.contains("thread_message_delta"),
+            received.contains("event: resnapshot_required\n")
+                && !received.contains("thread_message_delta"),
             "lagged subscriber must disconnect without unbounded delivery: {received:?}"
         );
     }
@@ -725,6 +726,10 @@ fn tcp_sse_emits_stream_reset_on_epoch_mismatch_future_id_and_evicted_ring_gap()
             reset,
             "event: stream_reset\ndata: {\"reason\":\"epoch_mismatch\"}\n\n"
         );
+        let recovery = read_sse_frame(&mut reader).expect("expected recovery metadata");
+        assert!(recovery.starts_with("event: resnapshot_required\ndata: "));
+        assert!(recovery.contains("oldest_available_cursor"));
+        assert!(recovery.contains("current_cursor"));
 
         wait_until(Duration::from_secs(2), || new_bus.subscriber_count() == 1);
         new_bus.publish(LiveEvent::DelegateStateChanged {
@@ -776,6 +781,10 @@ fn tcp_sse_emits_stream_reset_on_epoch_mismatch_future_id_and_evicted_ring_gap()
             reset,
             "event: stream_reset\ndata: {\"reason\":\"sequence_ahead\"}\n\n"
         );
+        let recovery = read_sse_frame(&mut reader).expect("expected recovery metadata");
+        assert!(recovery.starts_with("event: resnapshot_required\ndata: "));
+        assert!(recovery.contains("oldest_available_cursor"));
+        assert!(recovery.contains("current_cursor"));
 
         drop(reader);
         bus.close();
@@ -826,6 +835,10 @@ fn tcp_sse_emits_stream_reset_on_epoch_mismatch_future_id_and_evicted_ring_gap()
             reset,
             "event: stream_reset\ndata: {\"reason\":\"replay_evicted\"}\n\n"
         );
+        let recovery = read_sse_frame(&mut reader).expect("expected recovery metadata");
+        assert!(recovery.starts_with("event: resnapshot_required\ndata: "));
+        assert!(recovery.contains("oldest_available_cursor"));
+        assert!(recovery.contains("current_cursor"));
         let f4 = read_sse_frame(&mut reader).expect("expected replayed event 4");
         assert!(f4.contains(&format!("id: {epoch}-4\n")));
         let f5 = read_sse_frame(&mut reader).expect("expected replayed event 5");

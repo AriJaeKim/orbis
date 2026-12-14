@@ -600,6 +600,10 @@ daemon reads the previous snapshot's value first. A failed write keeps the newes
 the next poll, and on shutdown once the running tick has ended. A tick still in flight changes nothing.
 `coach_intake.py tick`, `run` and the daemon's `--once` never write the snapshot.
 
+The Rust dashboard's Run Tick Now reads pending approvals and saves the result separately in
+`coach_manual_tick.json`. It does not schedule or execute intake. The card prefers the automatic
+snapshot, including stale or failed attempts, and shows a manual refresh when only that is available.
+
 For dispatch, set the lesson and intake modes to `on`, enable the lesson MCP tools, and set `intake.channel`
 to the absolute path shared by the bridge and the pinned MCP servers. In private local config, set
 `loop.proposer` to the proposer prefix and add a `loop.targets` entry per approved thread. Each entry maps

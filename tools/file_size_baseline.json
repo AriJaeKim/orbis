@@ -102,12 +102,6 @@
       "lineage_id": "desktop/src/components/cloud-hud/TeamCloudCollaborationPanel.tsx",
       "mode": "advisory"
     },
-    "desktop/src/components/cloud-hud/cloud-hud.css": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 658,
-      "lineage_id": "desktop/src/components/cloud-hud/cloud-hud.css",
-      "mode": "advisory"
-    },
     "desktop/src/components/cloud-hud/cloudHudState.ts": {
       "advisory_until": "2027-03-31",
       "initial_lines": 652,
@@ -124,12 +118,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 571,
       "lineage_id": "desktop/src/components/commercial-ops/HealthProbeAndSupportCard.tsx",
-      "mode": "advisory"
-    },
-    "desktop/src/components/commercial-ops/commercial-ops.css": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 609,
-      "lineage_id": "desktop/src/components/commercial-ops/commercial-ops.css",
       "mode": "advisory"
     },
     "desktop/src/components/commercial-ops/commercialOps.test.tsx": {
@@ -174,12 +162,6 @@
       "lineage_id": "desktop/src/components/layout-canvas/DesktopLayoutCanvas.tsx",
       "mode": "advisory"
     },
-    "desktop/src/components/layout-canvas/layout-canvas.css": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 849,
-      "lineage_id": "desktop/src/components/layout-canvas/layout-canvas.css",
-      "mode": "advisory"
-    },
     "desktop/src/components/layout-canvas/layoutCanvas.test.tsx": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1955,
@@ -196,12 +178,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 681,
       "lineage_id": "desktop/src/components/live-chat/LiveChatComposerPanel.tsx",
-      "mode": "advisory"
-    },
-    "desktop/src/components/live-chat/live-chat.css": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 688,
-      "lineage_id": "desktop/src/components/live-chat/live-chat.css",
       "mode": "advisory"
     },
     "desktop/src/components/live-chat/liveChatState.ts": {
@@ -246,12 +222,6 @@
       "lineage_id": "desktop/src/components/orbit/OrbitConstellationPanel.tsx",
       "mode": "advisory"
     },
-    "desktop/src/components/orchestrator-page/OrchestratorPage.tsx": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 507,
-      "lineage_id": "desktop/src/components/orchestrator-page/OrchestratorPage.tsx",
-      "mode": "advisory"
-    },
     "desktop/src/components/pro-power/ProPowerPanel.tsx": {
       "advisory_until": "2027-03-31",
       "initial_lines": 607,
@@ -276,18 +246,6 @@
       "lineage_id": "desktop/src/components/pro-routing/ProRoutingPanel.tsx",
       "mode": "advisory"
     },
-    "desktop/src/components/pro-routing/proRoutingModel.ts": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 745,
-      "lineage_id": "desktop/src/components/pro-routing/proRoutingModel.ts",
-      "mode": "advisory"
-    },
-    "desktop/src/components/provider-connect/ProviderConnectPanel.tsx": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 664,
-      "lineage_id": "desktop/src/components/provider-connect/ProviderConnectPanel.tsx",
-      "mode": "advisory"
-    },
     "desktop/src/components/provider-connect/providerConnectPanelModel.ts": {
       "advisory_until": "2027-03-31",
       "initial_lines": 866,
@@ -298,18 +256,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 881,
       "lineage_id": "desktop/src/components/rag-directory/ragDirectoryModel.ts",
-      "mode": "advisory"
-    },
-    "desktop/src/components/rag-visualizer/ragVisualizerModel.ts": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 581,
-      "lineage_id": "desktop/src/components/rag-visualizer/ragVisualizerModel.ts",
-      "mode": "advisory"
-    },
-    "desktop/src/components/rule-builder/guardPreview.ts": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 756,
-      "lineage_id": "desktop/src/components/rule-builder/guardPreview.ts",
       "mode": "advisory"
     },
     "desktop/src/components/rule-builder/ruleBuilderModel.ts": {
@@ -342,12 +288,6 @@
       "lineage_id": "desktop/src/components/theme-studio/companionState.ts",
       "mode": "advisory"
     },
-    "desktop/src/components/theme-studio/theme-studio.css": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 760,
-      "lineage_id": "desktop/src/components/theme-studio/theme-studio.css",
-      "mode": "advisory"
-    },
     "desktop/src/components/theme-studio/themeStudio.test.tsx": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1047,
@@ -376,12 +316,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 885,
       "lineage_id": "desktop/src/components/timeline/PrioritizationMvpBoard.tsx",
-      "mode": "advisory"
-    },
-    "desktop/src/components/timeline/timeline.css": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1407,
-      "lineage_id": "desktop/src/components/timeline/timeline.css",
       "mode": "advisory"
     },
     "desktop/src/components/token-economics/tokenEconomics.test.tsx": {
@@ -666,12 +600,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/meters.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/model_catalog_routes.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 937,
-      "lineage_id": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/modular_choices.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 2203,
@@ -938,13 +866,25 @@
     }
   },
   "retired_lineages": {
+    "desktop/src/components/cloud-hud/cloud-hud.css": "desktop/src/components/cloud-hud/cloud-hud.css",
+    "desktop/src/components/commercial-ops/commercial-ops.css": "desktop/src/components/commercial-ops/commercial-ops.css",
+    "desktop/src/components/layout-canvas/layout-canvas.css": "desktop/src/components/layout-canvas/layout-canvas.css",
+    "desktop/src/components/live-chat/live-chat.css": "desktop/src/components/live-chat/live-chat.css",
+    "desktop/src/components/orchestrator-page/OrchestratorPage.tsx": "desktop/src/components/orchestrator-page/OrchestratorPage.tsx",
     "desktop/src/components/pretool-settings/preToolSettingsModel.ts": "desktop/src/components/pretool-settings/preToolSettingsModel.ts",
+    "desktop/src/components/pro-routing/proRoutingModel.ts": "desktop/src/components/pro-routing/proRoutingModel.ts",
+    "desktop/src/components/provider-connect/ProviderConnectPanel.tsx": "desktop/src/components/provider-connect/ProviderConnectPanel.tsx",
     "desktop/src/components/rag-directory/RagDirectoryPanel.tsx": "desktop/src/components/rag-directory/RagDirectoryPanel.tsx",
+    "desktop/src/components/rag-visualizer/ragVisualizerModel.ts": "desktop/src/components/rag-visualizer/ragVisualizerModel.ts",
     "desktop/src/components/rule-builder/RuleBuilderPanel.tsx": "desktop/src/components/rule-builder/RuleBuilderPanel.tsx",
+    "desktop/src/components/rule-builder/guardPreview.ts": "desktop/src/components/rule-builder/guardPreview.ts",
+    "desktop/src/components/theme-studio/theme-studio.css": "desktop/src/components/theme-studio/theme-studio.css",
+    "desktop/src/components/timeline/timeline.css": "desktop/src/components/timeline/timeline.css",
     "desktop/src/prompterShell.ts": "desktop/src/prompterShell.ts",
     "desktop/src/threadsWorkspaceModel.ts": "desktop/src/threadsWorkspaceModel.ts",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
+    "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
     "rust/crates/fw-daemon/src/runtime.rs": "rust/crates/fw-daemon/src/runtime.rs",
     "rust/crates/fw-daemon/src/schedules.rs": "rust/crates/fw-daemon/src/schedules.rs",

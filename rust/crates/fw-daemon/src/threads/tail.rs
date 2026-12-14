@@ -83,6 +83,10 @@ impl<'a> ReverseTailScanState<'a> {
                 return Err(err);
             }
         };
+        if self.is_first_complete_line && message.is_handoff_snapshot() {
+            // An interrupted automatic clear needs the full log and audit to reconcile.
+            return Ok(TailLineControl::NeedsFullRecovery);
+        }
         self.is_first_complete_line = false;
 
         if !self.seen_ids.insert(message.id.clone()) {

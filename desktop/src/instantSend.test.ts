@@ -62,7 +62,7 @@ function setup(width: number, overview: boolean) {
     const setStatus = noop, setOrchSendRunning = noop, createReplyActivityDetails = noop;
     const withMainConsole = rows => rows, renderThreadList = noop, renderSideChatsBar = noop;
     const sidebar = $("sidebar"), backdrop = null, orbitEngine = null, liveData = null;
-    const invalidateLiveRenderFingerprints = noop, saveLivePrefs = noop;`,
+    const invalidateLiveRenderFingerprints = noop, saveLivePrefs = noop, fwPanelReadsInvalidate = noop;`,
     section("window.switchTab = switchTab;", "function updateOrbitLauncherSummary("),
     section("function setDrawerOpen(open) {", "if (toggleBtn) toggleBtn.addEventListener"),
     section("function afterSendPaint(work) {", "function setStatus(label, tone"),
