@@ -234,7 +234,7 @@ fn drive_absolute(path: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-fn windows_prefix(path: &str) -> bool {
+pub(crate) fn windows_prefix(path: &str) -> bool {
     !path.starts_with('/') || path.starts_with("//")
 }
 
@@ -559,10 +559,21 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
             let enabled = installed_switch(&cli.config, &cli.module)?;
             config_with_switch(&doc, &cli.module, enabled)
         });
+    let mut data = Vec::new();
     let cfg = match cfg {
         Ok(c) if !c.enabled => return ALLOW.to_owned(),
         Ok(c) => c,
-        Err(_) => return envelope(&cli.module, "ask", "invalid_config", INVALID),
+        Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
+        Err(_) => {
+            if cli.module == prompt_cache_guard::MODULE_NAME {
+                // Even a partial event can identify an advisory-only submission.
+                let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
+                if prompt_cache_guard::is_prompt_submit(&data) {
+                    return ALLOW.to_owned();
+                }
+            }
+            return envelope(&cli.module, "ask", "invalid_config", INVALID);
+        }
     };
     let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
         || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
@@ -576,7 +587,6 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
             ask(&cli.module)
         }
     };
-    let mut data = Vec::new();
     let read = reader
         .take((cfg.input_limit + 1) as u64)
         .read_to_end(&mut data);

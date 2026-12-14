@@ -1,7 +1,7 @@
 //! Stateless prefix protection. Hosts supply the session and idle measurements.
 #![forbid(unsafe_code)]
 
-use crate::guards::{advisory, envelope, in_workspace, tool_path, Checked, ALLOW};
+use crate::guards::{advisory, envelope, in_workspace, tool_path, windows_prefix, Checked, ALLOW};
 use serde_json::Value;
 
 pub const MODULE_NAME: &str = "prompt_cache_guard";
@@ -14,6 +14,7 @@ const PREFIX_FILES: &[&str] = &[
     ".cursorrules",
     "user_global",
 ];
+const DRIVE_PREFIX_BYTES: usize = "C:".len();
 const EDIT_HINT: &str = "Editing prompt rules mid-session can invalidate the cached prefix. Defer the edit until a session boundary if possible.";
 const IDLE_HINT: &str = "Prompt cache may be cold after this idle gap. Compact the large context before continuing and keep the prompt prefix stable.";
 
@@ -33,13 +34,19 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     ) {
         return Ok(false);
     }
-    let path = tool_path(tool, &event["tool_input"])?.replace('\\', "/");
+    let raw_path = tool_path(tool, &event["tool_input"])?;
     let cwd = event["cwd"].as_str().filter(|cwd| !cwd.is_empty());
-    let leaf = path.rsplit('/').next().unwrap_or_default();
-    let leaf = if cwd.is_some_and(|dir| dir.starts_with('/') && !dir.starts_with("//")) {
-        leaf
+    let leaf = if cwd.is_none_or(windows_prefix) {
+        let path = match raw_path.as_bytes() {
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => &raw_path[DRIVE_PREFIX_BYTES..],
+            _ => raw_path,
+        };
+        path.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.'])
     } else {
-        leaf.trim_end_matches([' ', '.'])
+        raw_path.rsplit('/').next().unwrap_or_default()
     };
     if !PREFIX_FILES
         .iter()
@@ -47,7 +54,7 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     {
         return Ok(false);
     }
-    cwd.map_or(Ok(true), |dir| in_workspace(&path, dir))
+    cwd.map_or(Ok(true), |dir| in_workspace(raw_path, dir))
 }
 
 // An input error can leave only a prefix of the envelope. Inspect complete
@@ -64,17 +71,27 @@ pub(crate) fn is_prompt_submit(data: &[u8]) -> bool {
         }
 
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut seen_name = false;
             while let Some(key) = map.next_key::<String>()? {
-                if key == "hook_event_name" {
-                    *self.0 = map.next_value::<String>()? == "UserPromptSubmit";
-                    break;
+                match key.as_str() {
+                    "hook_event_name" if !seen_name => {
+                        seen_name = true;
+                        *self.0 = map.next_value::<String>()? == "UserPromptSubmit";
+                    }
+                    "hook_event_name" | "tool_name" | "tool_input" => {
+                        *self.0 = false;
+                        return Ok(());
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
                 }
-                map.next_value::<IgnoredAny>()?;
             }
             Ok(())
         }
     }
     let mut submit = false;
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     // The rest of the object may be incomplete after an I/O error.
     let _ = serde_json::Deserializer::from_slice(data).deserialize_map(EventName(&mut submit));
     submit
@@ -187,6 +204,9 @@ mod tests {
             ("/work/app", "/work/app2/AGENTS.md", false),
             ("/work/app", "../other/CLAUDE.md", false),
             ("/work/app", "./rules/GEMINI.md.", false),
+            ("/work/app", r"dir\AGENTS.md", false),
+            ("/work/app", "C:GEMINI.md", false),
+            (r"C:\work\app", r"\work\app\AGENTS.md", true),
             (r"C:\work\app", r"c:/WORK/app\sub/../GEMINI.md. ", true),
             (r"C:\work\other", r"C:\work\app\GEMINI.md", false),
             (r"C:\work\app", r"..\other\CLAUDE.md", false),
@@ -200,6 +220,30 @@ mod tests {
                 "{path} in {cwd}"
             );
         }
+    }
+
+    #[test]
+    fn ambiguous_windows_prefix_edits_require_confirmation() {
+        for path in [r"C:GEMINI.md", r"\\.\GEMINI.md"] {
+            let event = json!({"hook_event_name":"PreToolUse","session_id":"s",
+                "cwd":r"C:\work\app","tool_name":"Edit","tool_input":{"file_path":path}});
+            assert_eq!(prefix_edit(&event), Err(guards::Failure::Invalid), "{path}");
+        }
+    }
+
+    #[test]
+    fn partial_submit_requires_an_unambiguous_top_level_event() {
+        for data in [
+            r#"{"hook_event_name":"UserPromptSubmit","hook_event_name":"PreToolUse"}"#,
+            r#"{"hook_event_name":"UserPromptSubmit","hook_event_name":"UserPromptSubmit"}"#,
+            r#"{"hook_event_name":"UserPromptSubmit","tool_input":"#,
+            r#"{"tool_name":"Edit","hook_event_name":"UserPromptSubmit"}"#,
+        ] {
+            assert!(!is_prompt_submit(data.as_bytes()), "{data}");
+        }
+        assert!(is_prompt_submit(
+            br#"{"hook_event_name":"UserPromptSubmit","nested":{"tool_input":{}},"prompt":""#
+        ));
     }
 
     #[test]

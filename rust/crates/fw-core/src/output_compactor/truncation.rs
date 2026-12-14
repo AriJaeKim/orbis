@@ -109,7 +109,7 @@ fn enforce_max_bytes(
     }
 
     let budget = cap - worst_marker_len;
-    // Protect the head and tail first. Scan only the omitted middle, then
+    // Protect the head and tail first. Scan lines touching the middle, then
     // return unused diagnostic space to the edges.
     let diagnostic_budget = budget / DIAGNOSTIC_BUDGET_DIVISOR;
     let middle = omitted_span(&text, budget - diagnostic_budget);
@@ -180,19 +180,18 @@ fn omitted_span(text: &str, budget: usize) -> Range<usize> {
 fn diagnostic(line: &str) -> bool {
     // AssertionError and typed exceptions are covered by their suffixes.
     let lower = line.to_ascii_lowercase();
-    // Skip zero-count summary fields individually, so "0 failed; 1 error"
-    // still qualifies. A count ending in zero (e.g. 10 failed) is nonzero.
+    // Only a complete summary field is benign. A zero may also be a worker
+    // number or a column in a compiler diagnostic.
     static SUMMARY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\b0\s+(?:failed|failures?|errors?)\b").unwrap()
+        regex::Regex::new(r"^0\s+(?:failed|failures?|errors?)\.?$").unwrap()
     });
-    let cleaned = if lower.contains('0') {
-        SUMMARY.replace_all(&lower, "")
-    } else {
-        std::borrow::Cow::Borrowed(lower.as_str())
-    };
-    ["error", "fail", "panicked at", "traceback", "exception"]
-        .iter()
-        .any(|marker| cleaned.contains(marker))
+    lower.split([';', ',']).any(|field| {
+        let field = field.trim();
+        ["error", "fail", "panicked at", "traceback", "exception"]
+            .iter()
+            .any(|marker| field.contains(marker))
+            && !SUMMARY.is_match(field)
+    })
 }
 
 fn diagnostic_hunks(
@@ -206,19 +205,20 @@ fn diagnostic_hunks(
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut reserved = 0;
     let mut kept_lines = 0;
-    // Never promote a fragment of a line split by a UTF-8 edge cut.
-    let mut first = middle.start;
-    if first > 0 && !text[..first].ends_with('\n') {
-        first += text[middle.clone()]
+    // Inspect whole lines across provisional cuts. The final intersection
+    // with the omitted span keeps bytes already in the head or tail once.
+    let first = if text[middle.start..].starts_with('\n') {
+        middle.start + 1
+    } else {
+        text[..middle.start].rfind('\n').map_or(0, |i| i + 1)
+    };
+    let last = if text[..middle.end].ends_with('\n') {
+        middle.end
+    } else {
+        text[middle.end..]
             .find('\n')
-            .map_or(middle.len(), |i| i + 1);
-    }
-    let mut last = middle.end;
-    if last < text.len() && !text[..last].ends_with('\n') {
-        last = text[first..last]
-            .rfind('\n')
-            .map_or(first, |i| first + i + 1);
-    }
+            .map_or(text.len(), |i| middle.end + i + 1)
+    };
     let mut offset = first;
     for line in text[first..last].split_inclusive('\n') {
         let start = offset;
@@ -323,6 +323,26 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches(TRUNCATION_MARKER_PREFIX).count(), 1);
+    }
+
+    #[test]
+    fn diagnostic_crossing_the_provisional_head_survives_in_full() {
+        const CAP_BYTES: usize = 256;
+        const FIRST_LINE_CHARS: usize = 20;
+        const ERROR_LINE_BYTES: usize = 79;
+        let head = "a".repeat(FIRST_LINE_CHARS);
+        let prefix = "error: ";
+        let error = format!("{prefix}{}", "x".repeat(ERROR_LINE_BYTES - prefix.len()));
+        let input = format!("{head}\n{error}\n{}footer", "n".repeat(CAP_BYTES));
+        let (text, _, _) = truncate(input, Some(CAP_BYTES), 0, None);
+        assert!(text.starts_with(&format!("{head}\n{error}\n")), "{text}");
+        assert!(text.len() <= CAP_BYTES && text.ends_with("footer"));
+    }
+
+    #[test]
+    fn zero_identifiers_and_columns_are_not_summary_counts() {
+        assert!(diagnostic("worker 0 failed to load"));
+        assert!(diagnostic("src/main.rs:3:0 error: bad types"));
     }
 
     #[test]

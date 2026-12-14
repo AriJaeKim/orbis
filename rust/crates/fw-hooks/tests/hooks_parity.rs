@@ -143,10 +143,12 @@ fn advisory_errors_allow_and_strict_tool_failures_ask() {
         fs::write(&config, json!({"enabled":true,"limits":{"input_bytes":LIMIT_BYTES},
             "modules":{(module):settings}}).to_string()).unwrap();
         let pre = br#"{"hook_event_name":"PreToolUse","tool_input":{},"session_id":"s","tool_name":"edit_file"}"#;
+        let duplicate = br#"{"hook_event_name":"UserPromptSubmit","hook_event_name":"PreToolUse"}"#;
         let oversized = [pre.as_slice(), &[b' '; LIMIT_BYTES]].concat();
         for output in [
             guards::run_with_reader(&cli, InterruptedInput),
             guards::run_with_reader(&cli, oversized.as_slice()),
+            guards::run_with_reader(&cli, duplicate.as_slice()),
             guards::run_with_reader(&cli, pre.as_slice()),
             guards::run_with_reader(&cli, b"{".as_slice()),
         ] {
@@ -163,7 +165,26 @@ fn advisory_errors_allow_and_strict_tool_failures_ask() {
         assert_eq!(guards::run_with_reader(&cli, header.as_slice().chain(InterruptedInput)), ALLOW);
         let oversized = [header.as_slice(), &[b'x'; LIMIT_BYTES], b"\"}"].concat();
         assert_eq!(guards::run_with_reader(&cli, oversized.as_slice()), ALLOW);
+        let with_bom = [b"\xEF\xBB\xBF".as_slice(), &oversized].concat();
+        assert_eq!(guards::run_with_reader(&cli, with_bom.as_slice()), ALLOW);
     }
+}
+
+#[test]
+fn invalid_config_never_prompts_for_read_advice_or_prompt_submission() {
+    let dir = TempDir::new("invalid-token-guard-config");
+    let config = dir.path().join("hooks.json");
+    fs::write(&config, "{").unwrap();
+    let mut cli = guards::GuardCli { config, module: "surgical_read_guard".to_owned() };
+    let pre = br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#;
+    assert_eq!(guards::run_with_reader(&cli, pre.as_slice()), ALLOW);
+    cli.module = "prompt_cache_guard".to_owned();
+    let submit = br#"{"hook_event_name":"UserPromptSubmit","prompt":"hello"}"#;
+    assert_eq!(guards::run_with_reader(&cli, submit.as_slice()), ALLOW);
+    let output = guards::run_with_reader(&cli, pre.as_slice());
+    let value: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert!(output.contains("invalid_config"));
 }
 
 fn make_row(

@@ -385,7 +385,11 @@
           "additionalProperties": false,
           "properties": {
             "enabled": {"type": "boolean", "default": false},
-            "on_error": {"enum": ["ask", "allow"], "default": "allow"}
+            "on_error": {
+              "enum": ["ask", "allow"],
+              "default": "allow",
+              "description": "Accepted for compatibility. This guard only gives advice and always allows the read on errors, even when set to ask."
+            }
           }
         },
         "guard_commands": {
