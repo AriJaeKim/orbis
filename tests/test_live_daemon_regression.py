@@ -1,10 +1,10 @@
 """Headless live-daemon end-to-end regression suite.
 
 Starts a real, freshly built ``fw-daemon`` on an ephemeral loopback port with a
-throw-away state directory (staging mode, zero windows, no provider CLIs, a
+throw-away state directory (staging mode, zero windows, only a loopback stub provider, a
 redirected home directory) and drives the same HTTP surface the WebView uses.
 The goal is to catch contract regressions the unit tests cannot see: the daemon
-serving a broken dashboard, an auth gap, an Ad-Hoc capacity leak, an invented
+serving a broken dashboard, an auth gap, an Ad-Hoc capacity leak (driven through a loopback stub executor, never a real provider), an invented
 Colab status, or a route that stopped answering structured JSON.
 
 Binary lookup order: ``FW_DAEMON_BIN``, then ``rust/target/{debug,release}``.
@@ -13,11 +13,13 @@ When no binary exists the suite skips locally but fails under ``CI``.
 """
 
 import http.client
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -28,6 +30,33 @@ EXE = ".exe" if os.name == "nt" else ""
 STARTUP_TIMEOUT_S = 60
 # Statuses that claim a live Colab runtime; a hermetic daemon must never report them.
 FAKE_COLAB_STATUSES = {"running", "ready", "active", "connected", "online"}
+# Hermetic Ad-Hoc executor: a loopback-only OpenAI-compatible stub registered as a native_harness target.
+STUB_TARGET = "e2e-stub"
+STUB_MODEL = "e2e-stub-model"
+STUB_REPLY = "hermetic stub reply"
+
+
+class _StubChatHandler(http.server.BaseHTTPRequestHandler):
+    """Answers ``POST /v1/chat/completions`` with a fixed reply; never touches the network."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        body = json.dumps({
+            "id": "chatcmpl-e2e", "object": "chat.completion", "model": STUB_MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": STUB_REPLY},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
 
 
 def find_daemon():
@@ -72,6 +101,7 @@ class LiveDaemonTest(unittest.TestCase):
     port = 0
     token = ""
     tmp = None
+    stub = None
 
     @classmethod
     def setUpClass(cls):
@@ -96,8 +126,17 @@ class LiveDaemonTest(unittest.TestCase):
         home.mkdir()
         config = cls.tmp / "config.json"
         # Ephemeral HTTP port; schedules on so the catalog route is live. No harness, so no provider can run.
-        config.write_text(json.dumps({"daemon_http": {"enabled": True, "port": 0},
-                                      "daemon_schedules": {"enabled": True}}), encoding="utf-8")
+        cls.stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubChatHandler)
+        cls.stub.daemon_threads = True
+        threading.Thread(target=cls.stub.serve_forever, daemon=True).start()
+        stub_url = "http://127.0.0.1:%d" % cls.stub.server_address[1]
+        config.write_text(json.dumps({
+            "daemon_http": {"enabled": True, "port": 0},
+            "daemon_schedules": {"enabled": True},
+            # The only executor is the loopback stub above, so no real provider or API can be called.
+            "native_harness": {"enabled": True, "request_timeout_s": 20, "targets": {
+                STUB_TARGET: {"kind": "openai_compatible_local", "base_url": stub_url, "model": STUB_MODEL}}},
+        }), encoding="utf-8")
         env = {k: v for k, v in os.environ.items()
                if not k.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET"))}
         env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home / "AppData"),
@@ -144,6 +183,10 @@ class LiveDaemonTest(unittest.TestCase):
                 cls.proc.wait(timeout=15)
         if getattr(cls, "log", None):
             cls.log.close()
+        if cls.stub is not None:
+            cls.stub.shutdown()
+            cls.stub.server_close()
+            cls.stub = None
         if cls.tmp is not None:
             for _ in range(20):  # Windows can hold the state directory briefly after exit.
                 try:
@@ -195,7 +238,7 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertIn("text/html", headers["content-type"])
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
         html = raw.decode("utf-8")
-        self.assertEqual(html, WEB_INDEX.read_text(encoding="utf-8", newline=""))
+        self.assertEqual(html, WEB_INDEX.read_bytes().decode("utf-8"))
         self.assertTrue(html.lstrip().lower().startswith("<!doctype html"))
         self.assertIn("<title>Orbis</title>", html)
         for tab in ("chats", "project", "constellation", "monitor", "fleet"):
@@ -280,16 +323,17 @@ class LiveDaemonTest(unittest.TestCase):
 
             # Far more creates than max_concurrent: a leaked slot would surface as 429, a stuck record as 409.
             for attempt in range(empty["max_concurrent"] * 2):
-                status, reply = self.call("POST", prefix, {"prompt": "hermetic e2e %d" % attempt})
-                self.assertNotIn(status, (409, 429), "%s attempt %d leaked: %s" % (prefix, attempt, reply))
-                if status == 202:
-                    thread = reply["thread"]
-                    self.assertIs(reply["ad_hoc"], True)
-                    self.assertEqual(self._await_terminal(prefix, thread["id"])["ok"], True)
-                    self.assertEqual(self.call("DELETE", "%s/%s" % (prefix, thread["id"]))[1]["dismissed"], True)
-                else:
-                    # No harness is configured, so the daemon must say so rather than pretend to run.
-                    self.assertEqual((status, self.error_code(reply)), (503, "prompt_executor_unavailable"))
+                status, reply = self.call("POST", prefix, {"prompt": "hermetic e2e %d" % attempt,
+                                                           "provider": STUB_TARGET, "model": STUB_MODEL})
+                self.assertEqual(status, 202, "%s attempt %d: %s" % (prefix, attempt, reply))
+                thread = reply["thread"]
+                self.assertIs(reply["ad_hoc"], True)
+                done = self._await_terminal(prefix, thread["id"])
+                self.assertEqual(done["ok"], True)
+                self.assertEqual(done["thread"]["status"], "completed", done)
+                self.assertEqual(done["thread"]["reply"], STUB_REPLY)
+                self.assertEqual(self.call("DELETE", "%s/%s" % (prefix, thread["id"]))[1]["dismissed"], True)
+                self.assertEqual(self.call("GET", "%s/%s" % (prefix, thread["id"]))[0], 404)
 
             status, after = self.call("GET", prefix)
             self.assertEqual((after["counts"]["running"], after["active_workers"]), (0, 0))
