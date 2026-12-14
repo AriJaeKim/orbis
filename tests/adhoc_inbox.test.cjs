@@ -50,6 +50,7 @@ function setup({ responses = {}, adhoc } = {}) {
       createElement: el,
       getElementById: (id) => detail.innerHTML.includes('id="' + id + '"') ? (buttons[id] ||= el("button")) : null
     },
+    fwPanelReadsInvalidate: noop,
     allThreads: [], streamEl: el("div"), orchStream: null, isDockedOrch: false,
     titleEl: el("h2"), orchTitleEl: null, srcTagEl: el("span"), activeThreadId: null,
     sbWorkersList: list, sbWorkerDetail: detail, sbWorkersBadge: badge,
@@ -306,10 +307,10 @@ test("the subagent-strip /api/adhoc reader honours the same epoch", async () => 
   const adhocWindow = { __fwSyncAdhocThreads(list) { adhocWindow.__fwAllAdhocThreads = list; } };
   const reply = (body) => ({ ok: true, json: async () => body });
   const ctx = vm.createContext({
-    window: adhocWindow, Array, Number, Promise,
+    window: adhocWindow, Array, Number, Promise, AbortController, setTimeout, clearTimeout,
     fetch: (url) => url === "/api/adhoc" ? gates.adhoc.p : Promise.resolve(reply({}))
   });
-  vm.runInContext("let stripRequest = 0;\nasync function strip() {\nconst request = ++stripRequest;\n" + strip + "\n}", ctx);
+  vm.runInContext(section("async function fwTimedRequest", "function fwOnReconnect") + "let stripRequest = 0;\nasync function strip() {\nconst request = ++stripRequest;\n" + strip + "\n}", ctx);
   const staleRun = ctx.strip();
   adhocWindow.__fwAdhocFetchEpoch += 1; // newer read or local create/dismiss
   adhocWindow.__fwAllAdhocThreads = [rec("adhoc_c", "completed")];

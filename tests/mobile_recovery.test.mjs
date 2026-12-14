@@ -100,11 +100,8 @@ function chats(t, fetch) {
     between("let allThreads = [];", "const LONG_PRESS_MS"),
     between("const THREAD_LIST_LIMIT =", "const threadActionDialog"),
     "let archivedThreads = [];",
-    // Chat-list code calls this helper; extract it explicitly so slices stay self-contained.
+    between("const pendingAdhocIds = new Set();", "function saveMainConsoleSnapshot()"),
     between("function isScheduledThreadRecord(", "const SCHEDULED_SORT_STORAGE_KEY"),
-    // pollChatList merges Ad-Hoc records through these helpers.
-    between("const pendingAdhocIds = new Set();", "function syncAdhocThreads"),
-    between("function adhocThreadEntry(", "function registerAdhocThread"),
     between("let lastThreadMarkup =", "function openScheduleAsThread"),
     between("const THREAD_FETCH_TIMEOUT_MS =", "function updateFloatingPill()"),
     between("const CHAT_STATUS_TIMEOUT_MS =", "function copySelectOptions"),
