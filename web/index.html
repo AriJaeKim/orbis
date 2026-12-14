@@ -74291,7 +74291,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     fetchThreads();
     const adhocLive = String(activeThreadId).startsWith("adhoc_")
       || (window.__fwAllAdhocThreads || []).some((a) => a && a.status === "running");
-    if (adhocLive || activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
+    if (adhocLive || window.__fwMessageBubblePoll?.active || activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
       fetchAdhocWorkers();
     }
   }, CHATS_THREADS_POLL_MS);
@@ -85603,7 +85603,7 @@ dialog[open] {
     async function refreshAdhocChips() {
       try {
         const data = await apiJson("/api/adhoc");
-        const threads = (data.threads || []).slice(0, ADHOC_MAX_CHIPS);
+        const threads = (window.__fwMessageBubblePoll?.(data.threads || [], true), (data.threads || []).slice(0, ADHOC_MAX_CHIPS));
         bar.textContent = "";
         threads.forEach((t) => {
           const dotColor = t.status === "running" ? "#38bdf8" : (t.status === "completed" ? "#34d399" : "#f87171");
@@ -94083,7 +94083,7 @@ html.fw-pip-mode body { font-size: 13px; }
     if (seen.size > maxReplyKeys) seen.delete(seen.values().next().value);
   }
 
-  function post(threadId, label, sender, text, replyId, projectId) {
+  function post(threadId, label, sender, text, replyId, projectId, autoFloat = false) {
     const manual = replyId == null;
     if (!enabled || !threadId || typeof text !== "string" || !text.trim()) return false;
     const key = JSON.stringify([threadId, replyId]);
@@ -94098,7 +94098,7 @@ html.fw-pip-mode body { font-size: 13px; }
       const accepted = window.FleetWatchAndroid.notifyMessageBubble(JSON.stringify({
         threadId, title: String(label || threadId).slice(0, maxLabelChars),
         sender: String(sender || "Orbis").slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
-        autoExpand: manual || document.hidden, ...(manual ? { manual: true } : {})
+        autoExpand: manual || document.hidden || autoFloat, ...(manual ? { manual: true } : {})
       }));
       if (!manual && accepted) remember(key);
       return accepted;
@@ -94129,8 +94129,8 @@ html.fw-pip-mode body { font-size: 13px; }
     for (const t of threads) {
       const id = t?.thread_id || t?.id;
       if (!id || t.archived) continue;
-      const messages = adhoc ? [{ id, role: "assistant", content: t.reply, status: t.status,
-        created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
+      const messages = adhoc ? [{ id: t.reply_id || (t.reply ? `${id}:${t.finished_at_ms || t.updated_at_ms || t.completed_at || t.updated_at || t.reply.length}` : id),
+        role: "assistant", content: t.reply, status: t.status, created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
       const old = previous?.get(id);
       const completed = messages.filter(m => m?.role === "assistant" && !m.partial && !m.streaming
         && !/^(error|cancelled|canceled|aborted|interrupted)$/i.test(m.finish_reason || "")
@@ -94143,8 +94143,8 @@ html.fw-pip-mode body { font-size: 13px; }
       for (const m of completed.slice(index + 1)) {
         const completedAtMs = m.finishedAtMs ?? Date.parse(m.created_at);
         if (index < 0 && old !== null && !(completedAtMs >= startedAtMs)) continue;
-        post(id, t.title || t.prompt_preview, m.model || t.model || t.provider, m.content, m.id || m.message_id,
-          window.fwReplySettings?.projectFor(id, t));
+        post(id, t.title || (adhoc && t.prompt_preview ? "Ad-Hoc: " + t.prompt_preview : t.prompt_preview), m.model || t.model || t.provider, m.content, m.id || m.message_id,
+          window.fwReplySettings?.projectFor(id, t), adhoc);
       }
     }
     cursors.set(adhoc, next);
