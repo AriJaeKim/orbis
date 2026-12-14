@@ -1,0 +1,227 @@
+use super::*;
+
+fn ledger() -> Ledger {
+    Ledger::open(&crate::storage::tests::temp_root("fw-ledger")).unwrap()
+}
+fn entry(branch: &str) -> Entry {
+    Entry {
+        repo: "fw".into(),
+        title: "build queue".into(),
+        branch: Some(branch.into()),
+        ..Default::default()
+    }
+}
+fn close() -> Close {
+    Close {
+        status: "done".into(),
+        receipt: TerminalReceipt {
+            kind: "merged_pr".into(),
+            reference: "fw#14".into(),
+            at: Utc::now(),
+            note: "verified".into(),
+        },
+    }
+}
+fn events(db: &Ledger) -> i64 {
+    db.0.query_row("SELECT count(*) FROM backlog_events", [], |r| r.get(0))
+        .unwrap()
+}
+#[test]
+fn identity_is_active_and_repo_scoped() {
+    let mut db = ledger();
+    let mut e = entry("queue");
+    e.priority = Some("P0".into());
+    assert_eq!(db.upsert(&e).unwrap(), "BL-0001");
+    e.pr_number = Some(14);
+    e.priority = None;
+    assert_eq!(db.upsert(&e).unwrap(), "BL-0001");
+    e.repo = "other".into();
+    assert_eq!(db.upsert(&e).unwrap(), "BL-0002");
+    e.repo = "fw".into();
+    e.branch = Some("renamed".into());
+    assert_eq!(db.upsert(&e).unwrap(), "BL-0001");
+    assert!(db.summary().unwrap().contains("P0 BL-0001"));
+    db.close("BL-0001", close()).unwrap();
+    assert_eq!(db.upsert(&e).unwrap(), "BL-0003");
+    assert_eq!(events(&db), 6);
+    assert!(!db.summary().unwrap().contains("BL-0001"));
+}
+#[test]
+fn terminal_requires_consistent_complete_receipt() {
+    let mut db = ledger();
+    let id = db.upsert(&entry("a")).unwrap();
+    for status in ["done", "dropped", "unknown"] {
+        assert_eq!(
+            db.upsert(&Entry {
+                status: Some(status.into()),
+                ..entry("a")
+            }),
+            Err(Error::Invalid)
+        );
+    }
+    for (kind, reference, note) in [
+        ("bogus", "x", "y"),
+        ("merged_pr", " ", "y"),
+        ("merged_pr", "x", ""),
+        ("dropped_by_ariel", "x", "y"),
+    ] {
+        let mut c = close();
+        c.receipt.kind = kind.into();
+        c.receipt.reference = reference.into();
+        c.receipt.note = note.into();
+        assert_eq!(db.close(&id, c), Err(Error::Invalid));
+    }
+    assert_eq!(events(&db), 1);
+    let mut c = close();
+    c.status = "dropped".into();
+    c.receipt.kind = "dropped_by_ariel".into();
+    db.close(&id, c).unwrap();
+    assert_eq!(db.close(&id, close()), Err(Error::Conflict));
+    assert!(
+        db.0.execute("UPDATE backlog_events SET at='changed'", [])
+            .is_err()
+    );
+    assert!(db.0.execute("DELETE FROM backlog_events", []).is_err());
+}
+#[test]
+fn audit_failure_rolls_back_writes() {
+    let mut db = ledger();
+    let id = db.upsert(&entry("retained")).unwrap();
+    assert!(db.0.execute("DELETE FROM backlog_items", []).is_err());
+    db.0.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON backlog_events BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+    assert_eq!(db.close(&id, close()), Err(Error::Unavailable));
+    assert_eq!(db.upsert(&entry("lost")), Err(Error::Unavailable));
+    assert_eq!(events(&db), 1);
+    assert!(db.summary().unwrap().contains(&id));
+    assert_eq!(backlog_documents(&db).unwrap().len(), 1);
+}
+#[test]
+fn concurrent_writers_share_identity() {
+    let dir = crate::storage::tests::temp_root("backlog-writers");
+    let first = Ledger::open(&dir).unwrap();
+    let second = Ledger::open(&dir).unwrap();
+    let mode: String = first
+        .0
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let handles = [first, second]
+        .map(|mut db| std::thread::spawn(move || db.upsert(&entry("shared")).unwrap()));
+    for handle in handles {
+        assert_eq!(handle.join().unwrap(), "BL-0001");
+    }
+    assert_eq!(events(&Ledger::open(&dir).unwrap()), 2);
+}
+#[test]
+fn reconcile_preserves_absent_items_and_rolls_back_conflicts() {
+    let mut db = ledger();
+    let pr = Entry {
+        pr_number: Some(14),
+        ..entry("review")
+    };
+    db.reconcile(&[pr, entry("other")], None).unwrap();
+    db.reconcile(&[], Some("offline\nretry")).unwrap();
+    let before = db.summary().unwrap();
+    assert!(before.contains("offline retry") && before.contains("BL-0002"));
+    let conflict = Entry {
+        pr_number: Some(14),
+        ..entry("other")
+    };
+    assert_eq!(
+        db.reconcile(&[entry("new"), conflict], None),
+        Err(Error::Conflict)
+    );
+    assert_eq!(db.summary().unwrap(), before);
+    assert_eq!(events(&db), 2);
+}
+#[test]
+fn summary_caps_whole_lines_after_p0_and_orphans() {
+    let mut db = ledger();
+    let mut rows: Vec<_> = (0..80)
+        .map(|i| Entry {
+            title: "mixed\nline".repeat(12),
+            ..entry(&i.to_string())
+        })
+        .collect();
+    rows.push(Entry {
+        status: Some("orphan_no_pr".into()),
+        priority: Some("P3".into()),
+        ..entry("orphan")
+    });
+    for i in 0..2 {
+        rows.push(Entry {
+            priority: Some("P0".into()),
+            ..entry(&format!("urgent{i}"))
+        });
+    }
+    db.reconcile(&rows, None).unwrap();
+    let out = db.summary().unwrap();
+    assert_eq!(out, db.summary().unwrap());
+    assert!(out.len() <= 4096);
+    let lines: Vec<_> = out.lines().filter(|s| s.starts_with("- ")).collect();
+    assert!(
+        lines[0].contains("BL-0082")
+            && lines[1].contains("BL-0083")
+            && lines[2].contains("BL-0081")
+    );
+    assert!(!out.contains("mixed\nline"));
+    assert!(out.ends_with(&format!("+{} more\n", rows.len() - lines.len())));
+}
+#[test]
+fn rag_projects_active_and_historical_items() {
+    let mut db = ledger();
+    let old = db.upsert(&entry("old")).unwrap();
+    db.close(&old, close()).unwrap();
+    let new = db.upsert(&entry("new")).unwrap();
+    let docs = backlog_documents(&db).unwrap();
+    assert_eq!(docs.len(), 2);
+    assert!(
+        docs.iter()
+            .all(|d| d.source == "backlog" && d.text.contains("build queue"))
+    );
+    assert!(docs.iter().any(|d| d.id == old && d.text.contains("fw#14")));
+    assert!(docs.iter().any(|d| d.id == new && d.text.contains("todo")));
+}
+
+#[test]
+fn malformed_receipts_cannot_bypass_sql_constraints() {
+    let mut db = ledger();
+    db.upsert(&entry("active")).unwrap();
+    assert!(
+        db.0.execute(
+            "UPDATE backlog_items SET status='done',terminal_receipt_json='{}'",
+            []
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.reconcile(
+            &[Entry {
+                branch: None,
+                ..entry("a")
+            }],
+            None
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(events(&db), 1);
+}
+
+#[test]
+fn p0_overflow_never_silently_omits_urgent_work() {
+    let mut db = ledger();
+    let rows: Vec<_> = (0..60)
+        .map(|i| Entry {
+            priority: Some("P0".into()),
+            title: "x".repeat(160),
+            ..entry(&i.to_string())
+        })
+        .collect();
+    db.reconcile(&rows, None).unwrap();
+    let out = db.summary().unwrap();
+    assert_eq!(
+        out.lines().filter(|l| l.starts_with("- P0 ")).count(),
+        rows.len()
+    );
+    assert!(out.contains("BL-0060"));
+}
