@@ -6328,7 +6328,7 @@ fn value_is_burn_mode(val: &Value) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("burn"))
 }
 
-fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
+pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
     match provider {
         "claude" | "anthropic" => &["claude", "anthropic"],
         "codex" | "openai" => &["codex", "openai"],
@@ -9081,7 +9081,7 @@ fn respond_api_prompt_inner(
     let toggle_state = toggles.ok().flatten();
 
     if let Some(ids) = &assignment {
-        let provider = match crate::threads::project_assignment::select(ids, |id| {
+        let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
             !toggle_unavailable
                 && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id)
                 && schedule_runner::check_provider(snap.status, snap.providers, id, now).is_ok()
@@ -9092,11 +9092,11 @@ fn respond_api_prompt_inner(
             Ok(id) => id,
             Err(code) => return error(503, code),
         };
-        if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(provider)) {
+        if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)) {
             req.model = None;
             req.resolved_model = None;
         }
-        req.provider = Some(provider.to_owned());
+        req.provider = Some(provider);
     }
     let req_resolved_model = match req
         .resolved_model
@@ -17476,9 +17476,44 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(&path, br#"[{"id":"demo","target":null}]"#).unwrap();
         let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
         let auto = Snapshot { status: &status, providers: &providers };
-        let result = route_with_web_host(&other, &auto, &config, Some(&token), fixed_now());
+        let mut auto_request = payload.clone();
+        auto_request["provider"] = json!("auto");
+        let auto_raw = http_post("/api/prompt", auto_request.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&auto_raw, &auto, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 200, "{:?}", result.body);
         assert_ne!(exec.calls.lock().unwrap().last().unwrap().0, "codex");
+    }
+
+    #[test]
+    fn project_with_multiple_providers_honors_permitted_request_and_rejects_unassigned() {
+        let root = temp_dir("project-multi");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let feed = store.lock().unwrap().ensure_project_thread("demo", None).unwrap();
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let providers = json!({
+            "claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}
+        });
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude","codex"]}]"#).unwrap();
+        let run = |provider: &str| {
+            let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,"provider":provider});
+            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
+            assert_eq!(result.status, 200, "{:?}", result.body);
+            exec.calls.lock().unwrap().last().unwrap().0.clone()
+        };
+        assert_eq!(run("codex"), "codex");
+        assert_eq!(run("gemini"), "claude");
+        assert_eq!(run("claude"), "claude");
+        // An Auto project honors an explicit eligible provider instead of forcing "auto".
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","target":null}]"#).unwrap();
+        assert_eq!(run("codex"), "codex");
     }
 
     struct ModelRecordingExecutor {

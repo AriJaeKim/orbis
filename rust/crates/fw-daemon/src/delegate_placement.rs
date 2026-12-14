@@ -181,8 +181,9 @@ fn place_delegate(
     if !permitted(&provider) {
         return Err(error(403, "project_provider_not_assigned"));
     }
-    if !assigned.is_empty() && (snap.providers[&provider]["enabled"] == false
-        || snap.providers[&provider]["available"] == false
+    if !assigned.is_empty() && (crate::web_host_routes::provider_name_aliases(&provider)
+            .iter().copied().chain([provider.as_str()])
+            .any(|key| snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false)
         || crate::web_host_routes::schedule_runner::check_provider(snap.status, snap.providers, &provider, now).is_err()) {
         return Err(error(503, "project_provider_unavailable"));
     }

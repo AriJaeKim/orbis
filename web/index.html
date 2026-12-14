@@ -55897,7 +55897,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   let projects = loadProjects();
 
   function targetLabel(t) {
-    return t && t.provider.toLowerCase() !== "auto" ? [t.provider, t.model, t.effort].join(" · ") : "Auto";
+    return t && String(t.provider || "").trim() && String(t.provider).toLowerCase() !== "auto" ? [t.provider, t.model, t.effort].join(" · ") : "Auto";
   }
 
   function projectProviderLabel(p, resolved) {
