@@ -1,0 +1,209 @@
+/* XREAL 1S Smart Glasses HUD */
+.xreal-controls-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.xreal-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.xreal-toggle-btn {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  padding: 6px 14px;
+  background: var(--panel, #121826);
+  color: var(--muted, #8b97ad);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.xreal-toggle-btn[aria-pressed="true"] {
+  background: #000000;
+  color: #ffffff;
+  border-color: var(--accent, #38d39f);
+}
+
+.xreal-range-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  min-width: 0;
+}
+
+.xreal-range-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.xreal-range-input {
+  width: 100%;
+  min-width: 0;
+}
+
+/* XREAL micro-OLED preview viewport */
+.xreal-hud-viewport {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--line, #243049);
+  background: #0b0f17;
+  color: #f8fafc;
+  overflow: hidden;
+  padding: var(--xreal-safe-inset, 6%);
+}
+
+.xreal-hud-viewport.transparent-lens {
+  background: #000000;
+  color: #ffffff;
+  border-color: #2f3b52;
+}
+
+.xreal-hud-viewport.preset-16-10 {
+  aspect-ratio: 16 / 10;
+  max-width: 640px;
+}
+
+.xreal-hud-viewport.preset-32-9 {
+  aspect-ratio: 32 / 9;
+  max-width: 100%;
+}
+
+.xreal-hud-strip {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  height: 100%;
+  border: 1px dashed rgba(148, 163, 184, 0.35);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.xreal-hud-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.xreal-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.xreal-hud-pill.ok {
+  border-color: #38d39f;
+  color: #6ee7b7;
+}
+
+.xreal-hud-pill.unknown {
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #cbd5e1;
+}
+
+.xreal-hud-alert {
+  font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  color: #fcd34d;
+  border-left: 3px solid #f5b84b;
+  padding-left: 8px;
+  overflow-wrap: anywhere;
+}
+
+/* Wider desktop breakpoint upgrades (mobile-first base stays stacked) */
+@media (min-width: 720px) {
+  .cloud-hud-seg {
+    flex-direction: row;
+  }
+
+  .cloud-hud-roster-row {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .cloud-hud-role-control {
+    min-width: 150px;
+  }
+
+  .cloud-hud-cmd-row {
+    flex-direction: row;
+    align-items: center;
+  }
+}
+
+/* Focus accessibility */
+.cloud-hud-panel :focus-visible {
+  outline: 2px solid var(--info, #5aa9ff);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cloud-hud-panel * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Windows Forced Colors (High Contrast) support */
+@media (forced-colors: active) {
+  .cloud-hud-seg-btn,
+  .xreal-toggle-btn {
+    border: 2px solid transparent;
+  }
+
+  .cloud-hud-seg-btn.active,
+  .cloud-hud-seg-btn[aria-selected="true"],
+  .cloud-hud-seg-btn[aria-checked="true"],
+  .xreal-toggle-btn[aria-pressed="true"] {
+    forced-color-adjust: auto;
+    border: 2px solid Highlight;
+  }
+
+  .xreal-hud-viewport,
+  .xreal-hud-viewport.transparent-lens,
+  .cloud-hud-card,
+  .cloud-hud-step {
+    forced-color-adjust: auto;
+    border: 1px solid CanvasText;
+  }
+
+  .cloud-hud-panel :focus-visible {
+    forced-color-adjust: auto;
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+}

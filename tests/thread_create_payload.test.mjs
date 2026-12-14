@@ -25,6 +25,7 @@ test("ensureConversationThread posts CreateThreadBody-compatible payload without
   };
 
   const sandbox = {
+    fwPanelReadsInvalidate: () => {},
     window: {
       innerWidth: 412,
       __fwActiveChatThreadId: "main-console",
@@ -90,6 +91,7 @@ test("ensureConversationThread maps provider aliases and includes project_id onl
   };
 
   const sandbox = {
+    fwPanelReadsInvalidate: () => {},
     window: {
       innerWidth: 1280,
       __fwActiveChatThreadId: "main-console",
