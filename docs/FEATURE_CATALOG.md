@@ -15,7 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 291 |
+| Test suites (files) | 292 |
 
 Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -25,28 +25,28 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **98 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **177** entries. Manifest overrides determine **90** entries.
+Found client requests for **100 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **178** entries. Manifest overrides determine **89** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 16 | 26 | 17 | 20 | 79 |
+| API route families | 17 | 25 | 17 | 20 | 79 |
 | MCP tools | 20 | 26 | 3 | 0 | 49 |
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
-| Web tabs | 2 | 0 | 3 | 0 | 5 |
+| Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
 | Desktop views | 3 | 1 | 4 | 0 | 8 |
 | Desktop panels | 4 | 24 | 3 | 0 | 31 |
 | Hook modes | 0 | 10 | 0 | 0 | 10 |
 | Curated loops | 0 | 11 | 3 | 0 | 14 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 96 | 103 | 46 | 22 | 267 |
+| **Total** | 98 | 102 | 45 | 22 | 267 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-| API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/regression`, `api/tailscale`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/events`, `v1/mcp`, `v1/packs`, `v1/preview`, `v1/secrets`, `v1/threads` |
-| API route families | Built / Unwired | `api/backlog`, `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/license`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake`, `v1/worktrees` |
+| API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/regression`, `api/tailscale`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/events`, `v1/license`, `v1/mcp`, `v1/packs`, `v1/preview`, `v1/secrets`, `v1/threads` |
+| API route families | Built / Unwired | `api/backlog`, `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake`, `v1/worktrees` |
 | API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/projects`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace` |
 | API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/backlog`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
 | MCP tools | Live & Wired | `device_action`, `device_list`, `device_screenshot`, `orchestrator_capabilities`, `pace_status`, `preview_open`, `preview_screenshot`, `preview_status`, `rag_search`, `request_secret`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_list`, `thread_organize`, `thread_read`, `usage_history`, `usage_status` |
@@ -54,8 +54,8 @@ Found client requests for **98 of 227** cataloged routes and reachable mounts fo
 | MCP tools | Partially Wired / Drifted | `schedule_task`, `thread_launch`, `thread_send` |
 | CLI commands | Live & Wired | `auth`, `diagnostics`, `doctor`, `license`, `pace`, `providers`, `status`, `watch` |
 | CLI commands | Built / Unwired | `compact-output`, `harness`, `update`, `version` |
-| Web tabs | Live & Wired | `constellation`, `project` |
-| Web tabs | Partially Wired / Drifted | `chats`, `fleet`, `monitor` |
+| Web tabs | Live & Wired | `constellation`, `fleet`, `project` |
+| Web tabs | Partially Wired / Drifted | `chats`, `monitor` |
 | Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Import & Export`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
@@ -100,17 +100,17 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | MCP tools | `thread_launch`, `thread_send`, `schedule_task` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Verify execution with a configured runner after creating records. |
 | CLI commands | `version`, `compact-output`, `update`, `harness` | [lib.rs](../rust/crates/fw-cli/src/lib.rs) · Local utilities and separate release or opt-in harness workflows. |
 | Web tabs | `chats` | [index.html](../web/index.html) · Check the error fallback for delegate polling. |
-| Web tabs | `fleet` | [index.html](../web/index.html) · Check schedule edits against registered endpoints. |
 | Web tabs | `monitor` | [index.html](../web/index.html) · Check background polling when the Monitor tab is hidden. |
 | Settings groups | `Providers & Models`, `Experience Level` | [index.html](../web/index.html) · Consolidate duplicate controls after checking both entry points. |
 | Settings groups | `Engine Limits & Refill` | [index.html](../web/index.html) · Verify engine fields persist after applying the patch. |
 | Settings groups | `Pro Routing Rules` | [index.html](../web/index.html) · Match the routing field to the daemon patch schema. |
-| Settings groups | `RAG Engine Type` | [index.html](../web/index.html) · Align engine IDs and external URL fields, then verify retrieval uses the selection. |
+| Settings groups | `RAG Engine Type` | [index.html](../web/index.html) · Verify retrieval uses the selected engine after saving. |
 | Settings groups | `Improvement & 24/7 Autopilot Loops` | [service.rs](../rust/crates/fw-daemon/src/schedules/service.rs) · Show enrollment and actual runner state separately from enabled flags. |
 | Settings groups | `Hook Timers & Custom Scripts` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Check timer worker enablement separately from script configuration. |
-| Settings groups | `Quick Connect` | [index.html](../web/index.html) · Check the provider installer against registered endpoints. |
+| Settings groups | `Quick Connect` | [index.html](../web/index.html) · Provider installation requires running the displayed script manually. |
 | Settings groups | `Safety & Hooks` | [web_host_routes.rs](../rust/crates/fw-daemon/src/web_host_routes.rs) · Verify host registration and enforcement after editing policies. |
-| Settings groups | `Install / Connect Your Own Core`, `License & Build` | [index.html](../web/index.html) · Distinguish local input checks from remote or license verification. |
+| Settings groups | `Install / Connect Your Own Core` | [index.html](../web/index.html) · The browser checks network endpoints via /healthz but cannot verify local binaries or Unix sockets. |
+| Settings groups | `License & Build` | [index.html](../web/index.html) · Distinguish local input checks from remote or license verification. |
 | Settings groups | `Per-Provider Granularity` | [index.html](../web/index.html) · Distinguish browser preferences from persistent provider writes. |
 | Settings groups | `Pro Operator Envelope` | [index.html](../web/index.html) · Surface policy write failures. |
 | Settings groups | `Customizability Prompt` | [index.html](../web/index.html) · Distinguish locally saved rules from applied commands. |
@@ -230,7 +230,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 47 | `tests/test_*.py` |
-| Web & shell scripts | 51 | `tests/**/*.test.*` |
+| Web & shell scripts | 52 | `tests/**/*.test.*` |
 | Rust integration | 44 | `rust/crates/*/tests/*.rs` |
 | Desktop | 140 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
