@@ -916,6 +916,9 @@ enum Resource<'a> {
     Review(&'a str),
     FeatureRequests,
     FeatureRequest(&'a str),
+    ModelRegistry,
+    RegistryItem,
+    RegistryProbe,
     ModelCatalog,
     ModelRefresh,
     DispatchEvaluate,
@@ -1161,6 +1164,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             })
         }
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
+        "/v1/models/registry" => Some(Resource::ModelRegistry),
+        "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
+        p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
         "/v1/dashboard" | "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
@@ -1509,6 +1515,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ReviewProcess(target) => target.allowed_methods(),
         Resource::Experiments(route) => route.allow(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
+        Resource::ModelRegistry => "GET, HEAD, POST",
+        Resource::RegistryItem => "PUT, DELETE",
+        Resource::RegistryProbe => "POST",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
         Resource::ProviderIngest => "POST",
@@ -1686,6 +1695,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ReviewProcess(target) => target.allows(method),
         Resource::Experiments(route) => route.allows(method),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
+        Resource::ModelRegistry => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::RegistryItem => matches!(method, "PUT" | "DELETE"),
+        Resource::RegistryProbe => method == "POST",
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
         Resource::ProviderIngest => method == "POST",
@@ -1861,6 +1873,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
         Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
+        Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
@@ -2403,6 +2416,8 @@ fn representation(
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
         | Resource::ReviewProcess(_)
+        | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
+
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
         | Resource::ProviderIngest
@@ -2942,6 +2957,7 @@ fn preflight_head<'a>(
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
                 | Resource::ReviewProcess(_)
+                | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
                 | Resource::ProviderIngest
@@ -5904,8 +5920,13 @@ fn respond_preflighted(
     if matches!(res, Resource::Verify | Resource::DelegateLogs(_)) {
         return respond_verification(res, head, sessions, worktrees, token);
     }
+    let registry = || custom_providers.map(|s| s.registry.clone())
+        .or_else(|| effective_daemon_dir.map(crate::model_registry::ModelRegistry::new));
+    if matches!(res, Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe) {
+        return crate::model_registry::respond(head, registry().as_ref(), now);
+    }
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
-        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers);
+        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
     }
     if res == Resource::DispatchEvaluate {
         return respond_dispatch_evaluate(head, snap, now, host_memory);
@@ -6209,7 +6230,7 @@ fn respond_preflighted(
             snap,
             toggles,
             live_services,
-            effective_daemon_dir,
+            effective_daemon_dir.or_else(|| custom_providers.map(CustomProviderStore::state_dir)),
             effective_skill_dir,
             coach_lessons_path,
             schedules,
