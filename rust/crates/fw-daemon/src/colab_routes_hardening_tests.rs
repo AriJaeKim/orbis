@@ -4,13 +4,38 @@ use super::*;
 use crate::http::{BearerToken, Snapshot, route_with_colab};
 use chrono::Utc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 /// A pid no live process can hold on any supported platform.
 const DEAD_PID: u32 = 4_000_000_000;
 
+/// Open/close latch so a test can hold a runner in flight without relying on wall-clock sleeps.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let guard = self.open.lock().unwrap();
+        // Bounded so a failing test cannot hang the suite.
+        let _ = self
+            .cv
+            .wait_timeout_while(guard, Duration::from_secs(30), |open| !*open)
+            .unwrap();
+    }
+}
+
 struct SlowRunner {
     delay: Duration,
+    gate: Option<Arc<Gate>>,
     calls: AtomicUsize,
     result: Result<ColabCommandOutput, ColabError>,
 }
@@ -18,7 +43,10 @@ struct SlowRunner {
 impl ColabProcessRunner for SlowRunner {
     fn run(&self, _spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        thread::sleep(self.delay);
+        match &self.gate {
+            Some(gate) => gate.wait(),
+            None => thread::sleep(self.delay),
+        }
         self.result.clone()
     }
 }
@@ -26,6 +54,7 @@ impl ColabProcessRunner for SlowRunner {
 fn runner(delay_ms: u64, result: Result<ColabCommandOutput, ColabError>) -> Arc<SlowRunner> {
     Arc::new(SlowRunner {
         delay: Duration::from_millis(delay_ms),
+        gate: None,
         calls: AtomicUsize::new(0),
         result,
     })
@@ -119,15 +148,26 @@ fn runner_failure_message_scrubs_bearer_and_token_secrets() {
 #[test]
 fn stop_reports_stopping_until_runner_finishes() {
     let (root, fw_dir, toggles) = fw_dir_with_headroom("fw-colab-stopping");
-    let slow = runner(300, Ok(ColabCommandOutput::default()));
+    // The runner executes on a spawned thread, so hold it on a latch (not a sleep) until released.
+    let gate = Arc::new(Gate::default());
+    let slow = Arc::new(SlowRunner {
+        delay: Duration::ZERO,
+        gate: Some(gate.clone()),
+        calls: AtomicUsize::new(0),
+        result: Ok(ColabCommandOutput::default()),
+    });
     let ctrl = LocalColabController::new(&fw_dir, &toggles, slow.clone());
 
     assert_eq!(ctrl.stop().unwrap().status, ColabRuntimeState::Stopping);
     assert_eq!(ctrl.status().unwrap().status, ColabRuntimeState::Stopping);
     // A repeated stop while in flight coalesces and still reports Stopping.
     assert_eq!(ctrl.stop().unwrap().status, ColabRuntimeState::Stopping);
+    // Wait for the spawned runner thread to actually start before counting calls.
+    wait_until(|| slow.calls.load(Ordering::SeqCst) >= 1);
     assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctrl.status().unwrap().status, ColabRuntimeState::Stopping);
 
+    gate.release();
     wait_until(|| !ctrl.is_in_flight());
     assert_eq!(ctrl.status().unwrap().status, ColabRuntimeState::Stopped);
     let _ = fs::remove_dir_all(&root);
