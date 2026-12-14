@@ -42,6 +42,34 @@ fn stable_scores() {
 }
 
 #[test]
+fn rejects_network_and_device_paths_before_io() {
+    // Only call the lexical predicate, even if a regression accepts a share.
+    for name in ["model.onnx", "tokenizer.json", "onnxruntime.dll"] {
+        for prefix in [
+            r"\\server\share\",
+            "//server/share/",
+            r"\\?\UNC\server\share\",
+            r"\\.\C:\",
+            r"\\?\C:\",
+            r"/\server\share\",
+            r"\/server/share/",
+        ] {
+            let path = format!("{prefix}{name}");
+            assert!(!local_path(Path::new(&path)), "{path}");
+        }
+    }
+}
+
+#[test]
+fn runtime_library_rejects_redirects() {
+    let f = RedirectFixture::new("gli-runtime");
+    let file = f.target.join("onnxruntime.dll");
+    fs::write(&file, b"fixture").unwrap();
+    assert_eq!(runtime_library(&file), Some(file.as_path()));
+    assert!(runtime_library(&f.link.join("onnxruntime.dll")).is_none());
+}
+
+#[test]
 fn confined_verified_artifacts() {
     let f = RedirectFixture::new("gli-path");
     for name in ["tokenizer.json", "model.onnx"] {

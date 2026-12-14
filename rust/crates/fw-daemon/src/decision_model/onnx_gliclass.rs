@@ -28,8 +28,25 @@ struct Model {
     session: Mutex<Session>,
 }
 
+// Check the original spelling before joining or probing anything. On Windows
+// only ordinary drive paths are accepted, excluding UNC, VerbatimUNC,
+// DeviceNS and all other verbatim prefixes.
+fn local_path(path: &Path) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if matches!(raw, [b'/' | b'\\', b'/' | b'\\', ..]) {
+        return false;
+    }
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return false;
+    }
+    path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
+}
+
 fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>> {
-    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+    if !local_path(path) {
         return None;
     }
     let bytes = storage::read(path, limit).ok()?;
@@ -39,6 +56,15 @@ fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>>
         }
     }
     Some(bytes)
+}
+
+fn runtime_library(path: &Path) -> Option<&Path> {
+    if !local_path(path) {
+        return None;
+    }
+    // Reject redirected ancestors and leaves without following their targets.
+    storage::verify_file_no_reparse(path).ok()?;
+    Some(path)
 }
 
 impl OnnxGliClassClassifier {
@@ -57,6 +83,11 @@ impl Model {
         model_pin: Option<[u8; 32]>,
         tokenizer_pin: Option<[u8; 32]>,
     ) -> Option<Self> {
+        let runtime = PathBuf::from(std::env::var_os("ORT_DYLIB_PATH")?);
+        if !local_path(root) {
+            return None;
+        }
+        let runtime = runtime_library(&runtime)?;
         let json = artifact(
             &root.join("tokenizer.json"),
             MAX_TOKENIZER_BYTES,
@@ -65,10 +96,6 @@ impl Model {
         let mut tokenizer = Tokenizer::from_bytes(json).ok()?;
         tokenizer.with_truncation(None).ok()?.with_padding(None);
         let bytes = artifact(&root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
-        let runtime = PathBuf::from(std::env::var_os("ORT_DYLIB_PATH")?);
-        if !runtime.is_absolute() {
-            return None;
-        }
         ort::init_from(runtime).ok()?.commit();
         let session = Session::builder()
             .ok()?
