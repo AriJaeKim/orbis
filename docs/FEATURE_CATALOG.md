@@ -15,11 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-<<<<<<< HEAD
-| Test suites (files) | 295 |
-=======
-| Test suites (files) | 293 |
->>>>>>> origin/dev
+| Test suites (files) | 296 |
 
 Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -29,19 +25,11 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-<<<<<<< HEAD
-Found client requests for **102 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **182** entries. Manifest overrides determine **85** entries.
+Found client requests for **102 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **182** entries. Manifest overrides determine **84** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 18 | 25 | 16 | 20 | 79 |
-=======
-Found client requests for **100 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **178** entries. Manifest overrides determine **88** entries.
-
-| Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
-| --- | --- | --- | --- | --- | --- |
-| API route families | 17 | 25 | 17 | 19 | 78 |
->>>>>>> origin/dev
+| API route families | 18 | 25 | 16 | 19 | 78 |
 | MCP tools | 20 | 26 | 3 | 0 | 49 |
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
@@ -51,27 +39,16 @@ Found client requests for **100 of 227** cataloged routes and reachable mounts f
 | Hook modes | 0 | 10 | 0 | 0 | 10 |
 | Curated loops | 0 | 11 | 3 | 0 | 14 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-<<<<<<< HEAD
-| **Total** | 102 | 102 | 41 | 22 | 267 |
-=======
-| **Total** | 98 | 102 | 45 | 21 | 266 |
->>>>>>> origin/dev
+| **Total** | 102 | 102 | 41 | 21 | 266 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-<<<<<<< HEAD
 | API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/regression`, `api/tailscale`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/events`, `v1/license`, `v1/mcp`, `v1/packs`, `v1/preview`, `v1/projects`, `v1/secrets`, `v1/threads` |
-| API route families | Built / Unwired | `api/backlog`, `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake`, `v1/worktrees` |
-| API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace` |
-| API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/backlog`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
-=======
-| API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/regression`, `api/tailscale`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/events`, `v1/license`, `v1/mcp`, `v1/packs`, `v1/preview`, `v1/secrets`, `v1/threads` |
 | API route families | Built / Unwired | `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/backlog`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake`, `v1/worktrees` |
-| API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/projects`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace` |
+| API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace` |
 | API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
->>>>>>> origin/dev
 | MCP tools | Live & Wired | `device_action`, `device_list`, `device_screenshot`, `orchestrator_capabilities`, `pace_status`, `preview_open`, `preview_screenshot`, `preview_status`, `rag_search`, `request_secret`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_list`, `thread_organize`, `thread_read`, `usage_history`, `usage_status` |
 | MCP tools | Built / Unwired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `pr_list`, `pr_unwatch`, `pr_watch`, `queue_status`, `roster_status`, `schedule_delete`, `schedule_list`, `worktree_create`, `worktree_list`, `worktree_remove` |
 | MCP tools | Partially Wired / Drifted | `schedule_task`, `thread_launch`, `thread_send` |
@@ -249,7 +226,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 47 | `tests/test_*.py` |
-| Web & shell scripts | 53 | `tests/**/*.test.*` |
+| Web & shell scripts | 54 | `tests/**/*.test.*` |
 | Rust integration | 44 | `rust/crates/*/tests/*.rs` |
 | Desktop | 142 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |

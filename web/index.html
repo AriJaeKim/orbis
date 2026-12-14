@@ -48921,17 +48921,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } catch (_) { return { ok: false, demo: true, msg: PACING_DEMO + ": daemon unreachable" }; }
   }
   function showPacing(root, mode) {
-    root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => {
-      const on = b.dataset.value === mode; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on));
-    });
+    root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => { const on = b.dataset.value === mode; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
   }
   const pacingSeq = {}, pacingDone = {}, pacingPend = {}; let pacingEpoch = 0, pacingSaves = 0;
   async function hydratePacing() {
     if (FWX_DEMO || pacingSaves) return;
-    const epoch = pacingEpoch;
-    try {
-      const res = await fetch("/v1/status", { cache: "no-store", credentials: "same-origin" });
-      const status = res.ok ? (await res.json()).status : null;
+    const epoch = pacingEpoch; try {
+      const res = await fetch("/v1/status", { cache: "no-store", credentials: "same-origin" }), status = res.ok ? (await res.json()).status : null;
       if (!status || typeof status !== "object" || epoch !== pacingEpoch || pacingSaves) return;
       const modes = status.provider_pacing_modes && typeof status.provider_pacing_modes === "object" ? status.provider_pacing_modes : {};
       let changed = false;
@@ -48940,8 +48936,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
       });
       if (changed) store.set(KEYS.adv, adv);
-      const list = $("fwxAdvList");
-      PROVIDERS.forEach((p) => { const c = list && list.querySelector('[data-prov="' + p.id + '"]'); if (c) showPacing(c, provAdv(p.id).pacing); });
+      const list = $("fwxAdvList"); PROVIDERS.forEach((p) => { const c = list && list.querySelector('[data-prov="' + p.id + '"]'); if (c) showPacing(c, provAdv(p.id).pacing); });
     } catch (_) {}
   }
   async function saveAdv(id, patch, card) {
@@ -48955,10 +48950,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (card && !pacingPend[id]) showPacing(card, provAdv(id).pacing);
       return;
     }
-    adv[id] = Object.assign(provAdv(id), patch);
-    say(store.set(KEYS.adv, adv) ? "✓ Saved " + clock() : "Not saved (storage blocked)");
+    adv[id] = Object.assign(provAdv(id), patch); say(store.set(KEYS.adv, adv) ? "✓ Saved " + clock() : "Not saved (storage blocked)");
   }
-
   function initProviders() {
     const page = $("settingsPageProviders");
     if (!page || $("fwxProvShell")) return;
