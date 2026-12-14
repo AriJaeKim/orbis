@@ -758,7 +758,7 @@ public final class MainActivity extends Activity {
                         + " Allow all conversations to bubble in Android settings.")
                 .setNegativeButton(R.string.action_cancel, null)
                 .setPositiveButton(enabled ? "Android settings" : "Enable", (d, which) -> {
-                    if (enabled) requestBubbleAccess();
+                    if (enabled) openOrRequestBubbleSettings();
                     else setter.set(true);
                 });
         if (enabled) dialog.setNeutralButton("Disable", (d, w) -> setter.set(false));
