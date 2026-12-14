@@ -36107,7 +36107,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       heading.textContent = label;
       let activityEl = null;
       let ragTraceEl = null;
-      if (kind === "assistant") {
+      const inMainConsole = !window.__fwActiveChatThreadId || window.__fwActiveChatThreadId === "main-console";
+      if (kind === "assistant" && !inMainConsole) {
         const turnSnapshot = meta?.snapshot || null;
         const snapRag = turnSnapshot && turnSnapshot.ragTrace ? turnSnapshot.ragTrace : null;
         const snapRagCtx = turnSnapshot && turnSnapshot.ragContextPreview ? turnSnapshot.ragContextPreview : null;
@@ -71655,11 +71656,13 @@ function fwRecentWork(host, work) {
   }
   function t3Outputs() {
     if (!t3Console.checked) return [];
-    return t3Snapshot.filter(t => t.openRun || t.settled || (t.status && t.status !== "idle")).map(t => {
+    return t3Snapshot.flatMap(t => {
+      const outs = Array.isArray(t.recent_outputs) ? t.recent_outputs : [];
+      if (!outs.length && !(t.openRun || t.settled || (t.status && t.status !== "idle"))) return [];
       const status = t.settled && !t.openRun ? "settled" : t.status || "running";
-      return { kind: "t3", id: t.id, thread: t, title: "T3 · " + (t.title || t.id), status,
-        meta: [status, t.model || t.provider].filter(Boolean).join(" · "),
-        text: finishedClip(t.preview || status), ts: t.updated_at };
+      const base = { kind: "t3", id: t.id, thread: t, title: "T3 · " + (t.title || t.id), meta: [status, t.model || t.provider].filter(Boolean).join(" · ") };
+      if (!outs.length) return [{ ...base, status, text: finishedClip(t.preview || status), ts: t.updated_at }];
+      return outs.map((o, i) => ({ ...base, outputId: "t3:" + t.id + ":" + (o?.id || i), status: o?.streaming ? "running" : status, text: finishedClip(o?.text || ""), ts: o?.created_at || t.updated_at })).filter(x => x.text);
     });
   }
   let t3Pending;
@@ -72606,12 +72609,20 @@ function fwRecentWork(host, work) {
   function collectOrchestratorOutputItems() {
     const out = t3Outputs();
     const seen = new Set();
-    function add(kind, id, title, source, status, text, ts) {
-      const key = kind + ":" + id;
-      if (!id || seen.has(key) || isRunningStatus(status)) return;
+    function add(kind, id, title, source, status, text, ts, outputId) {
+      const key = outputId || (kind + ":" + id);
+      if (!id || seen.has(key) || (!outputId && isRunningStatus(status))) return;
       seen.add(key);
-      out.push({ kind, id, title, status, ts, text: finishedClip(text || status).slice(0, 220),
+      out.push({ kind, id, outputId: key, title, status, ts, text: finishedClip(text || status),
         meta: [source.provider, source.model, status].filter(Boolean).join(" · ") });
+    }
+    for (const t of (typeof allThreads !== "undefined" ? (allThreads || []) : [])) {
+      const tid = String(t && (t.thread_id || t.id) || "");
+      if (!tid || tid === MAIN_CONSOLE_ID || tid === "subs-console" || t.archived || String(t.source || "").toLowerCase() === "t3") continue;
+      const msgs = (Array.isArray(t.messages) && t.messages.length ? t.messages : localThreadsCache?.get(tid)) || [];
+      msgs.filter(m => m && m.role === "assistant" && String(m.content || m.text || "").trim()).slice(-4).forEach((m, i) => {
+        add("thread", tid, String(t.title || tid), m.model ? m : t, m.streaming ? "running" : (t.status || "completed"), m.content || m.text, m.created_at || t.updated_at, "thread:" + tid + ":" + (m.id || m.message_id || i));
+      });
     }
     for (const s of allSchedules) {
       const sid = s && (s.id || s.schedule_id || s.name);
@@ -72651,23 +72662,14 @@ function fwRecentWork(host, work) {
       const key = "collab:" + (c.id || idx) + ":" + heading.slice(0, 32);
       if (seen.has(key)) return;
       seen.add(key);
-      out.push({
-        id: "",
-        outputId: key,
-        kind: "collab",
-        title: heading,
-        status: "ok",
-        meta: String(c.author || "Orchestrator"),
-        text: body.slice(0, 220),
-        ts: String(c.timestamp || c.ts || "")
-      });
+      out.push({ id: "", outputId: key, kind: "collab", title: heading, status: "ok", meta: String(c.author || "Orchestrator"), text: finishedClip(body), ts: String(c.timestamp || c.ts || "") });
     });
 
-    out.sort((a, b) => Number(isRunningStatus(a.status)) - Number(isRunningStatus(b.status))
-      || parseScheduledTimestampMs(b.ts) - parseScheduledTimestampMs(a.ts));
-    return out.slice(0, 8);
+    out.sort((a, b) => parseScheduledTimestampMs(b.ts) - parseScheduledTimestampMs(a.ts));
+    return out.slice(0, ORCH_OUTPUTS_CAP);
   }
 
+  const ORCH_OUTPUTS_CAP = 24;
   const ORCH_OUTPUTS_COLLAPSED_KEY = "fw.orchOutputsCollapsed.v1";
   let orchOutputsCollapsed = false;
   try { orchOutputsCollapsed = localStorage.getItem(ORCH_OUTPUTS_COLLAPSED_KEY) === "1"; } catch (_) {}
@@ -72680,7 +72682,7 @@ function fwRecentWork(host, work) {
   const FINISHED_THREADS_CAP = 12;
   const FINISHED_RENDER_CAP = 6;
   const FINISHED_RECENT_MS = 15 * 60 * 1000;
-  const FINISHED_PREVIEW_CHARS = 400;
+  const FINISHED_PREVIEW_CHARS = 1200;
   const finishedThreads = [];
   const finishedClip = (value) => {
     const raw = typeof redactAgentPreview === "function" ? redactAgentPreview(value) : String(value == null ? "" : value);
@@ -72781,7 +72783,7 @@ function fwRecentWork(host, work) {
     const runMeta = (it) => [it.model, it.source].filter(Boolean).join(" \u00b7 ");
     const sig = JSON.stringify([
       runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
-      orchItems.map((it) => [it.kind, it.id || it.outputId, it.title, it.status, it.meta, it.text, it.ts]),
+      orchItems.map((it) => [it.kind, it.outputId || it.id, it.title, it.status, it.meta, it.text, it.ts]),
       finishedItems.map((it) => [it.threadId, it.title, finMeta(it), it.reply])
     ]);
     if (existing && sig === lastMainFeedSig) {
@@ -72792,7 +72794,7 @@ function fwRecentWork(host, work) {
     // rows and focus are never destroyed and recreated while a turn is working.
     const structSig = JSON.stringify([
       runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || ""]),
-      orchItems.map((it) => [it.kind, it.id || it.outputId, it.title, it.status]),
+      orchItems.map((it) => [it.kind, it.outputId || it.id, it.title, it.status]),
       finishedItems.map((it) => [it.threadId, it.title])
     ]);
     if (existing && structSig === lastMainFeedStructSig) {
@@ -72806,7 +72808,7 @@ function fwRecentWork(host, work) {
           setText(runRows[i].querySelector(".orch-feed-run-snip"), it.snippet ? ("\u2014 " + String(it.snippet)) : "");
         });
         orchItems.forEach((it, i) => {
-          outRows[i].dataset.replyId = JSON.stringify([it.kind, it.id || it.outputId, it.ts]);
+          outRows[i].dataset.replyId = JSON.stringify([it.kind, it.outputId || it.id, it.ts]);
           setText(outRows[i].querySelector(".orch-feed-meta"), it.meta);
           setText(outRows[i].querySelector(".orch-feed-body"), it.text);
         });
@@ -72973,7 +72975,7 @@ function fwRecentWork(host, work) {
         const open = it.kind === "t3" ? () => loadThread("t3:" + it.id, null, t3Snapshot.find(t => t.id === it.id) || it.thread) : () => loadThread(it.id);
         const item = outputCard(false, it.title, it.meta, it.text, ["failed", "error"].includes(it.status), it.id && open);
         item.dataset.replyThread = "main-feed";
-        item.dataset.replyId = JSON.stringify([it.kind, it.id || it.outputId, it.ts]);
+        item.dataset.replyId = JSON.stringify([it.kind, it.outputId || it.id, it.ts]);
         item.dataset.streaming = String(isRunningStatus(it.status));
         outputs.appendChild(item);
       });
@@ -73068,17 +73070,21 @@ function fwRecentWork(host, work) {
       const data = await t3Request(chat.path);
       if (currentT3() !== chat) return;
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
-      const snapshot = JSON.stringify(data.messages);
+      const snapshot = JSON.stringify([data.messages, data.traces || []]);
       if (srcTagEl) srcTagEl.textContent = "T3";
       if (chat.snapshot === snapshot) return;
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;
       const top = stream.scrollTop;
       const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
-      const messages = data.messages.map(m => ({
-        ...m, model: chat.thread.model || "T3",
-        content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "")
-      }));
+      const messages = data.messages.map(m => ({ ...m, model: chat.thread.model || "T3", content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "") }));
       renderConversation(chat.tid, chat.thread, messages, [], true);
+      if (Array.isArray(data.traces) && data.traces.length && stream) {
+        const d = document.createElement("details"), s = document.createElement("summary"), pre = document.createElement("pre");
+        d.className = "fw-t3-wake"; s.textContent = "Thinking & tool calls (" + data.traces.length + ")";
+        pre.style.cssText = "margin:6px 0 0;white-space:pre-wrap;font-size:11.5px;";
+        pre.textContent = data.traces.map(tr => "[" + (tr.type || "trace") + (tr.status ? " · " + tr.status : "") + "] " + (tr.summary || "")).join("\n");
+        d.append(s, pre); stream.appendChild(d);
+      }
       chat.messages = messages;
       reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
       if (!follow) stream.scrollTop = top;

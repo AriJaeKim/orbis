@@ -20,6 +20,10 @@ const MAX_TITLE_CHARS: i64 = 160;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const PAGE: usize = 100;
 const RECENT: i64 = 50;
+const RECENT_OUTPUTS_PER_THREAD: i64 = 6;
+const OUTPUT_PREVIEW_CHARS: i64 = 1200;
+const RECENT_TRACES: i64 = 30;
+const TRACE_SUMMARY_CHARS: i64 = 240;
 const MESSAGE_CHARS: i64 = 16_384;
 const PREVIEW_CHARS: i64 = 180;
 const MAX_ID_BYTES: usize = 256;
@@ -75,9 +79,10 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
  'status',coalesce((SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),'idle'),
  'model',json_extract(t.payload_json,'$.modelSelection.model'),'updated_at',t.updated_at,
  'subagents_count',(SELECT count(*) FROM orchestration_v2_projection_subagents WHERE thread_id=t.thread_id AND completed_at IS NULL),
- 'preview',(SELECT substr(json_extract(payload_json,'$.text'),1,?1) FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id ORDER BY created_at DESC,message_id DESC LIMIT 1))
+ 'preview',(SELECT substr(json_extract(payload_json,'$.text'),1,?1) FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id ORDER BY created_at DESC,message_id DESC LIMIT 1),
+ 'recent_outputs',json(coalesce((SELECT json_group_array(json_object('id',message_id,'text',text,'created_at',created_at,'streaming',streaming)) FROM (SELECT message_id,substr(json_extract(payload_json,'$.text'),1,?5) AS text,created_at,coalesce(json_extract(payload_json,'$.streaming'),0) AS streaming FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id AND role='assistant' AND trim(coalesce(json_extract(payload_json,'$.text'),''))<>'' ORDER BY created_at DESC,message_id DESC LIMIT ?6)),'[]')))
  {ACTIVE} ORDER BY t.updated_at DESC,t.thread_id LIMIT ?2 OFFSET ?3"),
- params![PREVIEW_CHARS,PAGE as i64+1,offset,MAX_TITLE_CHARS],
+ params![PREVIEW_CHARS,PAGE as i64+1,offset,MAX_TITLE_CHARS,OUTPUT_PREVIEW_CHARS,RECENT_OUTPUTS_PER_THREAD],
  )?;
     let next = (threads.len() > PAGE).then_some(u64::from(offset) + PAGE as u64);
     threads.truncate(PAGE);
@@ -95,7 +100,14 @@ fn detail(db: &Connection, id: &str) -> rusqlite::Result<Value> {
         "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),'status',status,'child_thread_id',child_thread_id) FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
         params![id, PAGE as i64, MAX_TITLE_CHARS],
     )?;
-    Ok(json!({"source":"t3","id":id,"messages":messages,"subagents":agents}))
+    let mut traces = rows(
+        db,
+        "SELECT json_object('id',turn_item_id,'type',type,'status',status,'updated_at',updated_at,'summary',substr(coalesce(json_extract(payload_json,'$.summary'),json_extract(payload_json,'$.text'),json_extract(payload_json,'$.command'),json_extract(payload_json,'$.toolName'),json_extract(payload_json,'$.title'),type),1,?2)) FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND type IN ('reasoning','command_execution','dynamic_tool','file_change','file_search','web_search') ORDER BY updated_at DESC,ordinal DESC LIMIT ?3",
+        params![id, TRACE_SUMMARY_CHARS, RECENT_TRACES],
+    )
+    .unwrap_or_default();
+    traces.reverse();
+    Ok(json!({"source":"t3","id":id,"messages":messages,"subagents":agents,"traces":traces}))
 }
 
 #[derive(Deserialize)]
@@ -492,5 +504,43 @@ mod tests {
         );
         assert_eq!(read(None).status, 503);
         assert_eq!(read(id).status, 503);
+    }
+
+    #[test]
+    fn list_projects_intermediate_assistant_outputs_and_detail_includes_traces() {
+        let fix = TempGitFixture::new("t3-outputs-traces");
+        let dir = &fix.outside;
+        let db = Connection::open(dir.join("statev2.sqlite")).unwrap();
+        db.execute_batch(r#"
+ CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
+ INSERT INTO projection_projects VALUES('p','Demo','root',NULL,NULL);
+ CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,updated_at,payload_json,archived_at,deleted_at);
+ INSERT INTO orchestration_v2_projection_threads VALUES('mcp:launch:2','Main','p','2026-12-14T21:56:37Z','{"modelSelection":{"model":"neon"}}',NULL,NULL);
+ CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,status,ordinal,completed_at);
+ INSERT INTO orchestration_v2_projection_runs VALUES('r1','mcp:launch:2','running',1,NULL);
+ CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+ INSERT INTO orchestration_v2_projection_messages VALUES('m1','mcp:launch:2','user','2026-12-14T21:54:00Z','{"text":"Status"}');
+ INSERT INTO orchestration_v2_projection_messages VALUES('m2','mcp:launch:2','assistant','2026-12-14T21:54:40Z','{"text":"Step 1 passed"}');
+ INSERT INTO orchestration_v2_projection_messages VALUES('m3','mcp:launch:2','assistant','2026-12-14T21:55:47Z','{"text":"Saved checkpoint"}');
+ INSERT INTO orchestration_v2_projection_messages VALUES('m4','mcp:launch:2','assistant','2026-12-14T21:56:37Z','{"text":"Restored"}');
+ INSERT INTO orchestration_v2_projection_messages VALUES('m5','mcp:launch:2','user','2026-12-14T21:57:00Z','{"text":"Follow up"}');
+ CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
+ CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json);
+ INSERT INTO orchestration_v2_projection_turn_items VALUES('ti1','mcp:launch:2',1,'reasoning','completed','2026-12-14T21:54:30Z','{"text":"Checking CI"}');
+ INSERT INTO orchestration_v2_projection_turn_items VALUES('ti2','mcp:launch:2',2,'command_execution','completed','2026-12-14T21:54:35Z','{"command":"gh pr checks 328"}');
+ INSERT INTO orchestration_v2_projection_turn_items VALUES('ti3','mcp:launch:2',3,'assistant_message','completed','2026-12-14T21:54:40Z','{"text":"Step 1 passed"}');
+ "#).unwrap();
+        let listed = list(&db, 0).unwrap();
+        let outputs = listed["threads"][0]["recent_outputs"].as_array().unwrap();
+        let texts: Vec<&str> = outputs.iter().map(|v| v["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, vec!["Restored", "Saved checkpoint", "Step 1 passed"]);
+        let det = detail(&db, "mcp:launch:2").unwrap();
+        assert_eq!(det["messages"].as_array().unwrap().len(), 5);
+        let traces = det["traces"].as_array().unwrap();
+        assert_eq!(traces.len(), 2);
+        assert_eq!(traces[0]["type"], "reasoning");
+        assert_eq!(traces[0]["summary"], "Checking CI");
+        assert_eq!(traces[1]["type"], "command_execution");
+        assert_eq!(traces[1]["summary"], "gh pr checks 328");
     }
 }

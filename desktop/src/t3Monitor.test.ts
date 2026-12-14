@@ -149,3 +149,32 @@ it("merges leases by thread, updates replies and clears stale activity", async (
   await refresh();
   expect(stream.children).toHaveLength(0);
 });
+
+it("surfaces all recent intermediate and final assistant outputs for a T3 thread in Main Console", async () => {
+  localStorage.setItem("fw.t3Console.v1", "1");
+  localStorage.setItem("fw.t3Running.v1", "1");
+  const { stream, open, refresh } = mountViews();
+  request.mockResolvedValueOnce(reply({ t3_leases: [{ thread_id: "orch", status: "running" }] }))
+    .mockResolvedValueOnce(reply({
+      threads: [{
+        id: "orch",
+        title: "Main Orchestrator",
+        model: "4 Neon",
+        status: "running",
+        preview: "Restored",
+        recent_outputs: [
+          { id: "m3", text: "Restored from checkpoint", created_at: "2026-12-14T21:56:37Z", streaming: 0 },
+          { id: "m2", text: "Saved checkpoint", created_at: "2026-12-14T21:55:47Z", streaming: 0 },
+          { id: "m1", text: "file-size-gate passed", created_at: "2026-12-14T21:54:40Z", streaming: 0 },
+        ],
+      }],
+    }));
+  await refresh();
+  const cards = stream.querySelectorAll("article.orch-feed-output");
+  expect(cards).toHaveLength(3);
+  expect(stream.textContent).toContain("file-size-gate passed");
+  expect(stream.textContent).toContain("Saved checkpoint");
+  expect(stream.textContent).toContain("Restored from checkpoint");
+  (cards[1].querySelector("button") as HTMLButtonElement).click();
+  expect(open.mock.calls.map(([t]) => t.id)).toEqual(["orch"]);
+});
