@@ -159,8 +159,8 @@ describe("ProSafetyHooksPanel host confirmation lifecycle", () => {
     rendered = renderPanel(props);
     expect(rendered.html).toContain("Host confirmed");
     expect(rendered.html).toContain('data-testid="hooks-disabled-warning"');
-    expect(rendered.html).toContain("Hooks Disabled");
-    expect(rendered.html).toContain("Bypassed");
+    expect(rendered.html).toContain("Master setting off");
+    expect(rendered.html).toContain("The host saved the master disable setting");
 
     // 2. Toggle Master Disable OFF to draft a re-arm, then start authorization.
     (findByAriaLabel(rendered.tree, "Master Disable All Hooks").props.onClick as () => void)();
@@ -176,8 +176,8 @@ describe("ProSafetyHooksPanel host confirmation lifecycle", () => {
     rendered = renderPanel(props);
     expect(rendered.html).toContain("Waiting for host…");
     expect(rendered.html).toContain('data-testid="hooks-disabled-warning"');
-    expect(rendered.html).toContain("Hooks Disabled");
-    expect(rendered.html).toContain("Bypassed");
+    expect(rendered.html).toContain("Master setting off");
+    expect(rendered.html).toContain("The host saved the master disable setting");
     expect(rendered.html).not.toContain("Host status unknown");
 
     // 3. Host refuses by returning null: warning persists and refusal alert is surfaced.
@@ -185,8 +185,8 @@ describe("ProSafetyHooksPanel host confirmation lifecycle", () => {
     await refusedNullRequest;
     rendered = renderPanel(props);
     expect(rendered.html).toContain('data-testid="hooks-disabled-warning"');
-    expect(rendered.html).toContain("Hooks Disabled");
-    expect(rendered.html).toContain("Bypassed");
+    expect(rendered.html).toContain("Master setting off");
+    expect(rendered.html).toContain("The host saved the master disable setting");
     expect(rendered.html).toContain("Draft · Pending host confirmation");
     expect(rendered.html).toContain("The host did not confirm this safety change.");
     expect(findButtonByText(rendered.tree, "Request host authorization").props.disabled).toBe(false);
@@ -199,14 +199,16 @@ describe("ProSafetyHooksPanel host confirmation lifecycle", () => {
     await refusedRejectRequest;
     rendered = renderPanel(props);
     expect(rendered.html).toContain('data-testid="hooks-disabled-warning"');
-    expect(rendered.html).toContain("Hooks Disabled");
+    expect(rendered.html).toContain("Master setting off");
     expect(rendered.html).toContain("The host did not confirm this safety change.");
 
     // 5. Once the host returns a verified re-armed config, warning and error clear cleanly.
     await (findButtonByText(rendered.tree, "Request host authorization").props.onClick as () => Promise<void>)();
     rendered = renderPanel(props);
     expect(rendered.html).toContain("Host confirmed");
-    expect(rendered.html).toContain("5/5 Hooks Active");
+    expect(rendered.html).toContain("5/5 hooks selected");
+    expect(rendered.html).toContain("enforcement are unverified");
+    expect(rendered.html).not.toMatch(/Hooks Active|>Active<|>Bypassed</);
     expect(rendered.html).not.toContain('data-testid="hooks-disabled-warning"');
     expect(rendered.html).not.toContain("The host did not confirm this safety change.");
   });
