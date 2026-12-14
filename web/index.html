@@ -41768,7 +41768,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const startLabel = isStarting ? "Starting…" : (isRunning && activeTier && activeTier !== selTier
             ? ("▶ Start " + selTier.toUpperCase()) : (isFailed ? "▶ Retry Colab" : "▶ Start Colab"));
           const showStart = !isRunning || (activeTier && activeTier !== selTier), alwaysActive = Boolean(rt.always_active);
-          const btnStyle = "min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;", noteStyle = "flex-basis:100%;font-size:11px;line-height:1.35;overflow-wrap:anywhere;";
+          const btnStyle = "min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;";
+          const noteStyle = "flex-basis:100%;font-size:11px;line-height:1.35;overflow-wrap:anywhere;";
           return (
             '<div class="colab-ctrl-row" data-colab-ctrl-row style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.08);">' +
               '<span data-colab-badge style="display:inline-flex;align-items:center;gap:6px;font-size:11px;font-family:var(--font-mono,monospace);color:' + badgeColor + ';">' +
@@ -41785,7 +41786,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   (isStarting || isStopping ? ' disabled aria-busy="true"' : '') + ' style="' + btnStyle + '">' + escapeHtml(startLabel) + '</button>' : '') +
                 (isRunning ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled aria-busy="true"' : '') +
                   ' style="' + btnStyle + 'border-color:rgba(248,113,113,0.45);color:#fca5a5;">' + (isStopping ? "Stopping…" : "■ Stop Colab") + '</button>' : '') +
-                (lockHeld ? '<button type="button" class="mini-btn" data-colab-action="clear-lock" title="Remove a stale Colab admission/teardown lock (refused while a local runner is active)" style="' + btnStyle + '">Clear Lock</button>' : '') +
+                (lockHeld ? '<button type="button" class="mini-btn" data-colab-action="clear-lock" style="' + btnStyle +
+                  '" title="Remove a stale Colab admission/teardown lock (refused while a local runner is active)">Clear Lock</button>' : '') +
               '</div>' +
               (lastError ? '<div data-colab-last-error role="alert" style="' + noteStyle + 'color:#fca5a5;">' + escapeHtml(lastError) + '</div>' : '') +
               (statusError ? '<div data-colab-status-error role="status" style="' + noteStyle + 'color:var(--amber, #fbbf24);">' +
@@ -41901,8 +41903,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           });
           root.querySelectorAll("[data-colab-tier-select]").forEach((sel) => {
             sel.addEventListener("change", (e) => {
-              window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase(); window.__fwColabTierUserPicked = true;
-              colabRerender();
+              window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase(); window.__fwColabTierUserPicked = true; colabRerender();
             });
           });
           root.querySelectorAll("[data-colab-action]").forEach((btn) => {
