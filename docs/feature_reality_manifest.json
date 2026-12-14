@@ -198,16 +198,6 @@
       "surface": "API route families",
       "status": "Dead / Legacy",
       "items": [
-        "/v1/backlog"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "| \"/v1/backlog\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
         "/v1/export"
       ],
       "source": "rust/crates/fw-daemon/src/http.rs",

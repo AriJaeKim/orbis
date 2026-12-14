@@ -8881,33 +8881,7 @@ fn respond_api_prompt_inner(
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_owned();
-        let create = crate::feature_requests::CreateFeatureRequest {
-            id: None,
-            project_id,
-            prompt: req.prompt.clone(),
-            status: None,
-            priority: Some(crate::feature_requests::FeatureRequestPriority::Normal),
-            source: Some("composer_backlog".to_owned()),
-            target_thread_id: req.thread_id.clone(),
-            depends_on: Vec::new(),
-        };
-        return match fr_store.create(create, now.timestamp_millis()) {
-            Ok(item) => json_response(
-                202,
-                &json!({
-                    "ok": true,
-                    "backlogged": true,
-                    "item": item,
-                }),
-            ),
-            Err(crate::feature_requests::FeatureRequestError::InvalidInput(_)) => {
-                error(400, "invalid_request")
-            }
-            Err(crate::feature_requests::FeatureRequestError::CapacityExceeded) => {
-                error(409, "capacity_exceeded")
-            }
-            Err(_) => error(503, "feature_requests_unavailable"),
-        };
+        return crate::backlog::save_prompt(fr_store, project_id, req.prompt, req.thread_id);
     }
     if wants_adhoc {
         let adhoc_req = crate::ad_hoc::AdHocCreateRequest {
