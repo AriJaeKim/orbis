@@ -723,7 +723,7 @@ impl AutoPolicyStore {
         session: &str,
         prompt: &str,
         verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
-    ) -> Result<AutoRoutePolicy, (u16, &'static str)> {
+    ) -> Result<(AutoRoutePolicy, AutoPolicy), (u16, &'static str)> {
         let mut breaker = self
             .breaker
             .lock()
@@ -752,7 +752,7 @@ impl AutoPolicyStore {
             return Err((409, "auto_delegate_requires_confirmation"));
         }
         breaker.record_allow(session, AUTO_DELEGATE_ACTOR);
-        Ok(routing)
+        Ok((routing, policy))
     }
 
     /// Return the configured state directory.

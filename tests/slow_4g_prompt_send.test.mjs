@@ -34,6 +34,7 @@ test("ensureConversationThread does not block POST /api/prompt on slow links and
   let resolveSlowFetch;
   const fetchCalls = [];
   const sandbox = {
+    fwPanelReadsInvalidate: () => {},
     window: {
       innerWidth: 412,
       __fwActiveChatThreadId: "main-console",

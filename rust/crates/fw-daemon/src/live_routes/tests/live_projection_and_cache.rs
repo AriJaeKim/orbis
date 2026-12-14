@@ -185,6 +185,12 @@ fn live_route_projects_worktrees_and_redacted_collab_tail() {
     let root = crate::storage::tests::temp_root("fw-live-wt-collab");
     let wt_root = root.join("wt");
     std::fs::create_dir_all(&wt_root).unwrap();
+    let scan = super::workspace::build_live_worktrees;
+    let empty = scan(std::slice::from_ref(&wt_root));
+    assert_eq!(empty["ok"], true);
+    assert_eq!(empty["total_count"], 0);
+    assert_eq!(scan(&[])["ok"], false);
+    assert_eq!(scan(&[wt_root.clone(), root.join("missing")])["ok"], false);
     for i in 0..27 {
         let wt = wt_root.join(format!("feature-{i:02}"));
         std::fs::create_dir_all(&wt).unwrap();
@@ -233,6 +239,7 @@ fn live_route_projects_worktrees_and_redacted_collab_tail() {
         );
         assert_eq!(resp.status, 200);
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["worktrees"]["ok"], true);
         assert_eq!(body["worktrees"]["total_count"], 27);
         assert_eq!(body["worktrees"]["shown_count"], 25);
         let wt_items = body["worktrees"]["items"].as_array().unwrap();
@@ -264,6 +271,7 @@ fn live_route_projects_worktrees_and_redacted_collab_tail() {
     );
     assert_eq!(resp_missing.status, 200);
     let missing_body: Value = serde_json::from_slice(&resp_missing.body).unwrap();
+    assert_eq!(missing_body["worktrees"]["ok"], false);
     assert_eq!(missing_body["worktrees"]["total_count"], 0);
     assert_eq!(missing_body["worktrees"]["items"], json!([]));
     assert_eq!(missing_body["collab"]["available"], false);
