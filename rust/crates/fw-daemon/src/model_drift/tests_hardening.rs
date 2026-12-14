@@ -119,7 +119,13 @@ fn canary_total_token_budget_is_fixed_before_the_runner_runs() {
     assert_eq!(output_budget(MAX_CANARY_TOKENS - 1), Some(1));
     assert_eq!(output_budget(MAX_CANARY_TOKENS), None);
     assert_eq!(output_budget(u32::MAX), None);
-    assert_eq!(estimate_prompt_tokens("abcd"), 2);
+    assert_eq!(estimate_prompt_tokens("abcd"), 4);
+    assert_eq!(estimate_prompt_tokens("{}[]\"\":,"), 8);
+    // One token per byte is the worst case for any tokenizer.
+    assert!(p.prompt.len() + p.max_output_tokens as usize <= MAX_CANARY_TOKENS as usize);
+    // The reply needs room: a maximal reply is well under the output cap.
+    let max_reply = r#"{"tool":"fw_canary","args":{"nonce":"abcdef012345","sum":1998}}"#;
+    assert!(max_reply.len() <= p.max_output_tokens as usize);
     // A reply that bills exactly the total ceiling passes; one over fails.
     let runner = ScriptedRunner::new(MAX_CANARY_TOKENS, true);
     let store = enabled_store("total_budget", Some(runner), true);
@@ -282,4 +288,47 @@ fn two_instances_on_one_directory_serialize_canary_reservations() {
     assert_eq!((budget.count_today, budget.attempts_total), (2, 2));
     let samples = file.models.values().next().unwrap().telemetry.samples;
     assert_eq!(samples, before + 8, "no lost updates across instances");
+}
+
+#[test]
+fn canary_prompt_stays_compact_for_every_operand_and_attempt() {
+    for attempt in 0..2000 {
+        let p = CanaryProbe::new(PROVIDER, MODEL, "compact", attempt).unwrap();
+        assert!(p.prompt.len() <= 96, "{} bytes", p.prompt.len());
+        assert!(p.prompt.len() + p.max_output_tokens as usize <= MAX_CANARY_TOKENS as usize);
+    }
+}
+
+#[test]
+fn backward_clock_cannot_reset_the_daily_count() {
+    let runner = ScriptedRunner::new(100, true);
+    let store = enabled_store("clock_back", Some(runner.clone()), true);
+    cap_per_day(&store, 1);
+    let day = super::config::MS_PER_DAY;
+    let mut t = T0.max(2 * day);
+    feed(&store, &turn(MODEL, 400.0), 20, &mut t);
+    assert!(spike_until_unhealthy(&store, &mut t).canary.ran);
+    let key = budget_key(PROVIDER, MODEL);
+    let before = store.load().unwrap().canary_budgets[&key].clone();
+    assert_eq!(before.count_today, 1);
+    // A stale timestamp from an earlier UTC day fails closed and changes nothing.
+    let stale = t - day - COOLDOWN_MS;
+    let r = store.record_outcome(&turn(MODEL, 2000.0), stale).unwrap();
+    assert_eq!(r.canary.skipped, Some(CanarySkip::ClockRegression));
+    let after = store.load().unwrap().canary_budgets[&key].clone();
+    assert_eq!((after.day_bucket, after.count_today), (before.day_bucket, 1));
+    // Back on the current day there is still no fresh allowance.
+    let now = t + COOLDOWN_MS;
+    let r = store.record_outcome(&turn(MODEL, 2000.0), now).unwrap();
+    assert_eq!(r.canary.skipped, Some(CanarySkip::DailyCap));
+    assert_eq!(runner.calls(), 1);
+    // A strictly later day does reset it.
+    let next_day = (now.div_euclid(day) + 1) * day + 1;
+    assert!(
+        store
+            .record_outcome(&turn(MODEL, 2000.0), next_day)
+            .unwrap()
+            .canary
+            .ran
+    );
 }

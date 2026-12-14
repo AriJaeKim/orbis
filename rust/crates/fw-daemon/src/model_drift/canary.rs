@@ -22,7 +22,6 @@ pub const CANARY_TOOL_NAME: &str = "fw_canary";
 pub const MAX_CANARY_RESPONSE_BYTES: usize = 1024;
 const NONCE_HEX_LEN: usize = 12;
 const OPERAND_MODULUS: u32 = 1000;
-const BYTES_PER_TOKEN_BOUND: usize = 3;
 
 /// One micro-canary request handed to a [`CanaryRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,10 +39,12 @@ pub struct CanaryProbe {
     pub prompt: String,
 }
 
-/// Conservative prompt token bound: one token per three bytes, rounded up.
+/// Worst-case prompt token bound: one token per byte. No tokenizer can emit
+/// more tokens than bytes, so this holds for any model, including JSON and
+/// symbol-heavy text that tokenizes poorly.
 #[must_use]
 pub fn estimate_prompt_tokens(prompt: &str) -> u32 {
-    u32::try_from(prompt.len().div_ceil(BYTES_PER_TOKEN_BOUND)).unwrap_or(u32::MAX)
+    u32::try_from(prompt.len()).unwrap_or(u32::MAX)
 }
 
 /// Output budget left once the prompt is paid for, so prompt + output never
@@ -64,10 +65,10 @@ impl CanaryProbe {
         let nonce: String = hex::encode(bytes).chars().take(NONCE_HEX_LEN).collect();
         let a = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % OPERAND_MODULUS;
         let b = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) % OPERAND_MODULUS;
+        // Ultra-compact (about 80 bytes) so the one-token-per-byte bound still
+        // leaves room for the reply within `MAX_CANARY_TOKENS`.
         let prompt = format!(
-            "Reply with only this JSON object and nothing else: \
-             {{\"tool\":\"{CANARY_TOOL_NAME}\",\"args\":{{\"nonce\":\"{nonce}\",\"sum\":<{a}+{b}>}}}} \
-             where <{a}+{b}> is the integer result."
+            "JSON only, S={a}+{b}: {{\"tool\":\"{CANARY_TOOL_NAME}\",\"args\":{{\"nonce\":\"{nonce}\",\"sum\":S}}}}"
         );
         let prompt_tokens = estimate_prompt_tokens(&prompt);
         let max_output_tokens = output_budget(prompt_tokens)?;
@@ -193,6 +194,9 @@ pub enum CanarySkip {
     DailyCap,
     /// The bounded prompt leaves no output tokens within the total budget.
     TokenBudget,
+    /// The clock moved to an earlier UTC day than the persisted budget day;
+    /// fail closed rather than grant a fresh daily allowance.
+    ClockRegression,
 }
 
 /// Cooldown actually enforced: the configured value, never below the floor.
@@ -205,17 +209,26 @@ pub fn effective_cooldown_ms(cfg: &DriftConfig) -> i64 {
 }
 
 impl CanaryBudget {
-    fn roll_day(&mut self, now_ms: i64) {
+    /// Reset the daily count only when the UTC day moves strictly forward.
+    /// Returns `false` (leaving the count untouched) when `now_ms` falls on an
+    /// earlier day than the persisted bucket.
+    fn roll_day(&mut self, now_ms: i64) -> bool {
         let bucket = now_ms.div_euclid(MS_PER_DAY);
-        if bucket != self.day_bucket {
+        if bucket < self.day_bucket {
+            return false;
+        }
+        if bucket > self.day_bucket {
             self.day_bucket = bucket;
             self.count_today = 0;
         }
+        true
     }
 
     /// Check cooldown and the daily cap, both clamped to the hard limits.
     pub fn gate(&mut self, cfg: &DriftConfig, now_ms: i64) -> Result<(), CanarySkip> {
-        self.roll_day(now_ms);
+        if !self.roll_day(now_ms) {
+            return Err(CanarySkip::ClockRegression);
+        }
         if self
             .last_attempt_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < effective_cooldown_ms(cfg))
@@ -231,6 +244,7 @@ impl CanaryBudget {
 
     /// Claim a slot before running, so concurrent turns cannot double-fire.
     pub fn reserve(&mut self, now_ms: i64) -> u64 {
+        // `gate` already rejected a backward day; never reset here either.
         self.roll_day(now_ms);
         self.count_today = self.count_today.saturating_add(1);
         self.attempts_total = self.attempts_total.saturating_add(1);
