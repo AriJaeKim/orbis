@@ -14,8 +14,8 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fw_core::output_compactor::{
-    compact_output_with, CompactedOutput, CompactorConfig, DEFAULT_MAX_BYTES,
-    DEFAULT_MIN_COLLAPSE_RUN,
+    compact_output_with, CompactedOutput, CompactorConfig, DEFAULT_ERROR_CONTEXT_LINES,
+    DEFAULT_MAX_BYTES, DEFAULT_MIN_COLLAPSE_RUN, MAX_ERROR_CONTEXT_LINES,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -54,8 +54,8 @@ struct FilterJsonEnvelope {
 fn help_text() -> String {
     format!(
         "Usage:\n  \
-         {BINARY_NAME} compact-output [--log PATH] [--lines N] [--max-bytes N] [--no-strip-ansi] [--min-collapse-run N] [--json] -- <command...>\n  \
-         {BINARY_NAME} compact-output (--stdin | --input PATH) [--lines N] [--max-bytes N] [--no-strip-ansi] [--min-collapse-run N] [--json]\n\n\
+         {BINARY_NAME} compact-output [--log PATH] [--lines N] [--max-bytes N] [--error-context N] [--no-strip-ansi] [--min-collapse-run N] [--json] -- <command...>\n  \
+         {BINARY_NAME} compact-output (--stdin | --input PATH) [--lines N] [--max-bytes N] [--error-context N] [--no-strip-ansi] [--min-collapse-run N] [--json]\n\n\
          Compact noisy CLI, test, and build output using fw-core's deterministic output compactor.\n\n\
          Options:\n  \
          --log PATH              Write combined command output to a new file at PATH (command-wrap mode)\n  \
@@ -63,6 +63,7 @@ fn help_text() -> String {
          --input PATH            Read input text from PATH (filter mode)\n  \
          --lines N               Optional final tail cap 0..=100 lines of compacted output (omit for full compacted output)\n  \
          --max-bytes N           Hard UTF-8 byte cap (default {DEFAULT_WRAP_MAX_BYTES} wrap, {DEFAULT_FILTER_MAX_BYTES} filter)\n  \
+         --error-context N       Lines around middle errors (default {DEFAULT_ERROR_CONTEXT_LINES}, max {MAX_ERROR_CONTEXT_LINES})\n  \
          --no-strip-ansi         Preserve ANSI escape sequences\n  \
          --min-collapse-run N    Minimum consecutive collapsible lines (default {DEFAULT_MIN_COLLAPSE_RUN})\n  \
          --json                  Emit deterministic sorted ASCII JSON\n  \
@@ -181,6 +182,7 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
     let mut max_bytes: Option<usize> = None;
     let mut strip_ansi = true;
     let mut min_collapse_run = DEFAULT_MIN_COLLAPSE_RUN;
+    let mut error_context_lines = DEFAULT_ERROR_CONTEXT_LINES;
     let mut command: Option<Vec<String>> = None;
 
     let mut i = 0;
@@ -207,6 +209,16 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
                             json_hint,
                         )
                     }
+                },
+                Err(e) => return invalid_args(&e, json_hint),
+            },
+            "--error-context" => match take_value(args, &mut i, "--error-context") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n <= MAX_ERROR_CONTEXT_LINES => error_context_lines = n,
+                    _ => return invalid_args(
+                        &format!("--error-context must be an integer between 0 and {MAX_ERROR_CONTEXT_LINES}"),
+                        json_hint,
+                    ),
                 },
                 Err(e) => return invalid_args(&e, json_hint),
             },
@@ -276,6 +288,7 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
             max_bytes: Some(max_bytes.unwrap_or(DEFAULT_WRAP_MAX_BYTES)),
             strip_ansi,
             min_collapse_run,
+            error_context_lines,
         };
         return run_wrap_mode(cmd_args, log_path.as_deref(), config, tail_lines, as_json);
     }
@@ -284,6 +297,7 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
         max_bytes: Some(max_bytes.unwrap_or(DEFAULT_FILTER_MAX_BYTES)),
         strip_ansi,
         min_collapse_run,
+        error_context_lines,
     };
     run_filter_mode(input_path.as_deref(), stdin_override, config, tail_lines, as_json)
 }
@@ -552,6 +566,25 @@ mod tests {
         assert_eq!(parsed["schema_version"], CLI_SCHEMA_VERSION);
         assert_eq!(parsed["collapsed_lines"], 3);
         assert_eq!(parsed["collapsed_groups"], 1);
+    }
+
+    #[test]
+    fn middle_diagnostics_obey_context_and_byte_caps() {
+        let noise = "progress ...\n".repeat(1000);
+        let sample = format!("begin\n{noise}before\nFAIL: missing key\nafter\n{noise}exit 1\n");
+        for context in ["0", "1"] {
+            let flags = args(&["--stdin", "--max-bytes", "256", "--error-context", context, "--json"]);
+            let out = run_with_stdin(&flags, Some(sample.as_bytes()));
+            assert_eq!(out.exit_code, EXIT_OK);
+            let parsed: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+            let text = parsed["text"].as_str().unwrap();
+            assert!(text.starts_with("begin\n") && text.ends_with("exit 1\n"));
+            assert!(text.len() <= 256 && text.contains("FAIL: missing key"));
+            assert_eq!(text.contains("before\nFAIL: missing key\nafter"), context == "1");
+            assert_eq!(text.matches("[truncated ").count(), 2);
+        }
+        let invalid = run(&args(&["--stdin", "--error-context", "9"]));
+        assert_eq!(invalid.exit_code, EXIT_INVALID_ARGS);
     }
 
     #[test]

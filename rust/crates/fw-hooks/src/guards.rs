@@ -3,6 +3,7 @@
 use crate::core_compat::json::{
     parse_strict, to_python_json_string_literal, JsonLimits, NonFinitePolicy,
 };
+use crate::{prompt_cache_guard, surgical_read_guard};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub const COMMANDS: &str = "guard_commands";
 pub const PATHS: &str = "guard_paths";
 pub const BRANCHES: &str = "guard_protected_branches";
+const MAX_PATH_BYTES: usize = 4096;
 const MAX_INPUT: usize = 1024 * 1024;
 const INVALID: &str = "The guard configuration is missing or invalid; confirm to proceed.";
 const ERROR: &str = "A configured guard could not evaluate this tool call; confirm to proceed.";
@@ -107,6 +109,12 @@ fn action(opts: &Value) -> Checked<()> {
 fn guard(name: &str, opts: &mut Value) -> Checked<()> {
     let enabled = opts["enabled"].as_bool().ok_or(Invalid)?;
     require(matches!(opts["on_error"].as_str(), Some("ask" | "allow")))?;
+    if name == prompt_cache_guard::MODULE_NAME {
+        return require(!opts["strict"].as_bool().ok_or(Invalid)? || opts["on_error"] == "ask");
+    }
+    if name == surgical_read_guard::MODULE_NAME {
+        return Ok(());
+    }
     if name == BRANCHES {
         names(&opts["tools"], false)?;
         names(&opts["branches"], true)?;
@@ -186,6 +194,10 @@ fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checke
         .map_or(Ok(MAX_INPUT as u64), |v| v.as_u64().ok_or(Invalid))?;
     require((1..=MAX_INPUT as u64).contains(&limit))?;
     let mut opts = match module {
+        prompt_cache_guard::MODULE_NAME => {
+            serde_json::json!({"enabled":false,"strict":false,"on_error":"ask"})
+        }
+        surgical_read_guard::MODULE_NAME => serde_json::json!({"enabled":false,"on_error":"allow"}),
         PATHS => serde_json::json!({"enabled":false,"rules":[],"on_error":"ask"}),
         COMMANDS => {
             serde_json::json!({"enabled":false,"rules":[],"on_error":"ask","coach_decision":"deny"})
@@ -394,6 +406,21 @@ pub fn envelope(module: &str, action: &str, rule: &str, message: &str) -> String
     format!("{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"{action}\", \"permissionDecisionReason\": {ascii}}}}}\n")
 }
 
+pub(crate) fn advisory(event: &str, message: &str) -> String {
+    serde_json::json!({"hookSpecificOutput": {
+        "hookEventName": event, "additionalContext": message
+    }})
+    .to_string()
+}
+
+pub(crate) fn tool_path(input: &Value) -> Checked<&str> {
+    ["file_path", "path", "TargetFile", "AbsolutePath"]
+        .iter()
+        .find_map(|key| input[*key].as_str())
+        .filter(|path| !path.is_empty() && path.len() <= MAX_PATH_BYTES && !path.contains('\0'))
+        .ok_or(Invalid)
+}
+
 fn ask(module: &str) -> String {
     envelope(module, "ask", "guard_error", ERROR)
 }
@@ -401,6 +428,9 @@ fn ask(module: &str) -> String {
 pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     let name = event["hook_event_name"].as_str().ok_or(Invalid)?;
     require(event.get("stop_hook_active").is_none_or(Value::is_boolean))?;
+    if module == prompt_cache_guard::MODULE_NAME && name == "UserPromptSubmit" {
+        return prompt_cache_guard::evaluate(event, false);
+    }
     if name != "PreToolUse" {
         require(matches!(
             name,
@@ -425,6 +455,12 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         require(
             field.is_null() || (field.is_string() && (key == "command" || short(field, 4096))),
         )?;
+    }
+    if module == prompt_cache_guard::MODULE_NAME {
+        return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
+    }
+    if module == surgical_read_guard::MODULE_NAME {
+        return surgical_read_guard::evaluate(tool, input, event["cwd"].as_str());
     }
     if module == COMMANDS {
         return commands::evaluate(cfg, tool, input, event["cwd"].as_str());

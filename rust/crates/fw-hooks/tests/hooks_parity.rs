@@ -77,6 +77,45 @@ fn run_shim(args: &[&str], stdin_bytes: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
     (out.status.code().unwrap_or(-1), out.stdout, out.stderr)
 }
 
+#[test]
+fn token_guards_use_registered_modes_and_leave_range_reads_untouched() {
+    let dir = TempDir::new("token-guards");
+    let config = dir.path().join("hooks.json");
+    let file = dir.path().join("large.rs");
+    fs::write(&file, "let x = 1;\n".repeat(401)).unwrap();
+    let invoke = |module: &str, tool: &str, input: Value| {
+        let event = json!({"hook_event_name":"PreToolUse","session_id":"test","cwd":dir.path(),
+                           "tool_name":tool,"tool_input":input});
+        let (code, stdout, stderr) = run_shim(
+            &["--config", config.to_str().unwrap(), "--module", module],
+            &serde_json::to_vec(&event).unwrap(),
+        );
+        assert_eq!(code, 0, "{stderr:?}");
+        serde_json::from_slice::<Value>(&stdout).unwrap()
+    };
+    let read = "surgical_read_guard";
+    let cache = "prompt_cache_guard";
+    let whole = json!({"AbsolutePath":"large.rs"});
+    fs::write(&config, r#"{"enabled":true}"#).unwrap();
+    assert_eq!(invoke(read, "view_file", whole.clone()), json!({}));
+    fs::write(&config, json!({"enabled":true,"modules":{
+        (read):{"enabled":true},(cache):{"enabled":true,"strict":true}
+    }}).to_string()).unwrap();
+    let hint = invoke(read, "view_file", whole.clone());
+    let output = &hint["hookSpecificOutput"];
+    assert!(output["additionalContext"].as_str().unwrap().contains("outline"));
+    assert!(output.get("permissionDecision").is_none() && output.get("updatedInput").is_none());
+    for mut input in [json!({"StartLine":1,"EndLine":10}), json!({"offset":0,"limit":50}),
+                      json!({"offset":10}), json!({"limit":1})] {
+        input["file_path"] = json!(file);
+        assert_eq!(invoke(read, "Read", input), json!({}));
+    }
+    assert_eq!(invoke(read, "Write", whole), json!({}));
+    assert_eq!(invoke(read, "Read", json!({"file_path":"missing.rs"})), json!({}));
+    let denied = invoke(cache, "Edit", json!({"file_path":"GEMINI.md"}));
+    assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
 fn make_row(
     provider: &str,
     window: &str,

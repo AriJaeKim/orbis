@@ -369,6 +369,25 @@
             }
           }
         },
+        "prompt_cache_guard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "default": false},
+            "strict": {"type": "boolean", "default": false},
+            "on_error": {"enum": ["ask", "allow"], "default": "ask"}
+          },
+          "if": {"required": ["strict"], "properties": {"strict": {"const": true}}},
+          "then": {"properties": {"on_error": {"const": "ask"}}}
+        },
+        "surgical_read_guard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "default": false},
+            "on_error": {"enum": ["ask", "allow"], "default": "allow"}
+          }
+        },
         "guard_commands": {
           "type": "object",
           "additionalProperties": false,

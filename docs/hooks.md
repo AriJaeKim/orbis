@@ -29,6 +29,8 @@ Copy the [example config](../examples/hooks/config.example.json) to a private lo
 | Guard | Checks |
 | --- | --- |
 | `guard_commands` | Searches configured regular expressions in shell commands. Deny rules take precedence over ask rules. Bash and PowerShell rules also apply to Monitor. |
+| `prompt_cache_guard` | Advises on active-session rule edits and possible cache expiry. Set `strict` to `true` to deny those edits. |
+| `surgical_read_guard` | Suggests an outline or range for large whole-file reads. |
 | `guard_paths` | Checks configured tool paths against absolute prefixes. |
 | `guard_protected_branches` | Inspects literal Git pushes and checkout/commit sequences for configured branches. |
 
@@ -51,6 +53,16 @@ The client sends one JSON event on standard input. You can exercise the same com
 ```
 
 The response contains `hookSpecificOutput.permissionDecision` set to `ask` and the rule ID `publish` in the reason. Changing the command to `npm test` returns `{}`. Register the path and branch guards the same way with their respective module names.
+
+## Protect context and limit output
+
+Both new guards default to disabled. Register each with `--module NAME --config PATH` for `PreToolUse`. Advisories use `hookSpecificOutput.additionalContext` and leave tool arguments and permissions unchanged.
+
+- `prompt_cache_guard` treats a nonempty `session_id` or a positive context token count as active. It checks direct file edits and writes to `GEMINI.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules` and `user_global`. Shell commands are outside this check. Strict mode requires `on_error` set to `ask` (the default).
+- Hosts can also call that module on `UserPromptSubmit`. Supply integer `idle_secs` and `active_context_tokens` (or `context_tokens`) at the top level of either event. Above **both** 300 seconds and 100,000 tokens, the hook suggests compaction. Missing measurements produce no expiry prediction. The hook keeps no session history.
+- `surgical_read_guard` checks `Read`, `read_file` and `view_file` over 400 lines or 24,576 bytes. It skips explicit positive range parameters (`StartLine`, `EndLine`, `start_line`, `end_line`, `offset`, `limit`) and files it cannot verify. Resolve relative paths with the event's absolute `cwd`.
+
+For noisy command output, run `fleet-watch compact-output --error-context 2 --max-bytes 8192 -- <command>` or pipe text to `fleet-watch compact-output --stdin`. On truncation, the compactor reserves up to half the available space for complete diagnostic hunks, up to 64 lines. It keeps two surrounding lines on each side by default (choose 0 to 8), merges overlaps and marks each omitted byte range. Very small budgets or oversized diagnostics can still lose errors. An explicit `--lines N` selects only the final N lines after compaction. Use the raw command log for full output.
 
 ## Other native entry points
 

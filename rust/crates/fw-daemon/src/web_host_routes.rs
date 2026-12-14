@@ -10478,6 +10478,8 @@ pub const ALLOWED_HOOK_NAMES: &[&str] = &[
     "guard_protected_branches",
     "guard_paths",
     "guard_commands",
+    fw_hooks::prompt_cache_guard::MODULE_NAME,
+    fw_hooks::surgical_read_guard::MODULE_NAME,
 ];
 
 const HOOK_METADATA: &[(&str, &str, &str)] = &[
@@ -10488,6 +10490,8 @@ const HOOK_METADATA: &[(&str, &str, &str)] = &[
     ),
     ("guard_paths", "Path Guard", "Checks configured path rules"),
     ("guard_commands", "Command Guard", "Checks configured command rules"),
+    (fw_hooks::prompt_cache_guard::MODULE_NAME, "Prompt Cache Guard", "Flags prefix edits and idle cache risk"),
+    (fw_hooks::surgical_read_guard::MODULE_NAME, "Surgical Read Guard", "Suggests ranges for large file reads"),
 ];
 
 /// Validate a hook identifier against the strict Safety tab allowlist (no traversal/control chars).
@@ -13760,8 +13764,11 @@ pub(crate) mod tests {
             let report = status();
             assert_eq!(report.enabled, Some(enabled));
             assert_eq!(report.selected_count, Some(2));
-            assert_eq!(report.total_count, 3);
-            assert!(report.modules.iter().all(|m| m.key.starts_with("guard_")));
+            assert_eq!(report.total_count, ALLOWED_HOOK_NAMES.len());
+            assert!(report.modules.iter().all(|m| is_valid_hook_name(&m.key)));
+            for key in ["prompt_cache_guard", "surgical_read_guard"] {
+                assert!(report.modules.iter().any(|m| m.key == key && !m.enabled));
+            }
             assert_eq!(report.active_count, None);
             assert_eq!(report.host_registered, None);
             assert_eq!(report.last_invocation, None);
