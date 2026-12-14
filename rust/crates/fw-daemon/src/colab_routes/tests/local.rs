@@ -15,42 +15,19 @@ impl MockProcessRunner {
 }
 
 impl ColabProcessRunner for MockProcessRunner {
+    fn first_start_cap(&self, _fw_dir: &Path) -> Option<f64> {
+        Some(100.0)
+    }
+
     fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
         self.calls.lock().unwrap().push(spec.clone());
         self.next_output.lock().unwrap().clone()
     }
 }
 
-#[test]
-fn local_colab_start_uses_durable_balance_without_warm_ledger() {
-    let root = crate::storage::tests::temp_root("colab-balance-only");
-    let state = root.join("daemon");
-    fs::create_dir_all(&state).unwrap();
-    let runner = MockProcessRunner::new(Ok(ColabCommandOutput::default()));
-    let ctrl = LocalColabController::new(&root, state.join("toggles.json"), runner.clone());
-    let balance = state.join("colab_balance.json");
-    fs::write(&balance, br#"{"balance_cu":-1}"#).unwrap();
-    assert_eq!(
-        ctrl.start(&Default::default()),
-        Err(ColabError::CuBudgetUnknown)
-    );
-    fs::write(&balance, br#"{"balance_cu":0}"#).unwrap();
-    assert_eq!(
-        ctrl.start(&Default::default()),
-        Err(ColabError::CuBalanceExhausted)
-    );
-    assert!(runner.calls.lock().unwrap().is_empty());
-    fs::write(&balance, br#"{"balance_cu":2974}"#).unwrap();
-    let mut capped = ctrl.status().unwrap();
-    capped.settled_cu = Some(350.0);
-    capped.daily_settled_cu = capped.daily_cu_cap;
-    assert!(matches!(
-        ctrl.check_start_budget(&capped),
-        Err(ColabError::CuCapReached { .. })
-    ));
-    let ctrl: Arc<dyn ColabController> = Arc::new(ctrl);
+fn post_local_start(ctrl: &Arc<dyn ColabController>) -> Response {
     let (s, p) = empty_snap();
-    let response = route_with_colab(
+    route_with_colab(
         &req_bytes(
             "POST",
             COLAB_START_PATH,
@@ -61,15 +38,128 @@ fn local_colab_start_uses_durable_balance_without_warm_ledger() {
             status: &s,
             providers: &p,
         },
-        Some(&ctrl),
+        Some(ctrl),
         Some(&test_token()),
         Utc::now(),
+    )
+}
+
+fn assert_start_refused(ctrl: &Arc<dyn ColabController>, expected: ColabError) {
+    let response = post_local_start(ctrl);
+    let mapped = map_colab_error(expected.clone());
+    assert_eq!(response.status, mapped.status);
+    assert_eq!(
+        parse_body(&response)["error"]["code"],
+        parse_body(&mapped)["error"]["code"]
     );
+    assert_eq!(
+        ctrl.check_start_budget(&ctrl.status().unwrap()),
+        Err(expected.clone())
+    );
+    assert_eq!(ctrl.start(&Default::default()), Err(expected));
+}
+
+#[test]
+fn local_colab_start_uses_durable_balance_without_warm_ledger() {
+    let root = crate::storage::tests::temp_root("colab-balance-only");
+    let state = root.join("daemon");
+    fs::create_dir_all(&state).unwrap();
+    let runner = MockProcessRunner::new(Ok(ColabCommandOutput::default()));
+    let toggles = state.join("toggles.json");
+    let ctrl: Arc<dyn ColabController> =
+        Arc::new(LocalColabController::new(&root, &toggles, runner.clone()));
+    let balance = state.join("colab_balance.json");
+    fs::write(&balance, br#"{"balance_cu":2974}"#).unwrap();
+    assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    for cap in [Value::Null, json!(0), json!(3001), json!("100"), json!(99)] {
+        fs::write(
+            &toggles,
+            json!({"provider_pacing":{"colab":{"daily_cu_cap":cap}}}).to_string(),
+        )
+        .unwrap();
+        assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    }
+    ctrl.update_settings(&ColabSettingsRequest {
+        daily_cu_cap: Some(100.0),
+        always_active: None,
+    })
+    .unwrap();
+    fs::write(&balance, br#"{"balance_cu":-1}"#).unwrap();
+    assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    fs::write(&balance, br#"{"balance_cu":0}"#).unwrap();
+    assert_start_refused(&ctrl, ColabError::CuBalanceExhausted);
+    assert!(runner.calls.lock().unwrap().is_empty());
+    fs::write(&balance, br#"{"balance_cu":2974}"#).unwrap();
+    let mut partial = ctrl.status().unwrap();
+    partial.daily_settled_cu = partial.daily_cu_cap;
+    assert_eq!(
+        ctrl.check_start_budget(&partial),
+        Err(ColabError::CuBudgetUnknown)
+    );
+    let response = post_local_start(&ctrl);
     assert_eq!(response.status, 200);
     let started = parse_body(&response);
     assert_eq!(started["status"], "starting");
     assert!(started["settled_cu"].is_null());
     assert!(started["daily_settled_cu"].is_null());
+    wait_until(|| runner.calls.lock().unwrap().len() == 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_colab_start_positive_balance_cannot_replace_existing_spend() {
+    let root = crate::storage::tests::temp_root("colab-existing-spend");
+    let profile = root.join("qwen4-abliterated-colab-l4-warm");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(root.join("colab_balance.json"), br#"{"balance_cu":2974}"#).unwrap();
+    let runner = MockProcessRunner::new(Ok(ColabCommandOutput::default()));
+    let ctrl: Arc<dyn ColabController> = Arc::new(LocalColabController::new(
+        &root,
+        root.join("toggles.json"),
+        runner.clone(),
+    ));
+    ctrl.update_settings(&ColabSettingsRequest {
+        daily_cu_cap: Some(100.0),
+        always_active: None,
+    })
+    .unwrap();
+    // A ledger can appear after HTTP preflight but before locked admission.
+    assert!(ctrl.check_start_budget(&ctrl.status().unwrap()).is_ok());
+    let budget = profile.join("budget.json");
+    for contents in [
+        r#"{"spent":1}"#,
+        r#"{"spent":1,"daily_date":"2020-01-01"}"#,
+        r#"{"spent":-1}"#,
+        "{broken",
+    ] {
+        fs::write(&budget, contents).unwrap();
+        assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    }
+    let today = Utc::now().date_naive().to_string();
+    fs::write(
+        &budget,
+        json!({"spent":150,"daily_date":today,"daily_spent":100}).to_string(),
+    )
+    .unwrap();
+    assert_start_refused(
+        &ctrl,
+        ColabError::CuCapReached {
+            settled_cu: 100.0,
+            cap_cu: 100.0,
+        },
+    );
+    fs::write(
+        &budget,
+        json!({"spent":150,"daily_date":today,"daily_spent":10}).to_string(),
+    )
+    .unwrap();
+    assert!(ctrl.check_start_budget(&ctrl.status().unwrap()).is_ok());
+    let other = root.join("qwen4-colab-warm");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("last-result.json"), "{broken").unwrap();
+    assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    assert!(runner.calls.lock().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -233,6 +323,7 @@ fn local_colab_controller_start_stop_enforces_cu_cap_and_allowlisted_commands() 
     let toggles_path = fw_dir.join("personal-live").join("toggles.json");
     let h100_dir = fw_dir.join("qwen4-abliterated-colab-h100-warm");
     fs::create_dir_all(&h100_dir).unwrap();
+    fs::write(fw_dir.join("colab_balance.json"), br#"{"balance_cu":2974}"#).unwrap();
     let today_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
     fs::write(
         h100_dir.join("budget.json"),
@@ -254,18 +345,20 @@ fn local_colab_controller_start_stop_enforces_cu_cap_and_allowlisted_commands() 
                 .into(),
         stderr: String::new(),
     }));
-    let ctrl = LocalColabController::new(&fw_dir, &toggles_path, runner.clone());
+    let ctrl = Arc::new(LocalColabController::new(
+        &fw_dir,
+        &toggles_path,
+        runner.clone(),
+    ));
 
-    // 1. At cap (20.0 >= 20.0) -> fail closed without invoking runner.
-    assert_eq!(
-        ctrl.start(&ColabStartRequest {
-            tier: Some(GpuTier::H100),
-            project: None,
-        }),
-        Err(ColabError::CuCapReached {
+    // 1. A positive balance cannot override the profile cap.
+    let route_ctrl: Arc<dyn ColabController> = ctrl.clone();
+    assert_start_refused(
+        &route_ctrl,
+        ColabError::CuCapReached {
             settled_cu: 20.0,
             cap_cu: 20.0,
-        })
+        },
     );
     assert!(runner.calls.lock().unwrap().is_empty());
 

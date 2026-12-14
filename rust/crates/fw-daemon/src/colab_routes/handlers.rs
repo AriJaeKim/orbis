@@ -23,7 +23,7 @@ pub(crate) fn status_json_response(status: ColabStatus) -> Response {
 }
 
 /// Fixed explanation for `cu_budget_unknown`: the start guard refuses fail-closed.
-const COLAB_CU_BUDGET_UNKNOWN_MESSAGE: &str = "Colab CU budget unknown: no readable colab_balance.json or warm budget.json with usable CU limits";
+const COLAB_CU_BUDGET_UNKNOWN_MESSAGE: &str = "Colab CU budget unknown. Check budget.json and the CU cap. A first start requires a positive colab_balance.json balance and a cap enforced by the runner.";
 /// Fixed explanation when the daemon has no Colab controller attached.
 pub(crate) const COLAB_NO_CONTROLLER_MESSAGE: &str =
     "fw-daemon has no Colab controller attached; restart fw-daemon with its HTTP API enabled";

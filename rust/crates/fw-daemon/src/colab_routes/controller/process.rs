@@ -98,6 +98,11 @@ fn drain_bounded_pipe<R: Read + Send + 'static>(
 }
 
 impl ColabProcessRunner for StdColabProcessRunner {
+    fn first_start_cap(&self, fw_dir: &Path) -> Option<f64> {
+        let home = std::env::var_os(fw_core::skill_dir::HOME_ENV)?;
+        status::warm_runner_cap(Path::new(&home), fw_dir)
+    }
+
     fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
         validate_colab_command_spec(spec)?;
         let script_path = Path::new(&spec.args[3]);

@@ -129,31 +129,47 @@ fn parse_toggles_colab_settings(toggles_path: &Path) -> Result<TogglesColabSetti
     })
 }
 
+// The warm server resolves its own profile root and checks these settings in order.
+// Never assume a custom daemon state directory controls the Python runner.
+pub(super) fn warm_runner_cap(home: &Path, fw_dir: &Path) -> Option<f64> {
+    if fw_dir != home.join(".fleet-watch") {
+        return None;
+    }
+    verify_file_no_reparse(&fw_dir.join(COLAB_WARM_SCRIPT_REL)).ok()?;
+    for path in [
+        home.join("Documents/Skills/usage-ledger/daemon/toggles.json"),
+        fw_dir.join("personal-live/toggles.json"),
+    ] {
+        let settings = parse_toggles_colab_settings(&path).ok()?;
+        if settings.daily_cu_cap_explicit {
+            return settings.daily_cu_cap;
+        }
+    }
+    None
+}
+
 impl LocalColabController {
-    pub(super) fn scan_status_unlocked(&self) -> ColabStatus {
+    // Only a complete scan with no profile records can establish a first start.
+    // The public status alone cannot distinguish missing spend from a failed read.
+    pub(super) fn scan_status_unlocked(&self) -> (ColabStatus, Option<f64>) {
         let toggles = parse_toggles_colab_settings(&self.toggles_path).ok();
         if verify_dir_no_reparse(&self.fw_dir).is_err() {
-            return ColabStatus::unknown();
+            return (ColabStatus::unknown(), None);
         }
         match fs::symlink_metadata(&self.fw_dir) {
             Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_dir() => {}
-            Ok(_) => return ColabStatus::unknown(),
+            Ok(_) => return (ColabStatus::unknown(), None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let daily_cu_cap = toggles.as_ref().and_then(|t| t.daily_cu_cap);
-                return ColabStatus {
-                    status: ColabRuntimeState::Unknown,
-                    gpu_tier: None,
-                    model: None,
-                    settled_cu: None,
-                    daily_settled_cu: None,
+                let status = ColabStatus {
                     cap_cu: daily_cu_cap,
                     daily_cu_cap,
-                    idle_timeout_s: None,
                     always_active: toggles.as_ref().is_some_and(|t| t.always_active),
-                    last_error: None,
+                    ..ColabStatus::unknown()
                 };
+                return (status, None);
             }
-            Err(_) => return ColabStatus::unknown(),
+            Err(_) => return (ColabStatus::unknown(), None),
         }
 
         let mut any_corrupt = toggles.is_none();
@@ -249,7 +265,7 @@ impl LocalColabController {
                 };
                 if !profile_corrupt {
                     budget_daily_spent = match (parsed_daily_date, parsed_daily_spent) {
-                        (Some(date), _) if date < today_utc => Some(0.0),
+                        (Some(date), Some(_)) if date < today_utc => Some(0.0),
                         (Some(_), Some(spent)) => Some(spent),
                         _ => None,
                     };
@@ -456,7 +472,10 @@ impl LocalColabController {
 
         let _ = selected.map(|r| (r.profile_name, r.settled_cu));
 
-        ColabStatus {
+        let first_start_cap = toggles
+            .filter(|t| !any_corrupt && !saw_cu_ledger && t.daily_cu_cap_explicit)
+            .and_then(|t| t.daily_cu_cap);
+        let status = ColabStatus {
             status,
             gpu_tier: selected.map(|r| r.tier),
             model: selected.and_then(|r| r.model.clone()),
@@ -467,6 +486,42 @@ impl LocalColabController {
             idle_timeout_s: selected.and_then(|r| r.idle_timeout_s),
             always_active,
             last_error: None,
+        };
+        (status, first_start_cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_runner_requires_its_profile_root_script_and_explicit_cap_in_priority_order() {
+        let home = crate::storage::tests::temp_root("colab-runner-cap");
+        let fw = home.join(".fleet-watch");
+        let primary = home.join("Documents/Skills/usage-ledger/daemon/toggles.json");
+        let legacy = fw.join("personal-live/toggles.json");
+        let script = fw.join(COLAB_WARM_SCRIPT_REL);
+        for path in [&primary, &legacy, &script] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
         }
+        fs::write(
+            &legacy,
+            r#"{"provider_pacing":{"colab":{"daily_cu_cap":10}}}"#,
+        )
+        .unwrap();
+        assert_eq!(warm_runner_cap(&home, &fw), None);
+        fs::write(&script, "# fixture only").unwrap();
+        assert_eq!(warm_runner_cap(&home, &fw), Some(10.0));
+        fs::write(
+            &primary,
+            r#"{"provider_pacing":{"colab":{"daily_cu_cap":20}}}"#,
+        )
+        .unwrap();
+        assert_eq!(warm_runner_cap(&home, &fw), Some(20.0));
+        assert_eq!(warm_runner_cap(&home, &home), None);
+        fs::write(&primary, "{broken").unwrap();
+        assert_eq!(warm_runner_cap(&home, &fw), None);
+        let _ = fs::remove_dir_all(&home);
     }
 }

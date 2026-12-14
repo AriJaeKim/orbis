@@ -267,6 +267,12 @@ pub struct ColabCommandOutput {
 
 /// Injectable subprocess runner for [`LocalColabController::start`] / `stop`.
 pub trait ColabProcessRunner: Send + Sync {
+    /// Explicit cap the runner enforces when initializing a ledger in this profile root.
+    /// Runners without a matching budget contract cannot bootstrap from balance alone.
+    fn first_start_cap(&self, _fw_dir: &Path) -> Option<f64> {
+        None
+    }
+
     fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError>;
 }
 

@@ -285,6 +285,34 @@ impl LocalColabController {
         Ok(())
     }
 
+    fn check_local_budget(
+        &self,
+        status: &ColabStatus,
+        first_start_cap: impl FnOnce() -> Option<f64>,
+    ) -> Result<(), ColabError> {
+        let balance = self
+            .toggles_path
+            .parent()
+            .and_then(crate::colab_keepwarm::read_colab_balance_for_dir);
+        if balance == Some(0.0) {
+            return Err(ColabError::CuBalanceExhausted);
+        }
+        let result = check_cu_cap(status);
+        if matches!(result, Err(ColabError::CuBudgetUnknown))
+            && balance.is_some_and(|cu| cu > 0.0)
+            && status.status == ColabRuntimeState::Unknown
+            && status.settled_cu.is_none()
+            && status.daily_settled_cu.is_none()
+            && let Some(cap) = first_start_cap()
+            && status.cap_cu == Some(cap)
+            && status.daily_cu_cap == Some(cap)
+            && self.runner.first_start_cap(&self.fw_dir) == Some(cap)
+        {
+            return Ok(());
+        }
+        result
+    }
+
     #[cfg(test)]
     pub(super) fn is_in_flight(&self) -> bool {
         self.in_flight
@@ -302,7 +330,7 @@ impl ColabController for LocalColabController {
                 .lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.scan_status_unlocked()
+            self.scan_status_unlocked().0
         };
         let inflight = self
             .in_flight
@@ -330,19 +358,13 @@ impl ColabController for LocalColabController {
     }
 
     fn check_start_budget(&self, status: &ColabStatus) -> Result<(), ColabError> {
-        let balance = self
-            .toggles_path
-            .parent()
-            .and_then(crate::colab_keepwarm::read_colab_balance_for_dir);
-        if balance == Some(0.0) {
-            return Err(ColabError::CuBalanceExhausted);
-        }
-        match check_cu_cap(status) {
-            // Keep missing spend null. The warm runner enforces the daily
-            // limit when opening its ledger, including on the first start.
-            Err(ColabError::CuBudgetUnknown) if balance.is_some() => Ok(()),
-            result => result,
-        }
+        self.check_local_budget(status, || {
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.scan_status_unlocked().1
+        })
     }
 
     fn start(&self, req: &ColabStartRequest) -> Result<ColabStatus, ColabError> {
@@ -356,8 +378,8 @@ impl ColabController for LocalColabController {
                 .lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current = self.scan_status_unlocked();
-            self.check_start_budget(&current)?;
+            let (current, first_start_cap) = self.scan_status_unlocked();
+            self.check_local_budget(&current, || first_start_cap)?;
             let tier = req.tier.or(current.gpu_tier).unwrap_or(GpuTier::L4);
             let profile = abliterated_profile_for_tier(tier);
             let spec = self.build_command_spec(ColabAction::Start, tier, profile)?;
@@ -421,7 +443,7 @@ impl ColabController for LocalColabController {
                 .lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current = self.scan_status_unlocked();
+            let (current, _) = self.scan_status_unlocked();
             let tier = current.gpu_tier.unwrap_or(GpuTier::L4);
             let profile = abliterated_profile_for_tier(tier);
             let spec = self.build_command_spec(ColabAction::Stop, tier, profile)?;
