@@ -82,5 +82,10 @@ class FeatureCatalogTests(unittest.TestCase):
             section = doc.split(start, 1)[1].split(end, 1)[0]
             names = re.findall(r"`([^`]+)`", section)
             self.assertEqual(len(set(names)), int(counts[label]), label)
-        self.assertEqual(int(counts["Desktop panels"]), len(list((ROOT / "desktop/src").rglob("*Panel.tsx"))))
+        # Lowercase render helpers also end in Panel.tsx but are not React components.
+        panels = [p.stem for p in (ROOT / "desktop/src").rglob("*Panel.tsx")
+                  if p.stem[0].isupper() and "__tests__" not in p.parts]
+        desktop = doc.split("### Desktop Tauri", 1)[1].split("### Android", 1)[0]
+        self.assertCountEqual(panels, re.findall(r"`([A-Z]\w*Panel)`", desktop))
+        self.assertEqual(int(counts["Desktop panels"]), len(panels))
         self.assertIn("(FEATURE_CATALOG.md)", atlas)
