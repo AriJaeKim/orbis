@@ -131,9 +131,61 @@ pub fn list_custom_providers(api: &LocalApi) -> Result<Value, DaemonClientError>
     Ok(reply)
 }
 
-/// `POST /v1/providers/custom` (create or update) -> `{ created, provider }`. The payload never carries a key value.
+/// The only fields Desktop may send to `POST /v1/providers/custom`: metadata plus the NAME of an env var. Any other
+/// field (`api_key`, `token`, `secret`, `authorization`, ...) fails to deserialize, so a key value can never be
+/// forwarded. Validation happens here, before anything is sent to the daemon.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CustomProviderRequest {
+    id: String,
+    display_name: String,
+    kind: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_model: Option<String>,
+}
+
+const CUSTOM_KINDS: [&str; 8] =
+    ["openai_compatible", "anthropic_compatible", "ollama", "llamacpp", "openrouter", "groq", "deepseek", "custom_cli"];
+
+/// An env var NAME only: `[A-Z][A-Z0-9_]{1,127}`. A pasted key (`sk-...`, lowercase, dashes) never passes.
+fn is_env_var_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (2..=128).contains(&b.len()) && b[0].is_ascii_uppercase() && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+fn is_plain_text(text: &str, max: usize) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= max && !text.chars().any(char::is_control)
+}
+
+fn checked_custom_provider(payload: &Value) -> Result<Value, DaemonClientError> {
+    let invalid = || DaemonClientError::new(DaemonErrorCode::InvalidInput);
+    let req: CustomProviderRequest = serde_json::from_value(payload.clone()).map_err(|_| invalid())?;
+    let url_ok = req.base_url.is_empty() || {
+        let rest = req.base_url.split_once("://").map(|(_, r)| r);
+        let authority = rest.map(|r| r.split(['/', '?', '#']).next().unwrap_or(""));
+        authority.is_some_and(|a| !a.is_empty() && !a.contains('@')) && !req.base_url.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
+    let ok = is_provider_id(&req.id)
+        && is_plain_text(&req.display_name, 128)
+        && CUSTOM_KINDS.contains(&req.kind.as_str())
+        && url_ok
+        && req.api_key_env.as_deref().map_or(true, is_env_var_name)
+        && req.default_model.as_deref().map_or(true, |m| is_plain_text(m, 128) && !m.contains(char::is_whitespace));
+    if !ok {
+        return Err(invalid());
+    }
+    serde_json::to_value(&req).map_err(|_| invalid())
+}
+
+/// `POST /v1/providers/custom` (create or update) -> `{ created, provider }`. The payload never carries a key value:
+/// it is checked against a strict field allowlist locally, and a rejected payload is never sent.
 pub fn save_custom_provider(api: &LocalApi, payload: &Value) -> Result<Value, DaemonClientError> {
-    let reply = send(api, "POST", CUSTOM_PROVIDERS_ROUTE, Some(payload))?;
+    let checked = checked_custom_provider(payload)?;
+    let reply = send(api, "POST", CUSTOM_PROVIDERS_ROUTE, Some(&checked))?;
     if !reply.get("provider").is_some_and(Value::is_object) {
         return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
     }
@@ -244,12 +296,46 @@ mod tests {
     #[test]
     fn custom_provider_round_trip_uses_the_custom_route() {
         let (port, h) = serve_once(reply("200 OK", r#"{"schema_version":1,"created":true,"provider":{"id":"my-llm"}}"#));
-        let out = save_custom_provider(&api(port), &json!({"id":"my-llm","display_name":"My","kind":"openai_compat","base_url":"https://x.test/v1"})).unwrap();
+        let out = save_custom_provider(&api(port), &json!({"id":"my-llm","display_name":"My","kind":"openai_compatible","base_url":"https://x.test/v1"})).unwrap();
         assert_eq!(out["provider"]["id"], "my-llm");
         assert!(h.join().unwrap().starts_with("POST /v1/providers/custom HTTP/1.1"));
         let (port, h) = serve_once(reply("200 OK", r#"{"schema_version":1,"providers":[{"id":"my-llm"}],"count":1}"#));
         assert_eq!(list_custom_providers(&api(port)).unwrap()["count"], 1);
         assert!(h.join().unwrap().starts_with("GET /v1/providers/custom HTTP/1.1"));
+    }
+
+    #[test]
+    fn custom_provider_rejects_secrets_locally_before_any_send() {
+        // `serve_once` would block on `join` if a request were sent; an unused port makes any send an Unreachable error
+        // instead, so InvalidInput proves the payload was refused before the HTTP layer.
+        let api = api(crate::daemon_client::test_support::unused_port());
+        let base = json!({"id":"my-llm","display_name":"My","kind":"openai_compatible","base_url":"https://x.test/v1"});
+        let with = |k: &str, v: Value| {
+            let mut p = base.clone();
+            p[k] = v;
+            p
+        };
+        let rejected = [
+            with("api_key", json!("sk-ant-api03-abcdefghijklmnop")),
+            with("token", json!("abc")),
+            with("secret", json!("abc")),
+            with("authorization", json!("Bearer abc")),
+            with("api_key_env", json!("sk-ant-api03-abcdefghijklmnop")),
+            with("api_key_env", json!("lowercase_name")),
+            with("api_key_env", json!("MY KEY")),
+            with("kind", json!("mystery")),
+            with("id", json!("../x")),
+            with("base_url", json!("https://user:pass@x.test/v1")),
+            with("ingested_models", json!([])),
+        ];
+        for payload in rejected {
+            assert_eq!(save_custom_provider(&api, &payload).unwrap_err().code, DaemonErrorCode::InvalidInput, "{payload}");
+        }
+        assert_eq!(save_custom_provider(&api, &json!([1])).unwrap_err().code, DaemonErrorCode::InvalidInput);
+        // A clean payload passes validation (and then fails only because nothing listens).
+        let ok = with("api_key_env", json!("MY_LLM_API_KEY"));
+        assert!(checked_custom_provider(&ok).is_ok());
+        assert_ne!(save_custom_provider(&api, &ok).unwrap_err().code, DaemonErrorCode::InvalidInput);
     }
 
     #[test]

@@ -218,20 +218,35 @@ pub fn provider_registry() -> Result<ProviderRegistryEnvelopeV1, ShellError> {
     provider_registry_in(&skill, &env_is_set)
 }
 
-/// Persisted per-provider pacing modes: the daemon's effective modes when it answers, else `config.json`.
-pub fn persisted_pacing_modes_in(skill: &Path) -> Result<std::collections::BTreeMap<String, PacingMode>, ShellError> {
-    if let Ok(modes) = daemon_client::with_local_api_in(skill, daemon_state::effective_modes) {
-        return Ok(modes);
-    }
-    Ok(read_config(skill)?.map(|c| providers::modes_from_config(&c)).unwrap_or_default())
+/// Per-provider pacing modes plus whether they are the daemon's effective modes. When the daemon cannot be read the
+/// modes come from `config.json` and `verified` is false: a persisted `hold` toggle may still be enforced, so the
+/// window must not present these as authoritative.
+pub struct PersistedModes {
+    pub modes: std::collections::BTreeMap<String, PacingMode>,
+    pub verified: bool,
 }
 
-fn persisted_pacing_modes() -> Result<std::collections::BTreeMap<String, PacingMode>, ShellError> {
-    persisted_pacing_modes_in(&skill_dir(&process_env)?)
+/// The daemon's effective modes when it answers (verified), else `config.json` marked unverified.
+pub fn persisted_pacing_modes_in(skill: &Path) -> Result<PersistedModes, ShellError> {
+    match daemon_client::with_local_api_in(skill, daemon_state::effective_modes) {
+        Ok(modes) => Ok(PersistedModes { modes, verified: true }),
+        Err(_) => {
+            let modes = read_config(skill)?.map(|c| providers::modes_from_config(&c)).unwrap_or_default();
+            Ok(PersistedModes { modes, verified: false })
+        }
+    }
+}
+
+fn pacing_view_in(skill: &Path, env_is_set: &dyn Fn(&str) -> bool) -> Result<ProvidersPacingView, ShellError> {
+    let registry = provider_registry_in(skill, env_is_set)?;
+    let persisted = persisted_pacing_modes_in(skill)?;
+    let mut view = providers::pacing_view(registry, &persisted.modes);
+    view.effective_verified = persisted.verified;
+    Ok(view)
 }
 
 fn pacing_view_now() -> Result<ProvidersPacingView, ShellError> {
-    Ok(providers::pacing_view(provider_registry()?, &persisted_pacing_modes()?))
+    pacing_view_in(&skill_dir(&process_env)?, &env_is_set)
 }
 
 pub fn license_status_in(skill: &Path) -> Result<LicenseStatus, ShellError> {
@@ -670,6 +685,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn pacing_view_marks_config_fallback_unverified_when_the_daemon_read_fails() {
+        let dir = temp_test_dir("pacing-unverified");
+        let cfg = r#"{"providers": {"openrouter": {"auth_mode": "api_key", "protocol": "openai",
+            "base_url": "https://openrouter.ai/api/v1", "api_key_env": "FW_TEST_OR_KEY"}},
+            "provider_pacing_modes": {"openrouter": "burn"}}"#;
+        std::fs::write(dir.join(runner::CONFIG_FILE), cfg).unwrap();
+        // No daemon record at all: config is the fallback, and it is flagged instead of passing as authoritative.
+        let view = pacing_view_in(&dir, &|_| true).unwrap();
+        assert!(!view.effective_verified);
+        assert_eq!(view.pacing[0].mode, PacingMode::Burn);
+        // A daemon record pointing at a dead port is the same failure.
+        write_local_api(&dir, daemon_client::test_support::unused_port(), "SECRETtokenVALUE0123456789abcdefghijklmnop");
+        assert!(!pacing_view_in(&dir, &|_| true).unwrap().effective_verified);
+        // When the daemon answers, its effective mode (hold wins over config burn) is shown and verified.
+        let body = r#"{"schema_version":1,"status":{"provider_pacing_modes":{"openrouter":"hold"}}}"#;
+        let (port, handle) = daemon_client::test_support::serve_once(http_reply("200 OK", body));
+        write_local_api(&dir, port, "SECRETtokenVALUE0123456789abcdefghijklmnop");
+        let view = pacing_view_in(&dir, &|_| true).unwrap();
+        handle.join().unwrap();
+        assert!(view.effective_verified);
+        assert_eq!(view.pacing[0].mode, PacingMode::Hold);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

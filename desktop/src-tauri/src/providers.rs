@@ -971,6 +971,9 @@ pub struct ProvidersPacingView {
     /// Always true: modes are written through the daemon (`POST /v1/providers/pacing-mode`) and read back from it, so
     /// every surface (Web, Desktop, dispatch) sees the same value.
     pub overrides_persisted: bool,
+    /// False when the daemon's effective modes could not be read and `mode` comes from `config.json` alone: a
+    /// persisted `hold` toggle may still be enforced, so the window shows these as unverified.
+    pub effective_verified: bool,
 }
 
 /// Parse a `provider_pacing_modes` object (`{ provider_id: "normal"|"catch_up"|"burn"|"hold" }`); ids and modes that
@@ -1015,7 +1018,7 @@ pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, persisted: &BTreeMap<St
     } else {
         Vec::new()
     };
-    ProvidersPacingView { registry, pacing, overrides_persisted: true }
+    ProvidersPacingView { registry, pacing, overrides_persisted: true, effective_verified: true }
 }
 
 // ---------------------------------------------------------------------------------------------- tests

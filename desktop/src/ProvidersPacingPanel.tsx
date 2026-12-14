@@ -62,6 +62,11 @@ export function ProvidersPacing(props: ProvidersPacingProps) {
           {registry.source === "missing" ? "No config.json yet; no providers are registered." : "No providers are registered in config.json."}
         </div>
       )}
+      {data && rows.length > 0 && data.overrides_persisted && data.effective_verified === false && (
+        <div className="banner" role="alert">
+          Could not read the daemon's effective pacing. These modes come from config.json and are unverified: a persisted hold may still be enforced.
+        </div>
+      )}
       {data && rows.length > 0 && !data.overrides_persisted && (
         <p className="muted small">Demo data: pacing changes stay in this window and config.json is not changed. Connect to the daemon to save them.</p>
       )}

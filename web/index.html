@@ -48546,7 +48546,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   };
   const METHOD_LABEL = { cli_oauth: "CLI OAuth", api_key_env: "API key env var", api_key_file: "API key file", none: "No credentials found" };
   const EFFORTS = ["low", "medium", "high", "xhigh"];
-  const PACING = ["auto", "burn", "hold"];
+  const PACING = ["auto", "catch_up", "burn", "hold"];
   const MAX_STREAMS = Infinity; /* W4: no cap, empty = ∞ Unlimited */
   let authState = null;
   let authErr = null;
@@ -48792,7 +48792,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         '<label class="fwx-field"><span>Default model</span><input class="settings-input mono" type="text" maxlength="80" autocomplete="off" spellcheck="false" data-fwx-adv="model" value="' + esc(a.model) + '" placeholder="Provider default"' + (models ? ' list="fwxModels-' + p.id + '"' : "") + ">" + models + "</label>" +
         '<label class="fwx-field"><span>Reasoning effort</span><select class="tool-select" data-fwx-adv="effort">' + EFFORTS.map((e) => '<option value="' + e + '"' + (e === a.effort ? " selected" : "") + ">" + e + "</option>").join("") + "</select></label>" +
         '<label class="fwx-field"><span>Max parallel streams</span><input class="settings-input mono" type="text" inputmode="numeric" placeholder="∞ Unlimited" data-fwx-adv="streams" value="' + esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
-        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Burn", "Hold"]) + "</div>" +
+        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold"]) + "</div>" +
         "</div></div>";
     }).join("");
     list.querySelectorAll('[data-fwx-seg="pacing"]').forEach((group, index) => {
@@ -48801,44 +48801,68 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
   }
   /* Per-provider pacing is the daemon's provider_pacing_modes (POST /v1/providers/pacing-mode), the same state Desktop
-     writes; the browser copy is only a cache. Web "auto" is the daemon's "normal". */
-  const PACING_TO_DAEMON = { auto: "normal", burn: "burn", hold: "hold" };
+     writes. The browser copy is only a cache of the last daemon-confirmed value: it changes on a 2xx or a hydrate. */
+  const PACING_TO_DAEMON = { auto: "normal", catch_up: "catch_up", burn: "burn", hold: "hold" };
+  const DAEMON_TO_PACING = { normal: "auto", catch_up: "catch_up", burn: "burn", hold: "hold" };
+  const PACING_DEMO = "Demo only (not saved to daemon)";
   async function postPacing(id, value) {
-    if (FWX_DEMO) return "";
+    if (FWX_DEMO) return { ok: false, demo: true, msg: PACING_DEMO };
     try {
       const res = await fetch("/v1/providers/pacing-mode", {
         method: "POST", cache: "no-store", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider_id: id, mode: PACING_TO_DAEMON[value] || "normal" })
       });
-      if (res.ok) return "";
+      if (res.ok) return { ok: true };
       const body = await res.json().catch(() => null);
       const code = body && body.error && body.error.code;
-      return code === "unknown_provider" ? "this device only (not in config.json)" : "daemon refused: " + (code || "HTTP " + res.status);
-    } catch (_) { return "daemon unreachable"; }
+      return { ok: false, msg: "Not saved: " + (code ? "the daemon reported " + code : "daemon returned HTTP " + res.status) };
+    } catch (_) { return { ok: false, demo: true, msg: PACING_DEMO + ": daemon unreachable" }; }
+  }
+  function showPacing(root, mode) {
+    root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => {
+      const on = b.dataset.value === mode;
+      b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on));
+    });
   }
   async function hydratePacing() {
     if (FWX_DEMO) return;
     try {
       const res = await fetch("/v1/status", { cache: "no-store", credentials: "same-origin" });
-      const modes = res.ok ? ((await res.json()).status || {}).provider_pacing_modes : null;
-      if (!modes || typeof modes !== "object") return;
+      const status = res.ok ? (await res.json()).status : null;
+      if (!status || typeof status !== "object") return;
+      const modes = status.provider_pacing_modes && typeof status.provider_pacing_modes === "object" ? status.provider_pacing_modes : {};
       let changed = false;
       PROVIDERS.forEach((p) => {
-        const m = modes[p.id], web = m === "burn" || m === "hold" ? m : m === "normal" ? "auto" : null;
-        if (web && provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
+        const raw = modes[p.id], web = DAEMON_TO_PACING[String(raw == null ? "normal" : raw).trim().toLowerCase()] || "auto";
+        if (provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
       });
-      if (changed) { store.set(KEYS.adv, adv); renderAdv(); }
+      if (!changed) return;
+      store.set(KEYS.adv, adv);
+      const list = $("fwxAdvList");
+      PROVIDERS.forEach((p) => { const c = list && list.querySelector('[data-prov="' + p.id + '"]'); if (c) showPacing(c, provAdv(p.id).pacing); });
     } catch (_) {}
   }
   async function saveAdv(id, patch, card) {
+    const flag = card && card.querySelector("[data-fwx-saved]");
+    const say = (t) => { if (flag) flag.textContent = t; };
+    if (Object.prototype.hasOwnProperty.call(patch, "pacing")) {
+      const prev = provAdv(id).pacing;
+      say("Saving pacing…");
+      const r = await postPacing(id, patch.pacing);
+      if (r.ok) {
+        adv[id] = Object.assign(provAdv(id), { pacing: patch.pacing });
+        store.set(KEYS.adv, adv);
+        say("✓ Pacing saved to daemon " + clock());
+      } else {
+        if (!r.demo && card) showPacing(card, prev);
+        say("⚠ " + r.msg);
+      }
+      return;
+    }
     adv[id] = Object.assign(provAdv(id), patch);
     const persisted = store.set(KEYS.adv, adv);
-    const flag = card && card.querySelector("[data-fwx-saved]");
-    if (flag) { flag.textContent = persisted ? "✓ Saved " + clock() : "Not saved (storage blocked)"; }
-    if (!Object.prototype.hasOwnProperty.call(patch, "pacing")) return;
-    const problem = await postPacing(id, patch.pacing);
-    if (flag) flag.textContent = problem ? "⚠ Pacing saved on " + problem : "✓ Pacing saved to daemon " + clock();
+    say(persisted ? "✓ Saved " + clock() : "Not saved (storage blocked)");
   }
 
   function initProviders() {
@@ -48960,7 +48984,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     loadAuth();
     hydratePacing();
     const tab = $("settingsTabProviders");
-    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) loadAuth(); });
+    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); } });
+    window.addEventListener("focus", hydratePacing);
+    setInterval(() => { if (!document.hidden) hydratePacing(); }, 30000);
   }
 
   /* ═════════ 2. ENGINE: explicit Apply Changes / Reset bar ═════════ */

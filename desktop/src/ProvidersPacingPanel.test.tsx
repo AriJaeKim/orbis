@@ -106,6 +106,16 @@ describe("ProvidersPacing panel", () => {
     expect(html).not.toContain('role="radio"');
   });
 
+  it("flags config-fallback pacing as unverified instead of presenting it as the effective mode", () => {
+    const verified = render({ data: { ...DEMO_PROVIDERS_PACING, overrides_persisted: true }, offline: null, error: null, errorCode: null });
+    expect(verified).not.toContain("unverified");
+    const degraded = render({
+      data: { ...DEMO_PROVIDERS_PACING, overrides_persisted: true, effective_verified: false }, offline: null, error: null, errorCode: null,
+    });
+    expect(degraded).toContain("Could not read the daemon&#x27;s effective pacing");
+    expect(degraded).toContain("unverified");
+  });
+
   it("tells a missing config.json apart from an empty registry", () => {
     const empty = (source: string): LoadState<ProvidersPacingView> => ({
       data: { registry: { ...DEMO_REGISTRY, source, providers: {} }, pacing: [], overrides_persisted: false },
