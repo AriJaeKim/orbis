@@ -59245,6 +59245,8 @@ function subsCardPreview(item) {
 
   async function refreshOrchSubagentStrip() {
     try {
+      // Shared monotonic epoch: any newer /api/adhoc read or local create/dismiss supersedes this response.
+      const adhocEpoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
       const [res, delRes, adhocRes] = await Promise.all([
         fetch("/api/threads?limit=20", { credentials: "same-origin", cache: "no-store" }).catch(() => null),
         fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" })
@@ -59255,15 +59257,17 @@ function subsCardPreview(item) {
       const data = res && res.ok ? await res.json().catch(() => null) : null;
       const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
       const adhocData = adhocRes && adhocRes.ok ? await adhocRes.json().catch(() => null) : null;
+      const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch;
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
       const delList = delData
         ? (Array.isArray(delData.delegates) ? delData.delegates : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : [])))
         : (Array.isArray(window.__fwAllDelegates) ? window.__fwAllDelegates : []);
       if (delData) window.__fwAllDelegates = delList;
-      const adhocList = adhocData && Array.isArray(adhocData.threads)
+      const adhocFresh = !adhocStale && adhocData && Array.isArray(adhocData.threads);
+      const adhocList = adhocFresh
         ? adhocData.threads
         : (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
-      if (adhocData && Array.isArray(adhocData.threads)) {
+      if (adhocFresh) {
         if (window.__fwSyncAdhocThreads) window.__fwSyncAdhocThreads(adhocList);
         else window.__fwAllAdhocThreads = adhocList;
       }
@@ -72479,6 +72483,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const threadEntry = ahThread ? adhocThreadEntry(ahThread) : null;
     if (!threadEntry || !threadEntry.id) return null;
     const ahId = threadEntry.id;
+    window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1;
     pendingAdhocIds.add(ahId);
     allThreads = withMainConsole([threadEntry].concat((allThreads || []).filter((t) => String(t && (t.thread_id || t.id) || "") !== ahId)));
     window.__fwAllThreads = allThreads;
@@ -73116,7 +73121,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const rText = aThr.status === "failed"
       ? "Ad-Hoc thread failed: " + (aThr.error || "unknown error")
       : String(aThr.reply || (aThr.status === "running" ? "Running…" : "(empty reply)"));
-    const rRow = row("assistant", "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant"), rText, true);
+    // Failed-thread error text is untrusted: plain textContent only, never the rich-text renderer.
+    const rRow = row("assistant", "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant"), rText, aThr.status !== "failed");
     rRow.dataset.streaming = String(aThr.status === "running");
     rRow.dataset.rawMessage = rText;
     tsDirect.scrollTop = tsDirect.scrollHeight;
@@ -74030,6 +74036,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const dismissBtn = document.getElementById("fwSbWdDismissBtn");
     if (dismissBtn && item.canDeleteAdhoc) {
       dismissBtn.addEventListener("click", async () => {
+        window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1;
         try {
           const resp = await fetch("/api/adhoc/" + encodeURIComponent(item.id), { method: "DELETE", credentials: "same-origin" });
           if (!resp.ok) throw new Error(adhocErrText(await resp.json().catch(() => null), resp.status));
@@ -74050,7 +74057,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       sbWorkersBadge.classList.toggle("is-live", runningCount > 0);
     }
     if (!sbWorkersList) return;
-    const errNote = adhocLoadError ? '<div class="live-empty-note" role="alert" style="padding:12px;">' + esc(adhocLoadError) + '</div>' : "";
+    // Worker load error text is shown via textContent (no innerHTML interpolation).
+    const errNote = adhocLoadError ? document.createElement("div") : null;
+    if (errNote) {
+      errNote.className = "live-empty-note";
+      errNote.setAttribute("role", "alert");
+      errNote.style.padding = "12px";
+      errNote.textContent = adhocLoadError;
+    }
     let filtered = allItems;
     if (activeWorkerFilter === "running") {
       filtered = allItems.filter(isOpenWorker);
@@ -74062,12 +74076,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const msg = activeWorkerFilter === "running"
         ? "No running workers or subagents right now."
         : (activeWorkerFilter === "recent" ? "No recent completed workers yet." : "No ephemeral workers or subagents recorded yet.");
-      sbWorkersList.innerHTML = errNote || ('<div class="live-empty-note" style="padding:12px;">' + msg + '</div>');
+      sbWorkersList.innerHTML = errNote ? "" : ('<div class="live-empty-note" style="padding:12px;">' + msg + '</div>');
+      if (errNote) sbWorkersList.appendChild(errNote);
       renderWorkerDetailPanel(null);
       return;
     }
 
-    sbWorkersList.innerHTML = errNote + filtered.map((it) => {
+    sbWorkersList.innerHTML = filtered.map((it) => {
       const led = classifySubStatus(it).tone;
       const prov = [it.provider, it.model].filter(Boolean).join(" · ");
       const isSel = it.key === selectedWorkerKey;
@@ -74083,6 +74098,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         '</button>'
       );
     }).join("");
+    if (errNote) sbWorkersList.prepend(errNote);
 
     sbWorkersList.querySelectorAll("[data-worker-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -74097,13 +74113,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   async function fetchAdhocWorkers() {
+    const epoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
     try {
       const resp = await fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store" });
       const data = await resp.json().catch(() => null);
+      if (window.__fwAdhocFetchEpoch !== epoch) return;
       if (!resp.ok || !data || !Array.isArray(data.threads)) throw new Error(adhocErrText(data, resp.status));
       adhocLoadError = "";
       syncAdhocThreads(data.threads);
     } catch (err) {
+      if (window.__fwAdhocFetchEpoch !== epoch) return;
       adhocLoadError = "Ad-Hoc threads unavailable: " + ((err && err.message) || "network_error");
       renderWorkersTab();
     }

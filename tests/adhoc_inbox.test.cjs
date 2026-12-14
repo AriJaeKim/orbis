@@ -21,8 +21,12 @@ const pollMerge = "allThreads = withMainConsole(mergeAdhocThreads(localUnsynced.
 
 function el(tag) {
   const node = {
-    tag, dataset: {}, children: [], attrs: {}, textContent: "", innerHTML: "", scrollTop: 0, scrollHeight: 0,
+    tag, dataset: {}, children: [], attrs: {}, style: {}, textContent: "", scrollTop: 0, scrollHeight: 0,
     classList: { toggle: noop, contains: () => false },
+    _html: "",
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = v; this.children = []; },
+    prepend(...kids) { this.children.unshift(...kids); },
     setAttribute(k, v) { this.attrs[k] = v; },
     append(...kids) { this.children.push(...kids); },
     appendChild(kid) { this.children.push(kid); return kid; },
@@ -64,7 +68,7 @@ function setup({ responses = {}, adhoc } = {}) {
       const r = responses[method + " " + url];
       if (r instanceof Error) throw r;
       if (!r) throw new Error("unexpected " + method + " " + url);
-      const res = typeof r === "function" ? r() : r;
+      const res = typeof r === "function" ? await r() : r;
       return { ok: res.status < 400, status: res.status, json: async () => res.body };
     }
   });
@@ -79,6 +83,8 @@ const rec = (id, status, extra = {}) => ({ id, status, provider: "claude", model
   created_at_ms: T0, updated_at_ms: T0 + 1000, ...extra });
 const ok = (body) => ({ status: 200, body });
 const ids = (rows) => rows.map((t) => t.id).join(",");
+const defer = () => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; };
+const strip = section("const adhocEpoch = ", "const allSubs = [];");
 
 test("every inline <script> in web/index.html parses", () => {
   const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
@@ -180,10 +186,12 @@ test("Workers tab loads /api/adhoc, offers Open Thread, and shows load errors", 
 
   fail = true;
   await env.run("fetchAdhocWorkers()");
-  assert.match(list.innerHTML, /role="alert"[^>]*>Ad-Hoc threads unavailable: store unreadable</);
+  assert.equal(list.children[0].attrs.role, "alert");
+  assert.equal(list.children[0].textContent, "Ad-Hoc threads unavailable: store unreadable");
   assert.match(list.innerHTML, /adhoc:adhoc_8/, "last real data stays, labelled by the error");
   env.run("window.__fwAllAdhocThreads = []; renderWorkersTab();");
-  assert.match(list.innerHTML, /^<div class="live-empty-note" role="alert"/);
+  assert.equal(list.innerHTML, "", "empty list shows only the error node");
+  assert.equal(list.children[0].attrs.role, "alert");
   assert.equal(ctx.adhocLoadError, "Ad-Hoc threads unavailable: store unreadable");
 });
 
@@ -218,4 +226,132 @@ test("the poll, subagent strip and scope chip use the real Ad-Hoc fields and set
   assert.equal(read(undefined, null), "auto");
   assert.equal(read(undefined, "off"), "off");
   assert.equal(read({ adhocMode: "always" }, "off"), "always");
+});
+
+test("an older /api/adhoc response never overwrites newer completed state (out-of-order race)", async () => {
+  const gates = [defer(), defer()];
+  let n = 0;
+  const env = setup({ responses: { "GET /api/adhoc": () => gates[n++].p } });
+  const older = env.run("fetchAdhocWorkers()");
+  const newer = env.run("fetchAdhocWorkers()");
+  gates[1].resolve(ok({ ok: true, threads: [rec("adhoc_a", "completed", { reply: "done", updated_at_ms: T0 + 9000 })] }));
+  await newer;
+  assert.equal(env.window.__fwAllAdhocThreads[0].status, "completed");
+
+  gates[0].resolve(ok({ ok: true, threads: [rec("adhoc_a", "running")] }));
+  await older;
+  assert.equal(env.window.__fwAllAdhocThreads[0].status, "completed", "older running response discarded");
+});
+
+test("an older failed /api/adhoc response cannot flag an error after a newer read succeeded", async () => {
+  const gates = [defer(), defer()];
+  let n = 0;
+  const env = setup({ responses: { "GET /api/adhoc": () => gates[n++].p } });
+  const older = env.run("fetchAdhocWorkers()");
+  const newer = env.run("fetchAdhocWorkers()");
+  gates[1].resolve(ok({ ok: true, threads: [rec("adhoc_b", "completed")] }));
+  await newer;
+  gates[0].resolve({ status: 503, body: { error: { code: "adhoc_unavailable" } } });
+  await older;
+  assert.equal(env.ctx.adhocLoadError, "");
+  assert.equal(env.window.__fwAllAdhocThreads.length, 1);
+});
+
+test("a stale empty /api/adhoc read cannot erase a thread created after it started", async () => {
+  const gate = defer();
+  let n = 0;
+  const env = setup({ adhoc: [], responses: {
+    "GET /api/adhoc": () => (n++ === 0 ? gate.p : ok({ ok: true, threads: [rec("adhoc_new", "completed", { reply: "r" })] }))
+  } });
+  const older = env.run("fetchAdhocWorkers()");
+  env.run('registerAdhocThread({ id: "adhoc_new", status: "running", prompt_preview: "x", created_at_ms: ' + T0 + " })");
+  await env.run("fetchAdhocWorkers()");
+  assert.equal(ids(env.window.__fwAllThreads), "adhoc_new");
+  assert.equal(env.window.__fwAllThreads[0].status, "completed");
+  gate.resolve(ok({ ok: true, threads: [] }));
+  await older;
+  assert.equal(ids(env.window.__fwAllThreads), "adhoc_new", "older empty response discarded");
+  assert.equal(env.window.__fwAllAdhocThreads.length, 1);
+
+  const gate2 = defer();
+  const env2 = setup({ adhoc: [], responses: { "GET /api/adhoc": () => gate2.p } });
+  const stale = env2.run("fetchAdhocWorkers()");
+  env2.run('registerAdhocThread({ id: "adhoc_p", status: "running", prompt_preview: "x", created_at_ms: ' + T0 + " })");
+  const before = env2.window.__fwAllAdhocThreads;
+  gate2.resolve(ok({ ok: true, threads: [] }));
+  await stale;
+  assert.equal(env2.window.__fwAllAdhocThreads, before, "local create supersedes the in-flight read");
+  assert.equal(ids(env2.window.__fwAllThreads), "adhoc_p");
+});
+
+test("a read started before a Dismiss cannot resurrect the dismissed thread", async () => {
+  const gate = defer();
+  let n = 0;
+  const env = setup({ adhoc: [rec("adhoc_9", "completed")], responses: {
+    "GET /api/adhoc": () => (n++ === 0 ? gate.p : ok({ ok: true, threads: [] })),
+    "DELETE /api/adhoc/adhoc_9": ok({ ok: true, deleted: true })
+  } });
+  const older = env.run("fetchAdhocWorkers()");
+  env.run('selectedWorkerKey = "adhoc:adhoc_9"; renderWorkersTab();');
+  await env.buttons.fwSbWdDismissBtn.onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(env.window.__fwAllAdhocThreads.length, 0);
+  gate.resolve(ok({ ok: true, threads: [rec("adhoc_9", "completed")] }));
+  await older;
+  assert.equal(env.window.__fwAllAdhocThreads.length, 0, "stale pre-dismiss response discarded");
+});
+
+test("the subagent-strip /api/adhoc reader honours the same epoch", async () => {
+  const gates = { adhoc: defer() };
+  const adhocWindow = { __fwSyncAdhocThreads(list) { adhocWindow.__fwAllAdhocThreads = list; } };
+  const reply = (body) => ({ ok: true, json: async () => body });
+  const ctx = vm.createContext({
+    window: adhocWindow, Array, Number, Promise,
+    fetch: (url) => url === "/api/adhoc" ? gates.adhoc.p : Promise.resolve(reply({}))
+  });
+  vm.runInContext("async function strip() {\n" + strip + "\n}", ctx);
+  const staleRun = ctx.strip();
+  adhocWindow.__fwAdhocFetchEpoch += 1; // newer read or local create/dismiss
+  adhocWindow.__fwAllAdhocThreads = [rec("adhoc_c", "completed")];
+  gates.adhoc.resolve(reply({ threads: [] }));
+  await staleRun;
+  assert.equal(adhocWindow.__fwAllAdhocThreads.length, 1, "stale strip response did not overwrite newer state");
+
+  gates.adhoc = defer();
+  const freshRun = ctx.strip();
+  gates.adhoc.resolve(reply({ threads: [rec("adhoc_d", "running")] }));
+  await freshRun;
+  assert.equal(adhocWindow.__fwAllAdhocThreads[0].id, "adhoc_d", "a current response still applies");
+});
+
+test("untrusted failure and load-error text is rendered as plain text, never rich text or innerHTML", async () => {
+  const evil = "<img src=x onerror=alert(1)> **bold** [x](javascript:alert(1))";
+  const failed = rec("adhoc_x", "failed", { error: evil });
+  const env = setup({ responses: {
+    "GET /api/adhoc/adhoc_x": ok({ ok: true, thread: failed }),
+    "GET /api/adhoc": { status: 503, body: { error: { message: evil } } }
+  } });
+  const rich = [];
+  env.window.fwRenderRichText = (node, md) => { rich.push(md); node.innerHTML = md; };
+  env.ctx.activeThreadId = "adhoc_x";
+  const view = el("div");
+  await env.ctx.loadAdhoc("adhoc_x", view);
+  const body = view.children[1].children[1];
+  assert.equal(body.textContent, "Ad-Hoc thread failed: " + evil);
+  assert.equal(body.innerHTML, "");
+  assert.deepEqual(rich, [], "rich-text renderer not used for failed threads");
+
+  const ok2 = rec("adhoc_y", "completed", { reply: "**fine**" });
+  const realFetch = env.ctx.fetch;
+  env.ctx.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, thread: ok2 }) });
+  env.ctx.activeThreadId = "adhoc_y";
+  await env.ctx.loadAdhoc("adhoc_y", el("div"));
+  env.ctx.fetch = realFetch;
+  assert.deepEqual(rich, ["**fine**"], "normal replies still use the rich-text renderer");
+
+  await env.run("fetchAdhocWorkers()");
+  const note = env.list.children[0];
+  assert.equal(note.attrs.role, "alert");
+  assert.equal(note.textContent, "Ad-Hoc threads unavailable: " + evil);
+  assert.ok(!env.list.innerHTML.includes("<img"), "error text never reaches innerHTML");
 });
