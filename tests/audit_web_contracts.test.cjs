@@ -69,6 +69,18 @@ test("engine Apply only shows Applied after the daemon accepted, and stays dirty
   assert.equal((handler.match(/✓ Applied/g) || []).length, 1);
 });
 
+test("Engine Apply leaves invalid disk input unsaved before collecting a request", async () => {
+  const handler = between('applyBtn.addEventListener("click", async () => {', 'resetBtn.addEventListener("click"');
+  let click, checked = false;
+  vm.runInNewContext(handler, {applyBtn:{addEventListener: (_, fn) => click = fn},
+    dirtyKeys: () => ["#settingsDiskGateInput"], $: id => ({reportValidity() {
+      checked = id === "settingsDiskGateInput";
+      return false;
+    }})});
+  await click();
+  assert.equal(checked, true);
+});
+
 test("Engine prefill and Apply exclude sample hosts, unrelated forms and routing defaults", () => {
   const field = { value: "" }, window = {};
   const state = {proEnv:{tailscale:{hosts:""}}};

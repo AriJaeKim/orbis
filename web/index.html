@@ -49100,7 +49100,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     ["pointerdown", "keydown", "focusin"].forEach((type) => page.addEventListener(type, capture, true));
     ["click", "change", "input"].forEach((type) => page.addEventListener(type, settle));
     applyBtn.addEventListener("click", async () => {
-      if (!dirtyKeys().length) return;
+      if (!dirtyKeys().length || $("settingsDiskGateInput")?.reportValidity?.() === false) return;
       const now = snapshot(), w2 = window.fwUxW2.collectEngine();
       const payload = { engine_settings: {
         disk_free_gb: now["#settingsDiskGateInput"] ? Number(now["#settingsDiskGateInput"]) : null,

@@ -110,10 +110,12 @@ does not configure Tailscale Serve or change host admission policy. An empty
 host field uses the current machine's MagicDNS name when available. TLS saves
 on selection. The routing rules editor keeps its draft on this device.
 
-Colab Start checks the verified balance in `<state-dir>/colab_balance.json`
-or its parent alongside warm profile ledgers and the configured CU limits.
-A positive balance can admit a first start without a warm ledger. A zero
-balance or a reached spending cap blocks startup. Missing spend stays unknown.
+Colab Start reads the saved balance from `<state-dir>/colab_balance.json`.
+It checks the parent directory only when the local file is absent. This
+snapshot has no age limit. A first start requires a positive balance, a clean
+scan with no warm ledger and an explicit daily cap matching the runner.
+Corrupt or incomplete spend records, a zero balance or a reached cap block
+startup. Missing spend stays unknown.
 
 ## Balance delegation across machines
 
