@@ -1,0 +1,402 @@
+"""Headless live-daemon end-to-end regression suite.
+
+Starts a real, freshly built ``fw-daemon`` on an ephemeral loopback port with a
+throw-away state directory (staging mode, zero windows, no provider CLIs, a
+redirected home directory) and drives the same HTTP surface the WebView uses.
+The goal is to catch contract regressions the unit tests cannot see: the daemon
+serving a broken dashboard, an auth gap, an Ad-Hoc capacity leak, an invented
+Colab status, or a route that stopped answering structured JSON.
+
+Binary lookup order: ``FW_DAEMON_BIN``, then ``rust/target/{debug,release}``.
+Build it with ``cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --locked``.
+When no binary exists the suite skips locally but fails under ``CI``.
+"""
+
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB_INDEX = ROOT / "web" / "index.html"
+EXE = ".exe" if os.name == "nt" else ""
+STARTUP_TIMEOUT_S = 60
+# Statuses that claim a live Colab runtime; a hermetic daemon must never report them.
+FAKE_COLAB_STATUSES = {"running", "ready", "active", "connected", "online"}
+
+
+def find_daemon():
+    explicit = os.environ.get("FW_DAEMON_BIN")
+    candidates = [Path(explicit)] if explicit else []
+    candidates += [ROOT / "rust" / "target" / profile / ("fw-daemon" + EXE) for profile in ("debug", "release")]
+    existing = [p for p in candidates if p.is_file()]
+    # Prefer the most recently built binary so a stale release build never shadows debug.
+    return max(existing, key=lambda p: p.stat().st_mtime) if existing else None
+
+
+def node_syntax_errors(scripts):
+    """Return syntax errors for inline classic scripts using node's parser, or None without node."""
+    node = shutil.which("node")
+    if not node:
+        return None
+    program = (
+        "const vm=require('node:vm');const s=JSON.parse(require('node:fs').readFileSync(0,'utf8'));"
+        "const bad=[];s.forEach((src,i)=>{try{new vm.Script(src,{filename:'inline-'+i})}"
+        "catch(e){bad.push('script #'+i+': '+e.message)}});console.log(JSON.stringify(bad));"
+    )
+    done = subprocess.run([node, "-e", program], input=json.dumps(scripts), capture_output=True, text=True,
+                          encoding="utf-8", timeout=120, check=True)
+    return json.loads(done.stdout)
+
+
+def inline_classic_scripts(html):
+    import re
+    out = []
+    for match in re.finditer(r"<script\b([^>]*)>([\s\S]*?)</script>", html, re.I):
+        attrs, source = match.groups()
+        if re.search(r"""type\s*=\s*["']?(?!text/javascript|application/javascript)""", attrs, re.I):
+            continue  # JSON-LD, import maps and other non-classic payloads
+        if "src=" in attrs.lower():
+            continue
+        out.append(source)
+    return out
+
+
+class LiveDaemonTest(unittest.TestCase):
+    proc = None
+    port = 0
+    token = ""
+    tmp = None
+
+    @classmethod
+    def setUpClass(cls):
+        binary = find_daemon()
+        if binary is None:
+            message = "fw-daemon binary not built (cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --locked)"
+            if os.environ.get("CI"):
+                raise AssertionError(message)
+            raise unittest.SkipTest(message)
+        cls.tmp = Path(tempfile.mkdtemp(prefix="fw-live-e2e-"))
+        try:
+            cls._start(binary)
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def _start(cls, binary):
+        state = cls.tmp / "state"
+        home = cls.tmp / "home"
+        state.mkdir()
+        home.mkdir()
+        config = cls.tmp / "config.json"
+        # Ephemeral HTTP port; schedules on so the catalog route is live. No harness, so no provider can run.
+        config.write_text(json.dumps({"daemon_http": {"enabled": True, "port": 0},
+                                      "daemon_schedules": {"enabled": True}}), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET"))}
+        env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home / "AppData"),
+                   LOCALAPPDATA=str(home / "Local"), XDG_CONFIG_HOME=str(home / ".config"),
+                   XDG_DATA_HOME=str(home / ".local"), XDG_CACHE_HOME=str(home / ".cache"))
+        cls.log = open(cls.tmp / "daemon.log", "wb")
+        cls.proc = subprocess.Popen(
+            [str(binary), "--run", "--staging", "--state-dir", str(state), "--port", "0",
+             "--config", str(config), "--web-index", str(WEB_INDEX)],
+            stdin=subprocess.DEVNULL, stdout=cls.log, stderr=subprocess.STDOUT, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        api = state / "local-api.json"
+        deadline = time.monotonic() + STARTUP_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if cls.proc.poll() is not None:
+                raise AssertionError("fw-daemon exited early with %s\n%s" % (cls.proc.returncode, cls._log_tail()))
+            try:
+                info = json.loads(api.read_text(encoding="utf-8"))
+                cls.port, cls.token = int(info["http_port"]), info["token"]
+                status, _, _ = cls._raw("GET", "/healthz")
+                if status == 200:
+                    return
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.2)
+        raise AssertionError("fw-daemon did not become healthy\n" + cls._log_tail())
+
+    @classmethod
+    def _log_tail(cls):
+        try:
+            cls.log.flush()
+            return (cls.tmp / "daemon.log").read_text(encoding="utf-8", errors="replace")[-2000:]
+        except OSError:
+            return ""
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc is not None and cls.proc.poll() is None:
+            cls.proc.terminate()
+            try:
+                cls.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                cls.proc.kill()
+                cls.proc.wait(timeout=15)
+        if getattr(cls, "log", None):
+            cls.log.close()
+        if cls.tmp is not None:
+            for _ in range(20):  # Windows can hold the state directory briefly after exit.
+                try:
+                    shutil.rmtree(cls.tmp)
+                    break
+                except OSError:
+                    time.sleep(0.25)
+            cls.tmp = None
+
+    # -- HTTP helpers ---------------------------------------------------------------------------------
+    @classmethod
+    def _raw(cls, method, path, body=None, headers=None, timeout=30):
+        conn = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=timeout)
+        try:
+            data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+            hdrs = dict(headers or {})
+            if data is not None:
+                hdrs.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, dict((k.lower(), v) for k, v in resp.getheaders()), resp.read()
+        finally:
+            conn.close()
+
+    def call(self, method, path, body=None, auth=True):
+        headers = {"Authorization": "Bearer " + self.token} if auth else {}
+        status, _, raw = self._raw(method, path, body, headers)
+        try:
+            return status, json.loads(raw.decode("utf-8")) if raw else None
+        except ValueError:
+            self.fail("%s %s returned non-JSON (HTTP %s): %r" % (method, path, status, raw[:200]))
+
+    def error_code(self, payload):
+        self.assertIsInstance(payload, dict)
+        err = payload.get("error")
+        self.assertIsInstance(err, dict, payload)
+        return err.get("code")
+
+    # -- a) health + dashboard ------------------------------------------------------------------------
+    def test_a_healthz_and_dashboard_html(self):
+        status, health = self.call("GET", "/healthz", auth=False)
+        self.assertEqual(status, 200)
+        self.assertIs(health["ok"], True)
+        self.assertEqual(health["environment"], "staging")
+        self.assertEqual(health["pid"], self.proc.pid)
+
+        status, headers, raw = self._raw("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["content-type"])
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        html = raw.decode("utf-8")
+        self.assertEqual(html, WEB_INDEX.read_text(encoding="utf-8", newline=""))
+        self.assertTrue(html.lstrip().lower().startswith("<!doctype html"))
+        self.assertIn("<title>Orbis</title>", html)
+        for tab in ("chats", "project", "constellation", "monitor", "fleet"):
+            self.assertIn('data-tab="%s"' % tab, html, "Orbis tab %s missing" % tab)
+        for script_id in ("fwNetwork", "fwVisibleTimers", "chatContextScript"):
+            self.assertIn('<script id="%s"' % script_id, html)
+        scripts = inline_classic_scripts(html)
+        self.assertGreater(len(scripts), 20)
+        errors = node_syntax_errors(scripts)
+        if errors is None:
+            if os.environ.get("CI"):
+                self.fail("node is required for the inline script syntax check")
+            self.skipTest("node not installed; inline script syntax check skipped")
+        self.assertEqual(errors, [])
+
+    # -- b) auth + projects + provider enforcement ----------------------------------------------------
+    def test_b_auth_projects_and_assigned_provider_routing(self):
+        status, auth = self.call("GET", "/v1/auth/status", auth=False)
+        self.assertEqual((status, auth["enabled"], auth["authenticated"]), (200, False, False))
+
+        for path in ("/v1/projects", "/api/projects", "/v1/adhoc", "/v1/threads", "/v1/schedules"):
+            self.assertEqual(self.call("GET", path, auth=False)[0], 401, path)
+        bad = self._raw("GET", "/v1/projects", headers={"Authorization": "Bearer wrong-token"})
+        self.assertEqual(bad[0], 401)
+
+        # The dashboard's session cookie (HttpOnly, SameSite=Strict) authenticates API calls.
+        _, headers, _ = self._raw("GET", "/")
+        cookie = headers["set-cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        pair = cookie.split(";", 1)[0]
+        self.assertEqual(self._raw("GET", "/v1/projects", headers={"Cookie": pair})[0], 200)
+
+        status, listing = self.call("GET", "/v1/projects")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["projects"], [])
+
+        # Aliases canonicalise: "Claude Code" -> claude, "agy" -> gemini.
+        status, created = self.call("POST", "/v1/projects",
+                                    {"id": "e2e-enforce", "name": "Enforce", "providers": ["Claude Code", "agy"]})
+        self.assertEqual(status, 201, created)
+        project = created["project"]
+        self.assertEqual(project["providers"], ["claude", "gemini"])
+        self.assertEqual(project["mainThreadId"], "proj_e2e-enforce")
+        try:
+            self.assertEqual(self.call("GET", "/v1/projects/e2e-enforce")[1]["project"]["name"], "Enforce")
+            self.assertEqual(self.call("GET", "/api/projects")[1]["projects"][0]["id"], "e2e-enforce")
+
+            status, dup = self.call("POST", "/v1/projects", {"id": "e2e-enforce", "name": "again"})
+            self.assertEqual((status, self.error_code(dup)), (409, "duplicate_project"))
+            for providers in (["Bad Provider!"], ["auto", "codex"], "claude"):
+                status, rejected = self.call("POST", "/v1/projects",
+                                             {"id": "e2e-bad", "name": "Bad", "providers": providers})
+                self.assertEqual((status, self.error_code(rejected)), (400, "invalid_project_provider"), providers)
+            self.assertEqual(self.call("GET", "/v1/projects/e2e-bad")[0], 404)
+
+            # Assignment is enforced where work is routed: a delegate on an unassigned provider is refused
+            # before anything can launch; an assigned provider is never rejected for that reason.
+            status, denied = self.call("POST", "/v1/delegates", {
+                "parent_thread_id": project["mainThreadId"], "provider": "codex", "model": "gpt-5", "prompt": "x"})
+            self.assertEqual((status, self.error_code(denied)), (403, "project_provider_not_assigned"))
+            for alias in ("openai codex", "CODEX"):
+                status, denied = self.call("POST", "/v1/delegates", {
+                    "parent_thread_id": project["mainThreadId"], "provider": alias, "model": "gpt-5", "prompt": "x"})
+                self.assertEqual((status, self.error_code(denied)), (403, "project_provider_not_assigned"), alias)
+        finally:
+            self.assertEqual(self.call("DELETE", "/v1/projects/e2e-enforce")[0], 200)
+        self.assertEqual(self.call("GET", "/v1/projects/e2e-enforce")[0], 404)
+        self.assertEqual(self.call("GET", "/v1/projects")[1]["projects"], [])
+
+    # -- c) ad-hoc ------------------------------------------------------------------------------------
+    def test_c_adhoc_round_trip_has_no_capacity_or_conflict_leak(self):
+        for prefix in ("/v1/adhoc", "/api/adhoc"):
+            status, empty = self.call("GET", prefix)
+            self.assertEqual(status, 200, prefix)
+            self.assertIs(empty["ok"], True)
+            self.assertEqual(empty["threads"], [])
+            self.assertEqual(empty["counts"]["total"], 0)
+            self.assertEqual(empty["active_workers"], 0)
+            self.assertGreaterEqual(empty["max_concurrent"], 1)
+            self.assertEqual(self.call("GET", prefix, auth=False)[0], 401)
+
+            # Far more creates than max_concurrent: a leaked slot would surface as 429, a stuck record as 409.
+            for attempt in range(empty["max_concurrent"] * 2):
+                status, reply = self.call("POST", prefix, {"prompt": "hermetic e2e %d" % attempt})
+                self.assertNotIn(status, (409, 429), "%s attempt %d leaked: %s" % (prefix, attempt, reply))
+                if status == 202:
+                    thread = reply["thread"]
+                    self.assertIs(reply["ad_hoc"], True)
+                    self.assertEqual(self._await_terminal(prefix, thread["id"])["ok"], True)
+                    self.assertEqual(self.call("DELETE", "%s/%s" % (prefix, thread["id"]))[1]["dismissed"], True)
+                else:
+                    # No harness is configured, so the daemon must say so rather than pretend to run.
+                    self.assertEqual((status, self.error_code(reply)), (503, "prompt_executor_unavailable"))
+
+            status, after = self.call("GET", prefix)
+            self.assertEqual((after["counts"]["running"], after["active_workers"]), (0, 0))
+            self.assertEqual(after["threads"], [])
+
+            status, missing = self.call("GET", prefix + "/adhoc_missing")
+            self.assertEqual((status, self.error_code(missing)), (404, "not_found"))
+            status, missing = self.call("DELETE", prefix + "/adhoc_missing")
+            self.assertEqual((status, self.error_code(missing)), (404, "not_found"))
+            for body in (b"", b"{not json", {"prompt": 5}, {"nope": True}):
+                status, bad = self.call("POST", prefix, body)
+                self.assertEqual(status, 400, (prefix, body))
+                self.assertIn(self.error_code(bad), ("empty_body", "invalid_json", "invalid_request"))
+
+    def _await_terminal(self, prefix, thread_id):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            status, reply = self.call("GET", "%s/%s" % (prefix, thread_id))
+            if status == 200 and reply["thread"]["status"] not in ("running", "queued", "starting"):
+                return reply
+            time.sleep(0.25)
+        self.fail("ad-hoc thread %s never reached a terminal state" % thread_id)
+
+    # -- d) colab -------------------------------------------------------------------------------------
+    def test_d_colab_status_is_honest(self):
+        status, colab = self.call("GET", "/v1/colab/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(colab["schema_version"], 1)
+        self.assertIsInstance(colab["status"], str)
+        self.assertNotIn(colab["status"].lower(), FAKE_COLAB_STATUSES,
+                         "a daemon with no Colab runtime must not claim one is running")
+        # Usage is unknown without a runtime: null is honest, an invented number is not.
+        for key in ("settled_cu", "daily_settled_cu", "model", "gpu_tier", "idle_timeout_s"):
+            self.assertIsNone(colab[key], "%s must stay null without a Colab runtime" % key)
+        for key in ("cap_cu", "daily_cu_cap"):
+            self.assertIsInstance(colab[key], (int, float), key)
+            self.assertGreater(colab[key], 0, key)
+        self.assertIs(colab["always_active"], False)
+        self.assertEqual(self.call("GET", "/v1/colab/status", auth=False)[0], 401)
+
+    # -- e) schedules + loops -------------------------------------------------------------------------
+    def test_e_schedules_and_loop_catalog(self):
+        status, sched = self.call("GET", "/v1/schedules")
+        self.assertEqual(status, 200)
+        self.assertEqual(sched["schedules"], [])
+        self.assertEqual(sched["counts"], {"total": 0, "active": 0, "paused": 0, "completed": 0})
+
+        status, catalog = self.call("GET", "/v1/loops/catalog")
+        self.assertEqual(status, 200)
+        groups = catalog["groups"]
+        self.assertIsInstance(groups, dict)
+        entries = [entry for group in groups.values() for entry in group]
+        self.assertGreater(len(entries), 0)
+        ids = [entry["id"] for entry in entries]
+        self.assertEqual(len(ids), len(set(ids)), "duplicate loop ids")
+        for name, group in groups.items():
+            for entry in group:
+                self.assertEqual(entry["category"], name)
+                for key in ("id", "name", "description", "cadence", "default_cadence"):
+                    self.assertTrue(entry[key], "%s.%s" % (entry["id"], key))
+                # A fresh install only runs the loops that ship enabled and never records an opt-in.
+                self.assertIs(entry["enabled"], entry["default_enabled"], entry["id"])
+                self.assertIs(entry["opted_in"], False, entry["id"])
+        self.assertEqual(self.call("GET", "/v1/loops/catalog", auth=False)[0], 401)
+
+    # -- f) rag + models ------------------------------------------------------------------------------
+    def test_f_rag_query_and_model_routes_are_structured(self):
+        # The hermetic state directory has no RAG index: the daemon must say "unavailable", never invent hits.
+        status, rag = self.call("POST", "/v1/rag/query", {"query": "hello"})
+        if status == 200:
+            self.assertIs(rag["ok"], True)
+            self.assertEqual(rag["query"], "hello")
+            self.assertEqual(rag["hit_count"], len(rag["hits"]))
+        else:
+            self.assertEqual((status, self.error_code(rag)), (503, "rag_query_unavailable"))
+        for bad, code in (({}, "invalid_request"), ({"query": "  "}, "invalid_query"),
+                          ({"query": "x", "project_id": "../escape"}, "invalid_project_id"),
+                          (b"{not json", "invalid_json")):
+            status, reply = self.call("POST", "/v1/rag/query", bad)
+            self.assertEqual((status, self.error_code(reply)), (400, code), bad)
+        status, reply = self.call("GET", "/v1/rag/query")
+        self.assertEqual((status, self.error_code(reply)), (405, "method_not_allowed"))
+        self.assertEqual(self.call("POST", "/v1/rag/query", {"query": "x"}, auth=False)[0], 401)
+
+        status, catalog = self.call("GET", "/v1/models/catalog")
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog["schema_version"], 1)
+        self.assertIsInstance(catalog["providers"], list)
+        for provider in catalog["providers"]:
+            self.assertTrue(provider["provider"])
+            self.assertIsInstance(provider["models"], list)
+            for model in provider["models"]:
+                self.assertTrue(model["id"])
+        status, registry = self.call("GET", "/v1/models/registry")
+        self.assertEqual(status, 200)
+        self.assertEqual(registry["schema_version"], 1)
+        self.assertIsInstance(registry["models"], list)
+        for model in registry["models"]:
+            self.assertTrue(model["model_id"] and model["provider_id"])
+        self.assertEqual(self.call("GET", "/v1/models/catalog", auth=False)[0], 401)
+
+    # -- teardown contract ----------------------------------------------------------------------------
+    def test_z_daemon_is_still_alive_and_logged_no_panic(self):
+        self.assertIsNone(self.proc.poll(), "daemon died during the suite\n" + self._log_tail())
+        self.assertNotIn("panicked", self._log_tail())
+        self.assertEqual(self.call("GET", "/healthz", auth=False)[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -32,7 +32,7 @@ function mount(fetchImpl) {
   const window = {};
   vm.runInNewContext(script, {
     document: { getElementById: id => ids[id] ?? null, createElement: element, hidden: false },
-    fetch: fetchImpl, window, setInterval: () => 0, encodeURIComponent, String, Array, Promise,
+    fetch: fetchImpl, window, setInterval: () => 0, fwVisibleInterval: () => 0, encodeURIComponent, String, Array, Promise,
   });
   return { ids, window };
 }

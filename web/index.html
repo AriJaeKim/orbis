@@ -99714,7 +99714,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
   if (refreshBtn) refreshBtn.addEventListener("click", loadLanes);
   window.refreshParallelWorkLanes = loadLanes;
   loadLanes();
-  setInterval(() => { if (!document.hidden) loadLanes(); }, 15000);
+  fwVisibleInterval(loadLanes, 15000);
 })();
 </script>
 </body>
