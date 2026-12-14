@@ -7143,7 +7143,7 @@ impl LoopbackServer {
                         return Ok(true);
                     }
                     if res == Resource::EventsStream && head.method == "GET" {
-                        let last_event_id = crate::sse::parse_last_event_id(head.last_event_id);
+                        let last_event_id = crate::sse::request_cursor(head.last_event_id);
                         match self.events.subscribe(last_event_id) {
                             Ok(subscription) => {
                                 let config = self.sse_config;
