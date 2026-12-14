@@ -811,7 +811,8 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
             posted = json.loads(out)
             self.assertEqual([p["text"] for p in posted], ["First", "Second"])
             self.assertTrue(all(p["autoExpand"] is True for p in posted))
-            self.assertTrue(all(p["title"] == "Ad-Hoc: Demo" for p in posted))
+            self.assertTrue(all(p["threadId"] == "main-console" and p["title"] == "Main Console" for p in posted))
+            self.assertTrue(all("Ad-Hoc: Demo" in p["sender"] for p in posted))
 
     def test_hygiene_lf_line_length_and_python39(self) -> None:
         files: list[Path] = []
