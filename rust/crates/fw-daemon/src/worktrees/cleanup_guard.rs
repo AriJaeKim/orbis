@@ -3,7 +3,16 @@ pub(super) fn conflict() -> WorktreeError {
     WorktreeError::Conflict("worktree activity or ownership uncertain".into())
 }
 pub(super) fn key(p: &Path) -> Option<String> {
-    slots::normalize_conflict_key(path_for_git(p).to_str()?)
+    let resolved = p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let raw = resolved.to_str()?.replace('\\', "/");
+    let plain = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let unc = plain.strip_prefix("UNC/").filter(|_| plain != raw);
+    let path = unc.map_or_else(|| plain.to_owned(), |rest| format!("//{rest}"));
+    let normalized: PathBuf = Path::new(&path)
+        .components()
+        .filter(|part| *part != std::path::Component::CurDir)
+        .collect();
+    slots::normalize_conflict_key(normalized.to_str()?)
 }
 pub(super) fn overlaps(target: &Path, raw: &str) -> bool {
     let Some(a) = key(target) else { return true };

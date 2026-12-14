@@ -184,7 +184,7 @@ impl WorktreeService {
                 return Err(conflict());
             }
             if let Ok(id) = e?.file_name().into_string()
-                && validate_worktree_id(&id).is_ok()
+                && (id.starts_with(QUARANTINE_PREFIX) || validate_worktree_id(&id).is_ok())
             {
                 ids.push(id)
             }
@@ -199,6 +199,13 @@ impl WorktreeService {
             }
             if !req.dry_run {
                 cursor.clone_from(&id)
+            }
+            // The cursor mutex covers both fresh and interrupted deletions.
+            if id.starts_with(QUARANTINE_PREFIX) {
+                if !req.dry_run && resume_quarantine(&root, &id).is_err() {
+                    result.skipped_unknown += 1;
+                }
+                continue;
             }
             let target = root.join(&id);
             if !idle(&target, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }) {

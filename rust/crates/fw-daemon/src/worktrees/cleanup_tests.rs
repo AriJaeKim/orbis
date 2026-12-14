@@ -216,3 +216,35 @@ fn budget_stops_nested_git_before_spawn() {
         Err(WorktreeError::Conflict(_))
     ));
 }
+
+#[test]
+fn equivalent_claim_paths_overlap() {
+    let target = Path::new(r"C:\managed\wt_gc");
+    for claim in [
+        r"C:\managed\.\wt_gc",
+        r"C:\managed\\wt_gc\",
+        r"\\?\C:\managed\wt_gc",
+    ] {
+        assert!(overlaps(target, claim));
+    }
+}
+
+#[test]
+fn resumes_interrupted_quarantine() {
+    let (f, svc, active) = fixture();
+    let hidden = f.worktree_root.join(".orbis-gc-deleting-interrupted");
+    fs::create_dir_all(hidden.join("nested")).unwrap();
+    fs::write(hidden.join("nested/file"), "partial").unwrap();
+    let pass = |dry_run| {
+        svc.prune(Request {
+            dry_run,
+            min_idle_secs: Some(60),
+        })
+        .unwrap()
+    };
+    pass(true);
+    assert!(hidden.join("nested/file").exists());
+    pass(false);
+    assert!(!hidden.exists());
+    assert!(active.exists());
+}

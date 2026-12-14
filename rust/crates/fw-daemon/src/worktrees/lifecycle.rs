@@ -388,5 +388,7 @@ fn create_worktree_locked(
 
 #[path = "removal.rs"]
 mod removal;
-pub(super) use removal::{quarantine, remove_worktree_with_options_and_timeout};
+pub(super) use removal::{
+    QUARANTINE_PREFIX, quarantine, remove_worktree_with_options_and_timeout, resume_quarantine,
+};
 pub use removal::{remove_worktree, remove_worktree_with_options};

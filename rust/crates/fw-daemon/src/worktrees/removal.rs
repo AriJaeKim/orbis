@@ -211,6 +211,7 @@ pub(in crate::worktrees) fn remove_worktree_locked(
     })
 }
 
+pub(in crate::worktrees) const QUARANTINE_PREFIX: &str = ".orbis-gc-deleting-";
 /// Orphans may only be unlinked empty. Never recurse through an untrusted name.
 pub(in crate::worktrees) fn quarantine(
     root: &Path,
@@ -226,7 +227,7 @@ pub(in crate::worktrees) fn quarantine(
     bytes[8] = (bytes[8] & 63) | 128;
     let hex = format!("{:032x}", u128::from_be_bytes(bytes));
     let name = format!(
-        ".orbis-gc-deleting-{}-{}-{}-{}-{}",
+        "{QUARANTINE_PREFIX}{}-{}-{}-{}-{}",
         &hex[..8],
         &hex[8..12],
         &hex[12..16],
@@ -248,6 +249,13 @@ pub(in crate::worktrees) fn quarantine(
         return Err(io::Error::other("unsafe quarantine target").into());
     }
     crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
+    // Never leave an empty-only orphan eligible for recursive recovery.
+    if empty {
+        #[cfg(unix)]
+        return unix_remove(root, target, before, true);
+        #[cfg(not(unix))]
+        return Ok(fs::remove_dir(target)?);
+    }
     fs::rename(target, &hidden)?;
     verify_dir_no_reparse(&hidden)?;
     let after = fs::symlink_metadata(&hidden)?;
@@ -262,10 +270,26 @@ pub(in crate::worktrees) fn quarantine(
     if before.created()? != after.created()? {
         return Err(io::Error::other("directory replaced").into());
     }
-    if empty {
-        fs::remove_dir(hidden)?;
-        return Ok(());
-    }
+    finish(root, hidden, &after)
+}
+
+pub(in crate::worktrees) fn resume_quarantine(root: &Path, id: &str) -> Result<(), WorktreeError> {
+    let hidden = root.join(id);
+    verify_direct_child(root, &hidden, id)?;
+    #[cfg(windows)]
+    let _root_pin = pin_directory(root)?;
+    verify_dir_no_reparse(&hidden)?;
+    let before = fs::symlink_metadata(&hidden)?;
+    finish(root, hidden, &before)
+}
+
+#[cfg(unix)]
+fn finish(root: &Path, hidden: PathBuf, before: &fs::Metadata) -> Result<(), WorktreeError> {
+    unix_remove(root, &hidden, before, false)
+}
+
+#[cfg(not(unix))]
+fn finish(_root: &Path, hidden: PathBuf, _before: &fs::Metadata) -> Result<(), WorktreeError> {
     #[cfg(windows)]
     let mut pins = Vec::new();
     let mut stack = vec![(hidden, false, 0)];
@@ -321,4 +345,69 @@ fn pin_directory(path: &Path) -> io::Result<fs::File> {
         return Err(io::Error::other("unsafe directory"));
     }
     Ok(file)
+}
+
+#[cfg(unix)]
+fn unix_remove(
+    root: &Path,
+    target: &Path,
+    before: &fs::Metadata,
+    empty: bool,
+) -> Result<(), WorktreeError> {
+    use crate::unix_dir::{open, unlink, visit};
+    use std::{ffi::OsStr, os::unix::fs::MetadataExt, path::Component};
+    fn walk(
+        parent: &fs::File,
+        name: &OsStr,
+        dir: &fs::File,
+        depth: usize,
+        left: &mut usize,
+        empty: bool,
+    ) -> Result<(), WorktreeError> {
+        if !empty {
+            visit(dir, |child, is_dir| -> Result<(), WorktreeError> {
+                crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
+                if depth >= MAX_REMOVE_WALK_DEPTH || *left == 0 {
+                    return Err(io::Error::other("walk limit").into());
+                }
+                *left -= 1;
+                if is_dir {
+                    walk(dir, child, &open(dir, child)?, depth + 1, left, false)
+                } else {
+                    Ok(unlink(dir, child, false)?)
+                }
+            })?;
+        }
+        crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
+        let pinned = dir.metadata()?;
+        let current = open(parent, name)?.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::other("directory replaced").into());
+        }
+        Ok(unlink(parent, name, true)?)
+    }
+    let mut parent = fs::File::open("/")?;
+    for part in root.components() {
+        match part {
+            Component::RootDir => (),
+            Component::Normal(name) => parent = open(&parent, name)?,
+            _ => return Err(io::Error::other("invalid root").into()),
+        }
+    }
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing child"))?;
+    let dir = open(&parent, name)?;
+    let current = dir.metadata()?;
+    if (before.dev(), before.ino()) != (current.dev(), current.ino()) {
+        return Err(io::Error::other("directory replaced").into());
+    }
+    walk(
+        &parent,
+        name,
+        &dir,
+        0,
+        &mut { MAX_REMOVE_WALK_ENTRIES },
+        empty,
+    )
 }
