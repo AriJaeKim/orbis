@@ -36145,10 +36145,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       chip.hidden = true;
     }
 
-    function addEntry(kind, label, message, meta) {
-      const follow = !meta?.sending && isOrchVisible() && atBottom();
-      const emptyBanner = stream.querySelector(".fw-gemini-empty");
-      if (emptyBanner) emptyBanner.remove();
+    function entryTrace(meta) {
+      const snap = meta?.snapshot, rag = meta?.rag_trace || meta?.rag || snap?.ragTrace;
+      const card = rag && window.fwCreateRagTraceCard?.(rag, meta?.rag_context_preview || snap?.ragContextPreview);
+      return [card, createReplyActivityDetails(snap, meta)].filter(Boolean);
+    }
+    function hydrateTrace(meta, attachTrace, data) {
+      const source = data.trace || data, events = Array.isArray(source) ? source : source.events || source.traceEvents || source.snapshot?.traceEvents;
+      const traceEvents = Array.isArray(events) ? events.filter(e => e && typeof e === "object") : [];
+      const rag = traceEvents.find(e => e.kind === "rag");
+      if (traceEvents.length) meta.snapshot = { ...source.snapshot, traceEvents };
+      meta.rag_trace ||= data.rag_trace || data.rag || source.rag_trace || source.rag || source.snapshot?.ragTrace ||
+        (rag && { engine: rag.rag_engine, status: rag.rag_status, hits: rag.rag_hits, latency_ms: rag.rag_latency_ms });
+      meta.rag_context_preview ||= data.rag_context_preview || source.rag_context_preview;
+      if (meta.snapshot || meta.rag_trace) attachTrace(meta);
+    }
+    addEntry.createCard = function(kind, label, message, meta) {
       const row = document.createElement("article");
       row.className = "orch-entry";
       row.dataset.kind = kind;
@@ -36156,26 +36168,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (kind === "assistant") row.dataset.replyId = meta?.message_id ?? "";
       const heading = document.createElement("strong");
       heading.textContent = label;
-      let activityEl = null;
-      let ragTraceEl = null;
-      if (kind === "assistant") {
-        const turnSnapshot = meta?.snapshot || null;
-        const snapRag = turnSnapshot && turnSnapshot.ragTrace ? turnSnapshot.ragTrace : null;
-        const snapRagCtx = turnSnapshot && turnSnapshot.ragContextPreview ? turnSnapshot.ragContextPreview : null;
-        const turnRag = (meta && (meta.rag_trace || meta.rag)) || snapRag;
-        const turnRagCtx = (meta && meta.rag_context_preview) || snapRagCtx;
-        if (turnRag && typeof window.fwCreateRagTraceCard === "function") {
-          ragTraceEl = window.fwCreateRagTraceCard(turnRag, turnRagCtx);
-        }
-        activityEl = createReplyActivityDetails(turnSnapshot, meta);
-      }
       const body = document.createElement("div");
       body.className = "fw-md";
-      if (typeof window.fwRenderRichText === "function") {
-        window.fwRenderRichText(body, message);
-      } else {
-        body.textContent = message;
-      }
+      if (!meta?.plainText && typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, message);
+      else body.textContent = message;
       const foot = document.createElement("div");
       foot.className = "fw-md-foot";
       const copyBtn = document.createElement("button");
@@ -36189,7 +36185,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }).catch(() => {});
       });
       const ts = document.createElement("span");
-      ts.textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      ts.textContent = new Date(meta?.timestamp ?? Date.now()).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
       foot.append(copyBtn, ts);
       const provModel = meta && (meta.provider || meta.model)
         ? [meta.provider, meta.model].filter(Boolean).join(" · ")
@@ -36201,11 +36197,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         badge.textContent = provModel;
         foot.append(badge);
       }
-      const rowParts = [heading];
-      if (ragTraceEl) rowParts.push(ragTraceEl);
-      if (activityEl) rowParts.push(activityEl);
-      rowParts.push(body, foot);
-      row.append(...rowParts);
+      const attachTrace = data => row.replaceChildren(heading, ...entryTrace(data), body, foot);
+      row.append(heading, ...(kind === "assistant" ? entryTrace(meta) : []), body, foot);
+      return { row, hydrate: data => hydrateTrace(meta, attachTrace, data) };
+    };
+    function addEntry(kind, label, message, meta) {
+      const follow = !meta?.sending && isOrchVisible() && atBottom();
+      const emptyBanner = stream.querySelector(".fw-gemini-empty");
+      if (emptyBanner) emptyBanner.remove();
+      const { row } = addEntry.createCard(kind, label, message, meta);
       let steerStateEl = null;
       let pendingStateEl = null;
       if (meta && meta.isSteer) {
@@ -73211,30 +73211,30 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (titleEl) titleEl.textContent = aTitle;
     if (orchTitleEl) orchTitleEl.textContent = aTitle;
     if (srcTagEl) srcTagEl.textContent = [aThr.provider, aThr.model, aThr.status].filter(Boolean).join(" · ") || "Ad-Hoc";
-    tsDirect.dataset.adhocKey = adhocViewKey(aThr);
-    tsDirect.innerHTML = "";
-    const row = (kind, head, text, md) => {
-      const r = document.createElement("article");
-      r.className = "orch-entry";
-      r.dataset.kind = kind;
-      const h = document.createElement("strong");
-      h.textContent = head;
-      const b = document.createElement("div");
-      b.className = "fw-md";
-      if (md && typeof window.fwRenderRichText === "function") window.fwRenderRichText(b, text);
-      else b.textContent = text;
-      r.append(h, b);
-      tsDirect.appendChild(r);
-      return r;
-    };
-    if (aThr.prompt_preview) row("user", "You", String(aThr.prompt_preview), false);
-    const rText = aThr.status === "failed"
-      ? "Ad-Hoc thread failed: " + (aThr.error || "unknown error")
-      : String(aThr.reply || (aThr.status === "running" ? "Running…" : "(empty reply)"));
-    // Failed-thread error text is untrusted: plain textContent only, never the rich-text renderer.
-    const rRow = row("assistant", "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant"), rText, aThr.status !== "failed");
-    rRow.dataset.streaming = String(aThr.status === "running");
-    rRow.dataset.rawMessage = rText;
+    const key = adhocViewKey(aThr), { id, prompt_id, provider, model, created_at_ms, finished_at_ms, status } = aThr;
+    const first = tsDirect.firstElementChild;
+    if (first?.dataset.adhocId === id && tsDirect.dataset.adhocKey === key) return;
+    const later = first?.dataset.adhocId === id ? Array.from(tsDirect.children).filter(r => r.dataset.adhocId !== id) : [];
+    tsDirect.dataset.adhocKey = key;
+    const card = window.__fwOrchAddEntry.createCard, rows = [], failed = status === "failed";
+    if (aThr.prompt_preview) rows.push(card("user", "You", String(aThr.prompt_preview), { plainText: true, timestamp: created_at_ms }).row);
+    const reply = failed ? "Ad-Hoc thread failed: " + (aThr.error || "unknown error")
+      : String(aThr.reply || (status === "running" ? "Running…" : "(empty reply)"));
+    const meta = { provider, model, plainText: failed, timestamp: finished_at_ms ?? created_at_ms, latency_ms: aThr.duration_ms };
+    const { row, hydrate } = card("assistant", "Ad-Hoc · " + (model || provider || status || "Assistant"), reply, meta);
+    row.dataset.streaming = String(status === "running");
+    rows.push(row);
+    for (const r of rows) r.dataset.adhocId = id;
+    tsDirect.replaceChildren(...rows, ...later);
+    hydrate(aThr);
+    if (prompt_id && !(meta.snapshot && meta.rag_trace)) {
+      const path = "/api/prompt/trace?id=" + encodeURIComponent(prompt_id);
+      fetch(path, { cache: "no-store", signal: AbortSignal.timeout(4000) })
+      .then(res => res.ok && res.json()).then(data => {
+        if (data?.prompt_id === prompt_id && data.found !== false && activeThreadId === id &&
+            tsDirect.dataset.adhocKey === key && row.parentNode === tsDirect) hydrate(data);
+      }).catch(() => {}); // Trace history is optional.
+    }
     tsDirect.scrollTop = tsDirect.scrollHeight;
   }
 

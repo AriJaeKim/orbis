@@ -13,6 +13,11 @@ function section(start, end) {
   return html.slice(i, j);
 }
 const noop = () => {};
+const cards = section("const RAG_TRACE_UI =", "window.fwCreateRagTraceCard = fwCreateRagTraceCard;")
+  + "window.fwCreateRagTraceCard = fwCreateRagTraceCard;\n"
+  + section("function fmtTraceDuration(ms)", "function syncOrchWorkingBubble(")
+  + section("function entryTrace(meta)", "function setStatus(label, tone, model")
+  + "window.__fwOrchAddEntry = addEntry;\n";
 const adhocCore = section("const pendingAdhocIds = new Set();", "function saveMainConsoleSnapshot()");
 const adhocView = section("const adhocViewKey = (a) =>", "async function loadThread(");
 const adhocLoad = section('if (String(tid).startsWith("adhoc_")) {', 'if (String(tid).startsWith("t3del_")');
@@ -28,9 +33,14 @@ function el(tag) {
     set innerHTML(v) { this._html = v; this.children = []; },
     prepend(...kids) { this.children.unshift(...kids); },
     setAttribute(k, v) { this.attrs[k] = v; },
-    append(...kids) { this.children.push(...kids); },
+    get firstElementChild() { return this.children[0]; },
+    append(...kids) { for (const kid of kids) { kid.parentNode = this; this.children.push(kid); } },
+    querySelector(selector) {
+      return this.children.find(k => k.className?.split(" ").includes(selector.slice(1)))
+        || this.children.map(k => k.querySelector(selector)).find(Boolean);
+    },
     appendChild(kid) { this.children.push(kid); return kid; },
-    replaceChildren(...kids) { this.children = kids; },
+    replaceChildren(...kids) { this.children = []; this.append(...kids); },
     querySelectorAll: () => [],
     addEventListener(type, fn) { this["on" + type] = fn; }
   };
@@ -45,9 +55,10 @@ function setup({ responses = {}, adhoc } = {}) {
   const window = { showToast: (m) => toasts.push(m) };
   if (adhoc) window.__fwAllAdhocThreads = adhoc;
   const ctx = vm.createContext({
+    AbortSignal, fwApplyRouteToTelemetryLines: lines => lines, fwResolvedRouteLabel: noop,
     window, console, Date, Set, Map, Promise, Error, JSON, encodeURIComponent,
     document: {
-      createElement: el,
+      addEventListener: noop, createElement: el,
       getElementById: (id) => detail.innerHTML.includes('id="' + id + '"') ? (buttons[id] ||= el("button")) : null
     },
     fwPanelReadsInvalidate: noop,
@@ -73,7 +84,7 @@ function setup({ responses = {}, adhoc } = {}) {
       return { ok: res.status < 400, status: res.status, json: async () => res.body };
     }
   });
-  vm.runInContext(adhocCore + adhocView + workers
+  vm.runInContext(cards + adhocCore + adhocView + workers
     + "\nasync function loadAdhoc(tid, tsDirect) {\n" + adhocLoad + "}\n"
     + "function pollActive(items) { const localUnsynced = []; " + pollMerge + " return allThreads; }\n", ctx);
   return { ctx, window, calls, toasts, renders, detail, list, buttons, run: (src) => vm.runInContext(src, ctx) };
@@ -121,6 +132,52 @@ test("before /api/adhoc has ever loaded, existing ad-hoc rows are not discarded"
   const { ctx, run } = setup();
   run('registerAdhocThread({ id: "adhoc_2", status: "running", created_at_ms: ' + T0 + " })");
   assert.equal(ids(ctx.pollActive([])), "adhoc_2");
+});
+
+test("first turn shares the card footer and hydrates the prompt trace without replacing follow-ups", async () => {
+  const trace = defer(), prompt_id = "p/1";
+  const { ctx, calls } = setup({ responses: { "GET /api/prompt/trace?id=p%2F1": () => trace.p } });
+  const thread = rec("adhoc_a", "completed", { prompt_id, reply: "result", finished_at_ms: T0 + 60000 });
+  ctx.activeThreadId = thread.id;
+  const view = ctx.streamEl;
+  ctx.renderAdhocThread(view, thread);
+  const [user, answer] = view.children;
+  const time = ms => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  for (const [row, ms] of [[user, T0], [answer, thread.finished_at_ms]]) {
+    assert.equal(row.className, "orch-entry");
+    const foot = row.querySelector(".fw-md-foot");
+    assert.equal(foot.querySelector(".fw-md-copy").textContent, "Copy");
+    assert.equal(foot.children[1].textContent, time(ms));
+  }
+  assert.equal(answer.querySelector(".tag").textContent, "claude · opus");
+  const next = el("article");
+  view.append(next);
+  ctx.renderAdhocThread(view, thread);
+  assert.deepEqual(calls, ["GET /api/prompt/trace?id=p%2F1"]);
+  trace.resolve(ok({ found: true, prompt_id, rag_trace: { engine: "local", status: "ok", hits: 2 },
+    events: [{ kind: "tool", title: "Read files" }] }));
+  await new Promise(setImmediate);
+  assert.equal(view.children[1], answer);
+  assert.equal(view.children[2], next);
+  assert.match(text(answer), /RAG Trace.*local.*Execution trace & tasks.*Read files.*result.*Copy/s);
+  ctx.renderAdhocThread(view, { ...thread, updated_at_ms: T0 + 70000, rag: { engine: "saved" }, events: [{ title: "Saved step" }] });
+  assert.match(text(view.children[1]), /Saved step/);
+  assert.equal(view.children[2], next);
+});
+
+test("late trace never hydrates a switched thread or its detached card", async () => {
+  const trace = defer();
+  const { ctx } = setup({ responses: { "GET /api/prompt/trace?id=old": () => trace.p } });
+  const view = ctx.streamEl;
+  ctx.activeThreadId = "adhoc_a";
+  ctx.renderAdhocThread(view, rec("adhoc_a", "completed", { prompt_id: "old" }));
+  const old = view.children[1];
+  ctx.activeThreadId = "adhoc_b";
+  ctx.renderAdhocThread(view, rec("adhoc_b", "completed", { reply: "new reply" }));
+  trace.resolve(ok({ found: true, prompt_id: "old", events: [{ title: "private step" }] }));
+  await new Promise(setImmediate);
+  assert.match(text(view), /new reply/);
+  assert.doesNotMatch(text(view) + text(old), /private step|Execution trace/);
 });
 
 test("failed records show their real error in the sidebar snippet and thread view", async () => {
@@ -327,7 +384,7 @@ test("the subagent-strip /api/adhoc reader honours the same epoch", async () => 
 
 test("untrusted failure and load-error text is rendered as plain text, never rich text or innerHTML", async () => {
   const evil = "<img src=x onerror=alert(1)> **bold** [x](javascript:alert(1))";
-  const failed = rec("adhoc_x", "failed", { error: evil });
+  const failed = rec("adhoc_x", "failed", { error: evil, events: [{ title: "Failed step" }] });
   const env = setup({ responses: {
     "GET /api/adhoc/adhoc_x": ok({ ok: true, thread: failed }),
     "GET /api/adhoc": { status: 503, body: { error: { message: evil } } }
@@ -337,7 +394,8 @@ test("untrusted failure and load-error text is rendered as plain text, never ric
   env.ctx.activeThreadId = "adhoc_x";
   const view = el("div");
   await env.ctx.loadAdhoc("adhoc_x", view);
-  const body = view.children[1].children[1];
+  const body = view.children[1].querySelector(".fw-md");
+  assert.match(text(view), /Failed step/);
   assert.equal(body.textContent, "Ad-Hoc thread failed: " + evil);
   assert.equal(body.innerHTML, "");
   assert.deepEqual(rich, [], "rich-text renderer not used for failed threads");
