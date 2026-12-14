@@ -9,6 +9,7 @@
 //! Submission deduplication is inspired by earendil-works/pi (MIT License, see NOTICE).
 #![forbid(unsafe_code)]
 
+mod auto_clear;
 mod clear;
 mod dedup;
 mod delegates;
@@ -28,6 +29,7 @@ mod tests;
 pub use dedup::{
     IdleDispatchMode, MAX_TRACKED_REQUEST_IDS, REQUEST_ID_DEDUP_TTL_SECS, SubmissionDeduplicator,
 };
+pub(crate) use auto_clear::PendingClear;
 pub(crate) use handoff::redact_portable;
 pub use model::{
     CreateThreadRequest, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,

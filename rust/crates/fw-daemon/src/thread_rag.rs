@@ -679,7 +679,10 @@ pub(crate) fn search_projected(
             }
         });
 
-        for msg in &thread.messages {
+        // Automatic clears retain the transcript for display. Retrieval must not
+        // re-inject pre-clear history or an unverified snapshot into a new prompt.
+        let Ok((history, _)) = thread.verified_history() else { continue };
+        for msg in history {
             if let Some(rf) = role_filter
                 && !msg.role.eq_ignore_ascii_case(rf)
             {
