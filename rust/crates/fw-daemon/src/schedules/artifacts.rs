@@ -8,6 +8,23 @@ const KEEP_COUNT: usize = 8;
 const KEEP_AGE: Duration = Duration::from_secs(30 * 86400);
 const GAP: &str = "\n... [middle omitted: artifact size limit]\n";
 
+// `str::floor_char_boundary`/`ceil_char_boundary` need Rust 1.91; MSRV is 1.89.
+fn floor_boundary(s: &str, index: usize) -> usize {
+    let mut index = index.min(s.len());
+    while !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_boundary(s: &str, index: usize) -> usize {
+    let mut index = index.min(s.len());
+    while !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::schedules) struct Output {
     original_bytes: usize,
@@ -24,8 +41,8 @@ impl Output {
         let omitted = clean.len() > MAX_ARTIFACT_BYTES;
         let artifact = if omitted {
             let half = (MAX_ARTIFACT_BYTES - GAP.len()) / 2;
-            let head = &clean[..clean.floor_char_boundary(half)];
-            let tail = &clean[clean.ceil_char_boundary(clean.len() - half)..];
+            let head = &clean[..floor_boundary(&clean, half)];
+            let tail = &clean[ceil_boundary(&clean, clean.len() - half)..];
             Some(format!("{head}{GAP}{tail}"))
         } else {
             (clean.len() > LIMIT).then_some(clean)
