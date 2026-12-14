@@ -127,6 +127,8 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
     private static final int REQUEST_STARTUP_NOTIFICATIONS = 4003;
     private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
+    private static final String STATE_PENDING_FLOAT_BUBBLE = "pending_float_bubble";
+    private static final String STATE_PENDING_BUBBLE_SETTINGS = "pending_bubble_settings";
     private volatile boolean updating = false;
 
     private WebView webView;
@@ -204,11 +206,22 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             PageBubbles.migrateLegacyPageChannelName(this);
         }
+        if (savedInstanceState != null) {
+            pendingFloatBubble = savedInstanceState.getBoolean(STATE_PENDING_FLOAT_BUBBLE, false);
+            pendingBubbleSettings = savedInstanceState.getBoolean(STATE_PENDING_BUBBLE_SETTINGS, false);
+        }
         if (savedInstanceState == null && isNotificationPreferencesIntent(getIntent())) {
             handleNotificationPreferencesIntent(getIntent());
         } else {
             requestNotificationsOnFirstLaunch();
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_PENDING_FLOAT_BUBBLE, pendingFloatBubble);
+        outState.putBoolean(STATE_PENDING_BUBBLE_SETTINGS, pendingBubbleSettings);
     }
 
     @Override
@@ -778,11 +791,12 @@ public final class MainActivity extends Activity {
             return;
         }
         boolean startup = code == REQUEST_STARTUP_NOTIFICATIONS;
-        if ((code != REQUEST_BUBBLE_PERMISSION && !startup) || results == null || results.length == 0) return;
+        if (code != REQUEST_BUBBLE_PERMISSION && !startup) return;
         boolean floatPending = pendingFloatBubble;
         boolean settingsPending = pendingBubbleSettings;
         pendingFloatBubble = false;
         pendingBubbleSettings = false;
+        if (results == null || results.length == 0) return;
         if (results[0] == PackageManager.PERMISSION_GRANTED) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
             try {
