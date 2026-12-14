@@ -75,7 +75,14 @@ fn key(p: &Path) -> Option<String> {
 }
 fn overlaps(target: &Path, raw: &str) -> bool {
     let Some(a) = key(target) else { return true };
-    let Some(b) = key(Path::new(raw)) else {
+    let raw_path = Path::new(raw);
+    if raw_path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return true;
+    }
+    let Some(b) = key(raw_path) else {
         return true;
     };
     a == b
@@ -407,6 +414,7 @@ impl WorktreeService {
                     return Err(conflict());
                 }
                 if !s.dry_run {
+                    let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
                     remove_worktree_locked(repo, root, &target, id, false, timeout)?;
                 }
             }

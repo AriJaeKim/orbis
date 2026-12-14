@@ -116,3 +116,26 @@ fn configured_upstream_must_contain_head() {
     run_test_git(&p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     assert_eq!(prune(&s, false).removed_count, 1);
 }
+
+#[test]
+fn periodic_worker_uses_configured_grace() {
+    let (f, _, path) = fixture();
+    let config = WorktreeConfig::from_json(&serde_json::json!({
+        "enabled":true, "worktree_root":f.worktree_root, "default_repo":f.repo,
+        "min_idle_secs":1, "prune_interval_secs":1
+    }))
+    .unwrap();
+    let service = Arc::new(config.build_service().unwrap().unwrap());
+    let store = crate::threads::ThreadStore::open(&f.base).unwrap();
+    let sessions = Arc::new(SessionService::without_runner(store));
+    service.start_cleanup(&f.base, &sessions, false).unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(30) {
+        if service.last_prune().is_some_and(|s| s.removed_count == 1) {
+            assert!(!path.exists());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("no removal, last summary {:?}", service.last_prune());
+}
