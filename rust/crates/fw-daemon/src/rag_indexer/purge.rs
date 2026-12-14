@@ -295,7 +295,7 @@ pub(super) fn documents(
             };
             // External docs have their own inclusion policy. A failed stat or
             // unsafe parent isn't evidence of deletion. Only NotFound is.
-            if personal_rag::explicitly_excluded(&target, &policy.excluded)
+            if personal_rag::try_explicitly_excluded(&target, &policy.excluded).map_err(io_error)?
                 || policy.withdrawn.contains(&target, root).map_err(io_error)?
                 || storage::verify_file_no_reparse(&target)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)

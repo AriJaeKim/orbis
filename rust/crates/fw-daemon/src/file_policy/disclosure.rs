@@ -13,7 +13,7 @@ pub(crate) fn index_visible(
     policy: &FilePolicy,
     excluded: &[Vec<String>],
 ) -> io::Result<bool> {
-    Ok(!personal_rag::blocked(path, excluded)
+    Ok(!personal_rag::try_blocked(path, excluded)?
         && !path.components().any(|c| {
             matches!(
                 c.as_os_str()

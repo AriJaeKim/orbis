@@ -193,6 +193,10 @@ pub(crate) fn path_key(path: &Path) -> Vec<String> {
 }
 
 pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
+    try_blocked(path, excluded).unwrap_or(true)
+}
+
+pub(crate) fn try_blocked(path: &Path, excluded: &[Vec<String>]) -> io::Result<bool> {
     #[cfg(unix)]
     if [
         "/etc", "/proc", "/sys", "/dev", "/run", "/System", "/Library",
@@ -200,9 +204,9 @@ pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
     .iter()
     .any(|root| path.starts_with(root))
     {
-        return true;
+        return Ok(true);
     }
-    path.components().any(|component| {
+    if path.components().any(|component| {
         let Component::Normal(name) = component else {
             return false;
         };
@@ -216,28 +220,35 @@ pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
             || name.starts_with(".env")
             || (name.starts_with("local-api") && name.ends_with(".json"))
             || (cfg!(windows) && is_windows_device_name(&name))
-    }) || explicitly_excluded(path, excluded)
+    }) {
+        return Ok(true);
+    }
+    try_explicitly_excluded(path, excluded)
 }
 
 pub(crate) fn explicitly_excluded(path: &Path, excluded: &[Vec<String>]) -> bool {
+    try_explicitly_excluded(path, excluded).unwrap_or(true)
+}
+
+pub(crate) fn try_explicitly_excluded(path: &Path, excluded: &[Vec<String>]) -> io::Result<bool> {
     if excluded.is_empty() {
-        return false;
+        return Ok(false);
     }
     let matches = |key: &[String]| excluded.iter().any(|rule| key.starts_with(rule));
-    matches(&path_key(path))
-        || canonical_key(path, false, true)
-            .map(|key| key.is_some_and(|key| matches(&key)))
-            .unwrap_or(true)
+    if matches(&path_key(path)) {
+        return Ok(true);
+    }
+    Ok(canonical_key(path, false, true)?.is_some_and(|key| matches(&key)))
 }
 
 pub(crate) struct Withdrawals {
-    removed: Vec<Vec<String>>,
+    removed: Vec<Vec<Vec<String>>>,
     selected: Vec<Vec<String>>,
 }
 
 impl Withdrawals {
     pub(crate) fn new(policy: &RagPolicyConfig) -> io::Result<Self> {
-        let removed = path_keys(&policy.withdrawn_roots, true)?;
+        let removed = grouped_path_keys(&policy.withdrawn_roots, true)?;
         let selected = if removed.is_empty() {
             Vec::new()
         } else {
@@ -258,7 +269,11 @@ impl Withdrawals {
         let canonical = canonical_key(target, false, true)?;
         let paths = || std::iter::once(&lexical).chain(&canonical);
         let under = |root: &[String]| paths().any(|path| path.starts_with(root));
-        let mut removed = self.removed.iter().filter(|root| under(root)).peekable();
+        let mut removed = self
+            .removed
+            .iter()
+            .filter(|group| group.iter().any(|root| under(root)))
+            .peekable();
         if removed.peek().is_none() {
             return Ok(false);
         }
@@ -267,13 +282,21 @@ impl Withdrawals {
             registrations.push(path_key(live));
             registrations.extend(canonical_key(live, true, true)?);
         }
-        for root in removed {
+        for group in removed {
             // An explicit child registration survives a parent withdrawal.
             // An exact withdrawal still wins over the same repo registration.
-            if registrations.iter().any(|live| live.len() > root.len() && under(live)) {
+            if registrations.iter().any(|live| {
+                group
+                    .iter()
+                    .any(|root| live.len() > root.len() && live.starts_with(root))
+                    && under(live)
+            }) {
                 continue;
             }
-            let mut selected = self.selected.iter().filter(|live| live.starts_with(root));
+            let mut selected = self
+                .selected
+                .iter()
+                .filter(|live| group.iter().any(|root| live.starts_with(root)));
             if selected.clone().any(|live| under(live)) {
                 continue;
             }
@@ -295,18 +318,23 @@ pub(crate) fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
     path_keys(paths, false)
 }
 
-fn path_keys(paths: &[String], roots: bool) -> io::Result<Vec<Vec<String>>> {
-    let mut keys = Vec::new();
+fn grouped_path_keys(paths: &[String], roots: bool) -> io::Result<Vec<Vec<Vec<String>>>> {
+    let mut groups = Vec::with_capacity(paths.len());
     for value in paths {
         let path = Path::new(value);
-        keys.push(path_key(path));
+        let mut group = vec![path_key(path)];
         if let Some(key) = canonical_key(path, roots, false)?
-            && keys.last() != Some(&key)
+            && group.last() != Some(&key)
         {
-            keys.push(key);
+            group.push(key);
         }
+        groups.push(group);
     }
-    Ok(keys)
+    Ok(groups)
+}
+
+fn path_keys(paths: &[String], roots: bool) -> io::Result<Vec<Vec<String>>> {
+    Ok(grouped_path_keys(paths, roots)?.into_iter().flatten().collect())
 }
 
 fn canonical_key(path: &Path, directory: bool, allow_missing: bool) -> io::Result<Option<Vec<String>>> {
@@ -528,6 +556,13 @@ mod tests {
         assert!(explicitly_excluded(&missing, &excluded));
         assert!(!withdrawn.contains(&target, Some(&repo)).unwrap());
         assert!(!withdrawn.contains(&repo.join("guide.md"), Some(&alias.join("repo"))).unwrap());
+        let reselected = Withdrawals::new(&RagPolicyConfig {
+            withdrawn_roots: vec![alias.display().to_string()],
+            pc_roots: vec![repo.display().to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!reselected.contains(&target, None).unwrap());
     }
 
     #[test]
