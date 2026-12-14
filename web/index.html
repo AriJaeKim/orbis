@@ -36419,7 +36419,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const ahThread = result.thread || {
           id: result.thread_id,
           prompt_preview: promptText,
-          status: result.status || "running",
+          status: result.status || "unknown",
           provider: result.provider || "",
           model: result.model || ""
         };
@@ -37834,7 +37834,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!data.ad_hoc && !data.detached) window.chatContext?.finish(activePromptId, data);
       if (data && data.ok && (data.ad_hoc || data.detached)) {
         const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
-        $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
+        $("composerOutputMeta").textContent = "Ad-Hoc Thread · " + (data.thread?.status || data.status || "unknown");
         $("composerOutputBody").textContent = ahId
           ? ("Started separate Ad-Hoc thread (" + ahId + ").")
           : "Started separate Ad-Hoc thread.";
@@ -59243,18 +59243,28 @@ function subsCardPreview(item) {
   if (orchInspBtn) orchInspBtn.addEventListener("click", () => openInspectorOverOrch(null));
   if (orchFloatPill) orchFloatPill.addEventListener("click", () => openInspectorOverOrch(null));
 
+  let stripRequest = 0;
+  window.__fwFetchSubs = refreshOrchSubagentStrip;
   async function refreshOrchSubagentStrip() {
+    const request = ++stripRequest;
     try {
       const [res, delRes, adhocRes] = await Promise.all([
         fetch("/api/threads?limit=20", { credentials: "same-origin", cache: "no-store" }).catch(() => null),
         fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" })
-          .then((r) => (r && r.ok ? r : fetch("/api/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)))
           .catch(() => null),
         fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
       ]);
       const data = res && res.ok ? await res.json().catch(() => null) : null;
       const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
       const adhocData = adhocRes && adhocRes.ok ? await adhocRes.json().catch(() => null) : null;
+      if (request !== stripRequest) return;
+      const errors = [];
+      for (const [name, response, rows] of [
+        ["Threads", res, data?.threads], ["Delegates", delRes, delData?.delegates ?? delData?.items ?? delData],
+        ["Ad-Hoc", adhocRes, adhocData?.threads]
+      ]) {
+        if (!Array.isArray(rows)) errors.push(name + ": " + (!response ? "network error" : response.ok ? "invalid response" : "HTTP " + response.status));
+      }
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
       const delList = delData
         ? (Array.isArray(delData.delegates) ? delData.delegates : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : [])))
@@ -59262,7 +59272,7 @@ function subsCardPreview(item) {
       if (delData) window.__fwAllDelegates = delList;
       const adhocList = adhocData && Array.isArray(adhocData.threads)
         ? adhocData.threads
-        : (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
+        : [];
       if (adhocData && Array.isArray(adhocData.threads)) {
         window.__fwAllAdhocThreads = adhocList;
         window.__fwMessageBubblePoll?.(adhocList, true);
@@ -59316,7 +59326,7 @@ function subsCardPreview(item) {
           provider: a.provider || "",
           model: a.model || "",
           summary: a.reply || a.error || a.prompt_preview || "",
-          updated_at: a.updated_at || a.finished_at || a.created_at || ""
+          updated_at: a.updated_at_ms ?? a.finished_at_ms ?? a.created_at_ms ?? a.updated_at ?? a.finished_at ?? a.created_at
         });
       });
 
@@ -59333,9 +59343,9 @@ function subsCardPreview(item) {
       orchThreadsLastActive = running.length;
       orchThreadsLastCount = running.length + recentFinished.length;
       window.__fwOrchSubagents = {
-        loaded: Array.isArray(delData?.delegates ?? delData?.items ?? delData),
+        loaded: !errors.length, error: errors.join(", "),
         subs: allSubs,
-        runningCount: running.length,
+        runningCount: errors.length && !running.length ? null : running.length,
         recentFinishedCount: recentFinished.length,
         threadCount: threads.length,
         totalSubagents: Math.max(Number((data && data.subagent_count) || 0), Number((delData && (delData.total || delData.total_count)) || 0), allSubs.length),
@@ -59430,7 +59440,7 @@ function subsCardPreview(item) {
     if (document.hidden) return;
     const od = document.getElementById("orchPageOverlay");
     const op = document.getElementById("orchPage");
-    if ((od && od.open) || (op && op.classList.contains("is-docked-main"))) refreshOrchSubagentStrip();
+    if (window.__fwActiveChatThreadId === "subs-console" || (od && od.open) || (op && op.classList.contains("is-docked-main"))) refreshOrchSubagentStrip();
   }, ORCH_SUBAGENT_POLL_MS);
 
   // Long-press (press & hold) on any provider usage card -> show what that provider is currently used on
@@ -71915,26 +71925,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           if (rawTid && rawTid !== "active-prompt") loadThread(rawTid);
           return;
         }
-        if (btn.getAttribute("data-chat-tid") === "subs-console") {
-          const wasOnMainConsole = activeThreadId === MAIN_CONSOLE_ID || !activeThreadId;
-          activeThreadId = "subs-console";
-          window.__fwActiveChatThreadId = "subs-console";
-          window.__fwSyncComposerButtons?.();
-          window.chatContext?.select();
-          renderThreadList(allThreads, false);
-          setDrawerOpen(false);
-          if (titleEl) titleEl.textContent = "Subs";
-          if (orchTitleEl) orchTitleEl.textContent = "Subs";
-          if (srcTagEl) srcTagEl.textContent = "Subagents";
-          const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-          if (targetStream) {
-            if (wasOnMainConsole) {
-              saveMainConsoleSnapshot();
-            }
-            renderSubsConsoleStream(targetStream);
-          }
-          return;
-        }
         loadThread(btn.getAttribute("data-chat-tid"));
       });
     });
@@ -72111,8 +72101,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const focusedGroup = targetStream.querySelector(".fw-subs-section-head:focus")?.parentElement.dataset.subsGroup;
       const subsList = collectSubagentEntries();
       if (!subsList.length) {
-        targetStream.textContent = delegatesLoadedOnce || window.__fwOrchSubagents?.loaded
-          ? "No sub-threads yet." : "Sub-thread counts unavailable.";
+        targetStream.textContent = window.__fwOrchSubagents?.loaded ? "No sub-threads yet."
+          : "Sub-thread counts unavailable. " + (window.__fwOrchSubagents?.error || "");
         if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
         return;
       }
@@ -72125,10 +72115,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         meta: [s.provider, s.model, s.reasoning_effort || s.effort].filter(Boolean).join(" · ") || "Subagent",
         preview: subsCardPreview(s)
       }));
-      const snapshot = JSON.stringify(rows);
+      const warning = window.__fwOrchSubagents?.error;
+      const snapshot = JSON.stringify([warning, rows]);
       if (subsSnapshots.get(previous) === snapshot) return;
       const content = document.createElement("div");
       const toggle = subThreadToggle(subsList, content, "fw_subthreads_console_collapsed_v1");
+      if (warning) toggle.textContent = "Partial sub-thread list: " + warning;
       targetStream.replaceChildren(toggle, content);
       subsSnapshots.set(toggle, snapshot);
       if (restoreFocus) toggle.focus({ preventScroll: true });
@@ -72426,7 +72418,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       id: ahId,
       thread_id: ahId,
       title: (projName ? ("[" + projName + "] ") : "") + "Ad-Hoc: " + shortTitle,
-      status: String(ahThread.status || "running"),
+      status: String(ahThread.status || "unknown"),
       source: projName ? ("Ad-Hoc · " + projName) : "Ad-Hoc",
       project: projName,
       provider: ahThread.provider || "",
@@ -72444,6 +72436,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (typeof window.__fwRefreshSidebarWorkers === "function") {
       try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
     }
+    window.__fwFetchSubs?.();
     if (openNow) {
       loadThread(ahId);
     }
@@ -73090,6 +73083,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (srcTagEl) srcTagEl.textContent = "Subagents";
       const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
       if (targetStream) renderSubsConsoleStream(targetStream);
+      window.__fwFetchSubs?.();
       return;
     }
     if (String(tid).startsWith("schedule:")) {
@@ -73115,7 +73109,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           const aData = await aResp.json();
           const aThr = (aData && (aData.thread || aData)) || null;
           if (activeThreadId !== tid) return;
-          if (aThr && tsDirect) {
+          if (aThr?.id !== tid) throw new Error("Invalid Ad-Hoc response");
+          if (tsDirect) {
             const aTitle = "Ad-Hoc: " + String(aThr.prompt_preview || aThr.id || tid);
             if (titleEl) titleEl.textContent = aTitle;
             if (orchTitleEl) orchTitleEl.textContent = aTitle;
@@ -73140,10 +73135,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
             rHead.textContent = "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant");
             const rBody = document.createElement("div");
             rBody.className = "fw-md";
-            const rText = String(aThr.reply || aThr.error || ("Status: " + (aThr.status || "running")));
+            const rText = String(aThr.reply || aThr.error || ("Status: " + (aThr.status || "unknown")));
             if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(rBody, rText);
             else rBody.textContent = rText;
-            rRow.dataset.streaming = String(!aThr.reply && !aThr.error);
+            rRow.dataset.streaming = String(aThr.status === "running" && !aThr.reply && !aThr.error);
             rRow.dataset.rawMessage = rText;
             rRow.append(rHead, rBody);
             tsDirect.appendChild(rRow);
@@ -73151,7 +73146,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
             return;
           }
         }
-      } catch (_) {}
+        throw new Error("HTTP " + aResp.status);
+      } catch (error) {
+        if (activeThreadId === tid && tsDirect) tsDirect.textContent = "Could not open Ad-Hoc thread: " + error.message;
+        return;
+      }
     }
     if (String(tid).startsWith("t3del_") || String(tid).startsWith("delegate:")) {
       const fastSub = findSubagentById(tid);
