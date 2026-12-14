@@ -50,7 +50,7 @@ function setup({ responses = {}, adhoc } = {}) {
       createElement: el,
       getElementById: (id) => detail.innerHTML.includes('id="' + id + '"') ? (buttons[id] ||= el("button")) : null
     },
-    fwPanelReadsInvalidate: noop,
+    fwPanelReadsInvalidate: noop, reattachWorkingTurn: noop, syncRemoteWork: noop,
     allThreads: [], streamEl: el("div"), orchStream: null, isDockedOrch: false,
     titleEl: el("h2"), orchTitleEl: null, srcTagEl: el("span"), activeThreadId: null,
     sbWorkersList: list, sbWorkerDetail: detail, sbWorkersBadge: badge,
