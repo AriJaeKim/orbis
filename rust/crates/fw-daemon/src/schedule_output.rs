@@ -609,6 +609,27 @@ impl ScheduleStore {
         }
     }
 
+    pub(crate) fn run_artifact(
+        &self,
+        id: &str,
+        number: u64,
+    ) -> Result<serde_json::Value, ScheduleError> {
+        // Only retained runs own output. Never resolve an artifact_ref supplied by a client.
+        let missing = || ScheduleError::NotFound(id.into());
+        let path = self.path.as_deref().ok_or_else(missing)?;
+        let record = self.get(id)?.ok_or_else(missing)?;
+        let run = record
+            .run_history
+            .iter()
+            .find(|run| run.run_number == number)
+            .ok_or_else(missing)?;
+        let file = output_path(path, id, &run.occurrence_id)?;
+        artifacts::read_artifact(&file).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => missing(),
+            _ => err.into(),
+        })
+    }
+
     pub(crate) fn detail(&self, id: &str) -> Result<serde_json::Value, ScheduleError> {
         let record = self
             .get(id)?

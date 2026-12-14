@@ -378,13 +378,72 @@ mod schedule_routes {
         let expected = format!("[codex/fake] {}", "🪐".repeat(20000));
         assert_eq!(receipt["original_bytes"], expected.len());
         assert_eq!(receipt["truncated"], true);
-        let artifact = dir.join(receipt["artifact_ref"].as_str().unwrap());
-        assert_eq!(std::fs::read_to_string(artifact).unwrap(), expected);
+        assert_eq!(receipt["artifact_ref"], format!("schedule-outputs/{id}/1.full"));
+        // Windows junction creation needs native separators, unlike the wire reference.
+        let artifact = dir.join("schedule-outputs").join(id).join("1.full");
+        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), expected);
         let output = detail["schedule"]["run_history"][0]["output"]
             .as_str()
             .unwrap();
         assert!((65533..=65536).contains(&output.len()));
         assert!(output.ends_with("\n... [truncated at 64 KiB]"));
+
+        let path = format!("{}/runs/1/artifact", schedule_item(id));
+        let fetch = || send_schedules(&reopened, &get(&path, &schedule_auth()));
+        let response = fetch();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            body(&response),
+            json!({
+                "output": expected,
+                "original_bytes": expected.len(),
+                "truncated": true,
+                "artifact_truncated": false,
+            })
+        );
+        // Retention can prune the artifact after the detail response.
+        std::fs::remove_file(&artifact).unwrap();
+        {
+            // A redirected artifact is not a missing artifact. Do not serve the inline copy.
+            let target = crate::storage::tests::temp_root("schedule-artifact-redirect");
+            let _redirect = crate::storage::tests::RedirectGuard::new(artifact.clone(), &target);
+            let denied = fetch();
+            assert_eq!(denied.status, 500);
+            assert_eq!(code(&denied), "internal_error");
+        }
+        let fallback = body(&fetch());
+        assert_eq!(fallback["output"], output);
+        assert_eq!(fallback["original_bytes"], expected.len());
+        assert_eq!(fallback["truncated"], true);
+        std::fs::remove_file(artifact.with_extension("txt")).unwrap();
+        assert_eq!(fetch().status, 404);
+    }
+
+    #[test]
+    fn schedule_artifact_checks_auth_run_ownership_and_path_segments() {
+        let dir = crate::storage::tests::temp_root("schedule-artifact-auth");
+        let access = ScheduleAccess::open(&dir);
+        let row = create_schedule(&access, &hourly_schedule("artifact"));
+        let id = row["id"].as_str().unwrap();
+        let path = format!("{}/runs/1/artifact", schedule_item(id));
+        let hdr = schedule_auth();
+        assert_unauthorized(&send_schedules(&access, &get(&path, "")), &path);
+        assert_unauthorized(
+            &send_schedules_at(Some(&access), None, &get(&path, &hdr), NOW),
+            &path,
+        );
+        assert_eq!(send_schedules(&access, &post(&path, &hdr, b"")).status, 405);
+        let folder = dir.join("schedule-outputs").join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("1.full"), "orphan").unwrap();
+        for number in ["1", "0", "-1", "+1", "01", "18446744073709551616", "../1", "x"] {
+            let url = format!("{}/runs/{number}/artifact", schedule_item(id));
+            assert_eq!(send_schedules(&access, &get(&url, &hdr)).status, 404, "{url}");
+        }
+        for bad in ["..", "%2e%2e", "a/b", "CON", "other"] {
+            let url = format!("{}/runs/1/artifact", schedule_item(bad));
+            assert_eq!(send_schedules(&access, &get(&url, &hdr)).status, 404, "{url}");
+        }
     }
 
     #[test]
