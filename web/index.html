@@ -71672,7 +71672,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         snapshot.set(id, { id, openRun: true, status });
       }
       t3Snapshot = Array.from(snapshot.values());
-      const chat = currentT3(), live = chat && snapshot.get(chat.id);
+      const chat = typeof currentT3 === "function" ? currentT3() : null, live = chat && snapshot.get(chat.id);
       if (chat && (live || Array.isArray(leases))) {
         chat.work = live || {};
         syncRemoteWork(chat.work);
@@ -71795,9 +71795,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   fwVisibleInterval(() => {
     if (document.hidden) return;
     if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
-    const chat = currentT3();
-    if (chat) refreshNativeT3(chat);
-    if (chat || t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();
+    const chat = typeof currentT3 === "function" ? currentT3() : null;
+    if (chat) { refreshNativeT3(chat); t3Monitor(); }
+    else if (t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();
   }, T3_REFRESH_MS);
   t3Load();
 
