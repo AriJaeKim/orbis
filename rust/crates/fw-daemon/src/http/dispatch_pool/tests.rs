@@ -315,6 +315,13 @@ fn health_and_shutdown_bypass_a_stalled_response_writer() {
     slow.read_exact(&mut prefix).unwrap();
     assert_eq!(&prefix, b"HTTP/1.1 200 OK");
     probes(addr);
+    // The last probe's server worker may still be dropping its connection slot.
+    const PROBE_DRAIN_WAIT: Duration = Duration::from_millis(500);
+    const PROBE_DRAIN_POLL: Duration = Duration::from_millis(5);
+    let drain_deadline = Instant::now() + PROBE_DRAIN_WAIT;
+    while server.active_connections() > 1 && Instant::now() < drain_deadline {
+        thread::sleep(PROBE_DRAIN_POLL);
+    }
     assert_eq!(
         server.active_connections(),
         1,
