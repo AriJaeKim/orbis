@@ -256,6 +256,13 @@ pub fn validate_worktree_root(worktree_root: &Path) -> Result<PathBuf, WorktreeE
     validate_existing_safe_dir(worktree_root, "worktree_root")
 }
 
+pub(super) fn validate_removal_root(root: &Path) -> Result<PathBuf, WorktreeError> {
+    super::cleanup::local(root)?;
+    let canonical = validate_worktree_root(root)?;
+    super::cleanup::local(&canonical)?;
+    Ok(canonical)
+}
+
 pub(super) fn validate_repo_path(
     repo_path: &Path,
     canonical_worktree_root: &Path,
@@ -306,6 +313,7 @@ pub(super) fn verify_tree_no_reparse_bounded(
     root: &Path,
     max_entries: usize,
     max_depth: usize,
+    force: bool,
 ) -> Result<(), WorktreeError> {
     let root_meta = fs::symlink_metadata(root)?;
     if is_reparse_or_symlink(&root_meta) {
@@ -323,6 +331,16 @@ pub(super) fn verify_tree_no_reparse_bounded(
     let mut entries_seen = 0usize;
 
     while let Some((dir, depth)) = stack.pop() {
+        #[cfg(unix)]
+        {
+            let parent = dir
+                .parent()
+                .ok_or_else(|| io::Error::other("missing directory parent"))?;
+            crate::unix_dir::same_mount(
+                &crate::unix_dir::probe(parent)?,
+                &crate::unix_dir::probe(&dir)?,
+            )?;
+        }
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             entries_seen += 1;
@@ -337,6 +355,10 @@ pub(super) fn verify_tree_no_reparse_bounded(
                 return Err(WorktreeError::ForbiddenPath(
                     "worktree contains a symlink or reparse point".into(),
                 ));
+            }
+            // The linked checkout's own .git file is at depth one.
+            if !force && depth > 0 && entry.file_name().eq_ignore_ascii_case(".git") {
+                return Err(WorktreeError::Conflict("nested Git metadata".into()));
             }
             if meta.is_dir() {
                 if depth >= max_depth {

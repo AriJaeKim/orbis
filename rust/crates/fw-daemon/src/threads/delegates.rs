@@ -121,9 +121,33 @@ impl ThreadStore {
 
     /// List all persisted delegate runs, sorted newest-updated first.
     pub fn list_delegates(&self) -> Result<Vec<DelegateRun>, StoreError> {
-        verify_dir_no_reparse(&self.delegates_dir)?;
         let mut runs = Vec::new();
+        self.all_delegates(
+            || true,
+            |run| {
+                runs.push(run);
+                true
+            },
+        )?;
+        runs.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(runs)
+    }
+
+    /// Stream records without sorting. An incomplete scan never authorizes cleanup.
+    pub(crate) fn all_delegates(
+        &self,
+        mut within_budget: impl FnMut() -> bool,
+        mut accept: impl FnMut(DelegateRun) -> bool,
+    ) -> Result<bool, StoreError> {
+        verify_dir_no_reparse(&self.delegates_dir)?;
         for entry in fs::read_dir(&self.delegates_dir)? {
+            if !within_budget() {
+                return Ok(false);
+            }
             let entry = entry?;
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -136,14 +160,11 @@ impl ThreadStore {
                 continue;
             };
             validate_id(stem).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            runs.push(self.read_delegate_file(stem, &path)?);
+            if !accept(self.read_delegate_file(stem, &path)?) {
+                return Ok(false);
+            }
         }
-        runs.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(runs)
+        Ok(within_budget())
     }
 
     /// Transition an existing delegate run to a new [`DelegateState`] and persist atomically.

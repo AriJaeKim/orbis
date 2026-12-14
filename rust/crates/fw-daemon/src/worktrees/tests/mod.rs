@@ -546,9 +546,9 @@ fn remove_refuses_nested_symlink_or_reparse_point_fail_closed() {
     assert!(wt_path.is_dir());
 
     // Also verify bounded walk depth and entry caps fail closed.
-    let depth_err = verify_tree_no_reparse_bounded(&wt_path, 100, 1).unwrap_err();
+    let depth_err = verify_tree_no_reparse_bounded(&wt_path, 100, 1, false).unwrap_err();
     assert!(matches!(depth_err, WorktreeError::ForbiddenPath(_)));
-    let entry_err = verify_tree_no_reparse_bounded(&wt_path, 1, 64).unwrap_err();
+    let entry_err = verify_tree_no_reparse_bounded(&wt_path, 1, 64, false).unwrap_err();
     assert!(matches!(entry_err, WorktreeError::ForbiddenPath(_)));
 
     // Once the nested redirect and untracked directory are removed, teardown succeeds cleanly.

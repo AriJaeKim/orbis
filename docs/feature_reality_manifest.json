@@ -45,16 +45,6 @@
     },
     {
       "surface": "API route families",
-      "status": "Built / Unwired",
-      "items": [
-        "/v1/worktrees"
-      ],
-      "source": "rust/crates/fw-daemon/src/worktrees.rs",
-      "source_token": "if section[CONFIG_ENABLED] != Value::Bool(true)",
-      "note": "Confirm worktree management is enabled."
-    },
-    {
-      "surface": "API route families",
       "status": "Partially Wired / Drifted",
       "items": [
         "/api/hooks"

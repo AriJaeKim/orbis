@@ -313,7 +313,7 @@ fn repository_content_filters_never_run_during_create_diff_or_remove() {
         "status/diff must not run clean/process filters"
     );
 
-    // Same size, same content, new mtime: `worktree remove`'s internal dirty check must
+    // Same size, same content, new mtime: the pre-quarantine status check must
     // hash the files (the clean-filter path) and still find the tree clean.
     fs::write(wt.join("data.txt"), "payload\n").unwrap();
     fs::write(wt.join("blob.dat"), "binary-ish\n").unwrap();
