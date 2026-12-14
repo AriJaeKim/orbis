@@ -685,7 +685,8 @@ impl DaemonClientError {
         }
         if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(body) {
             if let Some(raw_code) = root.get("error").and_then(|e| e.get("code")).and_then(Value::as_str) {
-                if let Some((daemon_code, next_action, message)) = allowlisted_daemon_code(raw_code) {
+                let known = allowlisted_daemon_code(raw_code).or_else(|| crate::daemon_state::allowlisted_code(raw_code));
+                if let Some((daemon_code, next_action, message)) = known {
                     return Self {
                         code: DaemonErrorCode::HttpError,
                         daemon_code: Some(daemon_code),
@@ -785,7 +786,7 @@ fn optional_resource_id(obj: &serde_json::Map<String, Value>, key: &str) -> Resu
     }
 }
 
-fn encode_json_body(payload: &Value) -> Result<Vec<u8>, DaemonClientError> {
+pub(crate) fn encode_json_body(payload: &Value) -> Result<Vec<u8>, DaemonClientError> {
     let bytes = serde_json::to_vec(payload).map_err(|_| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
     if bytes.len() > MAX_REQUEST_BODY_BYTES {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
@@ -807,6 +808,18 @@ fn request_object_client(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
+    request_object_client_with(api, method, path, body, true)
+}
+
+/// `request_object_client`, optionally accepting replies without `schema_version` (the project, provider-pacing
+/// and balance-policy routes do not stamp one). Every other check is unchanged.
+pub(crate) fn request_object_client_with(
+    api: &LocalApi,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    require_schema: bool,
 ) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
     if body.is_some_and(|b| b.len() > MAX_REQUEST_BODY_BYTES) || !valid_method(method) || !valid_path(path) {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
@@ -836,7 +849,7 @@ fn request_object_client(
     let Value::Object(obj) = value else {
         return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
     };
-    if obj.get("schema_version").and_then(Value::as_u64) != Some(API_SCHEMA_VERSION) {
+    if require_schema && obj.get("schema_version").and_then(Value::as_u64) != Some(API_SCHEMA_VERSION) {
         return Err(DaemonClientError::new(DaemonErrorCode::SchemaMismatch));
     }
     Ok(obj)

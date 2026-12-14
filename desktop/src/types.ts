@@ -144,4 +144,6 @@ export interface ProvidersPacingView {
   registry: ProviderRegistryEnvelopeV1;
   pacing: ProviderPacing[];
   overrides_persisted: boolean;
+  /** False when the daemon's effective modes could not be read and `mode` is config.json alone (unverified). */
+  effective_verified?: boolean;
 }

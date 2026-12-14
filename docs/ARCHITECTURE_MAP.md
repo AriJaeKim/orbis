@@ -293,8 +293,8 @@ Main tabs (first button) · `chats L15652`, `project L15653`, `constellation L15
 | Model + Effort Routing | 22047 |
 | Engine Limits & Refill | 48421 |
 | Pro Routing Rules | 48434 |
-| Quick Connect | 48928 |
-| Per-Provider Granularity | 48933 |
+| Quick Connect | 48965 |
+| Per-Provider Granularity | 48970 |
 | Import & Export | 61344 |
 | Reset Layout (Per Page) | 75671 |
 | Drawer Swipes | 75810 |
@@ -368,9 +368,9 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | 52 files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
+| Web | 53 files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
-| Desktop | 140 files matching `desktop/src/**/*.test.*` |
+| Desktop | 142 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |
 | CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
 

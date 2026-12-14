@@ -7,7 +7,7 @@ import {
 } from "./cachedSnapshot";
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
 import { SettingsGroup, SettingsPage } from "./SettingsPrimitives";
-import { AddProviderModal, type SavedProviderPayload } from "./components/add-provider";
+import { AddProviderModal } from "./components/add-provider";
 import { NewProjectModal, type CreatedProjectPayload } from "./components/project-create";
 import {
   PUBLIC_BRAND_TITLE,
@@ -67,6 +67,7 @@ import {
 import { buildSubagentInspectorTree, countWorkingSubagents } from "./components/subagentTreeAdapter";
 import { mapThreadRunStateToSideChatStatus, type SideChatItem } from "./components/orchestrator-page/SideChatsStrip";
 import { ProvidersPacing } from "./ProvidersPacingPanel";
+import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
 import { changePacing } from "./providersPacing";
 import {
   countActiveHooks, getBrowserStorage, loadGuideDismissed, loadMinimizedMap, loadMode, loadOnboardingState,
@@ -267,10 +268,6 @@ export function App(
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [addProviderOpen, setAddProviderOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
-  const [createdProjects, setCreatedProjects] = useState<CreatedProjectPayload[]>([]);
-  const [projectNotice, setProjectNotice] = useState<string | null>(null);
-  const [savedProviders, setSavedProviders] = useState<SavedProviderPayload[]>([]);
-  const [savedProviderNotice, setSavedProviderNotice] = useState<string | null>(null);
   const [threadFilter, setThreadFilter] = useState<ThreadFilter>("all");
   const [threadSearch, setThreadSearch] = useState("");
   const [delegateDrafts, setDelegateDrafts] = useState<Record<string, { text: string; revision: number }>>({});
@@ -374,27 +371,14 @@ export function App(
   }, [addProviderOpen, newProjectOpen]);
   useCommandPaletteShortcut(toggleCommandPalette);
 
-  const handleCreateProject = useCallback((project: CreatedProjectPayload) => {
-    setCreatedProjects((prev) => [project, ...prev]);
-    setProjectNotice(
-      `Created project "${project.name}" (${formatPriorityLabel(project.priority, mode)} · Orchestrator: ${formatOrchestratorLabel(project.orchestrator)}).`,
-    );
-  }, [mode]);
-
-  const handleSaveProvider = useCallback((payload: SavedProviderPayload) => {
-    setSavedProviders((prev) => [
-      ...prev.filter((p) => p.providerId !== payload.providerId),
-      payload,
-    ]);
-    const authSummary = payload.apiKeyEnvRef
-      ? `env ${payload.apiKeyEnvRef}`
-      : payload.hasMaskedApiKey
-        ? "masked key"
-        : "no key";
-    setSavedProviderNotice(
-      `Saved provider "${payload.name}" (${payload.category}, ${payload.maxConcurrentSlots} slot${payload.maxConcurrentSlots === 1 ? "" : "s"}, ${authSummary}).`,
-    );
-  }, []);
+  const describeCreatedProject = useCallback((project: CreatedProjectPayload) =>
+    `Created project "${project.name}" (${formatPriorityLabel(project.priority, mode)} · Orchestrator: ${formatOrchestratorLabel(project.orchestrator)}).`,
+  [mode]);
+  // Saves go to fw-daemon (/v1/projects, /v1/providers/custom) and are rehydrated from it, so they survive a restart.
+  const {
+    createdProjects, projectNotice, setProjectNotice, savedProviders, savedProviderNotice, setSavedProviderNotice,
+    rehydrate: rehydrateSavedLists, createProject: handleCreateProject, saveProvider: handleSaveProvider,
+  } = usePersistedDaemonLists(describeCreatedProject);
 
   const handleToggleMinimize = useCallback((id: string) => {
     setMinimized((prev) => {
@@ -517,6 +501,7 @@ export function App(
   }, []);
 
   const live = prompterLive(source, connStatus);
+  useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
   const defaultProvider = providers?.data?.providers[0]?.meter_source || DEFAULT_THREAD_PROVIDER;
   const defaultModel = DEFAULT_THREAD_MODEL;
 
