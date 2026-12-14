@@ -147,6 +147,17 @@ mod tests {
             ",
         )
         .expect("seed legacy db");
+        let expected_scores: Vec<(i64, f64)> = {
+            let mut stmt = conn
+                .prepare("SELECT rowid, -rank FROM chunks_fts WHERE chunks_fts MATCH 'prewake' ORDER BY rank")
+                .expect("prepare unweighted baseline");
+            stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))
+                .expect("query unweighted baseline")
+                .map(|r| r.expect("baseline row"))
+                .collect()
+        };
+        assert_eq!(expected_scores.len(), 2);
+        assert_eq!(expected_scores[0].0, 2);
         drop(conn);
 
         let hits = NativeSqliteRagProber
@@ -155,7 +166,21 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, "docs/z_double.md");
         assert_eq!(hits[1].path, "docs/a_single.md");
-        assert!(hits[0].score > hits[1].score);
+        let score0 = hits[0].score.expect("first hit score");
+        let score1 = hits[1].score.expect("second hit score");
+        assert!(score0 > score1);
+        assert!(
+            (score0 - expected_scores[0].1).abs() < 1e-3,
+            "expected unweighted score {}, got {}",
+            expected_scores[0].1,
+            score0
+        );
+        assert!(
+            (score1 - expected_scores[1].1).abs() < 1e-3,
+            "expected unweighted score {}, got {}",
+            expected_scores[1].1,
+            score1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
