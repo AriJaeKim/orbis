@@ -8,9 +8,8 @@
 //! - Worktrees may only be created, inspected via [`WorktreeService`], or removed as direct
 //!   children of a validated, canonicalized, non-redirected `worktree_root` directory that is
 //!   never a forbidden system directory or overlapping the source repository.
-//! - Teardown strictly uses `git worktree remove` after verifying direct-child containment,
-//!   symlink/reparse absence, and linked-worktree membership. It never runs arbitrary
-//!   recursive directory deletion and never invokes `git worktree` pruning.
+//! - Manual and automatic teardown quarantine linked worktrees after verifying
+//!   containment and registration. Only the selected Git admin entry is retired.
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod cleanup;
 mod diff;
 mod git;
 mod lifecycle;
@@ -54,11 +54,11 @@ const MAX_STAT_BYTES: usize = 64 * 1024;
 // Unstaged edits can leave HEAD and index untouched. Bound their visibility delay.
 const DIFF_CACHE_TTL: Duration = Duration::from_secs(5);
 const DIFF_CACHE_MAX_ENTRIES: usize = 16;
-const MAX_LIST_BYTES: usize = 256 * 1024;
+const MAX_LIST_BYTES: usize = 4096 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 /// Byte cap on single-path `git rev-parse` output (toplevel, git dirs).
 const MAX_REV_PARSE_PATH_BYTES: usize = 4096;
-/// Byte cap on stdout of mutating commands (`worktree add`, `reset`, `worktree remove`).
+/// Byte cap on stdout of mutating commands (`worktree add`, `reset`).
 const MAX_COMMAND_STDOUT_BYTES: usize = 16 * 1024;
 /// Byte cap on ignored-file inventory before a non-force removal fails closed.
 const MAX_IGNORED_INVENTORY_BYTES: usize = 256 * 1024;
@@ -197,6 +197,9 @@ pub struct WorktreeConfig {
     pub git_timeout: Option<Duration>,
     /// Enable review receipts for allowlisted repositories.
     pub reviews_enabled: bool,
+    pub auto_prune: Option<bool>,
+    pub min_idle_secs: Option<u64>,
+    pub prune_interval_secs: Option<u64>,
 }
 
 impl WorktreeConfig {
@@ -272,6 +275,18 @@ impl WorktreeConfig {
             allowed_repos,
             default_diff_max_bytes,
             git_timeout: positive(CONFIG_GIT_TIMEOUT_MS)?.map(Duration::from_millis),
+            auto_prune: section
+                .get("auto_prune")
+                .map(|v| {
+                    v.as_bool().ok_or_else(|| {
+                        WorktreeError::InvalidInput("auto_prune must be boolean".into())
+                    })
+                })
+                .transpose()?,
+            min_idle_secs: positive("min_idle_secs")?
+                .map(cleanup::valid_idle)
+                .transpose()?,
+            prune_interval_secs: positive("prune_interval_secs")?,
             reviews_enabled: section["reviews_enabled"] == Value::Bool(true),
         })
     }

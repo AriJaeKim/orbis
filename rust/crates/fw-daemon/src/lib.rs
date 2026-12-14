@@ -134,5 +134,9 @@ pub mod windows_spawn;
 mod worker;
 pub mod workspace_lease;
 pub mod workspace_routes;
+#[cfg(unix)]
+mod unix_dir;
+#[cfg(windows)]
+mod volume;
 pub mod worktrees;
 pub use api::{Conditional, live_status, live_status_conditional};
