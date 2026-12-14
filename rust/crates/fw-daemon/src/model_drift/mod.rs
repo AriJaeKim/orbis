@@ -26,6 +26,8 @@ pub mod telemetry;
 #[cfg(test)]
 mod tests_engine;
 #[cfg(test)]
+mod tests_hardening;
+#[cfg(test)]
 mod tests_http;
 #[cfg(test)]
 mod tests_routing;

@@ -13,8 +13,8 @@ use super::{
     },
     config::{DriftConfig, DriftConfigPatch},
     routing::{Candidate, LiveSnapshot, RankedCandidate, rank_eligible_candidates},
-    state::{LoadState, LoadTracker, Transition},
-    telemetry::{Assessment, DriftReason, ModelTelemetry, TurnOutcome},
+    state::{LoadState, LoadTracker},
+    telemetry::{Assessment, DriftReason, ModelTelemetry, TurnOutcome, valid_timestamp_ms},
 };
 use crate::{
     provider_eval::{validate_model_id, validate_provider_id},
@@ -25,15 +25,21 @@ use crate::{
 use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 #[path = "store_canary.rs"]
 mod canary_exec;
+#[path = "store_file.rs"]
+mod file_model;
+#[path = "store_lock.rs"]
+mod lock_guard;
 use canary_exec::plan_canary;
+pub use file_model::{
+    DriftFile, MAX_CANARY_BUDGETS, MAX_HISTORY_EVENTS, MAX_TRACKED_MODELS, budget_key,
+};
 
 /// File name of the persisted drift state inside `<state_dir>`.
 pub const MODEL_DRIFT_FILE_NAME: &str = "model_drift_state.json";
@@ -41,10 +47,6 @@ pub const MODEL_DRIFT_FILE_NAME: &str = "model_drift_state.json";
 pub const MODEL_DRIFT_SCHEMA_VERSION: u8 = 1;
 /// Upper bound on the persisted file (1 MiB).
 pub const MAX_DRIFT_FILE_BYTES: usize = 1024 * 1024;
-/// Tracked `(provider, model, task_kind)` keys; the least recently seen is evicted.
-pub const MAX_TRACKED_MODELS: usize = 256;
-/// Bounded state-transition history ring.
-pub const MAX_HISTORY_EVENTS: usize = 128;
 /// Task kind used when none (or an unusable one) is supplied.
 pub const DEFAULT_TASK_KIND: &str = "general";
 /// Longest accepted task kind identifier.
@@ -95,80 +97,24 @@ impl ModelEntry {
         }
     }
 
-    /// Live view used by advisory routing.
+    /// Live view used by advisory routing. `last_attempt_ms` is the shared
+    /// `(provider, model)` canary clock.
     #[must_use]
-    pub fn live_snapshot(&self, cfg: &DriftConfig, now_ms: i64) -> LiveSnapshot {
-        let since = self
-            .canary
-            .last_attempt_ms
-            .map_or(self.tracker.since_ms, |last| {
-                last.max(self.tracker.since_ms)
-            });
+    pub fn live_snapshot(
+        &self,
+        cfg: &DriftConfig,
+        last_attempt_ms: Option<i64>,
+        now_ms: i64,
+    ) -> LiveSnapshot {
+        let since = last_attempt_ms.map_or(self.tracker.since_ms, |last| {
+            last.max(self.tracker.since_ms)
+        });
         LiveSnapshot {
             state: self.tracker.state,
             health: self.health,
             canary_failed: self.canary_failed,
             recovery_probe_eligible: self.tracker.state.is_unhealthy()
                 && now_ms.saturating_sub(since) >= effective_cooldown_ms(cfg),
-        }
-    }
-}
-
-/// Whole persisted document.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DriftFile {
-    pub schema_version: u8,
-    pub updated_at_ms: i64,
-    pub config: DriftConfig,
-    pub canary_tokens_spent_total: u64,
-    pub models: BTreeMap<String, ModelEntry>,
-    pub history: Vec<HistoryEvent>,
-}
-
-impl DriftFile {
-    fn validate(&self) -> Result<(), DriftError> {
-        self.config.validate()?;
-        if self.models.len() > MAX_TRACKED_MODELS || self.history.len() > MAX_HISTORY_EVENTS {
-            return Err(DriftError::StoreUnavailable);
-        }
-        for (key, e) in &self.models {
-            if *key != model_key(&e.provider, &e.model, &e.task_kind) {
-                return Err(DriftError::StoreUnavailable);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn push_history(
-        &mut self,
-        at_ms: i64,
-        key: &str,
-        t: Transition,
-        cause: TransitionCause,
-    ) {
-        self.history.push(HistoryEvent {
-            at_ms,
-            key: key.to_owned(),
-            from: t.from,
-            to: t.to,
-            cause,
-        });
-        let overflow = self.history.len().saturating_sub(MAX_HISTORY_EVENTS);
-        self.history.drain(..overflow);
-    }
-
-    pub(crate) fn make_room(&mut self, key: &str) {
-        while !self.models.contains_key(key) && self.models.len() >= MAX_TRACKED_MODELS {
-            let Some(oldest) = self
-                .models
-                .iter()
-                .min_by_key(|(_, e)| e.last_seen_ms)
-                .map(|(k, _)| k.clone())
-            else {
-                return;
-            };
-            self.models.remove(&oldest);
         }
     }
 }
@@ -192,6 +138,15 @@ pub struct OutcomeReport {
     pub health: Option<f64>,
     pub reasons: Vec<DriftReason>,
     pub canary: CanaryReport,
+}
+
+/// Reject a caller clock outside the persistable range before it is stored.
+fn require_timestamp(now_ms: i64) -> Result<(), DriftError> {
+    if valid_timestamp_ms(now_ms) {
+        Ok(())
+    } else {
+        Err(DriftError::InvalidInput("invalid_timestamp"))
+    }
 }
 
 /// `provider::model::task_kind`.
@@ -265,10 +220,6 @@ impl ModelDriftStore {
         &self.state_dir
     }
 
-    fn guard(&self) -> MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn load_unlocked(&self) -> Result<DriftFile, DriftError> {
         verify_dir_no_reparse(&self.state_dir).map_err(|_| DriftError::StoreUnavailable)?;
         let path = self.path();
@@ -302,14 +253,14 @@ impl ModelDriftStore {
         let _ = regular_exists_no_follow(&path).map_err(|_| DriftError::StoreUnavailable)?;
         let bytes = serde_json::to_vec(file).map_err(|_| DriftError::StoreUnavailable)?;
         if bytes.len() > MAX_DRIFT_FILE_BYTES {
-            return Err(DriftError::InvalidInput("store_capacity_exceeded"));
+            return Err(DriftError::StoreUnavailable);
         }
         atomic(&path, &bytes, None).map_err(|_| DriftError::StoreUnavailable)
     }
 
     /// Load the whole persisted state (defaults when absent).
     pub fn load(&self) -> Result<DriftFile, DriftError> {
-        let _g = self.guard();
+        let _g = self.read_guard();
         self.load_unlocked()
     }
 
@@ -319,7 +270,8 @@ impl ModelDriftStore {
         patch: &DriftConfigPatch,
         now_ms: i64,
     ) -> Result<DriftConfig, DriftError> {
-        let _g = self.guard();
+        require_timestamp(now_ms)?;
+        let _g = self.guard()?;
         let mut file = self.load_unlocked()?;
         file.config = file.config.patched(patch)?;
         self.save_unlocked(&mut file, now_ms)?;
@@ -342,10 +294,11 @@ impl ModelDriftStore {
             .unwrap_or_else(|| DEFAULT_TASK_KIND.to_owned());
         validate_task_kind(&task_kind)?;
         o.validate_signals()?;
+        require_timestamp(now_ms)?;
         let key = model_key(&o.provider, &o.model, &task_kind);
 
         let (mut report, probe) = {
-            let _g = self.guard();
+            let _g = self.guard()?;
             let mut file = self.load_unlocked()?;
             if !file.config.enabled {
                 return Ok(OutcomeReport {
@@ -361,6 +314,7 @@ impl ModelDriftStore {
                 });
             }
             file.make_room(&key);
+            file.prune_stale_budgets(now_ms);
             let cfg = file.config.clone();
             let entry = file
                 .models
@@ -391,7 +345,7 @@ impl ModelDriftStore {
                 entry.canary_failed = false;
             }
             entry.refresh(&assessment);
-            let plan = plan_canary(entry, &cfg, &key, now_ms);
+            let plan = plan_canary(entry, &mut file.canary_budgets, &cfg, &key, now_ms);
             let report = OutcomeReport {
                 recorded: true,
                 key: key.clone(),
@@ -430,7 +384,7 @@ impl ModelDriftStore {
             .then(|| {
                 file.models
                     .get(&model_key(provider, model, task_kind))
-                    .map(|e| e.live_snapshot(&file.config, now_ms))
+                    .map(|e| file.snapshot(e, now_ms))
             })
             .flatten())
     }
@@ -449,7 +403,7 @@ impl ModelDriftStore {
             file.config.enabled.then(|| {
                 file.models
                     .get(&model_key(&c.provider, &c.model, task_kind))
-                    .map(|e| e.live_snapshot(&file.config, now_ms))
+                    .map(|e| file.snapshot(e, now_ms))
             })?
         };
         Ok(rank_eligible_candidates(

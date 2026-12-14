@@ -23,6 +23,15 @@ const HTTP_SERVER_ERROR_MIN: u16 = 500;
 const HTTP_STATUS_MIN: u16 = 100;
 const HTTP_STATUS_MAX: u16 = 599;
 
+/// Largest timestamp accepted from persisted state or a caller (year 9999).
+pub const MAX_TIMESTAMP_MS: i64 = 253_402_300_799_999;
+
+/// Whether `ms` is a usable UNIX millisecond timestamp (never negative).
+#[must_use]
+pub fn valid_timestamp_ms(ms: i64) -> bool {
+    (0..=MAX_TIMESTAMP_MS).contains(&ms)
+}
+
 /// One exponentially weighted moving average with idle decay.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,14 +45,23 @@ impl Ewma {
     /// Fold `x` in. A long idle gap raises the effective alpha toward 1 so a
     /// stale average cannot hide a present-day change.
     pub fn update(&mut self, x: f64, alpha: f64, now_ms: i64) {
-        let gap_secs = self
-            .last_ms
-            .map_or(0.0, |last| ((now_ms - last).max(0) as f64) / MS_PER_SEC);
+        let gap_secs = self.last_ms.map_or(0.0, |last| {
+            (now_ms.saturating_sub(last).max(0) as f64) / MS_PER_SEC
+        });
         let decay_alpha = 1.0 - 0.5_f64.powf(gap_secs / EWMA_DECAY_HALF_LIFE_SECS);
         let a = alpha.max(decay_alpha).clamp(0.0, 1.0);
         self.value = Some(self.value.map_or(x, |v| v + a * (x - v)));
         self.samples = self.samples.saturating_add(1);
         self.last_ms = Some(now_ms);
+    }
+
+    /// Reject a corrupt persisted average: non-finite value or an unusable timestamp.
+    pub fn validate(&self) -> Result<(), DriftError> {
+        let ts_ok = self.last_ms.is_none_or(valid_timestamp_ms);
+        if self.value.is_some_and(|v| !v.is_finite()) || !ts_ok {
+            return Err(DriftError::StoreUnavailable);
+        }
+        Ok(())
     }
 
     /// The value once it has enough samples to be trusted for drift.
@@ -65,15 +83,23 @@ pub struct Tracked {
 impl Tracked {
     /// Update the live value; the baseline is frozen while the model is
     /// already known to be unhealthy, so it never learns a degraded normal.
+    /// An unseen baseline stays `None` until a healthy observation arrives.
     pub fn update(&mut self, x: f64, now_ms: i64, freeze_baseline: bool) {
         self.live.update(x, EWMA_FAST_ALPHA, now_ms);
-        if !freeze_baseline || self.baseline.value.is_none() {
+        if !freeze_baseline {
             self.baseline.update(x, EWMA_BASELINE_ALPHA, now_ms);
         }
     }
 
     fn pair(&self) -> Option<(f64, f64)> {
         Some((self.live.mature()?, self.baseline.mature()?))
+    }
+}
+
+impl Tracked {
+    fn validate(&self) -> Result<(), DriftError> {
+        self.live.validate()?;
+        self.baseline.validate()
     }
 }
 
@@ -163,6 +189,29 @@ pub struct ModelTelemetry {
     pub first_try_verify_pass_rate: Tracked,
     pub blind_review_accept_rate: Tracked,
     pub user_retry_rate: Tracked,
+}
+
+impl ModelTelemetry {
+    /// Validate every persisted EWMA; corrupt state is `StoreUnavailable`.
+    pub fn validate(&self) -> Result<(), DriftError> {
+        for t in [
+            &self.ttft_ms,
+            &self.tokens_per_sec,
+            &self.first_try_verify_pass_rate,
+            &self.blind_review_accept_rate,
+            &self.user_retry_rate,
+        ] {
+            t.validate()?;
+        }
+        for e in [
+            &self.tool_parse_error_rate,
+            &self.truncation_or_empty_rate,
+            &self.http_429_5xx_rate,
+        ] {
+            e.validate()?;
+        }
+        Ok(())
+    }
 }
 
 /// Result of scoring the passive telemetry.

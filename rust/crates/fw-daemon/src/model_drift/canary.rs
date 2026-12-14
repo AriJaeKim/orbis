@@ -22,6 +22,7 @@ pub const CANARY_TOOL_NAME: &str = "fw_canary";
 pub const MAX_CANARY_RESPONSE_BYTES: usize = 1024;
 const NONCE_HEX_LEN: usize = 12;
 const OPERAND_MODULUS: u32 = 1000;
+const BYTES_PER_TOKEN_BOUND: usize = 3;
 
 /// One micro-canary request handed to a [`CanaryRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,15 +32,33 @@ pub struct CanaryProbe {
     pub nonce: String,
     pub a: u32,
     pub b: u32,
-    /// Hard output ceiling; the runner must pass it to the provider.
-    pub max_tokens: u32,
+    /// Conservative upper bound on the prompt's token count.
+    pub prompt_tokens: u32,
+    /// Hard output ceiling (`MAX_CANARY_TOKENS - prompt_tokens`); the runner
+    /// must pass it to the provider as its `max_output_tokens`.
+    pub max_output_tokens: u32,
     pub prompt: String,
 }
 
+/// Conservative prompt token bound: one token per three bytes, rounded up.
+#[must_use]
+pub fn estimate_prompt_tokens(prompt: &str) -> u32 {
+    u32::try_from(prompt.len().div_ceil(BYTES_PER_TOKEN_BOUND)).unwrap_or(u32::MAX)
+}
+
+/// Output budget left once the prompt is paid for, so prompt + output never
+/// exceeds [`MAX_CANARY_TOKENS`]. `None` (fail closed) when no output fits.
+#[must_use]
+pub fn output_budget(prompt_tokens: u32) -> Option<u32> {
+    let left = MAX_CANARY_TOKENS.saturating_sub(prompt_tokens);
+    (left > 0).then_some(left)
+}
+
 impl CanaryProbe {
-    /// Build a deterministic probe for `key` and its `attempt` number.
+    /// Build a deterministic probe for `key` and its `attempt` number. Fails
+    /// closed (`None`) when the bounded prompt leaves no output budget.
     #[must_use]
-    pub fn new(provider: &str, model: &str, key: &str, attempt: u64) -> Self {
+    pub fn new(provider: &str, model: &str, key: &str, attempt: u64) -> Option<Self> {
         let digest = blake3::hash(format!("{key}#{attempt}").as_bytes());
         let bytes = digest.as_bytes();
         let nonce: String = hex::encode(bytes).chars().take(NONCE_HEX_LEN).collect();
@@ -50,15 +69,18 @@ impl CanaryProbe {
              {{\"tool\":\"{CANARY_TOOL_NAME}\",\"args\":{{\"nonce\":\"{nonce}\",\"sum\":<{a}+{b}>}}}} \
              where <{a}+{b}> is the integer result."
         );
-        Self {
+        let prompt_tokens = estimate_prompt_tokens(&prompt);
+        let max_output_tokens = output_budget(prompt_tokens)?;
+        Some(Self {
             provider: provider.to_owned(),
             model: model.to_owned(),
             nonce,
             a,
             b,
-            max_tokens: MAX_CANARY_TOKENS,
+            prompt_tokens,
+            max_output_tokens,
             prompt,
-        }
+        })
     }
 }
 
@@ -79,8 +101,8 @@ pub enum CanaryError {
     Unavailable,
 }
 
-/// Executes one micro-canary against a provider. Implementations must honor
-/// `probe.max_tokens` and must never fabricate a response.
+/// Executes one micro-canary against a provider. Implementations must pass
+/// `probe.max_output_tokens` to the provider and must never fabricate a response.
 pub trait CanaryRunner: Send + Sync {
     fn run(&self, probe: &CanaryProbe) -> Result<CanaryResponse, CanaryError>;
 }
@@ -107,7 +129,8 @@ pub enum CanaryResult {
 
 /// Exact-grade a canary reply. Returns `Err(code)` on any mismatch.
 pub fn grade(probe: &CanaryProbe, resp: &CanaryResponse) -> Result<(), &'static str> {
-    if resp.tokens_used > probe.max_tokens.min(MAX_CANARY_TOKENS) {
+    // `tokens_used` is prompt + output; the ceiling is a total budget.
+    if resp.tokens_used > MAX_CANARY_TOKENS {
         return Err("token_cap_exceeded");
     }
     let text = resp.text.trim();
@@ -137,19 +160,27 @@ pub fn grade(probe: &CanaryProbe, resp: &CanaryResponse) -> Result<(), &'static 
     Ok(())
 }
 
-/// Per-model canary budget and audit trail.
+/// Audit trail of one `(provider, model, task_kind)`'s canaries. Budget and
+/// cooldown live in [`CanaryBudget`], keyed per `(provider, model)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanaryLedger {
-    pub day_bucket: i64,
-    pub count_today: u32,
-    pub attempts_total: u64,
-    pub last_attempt_ms: Option<i64>,
     pub tokens_spent: u64,
     pub passes: u32,
     pub failures: u32,
     pub last_result: Option<CanaryResult>,
     pub last_fail_code: Option<String>,
+}
+
+/// Cooldown and daily allowance of one `(provider, model)`, shared by every
+/// task kind and never dropped when a task-kind telemetry bucket is evicted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanaryBudget {
+    pub day_bucket: i64,
+    pub count_today: u32,
+    pub attempts_total: u64,
+    pub last_attempt_ms: Option<i64>,
 }
 
 /// Why a canary was not run.
@@ -160,6 +191,8 @@ pub enum CanarySkip {
     Healthy,
     Cooldown,
     DailyCap,
+    /// The bounded prompt leaves no output tokens within the total budget.
+    TokenBudget,
 }
 
 /// Cooldown actually enforced: the configured value, never below the floor.
@@ -171,7 +204,7 @@ pub fn effective_cooldown_ms(cfg: &DriftConfig) -> i64 {
         .saturating_mul(MS_PER_SEC)
 }
 
-impl CanaryLedger {
+impl CanaryBudget {
     fn roll_day(&mut self, now_ms: i64) {
         let bucket = now_ms.div_euclid(MS_PER_DAY);
         if bucket != self.day_bucket {
@@ -205,8 +238,15 @@ impl CanaryLedger {
         self.attempts_total
     }
 
-    /// Record the result. An unconfigured runner spent nothing, so its slot
-    /// is returned to the daily budget (the cooldown still applies).
+    /// Return a slot that spent nothing (unconfigured runner); the cooldown
+    /// still applies.
+    pub fn release(&mut self) {
+        self.count_today = self.count_today.saturating_sub(1);
+    }
+}
+
+impl CanaryLedger {
+    /// Record the result of one canary.
     pub fn settle(&mut self, result: CanaryResult, tokens: u32, fail_code: Option<&str>) {
         self.tokens_spent = self.tokens_spent.saturating_add(u64::from(tokens));
         self.last_result = Some(result);
@@ -214,8 +254,7 @@ impl CanaryLedger {
         match result {
             CanaryResult::Pass => self.passes = self.passes.saturating_add(1),
             CanaryResult::Fail => self.failures = self.failures.saturating_add(1),
-            CanaryResult::Unconfigured => self.count_today = self.count_today.saturating_sub(1),
-            CanaryResult::Unavailable => {}
+            CanaryResult::Unconfigured | CanaryResult::Unavailable => {}
         }
     }
 }

@@ -6,7 +6,11 @@ use super::{
     CanaryReport, DriftConfig, DriftError, ModelDriftStore, ModelEntry, OutcomeReport,
     TransitionCause,
 };
-use crate::model_drift::canary::{CanaryError, CanaryProbe, CanaryResult, CanarySkip, grade};
+use super::{MAX_CANARY_BUDGETS, budget_key};
+use crate::model_drift::canary::{
+    CanaryBudget, CanaryError, CanaryProbe, CanaryResult, CanarySkip, grade,
+};
+use std::collections::BTreeMap;
 
 impl ModelDriftStore {
     pub(super) fn run_canary(
@@ -28,13 +32,20 @@ impl ModelDriftStore {
                 (CanaryResult::Unavailable, 0, Some("provider_unavailable"))
             }
         };
-        let _g = self.guard();
+        let _g = self.guard()?;
         let mut file = self.load_unlocked()?;
         file.canary_tokens_spent_total = file
             .canary_tokens_spent_total
             .saturating_add(u64::from(tokens));
         let cfg = file.config.clone();
         let mut transition = None;
+        if result == CanaryResult::Unconfigured
+            && let Some(b) = file
+                .canary_budgets
+                .get_mut(&budget_key(&probe.provider, &probe.model))
+        {
+            b.release();
+        }
         if let Some(entry) = file.models.get_mut(key) {
             entry.canary.settle(result, tokens, fail_code);
             let assessment = entry.telemetry.assess();
@@ -74,9 +85,12 @@ impl ModelDriftStore {
     }
 }
 
-/// Reserve a canary slot for an unhealthy model, or say why none runs.
+/// Reserve a canary slot on the shared `(provider, model)` budget for an
+/// unhealthy model, or say why none runs. Fails closed when the budget map is
+/// full of live entries or the bounded prompt leaves no output tokens.
 pub(super) fn plan_canary(
-    entry: &mut ModelEntry,
+    entry: &ModelEntry,
+    budgets: &mut BTreeMap<String, CanaryBudget>,
     cfg: &DriftConfig,
     key: &str,
     now_ms: i64,
@@ -87,12 +101,15 @@ pub(super) fn plan_canary(
     if !entry.tracker.state.is_unhealthy() {
         return Err(CanarySkip::Healthy);
     }
-    entry.canary.gate(cfg, now_ms)?;
-    let attempt = entry.canary.reserve(now_ms);
-    Ok(CanaryProbe::new(
-        &entry.provider,
-        &entry.model,
-        key,
-        attempt,
-    ))
+    let bkey = budget_key(&entry.provider, &entry.model);
+    if !budgets.contains_key(&bkey) && budgets.len() >= MAX_CANARY_BUDGETS {
+        return Err(CanarySkip::DailyCap);
+    }
+    let budget = budgets.entry(bkey).or_default();
+    budget.gate(cfg, now_ms)?;
+    let attempt = budget.attempts_total.saturating_add(1);
+    let probe = CanaryProbe::new(&entry.provider, &entry.model, key, attempt)
+        .ok_or(CanarySkip::TokenBudget)?;
+    budget.reserve(now_ms);
+    Ok(probe)
 }

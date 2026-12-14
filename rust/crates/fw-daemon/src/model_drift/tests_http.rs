@@ -241,3 +241,26 @@ fn provider_outcome_path_feeds_drift_passively() {
     assert!(m["telemetry"]["ttft_ms"]["live"].is_null());
     assert_eq!(view["canary_tokens_spent_total"], 0);
 }
+
+#[test]
+fn invalid_persisted_config_is_503_but_invalid_payload_stays_400() {
+    let h = Harness::new("persisted_config");
+    let path = "/v1/models/drift/config";
+    h.enable();
+    // An invalid incoming payload is the caller's fault: 400.
+    h.err("PATCH", path, Some(r#"{"max_canaries_per_day":0}"#), 400);
+    // The same invalid value already on disk is a store fault: 503, never 400.
+    let file = h.store.drift().path();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let corrupt = text.replace("\"max_canaries_per_day\":12", "\"max_canaries_per_day\":0");
+    assert_ne!(text, corrupt);
+    std::fs::write(&file, corrupt).unwrap();
+    assert_eq!(
+        h.err("GET", "/v1/models/drift", None, 503),
+        "store_unavailable"
+    );
+    assert_eq!(
+        h.err("PATCH", path, Some(r#"{"enabled":false}"#), 503),
+        "store_unavailable"
+    );
+}

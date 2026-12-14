@@ -8,7 +8,7 @@
 use super::{
     DriftError,
     config::{DriftConfigPatch, MAX_CANARY_TOKENS, MAX_CONFIG_BODY_BYTES, MAX_OUTCOME_BODY_BYTES},
-    store::{DriftFile, ModelDriftStore, ModelEntry},
+    store::{DriftFile, ModelDriftStore, ModelEntry, budget_key},
     telemetry::{Ewma, ModelTelemetry, Tracked, TurnOutcome},
 };
 use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
@@ -110,7 +110,7 @@ fn telemetry_view(t: &ModelTelemetry) -> Value {
 }
 
 fn entry_view(e: &ModelEntry, file: &DriftFile, now_ms: i64) -> Value {
-    let live = e.live_snapshot(&file.config, now_ms);
+    let live = file.snapshot(e, now_ms);
     json!({
         "provider": e.provider,
         "model": e.model,
@@ -124,6 +124,7 @@ fn entry_view(e: &ModelEntry, file: &DriftFile, now_ms: i64) -> Value {
         "last_seen_ms": e.last_seen_ms,
         "telemetry": telemetry_view(&e.telemetry),
         "canary": e.canary,
+        "canary_budget": file.canary_budgets.get(&budget_key(&e.provider, &e.model)),
     })
 }
 

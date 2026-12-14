@@ -22,21 +22,21 @@ pub(super) const PROVIDER: &str = "anthropic";
 pub(super) const MODEL: &str = "claude-sonnet-4";
 
 /// Answers every probe correctly (or with `tokens` billed) and counts calls.
-struct ScriptedRunner {
+pub(super) struct ScriptedRunner {
     calls: AtomicU32,
     tokens: u32,
     correct: bool,
 }
 
 impl ScriptedRunner {
-    fn new(tokens: u32, correct: bool) -> Arc<Self> {
+    pub(super) fn new(tokens: u32, correct: bool) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicU32::new(0),
             tokens,
             correct,
         })
     }
-    fn calls(&self) -> u32 {
+    pub(super) fn calls(&self) -> u32 {
         self.calls.load(Ordering::SeqCst)
     }
 }
@@ -44,7 +44,12 @@ impl ScriptedRunner {
 impl CanaryRunner for ScriptedRunner {
     fn run(&self, probe: &CanaryProbe) -> Result<CanaryResponse, CanaryError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(probe.max_tokens, MAX_CANARY_TOKENS);
+        // The total (prompt + output) budget is fixed before the runner runs.
+        assert_eq!(
+            probe.prompt_tokens + probe.max_output_tokens,
+            MAX_CANARY_TOKENS
+        );
+        assert!(probe.prompt_tokens > 0 && probe.max_output_tokens > 0);
         let sum = u64::from(probe.a) + u64::from(probe.b) + u64::from(!self.correct);
         Ok(CanaryResponse {
             text: format!(
@@ -103,7 +108,7 @@ pub(super) fn feed(
 }
 
 /// Feed latency spikes until the first unhealthy report (the anomaly turn).
-fn spike_until_unhealthy(store: &ModelDriftStore, t: &mut i64) -> OutcomeReport {
+pub(super) fn spike_until_unhealthy(store: &ModelDriftStore, t: &mut i64) -> OutcomeReport {
     for _ in 0..6 {
         let r = feed(store, &turn(MODEL, 2000.0), 1, t);
         if r.load_state.is_unhealthy() {
@@ -335,17 +340,19 @@ fn unconfigured_runner_fails_closed_and_never_fakes_a_pass() {
     assert_eq!(r.load_state, LoadState::Degraded);
     let file = store.load().unwrap();
     let ledger = &file.models.values().next().unwrap().canary;
+    let budget = file.canary_budgets.values().next().unwrap();
     assert_eq!(
-        (ledger.passes, ledger.count_today, ledger.tokens_spent),
+        (ledger.passes, budget.count_today, ledger.tokens_spent),
         (0, 0, 0)
     );
+    assert_eq!(budget.attempts_total, 2);
     assert_eq!(file.canary_tokens_spent_total, 0);
 }
 
 #[test]
 fn grader_is_exact_and_deterministic() {
-    let p = CanaryProbe::new(PROVIDER, MODEL, "k", 1);
-    assert_eq!(p, CanaryProbe::new(PROVIDER, MODEL, "k", 1));
+    let p = CanaryProbe::new(PROVIDER, MODEL, "k", 1).unwrap();
+    assert_eq!(p, CanaryProbe::new(PROVIDER, MODEL, "k", 1).unwrap());
     let ok = format!(
         r#"{{"tool":"fw_canary","args":{{"nonce":"{}","sum":{}}}}}"#,
         p.nonce,
