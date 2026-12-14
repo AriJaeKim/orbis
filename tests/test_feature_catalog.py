@@ -1,4 +1,5 @@
 """Contract tests for the generated Orbis feature catalog."""
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -13,6 +14,11 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "docs/FEATURE_CATALOG.md"
+sys.path.insert(0, str(ROOT))
+try:
+    from tools import feature_reality as reality
+finally:
+    sys.path.pop(0)
 
 
 def generate(*args):
@@ -48,6 +54,7 @@ class FeatureCatalogTests(unittest.TestCase):
         doc = CATALOG.read_text(encoding="utf-8")
         for heading, examples in {
             "Executive Feature Summary": ("Workspace crates", "API route families"),
+            "Feature Reality Scorecard & Open Gaps": (*reality.STATUSES, "### Open gaps", "feature_reality_manifest.json"),
             "Core Platform & Control Plane": ("/v1/auth/login", "/v1/updater/restore", "/v1/events/stream"),
             "Multi-Agent Orchestration & Routing": ("/api/prompt/steer", "delegate_guards", "ClaudeCode"),
             "Token Economics, Meters & Pacing": ("Subscription Optimization", "/v1/colab/pacing", "catch_up"),
@@ -89,3 +96,322 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertCountEqual(panels, re.findall(r"`([A-Z]\w*Panel)`", desktop))
         self.assertEqual(int(counts["Desktop panels"]), len(panels))
         self.assertIn("(FEATURE_CATALOG.md)", atlas)
+
+    def test_scorecard_reconciles_each_entry(self):
+        doc = CATALOG.read_text(encoding="utf-8")
+        section = doc.split("## Feature Reality Scorecard & Open Gaps\n")[1].split("\n## ")[0]
+        summary = dict(re.findall(r"(?m)^\| ([^|]+) \| (\d+) \|$", doc))
+        expected = {}
+        total = [0] * 5
+        for row in section.split("<details>")[0].splitlines():
+            if not re.search(r"\| \d+ \|$", row):
+                continue
+            surface, *counts = row.strip("| ").split(" | ")
+            values = list(map(int, counts))
+            self.assertEqual(sum(values[:4]), values[4])
+            if surface == "**Total**":
+                self.assertEqual(total, values)
+                continue
+            if surface in summary:
+                self.assertEqual(values[4], int(summary[surface]), surface)
+            total = [x + y for x, y in zip(total, values)]
+            expected[surface] = dict(zip(reality.STATUSES, values))
+        self.assertIn("| **Total** |", section)
+        manifest = json.loads(reality.MANIFEST.read_text(encoding="utf-8"))
+        overridden = sum(len(gap["items"]) for gap in manifest["gaps"])
+        self.assertIn(f"Static checks determine **{total[4] - overridden}** entries.", section)
+        self.assertIn(f"Manifest overrides determine **{overridden}** entries.", section)
+        wired = next(line for line in section.splitlines() if line.startswith("| Settings groups | Live & Wired |"))
+        for label in ("App & Connection", "Diagnostics & Reset"):
+            self.assertIn(f"`{label}`", wired)
+            self.assertNotIn(label, manifest["bindings"])
+        entries = {key: set() for key in expected}
+        matrix = section.split("<details>")[1].split("</details>")[0]
+        for row in matrix.splitlines():
+            if not row.startswith("| ") or "`" not in row:
+                continue
+            surface, status, names = row.strip("| ").split(" | ")
+            for item in re.findall(r"`([^`]+)`", names):
+                self.assertNotIn(item, entries[surface])
+                entries[surface].add(item)
+                expected[surface][status] -= 1
+        self.assertTrue(all(n == 0 for counts in expected.values() for n in counts.values()))
+        families = reality.atlas.route_groups()
+        self.assertEqual(entries["API route families"], {name[1:] for name in families})
+        self.assertEqual(entries["Hook modes"], set(reality.hooks()))
+        self.assertEqual(entries["Curated loops"], set(reality.loops()))
+        self.assertEqual(entries["Mobile shells and screens"], set(reality.mobile()))
+
+    def test_reality_section_only_drift(self):
+        original = CATALOG.read_bytes()
+        modified = original.replace(b"Live & Wired", b"Stale wiring", 1)
+        self.assertNotEqual(original, modified)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / CATALOG.name
+            target.write_bytes(modified)
+            result = generate("--check", "--out", target)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("line ", result.stderr)
+            self.assertEqual(target.read_bytes(), modified)
+
+    def test_caller_must_match_registered_route(self):
+        paths = ["/v1/tasks", "/v1/tasks/"]
+        handlers = set(paths)
+        source = """
+            // fetch("/v1/tasks")
+            const example = "/v1/tasks";
+            fetch("/v1/tasks-old");
+            /* apiJson("/v1/tasks/") */
+        """
+        called = reality.requests(reality.code(source))
+        self.assertEqual(reality.family_status(paths, handlers, called), reality.BUILT)
+        called.update(reality.requests('fetch("/v1/tasks?compact=1")'))
+        self.assertEqual(reality.family_status(paths, handlers, called), reality.PARTIAL)
+        called.update(reality.requests('client.request("GET", format!("/v1/tasks/{id}"), None)'))
+        self.assertEqual(reality.family_status(paths, handlers, called), reality.LIVE)
+        self.assertEqual(reality.family_status(paths, set(), called), reality.DEAD)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "commands.rs"
+            source.write_text('fn main() {}\n#[cfg(test)]\nmod tests { fetch("/v1/tasks"); }')
+            self.assertFalse(reality.requests(reality.rust(source)))
+
+    def test_mount_requires_reachable_jsx(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry, app, panel = (root / name for name in ("main.tsx", "App.tsx", "ChartPanel.tsx"))
+            panel.write_text("export function ChartPanel() { return null; }")
+            entry.write_text('import { App } from "./App"; render(<App />);')
+            direct = 'import { ChartPanel as Chart } from "./ChartPanel";'
+            app.write_text(direct + "\n// <Chart />")
+            (root / "App.test.tsx").write_text(direct + " render(<Chart />);")
+            self.assertNotIn(panel.resolve(), reality.mounted(entry))
+            app.write_text(direct + " export const App = () => <Chart />;")
+            self.assertIn(panel.resolve(), reality.mounted(entry))
+            app.write_text('const { Panel: Chart } = lazyPanel(() => import("./ChartPanel"));\n'
+                           'export const App = () => <Chart />;')
+            self.assertIn(panel.resolve(), reality.mounted(entry))
+            entry.write_text('import { App } from "./App";')
+            self.assertNotIn(panel.resolve(), reality.mounted(entry))
+
+    def test_composed_web_request_needs_a_consumed_suffix(self):
+        client = '''async function request(method, suffix = "") {
+            return fetch("/v1/items" + suffix);
+        }
+        request("GET", id ? "/" + encodeURIComponent(id) : "");'''
+        self.assertEqual(reality.web_requests(client), {"/v1/items", "/v1/items/"})
+        self.assertEqual(reality.web_requests(client.replace(" + suffix", "")), {"/v1/items"})
+
+    def test_tool_descriptor_without_dispatch_is_unwired(self):
+        from unittest.mock import patch
+
+        sources = {
+            "protocol.rs": "list_tools_with_context(); call_tool_with_context();",
+            "mod.rs": "ops::descriptors(); ops::handle_call();",
+            "ops.rs": 'fn handle_call() { match name { "connected" => run(), _ => error() } }',
+        }
+        with patch.object(reality, "rust", side_effect=lambda path: sources[path.name]):
+            modules = {"ops.rs": ["connected", "unused"]}
+            self.assertEqual(reality.mcp(modules), {"connected": reality.LIVE, "unused": reality.BUILT})
+            sources["mod.rs"] = "ops::descriptors();"
+            self.assertEqual(set(reality.mcp(modules).values()), {reality.BUILT})
+
+    def test_settings_binding_requires_control_event_and_endpoint(self):
+        labels = {"Sync": 1, "Unrelated": 3}
+        binding = {"Sync": ["syncBtn", "sync.onclick", "/v1/sync"]}
+        for page, event, paths, status in (
+            ("Sync\nsyncBtn\nUnrelated", "sync.onclick", {"/v1/sync"}, reality.LIVE),
+            ("Sync\n\nUnrelated syncBtn", "sync.onclick", {"/v1/sync"}, reality.BUILT),
+            ("Sync\nsyncBtn\nUnrelated", "", {"/v1/sync"}, reality.BUILT),
+            ("Sync\nsyncBtn\nUnrelated", "sync.onclick", {"/v1/other"}, reality.BUILT),
+        ):
+            self.assertEqual(reality.settings_status(labels, page, event, paths, binding)["Sync"], status)
+
+    def test_settings_script_bindings_require_a_control_and_a_listener(self):
+        controls = ["fwCheckUpdatesBtn", "engineResetAppearanceBtn", "click", "change", "input", "save",
+                    "byId", "byNode", "unused", "readOnly", "otherScope", "example", "unbound"]
+        labels = {name: i for i, name in enumerate(controls, 1)}
+        page = "\n".join(f'<button id="{name}"></button>' for name in controls)
+        script = """
+            const checkUpdBtn = document.getElementById("fwCheckUpdatesBtn");
+            if (checkUpdBtn) checkUpdBtn.addEventListener("click", check);
+            $("engineResetAppearanceBtn").addEventListener("click", reset);
+            document.getElementById('click').onclick = run;
+            $('change').onchange = run;
+            document.querySelector('#input').oninput = run;
+            const btn = panel.querySelector("#save");
+            btn?.addEventListener('click', save);
+            function action(id, run) { $(id).onclick = run; }
+            action('byId', save);
+            function listen(node, run) { node.addEventListener("click", run); }
+            listen($("byNode"), save);
+            const unused = $('unused');
+            $('readOnly').value = "x";
+            { const btn = $('otherScope'); }
+            btn.onclick = save;
+            const example = "$('example').onclick = save";
+            // $("unbound").oninput = save;
+            document.getElementById('unbound').onclick === save;
+        """
+        result = reality.settings_status(labels, page, script, set(), {})
+        self.assertEqual({name for name, status in result.items() if status == reality.LIVE}, set(controls[:8]))
+        for name in controls[8:]:
+            self.assertEqual(result[name], reality.BUILT)
+
+    def test_settings_attribute_listeners(self):
+        page = """<input data-zoom>
+            <button data-go="back"></button>
+            <button data-save></button>
+            <input data-zoom-label>
+            <input data-display>
+            <button data-inert></button>
+            <div role="button" data-shortcut></div>"""
+        script = """
+            const slider = pane.querySelector("[data-zoom]");
+            slider.addEventListener("input", resize);
+            pane.querySelectorAll('[data-go]').forEach((btn) => {
+                btn.addEventListener("click", jump);
+            });
+            pane.querySelector("[data-save]").onclick = save;
+            pane.querySelector("[data-display]").value = "read only";
+            pane.querySelectorAll("[data-inert]").forEach(btn => {
+                other.addEventListener("click", jump);
+            });
+            btn.onclick = save;
+            pane.querySelectorAll("[data-shortcut]").forEach(node => node.addEventListener("click", go));
+        """
+        labels = {"Zoom": 1, "Go": 2, "Save": 3, "Similar": 4, "Display": 5, "Inert": 6, "Shortcut": 7}
+        statuses = reality.settings_status(labels, page, script, set(), {})
+        self.assertEqual({k for k, v in statuses.items() if v == reality.LIVE}, {"Zoom", "Go", "Save", "Shortcut"})
+
+    def test_settings_delegated_events(self):
+        page = """<button data-inspect="foo"></button>
+            <button id="refresh"></button>
+            <button data-other id="other"></button>"""
+        script = """
+            document.addEventListener("click", (ev) => {
+                const node = ev.target;
+                const t = node.closest("[data-inspect]");
+                if (t) { inspect(t); }
+                if (node.id === 'refresh') reload();
+            });
+            const other = node.closest('[data-other]');
+            if (other.id === 'other') log(other);
+        """
+        labels = {"Inspector": 1, "Refresh": 2, "Other": 3}
+        self.assertEqual(reality.settings_status(labels, page, script, set(), {}),
+                         {"Inspector": reality.LIVE, "Refresh": reality.LIVE, "Other": reality.BUILT})
+
+    def test_settings_composed_ids(self):
+        page = """<input id="opt-Mail">
+            <input id="not-opt-Mail">
+            <input id="read-Mail">
+            <div id="opt-Panel"></div>"""
+        script = """
+            const toggle = document.getElementById('opt-' + suffix);
+            toggle.addEventListener("change", setOption);
+            const display = document.getElementById("read-" + suffix);
+            display.value = "read only";
+        """
+        labels = {"Toggle": 1, "Substring": 2, "Display": 3, "Non-control": 4}
+        statuses = reality.settings_status(labels, page, script, set(), {})
+        self.assertEqual(statuses, dict.fromkeys(labels, reality.BUILT) | {"Toggle": reality.LIVE})
+
+    def test_settings_dynamic_container_requires_mounted_listener(self):
+        page = """<div id="options"></div>
+            <div id="unused"></div>
+            grp.id = "generated";
+            grp.appendChild(el("div", "setting-group-label", "Generated"));"""
+        script = """
+            function mount() {
+                const host = document.getElementById("options");
+                const btn = el("button", "choice", "Default");
+                host.appendChild(btn);
+                btn.addEventListener("click", choose);
+            }
+            function unused() {
+                const host = document.getElementById("unused");
+                const btn = el("button", "choice", "Default");
+                host.appendChild(btn);
+                const detached = document.createElement("button");
+                detached.addEventListener("click", choose);
+            }
+            function populate() {
+                const host = document.getElementById("generated");
+                const btn = document.createElement("button");
+                btn.addEventListener("click", choose);
+                host.append(btn);
+            }
+        """
+        labels = {"Options": 1, "Unused": 2, "Generated": 4}
+        for host in ('const host = document.getElementById("generated");',
+                     'const host = el("div", "setting-group"); host.id = "generated";'):
+            with self.subTest(host=host):
+                source = script.replace('const host = document.getElementById("generated");', host)
+                self.assertEqual(reality.settings_status(labels, page, source, set(), {}),
+                                 {"Options": reality.LIVE, "Unused": reality.BUILT, "Generated": reality.LIVE})
+
+    def test_live_settings_have_no_unwired_groups(self):
+        page = reality.atlas.read(ROOT / "web/index.html")
+        settings = reality.atlas.web_inventory()[1]
+        manifest = json.loads(reality.atlas.read(reality.MANIFEST))
+        scripts = reality.web_scripts(page)
+        routes = reality.handlers()
+        called = reality.web_calls(page, scripts)
+        statuses = reality.settings_status(settings, page, scripts, routes & called, manifest["bindings"])
+        for label in ("Reply defaults", "Quick Jump & Live Commands", "Interface Style", "Font Size",
+                      "Menu Size", "Live Subsystem JSON Inspector", "Model + Effort Routing",
+                      "Reset Layout (Per Page)", "Quick Connect"):
+            self.assertEqual(statuses[label], reality.LIVE, label)
+            self.assertNotIn(label, manifest["bindings"])
+        gaps = [gap for gap in manifest["gaps"] if gap["surface"] == "Settings groups"]
+        reality.apply_gaps({"Settings groups": statuses}, gaps, routes, manifest["bindings"])
+        self.assertEqual(statuses["Quick Connect"], reality.PARTIAL)
+        self.assertEqual([name for name, status in statuses.items() if status == reality.BUILT], [])
+
+    def test_settings_do_not_borrow_bindings_from_other_scripts_or_dialogs(self):
+        scripts = ["const btn = $('unused');", "btn.onclick = save; $('close').onclick = hide;"]
+        page = """<div class="setting-group"><input id='unused'></div>
+            <div class="sheet-backdrop"><button id="close"></button></div>"""
+        self.assertEqual(reality.settings_status({"Empty": 1}, page, scripts, set(), {}), {"Empty": reality.BUILT})
+        scripts[0] += "btn.onchange = save;"
+        self.assertEqual(reality.settings_status({"Empty": 1}, page, scripts, set(), {}), {"Empty": reality.LIVE})
+
+    def test_manifest_requires_current_evidence_and_effective_overrides(self):
+        matrix = {"Web tabs": {"chats": reality.LIVE}}
+        gap = dict(surface="Web tabs", items=["chats"], status=reality.DEAD,
+                   note="Check fallback.", source="web/index.html")
+        for update in ({}, {"source_token": " "}, {"source_token": "missing-control-12345"},
+                       {"route": "/v1/threads", "source_token": "stale-gap-token"},
+                       {"route": "/v1/threads", "source": "android/AndroidManifest.xml"}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                reality.apply_gaps(matrix, [dict(gap, **update)], {"/v1/threads"})
+        gap["source_token"] = 'id="fwCheckUpdatesBtn"'
+        reality.apply_gaps(matrix, [gap], set())
+        self.assertEqual(matrix["Web tabs"]["chats"], reality.DEAD)
+        for status in (reality.DEAD, reality.PARTIAL, reality.BUILT):
+            matrix["Web tabs"]["chats"] = status
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, "No-effect"):
+                reality.apply_gaps(matrix, [dict(gap, status=status)], set())
+
+    def test_manifest_rejects_unsafe_notes(self):
+        for char in "|\n\r[]<>`":
+            gap = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
+                       note="Check" + char + "fallback.", source="web/index.html", route="/v1/threads")
+            with self.subTest(char=char), self.assertRaises(ValueError):
+                reality.apply_gaps({"Web tabs": {"chats": reality.LIVE}}, [gap], {"/v1/threads"})
+
+    def test_manifest_rejects_stale_and_duplicate_evidence(self):
+        matrix = {"Web tabs": {"chats": reality.LIVE}}
+        gap = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
+                   note="Check fallback.", source="web/index.html", route="/v1/threads")
+        registered = reality.handlers()
+        for update in ({"items": ["gone"]}, {"route": "/v1/missing-handler"}, {"source": "gone.rs"},
+                       {"items": ["chats", "chats"]}, {"note": ""}, {"status": reality.LIVE}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                reality.apply_gaps(matrix, [dict(gap, **update)], registered)
+        matrix["Web tabs"]["chats"] = reality.LIVE
+        reality.apply_gaps(matrix, [gap], registered)
+        self.assertEqual(matrix["Web tabs"]["chats"], reality.PARTIAL)
+        matrix["Web tabs"]["chats"] = reality.BUILT
+        reality.apply_gaps(matrix, [gap], registered)
+        self.assertEqual(matrix["Web tabs"]["chats"], reality.BUILT)
