@@ -130,6 +130,8 @@ fn view(doc: &Document, persisted: bool) -> Value {
             (s, json!(r))
         })
         .collect();
+    // Resolution previews the saved policy. No run or receipt consumes it.
+    out["enforcement"] = json!("advisory_only");
     out["resolved"] = Value::Object(resolved);
     out["enabled_weights"] = doc
         .profiles
