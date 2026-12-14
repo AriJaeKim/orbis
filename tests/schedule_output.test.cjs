@@ -38,6 +38,53 @@ test("schedule detail renders complete replies and preserves collapse data and l
   await open("daily","");
   assert.equal(streamEl.children[0].dataset.rawMessage,"old");
 });
+test("drawer schedules load full artifacts without discarding previews or trusting file paths", async () => {
+  const streamEl = el("div"), requests = [];
+  const output = "inline preview";
+  const run = { output, summary:"short", truncated:true, artifact_ref:"never/fetch/this.full" };
+  const runs = [
+    {...run, run_number:1}, {...run, run_number:2}, {...run, run_number:3},
+    {...run, run_number:4, truncated:false}, {...run, run_number:5, artifact_ref:null},
+    {...run, run_number:null}, {...run, run_number:6}
+  ];
+  const full = "東京 <example>\n".repeat(9000) + "FINAL";
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const context = {
+    document, streamEl, window:{}, activeThreadId:"other", MAIN_CONSOLE_ID:"main-console",
+    allSchedules:[], allThreads:[], renderThreadList(){}, setDrawerOpen(){},
+    collectScheduledItems:()=>[{_scheduleObj:{id:"daily", run_history:[{summary:"stale"}]}}],
+    titleEl:null, orchTitleEl:null, srcTagEl:null, isDockedOrch:false,
+    fetchChatList:async url=>{
+      requests.push(url);
+      if (url === "/v1/schedules/daily") return {schedule:{run_history:runs}};
+      if (url.endsWith("/1/artifact")) return pending;
+      if (url.endsWith("/2/artifact")) throw Error("unavailable");
+      if (url.endsWith("/3/artifact")) return {output:"start … end", artifact_truncated:true};
+      return {output, truncated:true}; // Pruned between detail and artifact requests.
+    }
+  };
+  const open = vm.runInNewContext(slice("function openScheduleAsThread(", "function collectSubagentEntries(")
+    + ";openScheduleAsThread", context);
+  await open("daily");
+  assert.deepEqual(requests, ["/v1/schedules/daily", ...[1,2,3,6].map(n=>"/v1/schedules/daily/runs/"+n+"/artifact")]);
+  const [first, failed, clipped, complete, expired, unnumbered, pruned] = streamEl.children;
+  assert.match(first.children[0].textContent, /Loading full output/);
+  assert.equal(first.children[1].textContent, output);
+  finish({output:full, truncated:true, artifact_truncated:false});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first.children[1].textContent, full);
+  assert.equal(first.dataset.rawMessage, full);
+  assert.doesNotMatch(first.children[0].textContent, /Loading|clipped|unavailable/);
+  assert.doesNotMatch(complete.children[0].textContent, /unavailable/);
+  for (const row of [failed, expired, unnumbered, pruned]) {
+    assert.equal(row.children[1].textContent, output);
+    assert.equal(row.dataset.rawMessage, output);
+    assert.match(row.children[0].textContent, /unavailable/);
+  }
+  assert.equal(clipped.children[1].textContent, "start … end");
+  assert.match(clipped.children[0].textContent, /clipped at 4 MiB/);
+});
 test("console and delegate labels default to the main thread",()=>{
   const label=vm.runInNewContext(slice("function fwsOutputLabel(", "function openScheduleActionMenu(")+";fwsOutputLabel");
   assert.equal(label({execution_mode:"console"}),"main-console");

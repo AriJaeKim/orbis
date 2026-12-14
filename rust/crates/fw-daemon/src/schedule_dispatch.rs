@@ -83,6 +83,12 @@ pub(super) fn respond_schedules(
             Ok(schedule) => schedule_response(200, "schedule", &schedule),
             Err(err) => map_schedule_error(err),
         },
+        (Resource::ScheduleArtifact(id, number), "GET" | "HEAD") => {
+            match service.store().run_artifact(id, number) {
+                Ok(artifact) => json_response(200, &artifact),
+                Err(err) => map_schedule_error(err),
+            }
+        }
         (Resource::Schedule(id), "PATCH") => {
             let patch: UpdateScheduleRequest =
                 match parse_json_body_with_limit(head.body, MAX_SCHEDULE_WRITE_BODY_BYTES) {
