@@ -1,4 +1,6 @@
 """Exercise the PR guard against real Git trailer parsing and commit ranges."""
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -52,3 +54,23 @@ class CoauthorTests(unittest.TestCase):
         self.assertIn(second, errors)
         self.assertNotIn(self.base, errors)
         self.assertNotIn(head, errors)
+
+
+# Smoke checks out only the synthetic merge commit. Fetch just the commit
+# graph into a separate repository so the checkout stays shallow and intact.
+if (os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        and os.environ.get("GITHUB_JOB") == "smoke" and sys.platform == "linux"):
+    class PullRequestCoauthors(unittest.TestCase):
+        def test_pr_trailers(self):
+            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+            pr = event["pull_request"]
+            base, head = pr["base"]["sha"], pr["head"]["sha"]
+            with tempfile.TemporaryDirectory() as repo:
+                subprocess.run(["git", "init", "--bare", "-q", repo], check=True)
+                subprocess.run([
+                    "git", "fetch", "--no-tags", "--filter=tree:0",
+                    event["repository"]["clone_url"], base, head,
+                ], cwd=repo, check=True, timeout=120)
+                subprocess.run([
+                    sys.executable, "-I", str(GUARD), "--base-sha", base, "--head-sha", head,
+                ], cwd=repo, check=True)
