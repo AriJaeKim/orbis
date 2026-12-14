@@ -1,17 +1,10 @@
+import type { ThreadRunState, ThreadSummaryView } from "./threadsWorkspaceTypes";
+
+export type { ThreadFilter, ThreadRunState, ThreadSummaryView } from "./threadsWorkspaceTypes";
+export * from "./threadFilters";
 // Pure view-model logic for the standalone T3-style Threads Workspace drawer.
 // Mirrors fw-daemon's `GET /v1/threads` (and optional delegate lineage records)
 // plus live run status. Fail-closed on unknown/invalid timestamps, counts, and fields.
-
-export type ThreadRunState =
-  | "starting"
-  | "working"
-  | "waiting"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "idle";
-
-export type ThreadFilter = "all" | "active" | "completed" | "archived";
 
 /** Fixed ID of the permanent Main Console thread (mirrors fw-daemon `MAIN_CONSOLE_THREAD_ID`). */
 export const MAIN_CONSOLE_THREAD_ID = "main-console";
@@ -36,26 +29,6 @@ export function resolveSelectedThreadId(
   if (selectedId && threadIds.includes(selectedId)) return selectedId;
   if (threadIds.includes(MAIN_CONSOLE_THREAD_ID)) return MAIN_CONSOLE_THREAD_ID;
   return threadIds[0] ?? null;
-}
-
-export interface ThreadSummaryView {
-  id: string;
-  title: string;
-  provider: string;
-  model: string;
-  createdAtEpochS: number;
-  updatedAtEpochS: number;
-  messageCount: number | null;
-  runState: ThreadRunState;
-  parentThreadId: string | null;
-  unreadCount: number;
-  category?: string;
-  /** True for the permanent Main Console thread (pinned first, shown with a "Main" pill). */
-  isMain?: boolean;
-  pinned?: boolean;
-  starred?: boolean;
-  archived?: boolean;
-  persisted?: boolean;
 }
 
 /** Wire payload returned by `fw-daemon` `GET /v1/threads` or summary projections. */
@@ -139,10 +112,6 @@ function asNonEmptyTrimmed(value: unknown): string | null {
 
 function asStringOrDefault(value: unknown, fallback: string): string {
   return asNonEmptyString(value) ?? fallback;
-}
-
-function safeLower(value: unknown): string {
-  return typeof value === "string" ? value.toLowerCase() : "";
 }
 
 function normalizeRunState(value: unknown): ThreadRunState {
@@ -419,47 +388,6 @@ export function groupThreadsByParent(threads: readonly ThreadSummaryView[]): Thr
     group.children.sort(compareThreadsDesc);
   }
   return groups;
-}
-
-function matchesFilter(thread: ThreadSummaryView, filter: ThreadFilter): boolean {
-  if (filter === "archived") return thread.archived === true;
-  if (thread.archived) return false;
-  switch (filter) {
-    case "all":
-      return true;
-    case "active":
-      return (
-        thread.runState === "starting" ||
-        thread.runState === "working" ||
-        thread.runState === "waiting"
-      );
-    case "completed":
-      return thread.runState === "completed";
-  }
-}
-
-function matchesSearch(thread: ThreadSummaryView, normalizedQuery: string): boolean {
-  if (normalizedQuery.length === 0) return true;
-  if (safeLower(thread.title).includes(normalizedQuery)) return true;
-  if (safeLower(thread.provider).includes(normalizedQuery)) return true;
-  if (safeLower(thread.model).includes(normalizedQuery)) return true;
-  if (safeLower(thread.category).includes(normalizedQuery)) return true;
-  return false;
-}
-
-/**
- * Filter threads by run-state filter (`all` | `active` | `completed`) and
- * case-insensitive substring match on `title`, `provider`, `model`, or `category`.
- */
-export function filterThreads(
-  threads: readonly ThreadSummaryView[],
-  filter: ThreadFilter,
-  searchQuery: string = "",
-): ThreadSummaryView[] {
-  const normalizedQuery = typeof searchQuery === "string" ? searchQuery.trim().toLowerCase() : "";
-  return threads.filter(
-    (thread) => matchesFilter(thread, filter) && matchesSearch(thread, normalizedQuery),
-  );
 }
 
 /** Compute live badge totals across all threads. */

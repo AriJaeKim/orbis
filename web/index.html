@@ -15629,7 +15629,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       </div>
     </div>
     <div class="honor-keybar" id="honorKeyBar">
-      <input class="honor-key-input" id="honorKeyInput" type="text" value="FW4-HONOR-9274-UNLOCK" aria-label="License key">
+      <input class="honor-key-input" id="honorKeyInput" type="text" placeholder="Paste signed license" aria-label="License key">
       <button class="keycap-btn is-ok" id="honorUnlockBtn" type="button">Unlock</button>
     </div>
   </div>
@@ -17723,11 +17723,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
             <p class="section-sub" style="margin:0 0 10px;">Choose how Fleet Watch indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
             <div class="fw-rag-engine-grid" id="fwRagEngineGrid" role="radiogroup" aria-label="RAG Engine Type">
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="hybrid_fts5_bge">
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="hybrid_bge_small">
                 <span class="fw-rag-opt-title"><span>Hybrid FTS5 + Local BGE-Small</span><span class="tag ok">Default</span></span>
                 <span class="fw-rag-opt-desc">Full semantic + keyword recall on local CPU/GPU (~180 MB RAM)</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="binary_1bit_compact">
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="binary_compact_1bit">
                 <span class="fw-rag-opt-title"><span>1-Bit Binary Compact</span><span class="tag accent">Low-RAM / Smart-Glasses</span></span>
                 <span class="fw-rag-opt-desc">32× smaller quantized vectors built for constrained &amp; wearable devices</span>
               </button>
@@ -17735,7 +17735,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span class="fw-rag-opt-title"><span>FTS5 Keyword-Only</span><span class="tag">Ultra-Light</span></span>
                 <span class="fw-rag-opt-desc">Pure SQLite FTS5 lexical search · zero embedding model · instant startup</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="custom_http">
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="external_http">
                 <span class="fw-rag-opt-title"><span>Custom HTTP / External</span><span class="tag">BYO Endpoint</span></span>
                 <span class="fw-rag-opt-desc">Delegate retrieval to an external Qdrant, Chroma, or custom HTTP RAG service</span>
               </button>
@@ -19595,10 +19595,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="setting-desc">Synced with Fleet → RAG &amp; Stores via <code class="mono">/v1/rag/engine</code>.</div>
             <div class="settings-prompt-row" style="margin-top:6px;">
               <select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
-                <option value="hybrid_fts5_bge">Hybrid FTS5 + Local BGE-Small (Default)</option>
-                <option value="binary_1bit_compact">1-Bit Binary Compact (Low-RAM / Smart-Glasses)</option>
+                <option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small (Default)</option>
+                <option value="binary_compact_1bit">1-Bit Binary Compact (Low-RAM / Smart-Glasses)</option>
                 <option value="fts5_keyword_only">FTS5 Keyword-Only (Ultra-Light)</option>
-                <option value="custom_http">Custom HTTP / External</option>
+                <option value="external_http">Custom HTTP / External</option>
                 <option value="off">Off</option>
               </select>
               <button class="keycap-btn is-accent" id="fwEngineRagApplyBtn" type="button">Apply</button>
@@ -20025,6 +20025,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="setting-desc mono">100% live /api/live · Private tailnet :8444</div>
               </div>
               <span class="tag ok" id="settingsLicenseTag">Personal Live</span>
+            </div>
+            <div class="setting-row">
+              <input class="honor-key-input" id="settingsLicenseInput" type="text" placeholder="Paste signed license" aria-label="License key">
+              <button class="mini-btn" id="settingsLicenseBtn" type="button">Unlock</button>
             </div>
           </div>
         </div>
@@ -24624,7 +24628,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (parsed.coreConfig && typeof parsed.coreConfig === "object") {
         state.coreConfig.mode = parsed.coreConfig.mode === "custom" ? "custom" : "bundled";
         state.coreConfig.endpoint = typeof parsed.coreConfig.endpoint === "string" ? parsed.coreConfig.endpoint.slice(0, 200) : "";
-        state.coreConfig.verified = !!parsed.coreConfig.verified && !!state.coreConfig.endpoint;
+        state.coreConfig.verified = false; /* a handshake is per session, never restored from storage */
       }
       if (typeof parsed.encryptionMode === "string" && ENCRYPTION_META[parsed.encryptionMode]) {
         state.encryptionMode = parsed.encryptionMode;
@@ -25124,7 +25128,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
-  function verifyCustomCoreEndpoint(sourceInputId) {
+  let coreVerifySeq = 0;
+  async function verifyCustomCoreEndpoint(sourceInputId) {
     const inp = $(sourceInputId || "customCoreEndpoint") || $("customCoreEndpoint") || $("settingsCustomCoreEndpoint");
     const statusEls = [$("coreCustomStatus"), $("settingsCoreCustomStatus")].filter(Boolean);
     if (!inp || !statusEls.length) return;
@@ -25132,6 +25137,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     [$("customCoreEndpoint"), $("settingsCustomCoreEndpoint")].forEach((el) => {
       if (el && el !== inp) el.value = rawVal;
     });
+    const seq = ++coreVerifySeq;
     const check = validateCoreEndpoint(rawVal);
     if (!check.ok) {
       state.coreConfig.verified = false;
@@ -25147,11 +25153,25 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     state.coreConfig.mode = "custom";
     state.coreConfig.endpoint = check.value;
-    state.coreConfig.verified = true;
+    state.coreConfig.verified = false;
+    let verified = false;
+    let note = "Unverified: local binary and unix-socket paths cannot be checked from the browser.";
+    if (/^(https?|wss?):/i.test(check.value)) {
+      statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Checking " + check.value + " …"; });
+      try {
+        const res = await fetch(check.value.replace(/^ws/i, "http").replace(/\/+$/, "") + "/healthz", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+        const body = res.ok ? await res.json().catch(() => null) : null;
+        verified = !!(body && body.ok === true && typeof body.engine === "string");
+        note = verified ? "" : "Unverified: " + (res.ok ? "unexpected /healthz response" : "HTTP " + res.status);
+      } catch (_) { note = "Unverified: endpoint unreachable or blocked by the browser (CORS)."; }
+    }
+    if (seq !== coreVerifySeq) return;
+    state.coreConfig.verified = verified;
+    state.coreConfig.note = note;
     savePass3State();
     saveLivePrefs();
     renderCoreConnect();
-    showToast("Verified & connected (demo) to " + check.value);
+    showToast(note || "Connected to " + check.value);
   }
 
   function renderCoreConnect(preserveError) {
@@ -25197,10 +25217,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       customStatuses.forEach((customStatus) => {
         if (state.coreConfig.verified && state.coreConfig.endpoint) {
           customStatus.className = "core-status-msg is-ok";
-          customStatus.textContent = "Connected (Demo) · " + state.coreConfig.endpoint + " · Handshake verified";
+          customStatus.textContent = "Connected · " + state.coreConfig.endpoint + " · /healthz confirmed";
         } else {
-          customStatus.className = "core-status-msg";
-          customStatus.textContent = "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify & Connect.";
+          customStatus.className = "core-status-msg" + (state.coreConfig.note ? " is-error" : "");
+          customStatus.textContent = state.coreConfig.note || "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify & Connect.";
         }
       });
     }
@@ -34291,17 +34311,34 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   /* ──────────────────────────────────────────────────────────
      HONOR RIBBON & LICENSE UNLOCK
      ────────────────────────────────────────────────────────── */
-  function unlockLicense(keyVal) {
+  function setLicenseTag(text, ok) {
+    const tag = $("settingsLicenseTag");
+    if (tag) { tag.textContent = text; tag.className = "tag " + (ok ? "ok" : "amber"); }
+  }
+  async function refreshLicenseTag() {
+    try {
+      const res = await fetch("/v1/license", { cache: "no-store", credentials: "same-origin" });
+      const d = res.ok ? await res.json().catch(() => null) : null;
+      if (d && typeof d.status === "string") setLicenseTag(d.valid === true ? "Licensed" : "License " + d.status, d.valid === true);
+      else setLicenseTag("License status unknown", false);
+    } catch (_) { setLicenseTag("License status unknown", false); }
+  }
+  async function unlockLicense(keyVal) {
     const clean = (keyVal || "").trim();
-    if (clean.length < 4) {
-      showToast("Enter any valid license key to unlock");
-      return;
-    }
+    if (!clean) { showToast("Paste the signed license to verify it"); return; }
+    let d = null, why = "";
+    try {
+      const res = await fetch("/v1/license/import", { method: "POST", cache: "no-store", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: clean });
+      const body = await res.json().catch(() => null);
+      if (res.ok && body && body.valid === true && body.status === "valid") d = body;
+      else why = res.ok && body ? "license " + body.status : (body && body.error && (body.error.code || body.error)) || "HTTP " + res.status;
+    } catch (_) { why = "daemon unreachable"; }
+    if (!d) { showToast("License not verified: " + why + " — ribbon kept"); return; }
     state.licensed = true;
     $("honorRibbon").classList.add("is-hidden");
-    if ($("settingsLicenseTag")) $("settingsLicenseTag").textContent = "Licensed";
+    setLicenseTag("Licensed", true);
     if ($("settingsLicenseBtn")) $("settingsLicenseBtn").textContent = "Verified";
-    showToast("License verified (" + clean.slice(0, 14) + ") — evaluation ribbon removed");
+    showToast("License verified by the daemon" + (d.edition ? " (" + d.edition + ")" : "") + " — evaluation ribbon removed");
   }
 
   /* ──────────────────────────────────────────────────────────
@@ -44536,6 +44573,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     updateGoalClarity();
     renderCustomizeModal();
     wireEvents();
+    refreshLicenseTag();
     wireLiveExtras();
     initPass8Ui();
     initPass13Ux();
@@ -44691,6 +44729,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   .fwx-apply-status { font-size: 12px; color: var(--ink-2); min-width: 0; }
   .fwx-apply-bar[data-dirty="1"] .fwx-apply-status { color: var(--amber, var(--ink)); font-weight: 600; }
   .fwx-apply-status[data-tone="ok"] { color: var(--ok); font-weight: 600; }
+  .fwx-apply-status[data-tone="bad"] { color: var(--danger); font-weight: 600; }
   .fwx-apply-btns { display: flex; gap: 8px; }
   .fwx-apply-bar button:disabled, .fwx-prov-actions button:disabled { opacity: .45; cursor: not-allowed; }
   .fwx-hist { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-lg, 12px); background: var(--bg-card, transparent); }
@@ -46082,7 +46121,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         type: "button",
         class: "fw4-btn fw4-sm fw4-primary fw4-run-btn",
         text: "Update or install " + def.name,
-        title: "Updates " + def.name + " if it is already installed, otherwise installs it (or preview & download the script)"
+        title: "Opens the update / install script for " + def.name + " to review and run yourself (the daemon has no install route)"
       });
       var copyCmdBtn = h("button", {
         type: "button",
@@ -46094,38 +46133,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         class: "fw4-btn fw4-sm fw4-run-btn",
         text: "View Update / Install Script"
       });
-      installBtn.addEventListener("click", function () {
-        if (isDemo()) { openScriptModal(r.provider, plat, installBtn); return; }
-        installBtn.disabled = true;
-        installBtn.textContent = "Updating or installing…";
-        installStatus.className = "fw4-status fw4-label";
-        installStatus.textContent = "Requesting " + def.name + " update or install…";
-        root.fetch("/api/providers/install", {
-          method: "POST",
-          cache: "no-store",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ provider: r.provider })
-        }).then(function (res) {
-          return res.json().catch(function () { return null; }).then(function (body) {
-            if (res.status === 404 || (body && body.error && (body.error === "not_found" || body.error.code === "not_found" || body.error === "provider_install_disabled"))) {
-              installStatus.textContent = "";
-              openScriptModal(r.provider, plat, installBtn);
-              return;
-            }
-            installOut.hidden = false;
-            installOut.textContent = String((body && (body.output || body.message || (body.error && (body.error.message || body.error)))) || ("HTTP " + res.status));
-            var ok = res.ok && body && body.ok === true;
-            installStatus.className = "fw4-status " + (ok ? "fw4-ok" : "fw4-bad");
-            installStatus.textContent = ok ? "Updated / installed ✓ — click Run as Script to verify" : "Update or install failed — use View Update / Install Script to run manually";
-          });
-        }, function () {
-          installStatus.textContent = "";
-          openScriptModal(r.provider, plat, installBtn);
-        }).then(function () {
-          installBtn.disabled = false;
-          installBtn.textContent = "Update or install " + def.name;
-        });
-      });
+      installBtn.addEventListener("click", function () { openScriptModal(r.provider, plat, installBtn); });
       copyCmdBtn.addEventListener("click", function () {
         Promise.resolve(copyText(cmd)).then(function (ok) {
           installStatus.className = "fw4-status " + (ok ? "fw4-ok" : "fw4-bad");
@@ -48597,9 +48605,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(update)
       });
-      if (!res.ok) return { ok: false, error: "HTTP " + res.status };
       const body = await res.json().catch(() => null);
-      return body && body.ok ? { ok: true, toggles: body.toggles } : { ok: false, error: (body && body.error) || "bad_response" };
+      const why = body && body.error ? " " + String(body.error.message || body.error.code || body.error).slice(0, 160) : "";
+      if (!res.ok) return { ok: false, status: res.status, error: "HTTP " + res.status + why };
+      return body && body.ok === true ? { ok: true, toggles: body.toggles } : { ok: false, error: why.trim() || "bad_response" };
     } catch (err) {
       return { ok: false, error: "offline" };
     }
@@ -49121,15 +49130,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       applyBtn.disabled = true; resetBtn.disabled = true;
       statusEl.textContent = "Applying…"; statusEl.dataset.tone = "";
-      store.set(KEYS.engine, payload.engine_settings);
       const r = await postToggles(payload);
+      if (!r.ok) { refresh("✗ Not applied: daemon rejected the change (" + r.error + "). Changes are still unsaved.", "bad"); toast("Engine settings not applied: " + r.error); return; }
+      store.set(KEYS.engine, payload.engine_settings);
       if (w2 && typeof window.fwUxW2.onApplied === "function") { try { window.fwUxW2.onApplied(r, w2); } catch (err) { console.warn("[FW] engine W2 apply", err); } }
       baseline = now; touched.clear();
-      const msg = r.ok ? "✓ Applied " + clock() + " · saved to server"
-        : r.demo ? "✓ Applied " + clock() + " · demo (saved on this device)"
-        : "✓ Applied " + clock() + " · saved locally (server " + r.error + ")";
-      refresh(msg, "ok");
-      toast(r.ok ? "Engine settings applied" : "Engine settings applied (local)");
+      refresh("✓ Applied " + clock() + " · saved to server", "ok");
+      toast("Engine settings applied");
     });
     resetBtn.addEventListener("click", () => {
       const dirty = dirtyKeys();
@@ -50591,7 +50598,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   /* ═════════ 7a. T3 CODE SCHEDULES — pause / resume / edit / delete (writes T3's own scheduled_tasks rows) ═════════ */
   const T3S = {
-    api: "/api/t3-schedules/",
+    writable: false, /* daemon has no T3 schedule write route; /api/live is read-only */
+    roNote: "Read-only: this daemon has no T3 schedule write route. Edit, pause or delete in T3 Code.",
     liveApi: "/api/live?refresh=1",
     titleMax: 200, promptMax: 32000, minEveryMs: 60000, maxEveryMs: 366 * 86400000,
     units: [["min", 60000], ["hours", 3600000], ["days", 86400000]],
@@ -50615,15 +50623,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     clearTimeout(t3Toast.t);
     if (msg) t3Toast.t = setTimeout(() => { n.textContent = ""; n.dataset.tone = ""; }, 8000);
   }
-  async function t3Call(method, id, body) {
-    const opts = { method, cache: "no-store", headers: {} };
-    if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-    const res = await fetch(T3S.api + encodeURIComponent(id), opts);
-    let data = null;
-    try { data = await res.json(); } catch (_) { data = null; }
-    if (!res.ok || !data || data.ok === false) throw new Error(t3ErrText((data && data.error) || ("HTTP " + res.status)));
-    return data;
-  }
+  async function t3Call() { throw new Error(T3S.roNote); }
   function t3ErrText(code) {
     const map = {
       task_running: "This task is running right now. Try again when the run finishes.",
@@ -50692,7 +50692,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         t3SchedLabel(sched) + " · → " + outThread + " · " + (it.enabled ? (it.next_run_at ? "next " + when(it.next_run_at) : "scheduled") : "paused")));
       const right = el("div", "fws-compact-right");
       right.appendChild(el("span", "tag mono " + stv[0], stv[1]));
-      if (id && !FWX_W4_DEMO) {
+      if (id && T3S.writable && !FWX_W4_DEMO) {
         const sw = document.createElement("button");
         sw.type = "button";
         sw.className = "hw-toggle";
@@ -51086,6 +51086,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (await fwsAction(del, "DELETE", "/" + encodeURIComponent(item.id), undefined, "Deleted “" + name + "”")) dlg.close();
       });
       acts.append(toggle, run, edit, del);
+    } else if (!isFw && !T3S.writable) {
+      acts.appendChild(el("div", "fws-hint", T3S.roNote));
     } else if (item.task_id && !FWX_W4_DEMO) {
       const id = item.task_id;
       const toggle = fwsBtn(item.enabled ? "Pause" : "Resume", item.enabled ? "" : "is-accent", async () => {
@@ -51466,11 +51468,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     fwsMsg.setAttribute("role", "status");
     fwsMsg.setAttribute("aria-live", "polite");
     fwsSec.append(fwsHead, fwsMsg, el("div", "stack fws-list"));
-    // T3 Code schedules (editable: PATCH/DELETE /api/t3-schedules/<id> writes T3's own rows)
+    // T3 Code schedules (read-only: the daemon exposes no write route)
     const t3Sec = el("div", "fws-t3-section");
     const t3Head = el("div", "panel-head");
     const t3Hw = el("div");
-    t3Hw.append(el("h3", "fws-h3", "T3 Code Schedules"), el("p", "section-sub", "Recurring T3 agent tasks. Pause, resume, edit or delete them here; T3 picks up changes within 10 minutes (pauses apply at once)."));
+    t3Hw.append(el("h3", "fws-h3", "T3 Code Schedules"), el("p", "section-sub", "Recurring T3 agent tasks, shown read-only. Edit, pause or delete them in T3 Code."));
     const tag = el("span", "tag mono fw4-sched-tag", "loading…");
     t3Head.append(t3Hw, tag);
     const list = el("div", "stack fw4-sched-list");
@@ -74301,7 +74303,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     fetchThreads();
     const adhocLive = String(activeThreadId).startsWith("adhoc_")
       || (window.__fwAllAdhocThreads || []).some((a) => a && a.status === "running");
-    if (adhocLive || activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
+    if (adhocLive || window.__fwMessageBubblePoll?.active || activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
       fetchAdhocWorkers();
     }
   }, CHATS_THREADS_POLL_MS);
@@ -80035,10 +80037,10 @@ function openServerOrigin(raw) {
   // WAVE B: RAG Engine Type Selector + Improvement & Autopilot Loops
   // ═══════════════════════════════════════════════════════════════
   const RAG_ENGINE_LABELS = {
-    hybrid_fts5_bge: "Hybrid FTS5 + BGE-Small",
-    binary_1bit_compact: "1-Bit Binary Compact",
+    hybrid_bge_small: "Hybrid FTS5 + BGE-Small",
+    binary_compact_1bit: "1-Bit Binary Compact",
     fts5_keyword_only: "FTS5 Keyword-Only",
-    custom_http: "Custom HTTP / External",
+    external_http: "Custom HTTP / External",
     off: "Off"
   };
 
@@ -80084,7 +80086,7 @@ function openServerOrigin(raw) {
     if (engRagSelect && selectedRagEngine && RAG_ENGINE_LABELS[selectedRagEngine]) {
       engRagSelect.value = selectedRagEngine;
     }
-    const showCustom = selectedRagEngine === "custom_http";
+    const showCustom = selectedRagEngine === "external_http";
     if (ragCustomRow) ragCustomRow.hidden = !showCustom;
     if (engRagCustomUrl) engRagCustomUrl.hidden = !showCustom;
   }
@@ -80103,7 +80105,7 @@ function openServerOrigin(raw) {
       const eng = res.data.engine || res.data.active_engine || res.data.type || null;
       activeRagEngine = eng ? String(eng) : null;
       selectedRagEngine = activeRagEngine || selectedRagEngine;
-      const customUrl = res.data.custom_url || res.data.endpoint || "";
+      const customUrl = res.data.external_url || "";
       if (customUrl) {
         if (ragCustomUrl) ragCustomUrl.value = customUrl;
         if (engRagCustomUrl) engRagCustomUrl.value = customUrl;
@@ -80125,7 +80127,7 @@ function openServerOrigin(raw) {
   }
 
   async function applyRagEngine(engineChoice, customEndpoint) {
-    const engine = engineChoice || selectedRagEngine || (engRagSelect && engRagSelect.value) || "hybrid_fts5_bge";
+    const engine = engineChoice || selectedRagEngine || (engRagSelect && engRagSelect.value) || "hybrid_bge_small";
     selectedRagEngine = engine;
     syncRagEngineControls();
     if (ragApplyBtn) ragApplyBtn.disabled = true;
@@ -80136,13 +80138,10 @@ function openServerOrigin(raw) {
       const res = await apiJson("/v1/rag/engine", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          engine,
-          custom_url: engine === "custom_http" ? String(customEndpoint || "").trim() : ""
-        })
+        body: JSON.stringify(engine === "external_http" ? { engine, external_url: String(customEndpoint || "").trim() } : { engine })
       });
-      if (res.ok) {
-        activeRagEngine = (res.data && (res.data.engine || res.data.active_engine)) || engine;
+      if (res.ok && res.data && res.data.ok === true && RAG_ENGINE_LABELS[res.data.engine]) {
+        activeRagEngine = res.data.engine;
         const okMsg = "Active RAG engine updated: " + (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine);
         setStatus(ragStatus, okMsg, "is-ok");
         setStatus(engRagStatus, okMsg, "is-ok");
@@ -80152,7 +80151,8 @@ function openServerOrigin(raw) {
         setStatus(ragStatus, msg, "is-warn");
         setStatus(engRagStatus, msg, "is-warn");
       } else {
-        const detail = (res.data && (res.data.error || res.data.detail)) || res.error || ("HTTP " + res.status);
+        const e = res.data && res.data.error;
+        const detail = (e && typeof e === "object" ? e.code : e) || res.error || (res.ok ? "unexpected daemon response" : "HTTP " + res.status);
         setStatus(ragStatus, "Apply failed: " + detail, "is-err");
         setStatus(engRagStatus, "Apply failed: " + detail, "is-err");
       }
@@ -85641,7 +85641,7 @@ dialog[open] {
     async function refreshAdhocChips() {
       try {
         const data = await apiJson("/api/adhoc");
-        const threads = (data.threads || []).slice(0, ADHOC_MAX_CHIPS);
+        const threads = (window.__fwMessageBubblePoll?.(data.threads || [], true), (data.threads || []).slice(0, ADHOC_MAX_CHIPS));
         bar.textContent = "";
         threads.forEach((t) => {
           const dotColor = t.status === "running" ? "#38bdf8" : (t.status === "completed" ? "#34d399" : "#f87171");
@@ -94121,7 +94121,7 @@ html.fw-pip-mode body { font-size: 13px; }
     if (seen.size > maxReplyKeys) seen.delete(seen.values().next().value);
   }
 
-  function post(threadId, label, sender, text, replyId, projectId) {
+  function post(threadId, label, sender, text, replyId, projectId, autoFloat = false) {
     const manual = replyId == null;
     if (!enabled || !threadId || typeof text !== "string" || !text.trim()) return false;
     const key = JSON.stringify([threadId, replyId]);
@@ -94136,7 +94136,7 @@ html.fw-pip-mode body { font-size: 13px; }
       const accepted = window.FleetWatchAndroid.notifyMessageBubble(JSON.stringify({
         threadId, title: String(label || threadId).slice(0, maxLabelChars),
         sender: String(sender || "Orbis").slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
-        autoExpand: manual || document.hidden, ...(manual ? { manual: true } : {})
+        autoExpand: manual || document.hidden || autoFloat, ...(manual ? { manual: true } : {})
       }));
       if (!manual && accepted) remember(key);
       return accepted;
@@ -94167,8 +94167,8 @@ html.fw-pip-mode body { font-size: 13px; }
     for (const t of threads) {
       const id = t?.thread_id || t?.id;
       if (!id || t.archived) continue;
-      const messages = adhoc ? [{ id, role: "assistant", content: t.reply, status: t.status,
-        created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
+      const messages = adhoc ? [{ id: t.reply_id || (t.reply ? `${id}:${t.finished_at_ms || t.updated_at_ms || t.completed_at || t.updated_at || t.reply.length}` : id),
+        role: "assistant", content: t.reply, status: t.status, created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
       const old = previous?.get(id);
       const completed = messages.filter(m => m?.role === "assistant" && !m.partial && !m.streaming
         && !/^(error|cancelled|canceled|aborted|interrupted)$/i.test(m.finish_reason || "")
@@ -94181,8 +94181,8 @@ html.fw-pip-mode body { font-size: 13px; }
       for (const m of completed.slice(index + 1)) {
         const completedAtMs = m.finishedAtMs ?? Date.parse(m.created_at);
         if (index < 0 && old !== null && !(completedAtMs >= startedAtMs)) continue;
-        post(id, t.title || t.prompt_preview, m.model || t.model || t.provider, m.content, m.id || m.message_id,
-          window.fwReplySettings?.projectFor(id, t));
+        post(id, t.title || (adhoc && t.prompt_preview ? "Ad-Hoc: " + t.prompt_preview : t.prompt_preview), m.model || t.model || t.provider, m.content, m.id || m.message_id,
+          window.fwReplySettings?.projectFor(id, t), adhoc);
       }
     }
     cursors.set(adhoc, next);
