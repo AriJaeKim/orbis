@@ -1,0 +1,900 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "orbis/llm_work_templates/v1",
+  "title": "Orbis LLM Work & Capability Templates",
+  "description": "Strict schemas for the six templates in docs/LLM_WORK_TEMPLATES.md. Pick the schema by the `template` field.",
+  "schema_version": 1,
+  "x-registry": [
+    {
+      "number": 1,
+      "id": "model_ingestion_profile",
+      "title": "Model Ingestion & Capability Profile",
+      "heading": "Template 1: Model Ingestion & Capability Profile",
+      "schema": "#/$defs/model_ingestion_profile"
+    },
+    {
+      "number": 2,
+      "id": "auto_delegation_brief",
+      "title": "Auto-Delegation Brief",
+      "heading": "Template 2: Auto-Delegation Brief",
+      "schema": "#/$defs/auto_delegation_brief"
+    },
+    {
+      "number": 3,
+      "id": "failover_handoff",
+      "title": "Auto-Orchestration & Failover Handoff",
+      "heading": "Template 3: Auto-Orchestration & Failover Handoff",
+      "schema": "#/$defs/failover_handoff"
+    },
+    {
+      "number": 4,
+      "id": "change_packet",
+      "title": "Change / PR Packet",
+      "heading": "Template 4: Change / PR Packet",
+      "schema": "#/$defs/change_packet"
+    },
+    {
+      "number": 5,
+      "id": "blind_review_verdict",
+      "title": "Blind Adversarial Review Verdict",
+      "heading": "Template 5: Blind Adversarial Review Verdict",
+      "schema": "#/$defs/blind_review_verdict"
+    },
+    {
+      "number": 6,
+      "id": "oss_harvest_proposal",
+      "title": "Scheduled Investigation / OSS Harvest Proposal",
+      "heading": "Template 6: Scheduled Investigation / OSS Harvest Proposal",
+      "schema": "#/$defs/oss_harvest_proposal"
+    }
+  ],
+  "x-license_allowlist": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "CC0-1.0"
+  ],
+  "oneOf": [
+    {
+      "$ref": "#/$defs/model_ingestion_profile"
+    },
+    {
+      "$ref": "#/$defs/auto_delegation_brief"
+    },
+    {
+      "$ref": "#/$defs/failover_handoff"
+    },
+    {
+      "$ref": "#/$defs/change_packet"
+    },
+    {
+      "$ref": "#/$defs/blind_review_verdict"
+    },
+    {
+      "$ref": "#/$defs/oss_harvest_proposal"
+    }
+  ],
+  "$defs": {
+    "model_ingestion_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "provider",
+        "model",
+        "family",
+        "capabilities",
+        "concurrency_cap",
+        "billing_class",
+        "recommended_roles",
+        "provenance"
+      ],
+      "properties": {
+        "template": {
+          "const": "model_ingestion_profile"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "family": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "coding",
+            "adversarial_review",
+            "orchestration",
+            "long_context_synthesis",
+            "structured_tools"
+          ],
+          "properties": {
+            "coding": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "adversarial_review": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "orchestration": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "long_context_synthesis": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "structured_tools": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        },
+        "concurrency_cap": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "billing_class": {
+          "enum": [
+            "api",
+            "subscription",
+            "local"
+          ]
+        },
+        "recommended_roles": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "coding",
+              "review",
+              "research",
+              "fast",
+              "orchestration"
+            ]
+          }
+        },
+        "provenance": {
+          "enum": [
+            "observed",
+            "pinned",
+            "unknown"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "provenance": {
+            "const": "unknown"
+          }
+        },
+        "required": [
+          "provenance"
+        ]
+      },
+      "then": {
+        "properties": {
+          "recommended_roles": {
+            "maxItems": 0
+          },
+          "capabilities": {
+            "properties": {
+              "coding": {
+                "const": null
+              },
+              "adversarial_review": {
+                "const": null
+              },
+              "orchestration": {
+                "const": null
+              },
+              "long_context_synthesis": {
+                "const": null
+              },
+              "structured_tools": {
+                "const": null
+              }
+            }
+          }
+        }
+      }
+    },
+    "auto_delegation_brief": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "task_id",
+        "role",
+        "worktree_path",
+        "branch",
+        "base_sha",
+        "owned_scope",
+        "invariants",
+        "verification_gates",
+        "done_criteria",
+        "do_not_touch",
+        "output_contract"
+      ],
+      "properties": {
+        "template": {
+          "const": "auto_delegation_brief"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "task_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"
+        },
+        "role": {
+          "enum": [
+            "implementer",
+            "reviewer",
+            "researcher",
+            "verifier",
+            "orchestrator"
+          ]
+        },
+        "worktree_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "base_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "owned_scope": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "invariants": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "verification_gates": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "done_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "do_not_touch": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "output_contract": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "format",
+            "must_include"
+          ],
+          "properties": {
+            "format": {
+              "enum": [
+                "markdown",
+                "json"
+              ]
+            },
+            "must_include": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            }
+          }
+        }
+      }
+    },
+    "failover_handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "generated_at",
+        "active_orchestrator",
+        "failover_reason",
+        "quota_and_concurrency_caps",
+        "cross_family_review_rule",
+        "open_prs",
+        "staged_accepted_branches",
+        "in_flight_workers",
+        "next_actions",
+        "blockers"
+      ],
+      "properties": {
+        "template": {
+          "const": "failover_handoff"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "generated_at": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "active_orchestrator": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "family"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "family": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "failover_reason": {
+          "enum": [
+            "none",
+            "quota",
+            "rate_limit",
+            "outage",
+            "cost",
+            "scheduled_swap"
+          ]
+        },
+        "quota_and_concurrency_caps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "quota_remaining_pct",
+            "max_workers",
+            "max_open_prs"
+          ],
+          "properties": {
+            "quota_remaining_pct": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 100
+            },
+            "max_workers": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_open_prs": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "cross_family_review_rule": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "open_prs": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "number",
+              "head_sha",
+              "state"
+            ],
+            "properties": {
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "head_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "state": {
+                "enum": [
+                  "draft",
+                  "ready",
+                  "reviewing",
+                  "blocked",
+                  "approved"
+                ]
+              }
+            }
+          }
+        },
+        "staged_accepted_branches": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "branch",
+              "accepted_sha"
+            ],
+            "properties": {
+              "branch": {
+                "type": "string",
+                "minLength": 1
+              },
+              "accepted_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              }
+            }
+          }
+        },
+        "in_flight_workers": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "task_id",
+              "role",
+              "model",
+              "branch"
+            ],
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "role": {
+                "type": "string",
+                "minLength": 1
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "branch": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "next_actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "maxItems": 5
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "maxItems": 5
+        }
+      }
+    },
+    "change_packet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "summary",
+        "risk_tier",
+        "regression",
+        "callers_checked",
+        "unverified_scope",
+        "rollback_notes"
+      ],
+      "properties": {
+        "template": {
+          "const": "change_packet"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "human",
+            "ai"
+          ],
+          "properties": {
+            "human": {
+              "type": "string",
+              "minLength": 1
+            },
+            "ai": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "risk_tier": {
+          "enum": [
+            "routine",
+            "high_risk"
+          ]
+        },
+        "regression": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "sha",
+            "command",
+            "counts"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "PASS",
+                "FAIL",
+                "NOT_RUN"
+              ]
+            },
+            "sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "command": {
+              "type": "string",
+              "minLength": 1
+            },
+            "counts": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "callers_checked": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "unverified_scope": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "rollback_notes": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blind_review_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      },
+      "if": {
+        "properties": {
+          "risk_tier": {
+            "const": "high_risk"
+          }
+        },
+        "required": [
+          "risk_tier"
+        ]
+      },
+      "then": {
+        "required": [
+          "blind_review_sha"
+        ]
+      }
+    },
+    "blind_review_verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "verdict",
+        "reviewed_sha",
+        "reviewer",
+        "findings",
+        "verified_safeguards",
+        "verification_limits"
+      ],
+      "properties": {
+        "template": {
+          "const": "blind_review_verdict"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "verdict": {
+          "enum": [
+            "ACCEPT",
+            "REVISE"
+          ]
+        },
+        "reviewed_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "reviewer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "family"
+          ],
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "family": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "severity",
+              "file_line",
+              "evidence"
+            ],
+            "properties": {
+              "severity": {
+                "enum": [
+                  "blocker",
+                  "high",
+                  "medium",
+                  "low",
+                  "nit"
+                ]
+              },
+              "file_line": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^\\s:]+:[0-9]+$"
+              },
+              "evidence": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "verified_safeguards": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "verification_limits": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "verdict": {
+                "const": "REVISE"
+              }
+            },
+            "required": [
+              "verdict"
+            ]
+          },
+          "then": {
+            "properties": {
+              "findings": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "verdict": {
+                "const": "ACCEPT"
+              }
+            },
+            "required": [
+              "verdict"
+            ]
+          },
+          "then": {
+            "properties": {
+              "findings": {
+                "items": {
+                  "properties": {
+                    "severity": {
+                      "enum": [
+                        "medium",
+                        "low",
+                        "nit"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "oss_harvest_proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "generated_at",
+        "proposals"
+      ],
+      "properties": {
+        "template": {
+          "const": "oss_harvest_proposal"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "generated_at": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "proposals": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source_url",
+              "spdx_license",
+              "attribution_required",
+              "target_orbis_surface",
+              "estimated_roi",
+              "risk"
+            ],
+            "properties": {
+              "source_url": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^https://[^\\s]+$"
+              },
+              "spdx_license": {
+                "enum": [
+                  "MIT",
+                  "Apache-2.0",
+                  "BSD-2-Clause",
+                  "BSD-3-Clause",
+                  "ISC",
+                  "CC0-1.0"
+                ]
+              },
+              "attribution_required": {
+                "type": "boolean"
+              },
+              "target_orbis_surface": {
+                "type": "string",
+                "minLength": 1
+              },
+              "estimated_roi": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              "risk": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              }
+            },
+            "if": {
+              "properties": {
+                "spdx_license": {
+                  "enum": [
+                    "MIT",
+                    "Apache-2.0",
+                    "BSD-2-Clause",
+                    "BSD-3-Clause",
+                    "ISC"
+                  ]
+                }
+              },
+              "required": [
+                "spdx_license"
+              ]
+            },
+            "then": {
+              "properties": {
+                "attribution_required": {
+                  "const": true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
