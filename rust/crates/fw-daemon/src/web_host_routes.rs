@@ -5258,7 +5258,7 @@ impl HarnessPromptExecutor {
                     );
                 }
 
-                let resp = service.handle(&payload);
+                let resp = service.handle_with_history(&payload, &request.history);
                 let parsed: Value = serde_json::from_slice(&resp.body)
                     .map_err(|e| PromptError::Backend(format!("invalid harness response: {e}")))?;
 
@@ -6886,7 +6886,7 @@ impl Coding {
 
     pub(crate) fn compress(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         match self {
-            Self::Gzip => gzip_compress(bytes),
+            Self::Gzip => gzip_with_level(bytes, flate2::Compression::fast()),
             Self::Zstd => zstd_compress(bytes),
         }
     }
@@ -6954,7 +6954,11 @@ pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
 /// Exposed for the hot_paths benchmark.
 #[doc(hidden)]
 pub fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip_with_level(input, flate2::Compression::default())
+}
+
+fn gzip_with_level(input: &[u8], level: flate2::Compression) -> io::Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder.write_all(input)?;
     encoder.finish()
 }
@@ -7153,7 +7157,11 @@ fn serve_web_ui_index_response(
             Coding::Zstd => &cached.zstd,
         };
         slot.get_or_init(|| {
-            let bytes = coding.compress(&cached.raw_bytes).ok()?;
+            // Pay once per file generation for a smaller mobile transfer.
+            let bytes = match coding {
+                Coding::Gzip => gzip_compress(&cached.raw_bytes),
+                Coding::Zstd => zstd_compress(&cached.raw_bytes),
+            }.ok()?;
             let tag = etag(&bytes);
             Some((bytes, tag))
         })
@@ -8720,7 +8728,7 @@ fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
     const ITEM_ENVELOPE_RESERVE: usize = 128;
     let mut history = Vec::new();
     let mut bytes = 0;
-    for message in thread.messages.iter().rev() {
+    for message in thread.post_clear_messages().0.iter().rev() {
         if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
             continue;
         }
@@ -9523,7 +9531,7 @@ fn respond_api_prompt_inner(
         );
     }
 
-    let resolved = ResolvedPromptRequest {
+    let mut resolved = ResolvedPromptRequest {
         prompt: prompt_text,
         provider,
         model: resolved_model,
@@ -9540,11 +9548,18 @@ fn respond_api_prompt_inner(
             let Ok(store) = store.lock() else {
                 return error(503, "threads_unavailable");
             };
+            let Ok(thread) = store.get_thread(id) else {
+                return error(500, "thread_read_failed");
+            };
             if let Some(recovery) = recovery
-                && (!store.get_thread(id).is_ok_and(|thread| recovery.matches_thread(&thread))
-                    || !store.allows_limit_recovery(id, now.timestamp_millis()))
+                && (!recovery.matches_thread(&thread) || !store.allows_limit_recovery(id, now.timestamp_millis()))
             {
                 return error(409, "recovery_superseded");
+            }
+            match crate::harness_api::recorded_history(&store, &thread, &resolved) {
+                Ok(Some(history)) => resolved.history = history,
+                Ok(None) => {}
+                Err(response) => return response,
             }
             let Ok(message) = append_thread_prompt_message(&store, id, "user", &raw_prompt, now) else {
                 return error(500, "thread_user_message_save_failed");
@@ -10893,6 +10908,76 @@ pub(crate) mod tests {
         assert_eq!(limited.messages[1].content, crate::usage_limit_recovery::RESUME_TEXT);
         assert_eq!(sessions.get_thread("expired").unwrap().messages.len(), 1);
         assert_eq!(sessions.get_thread("superseded").unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn context_policy_off_recorded_prompt_accepts_large_manual_handoff() {
+        let root = temp_dir("manual-handoff-budget");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        let tail =
+            append_thread_prompt_message(&store, id, "assistant", "old text", fixed_now()).unwrap();
+        let summary = "keep me.".repeat(2048);
+        assert_eq!(summary.len(), 16 * 1024);
+        store
+            .clear_with_handoff(id, &tail.id, &summary, fixed_now())
+            .unwrap();
+        let executor = Arc::new(StubPromptExecutor::new("recorded answer"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+            .with_prompt_executor(executor.clone());
+        let providers =
+            json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &providers,
+        };
+        for prompt in ["next", "again"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
+            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        }
+        let calls = executor.recorded.lock().unwrap();
+        assert_eq!(calls[0].history.len(), 1);
+        assert_eq!(calls[0].history[0], ChatMessage::assistant(summary));
+        assert_eq!(calls[1].history[0], calls[0].history[0]);
+        assert_eq!(calls[1].history[1], ChatMessage::user("next"));
+        assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
+        assert_eq!(store.get_thread(id).unwrap().messages.len(), 5);
+    }
+
+    #[test]
+    fn context_policy_recorded_turn_clears_before_dispatch_and_restores_on_followup() {
+        let root = temp_dir("recorded-lifecycle");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        store.set_context_policy(crate::context_policy::ContextPolicy {
+            auto_clear_enabled: true,
+            auto_clear_threshold_tokens: Some(4000),
+            ..Default::default()
+        }).unwrap();
+        append_thread_prompt_message(&store, id, "user", &"historical ".repeat(2000), fixed_now()).unwrap();
+        append_thread_prompt_message(&store, id, "assistant", "resume the checks", fixed_now()).unwrap();
+        let executor = Arc::new(StubPromptExecutor::new("recorded answer"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+            .with_prompt_executor(executor.clone());
+        let providers = json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        for prompt in ["next", "again"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
+            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        }
+        let calls = executor.recorded.lock().unwrap();
+        assert_eq!(calls[0].history.len(), 1);
+        assert!(calls[0].history[0].content.contains("resume the checks"));
+        assert_eq!(calls[1].history[0], calls[0].history[0]);
+        assert_eq!(calls[1].history[1], ChatMessage::user("next"));
+        assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
+        assert_eq!(store.get_thread(id).unwrap().clear_events.len(), 1);
     }
 
     #[test]
@@ -13035,7 +13120,7 @@ pub(crate) mod tests {
             effort: None,
             project: None,
             attachments: Vec::new(),
-            history: Vec::new(),
+            history: vec![ChatMessage::assistant("restored handoff")],
             prompt_id: None,
             permission_mode: None,
         };
@@ -13080,9 +13165,11 @@ pub(crate) mod tests {
         assert_eq!(out.reply, "looks good");
         assert_eq!(out.provider, "bonsai");
         assert_eq!(out.model, "bonsai-2.5-27b");
-        assert!(
-            transport.captured_bodies.lock().unwrap()[0].contains("Inspect C:/tmp/shot.png")
-        );
+        let body: Value = serde_json::from_str(&transport.captured_bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(body["messages"], json!([
+            {"role":"assistant","content":"restored handoff"},
+            {"role":"user","content":"Inspect C:/tmp/shot.png"}
+        ]));
 
         // 4. Unconfigured target provider fails closed with Unavailable.
         let bad_provider = ResolvedPromptRequest {

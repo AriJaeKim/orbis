@@ -100,6 +100,8 @@ function chats(t, fetch) {
     between("let allThreads = [];", "const LONG_PRESS_MS"),
     between("const THREAD_LIST_LIMIT =", "const threadActionDialog"),
     "let archivedThreads = [];",
+    between("const pendingAdhocIds = new Set();", "function saveMainConsoleSnapshot()"),
+    between("function isScheduledThreadRecord(", "const SCHEDULED_SORT_STORAGE_KEY"),
     between("let lastThreadMarkup =", "function openScheduleAsThread"),
     between("const THREAD_FETCH_TIMEOUT_MS =", "function updateFloatingPill()"),
     between("const CHAT_STATUS_TIMEOUT_MS =", "function copySelectOptions"),
