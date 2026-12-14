@@ -1,5 +1,6 @@
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
 mod routes;
+mod schema;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -94,7 +95,7 @@ impl Ledger {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=ON;",
         )?;
-        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute_batch(schema::SCHEMA)?;
         Ok(Self(conn))
     }
     fn write<T>(&mut self, action: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {

@@ -1,3 +1,4 @@
+pub(super) const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS backlog_items (
  seq INTEGER PRIMARY KEY AUTOINCREMENT,
  id TEXT GENERATED ALWAYS AS (printf('BL-%04d',seq)) STORED UNIQUE,
@@ -39,3 +40,4 @@ CREATE TRIGGER IF NOT EXISTS immutable_events BEFORE UPDATE ON backlog_events
 CREATE TABLE IF NOT EXISTS backlog_sync (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_reconciled_at TEXT NOT NULL, degraded TEXT
 );
+";
