@@ -64,6 +64,7 @@ pub mod model_drift;
 pub mod model_registry;
 pub mod modular_choices;
 pub mod native_harness;
+mod oss_harvest;
 mod pace;
 pub mod pairing_auth;
 mod file_policy;
@@ -134,8 +135,7 @@ pub mod workspace_lease;
 pub mod workspace_routes;
 #[cfg(unix)]
 mod unix_dir;
-pub mod worktrees;
-pub use api::{Conditional, live_status, live_status_conditional};
-
 #[cfg(windows)]
 mod volume;
+pub mod worktrees;
+pub use api::{Conditional, live_status, live_status_conditional};

@@ -81047,68 +81047,68 @@ function openServerOrigin(raw) {
 
   const CURATED_IMPROVEMENT_LOOPS = [
     {
-      id: DESIGN_AUDITOR_LOOP_ID,
-      category: LOOP_CAT_IMPROVEMENT,
+      id: DESIGN_AUDITOR_LOOP_ID, category: LOOP_CAT_IMPROVEMENT,
       name: "Design Cohesiveness & Ways-of-Working Auditor",
       desc: "Checks recent changes against Orbis engineering and design rules.",
       enabled: false,
-      cadence: "0 */6 * * *",
-      provider: "auto",
+      cadence: "0 */6 * * *", provider: "auto",
       prompt: "Read docs/WAYS_OF_WORKING.md. Audit recent commits, affected UI panels, HTTP routes, and documentation together. Check long-term viability, end-to-end planning, in-app editing and custom creation, named constants with units, Rust's #![forbid(unsafe_code)], honest unknowns, plain user-facing language, and parity between dark and light themes. Report each verified finding with severity, file:line evidence, user impact, and the smallest coherent fix. State any gaps in what you could verify. Report findings without changing files."
     },
     {
-      id: "ui_design_guide",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "ui_design_guide", category: LOOP_CAT_IMPROVEMENT,
       name: "UI Design Guide",
       desc: "Audits UI styling, accessibility contrast, and layout responsiveness against docs/ui-design-guide.md.",
-      cadence: "0 */2 * * *",
-      provider: "auto",
+      cadence: "0 */2 * * *", provider: "auto",
       prompt: "Audit the Fleet Watch web UI on desktop and mobile viewports for visual consistency, WCAG contrast, 42px touch targets, and zero-jargon copy against docs/ui-design-guide.md. Report concrete layout or usability regressions with file:line references and propose minimal safe fixes."
     },
     {
-      id: "smart_glasses_perf",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "smart_glasses_perf", category: LOOP_CAT_IMPROVEMENT,
       name: "Smart-Glasses Performance",
       desc: "Tracks low-RAM memory footprint, binary size, and mobile/smart-glasses latency budgets.",
-      cadence: "0 */4 * * *",
-      provider: "auto",
+      cadence: "0 */4 * * *", provider: "auto",
       prompt: "Benchmark Fleet Watch memory footprint, 1-bit binary compact vector RAM usage, binary size, and end-to-end wearable/mobile response latency. Flag any memory regression above target budgets and log actionable optimization items."
     },
     {
-      id: "rag_quality",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "rag_quality", category: LOOP_CAT_IMPROVEMENT,
       name: "RAG Quality",
       desc: "Evaluates hybrid and compact retrieval recall, index freshness, and snippet grounding quality.",
-      cadence: "0 */3 * * *",
-      provider: "auto",
+      cadence: "0 */3 * * *", provider: "auto",
       prompt: "Evaluate hybrid FTS5 + BGE-small retrieval precision and recall@k across recent Fleet Watch queries. Identify stale or duplicate chunks for pruning and verify zero secret leakage in indexed documents."
     },
     {
-      id: "docs_links_hygiene",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "docs_links_hygiene", category: LOOP_CAT_IMPROVEMENT,
       name: "Docs & Links Hygiene",
       desc: "Verifies documentation cross-links, architecture guides, and stale reference cleanup.",
-      cadence: "0 */6 * * *",
-      provider: "auto",
+      cadence: "0 */6 * * *", provider: "auto",
       prompt: "Compare recent merged commits on main against the architecture docs, README, and operational docs. List stale counts, broken links, or missing capability notes for clean refresh."
     },
     {
-      id: "oss_privacy_security",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "oss_privacy_security", category: LOOP_CAT_IMPROVEMENT,
       name: "OSS Privacy & Security",
       desc: "Scans for credential leaks, host-specific paths, unsafe blocks, and OSS licensing invariants.",
-      cadence: "0 */6 * * *",
-      provider: "auto",
+      cadence: "0 */6 * * *", provider: "auto",
       prompt: "Verify secret redaction patterns, local-only zero phone-home invariants, host-specific path privacy guards, and active pre-tool safety hook coverage. Report any unredacted credential patterns or unprotected outbound calls."
     },
     {
-      id: "competitor_parity",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "competitor_parity", category: LOOP_CAT_IMPROVEMENT,
       name: "Competitor Parity",
       desc: "Compares token-efficiency features and workflow capabilities against external tooling.",
-      cadence: "0 */12 * * *",
-      provider: "auto",
+      cadence: "0 */12 * * *", provider: "auto",
       prompt: "Review Fleet Watch open-source capability parity and token-efficiency features against current agent-orchestration workflows and surface the top 3 high-leverage, low-complexity improvements."
+    },
+    {
+      id: "oss_competitor_harvest", category: LOOP_CAT_IMPROVEMENT,
+      name: "OSS Competitor & Ecosystem Harvest", cadence: "0 3 * * 0", provider: "auto",
+      desc: "Weekly read-only watch of open-source competitors for permissively licensed code or crates Orbis can adopt.",
+      prompt:
+        "Monitor open-source competitors and adjacent projects for permissively licensed code, crates or modules Orbis " +
+        "can adopt for higher efficiency. First read docs/ARCHITECTURE_MAP.md and docs/FEATURE_CATALOG.md and skip " +
+        "anything Orbis already ships. Watchlist: multi-agent coding and worktree tools (OpenCode, OpenHands, Aider, " +
+        "amux); local inference and routing (llama.cpp, vLLM, DeepEval, LiteLLM, GLiClass, ort); Rust systems and ML " +
+        "crates relevant to the daemon. Check only releases, commits and changelogs since the last run. Rank " +
+        "candidates by measurable gain (latency, RAM, tokens, binary size) against adoption cost, and deduplicate " +
+        "against open backlog items. Each proposal states the gain, the Orbis module it touches, and the license " +
+        "evidence required by the rules above."
     }
   ];
 
