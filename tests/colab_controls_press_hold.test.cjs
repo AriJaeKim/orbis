@@ -62,7 +62,7 @@ function jsonResponse(status, body) {
 function colabHarness() {
   const toasts = [];
   const calls = [];
-  const routes = { "/v1/colab/start": [], "/v1/colab/stop": [], "/v1/colab/status": [] };
+  const routes = { "/v1/colab/start": [], "/v1/colab/stop": [], "/v1/colab/status": [], "/v1/colab/clear-lock": [] };
   const timers = [];
   let clock = 1_000_000;
   const ctx = {
@@ -86,12 +86,13 @@ function colabHarness() {
       const next = queue.length > 1 ? queue.shift() : queue[0];
       assert.ok(next, `no response queued for ${url}`);
       if (next instanceof Error) throw next;
-      return typeof next === "function" ? next() : next;
+      return typeof next === "function" ? next(init) : next;
     },
   };
   ctx.window = ctx;
   ctx.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
   ctx.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].fn = null; };
+  ctx.AbortController = AbortController;
   vm.createContext(ctx);
   vm.runInContext(colabSource, ctx);
   return {
@@ -365,7 +366,7 @@ function holdHarness(extra) {
   const down = (props) => root.dispatch("pointerdown", Object.assign({ pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 100, clientY: 100, target: label }, props));
   const move = (props) => root.dispatch("pointermove", Object.assign({ pointerId: 1, clientX: 100, clientY: 100 }, props));
   const up = (props) => root.dispatch("pointerup", Object.assign({ pointerId: 1, target: label }, props));
-  const click = (props) => root.dispatch("click", Object.assign({ target: label }, props));
+  const click = (props) => root.dispatch("click", Object.assign({ target: label, detail: 1 }, props));
   return { ctx, recognizer, root, doc, win, card, label, outside, fired, taps, advance, down, move, up, click, pending, vibrations: () => vibrations };
 }
 
@@ -513,4 +514,147 @@ test("destroy removes every listener and clears pending timers", () => {
   h.down();
   h.advance(1000);
   assert.equal(h.fired.length, 1);
+});
+
+// ---------------------------------------------------------------- review hardening (P2 findings)
+
+test("Start stays disabled and locked while the post-empty-start status poll runs", async () => {
+  const h = colabHarness();
+  h.routes["/v1/colab/start"].push(jsonResponse(200, {}));
+  h.routes["/v1/colab/status"].push(jsonResponse(200, { status: "starting", gpu_tier: "t4" }), jsonResponse(200, { status: "running", gpu_tier: "t4" }));
+  await h.ctx.__fwColabStartAction("t4");
+  assert.equal(h.ctx.__fwColabActionBusy, "watch");
+  assert.match(h.html(), /data-colab-action="start" disabled aria-busy="true"/);
+  assert.equal(await h.ctx.__fwColabStartAction("t4"), false, "a second POST cannot fire before the first poll returns");
+  assert.equal(await h.ctx.__fwColabStopAction(), false);
+  assert.equal(h.starts(), 1);
+  await h.runTimers(); await flush();
+  assert.equal(h.ctx.__fwColabActionBusy, "watch", "still polling while the daemon reports starting");
+  await h.runTimers(); await flush();
+  assert.equal(h.ctx.__fwColabActionBusy, false);
+  assert.equal(h.rt().busy, false);
+  assert.match(h.html(), /Running · T4/);
+});
+
+test("a cancelled or superseded status poll is discarded before it commits runtime state", async () => {
+  const h = colabHarness();
+  let release;
+  h.routes["/v1/colab/status"].push(() => new Promise((r) => { release = () => r(jsonResponse(200, { status: "running", gpu_tier: "t4" })); }));
+  h.ctx.__fwColabRuntime = { status: "starting", gpu_tier: "t4", busy: "starting" };
+  let live = true;
+  const pending = h.ctx.__fwRefreshColabStatus(true, () => live);
+  await flush();
+  live = false; // the watch was cancelled (token bumped) while the fetch was in flight
+  release();
+  assert.equal(await pending, null);
+  assert.equal(h.rt().status, "starting", "the stale response did not overwrite the runtime");
+
+  // A newer forced refresh wins over an older response that lands late.
+  let releaseOld;
+  h.routes["/v1/colab/status"].length = 0;
+  h.routes["/v1/colab/status"].push(
+    () => new Promise((r) => { releaseOld = () => r(jsonResponse(200, { status: "stopped", gpu_tier: "t4" })); }),
+    jsonResponse(200, { status: "running", gpu_tier: "t4" }),
+  );
+  const older = h.ctx.__fwRefreshColabStatus(true);
+  await flush();
+  await h.ctx.__fwRefreshColabStatus(true);
+  releaseOld();
+  await older;
+  assert.equal(h.rt().status, "running");
+});
+
+test("a hung status fetch is aborted by the per-request timeout", async () => {
+  const h = colabHarness();
+  let aborted = false;
+  h.routes["/v1/colab/status"].push((init) => new Promise((_, reject) => {
+    init.signal.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")); });
+  }));
+  const pending = h.ctx.__fwRefreshColabStatus(true);
+  await flush();
+  assert.equal(aborted, false);
+  await h.runTimers(); // the 15 s abort timer
+  assert.equal(await pending, null);
+  assert.equal(aborted, true);
+  assert.match(h.rt().status_error, /could not reach \/v1\/colab\/status/);
+});
+
+test("Colab Stop keeps Stopping until the daemon reports stopped", async () => {
+  const h = colabHarness();
+  h.ctx.__fwColabRuntime = { status: "running", gpu_tier: "t4", busy: false };
+  h.routes["/v1/colab/stop"].push(jsonResponse(200, { status: "stopping", gpu_tier: "t4" }));
+  h.routes["/v1/colab/status"].push(jsonResponse(200, { status: "stopping", gpu_tier: "t4" }), jsonResponse(200, { status: "stopped", gpu_tier: "t4" }));
+  const done = h.ctx.__fwColabStopAction();
+  for (let i = 0; i < 6; i += 1) { await flush(); await h.runTimers(); }
+  await done;
+  assert.ok(h.toasts.includes("Colab is stopping…"));
+  assert.ok(!h.toasts.some((t) => /Colab stopped/.test(t) && t !== "Colab stopped"));
+  assert.equal(h.rt().status, "stopped");
+  assert.equal(h.ctx.__fwColabActionBusy, false);
+  h.ctx.__fwColabRuntime = { status: "stopping", gpu_tier: "t4", busy: false };
+  assert.match(h.html(), /Stopping…/);
+  assert.doesNotMatch(h.html(), /data-colab-action="start"(?![^>]*disabled)/);
+});
+
+test("Clear Lock button appears for an admission/teardown lock error and clears it", async () => {
+  const h = colabHarness();
+  h.ctx.__fwColabRuntime = { status: "stopped", gpu_tier: "t4", busy: false, last_error: "colab start failed: admission lock held by a dead run" };
+  assert.match(h.html(), /data-colab-action="clear-lock"[^>]*>Clear Lock</);
+  h.ctx.__fwColabRuntime = { status: "stopped", gpu_tier: "t4", busy: false, last_error: "colab start failed (exit 1): quota" };
+  assert.doesNotMatch(h.html(), /clear-lock/);
+  h.ctx.__fwColabRuntime = { status: "stopped", gpu_tier: "t4", busy: false, last_error: "teardown unverified; admission lock present" };
+  h.routes["/v1/colab/clear-lock"].push(jsonResponse(200, { status: "stopped", gpu_tier: "t4" }));
+  h.routes["/v1/colab/status"].push(jsonResponse(200, { status: "stopped", gpu_tier: "t4" }));
+  await h.ctx.__fwColabClearLockAction();
+  const call = h.calls.find((c) => c.url === "/v1/colab/clear-lock");
+  assert.equal(call.method, "POST");
+  assert.equal(h.toasts.at(-1), "Colab lock cleared");
+  assert.equal(h.rt().last_error, undefined);
+  assert.doesNotMatch(h.html(), /clear-lock|data-colab-last-error/);
+  assert.equal(h.ctx.__fwColabActionBusy, false);
+});
+
+test("Clear Lock refused with 409 keeps the lock error and shows why", async () => {
+  const h = colabHarness();
+  h.ctx.__fwColabRuntime = { status: "stopped", gpu_tier: "t4", busy: false, last_error: "admission lock held" };
+  h.routes["/v1/colab/clear-lock"].push(jsonResponse(409, { error: { code: "colab_state_conflict", message: "a Colab runner is still active" } }));
+  h.routes["/v1/colab/status"].push(jsonResponse(200, { status: "stopped", gpu_tier: "t4", last_error: "admission lock held" }));
+  await h.ctx.__fwColabClearLockAction();
+  assert.match(h.toasts.at(-1), /^Could not clear the Colab lock: a Colab runner is still active \[colab_state_conflict, HTTP 409\]$/);
+  const out = h.html();
+  assert.match(out, /data-colab-last-error[^>]*>admission lock held · Clear lock refused: a Colab runner is still active/);
+  assert.match(out, /data-colab-action="clear-lock"/);
+});
+
+test("press-hold swallows only the pointer release click, never a keyboard click", () => {
+  const h = holdHarness();
+  h.down(); h.advance(450); h.up();
+  const kbd = h.click({ detail: 0 });
+  assert.equal(kbd.defaultPrevented, false, "keyboard click (detail 0) is not swallowed");
+  assert.equal(h.taps.length, 1);
+  const released = h.click({ detail: 1 });
+  assert.equal(released.defaultPrevented, true, "the pointer release click still is");
+  assert.equal(h.taps.length, 1);
+});
+
+test("a second pointer outside the root cancels the hold; the document listener is cleaned up", () => {
+  const h = holdHarness();
+  assert.equal(h.doc.listeners.filter((l) => l.type === "pointerdown").length, 0, "nothing attached while idle");
+  h.down();
+  assert.equal(h.doc.listeners.filter((l) => l.type === "pointerdown").length, 1);
+  h.doc.dispatch("pointerdown", { pointerId: 9, isPrimary: false, target: h.outside });
+  assert.equal(h.card.classList.contains("fw-hold-pressing"), false);
+  h.advance(1000);
+  assert.equal(h.fired.length, 0);
+  assert.equal(h.pending.size, 0);
+  assert.equal(h.doc.listeners.filter((l) => l.type === "pointerdown").length, 0, "cancelled: listener removed");
+  // Normal fire and release also detach it; the same pointer on the document does not cancel.
+  h.down({ pointerId: 2 });
+  h.doc.dispatch("pointerdown", { pointerId: 2, target: h.label });
+  h.advance(450);
+  assert.equal(h.fired.length, 1);
+  assert.equal(h.doc.listeners.filter((l) => l.type === "pointerdown").length, 0, "fired: listener removed");
+  h.up({ pointerId: 2 });
+  h.down({ pointerId: 3 }); h.up({ pointerId: 3 });
+  assert.equal(h.doc.listeners.filter((l) => l.type === "pointerdown").length, 0, "released: listener removed");
 });

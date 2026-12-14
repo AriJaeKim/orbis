@@ -8,7 +8,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 6 |
 | API route families | 79 |
-| Route literals and prefixes | 223 |
+| Route literals and prefixes | 224 |
 | MCP tools | 49 |
 | CLI commands | 12 |
 | Web tabs | 5 |
@@ -77,7 +77,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 | Capability | API entry points |
 | --- | --- |
 | Colab pacing | `/api/colab/pacing`, `/v1/colab/pacing` |
-| Colab runtime | `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
+| Colab runtime | `/v1/colab/clear-lock`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
 | Delegation balance policy | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |
 | Pacing modes | `/v1/pacing`, `/v1/providers/pacing-mode` |
 | Usage meters & token economics | `/v1/token-economics` |
