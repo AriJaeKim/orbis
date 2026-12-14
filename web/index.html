@@ -14154,10 +14154,12 @@ window.__fwCreatePressHold = fwCreatePressHold;
   display: none;
 }
 #orchPage.is-docked-main .orch-entry:not([data-kind="user"]) {
-  background: transparent;
-  border: none;
-  padding: 4px 2px;
-  max-width: 100%;
+  align-self: flex-start;
+  max-width: min(86%, 680px);
+  background: color-mix(in srgb, var(--bg-card, #1d1f24) 90%, #ffffff 4%);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  border-radius: 22px 22px 22px 6px;
+  padding: 12px 16px;
 }
 #orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong {
   display: inline-flex;
@@ -36192,8 +36194,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         row.appendChild(pendRow);
       }
       const workingEl = document.getElementById("fwOrchWorkingBubble");
+      const liveFeedEl = stream.querySelector("#fwMainConsoleLiveFeed");
       if (meta && meta.insertBeforeWorking && workingEl && workingEl.parentNode === stream) {
         stream.insertBefore(row, workingEl);
+      } else if (liveFeedEl && liveFeedEl.parentNode === stream) {
+        stream.insertBefore(row, liveFeedEl);
       } else {
         stream.append(row);
       }
@@ -36639,8 +36644,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       // dispatch lock so Main Console (e.g. Stay in Console) is never blocked for the full turn.
       opts?.onDispatched?.();
       const liveTurn = window.__fwWorkingTurns?.get(_fwTurnKey(originThreadId)) || null;
-      // This turn may finish while another thread is on screen; only the origin thread's view is touched then.
-      const onOrigin = () => !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
+      // Keep showing the reply bubble in Main Console when Stay in Console routed to a background thread.
+      const onOrigin = () => {
+        const viewed = String(window.__fwActiveChatThreadId || "");
+        return !originThreadId || viewed === originThreadId || (Boolean(stayTargetId) && (!viewed || viewed === "main-console"));
+      };
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
       return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject, targetThreadId: stayTargetId || undefined })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
@@ -73172,7 +73180,17 @@ function fwRecentWork(host, work) {
       tid = "t3:" + id;
     }
 
-    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) return;
+    const renderMainConsoleBubbleReplies = (items) => {
+      if (!Array.isArray(items) || !items.length || typeof window.__fwOrchAddEntry !== "function") return;
+      const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+      const shown = new Set(Array.from(ts?.querySelectorAll('.orch-entry[data-kind="assistant"]') || []).map(el => el.dataset.rawMessage || ""));
+      for (const [sender, content] of items) {
+        const text = String(content || "").trim();
+        if (!text || text === "Tap to open Orbis" || shown.has(text)) continue;
+        shown.add(text); window.__fwOrchAddEntry("assistant", String(sender || "Orbis"), text);
+      }
+    };
+    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) return renderMainConsoleBubbleReplies(bubbleReplies);
     if (tid !== MAIN_CONSOLE_ID && (prevTid === MAIN_CONSOLE_ID || !prevTid)) {
       saveMainConsoleSnapshot();
     }
@@ -73201,6 +73219,7 @@ function fwRecentWork(host, work) {
     try { window.__fwRefreshSideChats?.(); } catch (_) {}
     if (tid === MAIN_CONSOLE_ID) {
       restoreMainConsoleView();
+      renderMainConsoleBubbleReplies(bubbleReplies);
       reattachWorkingTurn((isDockedOrch && orchStream) ? orchStream : streamEl);
       return;
     }
@@ -84111,7 +84130,8 @@ body,
   background: var(--gem-accent-soft, rgba(26, 115, 232, 0.12)) !important;
   color: var(--gem-accent, #1a73e8) !important;
 }
-:root[data-theme="light"] #orchPage.is-docked-main .orch-entry[data-kind="user"] {
+:root[data-theme="light"] #orchPage.is-docked-main .orch-entry[data-kind="user"],
+:root[data-theme="light"] #orchPage.is-docked-main .orch-entry:not([data-kind="user"]) {
   background: var(--gem-surface, #f0f4f9) !important;
   border-color: var(--gem-line, rgba(31, 31, 31, 0.09)) !important;
   color: var(--gem-ink, #1f1f1f) !important;
@@ -94071,9 +94091,10 @@ html.fw-pip-mode body { font-size: 13px; }
     }
     if (!canUse()) return false;
     try {
+      const bubbleSender = manual ? String(sender || "Orbis") : [label && label !== threadId ? label : "", sender || "Orbis"].filter(Boolean).join(" · ");
       const accepted = window.FleetWatchAndroid.notifyMessageBubble(JSON.stringify({
-        threadId, title: String(label || threadId).slice(0, maxLabelChars),
-        sender: String(sender || "Orbis").slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
+        threadId: manual ? threadId : "main-console", title: (manual ? String(label || threadId) : "Main Console").slice(0, maxLabelChars),
+        sender: bubbleSender.slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
         autoExpand: manual || document.hidden || autoFloat, ...(manual ? { manual: true } : {})
       }));
       if (!manual && accepted) remember(key);
@@ -98590,6 +98611,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 :root[data-fw-surface="transparent"] body #orchPage .orch-compose-card,
 :root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-compose-card,
 :root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-entry[data-kind="user"],
+:root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-entry:not([data-kind="user"]),
 :root[data-fw-surface="transparent"] body #orchPageDialog .orch-compose-card,
 :root[data-fw-surface="transparent"] body #orchPageDialog .orch-page-head,
 :root[data-fw-surface="transparent"] body #orchPageDialog .orch-msg,
@@ -98904,7 +98926,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     .machine-swipe-card, .fw-loops-panel, .fw-panel, .fw-declutter-details,
     .timeline-quota-details, details, .fw-gem-activity-card, .orch-pipeline-card,
     .fw-subs-card, .orch-compose-card, #orchPage .orch-compose-card, #orchPage.is-docked-main .orch-compose-card,
-    #orchPage.is-docked-main .orch-entry[data-kind="user"], #orchPageDialog .orch-compose-card, #orchPageDialog .orch-page-head, #orchPageDialog .orch-msg,
+    #orchPage.is-docked-main .orch-entry[data-kind="user"], #orchPage.is-docked-main .orch-entry:not([data-kind="user"]), #orchPageDialog .orch-compose-card, #orchPageDialog .orch-page-head, #orchPageDialog .orch-msg,
     #orchPageDialog .orch-floating-pill, #orchPageDialog .fw-working-bubble, .orch-floating-pill, .fw-chats-floating-pill,
     #sideChat, .orch-side-chat-pill, .fw-ov-pill-bar, .fw-gemini-chip, .fw-p3-row,
     .list-row, .switch-row, .fw-loop-card, .fw-loop-mini-row,
