@@ -4,6 +4,7 @@ pub mod auth_store;
 pub mod ad_hoc;
 pub mod auto_policy;
 pub mod auto_router;
+pub mod backlog;
 mod balance_input;
 mod calibration;
 pub mod attachments_routes;
