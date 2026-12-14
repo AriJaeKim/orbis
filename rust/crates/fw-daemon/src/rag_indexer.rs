@@ -686,10 +686,12 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
     let mut bytes = 0;
     crate::rag_rebuild::write_index(path, deadline, "sync_timeout", |tx| {
         let repos = tx
-            .prepare("SELECT name,root FROM repos LIMIT 65")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .prepare("SELECT name,root FROM repos LIMIT ?")?
+            .query_map([(file_policy::MAX_REPOS + 1) as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if repos.is_empty() || repos.len() > 64 {
+        if repos.is_empty() || repos.len() > file_policy::MAX_REPOS {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let edges: bool = tx.query_row(
@@ -725,21 +727,9 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
             if old.len() > MAX_ENTRIES {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let allowed = |p: &Path| {
-                !personal_rag::blocked(p, &excluded)
-                    && !p.components().any(|c| {
-                        matches!(
-                            c.as_os_str()
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .as_str(),
-                            "venvs" | ".venvs" | "backups"
-                        )
-                    })
-                    && file_policy::visible_path(p, &visibility)
-            };
+            let allowed = |p: &Path| file_policy::index_visible(p, &visibility, &excluded);
             let mut dirs = Vec::new();
-            if allowed(root) {
+            if allowed(root) && storage::verify_dir_no_reparse(root).is_ok() {
                 dirs.push(root.to_owned());
             }
             while let Some(dir) = dirs.pop() {
@@ -773,6 +763,10 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
                         .to_string_lossy()
                         .replace('\\', "/");
                     let data = storage::read(&path, MAX_FILE).map_err(io_error)?;
+                    if !allowed(&path) || !storage::regular_exists_no_follow(&path).unwrap_or(false)
+                    {
+                        continue;
+                    }
                     bytes += data.len();
                     if bytes > MAX_BYTES {
                         return Err(rusqlite::Error::InvalidQuery);
@@ -894,6 +888,9 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[cfg(test)]
+mod retrieval;
 
 #[cfg(test)]
 mod tests {
@@ -1068,16 +1065,16 @@ mod tests {
     const TEST_TICK: Duration = Duration::from_millis(40);
     const TEST_POLL: Duration = Duration::from_millis(5);
 
-    struct AutoFixture {
+    pub(super) struct AutoFixture {
         _fixture: Fixture,
-        root: PathBuf,
-        path: PathBuf,
-        store: RagPolicyStore,
-        state: Arc<SyncJob>,
+        pub(super) root: PathBuf,
+        pub(super) path: PathBuf,
+        pub(super) store: RagPolicyStore,
+        pub(super) state: Arc<SyncJob>,
     }
 
     impl AutoFixture {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let fixture = Fixture::new();
             let dir = storage::tests::temp_root(label);
             let path = dir.join("symbols.sqlite3");
@@ -1120,7 +1117,7 @@ mod tests {
             self.state.1.lock().unwrap().skipped_reason
         }
 
-        fn files(&self) -> i64 {
+        pub(super) fn files(&self) -> i64 {
             let db = rusqlite::Connection::open(&self.path).unwrap();
             db.busy_timeout(TEST_WAIT).unwrap();
             db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))
