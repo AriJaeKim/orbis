@@ -1,0 +1,722 @@
+{
+  "bindings": {
+    "Import & Export": [
+      "openExportConfigs",
+      "btn(\"Export Configs (MD)\", \"\", openExportConfigs",
+      "/api/export/configs-md"
+    ],
+    "Auto Mode Policy & Routing Matrix": [
+      "fwAutoPolicyReloadBtn",
+      "onclick: loadAndRenderPolicy",
+      "/api/auto/policy"
+    ]
+  },
+  "gaps": [
+    {
+      "surface": "API route families",
+      "status": "Built / Unwired",
+      "items": [
+        "/api/orchestrator",
+        "/v1/harness"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "if options.harness.enabled {",
+      "note": "Confirm the native harness is enabled for prompt execution."
+    },
+    {
+      "surface": "API route families",
+      "status": "Built / Unwired",
+      "items": [
+        "/v1/delegates"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "SessionService::with_optional_runner(store, runner)",
+      "note": "Confirm a delegate runner is configured."
+    },
+    {
+      "surface": "API route families",
+      "status": "Built / Unwired",
+      "items": [
+        "/v1/prs"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "if options.pr_watch_enabled {",
+      "note": "Confirm PR polling is enabled."
+    },
+    {
+      "surface": "API route families",
+      "status": "Built / Unwired",
+      "items": [
+        "/v1/worktrees"
+      ],
+      "source": "rust/crates/fw-daemon/src/worktrees.rs",
+      "source_token": "if section[CONFIG_ENABLED] != Value::Bool(true)",
+      "note": "Confirm worktree management is enabled."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/api/hooks"
+      ],
+      "source": "rust/crates/fw-daemon/src/web_host_routes.rs",
+      "route": "/api/hooks/toggle",
+      "source_token": "HOOKS_TOGGLES_FILE_NAME: &str = \"hooks_toggles.json\"",
+      "note": "An overlay write cannot establish hook registration."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/projects"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "setCreatedProjects((prev) => [project, ...prev])",
+      "note": "Verify desktop projects survive a restart."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/updater"
+      ],
+      "source": "desktop/src/UpdatesPanel.tsx",
+      "source_token": "This window never rolls back.",
+      "note": "Desktop rollback requires a separate command."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/colab"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "\"/v1/colab/pacing\" | \"/api/colab/pacing\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/feature-requests"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "| \"/api/feature-requests\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/file-policy"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "\"/v1/file-policy\" | \"/api/file-policy\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/loops"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "LOOPS_CATALOG_PATH | LEGACY_LOOPS_CATALOG_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/memory-files"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "path == \"/v1/memory-files\" || path == \"/api/memory-files\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/models"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "MODEL_CATALOG_PATH | \"/api/models\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/projects"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "\"/v1/projects\" | \"/api/projects\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/schedules"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "SCHEDULES_PATH | LEGACY_FW_SCHEDULES_PATH | API_SCHEDULES_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/standalone"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "| crate::standalone_cutover_route::API_STANDALONE_CUTOVER_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/threads"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "\"/v1/threads\" | \"/api/threads\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/auto"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/backlog"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "| \"/v1/backlog\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/export"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "| crate::export_import_routes::LEGACY_EXPORT_CONFIGS_MD_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/fleet"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "FLEET_PEERS_PATH | crate::live_routes::LEGACY_FLEET_PEERS_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/import"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "| crate::export_import_routes::LEGACY_IMPORT_SERVICE_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/prompt"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "V1_PROMPT_HISTORY_PATH | API_PROMPT_HISTORY_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/regression"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "| crate::regression::LEGACY_REGRESSION_SUMMARY_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/scripts"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "CUSTOM_SCRIPTS_PATH | \"/v1/custom-scripts\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/t3"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "\"/v1/integrations/t3/quota-source\" | \"/v1/t3/quota\"",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/v1/tailscale"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "source_token": "TAILSCALE_STATUS_PATH | crate::tailscale::API_TAILSCALE_STATUS_PATH",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/schedules",
+        "/v1/loops"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "route": "/v1/loops/catalog",
+      "source_token": "Box::new(crate::schedules::RecordOnlyDispatcher)",
+      "note": "Distinguish enrollment, recording and actual execution."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "collab_fetch",
+        "collab_headers",
+        "collab_post",
+        "collab_read",
+        "collab_status",
+        "roster_status"
+      ],
+      "source": "rust/crates/fw-mcp/src/tools/mod.rs",
+      "source_token": "if collab_file.is_some() {",
+      "note": "Configure a collaboration channel."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "lesson_get",
+        "lesson_list",
+        "lesson_match",
+        "lesson_propose",
+        "lesson_search",
+        "lesson_status",
+        "lesson_verify"
+      ],
+      "source": "rust/crates/fw-mcp/src/tools/lesson_tools/config.rs",
+      "source_token": "if !mcp_tools_enabled || mode == CoachMode::Off",
+      "note": "Check lesson tooling and agent permissions."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "mcp_server_update"
+      ],
+      "source": "rust/crates/fw-mcp/src/tools/mod.rs",
+      "source_token": "if mcp_manager_tools::mcp_tool_enabled(skill_dir)",
+      "note": "Confirm server management is enabled."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "ci_logs",
+        "ci_rerun",
+        "pr_list",
+        "pr_unwatch",
+        "pr_watch"
+      ],
+      "source": "rust/crates/fw-mcp/src/tools/mod.rs",
+      "source_token": "if pr_tools::enabled(skill_dir)",
+      "note": "Check PR and CI tool configuration."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "queue_status"
+      ],
+      "source": "rust/crates/fw-mcp/src/tools/queue_status.rs",
+      "source_token": "\"reason\": \"queue_not_configured\"",
+      "note": "Configure the queue file."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "delegate_task"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "SessionService::with_optional_runner(store, runner)",
+      "note": "Confirm a delegate runner is configured."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "worktree_create",
+        "worktree_list",
+        "worktree_remove"
+      ],
+      "source": "rust/crates/fw-daemon/src/worktrees.rs",
+      "source_token": "if section[CONFIG_ENABLED] != Value::Bool(true)",
+      "note": "Enable worktree management."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "schedule_list",
+        "schedule_delete"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "else if options.schedules.enabled && http.is_some()",
+      "note": "Enable daemon scheduling."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "thread_launch",
+        "thread_send"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "SessionService::with_optional_runner(store, runner)",
+      "note": "Verify execution with a configured runner after creating records."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "schedule_task"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "Box::new(crate::schedules::RecordOnlyDispatcher)",
+      "note": "Verify execution with a configured runner after creating records."
+    },
+    {
+      "surface": "CLI commands",
+      "status": "Built / Unwired",
+      "items": [
+        "version"
+      ],
+      "source": "rust/crates/fw-cli/src/lib.rs",
+      "source_token": "\"version\" => run_version(",
+      "note": "Local utilities and separate release or opt-in harness workflows."
+    },
+    {
+      "surface": "CLI commands",
+      "status": "Built / Unwired",
+      "items": [
+        "compact-output"
+      ],
+      "source": "rust/crates/fw-cli/src/lib.rs",
+      "source_token": "\"compact-output\" => compact_output::run(",
+      "note": "Local utilities and separate release or opt-in harness workflows."
+    },
+    {
+      "surface": "CLI commands",
+      "status": "Built / Unwired",
+      "items": [
+        "update"
+      ],
+      "source": "rust/crates/fw-cli/src/lib.rs",
+      "source_token": "\"update\" => update::run_update_cmd(",
+      "note": "Local utilities and separate release or opt-in harness workflows."
+    },
+    {
+      "surface": "CLI commands",
+      "status": "Built / Unwired",
+      "items": [
+        "harness"
+      ],
+      "source": "rust/crates/fw-cli/src/lib.rs",
+      "source_token": "\"harness\" => harness::run(",
+      "note": "Local utilities and separate release or opt-in harness workflows."
+    },
+    {
+      "surface": "Web tabs",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "chats"
+      ],
+      "source": "web/index.html",
+      "source_token": "if (key !== \"delegates\" && threadPolls.get(key) === poll)",
+      "note": "Check the error fallback for delegate polling."
+    },
+    {
+      "surface": "Web tabs",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "monitor"
+      ],
+      "source": "web/index.html",
+      "source_token": "if (t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();",
+      "note": "Check background polling when the Monitor tab is hidden."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Dead / Legacy",
+      "items": [
+        "Providers & Models"
+      ],
+      "source": "web/index.html",
+      "source_token": "id=\"settingsProvidersGroup\"",
+      "note": "Consolidate duplicate controls after checking both entry points."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Dead / Legacy",
+      "items": [
+        "Experience Level"
+      ],
+      "source": "web/index.html",
+      "source_token": "id=\"customizeModeGroup\"",
+      "note": "Consolidate duplicate controls after checking both entry points."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Engine Limits & Refill"
+      ],
+      "source": "web/index.html",
+      "route": "/v1/toggles",
+      "source_token": "Object.assign(payload.engine_settings, w2.engine_settings)",
+      "note": "Verify engine fields persist after applying the patch."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Pro Routing Rules"
+      ],
+      "source": "web/index.html",
+      "route": "/v1/toggles",
+      "source_token": "payload.routing_rules = w2.routing_rules",
+      "note": "Match the routing field to the daemon patch schema."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "RAG Engine Type"
+      ],
+      "source": "web/index.html",
+      "route": "/v1/rag/engine",
+      "source_token": "engine === \"external_http\" ? { engine, external_url:",
+      "note": "Verify retrieval uses the selected engine after saving."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Improvement & 24/7 Autopilot Loops"
+      ],
+      "source": "rust/crates/fw-daemon/src/schedules/service.rs",
+      "source_token": "if !entry.opted_in || !entry.enabled",
+      "note": "Show enrollment and actual runner state separately from enabled flags."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Hook Timers & Custom Scripts"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "if options.hook_timers.enabled && http.is_some()",
+      "note": "Check timer worker enablement separately from script configuration."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Quick Connect"
+      ],
+      "source": "web/index.html",
+      "source_token": "openScriptModal(r.provider, plat, installBtn)",
+      "note": "Provider installation requires running the displayed script manually."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Safety & Hooks"
+      ],
+      "source": "rust/crates/fw-daemon/src/web_host_routes.rs",
+      "source_token": "HOOKS_TOGGLES_FILE_NAME: &str = \"hooks_toggles.json\"",
+      "note": "Verify host registration and enforcement after editing policies."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Install / Connect Your Own Core"
+      ],
+      "source": "web/index.html",
+      "source_token": "Unverified: local binary and unix-socket paths cannot be checked from the browser.",
+      "note": "The browser checks network endpoints via /healthz but cannot verify local binaries or Unix sockets."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "License & Build"
+      ],
+      "source": "web/index.html",
+      "source_token": "id=\"settingsLicenseTag\">Personal Live",
+      "note": "Distinguish local input checks from remote or license verification."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Per-Provider Granularity"
+      ],
+      "source": "web/index.html",
+      "source_token": "store.set(KEYS.adv, adv)",
+      "note": "Distinguish browser preferences from persistent provider writes."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Pro Operator Envelope"
+      ],
+      "source": "web/index.html",
+      "source_token": "if (r.ok) _proEnvPolicyCache = base;\n      } catch (_) {}",
+      "note": "Surface policy write failures."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Customizability Prompt"
+      ],
+      "source": "web/index.html",
+      "source_token": "box.textContent = \"Saved custom rule:",
+      "note": "Distinguish locally saved rules from applied commands."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Overview"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "setCreatedProjects((prev) => [project, ...prev])",
+      "note": "Check project persistence after a restart."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Timeline"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "setSavedProviders((prev) => [",
+      "note": "Check provider persistence after a restart."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Safety"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "onImport={(fields) => setImportedLicense(importedLicenseSnapshot(fields))}",
+      "note": "Check license persistence after a restart."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Fleet"
+      ],
+      "source": "desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx",
+      "source_token": "saveDynamicRagConfig(config, storage)",
+      "note": "Verify locally saved retrieval settings reach the daemon."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProvidersPacingPanel"
+      ],
+      "source": "desktop/src-tauri/src/lib.rs",
+      "source_token": "providers::apply_override(&registry, &mut overrides,",
+      "note": "Identify window-only pacing overrides."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "TimelinePanel"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "<TimelinePanel snapshot={snap?.data} nowMs={now} />",
+      "note": "Supply timeline lanes."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "UpdatesPanel"
+      ],
+      "source": "desktop/src/UpdatesPanel.tsx",
+      "source_token": "This window never rolls back.",
+      "note": "Verify updater action parity."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Built / Unwired",
+      "items": [
+        "Schedules"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "source_token": "else if options.schedules.enabled && http.is_some()",
+      "note": "Requires daemon scheduling to be enabled."
+    },
+    {
+      "surface": "Mobile shells and screens",
+      "status": "Built / Unwired",
+      "items": [
+        "cuw.companion"
+      ],
+      "source": "android/src/cuw/companion/MainActivity.java",
+      "source_token": "new Intent(Intent.ACTION_VIEW, Uri.parse(tap.uri))",
+      "note": "Standalone link launcher."
+    },
+    {
+      "surface": "Mobile shells and screens",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ConsoleScreen"
+      ],
+      "source": "mobile/src/api/daemonClient.ts",
+      "route": "/api/orchestrator/chat",
+      "note": "Check prompt execution with the optional executor."
+    }
+  ]
+}

@@ -43,8 +43,8 @@ impl ScheduleStore {
     fn record_with_outputs(
         &self,
         outcomes: &[DispatchedOccurrenceOutcome],
-        outputs: &[String],
-    ) -> Result<Vec<(String, String, String)>, ScheduleError> {
+        outputs: &[Output],
+    ) -> Result<Vec<(String, String, Output)>, ScheduleError> {
         if outcomes.is_empty() {
             return Ok(Vec::new());
         }
@@ -67,9 +67,9 @@ impl ScheduleStore {
                 summary,
             ));
         }
-        self.mutate_and_persist(|staged| {
+        let publications = self.mutate_and_persist(|staged| {
             let mut changed = false;
-            let mut failed_outputs = Vec::new();
+            let mut publications = Vec::new();
             for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary) in
                 prepared
             {
@@ -80,23 +80,12 @@ impl ScheduleStore {
                 if let Some(run) = record.run_history.iter_mut().find(|run| {
                     run.occurrence_id == occurrence_id && run.status == OccurrenceStatus::Pending
                 }) {
-                    if let (Some(output), Some(path)) = (output, self.path.as_deref()) {
-                        let write_res =
-                            output_path(path, schedule_id, occurrence_id).and_then(|file| {
-                                crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-                                crate::storage::atomic(&file, output.as_bytes(), None)?;
-                                Ok(())
-                            });
-                        if let Err(err) = write_res {
-                            eprintln!(
-                                "fw-daemon: schedule output write failed ({schedule_id}/{occurrence_id}): {err}"
-                            );
-                            failed_outputs.push((
-                                schedule_id.to_owned(),
-                                occurrence_id.to_owned(),
-                                output.clone(),
-                            ));
-                        }
+                    if let Some(output) = output {
+                        publications.push((
+                            schedule_id.to_owned(),
+                            occurrence_id.to_owned(),
+                            output,
+                        ));
                     }
                     record.last_outcome = Some(cleaned);
                     run.status = status;
@@ -105,8 +94,46 @@ impl ScheduleStore {
                     changed = true;
                 }
             }
-            Ok((changed, failed_outputs))
-        })
+            Ok((changed, publications))
+        })?;
+        // The receipt is durable before any output becomes visible. Recheck
+        // retention under the lock in case trim/delete won the gap.
+        let Some(path) = self.path.as_deref() else {
+            return Ok(Vec::new());
+        };
+        if publications.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut failed = Vec::new();
+        let result = self.mutate_and_persist(|staged| {
+            for (id, occ, output) in &publications {
+                if !staged
+                    .get(id)
+                    .is_some_and(|r| r.run_history.iter().any(|e| e.occurrence_id == *occ))
+                {
+                    continue;
+                }
+                if let Err(err) = output_path(path, id, occ).and_then(|file| {
+                    crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+                    output.write(&file)
+                }) {
+                    eprintln!("schedule output write failed ({id}/{occ}): {err}");
+                    failed.push((id.clone(), occ.clone(), (*output).clone()));
+                }
+                #[cfg(test)]
+                if std::env::var_os("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT").is_some() {
+                    std::process::exit(43);
+                }
+            }
+            Ok((false, ()))
+        });
+        if result.is_err() {
+            return Ok(publications
+                .into_iter()
+                .map(|(id, occ, out)| (id, occ, out.clone()))
+                .collect());
+        }
+        Ok(failed)
     }
 }
 impl ScheduleService {
@@ -157,7 +184,7 @@ impl ScheduleService {
                     }
                     let res = output_path(path, schedule_id, occurrence_id).and_then(|file| {
                         crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-                        crate::storage::atomic(&file, output.as_bytes(), None)?;
+                        output.write(&file)?;
                         Ok(())
                     });
                     if let Err(err) = res {
@@ -215,14 +242,8 @@ impl ScheduleService {
             } else {
                 run.execution_mode
             };
-            let has_prior_claim = self.store.path.as_deref().is_some_and(|path| {
-                output_path(path, &run.schedule_id, &run.occurrence_id)
-                    .map(|p| p.with_extension("started"))
-                    .and_then(|marker| crate::storage::regular_exists_no_follow(&marker))
-                    .unwrap_or(true)
-            });
-            let must_claim = (effective_mode != ExecutionMode::Direct || has_prior_claim)
-                && self.dispatcher.durable_claim()
+            // A provider can acknowledge a direct run before the batch commits.
+            let must_claim = self.dispatcher.durable_claim()
                 && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
             if must_claim && self.store.path.is_some() {
                 match self.store.claim(run, now_ms) {
@@ -242,8 +263,7 @@ impl ScheduleService {
                                 "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
                             )),
                         };
-                        let output =
-                            sanitize_full(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
+                        let output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
                         match self.store.record_with_outputs(
                             std::slice::from_ref(&outcome),
                             std::slice::from_ref(&output),
@@ -291,8 +311,8 @@ impl ScheduleService {
             let (status, outcome) = match dispatched {
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
-                    outputs.push(sanitize_full(&detail));
-                    let detail = sanitize_outcome(&detail);
+                    outputs.push(Output::new(&detail));
+                    let detail = sanitize_outcome(&crate::harness_api::redact_text(&detail));
                     let text = if detail.is_empty() {
                         SCHEDULE_OUTCOME_OK.to_owned()
                     } else {
@@ -367,23 +387,26 @@ impl ScheduleService {
                         }
                     }
                     if effective_mode == ExecutionMode::Direct
+                        // A provider error cannot establish that submission never happened.
+                        && !must_claim
                         && self.schedule_transient_retry(run, &reason, now_ms)
                     {
-                        // The occurrence stays Pending until its retry finishes.
                         report.retried += 1;
                         continue;
                     }
-                    outputs.push(sanitize_full(&format!(
+                    outputs.push(Output::new(&format!(
                         "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
                     )));
                     report.failed += 1;
                     (
                         OccurrenceStatus::Failed,
-                        sanitize_outcome(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}")),
+                        sanitize_outcome(&crate::harness_api::redact_text(&format!(
+                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                        ))),
                     )
                 }
                 Err(_) => {
-                    outputs.push(SCHEDULE_OUTCOME_PANIC.into());
+                    outputs.push(Output::new(SCHEDULE_OUTCOME_PANIC));
                     report.failed += 1;
                     (OccurrenceStatus::Failed, SCHEDULE_OUTCOME_PANIC.to_owned())
                 }
@@ -441,7 +464,10 @@ impl ScheduleService {
     }
 }
 
-const LIMIT: usize = 64 * 1024;
+#[path = "schedules/artifacts.rs"]
+mod artifacts;
+pub(super) use artifacts::Output;
+use artifacts::*;
 const MARKER: &str = "\n... [truncated at 64 KiB]";
 
 pub(super) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -561,7 +587,15 @@ impl ScheduleStore {
                 if crate::storage::verify_parent_no_reparse(&file).is_err() {
                     continue;
                 }
-                for artifact in [&file, &file.with_extension("started")] {
+                for artifact in [
+                    &file,
+                    &file.with_extension("started"),
+                    &file.with_extension("full"),
+                    &file.with_extension("meta"),
+                ] {
+                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) {
+                        continue;
+                    }
                     if let Err(e) = crate::storage::remove_if_present(artifact)
                         && e.kind() != io::ErrorKind::NotFound
                     {
@@ -586,7 +620,9 @@ impl ScheduleStore {
                     && let Ok(bytes) = crate::storage::read(&file, LIMIT)
                     && let Ok(output) = String::from_utf8(bytes)
                 {
-                    value["run_history"][index]["output"] = output.into();
+                    let row = &mut value["run_history"][index];
+                    row["output"] = output.into();
+                    artifacts::attach_metadata(&file, row);
                 }
             }
         }
