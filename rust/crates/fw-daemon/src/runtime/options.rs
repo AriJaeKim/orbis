@@ -43,6 +43,8 @@ pub struct Options {
     pub environment: RuntimeEnvironment,
     /// Secondary staging process sharing the primary data directory.
     pub shared_state: bool,
+    /// Allow Coach only when Python and the daemon read the same installed config.
+    pub coach: bool,
     /// Served sanitized at `/v1/providers` when the HTTP API is enabled.
     pub providers: Value,
     /// Opt-in Phone PWA & attachment delivery server config (disabled by default).
@@ -247,6 +249,9 @@ impl Options {
         let mut options = Self {
             http,
             shared_state: args.shared_state,
+            coach: root.is_some()
+                && args.config.as_ref().is_none_or(|p| p == &skill.join("config.json"))
+                && config["workflow_rules"]["coach"].is_object(),
             environment: RuntimeEnvironment::Production,
             providers,
             phone_pwa,

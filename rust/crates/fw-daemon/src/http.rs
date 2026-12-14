@@ -5626,11 +5626,7 @@ fn respond_preflighted(
         if let Err(resp) = require_empty_run_body(head.body) {
             return resp;
         }
-        return crate::live_routes::run_coach_tick(
-            rw.map(|r| r.daemon_dir.as_path()).or_else(|| live_services?.daemon_dir.as_deref()),
-            live_services.and_then(|s| s.fw_dir.as_deref()),
-            now,
-        );
+        return crate::live_routes::run_coach_tick(live_services);
     }
     if res == Resource::CoachLessons {
         return crate::coach_lessons::respond(

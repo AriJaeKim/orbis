@@ -192,6 +192,17 @@ fn coach_snapshot_source_and_health_are_independent() {
     }
     std::fs::write(&path, b"{").unwrap();
     assert_eq!(project()["closed_loop"], false);
+    let mut v2 = json!({"version":2,"attempt_at":ts,"last_success_at":ts,"elapsed_s":0.1,"outcome":"success"});
+    std::fs::write(&path, v2.to_string()).unwrap();
+    assert_eq!(project()["closed_loop"], true);
+    let diagnostic = json!({"attempt_at":ts,"outcome":"error","error":"dispatch unavailable"});
+    std::fs::write(root.join("coach_tick_detail.json"), diagnostic.to_string()).unwrap();
+    v2["outcome"] = json!("error");
+    std::fs::write(&path, v2.to_string()).unwrap();
+    assert_eq!(project()["last_error"], "dispatch unavailable");
+    v2["attempt_at"] = json!(ts + 1);
+    std::fs::write(&path, v2.to_string()).unwrap();
+    assert!(project()["last_error"].is_null());
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert_eq!(project()["closed_loop"], false);
@@ -205,11 +216,19 @@ fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
     db.execute_batch(r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
         INSERT INTO events VALUES
         (1,'L000001',1,'proposed','N','{"category":"build","claim":"Review changes"}',1.0),
-        (2,'L000001',2,'verified','TC','{}',2.0),
-        (3,'L000001',3,'l2_pending','coach','{}',3.0);"#).unwrap();
-    let services = LiveServices::new()
+        (2,'L000001',2,'verified','TC','{}',2.0);"#).unwrap();
+    let mut services = LiveServices::new()
         .with_fw_dir(&root)
         .with_daemon_dir(&root);
+    // The response must see a pending event created *during* intake.
+    crate::runtime::coach::tests::fixture(
+        &root,
+        r#"import sqlite3
+with sqlite3.connect(skill / 'lessons.sqlite3') as db:
+    db.execute("INSERT OR IGNORE INTO events VALUES (3,'L000001',3,'l2_pending','coach','{}',3.0)")
+return {'ran': True}"#,
+    );
+    services.coach = Some(Arc::new(crate::runtime::coach::Runner::new(&root, &root)));
     let token = BearerToken::new(TOKEN).unwrap();
     let now = Utc::now();
     let send = |req: Vec<u8>| {
@@ -237,8 +256,8 @@ fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
     assert_eq!(send(http_post(path, b"{}", &auth_hdr())).status, 200);
     let tick = read_coach_tick(&root);
     assert_eq!(tick["pending_l2_count"], 1);
-    assert_eq!(tick["attempt_at"], now.timestamp());
-    assert_eq!(coach_tick_state(&tick, now, true), "manual");
+    assert!(tick["attempt_at"].as_f64().unwrap() >= now.timestamp() as f64);
+    assert_eq!(coach_tick_state(&tick, Utc::now(), true), "manual");
     assert_eq!(
         db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -253,6 +272,20 @@ fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
     assert_eq!(read_coach_tick(&root), auto);
     assert_eq!(coach_tick_state(&read_coach_tick(&root), now, true), "active");
     std::fs::remove_file(auto_path).unwrap();
+    let last_manual = read_coach_tick(&root);
+    crate::runtime::coach::tests::fixture(
+        &root,
+        "return {'ran':True,'loop':{'dispatch':{'error':'queue closed'}}}",
+    );
+    let response = send(http_post(path, b"{}", &auth_hdr()));
+    assert_eq!(response.status, 503);
+    let failure: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(failure["ok"], false);
+    assert_eq!(failure["error"], "tick.loop.dispatch: queue closed");
+    assert_eq!(failure["pending_l2_count"], 1);
+    assert_eq!(failure, read_coach_tick(&root));
+    assert_eq!(failure["last_success_at"], last_manual["last_success_at"]);
+    crate::runtime::coach::tests::fixture(&root, "return {'ran': True}");
     db.execute_batch("ALTER TABLE events RENAME TO unavailable")
         .unwrap();
     assert_eq!(
@@ -262,7 +295,7 @@ fn manual_tick_requires_auth_and_never_promotes_pending_lessons() {
     let failed = read_coach_tick(&root);
     assert_eq!(failed["outcome"], "error");
     assert!(failed["pending_l2_count"].is_null());
-    assert_eq!(failed["last_success_at"], tick["last_success_at"]);
+    assert_eq!(failed["last_success_at"], last_manual["last_success_at"]);
 }
 
 #[test]

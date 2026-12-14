@@ -1,5 +1,6 @@
 //! Daemon entry points and runtime configuration.
 
+pub(crate) mod coach;
 mod config;
 mod daemon_loop;
 mod delegate_runner;
