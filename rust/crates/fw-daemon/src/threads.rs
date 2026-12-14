@@ -12,6 +12,7 @@
 mod clear;
 mod dedup;
 mod delegates;
+pub(crate) mod project_assignment;
 mod handoff;
 mod log_io;
 mod model;

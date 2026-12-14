@@ -7,7 +7,7 @@
 //!
 //! With a [`BearerToken`] configured, `/v1/status`, `/v1/pacing`, `/v1/providers`,
 //! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/t3/quota`, `/v1/colab/pacing`,
-//! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/settings`,
+//! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/clear-lock`, `/v1/colab/settings`,
 //! `/v1/token-economics`, `/v1/telemetry/resources`, `/v1/dispatch/evaluate`, `/v1/coach/lessons`, `/v1/license*`, and
 //! `/v1/events/stream` require `Authorization: Bearer <token>`.
 //! Token economics, resource telemetry, license import, and Colab control mutations always require a configured token.
@@ -46,7 +46,8 @@ use crate::{
         MAX_COACH_WRITE_BODY_BYTES,
     },
     colab_routes::{
-        COLAB_SETTINGS_PATH, COLAB_START_PATH, COLAB_STATUS_PATH, COLAB_STOP_PATH,
+        COLAB_CLEAR_LOCK_PATH, COLAB_SETTINGS_PATH, COLAB_START_PATH, COLAB_STATUS_PATH,
+        COLAB_STOP_PATH,
         ColabController, MAX_COLAB_BODY_BYTES, respond_colab_settings, respond_colab_start,
         respond_colab_status, respond_colab_stop,
     },
@@ -863,6 +864,7 @@ enum Resource<'a> {
     ColabStatus,
     ColabStart,
     ColabStop,
+    ColabClearLock,
     ColabSettings,
     RegressionSummary,
     TokenEconomics,
@@ -1169,6 +1171,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         COLAB_STATUS_PATH => Some(Resource::ColabStatus),
         COLAB_START_PATH => Some(Resource::ColabStart),
         COLAB_STOP_PATH => Some(Resource::ColabStop),
+        COLAB_CLEAR_LOCK_PATH => Some(Resource::ColabClearLock),
         COLAB_SETTINGS_PATH => Some(Resource::ColabSettings),
         UPDATER_STATUS_PATH => Some(Resource::UpdaterStatus),
         UPDATER_CHECK_PATH => Some(Resource::UpdaterCheck),
@@ -1550,6 +1553,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::HarnessPrompt
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
         | Resource::Clarify
@@ -1729,6 +1733,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::HarnessPrompt
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
         | Resource::Clarify
@@ -1809,7 +1814,10 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::HookTimerRun(_) => MAX_HOOK_TIMER_RUN_BODY_BYTES,
         Resource::LicenseImport => MAX_LICENSE_BYTES,
         Resource::HarnessPrompt => MAX_HARNESS_BODY_BYTES,
-        Resource::ColabStart | Resource::ColabStop | Resource::ColabSettings => {
+        Resource::ColabStart
+        | Resource::ColabStop
+        | Resource::ColabClearLock
+        | Resource::ColabSettings => {
             MAX_COLAB_BODY_BYTES
         }
         Resource::UpdaterCheck | Resource::UpdaterRemove | Resource::UpdaterRestore => {
@@ -2379,6 +2387,7 @@ fn representation(
         | Resource::ColabStatus
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::ColabSettings
         | Resource::TokenEconomics
         | Resource::TelemetryResources
@@ -2952,6 +2961,7 @@ fn preflight_head<'a>(
                 | Resource::ProviderAuth
                 | Resource::ColabStart
                 | Resource::ColabStop
+                | Resource::ColabClearLock
                 | Resource::ColabSettings
                 | Resource::RegressionSummary
                 | Resource::FeatureRequests
@@ -6148,6 +6158,9 @@ fn respond_preflighted(
     }
     if res == Resource::ColabStop {
         return respond_colab_stop(head, colab);
+    }
+    if res == Resource::ColabClearLock {
+        return crate::colab_clear_lock::respond_colab_clear_lock(head, colab);
     }
     if res == Resource::ColabSettings {
         return respond_colab_settings(head, colab);
@@ -9526,6 +9539,15 @@ mod tests {
         for key in ["queue", "target"] {
             assert_eq!(p[key], row[key]);
         }
+        assert_eq!(send("PATCH", item, &hdr, json!({"assigned_providers":["Claude","agy"]})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"providers":["codex",null]})).status, 400);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"target":null})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert!(saved["projects"][0].get("providers").is_none());
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
     }

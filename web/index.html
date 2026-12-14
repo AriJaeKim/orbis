@@ -158,6 +158,101 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   return { fwVisibleInterval, fwStopInterval, fwOnResume };
 })();
 </script>
+<style id="fwPressHoldStyle">
+  .fw-hold-pressing { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+    outline: 2px solid transparent; outline-offset: 2px; animation: fwHoldProgress var(--fw-hold-ms, 450ms) linear forwards; }
+  @keyframes fwHoldProgress { from { outline-color: transparent; transform: scale(1); } to { outline-color: var(--accent, #a855f7); transform: scale(0.97); } }
+  .fw-hold-fired { animation: fwHoldFired 360ms ease-out; } @keyframes fwHoldFired { from { box-shadow: 0 0 0 3px var(--accent, #a855f7); } to { box-shadow: 0 0 0 12px transparent; } }
+  @media (prefers-reduced-motion: reduce) { .fw-hold-pressing { animation: none; outline-color: var(--accent, #a855f7); } .fw-hold-fired { animation: none; } }
+</style>
+<script id="fwPressHold">
+/* fw-press-hold:begin */
+// Press-and-hold on Pointer Events: fires once after holdMs within slopPx; the release click is swallowed; ContextMenu / Shift+F10 fire it.
+function fwCreatePressHold(opts) {
+  const o = opts || {}, root = o.root || document, doc = root.ownerDocument || root, win = o.window || doc.defaultView || window;
+  const holdMs = o.holdMs > 0 ? o.holdMs : 450, slopPx = o.slopPx >= 0 ? o.slopPx : 10, clickGraceMs = o.clickGraceMs > 0 ? o.clickGraceMs : 400;
+  const pointerTypes = Array.isArray(o.pointerTypes) ? o.pointerTypes : null, nav = win.navigator;
+  const find = typeof o.find === "function" ? o.find : () => null, findKey = typeof o.findKey === "function" ? o.findKey : find;
+  const onHold = typeof o.onHold === "function" ? o.onHold : () => {}, now = typeof o.now === "function" ? o.now : () => Date.now();
+  const timers = o.timers || { set: (fn, ms) => win.setTimeout(fn, ms), clear: (id) => win.clearTimeout(id) };
+  const vibrate = o.vibrate === false ? null : (typeof o.vibrate === "function" ? o.vibrate : () => { try { if (nav && nav.vibrate) nav.vibrate(18); } catch (_) {} });
+  // swallow: the click that ends a fired hold; cancelledBy: the second pointer's pointerdown that already cancelled.
+  let press = null, swallow = null, cancelledBy = null;
+  const flashTimers = new Set(), listeners = [];
+  const on = (target, type, fn, options) => {
+    if (!target || typeof target.addEventListener !== "function") return;
+    target.addEventListener(type, fn, options); listeners.push([target, type, fn, options]);
+  };
+  const setPressing = (el, pressing) => {
+    if (!el || !el.classList) return;
+    if (pressing && el.style && el.style.setProperty) el.style.setProperty("--fw-hold-ms", holdMs + "ms");
+    el.classList[pressing ? "add" : "remove"]("fw-hold-pressing");
+  };
+  const cancel = () => {
+    if (!press) return;
+    if (press.timer != null) timers.clear(press.timer);
+    setPressing(press.el, false); press = null; watchOthers(false);
+  };
+  const onOther = (e) => { if (press && e.pointerId !== press.pointerId) { cancelledBy = e; cancel(); } };
+  const watchOthers = (add) => doc[add ? "addEventListener" : "removeEventListener"]("pointerdown", onOther, true);
+  const fire = (el, source, event) => {
+    if (el && el.classList) {
+      el.classList.add("fw-hold-fired");
+      const id = timers.set(() => { flashTimers.delete(id); el.classList.remove("fw-hold-fired"); }, 400); flashTimers.add(id);
+    }
+    if (vibrate) vibrate(); onHold(el, { source: source, event: event });
+  };
+  on(root, "pointerdown", (e) => {
+    if (e === cancelledBy) return; // a second finger (pinch, two-finger scroll) is never a hold
+    if (press) { if (e.pointerId !== press.pointerId) cancel(); return; }
+    swallow = null; // a new gesture: the click that ended the last one is already dispatched
+    const type = e.pointerType || "mouse";
+    if (e.isPrimary === false || (type === "mouse" && e.button !== 0) || (pointerTypes && pointerTypes.indexOf(type) < 0)) return;
+    const el = find(e.target); if (!el) return;
+    const p = { pointerId: e.pointerId, el: el, x: e.clientX || 0, y: e.clientY || 0, timer: null };
+    press = p; watchOthers(true); setPressing(el, true);
+    p.timer = timers.set(() => {
+      if (press !== p) return;
+      press = null; watchOthers(false); setPressing(p.el, false);
+      swallow = { pointerId: p.pointerId, until: Infinity };
+      fire(p.el, "pointer", e);
+    }, holdMs);
+  }, { passive: true });
+  on(root, "pointermove", (e) => {
+    if (!press || e.pointerId !== press.pointerId) return;
+    const dx = (e.clientX || 0) - press.x, dy = (e.clientY || 0) - press.y;
+    if (dx * dx + dy * dy > slopPx * slopPx) cancel();
+  }, { passive: true });
+  const onEnd = (e) => {
+    if (swallow && swallow.until === Infinity && e.pointerId === swallow.pointerId) swallow.until = now() + clickGraceMs;
+    if (press && e.pointerId === press.pointerId) cancel();
+  };
+  on(root, "pointerup", onEnd, { passive: true }); on(root, "pointercancel", onEnd, { passive: true });
+  on(root, "click", (e) => {
+    if (!swallow || !(e.detail > 0)) return; // a keyboard click (detail 0) is never the hold's release click
+    const live = now() <= swallow.until; swallow = null; if (!live) return;
+    e.preventDefault(); e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+  }, true);
+  // Android raises contextmenu on a long touch; while a hold is pending or just fired it is the hold's.
+  on(root, "contextmenu", (e) => { if (press || (swallow && now() <= swallow.until)) e.preventDefault(); }, true);
+  on(root, "keydown", (e) => {
+    if (e.key === "Escape") { cancel(); return; }
+    const el = (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) ? findKey(e.target) : null;
+    if (!el) return;
+    e.preventDefault(); cancel(); fire(el, "keyboard", e);
+  }, false);
+  on(doc, "scroll", cancel, { passive: true, capture: true });
+  on(doc, "visibilitychange", () => { if (!doc.visibilityState || doc.visibilityState === "hidden") cancel(); }, false);
+  on(win, "blur", cancel, false);
+  return { cancel: cancel, isPressing: () => Boolean(press), destroy() {
+    cancel(); swallow = null; flashTimers.forEach((id) => timers.clear(id)); flashTimers.clear();
+    while (listeners.length) { const [t, type, fn, options] = listeners.pop(); t.removeEventListener(type, fn, options); }
+  } };
+}
+window.__fwCreatePressHold = fwCreatePressHold;
+/* fw-press-hold:end */
+</script>
 <script>
 (function () {
   var root = document.documentElement;
@@ -36443,7 +36538,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const ahThread = result.thread || {
           id: result.thread_id,
           prompt_preview: promptText,
-          status: result.status || "running",
+          status: result.status || "unknown",
           provider: result.provider || "",
           model: result.model || ""
         };
@@ -37858,7 +37953,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!data.ad_hoc && !data.detached) window.chatContext?.finish(activePromptId, data);
       if (data && data.ok && (data.ad_hoc || data.detached)) {
         const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
-        $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
+        $("composerOutputMeta").textContent = "Ad-Hoc Thread · " + (data.thread?.status || data.status || "unknown");
         $("composerOutputBody").textContent = ahId
           ? ("Started separate Ad-Hoc thread (" + ahId + ").")
           : "Started separate Ad-Hoc thread.";
@@ -37867,6 +37962,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
 
       const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
+      if (project && data.provider) window.FW_PROJECTS_API?.resolved?.(project, data.provider);
       const metaParts = ["Live Prompter", data.model || data.provider || "local", sec];
       if (data.fallback_note) metaParts.push(data.fallback_note);
       $("composerOutputMeta").textContent = metaParts.join(" · ");
@@ -41551,192 +41647,201 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           }
         }).catch(() => {}).finally(() => { window.__fwColabPacingFetching = false; });
       }
+      /* fw-colab-controls:begin */
       if (!window.__fwColabControlsInit) {
-        window.__fwColabControlsInit = true;
-        window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
+        window.__fwColabControlsInit = true; window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
         window.__fwColabSelectedTier = window.__fwColabSelectedTier || "t4";
-        window.__fwRefreshColabStatus = function(force) {
-          if (window.__fwColabStatusFetching && !force) return;
-          if (!force && window.__fwColabStatusAt && (Date.now() - window.__fwColabStatusAt) < 15000) return;
-          window.__fwColabStatusFetching = true;
-          fetch("/v1/colab/status", { credentials: "same-origin" })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((j) => {
-              if (j && typeof j === "object") {
-                const prevBusy = window.__fwColabRuntime && window.__fwColabRuntime.busy;
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, j, { busy: !!prevBusy });
-                if (j.gpu_tier && !window.__fwColabTierUserPicked) {
-                  window.__fwColabSelectedTier = String(j.gpu_tier).toLowerCase();
-                }
-                window.__fwColabStatusAt = Date.now();
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
-              }
-            })
-            .catch(() => {})
-            .finally(() => { window.__fwColabStatusFetching = false; });
+        // Start returns "starting" at once; poll /v1/colab/status until running, last_error, or the warm-up limit.
+        window.__fwColabWatchEveryMs = window.__fwColabWatchEveryMs || 3000; window.__fwColabWatchMaxMs = window.__fwColabWatchMaxMs || 360000;
+        const colabRerender = () => { if (typeof renderOverviewProviders === "function") renderOverviewProviders(); if (typeof renderProviders === "function") renderProviders(); };
+        const colabToast = (msg) => { if (typeof showToast === "function") showToast(msg); };
+        const colabStatusOf = (rt) => (rt && typeof rt.status === "string" ? rt.status.trim().toLowerCase() : "") || "unknown";
+        const colabSetRuntime = (next) => { window.__fwColabRuntime = next; colabRerender(); };
+        const colabPatch = (extra) => colabSetRuntime(Object.assign({}, window.__fwColabRuntime || {}, extra));
+        const colabHasStatus = (b) => Boolean(b && typeof b === "object" && typeof b.status === "string" && b.status.trim());
+        // Trust only keys a body carries: missing last_error clears the old one; missing status never means "running".
+        const colabMerge = function(prev, body, extra) {
+          const next = Object.assign({}, prev, body, extra || {}); if (!body || !Object.prototype.hasOwnProperty.call(body, "last_error")) delete next.last_error;
+          if (!colabHasStatus(body)) next.status = "unknown"; return next;
+        }; window.__fwFormatColabErr = function(data, status) {
+          const e = data && data.error, eo = Boolean(e) && typeof e === "object";
+          const code = eo && e.code ? String(e.code) : "", message = eo ? String(e.message || "") : (typeof e === "string" ? e : ""); const hints = {
+            unauthorized: "fw-daemon rejected the Web UI session; reload the page and sign in again", not_found: "this fw-daemon has no Colab API; update and restart fw-daemon",
+            method_not_allowed: "this fw-daemon build has an incompatible Colab API; update fw-daemon", invalid_request: "fw-daemon rejected the request; reload the Web UI",
+            invalid_json: "fw-daemon could not parse the request; reload the Web UI", colab_internal_error: "fw-daemon hit an internal Colab error; check the fw-daemon log",
+            colab_controller_unavailable: "fw-daemon cannot run the Colab launcher; check ~/.fleet-watch/tools/qwen4_colab_warm_server.py",
+            cu_cap_reached: "Colab CU cap reached; raise the Colab CU/day limit or wait for the daily reset", cu_budget_unknown: "Colab CU budget unknown; fw-daemon refuses to start fail-closed",
+            colab_state_conflict: "a Colab start, stop or local runner is still active; wait for it to finish",
+          }; const text = message || hints[code] || code || (status ? "fw-daemon returned no error details" : "no response from fw-daemon");
+          const tail = (code && text.indexOf(code) < 0 ? [code] : []).concat(status ? ["HTTP " + status] : []); return tail.length ? text + " [" + tail.join(", ") + "]" : text;
         };
-        window.__fwRenderColabControlsHtml = function() {
-          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
-          const st = String(rt.status || "unknown").toLowerCase();
-          const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null;
-          const selTier = window.__fwColabSelectedTier || activeTier || "t4";
-          const isRunning = st === "running";
-          const isStarting = st === "starting" || rt.busy === "starting";
-          const isStopping = rt.busy === "stopping";
-          const badgeColor = isRunning ? "var(--ok, #34d399)" : (isStarting ? "var(--amber, #fbbf24)" : "var(--ink-3, #94a3b8)");
-          const badgeText = isStopping
-            ? "Stopping…"
-            : (isStarting
-              ? ("Starting " + selTier.toUpperCase() + "…")
-              : (isRunning
-                ? ("Running · " + (activeTier || selTier).toUpperCase())
-                : (st === "stopped" ? "Stopped" : "Idle")));
-          const tiers = ["t4", "l4", "a100"];
-          const tierOpts = tiers.map((t) => '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
-          const startLabel = isStarting
-            ? "Starting…"
-            : (isRunning && activeTier && activeTier !== selTier
-              ? ("▶ Start " + selTier.toUpperCase())
-              : "▶ Start Colab");
-          const showStart = !isRunning || (activeTier && activeTier !== selTier);
-          const alwaysActive = Boolean(rt.always_active);
-          return (
+        // A superseded poll (newer fetch or failed guard()) never commits; each fetch aborts after __fwColabFetchTimeoutMs.
+        window.__fwRefreshColabStatus = function(force, guard) {
+          if (window.__fwColabStatusPromise && !force) return window.__fwColabStatusPromise; const fresh = window.__fwColabStatusAt && (Date.now() - window.__fwColabStatusAt) < 15000;
+          if (!force && fresh) return Promise.resolve(window.__fwColabRuntime); window.__fwColabStatusFetching = true;
+          const gen = window.__fwColabStatusGen = (window.__fwColabStatusGen || 0) + 1; const stale = () => gen !== window.__fwColabStatusGen || (typeof guard === "function" && !guard());
+          const ac = typeof AbortController === "function" ? new AbortController() : null;
+          const abortTimer = ac ? window.setTimeout(() => ac.abort(), window.__fwColabFetchTimeoutMs || 15000) : null;
+          const p = fetch("/v1/colab/status", ac ? { credentials: "same-origin", signal: ac.signal } : { credentials: "same-origin" })
+            .then(async (r) => {
+              const j = await r.json().catch(() => null); if (stale()) return null; const prev = window.__fwColabRuntime || {}; if (!r.ok || !j || typeof j !== "object") {
+                colabPatch({ status_error: "Colab status unavailable: " + window.__fwFormatColabErr(j, r.status) }); return null;
+              }
+              const next = colabMerge(prev, j, { busy: prev.busy || false, status_error: null });
+              if (j.gpu_tier && !window.__fwColabTierUserPicked) window.__fwColabSelectedTier = String(j.gpu_tier).toLowerCase(); window.__fwColabStatusAt = Date.now();
+              colabSetRuntime(next); return next;
+            })
+            .catch(() => { if (!stale()) colabPatch({ status_error: "Colab status unavailable: could not reach /v1/colab/status" }); return null; })
+            .finally(() => {
+              if (abortTimer != null) window.clearTimeout(abortTimer); window.__fwColabStatusFetching = false; if (window.__fwColabStatusPromise === p) window.__fwColabStatusPromise = null;
+            });
+          window.__fwColabStatusPromise = p; return p;
+        }; window.__fwStopColabWatch = function() {
+          if (window.__fwColabWatchTimer) window.clearTimeout(window.__fwColabWatchTimer); window.__fwColabWatchTimer = null;
+          window.__fwColabWatchToken = (window.__fwColabWatchToken || 0) + 1; if (window.__fwColabActionBusy === "watch") window.__fwColabActionBusy = false;
+        }; window.__fwWatchColabStart = function(tier) {
+          window.__fwStopColabWatch();
+          window.__fwColabActionBusy = "watch"; colabPatch({ busy: "starting" }); // Start/Stop stay locked until this poll ends
+          const token = window.__fwColabWatchToken, startedAt = Date.now(), live = () => token === window.__fwColabWatchToken;
+          const label = "Colab (" + String(tier || "").toUpperCase() + ")";
+          const end = (msg, extra) => { window.__fwColabActionBusy = false; colabPatch(Object.assign({ busy: false }, extra)); return colabToast(msg); }; const tick = function() {
+            window.__fwColabWatchTimer = null; if (!live()) return Promise.resolve(); return window.__fwRefreshColabStatus(true, live).then((rt) => {
+              if (!live()) return; const cur = window.__fwColabRuntime || {}, st = colabStatusOf(cur); if (cur.last_error) return end(label + " did not start: " + cur.last_error);
+              if (rt && st === "running") return end(label + " is running");
+              if (rt && st !== "starting") return end(label + " did not start: fw-daemon reports status \"" + st + "\" and no error");
+              if (Date.now() - startedAt >= window.__fwColabWatchMaxMs) {
+                const msg = label + " is still not running after " + Math.round(window.__fwColabWatchMaxMs / 60000) + " min; check ~/.fleet-watch/qwen4-*-colab-*-warm/last-error.txt";
+                return end(msg, { status_error: msg });
+              }
+              window.__fwColabWatchTimer = window.setTimeout(tick, window.__fwColabWatchEveryMs);
+            });
+          }; window.__fwColabWatchTimer = window.setTimeout(tick, window.__fwColabWatchEveryMs);
+        }; window.__fwRenderColabControlsHtml = function() {
+          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false }, st = colabStatusOf(rt);
+          const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null, selTier = window.__fwColabSelectedTier || activeTier || "t4";
+          const isRunning = st === "running", isStopping = rt.busy === "stopping" || st === "stopping", isStarting = st === "starting" || rt.busy === "starting";
+          // last_error is fw-daemon's reason; action_error a request this page could not complete; both survive refreshes.
+          const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · "), statusError = String(rt.status_error || "");
+          const lockHeld = !isStarting && !isStopping && /admission|teardown|unverified|lock/i.test(lastError); // a stale lock the daemon can clear
+          const isFailed = !isRunning && !isStarting && !isStopping && Boolean(lastError), shownTier = (activeTier || selTier).toUpperCase();
+          const badgeColor = isRunning ? "var(--ok, #34d399)" : (isStarting ? "var(--amber, #fbbf24)" : (isFailed ? "#f87171" : "var(--ink-3, #94a3b8)"));
+          const idleText = st === "stopped" ? "Stopped" : (st === "unknown" ? "Status unknown" : "Idle");
+          const badgeText = isStopping ? "Stopping…" : (isStarting ? "Starting " + shownTier + "…"
+            : (isRunning ? "Running · " + shownTier : (isFailed ? "Start failed" : idleText)));
+          const tierOpts = ["t4", "l4", "a100"].map((t) => '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
+          const startLabel = isStarting ? "Starting…" : (isRunning && activeTier && activeTier !== selTier
+            ? ("▶ Start " + selTier.toUpperCase()) : (isFailed ? "▶ Retry Colab" : "▶ Start Colab"));
+          const showStart = !isRunning || (activeTier && activeTier !== selTier), alwaysActive = Boolean(rt.always_active);
+          const btnStyle = "min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;";
+          const noteStyle = "flex-basis:100%;font-size:11px;line-height:1.35;overflow-wrap:anywhere;"; return (
             '<div class="colab-ctrl-row" data-colab-ctrl-row style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.08);">' +
-              '<span style="display:inline-flex;align-items:center;gap:6px;font-size:11px;font-family:var(--font-mono,monospace);color:' + badgeColor + ';">' +
-                '<span style="width:7px;height:7px;border-radius:999px;background:' + badgeColor + ';display:inline-block;"></span>' +
-                escapeHtml(badgeText) +
+              '<span data-colab-badge style="display:inline-flex;align-items:center;gap:6px;font-size:11px;font-family:var(--font-mono,monospace);color:' + badgeColor + ';">' +
+                '<span style="width:7px;height:7px;border-radius:999px;background:' + badgeColor + ';display:inline-block;"></span>' + escapeHtml(badgeText) +
               '</span>' +
               '<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                 '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-family:var(--font-mono,monospace);color:var(--ink-2);cursor:pointer;padding:0 6px;min-height:26px;border-radius:999px;border:1px solid rgba(255,255,255,0.12);" title="Keep Colab warm 24/7 (always_active)">' +
-                  '<input type="checkbox" data-colab-always-active' + (alwaysActive ? ' checked' : '') + ' style="margin:0;accent-color:var(--accent,#a855f7);cursor:pointer;">' +
-                  '<span>24/7</span>' +
+                  '<input type="checkbox" data-colab-always-active' + (alwaysActive ? ' checked' : '') + ' style="margin:0;accent-color:var(--accent,#a855f7);cursor:pointer;"><span>24/7</span>' +
                 '</label>' +
                 '<select class="tool-select" data-colab-tier-select aria-label="Colab GPU tier" style="min-height:26px;height:26px;padding:0 20px 0 8px;border-radius:999px;font-size:11px;font-family:var(--font-mono,monospace);line-height:1;">' +
                   tierOpts +
                 '</select>' +
-                (showStart
-                  ? '<button type="button" class="mini-btn is-accent" data-colab-action="start"' + (isStarting || isStopping ? ' disabled' : '') + ' style="min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;">' + escapeHtml(startLabel) + '</button>'
-                  : '') +
-                (isRunning
-                  ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled' : '') + ' style="min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;border-color:rgba(248,113,113,0.45);color:#fca5a5;">' + (isStopping ? "Stopping…" : "■ Stop Colab") + '</button>'
-                  : '') +
+                (showStart ? '<button type="button" class="mini-btn is-accent" data-colab-action="start"' +
+                  (isStarting || isStopping ? ' disabled aria-busy="true"' : '') + ' style="' + btnStyle + '">' + escapeHtml(startLabel) + '</button>' : '') +
+                (isRunning ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled aria-busy="true"' : '') +
+                  ' style="' + btnStyle + 'border-color:rgba(248,113,113,0.45);color:#fca5a5;">' + (isStopping ? "Stopping…" : "■ Stop Colab") + '</button>' : '') +
+                (lockHeld ? '<button type="button" class="mini-btn" data-colab-action="clear-lock" style="' + btnStyle +
+                  '" title="Remove a stale Colab admission/teardown lock (refused while a local runner is active)">Clear Lock</button>' : '') +
               '</div>' +
+              (lastError ? '<div data-colab-last-error role="alert" style="' + noteStyle + 'color:#fca5a5;">' + escapeHtml(lastError) + '</div>' : '') +
+              (statusError ? '<div data-colab-status-error role="status" style="' + noteStyle + 'color:var(--amber, #fbbf24);">' + escapeHtml(statusError) + '</div>' : '') +
             '</div>'
           );
         };
-        window.__fwFormatColabErr = function(data, status) {
-          const e = data && data.error;
-          if (e && typeof e === "object") return String(e.message || e.code || ("HTTP " + status));
-          if (e) return String(e);
-          return "HTTP " + status;
+        // Sends one Colab request: { res, data } (data null for a non-JSON body) or { res: null } when fw-daemon is unreachable.
+        const colabPost = function(path, body, method) {
+          const init = { method: method || "POST", credentials: "same-origin" };
+          if (body) Object.assign(init, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return fetch(path, init)
+            .then(async (res) => ({ res: res, data: await res.json().catch(() => null) }), () => ({ res: null, data: null }));
         };
-        window.__fwBindColabControls = function(root) {
-          if (!root) return;
-          root.querySelectorAll("[data-colab-always-active]").forEach((cb) => {
-            cb.addEventListener("click", (e) => e.stopPropagation());
-            cb.addEventListener("change", async (e) => {
-              e.stopPropagation();
-              const nextVal = Boolean(cb.checked);
-              const prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
-              cb.disabled = true;
-              window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
-              try {
-                const res = await fetch("/v1/colab/settings", {
-                  method: "PATCH",
-                  credentials: "same-origin",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ always_active: nextVal })
-                });
-                const data = await res.json().catch(() => ({}));
-                if (res.ok) {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, data, { always_active: typeof data.always_active === "boolean" ? data.always_active : nextVal });
-                  window.__fwColabStatusAt = Date.now();
-                  if (typeof showToast === "function") showToast("Colab 24/7 " + (nextVal ? "enabled" : "disabled"));
-                } else {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal });
-                  cb.checked = prevVal;
-                  if (typeof showToast === "function") showToast("Could not update Colab 24/7 (" + window.__fwFormatColabErr(data, res.status) + ")");
-                }
-              } catch (_) {
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal });
-                cb.checked = prevVal;
-                if (typeof showToast === "function") showToast("Could not reach /v1/colab/settings");
-              } finally {
-                cb.disabled = false;
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
+        const colabFail = function(verb, what, path, base, res, data) {
+          if (res && res.ok) return false; const msg = res ? window.__fwFormatColabErr(data, res.status) : "";
+          colabSetRuntime(Object.assign(base, { action_error: res ? verb + " refused: " + msg : verb + " failed: could not reach fw-daemon at " + path }));
+          colabToast(res ? "Could not " + what + ": " + msg : "Could not reach " + path + "; is fw-daemon running?"); return true;
+        }; window.__fwColabStartAction = async function(tier) {
+          if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "start"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
+          // A rejected start restores the pre-click state; it never leaves "starting" behind.
+          const restored = Object.assign({}, prev, { busy: false }, colabStatusOf(prev) === "starting" ? { status: "unknown" } : {});
+          const pending = Object.assign({}, prev, { status: "starting", busy: "starting", gpu_tier: tier, status_error: null, action_error: null });
+          delete pending.last_error; colabSetRuntime(pending); colabToast("Starting Colab (" + tier.toUpperCase() + ")…");
+          let watch = false; const { res, data } = await colabPost("/v1/colab/start", { tier: tier });
+          window.__fwColabActionBusy = false; // a status poll started below re-takes the lock until it ends
+          if (!colabFail("Start", "start Colab", "/v1/colab/start", restored, res, data) && !colabHasStatus(data)) {
+            const why = "Colab start returned no status (HTTP " + res.status + "); checking /v1/colab/status";
+            colabSetRuntime(Object.assign({}, restored, { status: "unknown", status_error: why })); colabToast("Colab start sent, but fw-daemon returned no status; checking…"); watch = true;
+          } else if (res && res.ok) {
+            const next = colabMerge(prev, data, { busy: false, status_error: null }); const st = colabStatusOf(next), label = "Colab (" + String(next.gpu_tier || tier).toUpperCase() + ")";
+            window.__fwColabStatusAt = Date.now(); colabSetRuntime(next); watch = !next.last_error && st !== "running";
+            colabToast(label + (next.last_error ? " did not start: " + next.last_error : (st === "running" ? " is running"
+              : (st === "starting" ? " is starting; warm-up can take a few minutes" : " start returned status \"" + st + "\"; checking…"))));
+          }
+          if (watch) window.__fwWatchColabStart(tier);
+          else await window.__fwRefreshColabStatus(true); return true;
+        }; window.__fwColabStopAction = async function() {
+          if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "stop"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
+          colabSetRuntime(Object.assign({}, prev, { busy: "stopping", action_error: null })); colabToast("Stopping Colab…"); const { res, data } = await colabPost("/v1/colab/stop");
+          window.__fwColabActionBusy = false; const after = Object.assign({}, prev, { busy: false });
+          if (!colabFail("Stop", "stop Colab", "/v1/colab/stop", after, res, data) && !colabHasStatus(data)) {
+            const why = "Colab stop returned no status (HTTP " + res.status + "); checking /v1/colab/status"; colabSetRuntime(Object.assign(after, { status: "unknown", status_error: why }));
+            colabToast("Colab stop sent, but fw-daemon returned no status; checking…");
+          } else if (res && res.ok) {
+            const next = colabMerge(prev, data, { busy: false, status_error: null }), st = colabStatusOf(next); window.__fwColabStatusAt = Date.now(); colabSetRuntime(next);
+            colabToast(st === "stopped" ? "Colab stopped" : (st === "stopping" ? "Colab is stopping…" : "Colab stop returned status \"" + st + "\""));
+            // "stopping" until teardown is verified: poll (lock held) until it settles.
+            for (let t0 = Date.now(), n = st; n === "stopping" && Date.now() - t0 < window.__fwColabWatchMaxMs; n = colabStatusOf(window.__fwColabRuntime)) {
+              window.__fwColabActionBusy = "stop"; await new Promise((r) => window.setTimeout(r, window.__fwColabWatchEveryMs)); await window.__fwRefreshColabStatus(true);
+            }
+            window.__fwColabActionBusy = false;
+          }
+          await window.__fwRefreshColabStatus(true); return true;
+        };
+        window.__fwColabClearLockAction = async function() {
+          if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "clear-lock"; const prev = Object.assign({}, window.__fwColabRuntime || {});
+          const { res, data } = await colabPost("/v1/colab/clear-lock", {}); window.__fwColabActionBusy = false;
+          if (!colabFail("Clear lock", "clear the Colab lock", "/v1/colab/clear-lock", Object.assign({}, prev, { busy: false }), res, data)) {
+            window.__fwColabStatusAt = Date.now(); colabSetRuntime(colabMerge(prev, data, { busy: false, status_error: null, action_error: null })); colabToast("Colab lock cleared");
+          }
+          await window.__fwRefreshColabStatus(true); return true;
+        }; window.__fwBindColabControls = function(root) {
+          if (!root) return; root.querySelectorAll("[data-colab-always-active]").forEach((cb) => {
+            cb.addEventListener("click", (e) => e.stopPropagation()); cb.addEventListener("change", async (e) => {
+              e.stopPropagation(); const nextVal = Boolean(cb.checked), prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
+              cb.disabled = true; window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
+              const { res, data } = await colabPost("/v1/colab/settings", { always_active: nextVal }, "PATCH"); const body = data || {}; if (res && res.ok) {
+                const on = typeof body.always_active === "boolean" ? body.always_active : nextVal;
+                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, body, { always_active: on }); window.__fwColabStatusAt = Date.now();
+                colabToast("Colab 24/7 " + (nextVal ? "enabled" : "disabled"));
+              } else {
+                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal }); cb.checked = prevVal;
+                colabToast(res ? "Could not update Colab 24/7: " + window.__fwFormatColabErr(data, res.status)
+                  : "Could not reach /v1/colab/settings; is fw-daemon running?");
               }
+              cb.disabled = false; colabRerender();
             });
-          });
-          root.querySelectorAll("[data-colab-tier-select]").forEach((sel) => {
+          }); root.querySelectorAll("[data-colab-tier-select]").forEach((sel) => {
             sel.addEventListener("change", (e) => {
-              window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase();
-              window.__fwColabTierUserPicked = true;
-              if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-              if (typeof renderProviders === "function") renderProviders();
+              window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase(); window.__fwColabTierUserPicked = true; colabRerender();
             });
-          });
-          root.querySelectorAll("[data-colab-action]").forEach((btn) => {
-            btn.addEventListener("click", async (e) => {
-              e.stopPropagation();
-              const action = btn.getAttribute("data-colab-action");
-              const tier = window.__fwColabSelectedTier || "t4";
-              if (action === "start") {
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { status: "starting", busy: "starting" });
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
-                if (typeof showToast === "function") showToast("Starting Colab (" + tier.toUpperCase() + ")…");
-                try {
-                  const res = await fetch("/v1/colab/start", {
-                    method: "POST",
-                    credentials: "same-origin",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ tier: tier })
-                  });
-                  const data = await res.json().catch(() => ({}));
-                  if (res.ok) {
-                    window.__fwColabRuntime = Object.assign({}, data, { busy: false });
-                    window.__fwColabStatusAt = Date.now();
-                    if (typeof showToast === "function") showToast("Colab (" + String(data.gpu_tier || tier).toUpperCase() + ") is " + (data.status || "running"));
-                  } else {
-                    window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                    if (typeof showToast === "function") showToast("Could not start Colab (" + window.__fwFormatColabErr(data, res.status) + ")");
-                  }
-                } catch (_) {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                  if (typeof showToast === "function") showToast("Could not reach /v1/colab/start");
-                }
-                window.__fwRefreshColabStatus(true);
-              } else if (action === "stop") {
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: "stopping" });
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
-                if (typeof showToast === "function") showToast("Stopping Colab…");
-                try {
-                  const res = await fetch("/v1/colab/stop", {
-                    method: "POST",
-                    credentials: "same-origin"
-                  });
-                  const data = await res.json().catch(() => ({}));
-                  if (res.ok) {
-                    window.__fwColabRuntime = Object.assign({}, data, { status: data.status || "stopped", busy: false });
-                    window.__fwColabStatusAt = Date.now();
-                    if (typeof showToast === "function") showToast("Colab stopped");
-                  } else {
-                    window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                    if (typeof showToast === "function") showToast("Could not stop Colab (" + window.__fwFormatColabErr(data, res.status) + ")");
-                  }
-                } catch (_) {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                  if (typeof showToast === "function") showToast("Could not reach /v1/colab/stop");
-                }
-                window.__fwRefreshColabStatus(true);
-              }
+          }); root.querySelectorAll("[data-colab-action]").forEach((btn) => {
+            btn.addEventListener("click", (e) => {
+              e.stopPropagation(); if (btn.disabled || window.__fwColabActionBusy) return; const action = btn.getAttribute("data-colab-action"); btn.disabled = true;
+              if (action === "start") window.__fwColabStartAction(window.__fwColabSelectedTier || "t4");
+              else if (action === "stop") window.__fwColabStopAction();
+              else if (action === "clear-lock") window.__fwColabClearLockAction();
             });
           });
         };
       }
+      /* fw-colab-controls:end */
       if (typeof window.__fwRefreshColabStatus === "function") {
         window.__fwRefreshColabStatus(false);
       }
@@ -55923,9 +56028,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   let projects = loadProjects();
 
   function targetLabel(t) {
-    return t ? [t.provider, t.model, t.effort].join(" · ") : "Automatic";
+    return t && String(t.provider || "").trim() && String(t.provider).toLowerCase() !== "auto" ? [t.provider, t.model, t.effort].join(" · ") : "Auto";
   }
 
+  function projectProviderLabel(p, resolved) {
+    const ids = p.providers?.length ? p.providers : p.assigned_providers;
+    const label = ids?.length ? ids.join(", ") : p.target ? targetLabel(p.target) : p.default_provider || "Auto";
+    return label.toLowerCase() === "auto" ? (resolved ? "Auto → " + resolved : "Auto") : label;
+  }
+
+  const resolvedProjects = new Map();
   function projectRecord(raw) {
     const { designDoc, milestones, ...p } = raw;
     delete p.pendingSync;
@@ -55950,7 +56062,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     p.threads ??= [];
     const parts = String(p.orchestrator || "").split(" · ");
     if (!("target" in p)) p.target = parts[1] ? { provider: parts[0], model: parts[1], effort: parts[2] || "Auto" } : null;
-    p.orchestrator = p.target ? targetLabel(p.target) : p.orchestrator || "Automatic";
+    p.orchestrator = projectProviderLabel(p);
     p.designText ??= [p.goal, ...(designDoc || []).map(pair => pair.q + "\nAnswer: " + pair.a)].join("\n\n");
     if (!p.revision && !p.docs.some(d => d.id === "design-" + p.id)) {
       p.docs.unshift({ id: "design-" + p.id, title: "Design Doc", ref: p.designText });
@@ -56106,6 +56218,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   window.FW_PROJECTS_API = {
+    resolved(p, provider) {
+      resolvedProjects.set(p.id, provider);
+      const label = projectProviderLabel(p, provider);
+      if (p.id === activeProjectId && byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = label;
+    },
     list: () => projects.slice(), addProject, sync: syncProjects, populateRoots, targetLabel,
     forThread: id => id && projects.find(p => p.mainThreadId === id),
     open: id => openProjectDetail(id)
@@ -56948,7 +57065,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     window.fwReplySettings.mountProject(byId("fwProjectReplySettings"), p.id);
     if (byId("fwProjDetTitle")) byId("fwProjDetTitle").textContent = p.name;
     if (byId("fwProjDetRepoTag")) byId("fwProjDetRepoTag").textContent = p.repoTag || (p.status || "active").toUpperCase();
-    if (byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = p.orchestrator;
+    if (byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = projectProviderLabel(p, resolvedProjects.get(p.id));
     if (byId("fwProjContinue")) byId("fwProjContinue").disabled = !p.mainThreadId;
     syncProjectModeControls();
     if (byId("fwProjDetGoalInput")) byId("fwProjDetGoalInput").value = p.goal || "";
@@ -57249,6 +57366,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const p = projects.find(x => x.id === activeProjectId);
     if (!p) return;
     window.fwPickProjectModel(p.target, target => {
+      resolvedProjects.delete(p.id);
+      delete p.providers;
+      delete p.assigned_providers;
+      delete p.default_provider;
       p.target = target;
       p.orchestrator = targetLabel(target);
       saveProjects();
@@ -59300,25 +59421,37 @@ function subsCardPreview(item) {
   if (orchInspBtn) orchInspBtn.addEventListener("click", () => openInspectorOverOrch(null));
   if (orchFloatPill) orchFloatPill.addEventListener("click", () => openInspectorOverOrch(null));
 
-  let stripBusy = false, stripVersion;
+  let stripRequest = 0, stripVersion;
+  window.__fwFetchSubs = refreshOrchSubagentStrip;
   async function refreshOrchSubagentStrip() {
-    if (stripBusy) return;
-    stripBusy = true;
+    const request = ++stripRequest;
     try {
       // Shared monotonic epoch: any newer /api/adhoc read or local create/dismiss supersedes this response.
       const adhocEpoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
       const [threadsRead, delegatesRead, adhocRead] = await Promise.allSettled([
         fwPanelRead("/api/threads?limit=20"),
-        fwPanelRead("/v1/delegates?limit=500").catch(() => fwPanelRead("/api/delegates?limit=500")),
+        fwPanelRead("/v1/delegates?limit=500"),
         fwTimedRequest(12000, async signal => {
           const r = await fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store", signal });
-          return r.ok ? r.json() : null;
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
         })
       ]);
       const data = threadsRead.value?.data;
       const delData = delegatesRead.value?.data;
       const adhocData = adhocRead.value;
+      if (request !== stripRequest) return;
       const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch;
+      const errors = [];
+      for (const [name, read, rows] of [
+        ["Threads", threadsRead, data?.threads], ["Delegates", delegatesRead, delData?.delegates ?? delData?.items ?? delData],
+        ["Ad-Hoc", adhocRead, adhocData?.threads]
+      ]) {
+        if (name === "Ad-Hoc" && adhocStale) continue;
+        if (Array.isArray(rows)) continue;
+        const why = read.status === "rejected" ? String(read.reason?.message || "") : "";
+        errors.push(name + ": " + (read.status === "fulfilled" ? "invalid response" : /^HTTP \d+$/.test(why) ? why : "network error"));
+      }
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
       const delList = delData
         ? (Array.isArray(delData.delegates) ? delData.delegates : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : [])))
@@ -59327,7 +59460,7 @@ function subsCardPreview(item) {
       const adhocFresh = !adhocStale && adhocData && Array.isArray(adhocData.threads);
       const adhocList = adhocFresh
         ? adhocData.threads
-        : (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
+        : (adhocStale && Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
       if (adhocFresh) {
         if (window.__fwSyncAdhocThreads) window.__fwSyncAdhocThreads(adhocList);
         else window.__fwAllAdhocThreads = adhocList;
@@ -59381,7 +59514,7 @@ function subsCardPreview(item) {
           provider: a.provider || "",
           model: a.model || "",
           summary: a.reply || a.error || a.prompt_preview || "",
-          updated_at: a.updated_at_ms || a.finished_at_ms || a.created_at_ms || ""
+          updated_at: a.updated_at_ms ?? a.finished_at_ms ?? a.created_at_ms ?? a.updated_at ?? a.finished_at ?? a.created_at
         });
       });
 
@@ -59398,9 +59531,9 @@ function subsCardPreview(item) {
       orchThreadsLastActive = running.length;
       orchThreadsLastCount = running.length + recentFinished.length;
       window.__fwOrchSubagents = {
-        loaded: Array.isArray(delData?.delegates ?? delData?.items ?? delData),
+        loaded: !errors.length, error: errors.join(", "),
         subs: allSubs,
-        runningCount: running.length,
+        runningCount: errors.length && !running.length ? null : running.length,
         recentFinishedCount: recentFinished.length,
         threadCount: threads.length,
         totalSubagents: Math.max(Number((data && data.subagent_count) || 0), Number((delData && (delData.total || delData.total_count)) || 0), allSubs.length),
@@ -59485,7 +59618,7 @@ function subsCardPreview(item) {
         orchSubStrip.appendChild(card);
       });
       syncOrchThreadsVisibility();
-    } catch (_) {} finally { stripBusy = false; }
+    } catch (_) {}
   }
   const orchOpenBtn = document.getElementById("orchOpen");
   if (orchOpenBtn) orchOpenBtn.addEventListener("click", () => window.setTimeout(refreshOrchSubagentStrip, 120));
@@ -59498,7 +59631,7 @@ function subsCardPreview(item) {
     if (document.hidden) return;
     const od = document.getElementById("orchPageOverlay");
     const op = document.getElementById("orchPage");
-    if ((od && od.open) || (op && op.classList.contains("is-docked-main"))) refreshOrchSubagentStrip();
+    if (window.__fwActiveChatThreadId === "subs-console" || (od && od.open) || (op && op.classList.contains("is-docked-main"))) refreshOrchSubagentStrip();
   }, ORCH_SUBAGENT_POLL_MS);
 
   // Long-press (press & hold) on any provider usage card -> show what that provider is currently used on
@@ -60538,12 +60671,6 @@ function subsCardPreview(item) {
     }
   }
 
-  let holdTimer = null;
-  let holdStartX = 0;
-  let holdStartY = 0;
-  function clearHold() {
-    if (holdTimer) { window.clearTimeout(holdTimer); holdTimer = null; }
-  }
   function findProviderCard(target) {
     if (!target || typeof target.closest !== "function") return null;
     if (target.closest("select, option, button, input, a")) return null;
@@ -60560,28 +60687,22 @@ function subsCardPreview(item) {
     const name = nameEl ? nameEl.textContent.trim() : pid;
     return pid ? { pid, name } : null;
   }
-  document.addEventListener("pointerdown", (e) => {
-    if (e.button && e.button !== 0) return;
-    const card = findProviderCard(e.target);
-    const info = extractProviderFromCard(card);
-    if (!info) return;
-    holdStartX = e.clientX || 0;
-    holdStartY = e.clientY || 0;
-    clearHold();
-    holdTimer = window.setTimeout(() => {
-      holdTimer = null;
-      try { if (navigator.vibrate) navigator.vibrate(18); } catch (_) {}
-      openProviderUsageSheet(info.pid, info.name);
-    }, 450);
-  }, { passive: true });
-  document.addEventListener("pointermove", (e) => {
-    if (!holdTimer) return;
-    const dx = Math.abs((e.clientX || 0) - holdStartX);
-    const dy = Math.abs((e.clientY || 0) - holdStartY);
-    if (dx > 10 || dy > 10) clearHold();
-  }, { passive: true });
-  ["pointerup", "pointercancel", "scroll"].forEach((ev) => {
-    document.addEventListener(ev, clearHold, { passive: true });
+  // Long-press (or ContextMenu / Shift+F10) opens the usage sheet; the swallowed release click keeps the backdrop from closing it.
+  window.__fwProviderCardHold = window.__fwCreatePressHold({
+    root: document,
+    holdMs: 450,
+    slopPx: 10,
+    find: (target) => (extractProviderFromCard(findProviderCard(target)) ? findProviderCard(target) : null),
+    findKey: (target) => {
+      const card = target && typeof target.closest === "function"
+        ? target.closest("[data-provider-card], .overview-prov-card, .quota-card")
+        : null;
+      return extractProviderFromCard(card) ? card : null;
+    },
+    onHold: (card) => {
+      const info = extractProviderFromCard(card);
+      if (info) openProviderUsageSheet(info.pid, info.name);
+    },
   });
 })();
 </script>
@@ -72180,8 +72301,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const focusedGroup = targetStream.querySelector(".fw-subs-section-head:focus")?.parentElement.dataset.subsGroup;
       const subsList = collectSubagentEntries();
       if (!subsList.length) {
-        targetStream.textContent = delegatesLoadedOnce || window.__fwOrchSubagents?.loaded
-          ? "No sub-threads yet." : "Sub-thread counts unavailable.";
+        targetStream.textContent = window.__fwOrchSubagents?.loaded ? "No sub-threads yet."
+          : "Sub-thread counts unavailable. " + (window.__fwOrchSubagents?.error || "");
         if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
         return;
       }
@@ -72194,10 +72315,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         meta: [s.provider, s.model, s.reasoning_effort || s.effort].filter(Boolean).join(" · ") || "Subagent",
         preview: subsCardPreview(s)
       }));
-      const snapshot = JSON.stringify(rows);
+      const warning = window.__fwOrchSubagents?.error;
+      const snapshot = JSON.stringify([warning, rows]);
       if (subsSnapshots.get(previous) === snapshot) return;
       const content = document.createElement("div");
       const toggle = subThreadToggle(subsList, content, "fw_subthreads_console_collapsed_v1");
+      if (warning) toggle.textContent = "Partial sub-thread list: " + warning;
       targetStream.replaceChildren(toggle, content);
       subsSnapshots.set(toggle, snapshot);
       if (restoreFocus) toggle.focus({ preventScroll: true });
@@ -72533,7 +72656,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       id: ahId,
       thread_id: ahId,
       title: (projName ? ("[" + projName + "] ") : "") + "Ad-Hoc: " + shortTitle,
-      status: String(ahThread.status || "running"),
+      status: String(ahThread.status || "unknown"),
       source: projName ? ("Ad-Hoc · " + projName) : "Ad-Hoc",
       project: projName,
       provider: ahThread.provider || "",
@@ -72558,6 +72681,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (typeof window.__fwRefreshSidebarWorkers === "function") {
       try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
     }
+    window.__fwFetchSubs?.();
     if (openNow) {
       loadThread(ahId);
     }
@@ -73232,6 +73356,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         if (activeThreadId !== tid) return;
         void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, false);
         renderSubsConsoleStream(target);
+        window.__fwFetchSubs?.();
         renderThreadList(allThreads, false);
         window.__fwRefreshSideChats?.();
       });
@@ -82722,24 +82847,25 @@ function openServerOrigin(raw) {
         else bar.insertBefore(dragEl, btn);
         saveOrder();
       });
-      // Touch long-press swap for mobile
-      let pressTimer = null;
-      btn.addEventListener("pointerdown", (e) => {
-        if (e.pointerType !== "touch") return;
-        pressTimer = setTimeout(() => {
-          const others = Array.from(bar.querySelectorAll("[data-fleet-top-btn]")).filter((x) => x !== btn);
-          if (others.length) {
-            const first = bar.querySelector("[data-fleet-top-btn]");
-            if (first === btn) bar.insertBefore(others[0], btn);
-            else bar.insertBefore(btn, first);
-            saveOrder();
-            if (typeof showToast === "function") showToast("Button order swapped");
-          }
-        }, 420);
-      });
-      ["pointerup", "pointercancel", "pointermove"].forEach((ev) => btn.addEventListener(ev, () => {
-        if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
-      }));
+    });
+    // Touch/pen long-press swaps a button to the front (mobile has no drag-and-drop).
+    // The release click is swallowed so the button's own action does not also run.
+    window.__fwCreatePressHold({
+      root: bar,
+      holdMs: 420,
+      slopPx: 10,
+      pointerTypes: ["touch", "pen"],
+      find: (target) => (target && typeof target.closest === "function" ? target.closest("[data-fleet-top-btn]") : null),
+      onHold: (btn) => {
+        if (!bar.contains(btn)) return;
+        const others = Array.from(bar.querySelectorAll("[data-fleet-top-btn]")).filter((x) => x !== btn);
+        if (!others.length) return;
+        const first = bar.querySelector("[data-fleet-top-btn]");
+        if (first === btn) bar.insertBefore(others[0], btn);
+        else bar.insertBefore(btn, first);
+        saveOrder();
+        if (typeof showToast === "function") showToast("Button order swapped");
+      },
     });
 
     if (moveBtn) {
