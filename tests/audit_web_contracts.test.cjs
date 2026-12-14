@@ -284,3 +284,38 @@ test("license tag reflects daemon status or an explicit unknown, never a static 
   assert.doesNotMatch(html, /FW4-HONOR-9274-UNLOCK|clean\.length < 4/);
   await flush();
 });
+
+test("custom core: a stale /healthz success cannot mark a newer endpoint verified", async () => {
+  let releaseA;
+  const fetchImpl = async (url) => {
+    if (url.startsWith("http://a.test")) { await new Promise((r) => { releaseA = r; }); return jsonRes(200, { ok: true, engine: "fw" }); }
+    return jsonRes(503, { error: "x" });
+  };
+  const h = coreHarness(fetchImpl);
+  h.input.value = "http://a.test:7842";
+  const first = h.verify("customCoreEndpoint");
+  await flush();
+  h.input.value = "http://b.test:7842";
+  await h.verify("customCoreEndpoint");
+  assert.equal(h.state.coreConfig.verified, false);
+  releaseA();
+  await first;
+  assert.equal(h.state.coreConfig.endpoint, "http://b.test:7842");
+  assert.equal(h.state.coreConfig.verified, false, "stale endpoint A must not verify endpoint B");
+  assert.match(h.state.coreConfig.note, /HTTP 503/);
+  assert.match(h.toasts.at(-1), /HTTP 503/);
+});
+
+test("license import controls exist in the real HTML and are wired to the daemon import", async () => {
+  const idCount = (id) => (html.match(new RegExp('\\bid="' + id + '"', "g")) || []).length;
+  for (const id of ["settingsLicenseInput", "settingsLicenseBtn", "settingsLicenseTag", "honorKeyInput", "honorUnlockBtn"]) assert.equal(idCount(id), 1, "missing real element #" + id);
+  assert.match(html, /<input[^>]*id="settingsLicenseInput"[^>]*>/);
+  assert.match(html, /<button[^>]*id="settingsLicenseBtn"[^>]*>/);
+  const wiring = between('if ($("settingsLicenseBtn")) $("settingsLicenseBtn").addEventListener("click", () => {', "});\n", html.indexOf('if ($("settingsLicenseBtn"))'));
+  // Run the real wiring against elements that exist only because the HTML declares them.
+  const calls = [];
+  const els = { settingsLicenseInput: { value: "signed-license" }, settingsLicenseBtn: { addEventListener: (_e, fn) => { els.click = fn; } } };
+  vm.runInNewContext(wiring + "});", { $: (id) => els[id] || null, unlockLicense: (v) => calls.push(v) });
+  els.click();
+  assert.deepEqual(calls, ["signed-license"]);
+});

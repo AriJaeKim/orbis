@@ -19897,6 +19897,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <span class="tag ok" id="settingsLicenseTag">Personal Live</span>
             </div>
+            <div class="setting-row">
+              <input class="honor-key-input" id="settingsLicenseInput" type="text" placeholder="Paste signed license" aria-label="License key">
+              <button class="mini-btn" id="settingsLicenseBtn" type="button">Unlock</button>
+            </div>
           </div>
         </div>
 
@@ -25016,6 +25020,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     [$("customCoreEndpoint"), $("settingsCustomCoreEndpoint")].forEach((el) => {
       if (el && el !== inp) el.value = rawVal;
     });
+    const seq = ++coreVerifySeq;
     const check = validateCoreEndpoint(rawVal);
     if (!check.ok) {
       state.coreConfig.verified = false;
@@ -25032,18 +25037,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     state.coreConfig.mode = "custom";
     state.coreConfig.endpoint = check.value;
     state.coreConfig.verified = false;
-    const seq = ++coreVerifySeq;
+    let verified = false;
     let note = "Unverified: local binary and unix-socket paths cannot be checked from the browser.";
     if (/^(https?|wss?):/i.test(check.value)) {
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Checking " + check.value + " …"; });
       try {
         const res = await fetch(check.value.replace(/^ws/i, "http").replace(/\/+$/, "") + "/healthz", { cache: "no-store", signal: AbortSignal.timeout(4000) });
         const body = res.ok ? await res.json().catch(() => null) : null;
-        state.coreConfig.verified = !!(body && body.ok === true && typeof body.engine === "string");
-        note = state.coreConfig.verified ? "" : "Unverified: " + (res.ok ? "unexpected /healthz response" : "HTTP " + res.status);
+        verified = !!(body && body.ok === true && typeof body.engine === "string");
+        note = verified ? "" : "Unverified: " + (res.ok ? "unexpected /healthz response" : "HTTP " + res.status);
       } catch (_) { note = "Unverified: endpoint unreachable or blocked by the browser (CORS)."; }
     }
     if (seq !== coreVerifySeq) return;
+    state.coreConfig.verified = verified;
     state.coreConfig.note = note;
     savePass3State();
     saveLivePrefs();
