@@ -913,6 +913,7 @@ enum Resource<'a> {
     DelegateCancel(&'a str),
     DelegateLogs(&'a str),
     Verify,
+    WorktreePrune,
     Worktrees,
     Worktree(&'a str),
     WorktreeDiff(&'a str),
@@ -1246,6 +1247,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/delegates" => Some(Resource::Delegates),
         "/v1/verify" => Some(Resource::Verify),
         "/v1/reviews" => Some(Resource::Reviews),
+        "/v1/worktrees/prune" => Some(Resource::WorktreePrune),
         "/v1/worktrees" => Some(Resource::Worktrees),
         "/v1/feature-requests" | "/api/feature-requests" => Some(Resource::FeatureRequests),
         "/api/backlog" | "/v1/backlog" => Some(Resource::Backlog),
@@ -1524,6 +1526,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagRebuild
         | Resource::RagSync
         | Resource::Worktrees => "GET, HEAD, POST",
+        Resource::WorktreePrune => "POST",
         Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
         Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
@@ -1713,7 +1716,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::CustomScripts => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomScriptsConfig => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
-        Resource::CustomScriptRun(_) => method == "POST",
+        Resource::WorktreePrune | Resource::CustomScriptRun(_) => method == "POST",
         Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
         Resource::Packs => matches!(method, "GET" | "POST"),
         Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
@@ -2472,6 +2475,7 @@ fn representation(
         | Resource::DelegateCancel(_)
         | Resource::DelegateLogs(_)
         | Resource::Verify
+        | Resource::WorktreePrune
         | Resource::Worktrees
         | Resource::Worktree(_)
         | Resource::WorktreeDiff(_)
@@ -2902,7 +2906,7 @@ fn preflight_head<'a>(
     web_host_cookie_auth: bool,
     web_host_spa_fallback: bool,
 ) -> Result<Resource<'a>, Response> {
-    let res = match resource(head.path) {
+    let res = match worktree_routes::request_resource(head) {
         Some(Resource::ImportHandoff) if head.method != "POST" => Resource::Thread("import-handoff"),
         Some(res) => res,
         None if web_host_spa_fallback && is_spa_fallback_path(head.path) => {
@@ -2914,7 +2918,8 @@ fn preflight_head<'a>(
     // this listener also accepts browser cookies.
     if matches!(
         res,
-        Resource::Experiments(_)
+        Resource::WorktreePrune
+            | Resource::Experiments(_)
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::CustomHarnesses
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
@@ -3563,102 +3568,9 @@ fn respond_review(
     }
 }
 
-fn respond_worktree(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    worktrees: Option<&WorktreeService>,
-    token: Option<&BearerToken>,
-    cookie_auth_enabled: bool,
-) -> Response {
-    let Some(tok) = token else {
-        return error(503, "worktree_auth_required");
-    };
-    if !authorized(head, tok, cookie_auth_enabled) {
-        return error(401, "unauthorized");
-    }
-    let Some(svc) = worktrees else {
-        return error(503, "worktrees_unavailable");
-    };
-    match (res, head.method) {
-        (Resource::Worktrees, "GET" | "HEAD") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            match svc.list() {
-                Ok(worktrees) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "worktrees": worktrees}),
-                ),
-                Err(err) => map_worktree_error(err),
-            }
-        }
-        (Resource::Worktrees, "POST") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            let input: CreateWorktreeBody =
-                match parse_json_body_with_limit(head.body, MAX_WORKTREE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match svc.create(
-                &input.id,
-                &input.branch,
-                input.base_ref.as_deref(),
-                input.repo_path.as_deref().map(std::path::Path::new),
-            ) {
-                Ok(worktree) => json_response(
-                    201,
-                    &json!({"schema_version": SCHEMA_VERSION, "worktree": worktree}),
-                ),
-                Err(e) => map_worktree_error(e),
-            }
-        }
-        (Resource::WorktreeDiff(id), "GET" | "HEAD") => {
-            if validate_worktree_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let max_bytes = match query_byte_options(head.query, MAX_DIFF_MAX_BYTES, false) {
-                Ok((cap, _)) => cap,
-                Err(code) => return error(400, code),
-            };
-            match svc.diff(id, max_bytes) {
-                Ok(diff) => json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "id": id,
-                        "status": diff.status,
-                        "status_truncated": diff.status_truncated,
-                        "diff_stat": diff.diff_stat,
-                        "stat_truncated": diff.stat_truncated,
-                        "diff": diff.diff,
-                        "truncated": diff.truncated,
-                        "max_bytes": diff.max_bytes,
-                    }),
-                ),
-                Err(e) => map_worktree_error(e),
-            }
-        }
-        (Resource::Worktree(id), "DELETE") => {
-            if validate_worktree_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let force = match worktree_remove_force(head.query) {
-                Ok(v) => v,
-                Err(code) => return error(400, code),
-            };
-            match svc.remove(id, force) {
-                Ok(removal) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "worktree": removal}),
-                ),
-                Err(e) => map_worktree_error(e),
-            }
-        }
-        _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    }
-}
+#[path = "worktree_routes.rs"]
+mod worktree_routes;
+use worktree_routes::respond_worktree;
 
 fn respond_dispatch_evaluate(
     head: &Head<'_>,
@@ -6136,7 +6048,7 @@ fn respond_preflighted(
     }
     if matches!(
         res,
-        Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_)
+        Resource::WorktreePrune | Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_)
     ) {
         let cookie_auth_enabled = web_host.is_some_and(WebHostConfig::has_web_ui);
         return respond_worktree(res, head, worktrees, token, cookie_auth_enabled);
@@ -6594,6 +6506,7 @@ pub struct LoopbackServer {
     active_trace_sse: Arc<AtomicUsize>,
     active_secret_waits: Arc<AtomicUsize>,
     active_device_ops: Arc<AtomicUsize>,
+    active_prunes: Arc<AtomicUsize>,
     active_preview_ops: Arc<AtomicUsize>,
 }
 
@@ -6693,6 +6606,7 @@ impl LoopbackServer {
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
             active_secret_waits: Arc::new(AtomicUsize::new(0)),
             active_device_ops: Arc::new(AtomicUsize::new(0)),
+            active_prunes: Arc::default(),
             active_preview_ops: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -7219,7 +7133,7 @@ impl LoopbackServer {
         }
 
         if let Ok(mut head) = parse_head(&raw)
-            && let Some(res) = resource(head.path)
+            && let Some(res) = worktree_routes::request_resource(&head)
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
@@ -7330,6 +7244,27 @@ impl LoopbackServer {
                 }
                 return;
             }
+            if res == Resource::WorktreePrune {
+                let Some(slot) = try_acquire_slot(&self.active_prunes, 1) else {
+                    write_response(&mut stream, error(503, "prune_at_capacity"));
+                    return;
+                };
+                let svc = worktrees.cloned();
+                let token = self.token.clone();
+                dispatch_prune(stream, move |mut reply| {
+                    std::thread::Builder::new().name("fw-prune".into()).spawn(move || {
+                        let (_conn_slot, _slot) = (conn_slot, slot);
+                        let response = match parse_head(&raw) {
+                            Ok(head) => respond_worktree(
+                                Resource::WorktreePrune, &head, svc.as_ref(), token.as_ref(), false,
+                            ),
+                            Err(response) => response,
+                        };
+                        write_response(&mut reply, response);
+                    })
+                });
+                return;
+            }
             if res == Resource::Verify {
                 if self.token.is_none() {
                     write_response(&mut stream, error(503, "endpoint_auth_required"));
@@ -7337,22 +7272,29 @@ impl LoopbackServer {
                 }
                 let job = verify_job(&head, sessions, worktrees).and_then(|job| {
                     let permit = self.worktree_activity.verify(&job.worktree_id)?;
-                    Ok((job, permit))
+                    let reservation = worktrees
+                        .expect("verified worktree service")
+                        .reserve_verification(&job.worktree_id)
+                        .map_err(map_worktree_error)?;
+                    Ok((job, permit, reservation))
                 });
                 match job {
                     Err(response) => write_response(&mut stream, response),
-                    Ok((job, permit)) => {
+                    Ok((job, permit, reservation)) => {
                         if let Some(verifier) = verifier {
-                            // A failed spawn drops the closure, releasing both permits.
+                            // A failed spawn drops the closure, releasing all permits.
                             let _ = std::thread::Builder::new().name("fw-verify".into()).spawn(
                                 move || {
                                     let _conn_slot = conn_slot;
                                     let _permit = permit;
+                                    let _reservation = reservation;
                                     let response = verify_response(job, verifier.as_ref());
                                     write_response(&mut stream, response);
                                 },
                             );
                         } else {
+                            let _permit = permit;
+                            let _reservation = reservation;
                             let service = worktrees.expect("verified worktree service");
                             let response = verify_response(job, service);
                             write_response(&mut stream, response);
@@ -7761,6 +7703,16 @@ fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             _ => break,
         }
+    }
+}
+
+fn dispatch_prune(
+    mut stream: crate::tls::HttpStream,
+    spawn: impl FnOnce(crate::tls::HttpStream) -> io::Result<std::thread::JoinHandle<()>>,
+) {
+    // Keep the original stream until the worker owns the reply.
+    if stream.try_clone().and_then(spawn).is_err() {
+        write_response(&mut stream, error(503, "prune_at_capacity"));
     }
 }
 
@@ -11456,6 +11408,8 @@ mod tests {
             at(NOW),
         )
     }
+
+    include!("http_prune_test.rs");
 
     // ---- POST /v1/dispatch/evaluate ----
     fn dispatch_status(claude_5h: f64, codex_5h: f64, agy_5h: f64) -> Value {
