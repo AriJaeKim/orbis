@@ -22,7 +22,10 @@ impl Source {
         let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
             return;
         };
-        let mut matches = rows.iter().filter(|p| projects::valid(p)).filter(|p| {
+        if !projects::valid_store(&rows) {
+            return;
+        }
+        let mut matches = rows.iter().filter(|p| {
             if let Some(id) = id {
                 return p["id"] == id;
             }
@@ -60,9 +63,8 @@ pub(crate) fn section(project: &Value) -> String {
         .filter(|s| !s.is_empty())
         .take(MAX_RULES)
     {
-        let clean: String = fw_core::secrets::redact_rule(text)
+        let sanitized: String = text
             .chars()
-            .take(MAX_RULE_CHARS)
             .map(|c| {
                 if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
                     ' '
@@ -70,6 +72,10 @@ pub(crate) fn section(project: &Value) -> String {
                     c
                 }
             })
+            .collect();
+        let clean: String = fw_core::secrets::redact_rule(&sanitized)
+            .chars()
+            .take(MAX_RULE_CHARS)
             .collect();
         let line = format!("\n- {}", Value::String(clean));
         if result.is_empty() {
@@ -92,15 +98,17 @@ mod tests {
     use serde_json::json;
     #[test]
     fn project_rules_redact_embedded_credentials() {
-        for text in [
-            "Use Authorization: Bearer exampleCredential123",
-            "Use Basic dTpw",
-            "Use bearer exampleCredential123",
-            "Use Authorization: exampleCredential123",
+        for (text, secret) in [
+            ("Use Authorization: Bearer exampleCredential123", "exampleCredential123"),
+            ("Use Basic dTpw", "dTpw"),
+            ("Use bearer exampleCredential123", "exampleCredential123"),
+            ("Use Authorization: exampleCredential123", "exampleCredential123"),
+            ("Use Bearer\u{0001}exampleCredential123", "exampleCredential123"),
+            ("Use Basic\u{0000}dXNlcjpwYXNz", "dXNlcjpwYXNz"),
         ] {
             let output = section(&json!({"rules":[{"enabled":true,"text":text}]}));
-            assert!(output.contains(fw_core::secrets::REDACTED));
-            assert!(!output.contains(text.split_whitespace().last().unwrap()));
+            assert!(output.contains(fw_core::secrets::REDACTED), "{text:?} -> {output}");
+            assert!(!output.contains(secret), "{text:?} -> {output}");
         }
     }
 
@@ -122,8 +130,10 @@ mod tests {
         assert!(lookup(json!([row]), Some("demo")).is_empty());
         let invalid = row.clone();
         row["name"] = json!("Demo");
-        assert!(lookup(json!([invalid, row]), None).contains("Run checks"));
+        assert!(lookup(json!([invalid, row]), None).is_empty());
+        assert!(lookup(json!([row]), None).contains("Run checks"));
         assert!(lookup(json!([row, row]), None).is_empty());
+        assert!(lookup(json!([row, row]), Some("demo")).is_empty());
         row["priority"] = json!(101);
         assert!(lookup(json!([row]), None).is_empty());
     }

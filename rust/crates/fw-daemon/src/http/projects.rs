@@ -7,6 +7,12 @@ pub(super) const LIMIT: usize = 512 * 1024;
 pub(crate) const STORE_LIMIT: usize = 16 * 1024 * 1024;
 static WRITE: Mutex<()> = Mutex::new(());
 
+pub(crate) fn valid_store(rows: &[Value]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.iter()
+        .all(|p| valid(p) && p["id"].as_str().is_some_and(|id| seen.insert(id)))
+}
+
 pub(crate) fn valid(p: &Value) -> bool {
     let id = p["id"].as_str().unwrap_or_default();
     crate::design_docs::validate_project_id(id).is_ok()
@@ -103,7 +109,7 @@ pub(super) fn respond(
             .ok()
             .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
         {
-            Some(v) if v.iter().all(valid) => v,
+            Some(v) if valid_store(&v) => v,
             _ => return error(500, "invalid_project_store"),
         },
         Err(_) => return error(500, "unsafe_project_store"),
