@@ -16,7 +16,8 @@ fn component(name: &OsStr) -> io::Result<CString> {
     }
     CString::new(bytes).map_err(io::Error::other)
 }
-pub(crate) fn open(parent: &File, name: &OsStr) -> io::Result<File> {
+// Ancestors may legitimately cross onto the volume containing the managed root.
+pub(crate) fn open_ancestor(parent: &File, name: &OsStr) -> io::Result<File> {
     let name = component(name)?;
     // SAFETY: both arguments live through openat; a successful fd is newly owned.
     let fd = unsafe {
@@ -30,6 +31,46 @@ pub(crate) fn open(parent: &File, name: &OsStr) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+// Linux bind mounts can share st_dev with their parent. Compare mount IDs
+// on the actual open descriptors, failing closed when procfs is unavailable.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn mount(file: &File) -> io::Result<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|id| id.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("missing mount ID"))
+}
+
+#[cfg(target_vendor = "apple")]
+fn mount(file: &File) -> io::Result<Vec<libc::c_char>> {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: the descriptor is live and fstatfs initializes the buffer on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() }.f_mntonname.to_vec())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn mount(_: &File) -> io::Result<u64> {
+    Err(io::Error::other("cannot verify mount boundary"))
+}
+
+pub(crate) fn same_mount(parent: &File, child: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if parent.metadata()?.dev() != child.metadata()?.dev() || mount(parent)? != mount(child)? {
+        return Err(io::Error::other("quarantine crosses mount boundary"));
+    }
+    Ok(())
+}
+
+pub(crate) fn open(parent: &File, name: &OsStr) -> io::Result<File> {
+    let child = open_ancestor(parent, name)?;
+    same_mount(parent, &child)?;
+    Ok(child)
 }
 
 pub(crate) fn unlink(parent: &File, name: &OsStr, dir: bool) -> io::Result<()> {
@@ -93,4 +134,13 @@ pub(crate) fn visit<E: From<io::Error>>(
         }
         child(OsStr::from_bytes(name.to_bytes()), kind == libc::S_IFDIR)?;
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn worktree_walk_refuses_proc_mount() {
+    let root = File::open("/").unwrap();
+    assert!(open_ancestor(&root, OsStr::new("proc")).is_ok());
+    assert!(open(&root, OsStr::new("proc")).is_err());
+    assert!(same_mount(&root, &root).is_ok());
 }

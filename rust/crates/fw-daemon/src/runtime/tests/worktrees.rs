@@ -176,6 +176,12 @@ fn verify_worker_preserves_heartbeat_status_capacity_and_receipts() {
         .recv_timeout(Duration::from_secs(10))
         .expect("verifier did not enter blocking section");
 
+    // The HTTP worker must reserve before entering even a custom backend.
+    use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
+    assert!(GLOBAL_COORDINATOR
+        .reserve_paths(&[&fixture.worktree_root.join("wt_verify")], ReservationKind::Restore, true)
+        .is_none());
+
     // Verify `/v1/status` stays responsive (well under a second) while `/v1/verify`
     // is blocked on its condvar gate, allowing for shared CI runner scheduler jitter.
     const STATUS_P95_BUDGET: Duration = Duration::from_millis(500);

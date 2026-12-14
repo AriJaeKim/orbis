@@ -67,10 +67,12 @@ pub(super) fn idle(path: &Path, ttl: Duration, depth: usize, left: &mut usize) -
     };
     if path.file_name().is_some_and(|n| {
         let n = n.to_string_lossy().to_ascii_lowercase();
-        matches!(
-            n.as_str(),
-            "locked" | ".lock" | ".claim" | ".orbis-claim" | ".orbis-lock"
-        ) || (n.ends_with(".lock") && n != "cargo.lock" && n != "yarn.lock")
+        (n == ".git" && (depth > 1 || !m.is_file()))
+            || matches!(
+                n.as_str(),
+                "locked" | ".lock" | ".claim" | ".orbis-claim" | ".orbis-lock"
+            )
+            || (n.ends_with(".lock") && n != "cargo.lock" && n != "yarn.lock")
             || n.ends_with(".claim")
     }) || storage::is_reparse_or_symlink(&m)
         || m.modified()
@@ -79,6 +81,18 @@ pub(super) fn idle(path: &Path, ttl: Duration, depth: usize, left: &mut usize) -
             .is_none_or(|age| age < ttl)
     {
         return false;
+    }
+    #[cfg(unix)]
+    if m.is_dir() {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if fs::File::open(parent)
+            .and_then(|dir| crate::unix_dir::same_mount(&dir, &fs::File::open(path)?))
+            .is_err()
+        {
+            return false;
+        }
     }
     m.is_file()
         || (m.is_dir()

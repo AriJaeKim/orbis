@@ -329,6 +329,13 @@ pub(super) fn verify_tree_no_reparse_bounded(
     let mut entries_seen = 0usize;
 
     while let Some((dir, depth)) = stack.pop() {
+        #[cfg(unix)]
+        {
+            let parent = dir
+                .parent()
+                .ok_or_else(|| io::Error::other("missing directory parent"))?;
+            crate::unix_dir::same_mount(&fs::File::open(parent)?, &fs::File::open(&dir)?)?;
+        }
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             entries_seen += 1;

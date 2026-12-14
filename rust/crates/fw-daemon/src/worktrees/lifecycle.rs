@@ -388,8 +388,7 @@ fn create_worktree_locked(
 
 #[path = "removal.rs"]
 mod removal;
-#[cfg(test)]
-pub(super) use removal::QuarantineGuard;
+pub(super) use removal::{Directory, QuarantineGuard, Record, RECORD, unregister};
 pub(super) use removal::{
     QUARANTINE_PREFIX, quarantine, remove_worktree_with_options_and_timeout, resume_quarantine,
 };

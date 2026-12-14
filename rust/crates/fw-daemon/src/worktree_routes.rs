@@ -1,5 +1,14 @@
 use super::*;
 
+// Resolve the static POST and the valid checkout named "prune" identically
+// during preflight and after the request body has been read.
+pub(super) fn request_resource<'a>(head: &Head<'a>) -> Option<Resource<'a>> {
+    match (resource(head.path), head.method) {
+        (Some(Resource::WorktreePrune), "DELETE") => Some(Resource::Worktree("prune")),
+        (res, _) => res,
+    }
+}
+
 pub(super) fn respond_worktree(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -10,7 +19,11 @@ pub(super) fn respond_worktree(
     let Some(tok) = token else {
         return error(503, "worktree_auth_required");
     };
-    if !authorized(head, tok, cookie_auth_enabled) {
+    if !authorized(
+        head,
+        tok,
+        cookie_auth_enabled && res != Resource::WorktreePrune,
+    ) {
         return error(401, "unauthorized");
     }
     let Some(svc) = worktrees else {

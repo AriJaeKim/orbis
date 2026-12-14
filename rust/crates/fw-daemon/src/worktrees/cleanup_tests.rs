@@ -229,46 +229,168 @@ fn equivalent_claim_paths_overlap() {
     }
 }
 
-#[test]
-fn resumes_interrupted_quarantine() {
-    let (f, svc, active) = fixture();
-    let hidden = f.worktree_root.join(".orbis-gc-deleting-interrupted");
-    fs::create_dir_all(hidden.join("nested")).unwrap();
-    fs::write(hidden.join("nested/file"), "partial").unwrap();
-    let pass = |dry_run| {
-        svc.prune(Request {
-            dry_run,
-            min_idle_secs: Some(60),
-        })
-        .unwrap()
-    };
-    pass(true);
-    assert!(hidden.join("nested/file").exists());
-    pass(false);
-    assert!(!hidden.exists());
-    assert!(active.exists());
+fn interrupt(svc: &WorktreeService) -> PathBuf {
+    let original = svc.worktree_root().join("wt_gc");
+    let admin =
+        resolve_registered_worktree_git_dir(&svc.project_paths()[0], &original, svc.git_timeout())
+            .unwrap();
+    let hidden = svc.worktree_root().join(".orbis-gc-deleting-interrupted");
+    Record::write(
+        &admin,
+        &original,
+        &hidden,
+        &Directory::capture(&original).unwrap(),
+    )
+    .unwrap();
+    fs::rename(original, &hidden).unwrap();
+    hidden
 }
 
 #[test]
-fn in_flight_quarantine_is_skipped_until_guard_drops() {
-    let (f, svc, active) = fixture();
-    let hidden = f.worktree_root.join(".orbis-gc-deleting-in-flight");
+fn prefix_alone_never_authorizes_recovery() {
+    let (f, svc, _) = fixture();
+    let hidden = f
+        .worktree_root
+        .join(".orbis-gc-deleting-7ea443c8-dc90-4a10-9b7a-45f3c1dc317d");
     fs::create_dir_all(hidden.join("nested")).unwrap();
-    fs::write(hidden.join("nested/file"), "partial").unwrap();
-    let prune = || {
-        svc.prune(Request {
-            dry_run: false,
-            min_idle_secs: Some(60),
-        })
-        .unwrap()
-    };
-    let guard = QuarantineGuard::acquire(&hidden).expect("first owner");
+    fs::write(hidden.join("nested/file"), "private").unwrap();
+    let _hold = svc.reserve_verification("wt_gc").unwrap();
+    assert_eq!(prune(&svc, false).skipped_unknown, 1);
+    assert_eq!(fs::read(hidden.join("nested/file")).unwrap(), b"private");
+}
+
+#[test]
+fn resumes_interrupted_quarantine_only_after_guard_and_verification_release() {
+    let (f, svc, _) = fixture();
+    let hidden = interrupt(&svc);
+    let fresh = WorktreeService::new(&f.worktree_root, &f.repo).unwrap();
+    let guard = QuarantineGuard::acquire(&hidden).unwrap();
     assert!(QuarantineGuard::acquire(&hidden).is_none());
-    let held = prune();
-    assert_eq!(held.skipped_unknown, 0);
-    assert!(hidden.join("nested/file").exists());
+    assert_eq!(prune(&fresh, false).removed_count, 0);
     drop(guard);
-    prune();
+    let reservation = svc.reserve_verification("wt_gc").unwrap();
+    assert_eq!(prune(&fresh, false).skipped_active, 1);
+    drop(reservation);
+    assert_eq!(prune(&fresh, true).removed_count, 0);
+    assert!(hidden.join("README.md").exists());
+    assert_eq!(prune(&fresh, false).removed_count, 1);
     assert!(!hidden.exists());
-    assert!(active.exists());
+    assert!(!run_test_git(&f.repo, &["worktree", "list"]).contains("wt_gc"));
+}
+
+#[test]
+fn recovery_refuses_replacement_directory_even_with_valid_record() {
+    let (f, svc, _) = fixture();
+    let hidden = interrupt(&svc);
+    let admin = svc.project_paths()[0].join(".git/worktrees/wt_gc");
+    let record = Record::read(&admin).unwrap();
+    drop(record.pin_hidden().unwrap());
+    fs::rename(&hidden, f.outside.join("original")).unwrap();
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("keep"), "replacement").unwrap();
+    assert!(resume_quarantine(svc.worktree_root(), &record).is_err());
+    assert_eq!(prune(&svc, false).skipped_unknown, 1);
+    assert_eq!(fs::read(hidden.join("keep")).unwrap(), b"replacement");
+}
+
+#[test]
+fn recovery_honors_shared_state_and_claims_on_both_paths() {
+    let (f, svc, original) = fixture();
+    let hidden = interrupt(&svc);
+    let sessions = Arc::new(SessionService::without_runner(
+        crate::threads::ThreadStore::open(&f.base).unwrap(),
+    ));
+    let shared = Arc::new(svc);
+    shared.start_cleanup(&f.base, &sessions, true).unwrap();
+    assert_eq!(prune(&shared, false).skipped_active, 1);
+    let local = Arc::new(WorktreeService::new(&f.worktree_root, &f.repo).unwrap());
+    local.start_cleanup(&f.base, &sessions, false).unwrap();
+    for path in [&hidden, &original] {
+        fs::write(
+            f.base.join(slots::INPUT_FILE),
+            serde_json::json!({"snapshot":{"active_conflict_keys":[path]}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(prune(&local, false).skipped_active, 1);
+        assert!(hidden.join("README.md").exists());
+    }
+}
+
+#[test]
+fn unregisters_only_selected_checkout() {
+    let (f, svc, _) = fixture();
+    let missing = f.outside.join("offline");
+    run_test_git(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            missing.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::rename(missing, f.outside.join("unmounted")).unwrap();
+    assert_eq!(prune(&svc, false).removed_count, 1);
+    let list = run_test_git(&f.repo, &["worktree", "list", "--porcelain"]);
+    assert!(
+        list.contains("offline") && !list.contains("wt_gc"),
+        "{list}"
+    );
+}
+
+#[test]
+fn verification_reservation_blocks_cleanup_and_conflicts_with_removal() {
+    let (_f, svc, path) = fixture();
+    let reservation = svc.reserve_verification("wt_gc").unwrap();
+    assert_eq!(prune(&svc, false).skipped_active, 1);
+    assert!(path.exists());
+    drop(reservation);
+    let _hold = GLOBAL_COORDINATOR.reserve(&path, ReservationKind::Restore);
+    assert!(matches!(
+        svc.verify("wt_gc", &"0".repeat(40), 100, Duration::from_secs(1)),
+        Err(WorktreeError::Conflict(_))
+    ));
+}
+
+#[test]
+fn refuses_hidden_tracked_changes() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let (_f, svc, path) = fixture();
+        run_test_git(&path, &["update-index", flag, "README.md"]);
+        fs::write(path.join("README.md"), "private").unwrap();
+        assert!(run_test_git(&path, &["status", "--porcelain"]).is_empty());
+        assert_eq!(prune(&svc, false).removed_count, 0, "{flag}");
+        assert_eq!(fs::read(path.join("README.md")).unwrap(), b"private");
+    }
+}
+
+#[test]
+fn rejects_gitlinks_without_gitmodules_and_untracked_nested_git_metadata() {
+    let (f, svc, path) = fixture();
+    let sha = run_test_git(&path, &["rev-parse", "HEAD"]);
+    run_test_git(
+        &path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            sha.trim(),
+            "sub",
+        ],
+    );
+    run_test_git(&path, &["commit", "-m", "gitlink"]);
+    run_test_git(&path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    fs::create_dir_all(path.join("sub")).unwrap();
+    assert_eq!(prune(&svc, false).skipped_active, 1);
+    assert!(path.exists() && !path.join(".gitmodules").exists());
+    run_test_git(&path, &["reset", "--hard", sha.trim()]);
+    fs::create_dir_all(path.join("nested/.git")).unwrap();
+    age_fixture(&svc);
+    assert!(!idle(&path, Duration::from_secs(60), 0, &mut {
+        MAX_REMOVE_WALK_ENTRIES
+    }));
+    assert_eq!(prune(&svc, false).removed_count, 0);
+    assert!(f.worktree_root.join("wt_gc/nested/.git").exists());
 }

@@ -202,8 +202,13 @@ impl WorktreeService {
             }
             // The cursor mutex covers both fresh and interrupted deletions.
             if id.starts_with(QUARANTINE_PREFIX) {
-                if !req.dry_run && resume_quarantine(&root, &id).is_err() {
-                    result.skipped_unknown += 1;
+                if !req.dry_run {
+                    match self.recover(&root, &id, ttl) {
+                        Ok(true) => result.removed_count += 1,
+                        Ok(false) => {}
+                        Err(WorktreeError::Conflict(_)) => result.skipped_active += 1,
+                        Err(_) => result.skipped_unknown += 1,
+                    }
                 }
                 continue;
             }
@@ -229,6 +234,77 @@ impl WorktreeService {
         *c.last.lock().map_err(|_| conflict())? = Some(result.clone());
         Ok(result)
     }
+    fn recover(&self, root: &Path, name: &str, ttl: Duration) -> Result<bool, WorktreeError> {
+        if self.cleanup.runtime.get().is_some_and(|rt| rt.shared) {
+            return Err(conflict());
+        }
+        let hidden = root.join(name);
+        verify_direct_child(root, &hidden, name)?;
+        let Some(_guard) = QuarantineGuard::acquire(&hidden) else {
+            return Ok(false);
+        };
+        let timeout = self.git_timeout();
+        for repo in self.project_paths() {
+            verify_repo_root(repo, timeout)?;
+            let registrations = resolve_repo_common_git_dir(repo, timeout)?.join("worktrees");
+            if !registrations.try_exists()? {
+                continue;
+            }
+            storage::verify_dir_no_reparse(&registrations)?;
+            for (i, entry) in fs::read_dir(registrations)?.enumerate() {
+                remaining(ttl)?;
+                if i >= MAX_REMOVE_WALK_ENTRIES {
+                    return Err(conflict());
+                }
+                let admin = entry?.path();
+                if !matches!(fs::symlink_metadata(&admin), Ok(m) if m.is_dir() && !storage::is_reparse_or_symlink(&m))
+                    || !admin.join(RECORD).try_exists()?
+                {
+                    continue;
+                }
+                let record = Record::read(&admin)?;
+                if record.hidden != hidden || record.admin != admin {
+                    continue;
+                }
+                let original = &record.original;
+                let id = original
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(conflict)?;
+                validate_worktree_id(id)?;
+                verify_direct_child(root, original, id)?;
+                return with_lifecycle_workspace(repo, original, self.bridge_db.as_deref(), || {
+                    use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
+                    let _hidden = GLOBAL_COORDINATOR
+                        .reserve_paths(&[&hidden], ReservationKind::Restore, true)
+                        .ok_or_else(conflict)?;
+                    verify_worktree_absent(original, id)?;
+                    let gitdir = storage::read(&admin.join("gitdir"), MAX_REV_PARSE_PATH_BYTES)?;
+                    let pointer = std::str::from_utf8(&gitdir).map_err(|_| conflict())?.trim();
+                    let pin = record.pin_hidden()?;
+                    if key(&admin.join(pointer)).ok_or_else(conflict)?
+                        != key(&original.join(".git")).ok_or_else(conflict)?
+                        || !idle(&admin, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
+                        || !idle(&hidden, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
+                    {
+                        return Err(conflict());
+                    }
+                    drop(pin); // finish reopens and checks the same identity before deletion.
+                    let mut drivers = BTreeSet::new();
+                    collect_filter_drivers(git_command(repo), &mut drivers, timeout)?;
+                    self.while_idle(&[original, &hidden], || {
+                        remaining(ttl)?;
+                        let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                        resume_quarantine(root, &record)?;
+                        unregister(repo, original, id, &drivers, timeout)?;
+                        Ok(())
+                    })?;
+                    Ok(true)
+                });
+            }
+        }
+        Err(WorktreeError::NotFound("unrecognized quarantine".into()))
+    }
     fn inspect(
         &self,
         root: &Path,
@@ -238,7 +314,7 @@ impl WorktreeService {
     ) -> Result<(), WorktreeError> {
         let target = root.join(id);
         verify_direct_child(root, &target, id)?;
-        let identity = fs::symlink_metadata(&target)?;
+        let identity = Directory::capture(&target)?;
         let target_key = key(&target).ok_or_else(conflict)?;
         let mut owner = None;
         for repo in self.project_paths() {
@@ -264,6 +340,7 @@ impl WorktreeService {
             .ok_or_else(conflict)?;
         with_lifecycle_workspace(repo, &target, self.bridge_db.as_deref(), || {
             let mut metadata = None;
+            let mut drivers = BTreeSet::new();
             if validate_worktree_root(root)? != root
                 || !idle(&target, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
             {
@@ -284,7 +361,6 @@ impl WorktreeService {
                 {
                     return Err(conflict());
                 }
-                let mut drivers = BTreeSet::new();
                 collect_filter_drivers(
                     git_command_with_dirs(&dir, &target),
                     &mut drivers,
@@ -296,7 +372,7 @@ impl WorktreeService {
                     cmd.arg("--no-replace-objects").args(args);
                     let out = run_git_bounded_with_timeout(
                         cmd,
-                        MAX_STATUS_BYTES,
+                        MAX_LIST_BYTES,
                         MAX_STDERR_BYTES,
                         timeout,
                     )?;
@@ -309,14 +385,23 @@ impl WorktreeService {
                         .map_err(|_| WorktreeError::InvalidInput("invalid Git output".into()))
                 };
                 let head = git(&["rev-parse", "HEAD"])?;
-                if !git(&["ls-files", "--", ":(top).gitmodules"])?.is_empty() {
+                // Only ordinary, cached entries are eligible. With -v, Git
+                // lowercases assume-unchanged tags and uses S for skip-worktree.
+                let index = git(&["ls-files", "-v", "--stage", "-z"])?;
+                if index.split_terminator('\0').any(|entry| {
+                    !entry.starts_with("H ")
+                        || entry.starts_with("H 160000 ")
+                        || entry.ends_with("\t.gitmodules")
+                }) || dir.join("modules").try_exists()?
+                    || target.join(".gitmodules").try_exists()?
+                {
                     return Err(conflict());
                 }
                 if !git(&[
                     "status",
                     "--porcelain",
                     "--untracked-files=all",
-                    "--ignore-submodules=all",
+                    "--ignore-submodules=none",
                 ])?
                 .is_empty()
                     || check_ignored_untracked(&dir, &target, timeout).is_err()
@@ -355,74 +440,71 @@ impl WorktreeService {
             {
                 return Err(conflict());
             }
-            let runtime = self.cleanup.runtime.get();
-            let sessions = runtime
-                .map(|r| r.sessions.upgrade().ok_or_else(conflict))
-                .transpose()?;
-            let store = sessions.as_ref().map(|s| s.thread_store());
-            let guard = store
-                .as_ref()
-                .map(|s| s.try_lock().map_err(|_| conflict()))
-                .transpose()?;
-            if let Some(store) = guard.as_ref()
-                && store
-                    .list_delegates()
-                    .map_err(|_| conflict())?
-                    .iter()
-                    .any(|d| {
-                        !d.state.is_terminal()
-                            && d.worktree.as_deref().is_some_and(|w| overlaps(&target, w))
-                    })
-            {
-                return Err(conflict());
-            }
-            if runtime.is_some_and(|r| r.shared) {
-                return Err(conflict());
-            }
-            if sessions
-                .as_ref()
-                .and_then(|s| s.active_delegate_count())
-                .is_some_and(|n| n > 0)
-            {
-                return Err(conflict());
-            }
-            if let Some(db) = &self.bridge_db {
-                crate::t3_integration::check_idle(db, &target, "", &["worktree"])
-                    .map_err(|_| conflict())?;
-            }
-            if runtime.is_some_and(|r| claimed(&r.dir, &target)) {
-                return Err(conflict());
-            }
-            remaining(ttl)?;
-            if !s.dry_run {
-                let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
-                quarantine(root, &target, id, metadata.is_none(), &identity)?;
-                if owner.is_some() {
-                    let mut cmd = git_command(repo);
-                    cmd.args([
-                        "worktree",
-                        "prune",
-                        "--expire",
-                        &format!("{} seconds ago", ttl.as_secs()),
-                    ]);
-                    if !run_git_bounded_with_timeout(
-                        cmd,
-                        MAX_STATUS_BYTES,
-                        MAX_STDERR_BYTES,
-                        self.git_timeout(),
-                    )
-                    .is_ok_and(|o| o.status.success())
-                    {
-                        s.skipped_unknown += 1
+            self.while_idle(&[&target], || {
+                remaining(ttl)?;
+                if !s.dry_run {
+                    let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                    quarantine(root, &target, id, metadata.as_deref(), &identity)?;
+                    if owner.is_some() {
+                        unregister(repo, &target, id, &drivers, self.git_timeout())?;
                     }
                 }
-            }
-            s.candidates.push(id.into());
-            if !s.dry_run {
-                s.removed_count += 1
-            }
-            Ok(())
+                s.candidates.push(id.into());
+                if !s.dry_run {
+                    s.removed_count += 1
+                }
+                Ok(())
+            })
         })
+    }
+    fn while_idle(
+        &self,
+        targets: &[&Path],
+        action: impl FnOnce() -> Result<(), WorktreeError>,
+    ) -> Result<(), WorktreeError> {
+        let runtime = self.cleanup.runtime.get();
+        let sessions = runtime
+            .map(|r| r.sessions.upgrade().ok_or_else(conflict))
+            .transpose()?;
+        let store = sessions.as_ref().map(|s| s.thread_store());
+        let guard = store
+            .as_ref()
+            .map(|s| s.try_lock().map_err(|_| conflict()))
+            .transpose()?;
+        if let Some(store) = guard.as_ref()
+            && store
+                .list_delegates()
+                .map_err(|_| conflict())?
+                .iter()
+                .any(|d| {
+                    !d.state.is_terminal()
+                        && d.worktree
+                            .as_deref()
+                            .is_some_and(|w| targets.iter().any(|target| overlaps(target, w)))
+                })
+        {
+            return Err(conflict());
+        }
+        if runtime.is_some_and(|r| r.shared) {
+            return Err(conflict());
+        }
+        if sessions
+            .as_ref()
+            .and_then(|s| s.active_delegate_count())
+            .is_some_and(|n| n > 0)
+        {
+            return Err(conflict());
+        }
+        for &target in targets {
+            if let Some(db) = &self.bridge_db {
+                crate::t3_integration::check_idle(db, target, "", &["worktree"])
+                    .map_err(|_| conflict())?;
+            }
+            if runtime.is_some_and(|r| claimed(&r.dir, target)) {
+                return Err(conflict());
+            }
+        }
+        action()
     }
 }
 #[cfg(test)]

@@ -170,7 +170,8 @@ impl WorkspaceCoordinator {
                     .any(|probe| reservations_conflict(held, probe))
                 {
                     if reject_delegate
-                        && (held.kind == ReservationKind::Delegate
+                        && (kind == ReservationKind::Delegate
+                            || held.kind == ReservationKind::Delegate
                             || crate::worktrees::cleanup::running())
                     {
                         return None;

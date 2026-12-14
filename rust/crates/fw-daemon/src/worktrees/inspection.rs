@@ -85,6 +85,21 @@ impl WorktreeService {
         Ok(snapshot)
     }
 
+    pub(crate) fn reserve_verification(
+        &self,
+        id: &str,
+    ) -> Result<crate::workspace_lease::WorkspaceReservationGuard<'static>, WorktreeError> {
+        use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
+        validate_worktree_id(id)?;
+        GLOBAL_COORDINATOR
+            .reserve_paths(
+                &[&self.worktree_root.join(id)],
+                ReservationKind::Delegate,
+                true,
+            )
+            .ok_or_else(|| WorktreeError::Conflict("workspace busy".into()))
+    }
+
     pub(crate) fn verify(
         &self,
         worktree_id: &str,
@@ -111,6 +126,7 @@ impl WorktreeService {
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| git_timed_out(timeout))
         };
+        let _reservation = self.reserve_verification(worktree_id)?;
         let target = self.resolve_target(worktree_id)?;
         let (owner, _) = self.find_owning_repo(&target, remaining)?;
         let git_dir = registered_worktree_metadata(&owner, &target, remaining()?)?;

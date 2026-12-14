@@ -10,7 +10,7 @@
 //!   never a forbidden system directory or overlapping the source repository.
 //! - Manual teardown uses `git worktree remove` after verifying direct-child containment,
 //!   symlink/reparse absence, and linked-worktree membership. Cleanup quarantines idle
-//!   children under the same root and prunes only the owning repository.
+//!   children under the same root and unregisters only the selected checkout.
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
