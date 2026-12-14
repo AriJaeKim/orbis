@@ -1120,8 +1120,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
         AUTO_CLASSIFY_PATH | LEGACY_AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
         ADHOC_THREADS_PATH | LEGACY_ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
-        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" => Some(Resource::CustomScripts),
-        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
+        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" | "/api/custom-scripts" => Some(Resource::CustomScripts),
+        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" | "/api/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
         PROVIDER_CAPABILITIES_PATH | LEGACY_PROVIDER_CAPABILITIES_PATH => {
             Some(Resource::ProviderCapabilities)
         }
@@ -1357,7 +1357,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 return None;
             }
             if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix("/v1/custom-scripts/")) {
+                .or_else(|| path.strip_prefix("/v1/custom-scripts/"))
+                .or_else(|| path.strip_prefix("/api/custom-scripts/")) {
                 if let Some(id) = rest.strip_suffix(CUSTOM_SCRIPTS_RUN_SUFFIX) {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::CustomScriptRun(id));
@@ -8576,6 +8577,53 @@ mod tests {
         assert!(!is_tailscale_ip_host("192.168.1.1"));
         assert!(!is_tailscale_ip_host("8.8.8.8"));
         assert!(!is_tailscale_ip_host("fd7a:115c:a1e0::1"));
+    }
+
+    #[test]
+    fn dashboard_cookie_authenticates_automation_and_coach_aliases() {
+        let root = crate::storage::tests::temp_root("dashboard-auth");
+        let web = WebHostConfig::new().with_web_ui_index_path(root.join("index.html"));
+        let scripts = CustomScriptsStore::new(&root);
+        let (s, p) = (status(), providers());
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+        let token = bearer();
+        let send = |raw: &[u8]| {
+            route_full(
+                raw,
+                &snap,
+                RouteServices {
+                    web_host: Some(&web),
+                    custom_scripts: Some(&scripts),
+                    ..RouteServices::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        for prefix in ["/api", "/v1"] {
+            let list = format!("{prefix}/custom-scripts");
+            assert_eq!(send(&get(&list, "")).status, 401);
+            assert_eq!(send(&get(&list, &cookie)).status, 200);
+            assert_eq!(
+                send(&get(
+                    &list,
+                    &format!("{cookie}Authorization: Bearer bad\r\n")
+                ))
+                .status,
+                401
+            );
+            let tick = format!("{prefix}/coach/tick");
+            assert_eq!(send(&post(&tick, "", b"{}")).status, 401);
+            // Authenticated and dispatched, but this fixture has no intake runner.
+            let result = send(&post(&tick, &cookie, b"{}"));
+            assert_eq!(result.status, 503);
+            assert!(String::from_utf8_lossy(&result.body).contains("coach_unavailable"));
+        }
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub(super) fn summarize_colab_error(err: &ColabError) -> String {
             format!("cu cap reached ({settled_cu:.2}/{cap_cu:.2})")
         }
         ColabError::CuBudgetUnknown => "cu budget unknown".to_owned(),
+        ColabError::CuBalanceExhausted => "Colab CU balance exhausted".to_owned(),
     }
 }
 
@@ -198,6 +199,8 @@ pub enum ColabError {
     CuCapReached { settled_cu: f64, cap_cu: f64 },
     /// CU usage or cap is unknown; refusing startup fail-closed.
     CuBudgetUnknown,
+    /// Verified provider balance is zero, even if a local ledger has headroom.
+    CuBalanceExhausted,
     /// Caller supplied an invalid control request.
     InvalidRequest(String),
     /// State transition conflict (e.g., runtime busy).
@@ -210,6 +213,10 @@ pub enum ColabError {
 pub trait ColabController: Send + Sync {
     /// Fetch the live Colab runtime status.
     fn status(&self) -> Result<ColabStatus, ColabError>;
+    /// Check the same budget sources at HTTP preflight and under the start lock.
+    fn check_start_budget(&self, status: &ColabStatus) -> Result<(), ColabError> {
+        check_cu_cap(status)
+    }
     /// Trigger Colab runtime startup with validated optional parameters.
     fn start(&self, req: &ColabStartRequest) -> Result<ColabStatus, ColabError>;
     /// Trigger clean Colab runtime shutdown.

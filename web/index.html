@@ -19630,7 +19630,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <div class="settings-fold-body">
             <section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
               <div class="setting-group-label">Hook Timers &amp; Custom Scripts</div>
-              <div class="setting-desc">Connect with the private daemon bearer above, then refresh. Only run trusted files. Arguments and settings are stored in plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
+              <div class="setting-desc">Dashboard session · Run only trusted files. Settings and arguments use plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
               <div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
               <div id="scriptRows"></div>
               <div id="timerRows"></div>
@@ -19942,7 +19942,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="trust-pill" data-trust-pill="settings"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
             <div class="setting-row">
               <div>
-                <div class="setting-name">Fleet Watch v4.0.0</div>
+                <div class="setting-name" id="settingsBuildName">Orbis v0.3.0</div>
                 <div class="setting-desc mono">100% live /api/live · Private tailnet :8444</div>
               </div>
               <span class="tag ok" id="settingsLicenseTag">Personal Live</span>
@@ -22479,7 +22479,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const show = data => { output.textContent = JSON.stringify(data, null, 2); };
     async function request(path, method = "GET", body) {
       const response = await fetch(path, {
-        method, headers: harnessHeaders(), cache: "no-store", redirect: "error",
+        method, credentials: "same-origin", cache: "no-store", redirect: "error",
+        headers: harnessBearer ? harnessHeaders() : { "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body)
       });
       const text = await response.text();
@@ -22585,10 +22586,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     $("automationRefresh").onclick = () => perform(async () => {
       form.hidden = true;
-      if (!harnessBearer) throw new Error("Connect with the private daemon bearer above.");
       await Promise.all([load(scripts), load(timers)]);
       output.textContent = "";
     });
+    const fold = panel.closest("details");
+    fold.addEventListener("toggle", () => { if (fold.open && form.hidden && !panel.inert) $("automationRefresh").click(); });
     $("automationCancel").onclick = () => { form.hidden = true; };
     form.onsubmit = event => {
       event.preventDefault();
@@ -23553,7 +23555,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       },
       tailscale: {
         enabled: true,
-        hosts: "workstation.example.com, linux-ci.example.com",
+        hosts: "",
         phoneHttpsBridge: true
       }
     };
@@ -24789,6 +24791,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return 25;
   }
 
+  function cleanTailnetHosts(value) {
+    return String(value || "").split(",").map(h => h.trim()).filter(h => h && !/(^|\.)example\.com\.?$/i.test(h)).join(", ").slice(0, 240);
+  }
+  window.fwEngineEnv = { cleanTailnetHosts, restore(es) {
+    if (typeof es.tailscale_hosts !== "string") return;
+    state.proEnv.tailscale = { enabled: es.tailscale_enabled, hosts: cleanTailnetHosts(es.tailscale_hosts), phoneHttpsBridge: es.phone_https_bridge };
+    state.proEnv.gates.diskFreeGateGb = normalizeDiskFreeGate(es.disk_free_gb ?? "auto");
+    saveProEnv(); renderProEnvSettings();
+  } };
   function cloneProEnv(src) {
     const base = createDefaultProEnv();
     if (!src || typeof src !== "object") return base;
@@ -24811,7 +24822,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     if (src.tailscale && typeof src.tailscale === "object") {
       if (typeof src.tailscale.enabled === "boolean") base.tailscale.enabled = src.tailscale.enabled;
-      if (typeof src.tailscale.hosts === "string") base.tailscale.hosts = src.tailscale.hosts.slice(0, 240);
+      if (typeof src.tailscale.hosts === "string") base.tailscale.hosts = cleanTailnetHosts(src.tailscale.hosts);
       if (typeof src.tailscale.phoneHttpsBridge === "boolean") base.tailscale.phoneHttpsBridge = src.tailscale.phoneHttpsBridge;
     }
     return base;
@@ -31104,16 +31115,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         isOff: false
       });
 
+      const knownGuards = guardModules(hooks).length > 0, hooksOff = knownGuards && hooks.enabled === false;
       setN("hooks", {
         label: "FW Hooks",
         desc: guardSummary(hooks) + ". Enforcement unverified.",
         loadText: guardSummary(hooks),
         latText: "registration unknown",
-        status: guardModules(hooks).length ? "SETTINGS" : "UNKNOWN",
-        tone: "unknown",
-        colorKey: "unknown",
-        isUnknown: true,
-        isOff: false
+        status: !knownGuards ? "UNKNOWN" : hooksOff ? "OFF" : hooks.enabled === true ? "CONFIGURED ON" : "SETTINGS",
+        tone: !knownGuards ? "unknown" : hooksOff ? "off" : "info",
+        colorKey: knownGuards && !hooksOff ? "info" : "unknown",
+        isUnknown: !knownGuards,
+        isOff: hooksOff
       });
 
       const runLen = (gq.running || []).length;
@@ -34240,7 +34252,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     try {
       const res = await fetch("/v1/license", { cache: "no-store", credentials: "same-origin" });
       const d = res.ok ? await res.json().catch(() => null) : null;
-      if (d && typeof d.status === "string") setLicenseTag(d.valid === true ? "Licensed" : "License " + d.status, d.valid === true);
+      if (d?.status === "missing" && d.perpetual_fallback === true) setLicenseTag("Local · Unlocked", true);
+      else if (d && typeof d.status === "string") setLicenseTag(d.valid === true ? "Licensed" : "License " + d.status, d.valid === true);
       else setLicenseTag("License status unknown", false);
     } catch (_) { setLicenseTag("License status unknown", false); }
   }
@@ -39471,7 +39484,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     if ($("settingsTailscaleHostsInput")) {
       $("settingsTailscaleHostsInput").addEventListener("input", (e) => {
-        state.proEnv.tailscale.hosts = String(e.target.value || "").slice(0, 240);
+        state.proEnv.tailscale.hosts = cleanTailnetHosts(e.target.value);
         saveProEnv();
       });
     }
@@ -43675,6 +43688,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return;
     }
 
+    const field = $("settingsTailscaleHostsInput");
+    if (field && !field.value.trim() && document.activeElement !== field && !state.proEnv.tailscale.hosts) {
+      field.value = cleanTailnetHosts(statusData.self_dns_name || statusData.self_host).replace(/\.$/, "");
+      window.fwUx5Engine?.prefillHost(field.value);
+    }
     const backendState = statusData.backend_state ? String(statusData.backend_state) : "Unknown";
     const hasPeerCounts = typeof statusData.online_peers === "number" && typeof statusData.total_peers === "number";
     const peersLabel = hasPeerCounts
@@ -48476,7 +48494,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     serverToggles().then((t) => {
       if (!t) return;
       const es = t.engine_settings && typeof t.engine_settings === "object" ? t.engine_settings : {};
-      const state = { limits: t.limits, routing_rules: t.routing_rules };
+      if (window.fwUx5Engine?.dirty()) return;
+      window.fwEngineEnv.restore(es);
+      const state = { limits: es.limits || t.limits, routing_rules: t.routing_rules };
       if ("parallel_streams" in es) state.parallel_streams = es.parallel_streams;
       if (es.slot_refill) state.slot_refill = es.slot_refill;
       applyEngineState(state);
@@ -49036,38 +49056,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const statusEl = $("fwxEngineStatus");
     const applyBtn = $("fwxEngineApply");
     const resetBtn = $("fwxEngineReset");
-    const SEL = 'input, select, textarea, [role="switch"], [role="radio"]';
-
-    function keyOf(el) {
-      if (el.id) return "#" + el.id;
-      if (el.name) return "@" + el.name + (el.type === "radio" ? "=" + el.value : "");
-      const data = Array.from(el.attributes).filter((a) => a.name.indexOf("data-") === 0 && a.name !== "data-state").map((a) => a.name + "=" + a.value).join("&");
-      return data ? "[" + data + "]" : null;
-    }
+    // TLS, safety switches and automation have their own save handlers.
+    const SEL = "#settingsDiskGateInput, #settingsTailscaleToggle, #settingsTailscaleHostsInput, #settingsPhoneBridgeToggle, " +
+      "#fwxLimitsGroup input, #fwxLimitsGroup [role=switch], #fwxRoutingJson";
     function valueOf(el) {
-      if (el.matches('[role="switch"], [role="radio"]')) return el.getAttribute("aria-checked") === "true";
-      if (el.type === "checkbox" || el.type === "radio") return !!el.checked;
-      return el.value;
+      return el.matches('[role="switch"]') ? el.getAttribute("aria-checked") === "true" : el.value;
     }
-    function controls() {
-      const map = new Map();
-      [page].concat(Array.from(document.querySelectorAll("[data-fw-engine-scope]"))).forEach((sc) => sc.querySelectorAll(SEL).forEach((el) => {
-        if (bar.contains(el) || (el.closest && el.closest(".fw4"))) return;
-        const k = keyOf(el);
-        if (k && !map.has(k)) map.set(k, el);
-      }));
-      return map;
-    }
-    function snapshot() {
-      const out = {};
-      controls().forEach((el, k) => { out[k] = valueOf(el); });
-      return out;
-    }
+    const controls = () => new Map(Array.from(page.querySelectorAll(SEL), el => ["#" + el.id, el]));
+    const snapshot = () => Object.fromEntries(Array.from(controls(), ([key, el]) => [key, valueOf(el)]));
     let baseline = snapshot();
     let before = null;
     const touched = new Set();
     let resetting = false;
-    window.fwUx5Engine = { rebaseline() { if (dirtyKeys().length) return false; baseline = snapshot(); touched.clear(); refresh(); return true; } };
+    window.fwUx5Engine = { prefillHost(value) { if (!touched.has("#settingsTailscaleHostsInput")) baseline["#settingsTailscaleHostsInput"] = value; },
+      dirty: () => dirtyKeys().length > 0, rebaseline() { if (dirtyKeys().length) return false; baseline = snapshot(); touched.clear(); refresh(); return true; } };
 
     function dirtyKeys() {
       const now = snapshot();
@@ -49097,29 +49099,25 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     ["pointerdown", "keydown", "focusin"].forEach((type) => page.addEventListener(type, capture, true));
     ["click", "change", "input"].forEach((type) => page.addEventListener(type, settle));
-    const inScope = (ev) => !page.contains(ev.target) && !!(ev.target && ev.target.closest && ev.target.closest("[data-fw-engine-scope]"));
-    ["pointerdown", "keydown", "focusin"].forEach((type) => document.addEventListener(type, (ev) => { if (inScope(ev)) capture(ev); }, true));
-    ["click", "change", "input"].forEach((type) => document.addEventListener(type, (ev) => { if (inScope(ev)) settle(ev); }));
-
     applyBtn.addEventListener("click", async () => {
-      const dirty = dirtyKeys();
-      if (!dirty.length) return;
-      const now = snapshot();
-      const payload = { engine_settings: { controls: now, applied_at: new Date().toISOString(), changed: dirty } };
-      const w2 = window.fwUxW2 && typeof window.fwUxW2.collectEngine === "function" ? window.fwUxW2.collectEngine() : null;
-      if (w2) {
-        Object.assign(payload.engine_settings, w2.engine_settings);
-        if (w2.limits) payload.limits = w2.limits;
-        if (w2.routing_rules) payload.routing_rules = w2.routing_rules;
-      }
+      if (!dirtyKeys().length) return;
+      const now = snapshot(), w2 = window.fwUxW2.collectEngine();
+      const payload = { engine_settings: {
+        disk_free_gb: now["#settingsDiskGateInput"] ? Number(now["#settingsDiskGateInput"]) : null,
+        tailscale_enabled: now["#settingsTailscaleToggle"], phone_https_bridge: now["#settingsPhoneBridgeToggle"],
+        tailscale_hosts: window.fwEngineEnv.cleanTailnetHosts(now["#settingsTailscaleHostsInput"]), limits: w2.limits
+      } };
+      Object.assign(payload.engine_settings, w2.engine_settings);
       applyBtn.disabled = true; resetBtn.disabled = true;
       statusEl.textContent = "Applying…"; statusEl.dataset.tone = "";
       const r = await postToggles(payload);
       if (!r.ok) { refresh("✗ Not applied: daemon rejected the change (" + r.error + "). Changes are still unsaved.", "bad"); toast("Engine settings not applied: " + r.error); return; }
       store.set(KEYS.engine, payload.engine_settings);
+      const current = snapshot(), changed = Object.keys(now).filter(k => current[k] !== now[k]);
+      if (!changed.length) window.fwEngineEnv.restore(payload.engine_settings);
       if (w2 && typeof window.fwUxW2.onApplied === "function") { try { window.fwUxW2.onApplied(r, w2); } catch (err) { console.warn("[FW] engine W2 apply", err); } }
-      baseline = now; touched.clear();
-      refresh("✓ Applied " + clock() + " · saved to server", "ok");
+      baseline = now; touched.clear(); changed.forEach(k => touched.add(k));
+      refresh(changed.length ? "" : "✓ Applied " + clock() + " · preferences saved to server, routing rules on this device", "ok");
       toast("Engine settings applied");
     });
     resetBtn.addEventListener("click", () => {
@@ -49131,9 +49129,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const el = ctl.get(k);
           if (!el) return;
           const want = baseline[k];
-          if (el.matches('[role="radio"]')) { if (want === true && valueOf(el) !== true) el.click(); return; }
           if (el.matches('[role="switch"]')) { if (valueOf(el) !== want) el.click(); return; }
-          if (el.type === "checkbox" || el.type === "radio") el.checked = !!want; else el.value = want;
+          el.value = want;
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
         });
@@ -59633,18 +59630,19 @@ function subsCardPreview(item) {
       generation++;
       result.textContent = "Checking lessons…";
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), COACH_TIMEOUT_MS);
+      const timer = setTimeout(() => controller.abort(), 100_000); // Intake can run for 90 seconds.
       try {
         const r = await fetch("/api/coach/tick", {
-          method: "POST", headers: { "Content-Type": "application/json" },
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
           body: "{}", signal: controller.signal, redirect: "error"
         });
-        const tick = r.ok && await r.json();
-        result.textContent = tick && tick.outcome === "success" && isCount(tick.pending_l2_count)
+        const tick = await r.json().catch(() => null), err = tick?.error;
+        const reason = err?.message || err?.code || (typeof err === "string" && err) || tick?.outcome || "Invalid response";
+        result.textContent = r.ok && tick?.outcome === "success" && isCount(tick.pending_l2_count)
           ? "Refreshed · " + tick.pending_l2_count + " pending L2 approvals"
-          : "Refresh failed. Try again.";
-      } catch (_) {
-        result.textContent = "Couldn’t confirm refresh. Try again.";
+          : "Refresh failed (HTTP " + r.status + "): " + String(reason).slice(0, 512);
+      } catch (err) {
+        result.textContent = "Couldn’t confirm refresh: " + (controller.signal.aborted ? "request timed out" : err.message);
       } finally {
         clearTimeout(timer);
         run.disabled = false;
@@ -59698,7 +59696,7 @@ function subsCardPreview(item) {
           : manual ? "No automatic intake recorded"
           : "Automatic tick & refresh unconfirmed";
         if (summary) summary.textContent = automatic
-          + (manual ? " · Manual refresh: " : " · Last tick: ") + outcomeText
+          + (manual ? " · Manual refresh: " : " · Last tick: ") + outcomeText + (cl.last_error ? " · " + cl.last_error : "")
           + (cl.last_success_at > 0 ? " · Last success: " + new Date(cl.last_success_at * COACH_MS_PER_SECOND).toLocaleString() : "");
         if (pendHdr) pendHdr.textContent = "Pending L2 Approvals (" + pendCount + ")";
         if (pendList) {
@@ -74865,6 +74863,13 @@ details.new-advanced-menu > summary:hover {
   body.fw-on-chats-tab .app-main {
     padding-bottom: 0 !important;
   }
+  html body #toast.toast {
+    top: calc(env(safe-area-inset-top, 0px) + 12px); bottom: auto !important; width: max-content; box-sizing: border-box;
+    background: #182234 !important; color: #fff !important; border-radius: 14px !important; white-space: normal; overflow-wrap: anywhere;
+  }
+  html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto !important; right: 12px !important; transform: none !important; }
+  #orchPage.is-docked-main #orchStream { padding-inline-end: max(60px, calc(70px * var(--fw-menu-scale, 1))) !important; box-sizing: border-box; }
+  #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)) !important; }
   /* Draggable floating Orbit bubble: primary mobile navigation across ALL tabs (replaces bottom banner) */
   #fwNavOrbToggle,
   #fwNavPillClose {
@@ -97077,7 +97082,11 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       }, { passive: true });
     }
 
-    let syncTimer = null;
+    let syncTimer = null, inspectorVisible = false;
+    const inspector = document.querySelector("#orbInspectorPanel .orb-panel-head");
+    if (inspector && window.IntersectionObserver) new IntersectionObserver(([entry]) => {
+      inspectorVisible = entry.isIntersecting; syncCompactChatsBubble();
+    }).observe(inspector);
     function syncCompactChatsBubble() {
       const vw = window.innerWidth || 0;
       const isCompact = vw > 0 && vw <= 1023;
@@ -97086,7 +97095,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       const onChats = Boolean(document.getElementById("tab-overview")?.classList.contains("is-active"));
       chatsBtn.classList.toggle("is-active", onChats);
 
-      if (!isCompact || pillOpen || morphing || onChats || isDismissed()) {
+      if (!isCompact || pillOpen || morphing || onChats || inspectorVisible || isDismissed()) {
         chatsBtn.classList.add("is-hidden");
         return;
       }
@@ -98956,7 +98965,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     #fwModelSheet .fw-ms-panel, .glossary-modal, .orb-guide-modal, .onboarding-modal,
     .orch-t3-drawer, .orbis-flow__drawer, .fw-cmd-modal, .app-header,
     .bottom-nav, #orchPage.is-docked-main .orch-topbar, .mode-switcher-menu, .orch-delegate-sheet,
-    .fw-attach-popover, .toast, #fwNavMorphGhost.fw-nav-morph-ghost, #fwOrbChatsBtn.fw-orb-chats-btn,
+    .fw-attach-popover, #fwNavMorphGhost.fw-nav-morph-ghost, #fwOrbChatsBtn.fw-orb-chats-btn,
     .fw-sheet, .customize-sheet, .fw-mode-picker-sheet, .fw-thread-actions-sheet,
     .fw-secret-modal, .fw4-modal, .fw-menu, .fws-menu,
     .mobile-menu, .mode-menu, .delegate-menu, .composer-target-menu,
@@ -99589,7 +99598,11 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
     let label = "UNKNOWN";
     try {
       const res = await fetch("/v1/health", { cache:"no-store", signal:AbortSignal.timeout(TIMEOUT_MS) });
-      if (res.ok) label = badgeLabel((await res.json()).environment);
+      if (res.ok) {
+        const health = await res.json(), build = document.getElementById("settingsBuildName");
+        label = badgeLabel(health.environment);
+        if (build && typeof health.version === "string" && /^v?\d+\.\d+\.\d+[-+.\w]*$/.test(health.version)) build.textContent = "Orbis v" + health.version.replace(/^v/, "");
+      }
     } catch { /* An unreachable daemon has no verified environment. */ }
     badge.textContent = badge.dataset.env = label;
     badge.title = "Environment profiles (" + label + ")";

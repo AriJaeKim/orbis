@@ -69,6 +69,41 @@ test("engine Apply only shows Applied after the daemon accepted, and stays dirty
   assert.equal((handler.match(/✓ Applied/g) || []).length, 1);
 });
 
+test("Engine prefill and Apply exclude sample hosts, unrelated forms and routing defaults", () => {
+  const field = { value: "" }, window = {};
+  const state = {proEnv:{tailscale:{hosts:""}}};
+  const ctx = vm.createContext({window, state, document:{}, $: id => id === "settingsTailscaleHostsInput" ? field : null});
+  vm.runInContext(between("  function cleanTailnetHosts", "  function cloneProEnv") +
+    between("  function renderLiveTailscaleStatus", "  async function fetchLiveTailscaleStatus"), ctx);
+  ctx.renderLiveTailscaleStatus({available:true, self_dns_name:"pc.tail.ts.net."});
+  assert.equal(field.value, "pc.tail.ts.net");
+  field.value = "lab, workstation.example.com, linux-ci.example.com";
+  ctx.renderLiveTailscaleStatus({available:true, self_host:"other"});
+  const now = {"#settingsTailscaleHostsInput":field.value, "#settingsDiskGateInput":"50",
+    "#settingsTailscaleToggle":true, "#settingsPhoneBridgeToggle":false, "#password":"private"};
+  window.fwUxW2 = {collectEngine: () => ({engine_settings: { parallel_streams:null,
+    slot_refill: {enabled:false,min_active_streams:4}}, limits:{max_open_prs:5}, routing_rules:[{}]})};
+  ctx.snapshot = () => now;
+  const payload = vm.runInContext(between("      const now = snapshot(), w2", "      applyBtn.disabled = true;") + "payload", ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {engine_settings:{disk_free_gb:50,
+    tailscale_hosts:"lab", tailscale_enabled:true, phone_https_bridge:false,
+    limits:{max_open_prs:5}, parallel_streams:null, slot_refill:{enabled:false,min_active_streams:4}}});
+});
+
+test("Orbit reports configured, disabled, overlay only and unavailable guard states", () => {
+  const source = between("  const SAFETY_TO_HOOK_KEY =", "  function renderGuardSettings()") +
+    between("      const knownGuards =", "      const runLen =");
+  for (const [available, enabled, status] of [[true,true,"CONFIGURED ON"], [true,false,"OFF"],
+    [true,null,"SETTINGS"], [false,null,"UNKNOWN"]]) {
+    let reading;
+    vm.runInNewContext(source, {hooks:{available, enabled, modules:[{key:"guard_commands",enabled:true}]},
+      setN: (_, data) => reading = data});
+    assert.equal(reading.status, status);
+    assert.equal(reading.isUnknown, !available);
+    assert.match(reading.desc, /Enforcement unverified/);
+  }
+});
+
 // ───────────── Gap #2: RAG selector aligns with /v1/rag/engine ─────────────
 const rustRagIds = [...modular.matchAll(/Self::\w+ => "([a-z0-9_]+)",/g)].map((m) => m[1]);
 
@@ -230,6 +265,16 @@ function licenseHarness(fetchImpl) {
   const api = vm.runInNewContext(src + "\n({unlockLicense, refreshLicenseTag})", ctx);
   return { ...api, state, toasts, els };
 }
+
+test("About only labels missing licenses unlocked under local fallback", async () => {
+  for (const [status, perpetual_fallback, expected] of [["missing", true, "Local · Unlocked"],
+    ["missing", false, "License missing"], ["expired", true, "License expired"]]) {
+    const ui = licenseHarness(async () => jsonRes(200, {status, perpetual_fallback, valid:false}));
+    await ui.refreshLicenseTag();
+    assert.equal(ui.els.settingsLicenseTag.textContent, expected);
+    assert.equal(ui.state.licensed, false);
+  }
+});
 
 test("license: a plausible-looking key is not 'verified' unless the daemon says it is valid", async () => {
   const bodies = [];

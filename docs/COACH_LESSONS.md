@@ -563,8 +563,9 @@ same absolute channel path as its source. The CLI JSON includes a `loop` result 
 The primary Rust daemon runs Coach on a background thread when both Coach and intake are
 in `on` or `shadow` mode and `workflow_rules.coach.loop.tick_enabled` is true. An explicit
 `dispatch_enabled: false` also stops execution. Staging, shared-state daemons and unrelated
-`--config` overrides cannot start intake. The scheduler checks the installed config before
-each attempt. It runs immediately and then every `loop.tick_seconds` (default 300, bounded
+`--config` overrides cannot start intake. The primary directory check recognizes a physical state path
+and a default installation junction pointing to the same directory. The scheduler
+checks the installed config before each attempt. It runs immediately and then every `loop.tick_seconds` (default 300, bounded
 to 60 to 3600 seconds between starts). Python still checks committed memory, per-pool pace,
 generation and dispatch policy. Unknown memory skips the pass.
 

@@ -111,6 +111,51 @@ impl PaceGoal {
     }
 }
 
+/// Dashboard preferences only. Never persist a raw form snapshot (scripts,
+/// provider credentials, and other independent controls share the Engine tab).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineSettings {
+    pub disk_free_gb: Option<u16>,
+    pub tailscale_enabled: bool,
+    pub tailscale_hosts: String,
+    pub phone_https_bridge: bool,
+    pub parallel_streams: Option<std::num::NonZeroU32>,
+    pub slot_refill: SlotRefill,
+    pub limits: EngineLimits,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotRefill {
+    pub enabled: bool,
+    pub min_active_streams: std::num::NonZeroU32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineLimits {
+    pub max_concurrent_agents: Option<std::num::NonZeroU32>,
+    pub max_open_prs: Option<std::num::NonZeroU32>,
+    pub max_backlog_items: Option<std::num::NonZeroU32>,
+}
+
+impl EngineSettings {
+    fn validate(&self) -> Result<(), ToggleError> {
+        if self.disk_free_gb.is_some_and(|gb| !(5..=500).contains(&gb))
+            || self.tailscale_hosts.len() > 240
+            || self.tailscale_hosts.chars().any(char::is_control)
+            || self.tailscale_hosts.split(',').any(|host| {
+                let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                host == "example.com" || host.ends_with(".example.com")
+            })
+        {
+            return Err(ToggleError::InvalidInput("invalid_engine_settings"));
+        }
+        Ok(())
+    }
+}
+
 /// Persisted live toggle state at `<state_dir>/toggles.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +182,8 @@ pub struct ToggleState {
     pub build_tempo: Option<String>,
     #[serde(default)]
     pub pq_tls: crate::tls::Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_settings: Option<EngineSettings>,
     #[serde(default)]
     pub provider_pacing: BTreeMap<String, ProviderPacingSettings>,
     #[serde(default)]
@@ -173,6 +220,7 @@ impl Default for ToggleState {
             auto_delegation: None,
             build_tempo: None,
             pq_tls: Default::default(),
+            engine_settings: None,
             provider_pacing: BTreeMap::new(),
             burn_mode_models: BTreeMap::new(),
             maximize_usage: None,
@@ -189,6 +237,9 @@ impl Default for ToggleState {
 impl ToggleState {
     /// Validate schema version, provider count/keys, and per-provider settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(settings) = &self.engine_settings {
+            settings.validate()?;
+        }
         if let Some(goal) = &self.pace_goal {
             goal.validate()?;
         }
@@ -295,6 +346,8 @@ impl ToggleState {
 pub struct TogglePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_tls: Option<crate::tls::Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_settings: Option<EngineSettings>,
     #[serde(default)]
     pub auto_clear: Option<bool>,
     #[serde(default)]
@@ -355,6 +408,9 @@ where
 impl TogglePatch {
     /// Validate provider keys, provider patch count, fleet sharing keys, and numeric CU cap bounds.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(settings) = &self.engine_settings {
+            settings.validate()?;
+        }
         if let Some(goal) = &self.pace_goal {
             goal.validate()?;
         }

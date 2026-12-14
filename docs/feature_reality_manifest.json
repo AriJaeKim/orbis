@@ -474,7 +474,7 @@
       "source": "web/index.html",
       "route": "/v1/toggles",
       "source_token": "Object.assign(payload.engine_settings, w2.engine_settings)",
-      "note": "Verify engine fields persist after applying the patch."
+      "note": "Engine preferences persist. Verify runtime enforcement separately."
     },
     {
       "surface": "Settings groups",
@@ -484,8 +484,8 @@
       ],
       "source": "web/index.html",
       "route": "/v1/toggles",
-      "source_token": "payload.routing_rules = w2.routing_rules",
-      "note": "Match the routing field to the daemon patch schema."
+      "source_token": "routing_rules: JSON.parse(JSON.stringify(rules))",
+      "note": "Routing drafts stay on this device. The daemon auto-routing model uses a separate schema."
     },
     {
       "surface": "Settings groups",

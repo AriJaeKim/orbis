@@ -253,7 +253,7 @@ impl Options {
                 && args
                     .config
                     .as_ref()
-                    .is_none_or(|p| p == &skill.join("config.json"))
+                    .is_none_or(|p| super::coach::same_path(p, &skill.join("config.json")))
                 && super::coach::ticks_enabled(&config)
             {
                 fw_core::skill_dir::default_daemon_state_dir()

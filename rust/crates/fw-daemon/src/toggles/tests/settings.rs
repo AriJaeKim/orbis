@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
+    let store = ToggleStore::new(temp_root("dashboard-engine"));
+    let (status, providers) = snap_values();
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let send = |body: &Value| {
+        let bytes = body.to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
+        route_with_toggles(
+            &req_bytes("POST", "/api/toggles", &headers, bytes.as_bytes()),
+            &snap,
+            Some(&store),
+            Some(&bearer()),
+            at_now(),
+        )
+    };
+    let mut body = json!({"pq_tls":"hybrid_preferred", "engine_settings":{
+        "disk_free_gb":50, "tailscale_enabled":true, "tailscale_hosts":"pc.tail.ts.net",
+        "phone_https_bridge":false, "parallel_streams":null,
+        "slot_refill":{"enabled":true,"min_active_streams":2},
+        "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
+    }});
+    assert_eq!(send(&body).status, 200);
+    let saved = store.load().unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved.engine_settings).unwrap(),
+        body["engine_settings"]
+    );
+    for (key, value) in [
+        ("disk_free_gb", json!(501)),
+        ("tailscale_hosts", json!("workstation.example.com")),
+        ("controls", json!({"#automationEdit":"private"})),
+        ("parallel_streams", json!(0)),
+    ] {
+        let mut bad = body.clone();
+        bad["engine_settings"][key] = value;
+        assert_eq!(send(&bad).status, 400);
+        assert_eq!(store.load().unwrap(), saved);
+    }
+    body["engine_settings"]["disk_free_gb"] = Value::Null;
+    assert_eq!(send(&body).status, 200);
+    assert_eq!(
+        store.load().unwrap().engine_settings.unwrap().disk_free_gb,
+        None
+    );
+}
+
+#[test]
 fn pace_goal_round_trip_and_bounds() {
     let mut body = json!({"pace_goal":{"selected":0,"profiles":[
         {"name":"Optimal","strategy":"optimal","weight":75,"budget_usd":0}

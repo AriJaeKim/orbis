@@ -23,7 +23,7 @@ pub(crate) fn status_json_response(status: ColabStatus) -> Response {
 }
 
 /// Fixed explanation for `cu_budget_unknown`: the start guard refuses fail-closed.
-const COLAB_CU_BUDGET_UNKNOWN_MESSAGE: &str = "Colab CU budget unknown: no readable CU ledger (~/.fleet-watch/qwen4-*-colab-*-warm/budget.json) or toggles.json; refusing to start fail-closed";
+const COLAB_CU_BUDGET_UNKNOWN_MESSAGE: &str = "Colab CU budget unknown: no readable colab_balance.json or warm budget.json with usable CU limits";
 /// Fixed explanation when the daemon has no Colab controller attached.
 pub(crate) const COLAB_NO_CONTROLLER_MESSAGE: &str =
     "fw-daemon has no Colab controller attached; restart fw-daemon with its HTTP API enabled";
@@ -75,6 +75,9 @@ pub(crate) fn map_colab_error(err: ColabError) -> Response {
                 }
             }),
         ),
+        ColabError::CuBalanceExhausted => {
+            colab_error_message(409, "cu_balance_exhausted", "Colab CU balance exhausted")
+        }
         ColabError::CuBudgetUnknown => {
             colab_error_message(503, "cu_budget_unknown", COLAB_CU_BUDGET_UNKNOWN_MESSAGE)
         }
@@ -161,7 +164,7 @@ pub(crate) fn respond_colab_start(
         Ok(status) => status,
         Err(err) => return map_colab_error(err),
     };
-    if let Err(err) = check_cu_cap(&current) {
+    if let Err(err) = controller.check_start_budget(&current) {
         return map_colab_error(err);
     }
     match controller.start(&req) {

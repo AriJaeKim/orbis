@@ -22,6 +22,57 @@ impl ColabProcessRunner for MockProcessRunner {
 }
 
 #[test]
+fn local_colab_start_uses_durable_balance_without_warm_ledger() {
+    let root = crate::storage::tests::temp_root("colab-balance-only");
+    let state = root.join("daemon");
+    fs::create_dir_all(&state).unwrap();
+    let runner = MockProcessRunner::new(Ok(ColabCommandOutput::default()));
+    let ctrl = LocalColabController::new(&root, state.join("toggles.json"), runner.clone());
+    let balance = state.join("colab_balance.json");
+    fs::write(&balance, br#"{"balance_cu":-1}"#).unwrap();
+    assert_eq!(
+        ctrl.start(&Default::default()),
+        Err(ColabError::CuBudgetUnknown)
+    );
+    fs::write(&balance, br#"{"balance_cu":0}"#).unwrap();
+    assert_eq!(
+        ctrl.start(&Default::default()),
+        Err(ColabError::CuBalanceExhausted)
+    );
+    assert!(runner.calls.lock().unwrap().is_empty());
+    fs::write(&balance, br#"{"balance_cu":2974}"#).unwrap();
+    let mut capped = ctrl.status().unwrap();
+    capped.settled_cu = Some(350.0);
+    capped.daily_settled_cu = capped.daily_cu_cap;
+    assert!(matches!(
+        ctrl.check_start_budget(&capped),
+        Err(ColabError::CuCapReached { .. })
+    ));
+    let ctrl: Arc<dyn ColabController> = Arc::new(ctrl);
+    let (s, p) = empty_snap();
+    let response = route_with_colab(
+        &req_bytes(
+            "POST",
+            COLAB_START_PATH,
+            Some(&format!("Bearer {TEST_TOKEN}")),
+            "{}",
+        ),
+        &Snapshot {
+            status: &s,
+            providers: &p,
+        },
+        Some(&ctrl),
+        Some(&test_token()),
+        Utc::now(),
+    );
+    assert_eq!(response.status, 200);
+    let started = parse_body(&response);
+    assert_eq!(started["status"], "starting");
+    assert!(started["settled_cu"].is_null());
+    assert!(started["daily_settled_cu"].is_null());
+}
+
+#[test]
 fn local_colab_controller_missing_and_corrupt_files_fail_closed_never_zero() {
     let root = crate::storage::tests::temp_root("fw-local-colab-fail-closed");
     let fw_dir = root.join("fw");

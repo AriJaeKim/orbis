@@ -38,6 +38,12 @@ struct Config {
     interval: Duration,
 }
 
+// The default skill can be a junction while the service uses a physical
+// --state-dir. Keep the original paths and no-reparse checks for I/O.
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
 pub(super) fn ticks_enabled(cfg: &Value) -> bool {
     let coach = &cfg["workflow_rules"]["coach"];
     let intake = &coach["intake"];

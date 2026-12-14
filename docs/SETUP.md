@@ -102,6 +102,19 @@ retain their original negotiation until reconnect.
 Source builds need a C compiler and CMake on PATH. On Windows use MSVC Build Tools
 with C++ CMake tools. The pinned AWS-LC build enables prebuilt NASM objects.
 
+## Dashboard preferences and Colab
+
+Settings → Engine saves the disk floor, tailnet preferences and stream limits
+in the daemon's `engine_settings` toggle. These are preferences. Saving them
+does not configure Tailscale Serve or change host admission policy. An empty
+host field uses the current machine's MagicDNS name when available. TLS saves
+on selection. The routing rules editor keeps its draft on this device.
+
+Colab Start checks the verified balance in `<state-dir>/colab_balance.json`
+or its parent alongside warm profile ledgers and the configured CU limits.
+A positive balance can admit a first start without a warm ledger. A zero
+balance or a reached spending cap blocks startup. Missing spend stays unknown.
+
 ## Balance delegation across machines
 
 Authenticated clients can read the daemon policy, current capacity and suggested placement at
@@ -162,6 +175,10 @@ has no host registration or invocation evidence.
   `hooks-config.json`. The dashboard prefers the former when both exist.
   The selected file still needs global enablement and valid rules. A standalone
   config with another name uses its own switches.
+* Open Hook Timers & Custom Scripts in Engine to load both lists using the
+  signed-in dashboard session. Hook timers require `daemon_hook_timers.enabled`
+  and a daemon restart. Orbit shows guard configuration separately from
+  evidence of client registration.
 * Handoff snapshots, lesson and RAG injection have independent opt-ins.
   Usage advice, status lines and dispatch gates need their own client commands.
   Auto-refill is advisory. With `slot_refill.enabled`, an external producer must

@@ -329,6 +329,22 @@ impl ColabController for LocalColabController {
         Ok(st)
     }
 
+    fn check_start_budget(&self, status: &ColabStatus) -> Result<(), ColabError> {
+        let balance = self
+            .toggles_path
+            .parent()
+            .and_then(crate::colab_keepwarm::read_colab_balance_for_dir);
+        if balance == Some(0.0) {
+            return Err(ColabError::CuBalanceExhausted);
+        }
+        match check_cu_cap(status) {
+            // Keep missing spend null. The warm runner enforces the daily
+            // limit when opening its ledger, including on the first start.
+            Err(ColabError::CuBudgetUnknown) if balance.is_some() => Ok(()),
+            result => result,
+        }
+    }
+
     fn start(&self, req: &ColabStartRequest) -> Result<ColabStatus, ColabError> {
         if let Some(project) = req.project.as_deref()
             && !validate_project_name(project)
@@ -341,7 +357,7 @@ impl ColabController for LocalColabController {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let current = self.scan_status_unlocked();
-            check_cu_cap(&current)?;
+            self.check_start_budget(&current)?;
             let tier = req.tier.or(current.gpu_tier).unwrap_or(GpuTier::L4);
             let profile = abliterated_profile_for_tier(tier);
             let spec = self.build_command_spec(ColabAction::Start, tier, profile)?;

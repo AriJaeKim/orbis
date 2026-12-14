@@ -45,6 +45,7 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
   const { elements } = card(async (path, opts) => {
     calls.push(path);
     if (opts.method === "POST") {
+      assert.equal(opts.credentials, "same-origin");
       assert.equal(opts.body, "{}");
       return { ok: true, json: async () => ({ outcome: "success", pending_l2_count: 0 }) };
     }
@@ -55,6 +56,18 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
   assert.equal(elements.fwCoachRunTick.disabled, false);
   assert.match(elements.fwCoachTickResult.textContent, /Refreshed/);
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
+});
+
+test("tick displays both daemon error envelopes and intake diagnostics", async () => {
+  for (const [status, error, reason] of [[409, {code:"coach_busy"}, "coach_busy"],
+    [503, "tick.loop.dispatch: queue closed", "queue closed"]]) {
+    const { elements } = card(async (_, opts) => opts.method === "POST"
+      ? {ok:false, status, json: async () => ({error})} : live("stale", "error"));
+    await elements.fwCoachRunTick.click();
+    assert.ok(elements.fwCoachTickResult.textContent.includes("HTTP " + status));
+    assert.ok(elements.fwCoachTickResult.textContent.includes(reason));
+    assert.equal(elements.fwCoachRunTick.disabled, false);
+  }
 });
 
 test("manual refresh is distinct from automatic intake", async () => {
