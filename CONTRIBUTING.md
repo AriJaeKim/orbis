@@ -50,4 +50,6 @@ Ordinary development builds do not need cargo-auditable.
 
 ## Pull requests
 
+For `Co-authored-by` trailers, use the contributor's real email or an approved AI vendor address. The only approved GitHub noreply address is `213836805+AriJaeKim@users.noreply.github.com`. CI checks every commit introduced by the PR.
+
 Describe the change, who it affects, risks, rollback and checks. Include the tested commit and identify any skipped platform checks.
