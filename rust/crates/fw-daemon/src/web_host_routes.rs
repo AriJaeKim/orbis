@@ -10579,7 +10579,11 @@ fn read_hooks_toggles_file(path: &Path) -> io::Result<Option<HooksTogglesFile>> 
 // Prefer the dedicated guard file for display. A client can explicitly
 // point the shim at a different file, so this is only a configuration view.
 fn guard_baseline(fw: &Path) -> io::Result<Option<Value>> {
-    validate_dir_path(fw)?;
+    match validate_dir_path(fw) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
     for name in ["hooks-guard-config.json", "hooks-config.json"] {
         let path = fw.join(name);
         if !regular_exists_no_follow(&path)? {
