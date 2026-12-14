@@ -72,7 +72,16 @@ describe("ProvidersPacing panel", () => {
   it("notes a session preview override against the configured mode", () => {
     const held = applyPacingLocal(DEMO_PROVIDERS_PACING, "anthropic", "hold");
     const html = render({ ...demo, data: held });
-    expect(html).toContain("Session preview override (not yet applied to dispatch); config.json says Normal.");
+    expect(html).toContain("Demo override (not saved); config.json says Normal.");
+    expect(html).not.toContain("not yet applied to dispatch");
+  });
+
+  it("describes a daemon-persisted override as saved, with no demo wording", () => {
+    const held = { ...applyPacingLocal(DEMO_PROVIDERS_PACING, "anthropic", "hold"), overrides_persisted: true };
+    const html = render({ data: held, offline: null, error: null, errorCode: null });
+    expect(html).toContain("Saved pacing override; config.json says Normal.");
+    expect(html).not.toContain("Demo data: pacing changes stay in this window");
+    expect(html).not.toContain("not yet applied to dispatch");
   });
 
   it("disables the toggles while a change is pending", () => {

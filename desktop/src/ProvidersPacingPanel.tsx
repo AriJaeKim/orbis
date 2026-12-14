@@ -63,7 +63,7 @@ export function ProvidersPacing(props: ProvidersPacingProps) {
         </div>
       )}
       {data && rows.length > 0 && !data.overrides_persisted && (
-        <p className="muted small">Session preview only: pacing overrides are not yet applied to dispatch and config.json is not changed.</p>
+        <p className="muted small">Demo data: pacing changes stay in this window and config.json is not changed. Connect to the daemon to save them.</p>
       )}
       {registry?.ok && rows.length > 0 && (
         <div className="grid">
@@ -78,6 +78,7 @@ export function ProvidersPacing(props: ProvidersPacingProps) {
                 meter={usageFor(row.meter_source, meters)}
                 disabled={busy || pendingId !== null}
                 pending={pendingId === row.provider_id}
+                persisted={data?.overrides_persisted === true}
                 onSetMode={onSetMode}
               />
             );
@@ -95,9 +96,10 @@ function ProviderCard(props: {
   meter: MeterRow | null;
   disabled: boolean;
   pending: boolean;
+  persisted: boolean;
   onSetMode?: (providerId: string, mode: PacingMode) => void;
 }) {
-  const { provider: p, row, meter, disabled, pending, onSetMode } = props;
+  const { provider: p, row, meter, disabled, pending, persisted, onSetMode } = props;
   const name = p.display_name ?? p.id;
   const liveMeter = meter?.live ? meter : null;
   return (
@@ -137,7 +139,9 @@ function ProviderCard(props: {
         </div>
         <p className="muted small">
           {pending ? "Applying…" : PACING_HINT[row.mode]}
-          {row.session_override && ` Session preview override (not yet applied to dispatch); config.json says ${PACING_LABEL[row.configured_mode]}.`}
+          {row.session_override && (persisted
+            ? ` Saved pacing override; config.json says ${PACING_LABEL[row.configured_mode]}.`
+            : ` Demo override (not saved); config.json says ${PACING_LABEL[row.configured_mode]}.`)}
         </p>
       </div>
       <div className="caps">

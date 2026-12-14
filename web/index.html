@@ -48800,11 +48800,45 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (typeof providerHelp === "function") group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
     });
   }
-  function saveAdv(id, patch, card) {
+  /* Per-provider pacing is the daemon's provider_pacing_modes (POST /v1/providers/pacing-mode), the same state Desktop
+     writes; the browser copy is only a cache. Web "auto" is the daemon's "normal". */
+  const PACING_TO_DAEMON = { auto: "normal", burn: "burn", hold: "hold" };
+  async function postPacing(id, value) {
+    if (FWX_DEMO) return "";
+    try {
+      const res = await fetch("/v1/providers/pacing-mode", {
+        method: "POST", cache: "no-store", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider_id: id, mode: PACING_TO_DAEMON[value] || "normal" })
+      });
+      if (res.ok) return "";
+      const body = await res.json().catch(() => null);
+      const code = body && body.error && body.error.code;
+      return code === "unknown_provider" ? "this device only (not in config.json)" : "daemon refused: " + (code || "HTTP " + res.status);
+    } catch (_) { return "daemon unreachable"; }
+  }
+  async function hydratePacing() {
+    if (FWX_DEMO) return;
+    try {
+      const res = await fetch("/v1/status", { cache: "no-store", credentials: "same-origin" });
+      const modes = res.ok ? ((await res.json()).status || {}).provider_pacing_modes : null;
+      if (!modes || typeof modes !== "object") return;
+      let changed = false;
+      PROVIDERS.forEach((p) => {
+        const m = modes[p.id], web = m === "burn" || m === "hold" ? m : m === "normal" ? "auto" : null;
+        if (web && provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
+      });
+      if (changed) { store.set(KEYS.adv, adv); renderAdv(); }
+    } catch (_) {}
+  }
+  async function saveAdv(id, patch, card) {
     adv[id] = Object.assign(provAdv(id), patch);
     const persisted = store.set(KEYS.adv, adv);
     const flag = card && card.querySelector("[data-fwx-saved]");
     if (flag) { flag.textContent = persisted ? "✓ Saved " + clock() : "Not saved (storage blocked)"; }
+    if (!Object.prototype.hasOwnProperty.call(patch, "pacing")) return;
+    const problem = await postPacing(id, patch.pacing);
+    if (flag) flag.textContent = problem ? "⚠ Pacing saved on " + problem : "✓ Pacing saved to daemon " + clock();
   }
 
   function initProviders() {
@@ -48924,6 +48958,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     renderAdv();
     setSub(store.get(KEYS.subtab, "quick"));
     loadAuth();
+    hydratePacing();
     const tab = $("settingsTabProviders");
     if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) loadAuth(); });
   }

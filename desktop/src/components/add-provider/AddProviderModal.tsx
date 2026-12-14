@@ -26,7 +26,8 @@ import "./addProvider.css";
 export interface AddProviderModalProps {
   open: boolean;
   onClose: () => void;
-  onSave?: (payload: SavedProviderPayload) => void;
+  /** Sync handlers close the dialog at once; a Promise keeps it open until the daemon answers (null = saved, text = why not). */
+  onSave?: (payload: SavedProviderPayload) => void | Promise<string | null>;
   copyText?: (text: string) => Promise<void>;
 }
 
@@ -56,9 +57,13 @@ export function AddProviderModal({
   const [parsedReport, setParsedReport] = useState<ProviderCapabilityReport | null>(null);
   const [copiedAction, setCopiedAction] = useState<"prompt" | "script" | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!open) {
+      setSaveError(null);
+      setSaving(false);
       setActiveTab("basic");
       setDraft(createInitialAddProviderDraft("cloud"));
       setSlotsTouched(false);
@@ -153,8 +158,18 @@ export function AddProviderModal({
         return;
       }
       const payload = buildSavedProviderPayload(draft, parsedReport);
-      onSave?.(payload);
-      onClose();
+      const pending = onSave?.(payload);
+      if (!pending) {
+        onClose();
+        return;
+      }
+      setSaving(true);
+      setSaveError(null);
+      void pending.then((failure) => {
+        setSaving(false);
+        if (failure) setSaveError(failure);
+        else onClose();
+      });
     },
     [draft, onClose, onSave, parsedReport],
   );
@@ -449,12 +464,18 @@ export function AddProviderModal({
             </div>
           )}
 
+          {saveError && (
+            <div className="fw-add-provider-error" role="alert" data-testid="add-provider-save-error">
+              {saveError}
+            </div>
+          )}
+
           <footer className="fw-add-provider-foot">
             <button type="button" className="btn" onClick={onClose}>
               Cancel
             </button>
-            <button type="submit" className="btn primary fw-add-provider-save">
-              Save Provider
+            <button type="submit" className="btn primary fw-add-provider-save" disabled={saving}>
+              {saving ? "Saving..." : "Save Provider"}
             </button>
           </footer>
         </form>
