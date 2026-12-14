@@ -329,15 +329,38 @@ pub(crate) fn enabled_pack_briefs(dir: &std::path::Path) -> Vec<PackBrief> {
         .collect()
 }
 
+/// Cut `s` to at most `max_bytes` bytes on a UTF-8 char boundary.
+fn truncate_to_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut cut = max_bytes;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+}
+
+/// Flatten pack text to one line and scrub embedded credentials (`Authorization: Bearer ...`,
+/// `token=...`, raw key shapes) before it can reach a provider prompt.
+fn safe_pack_text(s: &str, max_chars: usize) -> String {
+    one_line(
+        &crate::harness_api::redact_text(&one_line(s, usize::MAX)),
+        max_chars,
+    )
+}
+
 /// Append the enabled-pack scope (or the curated default set) to the loop's base prompt.
-/// Pack text is quoted as data, flattened to one line, and capped in count and bytes;
-/// the result never exceeds [`POLYMATH_MAX_PROMPT_BYTES`] unless `base` alone does.
+/// Pack text is scrubbed of credentials, quoted as data, flattened to one line, and capped
+/// in count and bytes; the whole result (base included) never exceeds
+/// [`POLYMATH_MAX_PROMPT_BYTES`], truncated on a UTF-8 char boundary if needed.
 pub(crate) fn assemble_polymath_prompt(base: &str, packs: &[PackBrief]) -> String {
     let mut out = String::from(base);
     if packs.is_empty() {
         out.push_str(&format!(
             " No Polymath Packs are enabled, so investigate the curated default set: {POLYMATH_DEFAULT_SET}."
         ));
+        truncate_to_bytes(&mut out, POLYMATH_MAX_PROMPT_BYTES);
         return out;
     }
     out.push_str(
@@ -347,10 +370,10 @@ pub(crate) fn assemble_polymath_prompt(base: &str, packs: &[PackBrief]) -> Strin
     for pack in packs.iter().take(POLYMATH_MAX_PACKS) {
         let line = format!(
             "\n- {} | {} | {}: {}",
-            pack.id,
-            one_line(&pack.name, POLYMATH_MAX_LABEL_CHARS),
-            one_line(&pack.domain, POLYMATH_MAX_LABEL_CHARS),
-            one_line(&pack.description, POLYMATH_MAX_DESC_CHARS),
+            safe_pack_text(&pack.id, POLYMATH_MAX_LABEL_CHARS),
+            safe_pack_text(&pack.name, POLYMATH_MAX_LABEL_CHARS),
+            safe_pack_text(&pack.domain, POLYMATH_MAX_LABEL_CHARS),
+            safe_pack_text(&pack.description, POLYMATH_MAX_DESC_CHARS),
         );
         if out.len() + line.len() > POLYMATH_MAX_PROMPT_BYTES {
             break;
@@ -359,11 +382,18 @@ pub(crate) fn assemble_polymath_prompt(base: &str, packs: &[PackBrief]) -> Strin
         listed += 1;
     }
     if listed < packs.len() {
-        out.push_str(&format!(
+        let suffix = format!(
             "\n(+{} more enabled packs omitted for length)",
             packs.len() - listed
-        ));
+        );
+        // Reserve room for the suffix so the ceiling covers the whole prompt.
+        truncate_to_bytes(
+            &mut out,
+            POLYMATH_MAX_PROMPT_BYTES.saturating_sub(suffix.len()),
+        );
+        out.push_str(&suffix);
     }
+    truncate_to_bytes(&mut out, POLYMATH_MAX_PROMPT_BYTES);
     out
 }
 
@@ -493,6 +523,42 @@ mod tests {
             out.lines().filter(|l| l.starts_with("- ")).count(),
             out.matches("\n- pack").count()
         );
+    }
+    #[test]
+    fn loop_polymath_prompt_redacts_credentials_in_pack_text() {
+        let packs = [brief(
+            "leaky",
+            "Leaky Authorization: Bearer example-secret",
+            "Call with Authorization: Bearer example-secret and token=example-secret now",
+        )];
+        let out = assemble_polymath_prompt("Base.", &packs);
+        assert!(!out.contains("example-secret"), "{out}");
+        assert!(out.contains("leaky"));
+    }
+    #[test]
+    fn loop_polymath_prompt_caps_whole_prompt_with_oversized_base() {
+        let one = [brief("math", "Math", "Derive and check.")];
+        let none: [PackBrief; 0] = [];
+        for base_len in [
+            0,
+            6000,
+            POLYMATH_MAX_PROMPT_BYTES - 1,
+            POLYMATH_MAX_PROMPT_BYTES,
+            POLYMATH_MAX_PROMPT_BYTES + 500,
+        ] {
+            let base = "a".repeat(base_len);
+            for set in [&one[..], &none[..]] {
+                let out = assemble_polymath_prompt(&base, set);
+                assert!(out.len() <= 6144, "{base_len}: {}", out.len());
+            }
+        }
+        // A multi-byte base cut mid-character stays valid UTF-8 and within the ceiling.
+        let wide = "é".repeat(POLYMATH_MAX_PROMPT_BYTES);
+        let many: Vec<PackBrief> = (0..POLYMATH_MAX_PACKS * 2)
+            .map(|i| brief(&format!("p{i}"), "N", "D"))
+            .collect();
+        let out = assemble_polymath_prompt(&wide, &many);
+        assert!(out.len() <= 6144, "{}", out.len());
     }
     #[test]
     fn loop_polymath_prompt_reads_enabled_packs_from_the_store() {

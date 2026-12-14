@@ -429,6 +429,11 @@ impl ScheduleService {
                             modular_choices.state_dir(),
                             &loop_prompt,
                         );
+                        // Outside the pack-prompt byte cap, so truncation can never drop it.
+                        loop_prompt = format!(
+                            "{} {loop_prompt}",
+                            crate::modular_choices::POLYMATH_GUARDRAIL
+                        );
                     }
                     let provider =
                         if entry.provider.is_empty() || entry.provider == LOOP_PROVIDER_AUTO {

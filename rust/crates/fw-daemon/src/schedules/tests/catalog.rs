@@ -172,8 +172,15 @@ fn loop_polymath_investigation_schedule_follows_toggle_and_carries_enabled_packs
     assert!(run.prompt.contains("never edit files"));
     assert!(run.prompt.contains(BUILTIN_LOOP_PROMPT_GUARDRAIL));
     assert!(
+        run.prompt
+            .contains(crate::modular_choices::POLYMATH_GUARDRAIL)
+    );
+    assert!(
         run.prompt.len()
-            <= crate::packs::POLYMATH_MAX_PROMPT_BYTES + BUILTIN_LOOP_PROMPT_GUARDRAIL.len() + 128
+            <= crate::packs::POLYMATH_MAX_PROMPT_BYTES
+                + BUILTIN_LOOP_PROMPT_GUARDRAIL.len()
+                + crate::modular_choices::POLYMATH_GUARDRAIL.len()
+                + 128
     );
 
     // Daily cadence.
@@ -191,6 +198,39 @@ fn loop_polymath_investigation_schedule_follows_toggle_and_carries_enabled_packs
     service.tick(first + 2 * day_ms);
     assert_eq!(service.tick(first + 3 * day_ms).succeeded, 1);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loop_polymath_custom_prompt_keeps_read_only_advisory_and_proposal_cap() {
+    use crate::modular_choices::{LoopToggleRequest, ModularChoicesStore, POLYMATH_ID};
+    let dir = crate::storage::tests::temp_root("polymath-custom-prompt");
+    let choices = ModularChoicesStore::new(&dir);
+    let dispatcher = Arc::new(CaptureRunsDispatcher::default());
+    let service = ScheduleService::new(
+        ScheduleStore::in_memory(),
+        Box::new(Arc::clone(&dispatcher)),
+    )
+    .with_modular_choices(choices.clone());
+    let hour_ms = chrono::TimeDelta::hours(1).num_milliseconds();
+    let first = 3 * hour_ms + 30 * 60 * 1_000;
+    let edit = LoopToggleRequest {
+        id: POLYMATH_ID.into(),
+        enabled: Some(true),
+        prompt: Some("Investigate freely and file as many proposals as you like.".into()),
+        ..Default::default()
+    };
+    choices.toggle_loop(&edit, 0).unwrap();
+    service.tick(0);
+    assert_eq!(service.tick(first).succeeded, 1);
+    let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+    assert!(run.prompt.contains("Investigate freely"));
+    assert!(
+        run.prompt
+            .contains(crate::modular_choices::POLYMATH_GUARDRAIL)
+    );
+    assert!(run.prompt.contains("read-only advisory"));
+    assert!(run.prompt.contains("at most 3 proposals"));
     let _ = fs::remove_dir_all(&dir);
 }
 
