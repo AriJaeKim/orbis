@@ -1,0 +1,449 @@
+use super::{
+    DeviceTier, DynamicRagRouter, ProjectScope, RAG_STAGE_TIMEOUT_MS, RAG_STAGE_WORKER_THREAD_NAME,
+    RagEngineKind, RagPolicyConfig, RagPolicyError, RagPolicyStore, RagRetrievalOutcome,
+    RagRetriever, RagRouteDecision, RagRouteInput, RagStageTimings, RagUiMode, RetrievalReceipt,
+    attach_rag_context_to_user_tail, elapsed_ms, tail::format_hits_for_tail,
+};
+use crate::personal_rag;
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Status string recorded for a pre-execution RAG stage in `PromptTraceStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RagStageStatus {
+    /// Context was retrieved and appended to the user-turn tail.
+    Ok,
+    /// Router intentionally skipped RAG (e.g., trivial prompt or inline file provided).
+    Skipped,
+    /// Toggle `rag_auto_inject` was disabled globally, per-project, or per-request.
+    Disabled,
+    /// No index was available (fail-open; prompt proceeds unmodified).
+    Unavailable,
+    /// Retrieval exceeded [`RAG_STAGE_TIMEOUT_MS`] (fail-open; prompt proceeds unmodified).
+    Timeout,
+    /// Index was available and queried, but returned zero matching hits.
+    Empty,
+}
+
+impl RagStageStatus {
+    /// Canonical lowercase status string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Skipped => "skipped",
+            Self::Disabled => "disabled",
+            Self::Unavailable => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+/// Structured trace metadata recorded in `PromptTraceStore` for UI Console & Orbis 3D Trace Orbit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RagTraceRecord {
+    #[serde(default)]
+    pub retrieval_receipt: RetrievalReceipt,
+    pub rag_engine: String,
+    pub rag_hits: usize,
+    pub rag_latency_ms: u64,
+    #[serde(default, skip_serializing_if = "RagStageTimings::is_empty")]
+    pub stage_timings: RagStageTimings,
+    pub rag_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rag_sources: Vec<String>,
+    #[serde(default)]
+    pub injected_bytes: usize,
+}
+
+/// Complete output of running [`DynamicRagStage::execute`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RagStageResult {
+    /// User-turn prompt with bounded retrieved context appended ONLY at the tail (or unmodified).
+    pub prompt: String,
+    /// Routing decision produced by [`DynamicRagRouter`].
+    pub decision: RagRouteDecision,
+    /// Structured trace payload for [`crate::web_host_routes::PromptTraceStore`].
+    pub trace: RagTraceRecord,
+}
+
+/// Policy provider backing [`DynamicRagStage`].
+#[derive(Debug, Clone)]
+enum PolicySource {
+    Static(RagPolicyConfig),
+    Store(RagPolicyStore),
+}
+
+/// Pre-execution Dynamic RAG pipeline stage wired into `POST /api/prompt` and `POST /api/adhoc`.
+#[derive(Clone)]
+pub struct DynamicRagStage {
+    policy: PolicySource,
+    retriever: Option<Arc<dyn RagRetriever>>,
+}
+
+impl fmt::Debug for DynamicRagStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicRagStage")
+            .field("policy", &self.policy)
+            .field("has_retriever", &self.retriever.is_some())
+            .finish()
+    }
+}
+
+impl Default for DynamicRagStage {
+    fn default() -> Self {
+        Self::with_static_policy(RagPolicyConfig::default(), None)
+    }
+}
+
+impl DynamicRagStage {
+    /// Construct a stage with an in-memory [`RagPolicyConfig`] and optional retriever.
+    #[must_use]
+    pub fn with_static_policy(
+        config: RagPolicyConfig,
+        retriever: Option<Arc<dyn RagRetriever>>,
+    ) -> Self {
+        Self {
+            policy: PolicySource::Static(config),
+            retriever,
+        }
+    }
+
+    /// Construct a stage backed by a live persisted [`RagPolicyStore`] and optional retriever.
+    #[must_use]
+    pub fn with_policy_store(
+        store: RagPolicyStore,
+        retriever: Option<Arc<dyn RagRetriever>>,
+    ) -> Self {
+        Self {
+            policy: PolicySource::Store(store),
+            retriever,
+        }
+    }
+
+    fn load_policy(&self) -> Result<RagPolicyConfig, RagPolicyError> {
+        match &self.policy {
+            PolicySource::Static(cfg) => Ok(cfg.clone()),
+            PolicySource::Store(store) => store.load(),
+        }
+    }
+
+    /// Execute the toggleable, KV-cache-safe pre-execution RAG stage.
+    ///
+    /// Never mutates system prompts or prepends to `user_prompt`. Retrieved context is
+    /// redacted, capped at `<= 6144` bytes, bounded by `<= 1500` ms, appended strictly
+    /// to the user-turn tail, and fails open cleanly when no index is available.
+    #[must_use]
+    pub fn execute(&self, input: &RagRouteInput<'_>, user_prompt: &str) -> RagStageResult {
+        let started = Instant::now();
+        let mut retrieval_receipt = RetrievalReceipt {
+            project_scope: if input.project.is_some() {
+                ProjectScope::Project
+            } else {
+                ProjectScope::Unscoped
+            },
+            ..Default::default()
+        };
+        let config = match self.load_policy() {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                // Corrupt policy store fails closed for retrieval (zero injection) while
+                // failing open for prompt execution so the user turn is never blocked.
+                let elapsed = elapsed_ms(started);
+                return RagStageResult {
+                    prompt: user_prompt.to_owned(),
+                    decision: RagRouteDecision {
+                        engine: RagEngineKind::None,
+                        token_budget: 0,
+                        max_inject_bytes: 0,
+                        max_hits: 0,
+                        timeout_ms: RAG_STAGE_TIMEOUT_MS,
+                        metadata_only: false,
+                        device_tier: DeviceTier::Desktop,
+                        mode: RagUiMode::Default,
+                        reason: "policy_unavailable".to_owned(),
+                        custom_source_ids: Vec::new(),
+                    },
+                    trace: RagTraceRecord {
+                        retrieval_receipt,
+                        rag_engine: RagEngineKind::None.as_str().to_owned(),
+                        rag_hits: 0,
+                        stage_timings: RagStageTimings::default(),
+                        rag_latency_ms: elapsed,
+                        rag_status: RagStageStatus::Unavailable.as_str().to_owned(),
+                        rag_sources: Vec::new(),
+                        injected_bytes: 0,
+                    },
+                };
+            }
+        };
+
+        let router = DynamicRagRouter::new(config);
+        let decision = router.route(input);
+
+        if !decision.engine.is_active() {
+            let status = if decision.reason == "rag_auto_inject_disabled" {
+                RagStageStatus::Disabled
+            } else {
+                RagStageStatus::Skipped
+            };
+            return RagStageResult {
+                prompt: user_prompt.to_owned(),
+                trace: RagTraceRecord {
+                    retrieval_receipt,
+                    rag_engine: decision.engine.as_str().to_owned(),
+                    rag_hits: 0,
+                    stage_timings: RagStageTimings::default(),
+                    rag_latency_ms: elapsed_ms(started),
+                    rag_status: status.as_str().to_owned(),
+                    rag_sources: Vec::new(),
+                    injected_bytes: 0,
+                },
+                decision,
+            };
+        }
+
+        let retriever = self.retriever.clone();
+        let personal_enabled = input.project.is_none()
+            && router.config().pc_indexing_enabled
+            && !router.config().pc_roots.is_empty()
+            && !decision.metadata_only
+            && !matches!(
+                decision.engine,
+                RagEngineKind::Federated | RagEngineKind::TreeIndex
+            );
+        if retriever.is_none() && !personal_enabled {
+            return RagStageResult {
+                prompt: user_prompt.to_owned(),
+                trace: RagTraceRecord {
+                    retrieval_receipt,
+                    rag_engine: decision.engine.as_str().to_owned(),
+                    rag_hits: 0,
+                    stage_timings: RagStageTimings::default(),
+                    rag_latency_ms: elapsed_ms(started),
+                    rag_status: RagStageStatus::Unavailable.as_str().to_owned(),
+                    rag_sources: Vec::new(),
+                    injected_bytes: 0,
+                },
+                decision,
+            };
+        };
+
+        let timeout = Duration::from_millis(decision.timeout_ms.min(RAG_STAGE_TIMEOUT_MS));
+        let engine = decision.engine;
+        let query = input.prompt.to_owned();
+        let project = input.project.map(str::to_owned);
+        let max_hits = decision.max_hits;
+        let metadata_only = decision.metadata_only;
+
+        let policy_dir = match &self.policy {
+            PolicySource::Static(_) => None,
+            PolicySource::Store(store) => Some(store.state_dir().to_owned()),
+        };
+        let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, move |times| {
+            let retrieval_started = Instant::now();
+            let Ok(visibility) = crate::file_policy::load(policy_dir.as_deref()) else {
+                return RagRetrievalOutcome::Unavailable;
+            };
+            let existing =
+                retriever
+                    .as_ref()
+                    .map_or(RagRetrievalOutcome::Unavailable, |retriever| {
+                        let (result, measured) = retriever.retrieve_timed(
+                            engine,
+                            &query,
+                            project.as_deref(),
+                            max_hits,
+                            metadata_only,
+                            timeout,
+                        );
+                        *times = measured;
+                        if engine == RagEngineKind::SymbolAst {
+                            times.retrieval.indexed_present =
+                                matches!(&result, RagRetrievalOutcome::Hits(h) if !h.is_empty());
+                        }
+                        result
+                    });
+            let supplement = || {
+                // A filled symbol page needs no synchronous filesystem walk.
+                // Keep the configured personal search for explicit file/log requests.
+                if !personal_enabled {
+                    return existing;
+                }
+                let implicit_symbols = engine == RagEngineKind::SymbolAst
+                    && !query.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                        matches!(
+                            word.to_ascii_lowercase().as_str(),
+                            "personal" | "log" | "logs" | "logging" | "crash" | "crashes" | "txt"
+                        )
+                    });
+                if implicit_symbols
+                    && matches!(&existing, RagRetrievalOutcome::Hits(hits) if hits.len() >= max_hits)
+                {
+                    return existing;
+                }
+                let remaining = timeout.saturating_sub(retrieval_started.elapsed());
+                // Leave time for the worker to return after reaching the scanner's deadline.
+                let mut scan_budget = remaining / 2;
+                if implicit_symbols {
+                    // Supplement sparse code results without spending the full stage budget.
+                    const SYMBOL_SUPPLEMENT_BUDGET: Duration = Duration::from_millis(15);
+                    scan_budget = scan_budget.min(SYMBOL_SUPPLEMENT_BUDGET);
+                }
+                let Some(personal) = personal_rag::search(
+                    &visibility,
+                    router.config(),
+                    &query,
+                    max_hits,
+                    scan_budget,
+                ) else {
+                    return existing;
+                };
+                match existing {
+                    RagRetrievalOutcome::Hits(mut hits) if !personal.is_empty() => {
+                        // Reserve a slot for the best personal match when other sources fill the result.
+                        hits.truncate(max_hits.saturating_sub(1));
+                        hits.extend(personal);
+                        hits.truncate(max_hits);
+                        RagRetrievalOutcome::Hits(hits)
+                    }
+                    RagRetrievalOutcome::Unavailable | RagRetrievalOutcome::Timeout
+                        if !personal.is_empty() =>
+                    {
+                        RagRetrievalOutcome::Hits(personal)
+                    }
+                    RagRetrievalOutcome::Unavailable => RagRetrievalOutcome::Hits(personal),
+                    _ => existing,
+                }
+            };
+            let mut outcome = supplement();
+            if let RagRetrievalOutcome::Hits(hits) = &mut outcome {
+                let db = retriever.as_ref().and_then(|r| r.index_path());
+                if times
+                    .retrieval
+                    .filter(hits, policy_dir.as_deref(), db, router.config())
+                    .is_none()
+                {
+                    return RagRetrievalOutcome::Unavailable;
+                }
+            }
+            outcome
+        });
+        stage_timings.retrieval.project_scope = retrieval_receipt.project_scope;
+        retrieval_receipt = std::mem::take(&mut stage_timings.retrieval);
+
+        match outcome {
+            RagRetrievalOutcome::Unavailable => RagStageResult {
+                prompt: user_prompt.to_owned(),
+                trace: RagTraceRecord {
+                    retrieval_receipt,
+                    rag_engine: decision.engine.as_str().to_owned(),
+                    rag_hits: 0,
+                    stage_timings,
+                    rag_latency_ms: elapsed_ms(started),
+                    rag_status: RagStageStatus::Unavailable.as_str().to_owned(),
+                    rag_sources: Vec::new(),
+                    injected_bytes: 0,
+                },
+                decision,
+            },
+            RagRetrievalOutcome::Timeout => RagStageResult {
+                prompt: user_prompt.to_owned(),
+                trace: RagTraceRecord {
+                    retrieval_receipt,
+                    rag_engine: decision.engine.as_str().to_owned(),
+                    rag_hits: 0,
+                    stage_timings,
+                    rag_latency_ms: elapsed_ms(started),
+                    rag_status: RagStageStatus::Timeout.as_str().to_owned(),
+                    rag_sources: Vec::new(),
+                    injected_bytes: 0,
+                },
+                decision,
+            },
+            RagRetrievalOutcome::Hits(hits) => {
+                if hits.is_empty() {
+                    return RagStageResult {
+                        prompt: user_prompt.to_owned(),
+                        trace: RagTraceRecord {
+                            retrieval_receipt,
+                            rag_engine: decision.engine.as_str().to_owned(),
+                            rag_hits: 0,
+                            stage_timings,
+                            rag_latency_ms: elapsed_ms(started),
+                            rag_status: RagStageStatus::Empty.as_str().to_owned(),
+                            rag_sources: Vec::new(),
+                            injected_bytes: 0,
+                        },
+                        decision,
+                    };
+                }
+
+                let (formatted_body, injected, sources) = format_hits_for_tail(
+                    decision.engine,
+                    &hits,
+                    decision.max_hits,
+                    decision.metadata_only,
+                    decision.max_inject_bytes,
+                );
+                let (attached_prompt, injected_bytes) = attach_rag_context_to_user_tail(
+                    user_prompt,
+                    &formatted_body,
+                    decision.max_inject_bytes,
+                );
+                retrieval_receipt.injected_count = injected;
+                let status = if injected_bytes > 0 {
+                    RagStageStatus::Ok
+                } else {
+                    RagStageStatus::Empty
+                };
+                RagStageResult {
+                    prompt: attached_prompt,
+                    trace: RagTraceRecord {
+                        retrieval_receipt,
+                        rag_engine: decision.engine.as_str().to_owned(),
+                        rag_hits: hits.len().min(decision.max_hits),
+                        stage_timings,
+                        rag_latency_ms: elapsed_ms(started),
+                        rag_status: status.as_str().to_owned(),
+                        rag_sources: sources,
+                        injected_bytes,
+                    },
+                    decision,
+                }
+            }
+        }
+    }
+}
+
+fn run_retriever_with_timeout(
+    timeout: Duration,
+    retrieve: impl FnOnce(&mut RagStageTimings) -> RagRetrievalOutcome + Send + 'static,
+) -> (RagRetrievalOutcome, RagStageTimings) {
+    let (tx, rx) = mpsc::channel();
+    let spawn_res = thread::Builder::new()
+        .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
+        .spawn(move || {
+            let mut times = RagStageTimings::default();
+            let _ = tx.send((retrieve(&mut times), times));
+        });
+    if spawn_res.is_err() {
+        return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            (RagRetrievalOutcome::Timeout, RagStageTimings::default())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            (RagRetrievalOutcome::Unavailable, RagStageTimings::default())
+        }
+    }
+}

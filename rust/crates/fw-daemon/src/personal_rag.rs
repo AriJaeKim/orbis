@@ -353,7 +353,7 @@ fn best_line(text: &str, terms: &[String], root: &Path, path: &Path) -> Option<R
     let relative = path.strip_prefix(root).ok()?.to_str()?;
     Some(RagHitItem {
         source: "personal_files".into(),
-        path_or_id: relative.to_owned(),
+        path_or_id: path.to_str()?.to_owned(),
         kind: "document".into(),
         score: matches as f64 * crate::rag_sqlite::path_weight(relative, terms),
         snippet: truncate_utf8_bytes(line.trim(), MAX_SNIPPET_BYTES_PER_HIT).to_owned(),

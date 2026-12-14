@@ -119,9 +119,18 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
         .unwrap();
+    let fixture = crate::rag_indexer::Fixture::new();
+    let other = format!("src/{}other.rs", "nested/".repeat(48));
+    for (name, file) in [("demo", "src/demo.rs"), ("other", other.as_str())] {
+        let root = fixture.0.join(name);
+        let target = root.join(file);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, "fn route_example() {}").unwrap();
+        db.execute("INSERT INTO repos VALUES (?, ?)", [name, root.to_str().unwrap()])
+            .unwrap();
+    }
     db.execute_batch(
-            "INSERT INTO repos VALUES ('demo', '/workspace/demo'), ('other', '/workspace/other');
-             INSERT INTO symbols (id, repo, file, name, qualname, kind, start_line, end_line,
+            "INSERT INTO symbols (id, repo, file, name, qualname, kind, start_line, end_line,
                                   signature, doc_summary, is_private, is_test, sha, name_words)
              VALUES (1, 'demo', 'src/demo.rs', 'route_example', 'route_example', 'function',
                      1, 2, 'fn route_example()', 'Indexed playground excerpt', 0, 0, '', 'route example'),
@@ -145,7 +154,7 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
     .unwrap();
     db.execute(
         "UPDATE symbols SET file = ? WHERE id = 2",
-        [format!("src/{}other.rs", "nested/".repeat(48))],
+        [other],
     )
     .unwrap();
     drop(db);
