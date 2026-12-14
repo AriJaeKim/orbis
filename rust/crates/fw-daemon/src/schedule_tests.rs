@@ -117,6 +117,66 @@ mod schedule_routes {
         assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 6);
     }
 
+    fn delegate_snapshot() -> Option<(Value, Value)> {
+        let mut status = dispatch_status(15.0, 20.0, 10.0);
+        let now = json!(Utc::now().to_rfc3339());
+        status["snapshot_at"] = now.clone();
+        for meter in status["meters"].as_object_mut().unwrap().values_mut() {
+            meter["as_of"] = now.clone();
+        }
+        Some((status, json!({})))
+    }
+
+    #[test]
+    fn schedule_delegate_guards_preserve_auto_intent_and_orchestrator_exemption() {
+        struct Stale;
+        impl crate::live_routes::PrSnapshotBackend for Stale {
+            fn pr_snapshot(&self, _: Option<&std::path::Path>, now: DateTime<Utc>, _: bool)
+                -> crate::live_routes::PrSnapshots
+            {
+                let mut snapshot = crate::live_routes::PrSnapshots::unavailable();
+                snapshot.open_prs.ok = true;
+                snapshot.open_prs.count = Some(0);
+                snapshot.open_prs.fetched_at = Some((now - chrono::Duration::minutes(5)).to_rfc3339());
+                snapshot
+            }
+        }
+        for default in ["auto", "codex"] {
+            let (dir, svc, stub) = session_harness();
+            stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately { summary: "done".into() });
+            let toggles = ToggleStore::new(&dir);
+            toggles.apply_patch(&crate::toggles::TogglePatch {
+                default_schedule_provider: Some(default.into()),
+                ..Default::default()
+            }, 1).unwrap();
+            let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
+                .with_live_services(delegate_guards::healthy().with_pr_snapshot(Arc::new(Stale)))
+                .with_auto_policy(AutoPolicyStore::new(&dir));
+            let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply("unused".into())))
+                .with_toggle_store(toggles)
+                .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+            server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
+            let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+            let service = access.service().unwrap();
+            for (name, provider, allowed) in [("ordinary", "auto", false), ("Neon", "auto", true), ("explicit", "codex", true)] {
+                let mut create: Value = serde_json::from_slice(&hourly_schedule(name)).unwrap();
+                create["execution_mode"] = json!("delegate");
+                create["provider"] = json!(provider);
+                let row = create_schedule(&access, create.to_string().as_bytes());
+                let id = row["id"].as_str().unwrap();
+                let before = stub.recorded_runs().len();
+                service.request_run(id, 1).unwrap();
+                let report = service.drain_pending(1);
+                let outcome = service.store().get(id).unwrap().unwrap().last_outcome;
+                assert_eq!(report.succeeded, usize::from(allowed), "{default}/{name}: {outcome:?}");
+                assert_eq!(stub.recorded_runs().len(), before + usize::from(allowed));
+                if !allowed {
+                    assert!(outcome.unwrap().contains("open_prs_unavailable"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn schedule_delegate_auto_and_provider_defaults_reach_runner() {
         let (dir, svc, stub) = session_harness();
@@ -137,18 +197,11 @@ mod schedule_routes {
         let reply = Arc::new(Reply("unused".into()));
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
+            .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
             .with_toggle_store(toggles)
-            .with_cloud_fallback_snapshot(Arc::new(|| {
-                let mut status = dispatch_status(15.0, 20.0, 10.0);
-                let now = json!(Utc::now().to_rfc3339());
-                status["snapshot_at"] = now.clone();
-                for meter in status["meters"].as_object_mut().unwrap().values_mut() {
-                    meter["as_of"] = now.clone();
-                }
-                Some((status, json!({})))
-            }));
+            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
         server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -207,7 +260,7 @@ mod schedule_routes {
     }
 
     #[test]
-    fn schedule_direct_retries_transient_failure_without_claim() {
+    fn schedule_direct_keeps_claim_after_provider_exit() {
         struct Transient(AtomicUsize);
         impl PromptExecutor for Transient {
             fn execute(
@@ -237,14 +290,12 @@ mod schedule_routes {
         );
         let service = access.service().unwrap();
         service.request_run(id, 1).unwrap();
-        assert_eq!(service.tick(1).retried, 1);
-        assert_eq!(service.tick(60001).succeeded, 1);
-        assert!(
-            !dir.join("schedule-outputs")
-                .join(id)
-                .join("1.started")
-                .exists()
-        );
+        let report = service.tick(1);
+        assert_eq!((report.failed, report.retried), (1, 0));
+        let marker = dir.join("schedule-outputs").join(id).join("1.started");
+        assert!(marker.exists());
+        assert_eq!(service.tick(60001).succeeded, 0);
+        assert!(marker.exists());
     }
 
     #[test]
@@ -323,6 +374,12 @@ mod schedule_routes {
             &reopened,
             &get(&schedule_item(id), &schedule_auth()),
         ));
+        let receipt = &detail["schedule"]["run_history"][0];
+        let expected = format!("[codex/fake] {}", "🪐".repeat(20000));
+        assert_eq!(receipt["original_bytes"], expected.len());
+        assert_eq!(receipt["truncated"], true);
+        let artifact = dir.join(receipt["artifact_ref"].as_str().unwrap());
+        assert_eq!(std::fs::read_to_string(artifact).unwrap(), expected);
         let output = detail["schedule"]["run_history"][0]["output"]
             .as_str()
             .unwrap();

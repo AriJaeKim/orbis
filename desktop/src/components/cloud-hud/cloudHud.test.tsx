@@ -1,3 +1,4 @@
+import { readCss } from "../../__tests__/readCss";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
@@ -61,16 +62,6 @@ class MemoryStorage implements StorageLike {
   setItem(key: string, value: string): void {
     this.map.set(key, value);
   }
-}
-
-interface FsReadSync {
-  readFileSync: (path: URL, encoding: "utf8") => string;
-}
-
-async function readCloudHudCss(): Promise<string> {
-  const mod = "node:fs";
-  const fs = (await import(/* @vite-ignore */ mod)) as FsReadSync;
-  return fs.readFileSync(new URL("./cloud-hud.css", import.meta.url), "utf8");
 }
 
 function renderTeamView(state: TeamCloudState, overrides: Partial<Parameters<typeof TeamCloudCollaborationPanelView>[0]> = {}) {
@@ -565,7 +556,7 @@ describe("XrealGlassesHudPanel — Optical Preset & Honest Telemetry", () => {
 
 describe("cloud-hud.css — mobile-first, #000000 lens, and forced-colors safety", () => {
   it("enforces mobile-first stacked flex-direction, min-width: 0, pure #000000 lens, and forced-colors rules", async () => {
-    const css = await readCloudHudCss();
+    const css = await readCss("components/cloud-hud/cloud-hud.css");
     expect(css).toContain("flex-direction: column;");
     expect(css).toContain("min-width: 0;");
     expect(css).toContain(".xreal-hud-viewport.transparent-lens");

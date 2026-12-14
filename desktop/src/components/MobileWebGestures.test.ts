@@ -138,6 +138,7 @@ it("opens Configure on Engine and highlights Auto-Delegate after layout", () => 
     "const state = { settingsPage: 'general' }, closeTransientMenus = () => {}, closeSettings = () => {};",
     "const resetSettingsSheetTransform = () => {}, renderCustomizeModal = () => {}, renderCoreConnect = () => {}, renderCompanionWidget = () => {};",
     section("let activeDrawer;", "// Native accordion groups"),
+    section("function fwAfterPaint(", "function fwOnReconnect("),
     section("const SETTINGS_PAGES =", "function closeSettings()"),
     section('$("fleetOpenDelegateSettings").addEventListener', "// Maximize Token Mode controls"),
   ].join("\n"));
@@ -152,7 +153,7 @@ it("opens Configure on Engine and highlights Auto-Delegate after layout", () => 
   expect(byId("settingsBackdrop").classList.contains("is-open")).toBe(true);
   expect(group.closest(".settings-page.is-active")?.id).toBe("settingsPageEngine");
   expect(group.scrollIntoView).not.toHaveBeenCalled();
-  win.requestAnimationFrame.mock.calls[0][0]();
+  for (const [frame] of win.requestAnimationFrame.mock.calls) frame();
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
   expect(group.classList.contains("is-collapsed")).toBe(false);
   expect(group.scrollIntoView).toHaveBeenCalledOnce();

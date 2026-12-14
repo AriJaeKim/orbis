@@ -1,0 +1,233 @@
+//! `POST /v1/colab/clear-lock`: clears a stale Colab admission/teardown lock and `last_error`.
+//!
+//! A crashed runner can leave the shared admission lock (`admission.lock`, JSON with the
+//! owner's `pid`) or the teardown marker (`<fw_dir>/.colab-run-unverified`) behind, blocking
+//! every later start. Clearing is refused (`409`) while the pid recorded in the admission lock
+//! is still alive or a start/stop runner is in flight, so a live runner is never unlocked.
+
+#![forbid(unsafe_code)]
+
+use crate::colab_routes::{
+    ColabController, ColabError, GpuTier, MAX_COLAB_BODY_BYTES, colab_no_controller,
+    map_colab_error, reject_query, status_json_response,
+};
+use crate::http::{Head, Response, error, error_with_allow};
+use crate::storage::is_reparse_or_symlink;
+use fw_core::json::{Limits, parse_strict};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// Teardown marker left by a runner whose cleanup was never verified.
+const TEARDOWN_MARKER: &str = ".colab-run-unverified";
+/// Largest admission lock file we will read (it only holds a small JSON record).
+const MAX_ADMISSION_LOCK_BYTES: u64 = 64 * 1024;
+
+/// Request payload for `POST /v1/colab/clear-lock` (the body must still be a JSON object, e.g. `{}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColabClearLockRequest {
+    /// Validated GPU tier the caller is clearing for; the lock itself is machine-wide.
+    #[serde(default)]
+    pub tier: Option<GpuTier>,
+}
+
+/// Default shared admission lock: `%LOCALAPPDATA%\Colab-Qwen-Pilot\admission.lock` on Windows.
+pub(crate) fn default_admission_lock_path() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        PathBuf::from(base)
+            .join("Colab-Qwen-Pilot")
+            .join("admission.lock"),
+    )
+}
+
+/// `Ok(true)` for a regular file, `Ok(false)` when absent; links and other kinds are refused.
+fn regular_file_present(path: &Path) -> Result<bool, ColabError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_reparse_or_symlink(&meta) => Ok(true),
+        Ok(_) => Err(ColabError::Unavailable(
+            "colab lock path is not a regular file".into(),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(ColabError::Unavailable("colab lock path unreadable".into())),
+    }
+}
+
+/// Pid of the admission lock holder; `None` when the record is unreadable or has no pid.
+fn admission_holder_pid(path: &Path) -> Option<u32> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_ADMISSION_LOCK_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    u32::try_from(value.get("pid")?.as_u64()?).ok()
+}
+
+/// Fail closed unless every ancestor of `path` is a real directory (no symlink, junction or other
+/// reparse point) and the canonicalized parent still contains the canonicalized file.
+fn verify_lock_parent_untouched(path: &Path) -> Result<(), ColabError> {
+    let unsafe_path = || ColabError::Unavailable("colab lock directory is redirected".into());
+    let parent = path.parent().ok_or_else(unsafe_path)?;
+    crate::storage::verify_dir_no_reparse(parent).map_err(|_| unsafe_path())?;
+    let canon_parent = fs::canonicalize(parent).map_err(|_| unsafe_path())?;
+    let canon_file = fs::canonicalize(path).map_err(|_| unsafe_path())?;
+    if canon_file.parent() == Some(canon_parent.as_path()) && canon_file != canon_parent {
+        Ok(())
+    } else {
+        Err(unsafe_path())
+    }
+}
+
+fn remove_lock_file(path: &Path) -> Result<(), ColabError> {
+    verify_lock_parent_untouched(path)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ColabError::Conflict(
+            "colab lock is still held; stop the Colab runner before clearing it".into(),
+        )),
+    }
+}
+
+/// Remove the admission lock and teardown marker unless a live runner still owns them.
+///
+/// `Conflict` when the admission lock's pid is alive; nothing is removed in that case.
+pub(crate) fn clear_stale_locks(
+    admission: Option<&Path>,
+    fw_dir: &Path,
+    is_alive: &dyn Fn(u32) -> bool,
+) -> Result<(), ColabError> {
+    let admission = match admission {
+        Some(path) if regular_file_present(path)? => Some(path),
+        _ => None,
+    };
+    if let Some(pid) = admission.and_then(admission_holder_pid)
+        && is_alive(pid)
+    {
+        return Err(ColabError::Conflict(format!(
+            "a local Colab runner (pid {pid}) is still running; stop it before clearing the lock"
+        )));
+    }
+    let marker = fw_dir.join(TEARDOWN_MARKER);
+    let marker = regular_file_present(&marker)?.then_some(marker);
+    if let Some(path) = admission {
+        remove_lock_file(path)?;
+    }
+    if let Some(path) = marker {
+        remove_lock_file(&path)?;
+    }
+    Ok(())
+}
+
+/// Handle `POST /v1/colab/clear-lock`: strict, non-empty JSON object body, optional `tier`.
+pub(crate) fn respond_colab_clear_lock(
+    head: &Head<'_>,
+    controller: Option<&Arc<dyn ColabController>>,
+) -> Response {
+    if head.method != "POST" {
+        return error_with_allow(405, "method_not_allowed", Some("POST"));
+    }
+    if let Err(resp) = reject_query(head) {
+        return resp;
+    }
+    if head.body.len() > MAX_COLAB_BODY_BYTES {
+        return error(413, "payload_too_large");
+    }
+    // An explicit JSON object (`{}` or `{"tier": ...}`) is required: empty bodies are rejected.
+    let req = if head.body.iter().all(u8::is_ascii_whitespace) {
+        return error(400, "invalid_request");
+    } else {
+        let limits = Limits {
+            max_bytes: MAX_COLAB_BODY_BYTES,
+            ..Limits::default()
+        };
+        let Ok(value) = parse_strict(head.body, limits) else {
+            return error(400, "invalid_json");
+        };
+        if !value.is_object() {
+            return error(400, "invalid_request");
+        }
+        match serde_json::from_value(value) {
+            Ok(parsed) => parsed,
+            Err(_) => return error(400, "invalid_request"),
+        }
+    };
+    let Some(controller) = controller else {
+        return colab_no_controller();
+    };
+    match controller.clear_lock(&req) {
+        Ok(status) => status_json_response(status),
+        Err(err) => map_colab_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(label: &str) -> PathBuf {
+        crate::storage::tests::temp_root(label)
+    }
+
+    #[test]
+    fn dead_holder_clears_admission_lock_and_teardown_marker() {
+        let root = temp("fw-colab-clear-dead");
+        let lock = root.join("admission.lock");
+        fs::write(
+            &lock,
+            r#"{"token":"t","owner":"o","pid":4242,"session":"s"}"#,
+        )
+        .unwrap();
+        fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
+        clear_stale_locks(Some(&lock), &root, &|_| false).unwrap();
+        assert!(!lock.exists());
+        assert!(!root.join(TEARDOWN_MARKER).exists());
+        clear_stale_locks(Some(&lock), &root, &|_| true).expect("absent locks are a no-op");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_holder_is_refused_and_nothing_is_removed() {
+        let root = temp("fw-colab-clear-live");
+        let lock = root.join("admission.lock");
+        fs::write(&lock, r#"{"pid":4242}"#).unwrap();
+        fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
+        let err = clear_stale_locks(Some(&lock), &root, &|pid| pid == 4242).unwrap_err();
+        assert!(matches!(err, ColabError::Conflict(_)), "{err:?}");
+        assert!(lock.exists() && root.join(TEARDOWN_MARKER).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redirected_lock_parent_fails_closed_and_keeps_target_files() {
+        let f = crate::storage::tests::RedirectFixture::new("fw-colab-clear-redirect");
+        let lock = f.target.join("admission.lock");
+        fs::write(&lock, r#"{"pid":4242}"#).unwrap();
+        fs::write(f.target.join(TEARDOWN_MARKER), "x").unwrap();
+        let via_link = f.link.join("admission.lock");
+        let err = clear_stale_locks(Some(&via_link), &f.root, &|_| false).unwrap_err();
+        assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
+        let err = clear_stale_locks(None, &f.link, &|_| false).unwrap_err();
+        assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
+        assert!(lock.exists() && f.target.join(TEARDOWN_MARKER).exists());
+    }
+
+    #[test]
+    fn unreadable_lock_record_is_treated_as_stale() {
+        let root = temp("fw-colab-clear-garbage");
+        let lock = root.join("admission.lock");
+        fs::write(&lock, "not json").unwrap();
+        clear_stale_locks(Some(&lock), &root, &|_| true).unwrap();
+        assert!(!lock.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

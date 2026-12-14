@@ -29,6 +29,7 @@ use std::{
 /// Atomic, schema-versioned local store for threads and delegate runs.
 #[derive(Debug, Clone)]
 pub struct ThreadStore {
+    pub(crate) registry: crate::model_registry::ModelRegistry,
     pub(super) threads_dir: PathBuf,
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
@@ -55,6 +56,7 @@ impl ThreadStore {
         ensure_dir_no_reparse(&permission_ceilings_dir)?;
         ensure_dir_no_reparse(&clear_events_dir)?;
         let store = Self {
+            registry: crate::model_registry::ModelRegistry::new(state_dir),
             threads_dir,
             delegates_dir,
             permission_ceilings_dir,
