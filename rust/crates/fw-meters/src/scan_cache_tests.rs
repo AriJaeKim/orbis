@@ -365,7 +365,177 @@ fn guard_windows_track_the_first_and_last_guard_bytes() {
             windows.push(part);
         }
         assert_eq!(windows.prefix, data[..limit]);
-        assert_eq!(windows.tail, data[data.len() - limit..]);
+        assert_eq!(windows.tail_window(), &data[data.len() - limit..]);
+        assert!(windows.tail.len() <= TAIL_BUFFER_MAX_BYTES);
+    }
+}
+
+/// Record sizes the tail compaction must handle: short records that append,
+/// one exactly a window long, and large records that replace the tail.
+const SHORT_RECORD_BYTES: [usize; 2] = [80, 256];
+const LARGE_RECORD_BYTES: [usize; 3] = [TAIL_HASH_WINDOW_BYTES, TAIL_HASH_WINDOW_BYTES + 1, 5000];
+
+/// A skippable Claude row of exactly `bytes` bytes, newline included.
+fn padded(bytes: usize, id: usize) -> String {
+    let head = format!("{{\"type\":\"user\",\"id\":{id},\"pad\":\"");
+    let tail = "\"}\n";
+    let pad = bytes
+        .checked_sub(head.len() + tail.len())
+        .expect("record too short for its header");
+    format!("{head}{}{tail}", "x".repeat(pad))
+}
+
+/// Padded rows of `record_bytes` interleaved with real usage rows, so the
+/// ledger stays non-trivial, until the text passes `min_bytes`.
+fn padded_lines(record_bytes: usize, first_id: usize, min_bytes: usize) -> String {
+    let mut text = String::new();
+    let mut id = first_id;
+    while text.len() < min_bytes {
+        text.push_str(&padded(record_bytes, id));
+        text.push_str(&format!("{}\n", claude(id as u64)));
+        id += 1;
+    }
+    text
+}
+
+fn cached(cache: &ScanCache, path: &Path) -> CachedFile {
+    cache.files[&(path.to_path_buf(), LedgerFormat::Claude)].clone()
+}
+
+/// The cached tail guard must equal the hash of the window that ends at the
+/// cached offset on disk, which is what the next resume recomputes.
+fn assert_tail_guard_matches_disk(cache: &ScanCache, path: &Path) {
+    let entry = cached(cache, path);
+    let bytes = std::fs::read(path).unwrap();
+    let end = entry.offset as usize;
+    let window = &bytes[end.saturating_sub(TAIL_HASH_WINDOW_BYTES)..end];
+    assert_eq!(entry.tail_sha256, sha256_hex(window));
+    assert_eq!(
+        entry.prefix_sha256,
+        sha256_hex(&bytes[..end.min(TAIL_HASH_WINDOW_BYTES)])
+    );
+}
+
+#[test]
+fn compacted_tail_window_matches_a_naive_window_for_every_record_mix() {
+    let sizes: Vec<usize> = SHORT_RECORD_BYTES
+        .into_iter()
+        .chain(LARGE_RECORD_BYTES)
+        .collect();
+    // Each size alone, then short and large records interleaved both ways.
+    let mut mixes: Vec<Vec<usize>> = sizes.iter().map(|&size| vec![size]).collect();
+    mixes.push(sizes.clone());
+    mixes.push(sizes.iter().rev().copied().collect());
+    for mix in mixes {
+        let mut windows = GuardWindows::default();
+        let mut consumed = Vec::new();
+        for (step, &size) in mix
+            .iter()
+            .cycle()
+            .take(6 * TAIL_BUFFER_MAX_BYTES / 80)
+            .enumerate()
+        {
+            let record = padded(size, step);
+            windows.push(record.as_bytes());
+            consumed.extend_from_slice(record.as_bytes());
+            let end = consumed.len();
+            assert_eq!(
+                windows.tail_window(),
+                &consumed[end.saturating_sub(TAIL_HASH_WINDOW_BYTES)..]
+            );
+            assert_eq!(windows.prefix, consumed[..end.min(TAIL_HASH_WINDOW_BYTES)]);
+            assert!(
+                windows.tail.len() <= TAIL_BUFFER_MAX_BYTES,
+                "mix {mix:?} step {step}"
+            );
+            if size >= TAIL_HASH_WINDOW_BYTES {
+                assert_eq!(windows.tail.len(), TAIL_HASH_WINDOW_BYTES);
+            }
+        }
+    }
+}
+
+#[test]
+fn resume_across_tail_compaction_matches_a_full_rescan_for_each_record_size() {
+    for size in SHORT_RECORD_BYTES.into_iter().chain(LARGE_RECORD_BYTES) {
+        let dir = TempDir::new();
+        let path = dir.path("t.jsonl");
+        // Past several buffer caps so compaction runs more than once per scan.
+        let first = padded_lines(size, 0, 3 * TAIL_BUFFER_MAX_BYTES);
+        std::fs::write(&path, &first).unwrap();
+        let mut cache = ScanCache::new();
+        let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+        assert_tail_guard_matches_disk(&cache, &path);
+
+        let more = padded_lines(size, 1_000, TAIL_BUFFER_MAX_BYTES + 1);
+        append(&path, &more);
+        let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(scan.resumed_from, first.len() as u64, "size {size}");
+        assert_eq!(scan.bytes_read, more.len() as u64);
+        assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+        assert_eq!(scan.ledger, fresh(&path, LedgerFormat::Claude).ledger);
+        assert_tail_guard_matches_disk(&cache, &path);
+
+        // A cache saved after compaction still resumes from a fresh process.
+        cache.save_dir(&dir.0).unwrap();
+        let mut reloaded = ScanCache::load_dir(&dir.0);
+        let idle = reloaded.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(idle.resumed_from, (first.len() + more.len()) as u64);
+        assert_eq!(idle.bytes_read, 0);
+        assert_eq!(idle.ledger, scan.ledger);
+    }
+}
+
+#[test]
+fn rewrite_inside_the_compacted_tail_window_triggers_a_full_rescan() {
+    for size in SHORT_RECORD_BYTES.into_iter().chain(LARGE_RECORD_BYTES) {
+        let dir = TempDir::new();
+        let path = dir.path("t.jsonl");
+        let original = padded_lines(size, 0, 3 * TAIL_BUFFER_MAX_BYTES);
+        std::fs::write(&path, &original).unwrap();
+        let mut cache = ScanCache::new();
+        cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+
+        // Same length, one byte changed in the newest window, past the prefix.
+        let mut edited = original.clone().into_bytes();
+        let at = edited.len() - TAIL_HASH_WINDOW_BYTES / 2;
+        assert!(at > TAIL_HASH_WINDOW_BYTES);
+        let target = at + edited[at..].iter().position(|&b| b == b'x').unwrap();
+        assert!(
+            edited.len() - target <= TAIL_HASH_WINDOW_BYTES,
+            "size {size}"
+        );
+        edited[target] = b'y';
+        std::fs::write(&path, &edited).unwrap();
+        let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(scan.resumed_from, 0, "size {size}");
+        assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+    }
+}
+
+#[test]
+fn partial_line_after_tail_compaction_is_held_back_until_its_newline() {
+    for size in SHORT_RECORD_BYTES.into_iter().chain(LARGE_RECORD_BYTES) {
+        let dir = TempDir::new();
+        let path = dir.path("t.jsonl");
+        let head = padded_lines(size, 0, 3 * TAIL_BUFFER_MAX_BYTES);
+        let next = padded(size, 9_999);
+        let (part_a, part_b) = next.split_at(next.len() / 2);
+        std::fs::write(&path, format!("{head}{part_a}")).unwrap();
+
+        let mut cache = ScanCache::new();
+        let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(scan.pending_tail_bytes, part_a.len() as u64);
+        assert_eq!(cached(&cache, &path).offset, head.len() as u64);
+        assert_tail_guard_matches_disk(&cache, &path);
+
+        append(&path, part_b);
+        let scan = cache.scan_file(&path, LedgerFormat::Claude).unwrap();
+        assert_eq!(scan.resumed_from, head.len() as u64, "size {size}");
+        assert_eq!(scan.pending_tail_bytes, 0);
+        assert_eq!(scan.ledger, full(&path, LedgerFormat::Claude));
+        assert_tail_guard_matches_disk(&cache, &path);
     }
 }
 
