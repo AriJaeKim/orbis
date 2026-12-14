@@ -306,3 +306,58 @@ fn loops_config_corrupt_fails_closed_without_crashing_scheduler() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn oss_harvest_loop_toggles_and_always_dispatches_capped_license_guardrail() {
+    use crate::modular_choices::{LoopToggleRequest, ModularChoicesStore};
+    use crate::oss_harvest::{
+        OSS_HARVEST_GUARDRAIL, OSS_HARVEST_ID, OSS_HARVEST_MAX_DISPATCH_BYTES,
+    };
+
+    let dir = temp_test_dir("fw-loops-oss-harvest");
+    fs::create_dir_all(&dir).unwrap();
+    let choices = ModularChoicesStore::new(&dir);
+    let dispatcher = Arc::new(CaptureRunsDispatcher::default());
+    let service = ScheduleService::new(
+        ScheduleStore::in_memory(),
+        Box::new(Arc::clone(&dispatcher)),
+    )
+    .with_modular_choices(choices.clone());
+    let toggle = |enabled, prompt: Option<String>, now| {
+        let request = LoopToggleRequest {
+            id: OSS_HARVEST_ID.into(),
+            enabled,
+            cadence: Some(Some("60s".into())),
+            prompt,
+            ..LoopToggleRequest::default()
+        };
+        choices.toggle_loop(&request, now).unwrap();
+    };
+
+    // Off by default: a tick never dispatches it.
+    service.tick(0);
+    assert_eq!(service.tick(60_000).succeeded, 0);
+
+    toggle(Some(true), None, 60_000);
+    service.tick(60_000);
+    assert_eq!(service.tick(120_000).succeeded, 1);
+    let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+    assert_eq!(run.schedule_id, format!("loop:{OSS_HARVEST_ID}"));
+    assert!(run.prompt.contains(OSS_HARVEST_GUARDRAIL));
+    assert!(run.prompt.contains("OpenHands") && run.prompt.contains("llama.cpp"));
+    assert!(run.prompt.len() <= OSS_HARVEST_MAX_DISPATCH_BYTES);
+
+    // A custom, oversized multi-byte prompt keeps the guardrail and the byte cap.
+    toggle(None, Some("é".repeat(4_000)), 120_000);
+    service.tick(120_000);
+    assert_eq!(service.tick(180_000).succeeded, 1);
+    let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+    assert!(run.prompt.contains(OSS_HARVEST_GUARDRAIL));
+    assert!(run.prompt.len() <= OSS_HARVEST_MAX_DISPATCH_BYTES);
+    assert!(run.prompt.ends_with("production deploys without explicit user approval."));
+
+    toggle(Some(false), None, 180_000);
+    service.tick(180_000);
+    assert_eq!(service.tick(240_000).succeeded, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
