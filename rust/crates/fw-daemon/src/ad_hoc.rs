@@ -601,7 +601,7 @@ impl AdHocStore {
         provider_eval: Option<&ProviderEvalStore>,
         now: DateTime<Utc>,
     ) -> Result<AdHocThreadRecord, AdHocError> {
-        let prompt = req.prompt.trim().to_owned();
+        let mut prompt = req.prompt.trim().to_owned();
         if prompt.is_empty() {
             return Err(AdHocError::InvalidInput("empty_prompt"));
         }
@@ -731,6 +731,11 @@ impl AdHocStore {
         let dynamic_rag: Option<Arc<DynamicRagStage>> =
             config.and_then(|cfg| cfg.dynamic_rag.clone());
 
+        let prompt_preview = bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS);
+        executor.append_project_rules(project.as_deref(), &mut prompt);
+        if prompt.len() > MAX_ADHOC_PROMPT_BYTES {
+            return Err(AdHocError::InvalidInput("prompt_too_large"));
+        }
         let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
         let has_image = req.attachments.iter().any(is_image_attachment);
         let local_auto_fallback = executor.supports_local_auto_fallback();
@@ -873,7 +878,7 @@ impl AdHocStore {
         let record = AdHocThreadRecord {
             id: thread_id.clone(),
             prompt_id: prompt_id.clone(),
-            prompt_preview: bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS),
+            prompt_preview,
             project: project.clone(),
             provider: provider.clone(),
             model: resolved_model.clone(),

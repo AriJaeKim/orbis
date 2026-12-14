@@ -217,7 +217,7 @@ impl WorkspaceRoots {
     }
 
     /// Resolve a requested root name (defaulting to the first configured root when empty).
-    fn resolve_root(&self, raw_root: &str) -> Option<(&str, &Path)> {
+    pub(crate) fn resolve_root(&self, raw_root: &str) -> Option<(&str, &Path)> {
         let trimmed = raw_root.trim();
         if trimmed.is_empty() {
             self.roots.iter().next().map(|(k, v)| (k.as_str(), v.as_path()))

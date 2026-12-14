@@ -156,16 +156,17 @@ where
         }
     });
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
+    let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let shared_harness = harness_service.as_ref().map(|service| {
-        Arc::new(
-            HarnessPromptExecutor::from_service(Arc::clone(service))
+        let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
                 .with_cli_runner(Arc::new(
                     crate::web_host_routes::StdCliPromptRunner::new()
                         .with_codex_api_dir(skill_dir.clone()),
                 ))
                 .with_fw_dir(&fw_dir)
-                .with_local_concurrency(Arc::clone(&shared_local_concurrency)),
-        )
+                .with_local_concurrency(Arc::clone(&shared_local_concurrency));
+        executor.project_rules = Some(rules.clone());
+        Arc::new(executor)
     });
     let shared_prompt_executor = shared_harness
         .clone()
@@ -448,6 +449,7 @@ where
             eprintln!("warning: interrupted run recovery failed: {error}");
         }
         let mut sessions = SessionService::with_optional_runner(store, runner);
+        sessions.project_rules = Some(rules);
         sessions.loopback_executor = shared_harness;
         sessions.delegate_logs_enabled = options.delegate_logs_enabled;
         sessions.verify_endpoint_enabled = options.verify_endpoint_enabled;
