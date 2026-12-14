@@ -26,6 +26,7 @@ use std::{
 };
 
 mod bundled_ui;
+mod coach_tick;
 mod configuration;
 mod delegate_runner;
 mod schedules;
