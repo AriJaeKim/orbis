@@ -58665,7 +58665,7 @@ function subsCardPreview(item) {
       .replace(/(\b[A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,)"'}\]]+)/gi, "$1[REDACTED]")
       .replace(/\b(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}|gh[pours]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,}|dp\.[a-z0-9_-]+\.[A-Za-z0-9._-]{8,})\b/g, "[REDACTED]");
   }
-
+  window.redactAgentPreview = redactAgentPreview;
   function renderAgentRow(node, status, timers) {
     const row = document.createElement("li");
     row.className = "fw-agent-row fw-agent-row--" + status;
@@ -72613,8 +72613,8 @@ function fwRecentWork(host, work) {
       if (skip || String(t.source || "").toLowerCase() === "t3") continue;
       const merged = [], msgSeen = new Set();
       const cached = typeof localThreadsCache !== "undefined" && localThreadsCache?.get(tid);
-      for (const m of [...asstMsgs(t.messages), ...asstMsgs(cached)]) {
-        const mk = m.id || m.message_id || String(m.content || m.text || "").trim().slice(0, 160);
+      for (const m of [...asstMsgs(cached), ...asstMsgs(t.messages)]) {
+        const mk = String(m.content || m.text || "").trim().slice(0, 160);
         if (!msgSeen.has(mk)) { msgSeen.add(mk); merged.push(m); }
       }
       const baseIdx = Math.max(0, merged.length - NATIVE_OUTPUTS_PER_THREAD);
@@ -72677,13 +72677,18 @@ function fwRecentWork(host, work) {
   try { mainFeedExpanded = localStorage.getItem(MAIN_FEED_EXPANDED_KEY) !== "0"; } catch (_) {}
   const FINISHED_THREADS_CAP = 12, FINISHED_RENDER_CAP = 6, FINISHED_RECENT_MS = 15 * 60 * 1000;
   const FINISHED_PREVIEW_CHARS = 400, OUTPUT_PREVIEW_CHARS = 1200, finishedThreads = [];
-  const clipPreview = (v, n) => {
-    const raw = typeof redactAgentPreview === "function" ? redactAgentPreview(v) : v;
-    const s = String(raw ?? "").replace(/\r\n/g, "\n").trim();
-    return s.length > n ? s.slice(0, n - 1).trimEnd() + "\u2026" : s;
+  const finishedClip = (value) => {
+    const fn = typeof redactAgentPreview === "function" ? redactAgentPreview
+      : (typeof window !== "undefined" && window.redactAgentPreview);
+    const s = String((typeof fn === "function" ? fn(value) : value) ?? "").replace(/\r\n/g, "\n").trim();
+    return s.length > FINISHED_PREVIEW_CHARS ? s.slice(0, FINISHED_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : s;
   };
-  const finishedClip = (v) => clipPreview(v, FINISHED_PREVIEW_CHARS);
-  const outputClip = (v) => clipPreview(v, OUTPUT_PREVIEW_CHARS);
+  const outputClip = (value) => {
+    const fn = typeof redactAgentPreview === "function" ? redactAgentPreview
+      : (typeof window !== "undefined" && window.redactAgentPreview);
+    const s = String((typeof fn === "function" ? fn(value) : value) ?? "").replace(/\r\n/g, "\n").trim();
+    return s.length > OUTPUT_PREVIEW_CHARS ? s.slice(0, OUTPUT_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : s;
+  };
   const finishedAgo = (ms) => {
     const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
     if (sec < 45) return "just now";
@@ -72759,9 +72764,10 @@ function fwRecentWork(host, work) {
         existingRun._t3Thread = thread;
         continue;
       }
+      const snip = (Array.isArray(thread.recent_outputs) ? thread.recent_outputs[0]?.text : thread.preview) || thread.status;
       const row = {
         id: thread.id, title: thread.title, model: thread.model, source: "T3",
-        snippet: thread.preview || thread.status, _t3Thread: thread
+        snippet: outputClip(snip), _t3Thread: thread
       };
       runningById.set(thread.id, row);
       runningItems.push(row);

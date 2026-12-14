@@ -196,4 +196,5 @@ it("does not leak user prompt preview when recent_outputs is an empty array", as
   await refresh();
   expect(stream.querySelectorAll("article.orch-feed-output")).toHaveLength(0);
   expect(stream.querySelector(".orch-feed-body")).toBeNull();
+  expect(stream.textContent).not.toContain("Secret user prompt");
 });
