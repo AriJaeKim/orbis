@@ -92,11 +92,11 @@ test("Engine prefill and Apply exclude sample hosts, unrelated forms and routing
 
 test("Orbit reports configured, disabled, overlay only and unavailable guard states", () => {
   const source = between("  const SAFETY_TO_HOOK_KEY =", "  function renderGuardSettings()") +
-    between("      const knownGuards =", "      const runLen =");
-  for (const [available, enabled, status] of [[true,true,"CONFIGURED ON"], [true,false,"OFF"],
+    between("      const guards = guardModules(hooks), knownGuards =", "      const runLen =");
+  for (const [available, enabled, status, selected = true] of [[true,true,"CONFIGURED ON"], [true,true,"NONE SELECTED",false], [true,false,"OFF"],
     [true,null,"SETTINGS"], [false,null,"UNKNOWN"]]) {
     let reading;
-    vm.runInNewContext(source, {hooks:{available, enabled, modules:[{key:"guard_commands",enabled:true}]},
+    vm.runInNewContext(source, {hooks:{available, enabled, modules:[{key:"guard_commands",enabled:selected}]},
       setN: (_, data) => reading = data});
     assert.equal(reading.status, status);
     assert.equal(reading.isUnknown, !available);

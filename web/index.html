@@ -31115,13 +31115,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         isOff: false
       });
 
-      const knownGuards = guardModules(hooks).length > 0, hooksOff = knownGuards && hooks.enabled === false;
+      const guards = guardModules(hooks), knownGuards = guards.length > 0, hooksOff = knownGuards && hooks.enabled === false;
       setN("hooks", {
         label: "FW Hooks",
         desc: guardSummary(hooks) + ". Enforcement unverified.",
         loadText: guardSummary(hooks),
         latText: "registration unknown",
-        status: !knownGuards ? "UNKNOWN" : hooksOff ? "OFF" : hooks.enabled === true ? "CONFIGURED ON" : "SETTINGS",
+        status: !knownGuards ? "UNKNOWN" : hooksOff ? "OFF" : !guards.some(m => m.enabled) ? "NONE SELECTED" : hooks.enabled === true ? "CONFIGURED ON" : "SETTINGS",
         tone: !knownGuards ? "unknown" : hooksOff ? "off" : "info",
         colorKey: knownGuards && !hooksOff ? "info" : "unknown",
         isUnknown: !knownGuards,
