@@ -182,15 +182,33 @@ fn providers_test_enforces_allowlist_and_body_bounds() {
 #[test]
 fn file_policy_filters_rag_contents() {
     let dir = crate::storage::tests::temp_root("rag-contents-policy");
-    let policy = json!({"allowed_roots":[],"blocked_paths":[],"blocked_globs":["*.env"]});
+    // Disclosure now checks physical existence as well as the configured glob.
+    struct Files(crate::rag_indexer::Fixture);
+    impl RagBackend for Files {
+        fn contents(&self, refresh: bool) -> RagContentsReport {
+            let mut report = StubRag.contents(refresh);
+            report.files = ["hidden.md", "visible.txt", "missing.txt"]
+                .map(|name| json!({"path": self.0.0.join(name)})).to_vec();
+            report
+        }
+
+        fn probe(&self, terms: &[String]) -> RagProbeReport {
+            StubRag.probe(terms)
+        }
+    }
+    let fixture = crate::rag_indexer::Fixture::new();
+    let visible = fixture.0.join("visible.txt");
+    std::fs::write(&visible, "visible").unwrap();
+    std::fs::write(fixture.0.join("hidden.md"), "hidden").unwrap();
+    let policy = json!({"allowed_roots":[],"blocked_paths":[],"blocked_globs":["*.md"]});
     std::fs::write(dir.join("file-policy.json"), policy.to_string()).unwrap();
-    let services = LiveServices::new().with_rag(Arc::new(StubRag));
+    let services = LiveServices::new().with_rag(Arc::new(Files(fixture)));
     let raw = http_get(RAG_CONTENTS_PATH, &auth_hdr());
     let head = crate::http::parse_head(&raw).unwrap_or_else(|_| panic!("invalid request"));
     let response = respond_rag_contents(&head, Some(&services), Some(&dir));
     assert_eq!(response.status, 200);
     let body: Value = serde_json::from_slice(&response.body).unwrap();
-    assert_eq!(body["files"], json!([{"path": std::env::temp_dir().join("visible.txt")}]));
+    assert_eq!(body["files"], json!([{"path": visible}]));
     assert_eq!(body["sources"], json!([]));
     let probe = http_get("/v1/rag/probe?q=rust", &auth_hdr());
     let probe = crate::http::parse_head(&probe).unwrap_or_else(|_| panic!("invalid probe"));
