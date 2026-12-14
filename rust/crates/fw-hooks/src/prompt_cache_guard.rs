@@ -1,7 +1,7 @@
 //! Stateless prefix protection. Hosts supply the session and idle measurements.
 #![forbid(unsafe_code)]
 
-use crate::guards::{advisory, envelope, tool_path, Checked, ALLOW};
+use crate::guards::{advisory, envelope, in_workspace, tool_path, Checked, ALLOW};
 use serde_json::Value;
 
 pub const MODULE_NAME: &str = "prompt_cache_guard";
@@ -18,30 +18,66 @@ const EDIT_HINT: &str = "Editing prompt rules mid-session can invalidate the cac
 const IDLE_HINT: &str = "Prompt cache may be cold after this idle gap. Compact the large context before continuing and keep the prompt prefix stable.";
 
 fn prefix_edit(event: &Value) -> Checked<bool> {
+    let tool = event["tool_name"].as_str().unwrap_or_default();
     if !matches!(
-        event["tool_name"].as_str(),
-        Some(
-            "Edit"
-                | "MultiEdit"
-                | "Write"
-                | "write_file"
-                | "replace"
-                | "write_to_file"
-                | "replace_file_content"
-                | "multi_replace_file_content"
-        )
+        tool,
+        "Edit"
+            | "MultiEdit"
+            | "Write"
+            | "write_file"
+            | "edit_file"
+            | "replace"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
     ) {
         return Ok(false);
     }
-    let path = tool_path(&event["tool_input"])?;
-    let leaf = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches([' ', '.']);
-    Ok(PREFIX_FILES
+    let path = tool_path(tool, &event["tool_input"])?.replace('\\', "/");
+    let cwd = event["cwd"].as_str().filter(|cwd| !cwd.is_empty());
+    let leaf = path.rsplit('/').next().unwrap_or_default();
+    let leaf = if cwd.is_some_and(|dir| dir.starts_with('/') && !dir.starts_with("//")) {
+        leaf
+    } else {
+        leaf.trim_end_matches([' ', '.'])
+    };
+    if !PREFIX_FILES
         .iter()
-        .any(|file| leaf.eq_ignore_ascii_case(file)))
+        .any(|file| leaf.eq_ignore_ascii_case(file))
+    {
+        return Ok(false);
+    }
+    cwd.map_or(Ok(true), |dir| in_workspace(&path, dir))
+}
+
+// An input error can leave only a prefix of the envelope. Inspect complete
+// top-level fields only, never a nested payload or a substring in the prompt.
+pub(crate) fn is_prompt_submit(data: &[u8]) -> bool {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct EventName<'a>(&'a mut bool);
+    impl<'de> Visitor<'de> for EventName<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a hook event")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "hook_event_name" {
+                    *self.0 = map.next_value::<String>()? == "UserPromptSubmit";
+                    break;
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+    let mut submit = false;
+    // The rest of the object may be incomplete after an I/O error.
+    let _ = serde_json::Deserializer::from_slice(data).deserialize_map(EventName(&mut submit));
+    submit
 }
 
 pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
@@ -115,6 +151,55 @@ mod tests {
         );
         event["tool_name"] = json!("Read");
         assert_eq!(decision(&event, strict), json!({}));
+    }
+
+    #[test]
+    fn native_fields_take_priority_over_generic_aliases() {
+        let strict = json!({"enabled":true,"strict":true});
+        for (tool, field) in [
+            ("write_file", "Path"),
+            ("edit_file", "Path"),
+            ("replace_file_content", "TargetFile"),
+            ("write_file", "absolute_path"),
+            ("Edit", "file_path"),
+        ] {
+            let mut event = json!({"hook_event_name":"PreToolUse","session_id":"s",
+                "tool_name":tool,"tool_input":{"path":"notes.md","file_path":"notes.md"}});
+            for file in ["GEMINI.md", "CLAUDE.md", "AGENTS.md"] {
+                event["tool_input"][field] = json!(file);
+                assert_eq!(
+                    decision(&event, strict.clone())["hookSpecificOutput"]["permissionDecision"],
+                    "deny"
+                );
+            }
+            event["tool_input"][field] = json!("notes.md");
+            event["tool_input"]["path"] = json!("AGENTS.md");
+            assert_eq!(decision(&event, strict.clone()), json!({}));
+        }
+    }
+
+    #[test]
+    fn strict_checks_are_scoped_to_the_event_workspace() {
+        let strict = json!({"enabled":true,"strict":true});
+        for (cwd, path, denied) in [
+            ("/work/app", "/work/app/sub/AGENTS.md", true),
+            ("/work/other", "/work/app/sub/AGENTS.md", false),
+            ("/work/app", "/work/app2/AGENTS.md", false),
+            ("/work/app", "../other/CLAUDE.md", false),
+            ("/work/app", "./rules/GEMINI.md.", false),
+            (r"C:\work\app", r"c:/WORK/app\sub/../GEMINI.md. ", true),
+            (r"C:\work\other", r"C:\work\app\GEMINI.md", false),
+            (r"C:\work\app", r"..\other\CLAUDE.md", false),
+        ] {
+            let event = json!({"hook_event_name":"PreToolUse","session_id":"same",
+                "cwd":cwd,"tool_name":"edit_file","tool_input":{"Path":path}});
+            let result = decision(&event, strict.clone());
+            assert_eq!(
+                result["hookSpecificOutput"]["permissionDecision"] == "deny",
+                denied,
+                "{path} in {cwd}"
+            );
+        }
     }
 
     #[test]

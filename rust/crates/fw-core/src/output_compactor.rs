@@ -93,9 +93,9 @@ pub struct CompactedOutput {
     pub collapsed_groups: usize,
     /// Number of input lines preserved verbatim.
     pub preserved_lines: usize,
-    /// Exact number of UTF-8 bytes omitted from the compacted output due to `max_bytes`.
+    /// Source bytes omitted by byte and line caps, excluding generated markers.
     pub truncated_bytes: usize,
-    /// Whether `max_bytes` truncation occurred.
+    /// Whether a byte or line cap truncated the output.
     pub was_truncated: bool,
     /// Percentage byte reduction from `original_bytes` to `compacted_bytes`.
     /// `None` when `original_bytes == 0` (empty / unmeasured; never fabricated as `0.0`).
@@ -265,10 +265,23 @@ pub fn compact_output(input: &str) -> CompactedOutput {
 
 /// Compact terminal/test/build output with explicit [`CompactorConfig`].
 pub fn compact_output_with(input: &str, config: CompactorConfig) -> CompactedOutput {
-    compact_output_internal(input, config).0
+    compact_output_with_tail(input, config, None)
 }
 
-fn compact_output_internal(input: &str, config: CompactorConfig) -> (CompactedOutput, usize) {
+/// Apply a final line limit while distinguishing inserted markers from source text.
+pub fn compact_output_with_tail(
+    input: &str,
+    config: CompactorConfig,
+    tail_lines: Option<usize>,
+) -> CompactedOutput {
+    compact_output_internal(input, config, tail_lines).0
+}
+
+fn compact_output_internal(
+    input: &str,
+    config: CompactorConfig,
+    tail_lines: Option<usize>,
+) -> (CompactedOutput, usize) {
     let original_bytes = input.len();
     if original_bytes == 0 {
         return (
@@ -350,7 +363,7 @@ fn compact_output_internal(input: &str, config: CompactorConfig) -> (CompactedOu
     let pre_cap_bytes = pre_cap.len();
 
     let (text, truncated_bytes, was_truncated) =
-        truncation::enforce_max_bytes(pre_cap, config.max_bytes, config.error_context_lines);
+        truncation::truncate(pre_cap, config.max_bytes, config.error_context_lines, tail_lines);
     let compacted_bytes = text.len();
     let reduction_pct =
         Some(((original_bytes as f64 - compacted_bytes as f64) / original_bytes as f64) * 100.0);
@@ -1016,7 +1029,7 @@ mod tests {
                 min_collapse_run,
                 error_context_lines: DEFAULT_ERROR_CONTEXT_LINES,
             };
-            let (out, peak_retained) = compact_output_internal(&input, cfg);
+            let (out, peak_retained) = compact_output_internal(&input, cfg, None);
 
             assert!(
                 peak_retained < effective_min_run,
@@ -1050,6 +1063,7 @@ mod tests {
                 min_collapse_run: 4,
                 error_context_lines: DEFAULT_ERROR_CONTEXT_LINES,
             },
+            None,
         );
         assert_eq!(out.text, short_run);
         assert_eq!(out.collapsed_lines, 0);
@@ -1067,6 +1081,7 @@ mod tests {
                 min_collapse_run: 2,
                 error_context_lines: DEFAULT_ERROR_CONTEXT_LINES,
             },
+            None,
         );
         assert_eq!(out.text, four_dots);
         assert_eq!(out.collapsed_lines, 0);
@@ -1084,6 +1099,7 @@ mod tests {
                 min_collapse_run: 10,
                 error_context_lines: DEFAULT_ERROR_CONTEXT_LINES,
             },
+            None,
         );
         assert_eq!(out.text, "[collapsed 1 progress dot line (5 dots)]\n");
         assert_eq!(out.collapsed_lines, 1);
@@ -1101,6 +1117,7 @@ mod tests {
                 min_collapse_run: 10,
                 error_context_lines: DEFAULT_ERROR_CONTEXT_LINES,
             },
+            None,
         );
         assert_eq!(out.text, "[collapsed 100 progress dot lines (300 dots)]\n");
         assert_eq!(out.collapsed_lines, 100);
@@ -1149,6 +1166,7 @@ mod tests {
                 min_collapse_run: 2,
                 error_context_lines: DEFAULT_ERROR_CONTEXT_LINES,
             },
+            None,
         );
         assert_eq!(peak_retained, 1);
         assert_eq!(uncapped.text, expected);
@@ -1169,6 +1187,7 @@ mod tests {
                     min_collapse_run: 2,
                     error_context_lines: DEFAULT_ERROR_CONTEXT_LINES,
                 },
+                None,
             );
             assert_eq!(capped_peak, 1);
             assert!(capped.was_truncated);

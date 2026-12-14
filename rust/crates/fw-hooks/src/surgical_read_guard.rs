@@ -46,7 +46,7 @@ fn large(bytes: &[u8], size: u64) -> bool {
 pub(crate) fn evaluate(tool: &str, input: &Value, cwd: Option<&str>) -> Checked<String> {
     if matches!(tool, "Read" | "read_file" | "view_file")
         && !bounded(input)
-        && large_file(Path::new(tool_path(input)?), cwd) == Some(true)
+        && large_file(Path::new(tool_path(tool, input)?), cwd) == Some(true)
     {
         return Ok(advisory("PreToolUse", READ_HINT));
     }

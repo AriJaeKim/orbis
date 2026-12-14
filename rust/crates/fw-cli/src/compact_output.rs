@@ -14,7 +14,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fw_core::output_compactor::{
-    compact_output_with, CompactedOutput, CompactorConfig, DEFAULT_ERROR_CONTEXT_LINES,
+    compact_output_with_tail, CompactedOutput, CompactorConfig, DEFAULT_ERROR_CONTEXT_LINES,
     DEFAULT_MAX_BYTES, DEFAULT_MIN_COLLAPSE_RUN, MAX_ERROR_CONTEXT_LINES,
 };
 use serde::Serialize;
@@ -302,42 +302,11 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
     run_filter_mode(input_path.as_deref(), stdin_override, config, tail_lines, as_json)
 }
 
-fn apply_tail_lines(compacted: &mut CompactedOutput, tail_lines: Option<usize>) {
-    let Some(limit) = tail_lines else {
-        return;
-    };
-    let before_bytes = compacted.text.len();
-    if limit == 0 {
-        if before_bytes > 0 {
-            compacted.text.clear();
-            compacted.compacted_bytes = 0;
-            compacted.truncated_bytes = compacted.truncated_bytes.saturating_add(before_bytes);
-            compacted.was_truncated = true;
-            if compacted.original_bytes > 0 {
-                compacted.reduction_pct = Some(100.0);
-            }
-        }
-        return;
-    }
-    let lines: Vec<&str> = compacted.text.lines().collect();
-    if lines.len() <= limit {
-        return;
-    }
-    let had_trailing_nl = compacted.text.ends_with('\n');
-    let mut kept = lines[lines.len() - limit..].join("\n");
-    if had_trailing_nl {
-        kept.push('\n');
-    }
-    let after_bytes = kept.len();
-    compacted.text = kept;
-    compacted.compacted_bytes = after_bytes;
-    compacted.truncated_bytes = compacted
-        .truncated_bytes
-        .saturating_add(before_bytes.saturating_sub(after_bytes));
-    compacted.was_truncated = true;
-    if compacted.original_bytes > 0 {
-        compacted.reduction_pct =
-            Some(((compacted.original_bytes.saturating_sub(after_bytes)) as f64 / compacted.original_bytes as f64) * 100.0);
+fn display_text(compacted: CompactedOutput, config: CompactorConfig) -> String {
+    if config.max_bytes == Some(compacted.text.len()) || compacted.text.is_empty() {
+        compacted.text
+    } else {
+        ensure_trailing_newline(compacted.text)
     }
 }
 
@@ -416,8 +385,7 @@ fn run_wrap_mode(
     };
 
     let raw_text = String::from_utf8_lossy(&raw_bytes);
-    let mut compacted = compact_output_with(&raw_text, config);
-    apply_tail_lines(&mut compacted, tail_lines);
+    let compacted = compact_output_with_tail(&raw_text, config, tail_lines);
 
     if as_json {
         let envelope = WrapJsonEnvelope {
@@ -440,12 +408,10 @@ fn run_wrap_mode(
             "Raw log: {}\nProcess status: {status_label} | exit code: {child_code}\n",
             abs_log.display()
         );
-        if !compacted.text.is_empty() {
-            out.push_str(&compacted.text);
-        }
+        out.push_str(&display_text(compacted, config));
         CliOutput {
             exit_code: child_code,
-            stdout: ensure_trailing_newline(out),
+            stdout: out,
             stderr: String::new(),
         }
     }
@@ -482,8 +448,7 @@ fn run_filter_mode(
     };
 
     let raw_text = String::from_utf8_lossy(&raw_bytes);
-    let mut compacted = compact_output_with(&raw_text, config);
-    apply_tail_lines(&mut compacted, tail_lines);
+    let compacted = compact_output_with_tail(&raw_text, config, tail_lines);
 
     if as_json {
         let envelope = FilterJsonEnvelope {
@@ -501,7 +466,7 @@ fn run_filter_mode(
     } else {
         CliOutput {
             exit_code: EXIT_OK,
-            stdout: ensure_trailing_newline(compacted.text),
+            stdout: display_text(compacted, config),
             stderr: String::new(),
         }
     }
@@ -585,6 +550,31 @@ mod tests {
         }
         let invalid = run(&args(&["--stdin", "--error-context", "9"]));
         assert_eq!(invalid.exit_code, EXIT_INVALID_ARGS);
+    }
+
+    #[test]
+    fn line_limit_counts_only_source_bytes_even_when_it_removes_markers() {
+        let noise = "progress\n".repeat(200);
+        let sample = format!("head\n{noise}error: broken\n{noise}exit 1\n");
+        for (limit, expected) in [("0", ""), ("1", "exit 1\n")] {
+            let flags = args(&["--stdin", "--max-bytes", "256", "--lines", limit, "--json"]);
+            let output = run_with_stdin(&flags, Some(sample.as_bytes()));
+            let parsed: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+            assert_eq!(parsed["text"], expected);
+            assert_eq!(parsed["truncated_bytes"], sample.len() - expected.len());
+            assert_eq!(parsed["compacted_bytes"], expected.len());
+        }
+    }
+
+    #[test]
+    fn plain_output_including_markers_and_final_newline_obeys_cap() {
+        let sample = format!("{}error: 🦀\n{}exit", "a\n".repeat(200), "b\n".repeat(200));
+        for cap in 1..=256 {
+            let flags = args(&["--stdin", "--max-bytes", &cap.to_string()]);
+            let output = run_with_stdin(&flags, Some(sample.as_bytes()));
+            assert_eq!(output.exit_code, EXIT_OK);
+            assert!(output.stdout.len() <= cap, "cap {cap}: {:?}", output.stdout);
+        }
     }
 
     #[test]

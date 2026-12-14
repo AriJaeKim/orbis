@@ -413,12 +413,40 @@ pub(crate) fn advisory(event: &str, message: &str) -> String {
     .to_string()
 }
 
-pub(crate) fn tool_path(input: &Value) -> Checked<&str> {
-    ["file_path", "path", "TargetFile", "AbsolutePath"]
-        .iter()
-        .find_map(|key| input[*key].as_str())
-        .filter(|path| !path.is_empty() && path.len() <= MAX_PATH_BYTES && !path.contains('\0'))
-        .ok_or(Invalid)
+pub(crate) fn tool_path<'a>(tool: &str, input: &'a Value) -> Checked<&'a str> {
+    // Select the tool's native field first. A malformed native field must
+    // not silently redirect the check to a different alias.
+    let native = match tool {
+        "read_file" | "write_file" | "edit_file" => "Path",
+        "view_file" => "AbsolutePath",
+        "write_to_file" | "replace_file_content" | "multi_replace_file_content" => "TargetFile",
+        _ => "file_path",
+    };
+    [
+        native,
+        "TargetFile",
+        "AbsolutePath",
+        "absolute_path",
+        "Path",
+        "file_path",
+        "path",
+    ]
+    .iter()
+    .find_map(|key| input.get(*key))
+    .and_then(Value::as_str)
+    .filter(|path| !path.is_empty() && path.len() <= MAX_PATH_BYTES && !path.contains('\0'))
+    .ok_or(Invalid)
+}
+
+pub(crate) fn in_workspace(path: &str, cwd: &str) -> Checked<bool> {
+    let windows = windows_prefix(cwd);
+    let root = absolute(cwd, windows).ok_or(Invalid)?;
+    let Some(target) = candidate(path, Some(cwd), windows)? else {
+        return Ok(false);
+    };
+    Ok(target
+        .strip_prefix(root.trim_end_matches('/'))
+        .is_some_and(|rest| rest.starts_with('/')))
 }
 
 fn ask(module: &str) -> String {
@@ -450,17 +478,17 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     let tool = event["tool_name"].as_str().ok_or(Invalid)?;
     let input = &event["tool_input"];
     require(!tool.is_empty() && tool.chars().count() <= 100 && input.is_object())?;
-    for key in ["command", "file_path", "notebook_path"] {
-        let field = &input[key];
-        require(
-            field.is_null() || (field.is_string() && (key == "command" || short(field, 4096))),
-        )?;
-    }
     if module == prompt_cache_guard::MODULE_NAME {
         return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
     }
     if module == surgical_read_guard::MODULE_NAME {
         return surgical_read_guard::evaluate(tool, input, event["cwd"].as_str());
+    }
+    for key in ["command", "file_path", "notebook_path"] {
+        let field = &input[key];
+        require(
+            field.is_null() || (field.is_string() && (key == "command" || short(field, 4096))),
+        )?;
     }
     if module == COMMANDS {
         return commands::evaluate(cfg, tool, input, event["cwd"].as_str());
@@ -536,13 +564,36 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Ok(c) => c,
         Err(_) => return envelope(&cli.module, "ask", "invalid_config", INVALID),
     };
-    let Ok(data) = bounded(reader, cfg.input_limit) else {
-        return ask(&cli.module);
+    let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
+        || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
+    let input_error = |data: &[u8]| {
+        if advisory_only
+            || cli.module == prompt_cache_guard::MODULE_NAME
+                && prompt_cache_guard::is_prompt_submit(data)
+        {
+            ALLOW.to_owned()
+        } else {
+            ask(&cli.module)
+        }
     };
-    if data.len() > cfg.input_limit {
-        return ask(&cli.module);
+    let mut data = Vec::new();
+    let read = reader
+        .take((cfg.input_limit + 1) as u64)
+        .read_to_end(&mut data);
+    if read.is_err() || data.len() > cfg.input_limit {
+        return input_error(&data);
     }
-    match parse(&data).and_then(|e| evaluate(&cli.module, &cfg, &e)) {
+    let Ok(event) = parse(&data) else {
+        return if cfg.opts["on_error"] == "allow" {
+            ALLOW.to_owned()
+        } else {
+            input_error(&data)
+        };
+    };
+    match evaluate(&cli.module, &cfg, &event) {
+        Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
+            ALLOW.to_owned()
+        }
         Ok(s) => s,
         Err(Failure::ParserBudgetExceeded) => envelope(
             &cli.module,

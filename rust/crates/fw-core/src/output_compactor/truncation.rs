@@ -1,5 +1,4 @@
-//! Select a bounded number of complete diagnostic lines before spending the
-//! remaining byte budget on the original head and tail.
+//! Retain complete middle diagnostics alongside a bounded head and tail.
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
@@ -52,10 +51,41 @@ fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
 }
 
 /// Enforce a hard UTF-8 byte cap while preserving head context and tail footers/exit status.
-pub(super) fn enforce_max_bytes(
+pub(super) fn truncate(
     text: String,
     max_bytes: Option<usize>,
     context: usize,
+    tail_lines: Option<usize>,
+) -> (String, usize, bool) {
+    let mut markers = Vec::new();
+    let (mut text, omitted, truncated) = enforce_max_bytes(text, max_bytes, context, &mut markers);
+    let Some(limit) = tail_lines else {
+        return (text, omitted, truncated);
+    };
+    let cut = if limit == 0 {
+        text.len()
+    } else {
+        text.strip_suffix('\n')
+            .unwrap_or(&text)
+            .rmatch_indices('\n')
+            .nth(limit - 1)
+            .map_or(0, |(i, _)| i + 1)
+    };
+    // Only removed source bytes count. The cut can fall just after the
+    // leading newline of a marker, or remove several complete markers.
+    let synthetic: usize = markers
+        .iter()
+        .map(|m| m.end.min(cut).saturating_sub(m.start))
+        .sum();
+    text.drain(..cut);
+    (text, omitted + (cut - synthetic), truncated || cut > 0)
+}
+
+fn enforce_max_bytes(
+    text: String,
+    max_bytes: Option<usize>,
+    context: usize,
+    markers: &mut Vec<Range<usize>>,
 ) -> (String, usize, bool) {
     let Some(cap) = max_bytes else {
         return (text, 0, false);
@@ -79,64 +109,95 @@ pub(super) fn enforce_max_bytes(
     }
 
     let budget = cap - worst_marker_len;
+    // Protect the head and tail first. Scan only the omitted middle, then
+    // return unused diagnostic space to the edges.
+    let diagnostic_budget = budget / DIAGNOSTIC_BUDGET_DIVISOR;
+    let middle = omitted_span(&text, budget - diagnostic_budget);
     let (hunks, reserved) = diagnostic_hunks(
         &text,
+        middle.clone(),
         context,
-        budget / DIAGNOSTIC_BUDGET_DIVISOR,
+        diagnostic_budget,
         worst_marker_len,
     );
-    let budget = budget - reserved;
+    let expanded = omitted_span(&text, budget - reserved);
+    let head_end = expanded.start.max(middle.start);
+    let tail_start = expanded.end.min(middle.end);
+    // An expanded edge can swallow several hunks. Intersect each with
+    // the final middle so none can advance the cursor into the tail.
+    let hunks = hunks.into_iter().filter_map(|range| {
+        let clipped = range.start.max(head_end)..range.end.min(tail_start);
+        (!clipped.is_empty()).then_some(clipped)
+    });
+
+    // Each disjoint hunk paid for one additional marker.
+    let mut out = String::with_capacity(cap);
+    let mut end = head_end;
+    let mut omitted = 0;
+    out.push_str(&text[..end]);
+    // The scan coalesces neighbors in source order. The tail comes last.
+    for range in hunks.chain(std::iter::once(tail_start..total)) {
+        let gap = range.start - end;
+        // Keeping a short gap (often just a newline) costs less than its marker.
+        if gap > truncation_marker_len(gap) {
+            omitted += gap;
+            let marker_start = out.len();
+            let _ = write!(
+                out,
+                "{TRUNCATION_MARKER_PREFIX}{gap}{TRUNCATION_MARKER_SUFFIX}"
+            );
+            markers.push(marker_start..out.len());
+            end = range.start;
+        }
+        out.push_str(&text[end..range.end]);
+        end = range.end;
+    }
+    debug_assert!(out.len() <= cap);
+    (out, omitted, true)
+}
+
+fn omitted_span(text: &str, budget: usize) -> Range<usize> {
+    let total = text.len();
     let head_budget = (budget * TRUNCATION_HEAD_NUMERATOR) / TRUNCATION_HEAD_DENOMINATOR;
     let tail_budget = budget - head_budget;
 
-    let raw_head_end = floor_char_boundary(&text, head_budget);
+    let raw_head_end = floor_char_boundary(text, head_budget);
     let head_end = text[..raw_head_end]
         .rfind('\n')
         .filter(|&nl| nl >= raw_head_end / 2)
         .unwrap_or(raw_head_end);
 
-    let raw_tail_start = ceil_char_boundary(&text, total.saturating_sub(tail_budget));
+    let raw_tail_start = ceil_char_boundary(text, total - tail_budget);
     let tail_start = text[raw_tail_start..]
         .find('\n')
         .map(|rel| raw_tail_start + rel + 1)
         .filter(|&after_nl| after_nl <= total - (total - raw_tail_start) / 2)
         .unwrap_or(raw_tail_start);
 
-    // Each disjoint hunk paid for one additional marker. Merge overlaps
-    // with either edge so no diagnostic or byte is counted twice.
-    let mut out = String::with_capacity(cap);
-    let mut end = head_end;
-    let mut omitted = 0;
-    out.push_str(&text[..end]);
-    for range in hunks.into_iter().chain([tail_start..total]) {
-        if range.start > end {
-            let gap = range.start - end;
-            omitted += gap;
-            let _ = write!(
-                out,
-                "{TRUNCATION_MARKER_PREFIX}{gap}{TRUNCATION_MARKER_SUFFIX}"
-            );
-            end = range.start;
-        }
-        if range.end > end {
-            out.push_str(&text[end..range.end]);
-            end = range.end;
-        }
-    }
-    debug_assert!(out.len() <= cap);
-    (out, omitted, true)
+    head_end..tail_start
 }
 
 fn diagnostic(line: &str) -> bool {
     // AssertionError and typed exceptions are covered by their suffixes.
     let lower = line.to_ascii_lowercase();
+    // Skip zero-count summary fields individually, so "0 failed; 1 error"
+    // still qualifies. A count ending in zero (e.g. 10 failed) is nonzero.
+    static SUMMARY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b0\s+(?:failed|failures?|errors?)\b").unwrap()
+    });
+    let cleaned = if lower.contains('0') {
+        SUMMARY.replace_all(&lower, "")
+    } else {
+        std::borrow::Cow::Borrowed(lower.as_str())
+    };
     ["error", "fail", "panicked at", "traceback", "exception"]
         .iter()
-        .any(|marker| lower.contains(marker))
+        .any(|marker| cleaned.contains(marker))
 }
 
 fn diagnostic_hunks(
     text: &str,
+    middle: Range<usize>,
     context: usize,
     budget: usize,
     marker: usize,
@@ -145,8 +206,21 @@ fn diagnostic_hunks(
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut reserved = 0;
     let mut kept_lines = 0;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
+    // Never promote a fragment of a line split by a UTF-8 edge cut.
+    let mut first = middle.start;
+    if first > 0 && !text[..first].ends_with('\n') {
+        first += text[middle.clone()]
+            .find('\n')
+            .map_or(middle.len(), |i| i + 1);
+    }
+    let mut last = middle.end;
+    if last < text.len() && !text[..last].ends_with('\n') {
+        last = text[first..last]
+            .rfind('\n')
+            .map_or(first, |i| first + i + 1);
+    }
+    let mut offset = first;
+    for line in text[first..last].split_inclusive('\n') {
         let start = offset;
         offset += line.len();
         if kept_lines == MAX_DIAGNOSTIC_LINES || reserved >= budget {
@@ -154,7 +228,7 @@ fn diagnostic_hunks(
         }
         // No complete line larger than this budget can survive. Avoid a
         // case-folded copy of an arbitrarily long single-line log.
-        if line.trim_end_matches('\n').len() > budget || !diagnostic(line) {
+        if line.trim_end_matches('\n').len() > budget - reserved || !diagnostic(line) {
             continue;
         }
         // Try the full neighborhood first. Fall back to just the error when
@@ -165,12 +239,14 @@ fn diagnostic_hunks(
             let mut left = start;
             let mut right = end;
             for _ in 0..radius {
-                if left > 0 {
-                    left = text[..left - 1].rfind('\n').map_or(0, |i| i + 1);
+                if left > first {
+                    left = text[first..left - 1]
+                        .rfind('\n')
+                        .map_or(first, |i| first + i + 1);
                 }
-                if right + 1 < text.len() {
+                if right + 1 < last {
                     right += 1;
-                    right += text[right..].find('\n').unwrap_or(text.len() - right);
+                    right += text[right..last].find('\n').unwrap_or(last - right);
                 }
             }
             if right <= previous {
@@ -200,6 +276,67 @@ fn diagnostic_hunks(
 mod tests {
     use super::*;
     use crate::output_compactor::compact_output;
+
+    #[test]
+    fn tail_diagnostics_do_not_cut_holes_or_spend_middle_budget() {
+        const CAP_BYTES: usize = 384;
+        let tail = "tail begins\nerror: tail one\nstill here\nFAIL: tail two\nexit status: 1\n";
+        let noise = "work\n".repeat(300);
+        for middle in [
+            String::new(),
+            format!("error: first\n{noise}FAIL: second\n"),
+        ] {
+            let input = format!("begin\n{noise}{middle}{noise}{tail}");
+            let (text, _, _) = truncate(input, Some(CAP_BYTES), 0, None);
+            assert!(text.ends_with(tail), "{text}");
+            assert!(text.len() <= CAP_BYTES);
+            if middle.is_empty() {
+                assert_eq!(text.matches(TRUNCATION_MARKER_PREFIX).count(), 1);
+            } else {
+                assert!(text.find("error: first").unwrap() < text.find("FAIL: second").unwrap());
+                assert_eq!(text.matches(TRUNCATION_MARKER_PREFIX).count(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_tail_keeps_bytes_before_a_diagnostic() {
+        const CAP_BYTES: usize = 512;
+        let tail = format!(
+            "before tail diagnostic\nerror: tail\n{}done",
+            "after\n".repeat(26)
+        );
+        let input = format!("{}{tail}", "noise\n".repeat(200));
+        let (text, _, _) = truncate(input, Some(CAP_BYTES), 0, None);
+        assert!(text.ends_with(&tail), "{text}");
+        assert_eq!(text.matches(TRUNCATION_MARKER_PREFIX).count(), 1);
+    }
+
+    #[test]
+    fn adjacent_diagnostic_keeps_head_newline_in_place() {
+        const CAP_BYTES: usize = 256;
+        let head = "a".repeat(40);
+        let input = format!("{head}\nerror: adjacent\n{}footer", "noise\n".repeat(100));
+        let (text, _, _) = truncate(input, Some(CAP_BYTES), 0, None);
+        assert!(
+            text.starts_with(&format!("{head}\nerror: adjacent\n")),
+            "{text}"
+        );
+        assert_eq!(text.matches(TRUNCATION_MARKER_PREFIX).count(), 1);
+    }
+
+    #[test]
+    fn successful_summaries_leave_room_for_real_failures() {
+        assert!(!diagnostic(
+            "test result: ok. 10 passed; 0 failed; 0 ERRORS"
+        ));
+        assert!(diagnostic("0 failed; 10 errors"));
+        assert!(diagnostic("0 errors, assertion failed"));
+        let noise = "0 failed; 0 errors\n".repeat(100);
+        let input = format!("{noise}AssertionError: details\n{noise}");
+        let (text, _, _) = truncate(input, Some(192), 0, None);
+        assert!(text.contains("AssertionError: details"));
+    }
 
     #[test]
     fn separated_and_overlapping_diagnostics_are_ordered_and_accounted_once() {
@@ -266,7 +403,7 @@ mod tests {
         let long = "🦀".repeat(2000);
         let input = format!("head\n{long}\nerror: café\n{long}\ntail");
         for cap in [1, 32, 128, 256, 1024] {
-            let (text, _, truncated) = enforce_max_bytes(input.clone(), Some(cap), usize::MAX);
+            let (text, _, truncated) = truncate(input.clone(), Some(cap), usize::MAX, None);
             assert!(truncated && text.len() <= cap);
             if cap >= 128 {
                 assert!(

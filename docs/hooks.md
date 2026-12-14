@@ -36,7 +36,7 @@ Copy the [example config](../examples/hooks/config.example.json) to a private lo
 
 Command patterns use Rust regex syntax. Each rule searches the first and last 16,384 characters. When those windows leave unexamined text, or the cumulative scan exceeds 65,536 characters, the guard asks for confirmation unless it has already found a deny. The built-in Coach owner rule defaults to deny for recognized approval and rejection commands. These are best-effort checks of the submitted text.
 
-The module's `on_error` setting controls the decision for a fully read event that the guard cannot evaluate. An unreadable or oversized input asks for confirmation. An invalid config also asks. For the installed `hooks-config.json` and `hooks-guard-config.json`, the daemon's saved Safety switches override individual guard enable flags. The top-level enable flag still applies.
+The module's `on_error` setting controls the decision for a fully read event that the guard cannot evaluate. Command, branch and path guards ask for confirmation on unreadable or oversized input. An invalid config also asks. For the installed `hooks-config.json` and `hooks-guard-config.json`, the daemon's saved Safety switches override individual guard enable flags. The top-level enable flag still applies.
 
 ## Register and test
 
@@ -58,9 +58,11 @@ The response contains `hookSpecificOutput.permissionDecision` set to `ask` and t
 
 Both new guards default to disabled. Register each with `--module NAME --config PATH` for `PreToolUse`. Advisories use `hookSpecificOutput.additionalContext` and leave tool arguments and permissions unchanged.
 
-- `prompt_cache_guard` treats a nonempty `session_id` or a positive context token count as active. It checks direct file edits and writes to `GEMINI.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules` and `user_global`. Shell commands are outside this check. Strict mode requires `on_error` set to `ask` (the default).
+- `prompt_cache_guard` treats a nonempty `session_id` or a positive context token count as active. It checks direct file edits and writes to `GEMINI.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules` and `user_global`. With an absolute event `cwd`, only paths within that workspace qualify. Without it, the guard checks the filename alone. Shell commands are outside this check. Strict mode requires `on_error` set to `ask` (the default).
 - Hosts can also call that module on `UserPromptSubmit`. Supply integer `idle_secs` and `active_context_tokens` (or `context_tokens`) at the top level of either event. Above **both** 300 seconds and 100,000 tokens, the hook suggests compaction. Missing measurements produce no expiry prediction. The hook keeps no session history.
 - `surgical_read_guard` checks `Read`, `read_file` and `view_file` over 400 lines or 24,576 bytes. It skips explicit positive range parameters (`StartLine`, `EndLine`, `start_line`, `end_line`, `offset`, `limit`) and files it cannot verify. Resolve relative paths with the event's absolute `cwd`.
+
+Native Antigravity `read_file`, `write_file` and `edit_file` use `Path` before any aliases. The read guard and non-strict cache guard allow unreadable, oversized or invalid events. Strict cache mode asks on input errors unless it can identify a top-level `UserPromptSubmit` event. Send the event name first so it is available even if stdin is interrupted.
 
 For noisy command output, run `fleet-watch compact-output --error-context 2 --max-bytes 8192 -- <command>` or pipe text to `fleet-watch compact-output --stdin`. On truncation, the compactor reserves up to half the available space for complete diagnostic hunks, up to 64 lines. It keeps two surrounding lines on each side by default (choose 0 to 8), merges overlaps and marks each omitted byte range. Very small budgets or oversized diagnostics can still lose errors. An explicit `--lines N` selects only the final N lines after compaction. Use the raw command log for full output.
 
