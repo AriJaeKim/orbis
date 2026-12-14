@@ -8,11 +8,30 @@ fn filter(query: Option<&str>) -> Result<snapshot::Filter> {
     let mut f = snapshot::Filter::default();
     for pair in query.into_iter().flat_map(|q| q.split('&')) {
         let (key, value) = pair.split_once('=').ok_or(Error::Invalid)?;
-        let v = decode_query_component(value).map_err(|_| Error::Invalid)?;
+        let mut v = decode_query_component(value).map_err(|_| Error::Invalid)?;
         let slot = match key {
             "status" if active(&v) || matches!(v.as_str(), "done" | "dropped") => &mut f.status,
             "priority" if valid_priority(&v) => &mut f.priority,
-            "repo" if !blank(&v) => &mut f.repo,
+            "repo" => {
+                v = normalize_repo(&v)?;
+                &mut f.repo
+            }
+            "limit" if f.limit.is_none() => {
+                let limit = v.parse().map_err(|_| Error::Invalid)?;
+                if !(1..=snapshot::MAX_LIST_LIMIT).contains(&limit) {
+                    return Err(Error::Invalid);
+                }
+                f.limit = Some(limit);
+                continue;
+            }
+            "offset" if f.offset.is_none() => {
+                let offset = v.parse().map_err(|_| Error::Invalid)?;
+                if offset < 0 {
+                    return Err(Error::Invalid);
+                }
+                f.offset = Some(offset);
+                continue;
+            }
             _ => return Err(Error::Invalid),
         };
         if slot.replace(v).is_some() {
@@ -96,5 +115,5 @@ fn handle(
         return add(store, e, 200);
     }
     let f = filter(head.query)?;
-    Ok(json_response(200, &snapshot::list(&open(store)?.0, f)?))
+    Ok(json_response(200, &snapshot::list(&mut open(store)?.0, f)?))
 }

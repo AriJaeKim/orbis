@@ -89,8 +89,8 @@ fn audit_failure_rolls_back_writes() {
     let id = db.upsert(&entry("retained")).unwrap();
     assert!(db.0.execute("DELETE FROM backlog_items", []).is_err());
     db.0.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON backlog_events BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
-    assert_eq!(db.close(&id, close()), Err(Error::Unavailable));
-    assert_eq!(db.upsert(&entry("lost")), Err(Error::Unavailable));
+    assert_eq!(db.close(&id, close()), Err(Error::Conflict));
+    assert_eq!(db.upsert(&entry("lost")), Err(Error::Conflict));
     assert_eq!(events(&db), 1);
     assert!(db.summary().unwrap().contains(&id));
     assert_eq!(backlog_documents(&db).unwrap().len(), 1);
@@ -157,7 +157,7 @@ fn summary_caps_whole_lines_after_p0_and_orphans() {
     db.reconcile(&rows, None).unwrap();
     let out = db.summary().unwrap();
     assert_eq!(out, db.summary().unwrap());
-    assert!(out.len() <= 4096);
+    assert!(out.len() <= snapshot::MAX_SUMMARY_BYTES);
     let lines: Vec<_> = out.lines().filter(|s| s.starts_with("- ")).collect();
     assert!(
         lines[0].contains("BL-0082")
@@ -219,9 +219,122 @@ fn p0_overflow_never_silently_omits_urgent_work() {
         .collect();
     db.reconcile(&rows, None).unwrap();
     let out = db.summary().unwrap();
+    let shown = out.lines().filter(|l| l.starts_with("- P0 ")).count();
+    assert_eq!(shown as i64, snapshot::MAX_SUMMARY_P0_ITEMS);
+    assert!(out.len() <= snapshot::MAX_SUMMARY_BYTES);
+    assert!(out.ends_with(&format!("+{} more P0\n", rows.len() - shown)));
+}
+
+#[test]
+fn backlog_field_byte_limits_and_composer() {
+    let mut db = ledger();
+    for (field, max) in [
+        ("title", MAX_TITLE_BYTES),
+        ("repo", MAX_REPO_BYTES),
+        ("notes", MAX_NOTES_BYTES),
+        ("owner", MAX_OWNER_BYTES),
+        ("source", MAX_SOURCE_BYTES),
+        ("branch", MAX_BRANCH_BYTES),
+        ("worktree", MAX_WORKTREE_BYTES),
+        ("head_sha", MAX_HEAD_SHA_BYTES),
+    ] {
+        let mut data = serde_json::to_value(entry(field)).unwrap();
+        data[field] = "\u{e9}".repeat(max / 2).into();
+        db.upsert(&serde_json::from_value(data.clone()).unwrap())
+            .unwrap();
+        data[field] = ("\u{e9}".repeat(max / 2) + "x").into();
+        assert_eq!(
+            db.upsert(&serde_json::from_value(data).unwrap()),
+            Err(Error::Invalid),
+            "{field}"
+        );
+    }
+    let mut c = close();
+    c.receipt.note = "x".repeat(MAX_RECEIPT_NOTE_BYTES + 1);
+    assert_eq!(db.close("BL-0001", c), Err(Error::Invalid));
+    let dir = crate::storage::tests::temp_root("backlog-prompt");
+    let store = crate::feature_requests::FeatureRequestStore::new(&dir);
     assert_eq!(
-        out.lines().filter(|l| l.starts_with("- P0 ")).count(),
-        rows.len()
+        save_prompt(&store, "fw".into(), "x".repeat(MAX_TITLE_BYTES + 1), None).status,
+        400
     );
-    assert!(out.contains("BL-0060"));
+}
+
+#[test]
+fn normalized_identity_and_supersession() {
+    let mut db = ledger();
+    let mut row = entry("branch");
+    row.repo = " Org/Repo ".into();
+    let first = db.upsert(&row).unwrap();
+    row.repo = "org/repo.git".into();
+    assert_eq!(db.upsert(&row).unwrap(), first);
+    let supersede = |reference: &str| {
+        let mut c = close();
+        c.status = "dropped".into();
+        c.receipt.kind = "superseded_by".into();
+        c.receipt.reference = reference.into();
+        c
+    };
+    for bad in [&first[..], "BL-0002", "bogus"] {
+        assert_eq!(db.close(&first, supersede(bad)), Err(Error::Invalid));
+    }
+    let second = db.upsert(&entry("replacement")).unwrap();
+    db.close(&first, supersede(&second)).unwrap();
+}
+
+#[test]
+fn capacity_allows_updates_and_bounds_projections() {
+    let mut db = ledger();
+    let first = db.upsert(&entry("existing")).unwrap();
+    db.0.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<?)
+        INSERT INTO backlog_items(repo,title,status,priority,created_at,updated_at)
+        SELECT 'fw','title','todo','P2','now','now' FROM n",
+        [MAX_ACTIVE_BACKLOG_ITEMS],
+    )
+    .unwrap();
+    assert_eq!(db.upsert(&entry("overflow")), Err(Error::Conflict));
+    assert_eq!(db.upsert(&entry("existing")).unwrap(), first);
+    let list = snapshot::list(&mut db.0, Default::default()).unwrap();
+    assert_eq!(list["counts"]["total"], MAX_ACTIVE_BACKLOG_ITEMS);
+    assert_eq!(
+        list["items"].as_array().unwrap().len(),
+        snapshot::DEFAULT_LIST_LIMIT as usize
+    );
+    assert_eq!(
+        backlog_documents(&db).unwrap().len(),
+        snapshot::MAX_RAG_BACKLOG_DOCS as usize
+    );
+    let out = db.summary().unwrap();
+    assert_eq!(
+        out.matches("- P2 ").count(),
+        snapshot::MAX_SUMMARY_ITEMS as usize
+    );
+    assert!(out.ends_with(&format!(
+        "+{} more\n",
+        MAX_ACTIVE_BACKLOG_ITEMS - snapshot::MAX_SUMMARY_ITEMS
+    )));
+    db.close(&first, close()).unwrap();
+    db.upsert(&entry("overflow")).unwrap();
+}
+
+#[test]
+fn summary_escapes_fields_and_counts_byte_overflow() {
+    let mut db = ledger();
+    let rows: Vec<_> = (0..40)
+        .map(|i| Entry {
+            repo: "<org>&".into(),
+            title: format!("[link](url)\n*bold*|{}", "\u{1f980}".repeat(128)),
+            priority: Some("P0".into()),
+            ..entry(&format!("a_b\\\\{i}"))
+        })
+        .collect();
+    db.reconcile(&rows, None).unwrap();
+    db.upsert(&entry("ordinary")).unwrap();
+    let out = db.summary().unwrap();
+    assert!(out.contains(r"\<org\>\& a\_b\\\\0 \[link\]\(url\) \*bold\*\|"));
+    assert!(out.len() <= snapshot::MAX_SUMMARY_BYTES);
+    let shown = out.matches("- P0 ").count();
+    assert!(shown < snapshot::MAX_SUMMARY_P0_ITEMS as usize);
+    assert!(out.contains(&format!("+{} more P0\n", rows.len() - shown)));
 }

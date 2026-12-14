@@ -45,12 +45,25 @@ fn backlog_http_lifecycle() {
     );
     let listed = call(
         "GET",
-        "/v1/backlog?repo=org%2Ffw&status=todo&priority=P0",
+        "/v1/backlog?repo=Org%2FFW.git&status=todo&priority=P0",
         "",
     );
     assert_eq!(body(&listed)["counts"]["total"], 1);
     assert_eq!(body(&listed)["items"][0]["title"], "urgent");
     assert_eq!(call("GET", "/v1/backlog?status=bad", "").status, 400);
+    let page = body(&call("GET", "/v1/backlog?limit=1&offset=1", ""));
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], "BL-0002");
+    assert_eq!(page["counts"]["total"], 2);
+    for query in [
+        "limit=0",
+        "limit=999999",
+        "limit=1&limit=2",
+        "offset=-1",
+        "offset=bad",
+    ] {
+        assert_eq!(call("GET", &format!("{base}?{query}"), "").status, 400);
+    }
     let summary = call("GET", "/v1/backlog/status-summary", "");
     assert_eq!(summary.status, 200);
     assert!(
