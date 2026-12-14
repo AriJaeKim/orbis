@@ -148,10 +148,14 @@ def mounted(entry):
                 if names:
                     local = [part.strip().split()[-1] for part in names.strip("{} \n").split(",")
                              if part.strip() and not part.strip().startswith("type ")]
+                    haystacks = (source,)
                 else:
-                    lazy = re.search(r"Panel:\s*(\w+)[^;]*$", source[max(0, match.start() - 300):match.start()])
-                    local = [lazy[1] if lazy else target.stem]
-                if not any(re.search(r"<" + re.escape(name) + r"(?=[\s/>])", source) for name in local):
+                    prefix = source[max(0, match.start() - 300):match.start()]
+                    lazy = re.search(r"(export\s+const\s+\{[^;]*?)?Panel:\s*(\w+)[^;]*$", prefix)
+                    local = [lazy[2] if lazy else target.stem]
+                    haystacks = seen.values() if (lazy and lazy[1]) else (source,)
+                if not any(re.search(r"<" + re.escape(name) + r"(?=[\s/>])", text)
+                           for name in local for text in haystacks):
                     continue
             pending.append(target)
     return seen
