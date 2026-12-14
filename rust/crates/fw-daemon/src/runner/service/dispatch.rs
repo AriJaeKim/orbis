@@ -1,0 +1,505 @@
+use super::super::command::build_command_plan_with_effort;
+use super::super::completion::truncate_at_char_boundary;
+use super::super::{
+    CancelOutcome, CommandPlan, CompletionEvent, CompletionSink, MAX_PROMPT_BYTES, PermissionMode,
+    ProvisionedWorktree, RunRequest, ServiceError, StartDelegateRequest, WorktreeIsolation,
+    validate_delegate_fields,
+};
+use super::SessionService;
+use crate::dispatch_mode_limit::{DomainEvent, runtime_mode_ceiling_refusal};
+use crate::threads::{
+    DelegateRun, DelegateState, MAX_SUMMARY_BYTES, NewDelegate, StoreError, validate_id,
+    validate_model,
+};
+use crate::wake_inbox::{BatchAdmissionError, DelegateBatch};
+use chrono::{DateTime, Utc};
+use fw_core::managed_policy::read_managed_policy_file;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+impl SessionService {
+    pub(crate) fn authorized_delegate_mode(
+        &self,
+        parent_thread_id: &str,
+        requested_mode: Option<PermissionMode>,
+    ) -> Result<PermissionMode, ServiceError> {
+        let parent_ceiling = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+            let ceiling =
+                store
+                    .permission_ceiling(parent_thread_id)
+                    .map_err(|error| match error {
+                        StoreError::Corrupt(ref message)
+                            if message == "parent permission ceiling is missing" =>
+                        {
+                            ServiceError::Conflict("parent_ceiling_uninitialized".into())
+                        }
+                        other => ServiceError::from(other),
+                    })?;
+            PermissionMode::parse(&ceiling).map_err(|e| {
+                ServiceError::InvalidInput(format!("invalid stored parent permission ceiling: {e}"))
+            })?
+        };
+        // `parent_permission_ceiling` remains for request compatibility, but authority comes
+        // from the server-owned parent record so callers cannot raise the ceiling.
+        let permission_mode = PermissionMode::enforce_ceiling(requested_mode, Some(parent_ceiling))
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+
+        let policy = read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| ServiceError::Unavailable("managed_policy_unavailable"))?;
+        if let Some(policy) = policy
+            && let Some(ceiling) = policy.limits.max_runtime_mode
+        {
+            let thread_id = parent_thread_id.to_owned();
+            let events = [DomainEvent::RunCreated {
+                thread_id: thread_id.clone(),
+            }];
+            let modes = HashMap::from([(
+                thread_id.clone(),
+                permission_mode.dispatch_modes().runtime_mode,
+            )]);
+            if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {
+                return Err(ServiceError::RuntimeModeCeiling);
+            }
+        }
+
+        Ok(permission_mode)
+    }
+
+    fn persist_delegate(
+        &self,
+        mut input: NewDelegate,
+        batch: Option<&DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        let Some(batch) = batch else {
+            return Ok(store.create_delegate(input, now)?);
+        };
+        let id = match input.id.take() {
+            Some(id) => id,
+            None => crate::threads::generate_id("del")?,
+        };
+        input.id = Some(id.clone());
+        let parent = input.parent_thread_id.clone();
+        self.inbox
+            .register_batch_member(&parent, batch, &id, || store.create_delegate(input, now))
+            .map_err(|err| match err {
+                BatchAdmissionError::AtCapacity => {
+                    ServiceError::Unavailable("delegate_batch_at_capacity")
+                }
+                BatchAdmissionError::Conflict => {
+                    ServiceError::Conflict("delegate batch membership conflict".into())
+                }
+                BatchAdmissionError::Persist(err) => err.into(),
+            })
+    }
+
+    pub(crate) fn create_loopback_delegate(
+        &self,
+        mut input: NewDelegate,
+        prompt: String,
+        pinned: Option<(crate::web_host_routes::HarnessPromptExecutor, String)>,
+        local_limit: Option<usize>,
+        batch: Option<DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, ServiceError> {
+        use crate::web_host_routes::{ResolvedPromptRequest, is_forbidden_model};
+        let unavailable = match input.provider.as_str() {
+            "qwen4" => "qwen4_unavailable",
+            "colab" => "colab_unavailable",
+            _ => {
+                return Err(ServiceError::InvalidInput(
+                    "invalid loopback provider".into(),
+                ));
+            }
+        };
+        validate_model(&input.model)?;
+        if input.worktree.is_some()
+            || is_forbidden_model(&input.model)
+            || prompt.trim().is_empty()
+            || prompt.len() > MAX_PROMPT_BYTES
+            || prompt.contains('\0')
+        {
+            return Err(ServiceError::InvalidInput(
+                "invalid text-only delegate".into(),
+            ));
+        }
+        self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly))?;
+        let (executor, default_model) = pinned
+            .or_else(|| {
+                self.loopback_executor
+                    .as_ref()
+                    .and_then(|exec| exec.delegate_endpoint(&input.provider))
+            })
+            .ok_or(ServiceError::Unavailable(unavailable))?;
+        // Both preferred and inherited local routes reserve before persistence.
+        let reserved = local_limit
+            .filter(|_| input.provider == "qwen4")
+            .map(|limit| {
+                executor
+                    .reserve_pinned_local(limit)
+                    .ok_or(ServiceError::Unavailable("local_request_limit_reached"))
+            })
+            .transpose()?;
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or(ServiceError::RunnerUnconfigured)?;
+        let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
+        if input.model == "auto" {
+            input.model = default_model;
+        }
+        let request = ResolvedPromptRequest {
+            prompt,
+            provider: input.provider.clone(),
+            model: Some(input.model.clone()),
+            effort: None,
+            project: None,
+            attachments: Vec::new(),
+            history: Vec::new(),
+            prompt_id: None,
+            permission_mode: None,
+        };
+        let run = self.persist_delegate(input, batch.as_ref(), now)?;
+        let sink = self.coordinated_sink();
+        let worker_sink = sink.clone();
+        let mut event = CompletionEvent {
+            run_id: run.id.clone(),
+            parent_thread_id: run.parent_thread_id.clone(),
+            provider: run.provider.clone(),
+            model: run.model.clone(),
+            state: DelegateState::Failed,
+            summary: Some(unavailable.into()),
+            emitted_at: now.to_rfc3339(),
+        };
+        let spawn_failure = event.clone();
+        let worker = std::thread::Builder::new()
+            .name("loopback-delegate".into())
+            .spawn(move || {
+                let _permit = permit;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    executor.execute_via_loopback_with_policy(&request, None, reserved)
+                }));
+                let mut reply = None;
+                if let Ok(Ok(output)) = result
+                    && !output.reply.trim().is_empty()
+                {
+                    event.state = DelegateState::Completed;
+                    event.summary = Some(
+                        truncate_at_char_boundary(&output.reply, MAX_SUMMARY_BYTES)
+                            .0
+                            .into(),
+                    );
+                    event.model = crate::harness_api::redact_text(&output.model);
+                    reply = Some(output.reply);
+                }
+                event.emitted_at = Utc::now().to_rfc3339();
+                worker_sink.emit_with_reply(event, reply.as_deref());
+            });
+        if worker.is_err() {
+            sink.emit(spawn_failure);
+            return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
+        }
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        let current = store.get_delegate(&run.id)?;
+        if current.state == DelegateState::Starting {
+            Ok(store.transition_delegate(&run.id, DelegateState::Working, None, now)?)
+        } else {
+            Ok(current)
+        }
+    }
+
+    /// Persist a new delegate run, build its provider [`CommandPlan`], start it on the
+    /// configured [`super::AgentRunner`], and wire completion-event delivery for parent wakeups.
+    pub fn create_delegate(
+        &self,
+        input: StartDelegateRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
+        self.create_delegate_with_effort(input, None, now)
+    }
+
+    pub(crate) fn create_delegate_with_effort(
+        &self,
+        input: StartDelegateRequest,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
+        self.create_delegate_isolated(input, None, effort, None, now)
+            .map(|(run, plan, _)| (run, plan))
+    }
+
+    /// Like [`Self::create_delegate_with_effort`], optionally provisioning a dedicated Git
+    /// worktree (`isolation: "worktree"`) whose path becomes the delegate's working directory.
+    /// The worktree id equals the delegate id and the branch is `fw-delegate/<id>`. It is
+    /// released again when the delegate cannot be persisted or started, and kept after the
+    /// run finishes so the parent can review the child's changes.
+    pub(crate) fn create_delegate_isolated(
+        &self,
+        mut input: StartDelegateRequest,
+        isolation: Option<WorktreeIsolation>,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        batch: Option<DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
+        let Some(runner) = self.runner.as_ref() else {
+            return Err(ServiceError::RunnerUnconfigured);
+        };
+        if let Some(ref id) = input.id {
+            validate_id(id)?;
+        }
+        validate_id(&input.parent_thread_id)?;
+        let provider = validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        if let Some(ref worktree) = input.worktree {
+            let trimmed = worktree.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(ServiceError::InvalidInput(
+                    "worktree must be non-empty and free of control characters".into(),
+                ));
+            }
+        }
+        let provisioner = match isolation {
+            Some(_) if input.worktree.is_some() => {
+                return Err(ServiceError::InvalidInput(
+                    "worktree and isolation=worktree are mutually exclusive".into(),
+                ));
+            }
+            Some(_) => Some(
+                self.worktrees
+                    .as_ref()
+                    .ok_or(ServiceError::Unavailable("worktree_isolation_unavailable"))?,
+            ),
+            None => None,
+        };
+        let permission_mode =
+            self.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode)?;
+
+        // Reserve runner capacity BEFORE persisting the delegate record so a 503
+        // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
+        let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
+
+        let mut provisioned = None;
+        if let (Some(provisioner), Some(isolation)) = (provisioner, isolation.as_ref()) {
+            let id = match input.id.take() {
+                Some(id) => id,
+                None => crate::threads::generate_id("del")?,
+            };
+            {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+                if store.get_delegate(&id).is_ok() {
+                    return Err(ServiceError::Conflict(format!(
+                        "delegate {id} already exists"
+                    )));
+                }
+            }
+            let branch = format!("fw-delegate/{id}");
+            let worktree = provisioner.provision(
+                &id,
+                &branch,
+                isolation.base_branch.as_deref(),
+                isolation.repo_path.as_deref(),
+            )?;
+            input.worktree = Some(worktree.path.clone());
+            input.id = Some(id);
+            provisioned = Some(worktree);
+        }
+        let release_provisioned = |provisioned: &Option<ProvisionedWorktree>| {
+            if let (Some(provisioner), Some(worktree)) = (self.worktrees.as_ref(), provisioned) {
+                let _ = provisioner.release(&worktree.id);
+            }
+        };
+
+        let created = self.persist_delegate(
+            NewDelegate {
+                id: input.id,
+                parent_thread_id: input.parent_thread_id,
+                provider: provider.as_str().into(),
+                model: input.model,
+                worktree: input.worktree,
+            },
+            batch.as_ref(),
+            now,
+        );
+        let created = match created {
+            Ok(created) => created,
+            Err(err) => {
+                release_provisioned(&provisioned);
+                return Err(err);
+            }
+        };
+
+        let request = RunRequest {
+            run_id: created.id.clone(),
+            parent_thread_id: created.parent_thread_id.clone(),
+            provider,
+            model: created.model.clone(),
+            prompt: input.prompt,
+            worktree: created.worktree.as_ref().map(PathBuf::from),
+            permission_mode,
+        };
+        let plan = match build_command_plan_with_effort(&request, effort) {
+            Ok(plan) => plan,
+            Err(e) => {
+                if let Some(batch) = &batch {
+                    self.inbox.unregister_batch_member(
+                        &created.parent_thread_id,
+                        batch,
+                        &created.id,
+                    );
+                }
+                release_provisioned(&provisioned);
+                return Err(ServiceError::InvalidInput(e.to_string()));
+            }
+        };
+
+        let sink = self.coordinated_sink();
+        match runner.start_reserved(&request, &plan, sink.clone(), permit) {
+            Ok(handle) => {
+                let final_run = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+                    let current = store.get_delegate(&created.id)?;
+                    if current.state == DelegateState::Starting
+                        && handle.state != DelegateState::Starting
+                    {
+                        store.transition_delegate(
+                            &created.id,
+                            handle.state,
+                            handle.summary.clone(),
+                            now,
+                        )?
+                    } else {
+                        current
+                    }
+                };
+                if final_run.state.is_terminal() {
+                    sink.emit(CompletionEvent {
+                        run_id: final_run.id.clone(),
+                        parent_thread_id: final_run.parent_thread_id.clone(),
+                        provider: final_run.provider.clone(),
+                        model: final_run.model.clone(),
+                        state: final_run.state,
+                        summary: final_run.summary.clone(),
+                        emitted_at: final_run.updated_at.clone(),
+                    });
+                }
+                Ok((final_run, plan, provisioned))
+            }
+            Err(err) => {
+                release_provisioned(&provisioned);
+                let mut msg = err.to_string();
+                let mut end = msg.len().min(MAX_SUMMARY_BYTES);
+                while !msg.is_char_boundary(end) {
+                    end -= 1;
+                }
+                msg.truncate(end);
+                sink.emit(CompletionEvent {
+                    run_id: created.id.clone(),
+                    parent_thread_id: created.parent_thread_id.clone(),
+                    provider: created.provider.clone(),
+                    model: created.model.clone(),
+                    state: DelegateState::Failed,
+                    summary: Some(msg),
+                    emitted_at: now.to_rfc3339(),
+                });
+                Err(ServiceError::Runner(err))
+            }
+        }
+    }
+
+    /// Cancel an active delegate run, persisting `cancelled` and emitting a parent wakeup
+    /// completion event at most once. Already-cancelled runs return idempotently; completed
+    /// or failed runs return [`ServiceError::Conflict`].
+    pub fn cancel_delegate(
+        &self,
+        id: &str,
+        reason: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, ServiceError> {
+        let current = self.get_delegate(id)?;
+        match current.state {
+            DelegateState::Cancelled => return Ok(current),
+            DelegateState::Completed | DelegateState::Failed => {
+                return Err(ServiceError::Conflict(format!(
+                    "delegate {id} is already {}",
+                    current.state
+                )));
+            }
+            DelegateState::Starting | DelegateState::Working => {}
+        }
+
+        if let Some(ref text) = reason
+            && text.len() > MAX_SUMMARY_BYTES
+        {
+            return Err(ServiceError::InvalidInput(
+                "cancel reason exceeds maximum size".into(),
+            ));
+        }
+
+        let summary = reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "cancelled".into());
+
+        if let Ok(mut reasons) = self.cancel_reasons.lock() {
+            reasons.insert(id.to_owned(), summary.clone());
+        }
+
+        // Ask runner to stop the live process/handle. Even if no runner is configured or
+        // the runner reports NotFound (e.g. after a daemon restart), we still transition
+        // the persisted record and emit a wakeup event so the run cannot stay orphaned in
+        // `working`.
+        if let Some(runner) = self.runner.as_ref() {
+            match runner.cancel(id) {
+                Ok(CancelOutcome::Cancelled | CancelOutcome::NotFound) => {}
+                Ok(CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => {}
+                Ok(CancelOutcome::AlreadyTerminal(other)) => {
+                    if let Ok(mut reasons) = self.cancel_reasons.lock() {
+                        reasons.remove(id);
+                    }
+                    return Err(ServiceError::Conflict(format!(
+                        "delegate {id} is already {other}"
+                    )));
+                }
+                Err(err) => {
+                    if let Ok(mut reasons) = self.cancel_reasons.lock() {
+                        reasons.remove(id);
+                    }
+                    return Err(ServiceError::Runner(err));
+                }
+            }
+        }
+
+        let sink = self.coordinated_sink();
+        sink.emit(CompletionEvent {
+            run_id: current.id.clone(),
+            parent_thread_id: current.parent_thread_id.clone(),
+            provider: current.provider.clone(),
+            model: current.model.clone(),
+            state: DelegateState::Cancelled,
+            summary: Some(summary),
+            emitted_at: now.to_rfc3339(),
+        });
+
+        if let Ok(mut reasons) = self.cancel_reasons.lock() {
+            reasons.remove(id);
+        }
+
+        self.get_delegate(id)
+    }
+}

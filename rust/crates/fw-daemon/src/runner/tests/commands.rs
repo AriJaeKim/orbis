@@ -1,0 +1,444 @@
+use super::*;
+
+#[test]
+fn command_plan_builder_covers_supported_providers_explicitly() {
+    let cases = [
+        (
+            AgentProvider::Claude,
+            "claude-opus-4-6",
+            "claude",
+            vec![
+                "--print",
+                "--output-format",
+                "json",
+                "--model",
+                "claude-opus-4-6",
+                "--permission-mode",
+                "manual",
+            ],
+        ),
+        (
+            AgentProvider::Codex,
+            "gpt-5.3-codex",
+            "codex",
+            vec![
+                "--ask-for-approval",
+                "never",
+                "exec",
+                "--json",
+                "--model",
+                "gpt-5.3-codex",
+                "--sandbox",
+                "read-only",
+                "-",
+            ],
+        ),
+    ];
+
+    for (provider, model, program, args) in cases {
+        let req = sample_request(provider, model);
+        let plan = build_command_plan(&req).unwrap();
+        assert_eq!(plan.provider, provider);
+        assert_eq!(plan.program, program);
+        assert_eq!(plan.args, args);
+        assert_eq!(plan.cwd, Some(PathBuf::from("/tmp/wt-1")));
+        assert_eq!(plan.stdin_prompt.as_deref(), Some("Run unit checks"));
+        assert_eq!(
+            plan.env.get("FW_RUN_ID").map(String::as_str),
+            Some("del_001")
+        );
+        assert_eq!(
+            plan.env.get("FW_PARENT_THREAD_ID").map(String::as_str),
+            Some("thr_001")
+        );
+        assert_eq!(
+            plan.env.get("FW_PROVIDER").map(String::as_str),
+            Some(provider.as_str())
+        );
+        assert_eq!(plan.env.get("FW_MODEL").map(String::as_str), Some(model));
+        assert_eq!(
+            plan.env.get("FW_PERMISSION_MODE").map(String::as_str),
+            Some("supervised")
+        );
+        let cmd = plan.to_std_command();
+        assert_eq!(cmd.get_program(), program);
+    }
+}
+
+#[test]
+fn command_plan_builder_rejects_flag_injection_blank_prompts_and_bad_ids() {
+    let mut bad_model = sample_request(AgentProvider::Claude, "--dangerously-skip");
+    assert!(matches!(
+        build_command_plan(&bad_model),
+        Err(RunnerError::InvalidInput(_))
+    ));
+    bad_model.model = "claude-opus-4-6".into();
+
+    let mut blank_prompt = bad_model.clone();
+    blank_prompt.prompt = "   \n\t ".into();
+    assert!(matches!(
+        build_command_plan(&blank_prompt),
+        Err(RunnerError::InvalidInput(_))
+    ));
+
+    let mut nul_prompt = bad_model.clone();
+    nul_prompt.prompt = "hi\0there".into();
+    assert!(matches!(
+        build_command_plan(&nul_prompt),
+        Err(RunnerError::InvalidInput(_))
+    ));
+
+    let mut bad_id = bad_model;
+    bad_id.run_id = "../escape".into();
+    assert!(matches!(
+        build_command_plan(&bad_id),
+        Err(RunnerError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn permission_mode_defaults_fail_closed_to_supervised() {
+    assert_eq!(PermissionMode::default(), PermissionMode::Supervised);
+    assert_eq!(
+        PermissionMode::enforce_ceiling(None, None).unwrap(),
+        PermissionMode::Supervised
+    );
+    assert_eq!(
+        PermissionMode::enforce_ceiling(None, Some(PermissionMode::ReadOnly)).unwrap(),
+        PermissionMode::ReadOnly
+    );
+}
+
+#[test]
+fn permission_mode_ceiling_clamps_every_request_to_parent() {
+    for (i, &requested) in PermissionMode::ALL.iter().enumerate() {
+        for (j, &ceiling) in PermissionMode::ALL.iter().enumerate() {
+            let resolved = PermissionMode::enforce_ceiling(Some(requested), Some(ceiling)).unwrap();
+            assert_eq!(resolved, PermissionMode::ALL[i.min(j)]);
+        }
+    }
+
+    // SessionService ignores a spoofed caller ceiling and clamps against stored parent state.
+    let root = temp_root("fw-runner-perm-ceiling");
+    let store = ThreadStore::open(&root).unwrap();
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(store, stub.clone());
+    let now = Utc::now();
+    svc.create_thread(
+        NewThread {
+            id: Some("p-perm".into()),
+            title: "Parent".into(),
+            provider: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            project_id: None,
+        },
+        now,
+    )
+    .unwrap();
+
+    let (created, plan) = svc
+        .create_delegate(
+            StartDelegateRequest {
+                id: Some("del-elevated".into()),
+                parent_thread_id: "p-perm".into(),
+                provider: "claude".into(),
+                model: "claude-opus-4-6".into(),
+                prompt: "Edit files".into(),
+                worktree: None,
+                permission_mode: Some(PermissionMode::FullAccess),
+                parent_permission_ceiling: Some(PermissionMode::FullAccess),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(created.id, "del-elevated");
+    assert_eq!(
+        plan.env.get("FW_PERMISSION_MODE").map(String::as_str),
+        Some("supervised"),
+        "caller-supplied ceiling must not override stored supervised ceiling"
+    );
+    assert_eq!(stub.recorded_runs().len(), 1);
+
+    fs::remove_file(root.join("sessions/permission-ceilings/p-perm.json")).unwrap();
+    let missing_ceiling = svc.create_delegate(
+        StartDelegateRequest {
+            id: Some("del-missing-ceiling".into()),
+            parent_thread_id: "p-perm".into(),
+            provider: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            prompt: "Missing parent state must fail closed".into(),
+            worktree: None,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(
+        matches!(missing_ceiling, Err(ServiceError::Conflict(ref message)) if message == "parent_ceiling_uninitialized")
+    );
+    assert!(matches!(
+        svc.get_delegate("del-missing-ceiling"),
+        Err(ServiceError::NotFound(_))
+    ));
+    assert_eq!(stub.recorded_runs().len(), 1);
+
+    fs::write(
+        root.join("sessions/permission-ceilings/p-perm.json"),
+        b"not-json",
+    )
+    .unwrap();
+    let corrupt_ceiling = svc.create_delegate(
+        StartDelegateRequest {
+            id: Some("del-corrupt-ceiling".into()),
+            parent_thread_id: "p-perm".into(),
+            provider: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            prompt: "Corrupt parent state must fail closed".into(),
+            worktree: None,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(matches!(corrupt_ceiling, Err(ServiceError::Internal(_))));
+    assert_eq!(stub.recorded_runs().len(), 1);
+
+    fs::write(
+        root.join("sessions/permission-ceilings/p-perm.json"),
+        r#"{"schema_version":1,"permission_ceiling":"unknown"}"#,
+    )
+    .unwrap();
+    let unknown_ceiling = svc.create_delegate(
+        StartDelegateRequest {
+            id: Some("del-unknown-ceiling".into()),
+            parent_thread_id: "p-perm".into(),
+            provider: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            prompt: "Unknown parent state must fail closed".into(),
+            worktree: None,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(unknown_ceiling.is_err());
+    assert!(matches!(
+        svc.get_delegate("del-unknown-ceiling"),
+        Err(ServiceError::NotFound(_))
+    ));
+    assert_eq!(stub.recorded_runs().len(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
+    let claude_expected = [
+        (PermissionMode::ReadOnly, "plan"),
+        (PermissionMode::Supervised, "manual"),
+        (PermissionMode::AutoAcceptEdits, "acceptEdits"),
+        (PermissionMode::Auto, "dontAsk"),
+        (PermissionMode::FullAccess, "bypassPermissions"),
+    ];
+    for (mode, flag) in claude_expected {
+        let mut req = sample_request(AgentProvider::Claude, "claude-opus-4-6");
+        req.permission_mode = mode;
+        let plan = build_command_plan(&req).unwrap();
+        assert_eq!(
+            plan.args,
+            vec![
+                "--print",
+                "--output-format",
+                "json",
+                "--model",
+                "claude-opus-4-6",
+                "--permission-mode",
+                flag,
+            ]
+        );
+        assert_eq!(
+            plan.env.get("FW_PERMISSION_MODE").map(String::as_str),
+            Some(mode.as_str())
+        );
+    }
+
+    let codex_expected = [
+        (PermissionMode::ReadOnly, Some(("never", "read-only"))),
+        (PermissionMode::Supervised, Some(("never", "read-only"))),
+        (
+            PermissionMode::AutoAcceptEdits,
+            Some(("never", "workspace-write")),
+        ),
+        (PermissionMode::Auto, Some(("never", "workspace-write"))),
+        (PermissionMode::FullAccess, None),
+    ];
+    for (mode, policy) in codex_expected {
+        let mut req = sample_request(AgentProvider::Codex, "gpt-5.3-codex");
+        req.permission_mode = mode;
+        let plan = build_command_plan(&req).unwrap();
+        let mut expected = Vec::new();
+        if let Some((approval, _)) = policy {
+            expected.extend(["--ask-for-approval", approval]);
+        }
+        expected.extend(["exec", "--json", "--model", "gpt-5.3-codex"]);
+        if let Some((_, sandbox)) = policy {
+            expected.extend(["--sandbox", sandbox]);
+        } else {
+            expected.push("--dangerously-bypass-approvals-and-sandbox");
+        }
+        expected.push("-");
+        assert_eq!(plan.args, expected);
+        assert_eq!(
+            plan.env.get("FW_PERMISSION_MODE").map(String::as_str),
+            Some(mode.as_str())
+        );
+    }
+
+    let agy_expected: &[(PermissionMode, &str, bool)] = &[
+        (PermissionMode::ReadOnly, "plan", false),
+        (PermissionMode::Supervised, "plan", false),
+        (PermissionMode::AutoAcceptEdits, "accept-edits", false),
+        (PermissionMode::Auto, "auto", false),
+        (PermissionMode::FullAccess, "auto", true),
+    ];
+    for &(mode, agy_mode, skip_perms) in agy_expected {
+        let mut req = sample_request(AgentProvider::Agy, "gemini-4-neon");
+        req.permission_mode = mode;
+        let plan = build_command_plan(&req).unwrap();
+        assert_eq!(plan.program, "agy");
+        let mut expected = vec![
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+            "--mode",
+            agy_mode,
+            "--model",
+            "gemini-4-neon",
+        ];
+        if skip_perms {
+            expected.push("--dangerously-skip-permissions");
+        }
+        expected.push("--print=Run unit checks");
+        assert_eq!(plan.args, expected);
+        assert_eq!(plan.stdin_prompt, None);
+        assert_eq!(
+            plan.env.get("FW_PERMISSION_MODE").map(String::as_str),
+            Some(mode.as_str())
+        );
+    }
+
+    for provider in [AgentProvider::Bonsai, AgentProvider::Freehand] {
+        for mode in PermissionMode::ALL {
+            let mut request = sample_request(provider, "model");
+            request.permission_mode = mode;
+            let error = build_command_plan(&request).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("permission enforcement is unverified"),
+                "{provider} {mode} must fail closed with explicit policy: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unverified_providers_fail_before_delegate_persistence() {
+    let root = temp_root("fw-runner-unverified-permission-cli");
+    let store = ThreadStore::open(&root).unwrap();
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(store, stub.clone());
+    let now = Utc::now();
+    svc.create_thread(
+        NewThread {
+            id: Some("p-unverified".into()),
+            title: "Parent".into(),
+            provider: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            project_id: None,
+        },
+        now,
+    )
+    .unwrap();
+
+    for (index, provider) in ["bonsai", "freehand"].into_iter().enumerate() {
+        let id = format!("del-unverified-{index}");
+        let error = svc
+            .create_delegate(
+                StartDelegateRequest {
+                    id: Some(id.clone()),
+                    parent_thread_id: "p-unverified".into(),
+                    provider: provider.into(),
+                    model: "model".into(),
+                    prompt: "Must not run without verified permission flags".into(),
+                    worktree: None,
+                    permission_mode: Some(PermissionMode::FullAccess),
+                    parent_permission_ceiling: Some(PermissionMode::FullAccess),
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ServiceError::InvalidInput(ref message) if message.contains("permission enforcement is unverified")),
+            "{provider} should fail with explicit policy, got {error}"
+        );
+        assert!(matches!(
+            svc.get_delegate(&id),
+            Err(ServiceError::NotFound(_))
+        ));
+    }
+    assert!(stub.recorded_runs().is_empty());
+
+    let (agy_run, agy_plan) = svc
+        .create_delegate(
+            StartDelegateRequest {
+                id: Some("del-agy-verified".into()),
+                parent_thread_id: "p-unverified".into(),
+                provider: "agy".into(),
+                model: "gemini-4-neon".into(),
+                prompt: "Inspect repo status".into(),
+                worktree: None,
+                permission_mode: Some(PermissionMode::Auto),
+                parent_permission_ceiling: None,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(agy_run.provider, "agy");
+    assert_eq!(agy_plan.program, "agy");
+    assert_eq!(agy_plan.stdin_prompt, None);
+    assert!(
+        agy_plan
+            .args
+            .iter()
+            .any(|a| a == "--print=Inspect repo status")
+    );
+    assert_eq!(stub.recorded_runs().len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn start_delegate_request_json_is_backward_compatible_and_permission_mode_serde_is_strict() {
+    let legacy_json = r#"{
+        "parent_thread_id": "thr_001",
+        "provider": "claude",
+        "model": "claude-opus-4-6",
+        "prompt": "Check status"
+    }"#;
+    let parsed: StartDelegateRequest = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.id, None);
+    assert_eq!(parsed.worktree, None);
+    assert_eq!(parsed.permission_mode, None);
+    assert_eq!(parsed.parent_permission_ceiling, None);
+    assert_eq!(
+        PermissionMode::enforce_ceiling(parsed.permission_mode, parsed.parent_permission_ceiling)
+            .unwrap(),
+        PermissionMode::Supervised
+    );
+
+    for mode in PermissionMode::ALL {
+        let json = serde_json::to_string(&mode).unwrap();
+        assert_eq!(json, format!("\"{}\"", mode.as_str()));
+        let roundtrip: PermissionMode = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, mode);
+    }
+    assert!(serde_json::from_str::<PermissionMode>("\"yolo\"").is_err());
+    assert!(serde_json::from_str::<PermissionMode>("\"ReadOnly\"").is_err());
+}
