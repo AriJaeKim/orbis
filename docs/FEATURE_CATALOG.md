@@ -13,9 +13,9 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | CLI commands | 12 |
 | Web tabs | 5 |
 | Settings groups | 53 |
-| Desktop views | 7 |
+| Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 288 |
+| Test suites (files) | 290 |
 
 Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -25,7 +25,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **98 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **174** entries. Manifest overrides determine **92** entries.
+Found client requests for **98 of 227** cataloged routes and reachable mounts for **1 of 31** desktop panels before applying behavioral overrides. Static checks determine **179** entries. Manifest overrides determine **88** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -34,12 +34,12 @@ Found client requests for **98 of 227** cataloged routes and reachable mounts fo
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 2 | 0 | 3 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
-| Desktop views | 2 | 1 | 4 | 0 | 7 |
-| Desktop panels | 2 | 26 | 3 | 0 | 31 |
+| Desktop views | 3 | 1 | 4 | 0 | 8 |
+| Desktop panels | 0 | 30 | 1 | 0 | 31 |
 | Hook modes | 0 | 10 | 0 | 0 | 10 |
 | Curated loops | 0 | 11 | 3 | 0 | 14 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 93 | 105 | 46 | 22 | 266 |
+| **Total** | 92 | 109 | 44 | 22 | 267 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -59,12 +59,11 @@ Found client requests for **98 of 227** cataloged routes and reachable mounts fo
 | Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Import & Export`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
-| Desktop views | Live & Wired | `Flowchart`, `Orbit` |
+| Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Panels` |
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop views | Partially Wired / Drifted | `Fleet`, `Overview`, `Safety`, `Timeline` |
-| Desktop panels | Live & Wired | `FleetGraphPanel`, `LicenseDiagnosticsPanel` |
-| Desktop panels | Built / Unwired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `HardwareResourceGatesPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
-| Desktop panels | Partially Wired / Drifted | `ProvidersPacingPanel`, `TimelinePanel`, `UpdatesPanel` |
+| Desktop panels | Built / Unwired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
+| Desktop panels | Partially Wired / Drifted | `ProvidersPacingPanel` |
 | Hook modes | Built / Unwired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `rag_inject`, `usage_hook`, `usage_statusline` |
 | Curated loops | Built / Unwired | `competitor_parity`, `design_cohesiveness_auditor`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_privacy_security`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Curated loops | Partially Wired / Drifted | `daemon_meter_health`, `disk_grants_guard`, `dispatch_queue_tick` |
@@ -122,8 +121,6 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Desktop panels | `TimelinePanel` | [App.tsx](../desktop/src/App.tsx) · Supply timeline lanes. |
 | Desktop panels | `UpdatesPanel` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Verify updater action parity. |
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
-| Desktop panels | `ScheduledTasksPanel` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
-| Desktop panels | `ThemeStudioPanel` | [App.tsx](../desktop/src/App.tsx) · Theme changes are local preferences. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Mobile shells and screens | `ConsoleScreen` | [daemonClient.ts](../mobile/src/api/daemonClient.ts) · Check prompt execution with the optional executor. |
 
@@ -234,7 +231,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 46 | `tests/test_*.py` |
 | Web & shell scripts | 51 | `tests/**/*.test.*` |
 | Rust integration | 44 | `rust/crates/*/tests/*.rs` |
-| Desktop | 138 | `desktop/src/**/*.test.*` |
+| Desktop | 140 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -257,7 +254,7 @@ Tab IDs · `chats`, `project`, `constellation`, `monitor`, `fleet`
 
 ### Desktop Tauri views, panels & components
 
-Navigation · `Overview`, `Timeline`, `Orbit`, `Flowchart`, `Safety`, `Fleet`, `Schedules`
+Navigation · `Overview`, `Timeline`, `Orbit`, `Flowchart`, `Safety`, `Fleet`, `Schedules`, `Panels`
 
 Panels are components whose names end in `Panel`. Paths are relative to `desktop/src`.
 
@@ -305,6 +302,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/timeline | `AgentWorkSwimlanes`, `MaximizeUsageControl`, `PrioritizationMvpBoard`, `TimelinePanel` |
 | components/token-economics | `TokenEconomicsCard` |
 | components/visualizer | `MultiVisualizerDeck`, `VisualizerPanel` |
+| panelWorkbench | `PanelWorkbench` |
 
 ### Android APK & Mobile Expo shells
 
