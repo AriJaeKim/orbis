@@ -50,10 +50,8 @@ fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>>
         return None;
     }
     let bytes = storage::read(path, limit).ok()?;
-    if let Some(expected) = pin {
-        if Sha256::digest(&bytes)[..] != expected {
-            return None;
-        }
+    if pin.is_some_and(|expected| Sha256::digest(&bytes)[..] != expected) {
+        return None;
     }
     Some(bytes)
 }
