@@ -6,7 +6,11 @@ object. [`schemas/llm_work_templates.json`](schemas/llm_work_templates.json)
 is the machine contract (`x-registry` lists the templates, `$defs` holds the
 strict schemas). The fenced example under each heading validates against it.
 
-Rules for every template:
+Validate the whole packet with Draft 2020-12, format checks enabled and
+duplicate JSON keys rejected. All objects are closed. Consumers must also
+verify live evidence, compare fields and count reservations before acting.
+The schema cannot authenticate identities or compare arbitrary sibling
+values. The tests illustrate these checks using synthetic inputs.
 
 - Pick the schema by the `template` field. `schema_version` is `1`.
 - Unknown fields are rejected. Missing evidence is `null` or `unknown`, never a guess.
@@ -15,38 +19,71 @@ Rules for every template:
 
 ## Template 1: Model Ingestion & Capability Profile
 
-Mirrors `ModelRegistry` (`docs/MODEL_REGISTRY.md`) and drift checks. Ingestion
-grants no permission to run work; Auto Policy still routes.
+Project the public [model registry](MODEL_REGISTRY.md) row into a work packet.
+Use the daemon's validated IDs and exclude private observation samples. The
+packet is advisory. Auto Policy still decides admission.
 
 | Field | Rule |
 | --- | --- |
-| `provider`, `model`, `family` | Non-empty strings. |
-| `capabilities` | `coding`, `adversarial_review`, `orchestration`, `long_context_synthesis`, `structured_tools`. Each `true`, `false` or `null` (not verified). |
-| `concurrency_cap` | Integer >= 1, or `null` when unknown. |
-| `billing_class` | `api`, `subscription` or `local`. |
-| `recommended_roles` | Unique subset of `coding`, `review`, `research`, `fast`, `orchestration`. |
-| `provenance` | `observed` (measured), `pinned` (user-set), `unknown`. Registry `inferred_from_family` maps to `unknown`. |
+| `provider_id`, `model_id`, `family` | Pair the provider and model IDs. Preserve the registry family, including a provider fallback. Apply the daemon's secret and denied-model checks before export. |
+| `source`, `discovered_at` | `auto_ingested`, `user_custom` or `builtin`, with UTC discovery time (fractional seconds allowed). |
+| `provenance`, `probe_status` | `observed` requires an observation. `inferred_from_family` is pending. `unknown` can also follow a manual edit to a previously observed row. |
+| `capabilities` | Positive token limits and four nullable support flags as shown below. A measured `false` differs from `null`. |
+| `efficiency_profile` | Keep every field below. Count the last 0?32 valid samples. With no samples all four metrics are null. Cache and acceptance rates range from 0 to 1. Output/input can exceed 1. |
+| `billing_class` | Provider billing evidence gives `api`, `subscription` or `local`. Use `null` when unknown. |
+| `concurrency_cap` | Copy the provider report's `concurrency.max_concurrent_tasks` (1?1024) or `null` if unavailable. A missing cap blocks dispatch. |
 
-When `provenance` is `unknown`, `recommended_roles` is empty and every capability is `null`.
+The last two fields come from provider policy outside the registry. A known
+billing identity can seed `api_pay_per_token` or `subscription_quota` before
+probing. A recommended cost preset is advisory. Never infer charges from the
+family or invent a local preset.
+
+The registry can hold advertised capabilities while pending, and manual
+edits can leave claims on an `unknown` row. For **unknown provenance**,
+mask all six capabilities, compact threshold and effort to `null` and send
+`recommended_roles` as `[]`. Preserve measured history. Zero is valid only
+for a known count or measurement. Family inference alone proves no capability.
+One observation does not verify every field.
+
+`pinned_by_user` freezes preferences independently of provenance. Automatic
+recommendations start at three samples. Roles are `coding`, `review`,
+`research` and `fast`. Effort is `minimal`, `low`, `medium`, `high`,
+`xhigh` or `null`. Before use, check that the compact threshold fits the
+context window when both are known.
 
 ```json
 {
   "template": "model_ingestion_profile",
   "schema_version": 1,
-  "provider": "example-provider",
-  "model": "example-model-v1",
+  "provider_id": "example-provider",
+  "model_id": "example-model-v1",
   "family": "example",
+  "source": "auto_ingested",
+  "discovered_at": "2026-12-13T14:00:00.125Z",
+  "provenance": "observed",
+  "probe_status": "observed",
   "capabilities": {
-    "coding": true,
-    "adversarial_review": null,
-    "orchestration": null,
-    "long_context_synthesis": true,
-    "structured_tools": true
+    "context_window_tokens": null,
+    "max_output_tokens": 8192,
+    "supports_tools": true,
+    "supports_vision": null,
+    "supports_reasoning_effort": true,
+    "supports_prompt_cache": null
+  },
+  "efficiency_profile": {
+    "cache_hit_rate": null,
+    "output_to_input_ratio": 0.25,
+    "ttft_ms_p50": null,
+    "first_pass_accept_rate": 1,
+    "sample_count": 3,
+    "recommended_compact_threshold_tokens": null,
+    "recommended_reasoning_effort": "low",
+    "recommended_roles": ["review", "coding", "research"],
+    "recommended_cost_ratio_preset": "api_pay_per_token",
+    "pinned_by_user": false
   },
   "concurrency_cap": 2,
-  "billing_class": "api",
-  "recommended_roles": ["coding", "research"],
-  "provenance": "observed"
+  "billing_class": "api"
 }
 ```
 
@@ -86,58 +123,100 @@ One brief per worker. The worker needs nothing else to start.
 
 ## Template 3: Auto-Orchestration & Failover Handoff
 
-Live-state packet for orchestrator swaps (for example Neon to Astra) and
-cross-family handoffs. Bounded: at most 10 open PRs, 6 staged branches, 6
-workers, 5 next actions, 5 blockers. Rendered form is at most 20 lines: one
-`key: value` line per field, list entries joined with `; `, overflow as `+N more`.
+Record the primary's remaining quota and health at `generated_at` (UTC),
+the `previous_slot` and the resulting `active_orchestrator`. Evaluate these
+rows in order. The `failover_reason` names the condition holding the slot.
 
-| Field | Rule |
-| --- | --- |
-| `generated_at` | UTC, `YYYY-MM-DDTHH:MM:SSZ`. |
-| `active_orchestrator` | `name`, `family`. |
-| `failover_reason` | `none`, `quota`, `rate_limit`, `outage`, `cost`, `scheduled_swap`. |
-| `quota_and_concurrency_caps` | `quota_remaining_pct` (0-100 or `null`), `max_workers`, `max_open_prs`. |
-| `cross_family_review_rule` | One line, at most 160 chars. |
-| `open_prs` | `number`, `head_sha`, `state` (`draft`, `ready`, `reviewing`, `blocked`, `approved`). |
-| `staged_accepted_branches` | `branch`, `accepted_sha`. |
-| `in_flight_workers` | `task_id`, `role`, `model`, `branch`. |
-| `next_actions`, `blockers` | Short strings; empty arrays when none. |
+| Primary evidence in `quota_and_concurrency_caps` | Reason | Result |
+| --- | --- | --- |
+| Known `quota_remaining_pct` <= 10% | `quota` | Use fallback even if healthy. |
+| Sustained `Degraded` or `Throttled` drift | `sustained_drift` | Use fallback even with unknown quota. |
+| `Healthy` and known quota >= 50% while on fallback | `recovery` | Return to primary. |
+| Otherwise | `none` | Keep the previous slot. |
+
+Set `sustained_drift` only on confirmation from the health monitor over its
+configured window. A single bad sample cannot trigger it. Missing quota is
+`null`, missing health is `Unknown`. Neither authorizes recovery. Hold new
+work if the selected provider lacks fresh admission evidence.
+
+Before dispatch, count `in_flight_workers` by `provider_id` across all
+models. Require one unique hard cap per provider. A new task must fit
+both `max_concurrent_tasks` and `max_workers` after accounting for live
+reservations. Reject duplicate IDs, missing limits and over-cap snapshots.
+Check `open_prs` against `max_open_prs`. Never truncate the source packet.
+
+`cross_family_review_rule` requires blind review and excludes **every**
+family that directed the work. Preserve each PR's `directing_families`
+across swaps. If family A directed a change, B may review it. When B
+directs a new change, invert the assignment. If both directed it, use a
+third family or hold. Resolve canonical lowercase families from trusted
+identities and reject aliases, unknown identities and author self-review.
+`reviewer_family` may be null until review starts.
+
+Include up to 10 PRs, 6 `staged_accepted_branches`, 6 workers, 5
+`next_actions` and 5 `blockers`. Render one line per field (at most 20),
+joining list items with a semicolon and a space.
 
 ```json
 {
   "template": "failover_handoff",
   "schema_version": 1,
   "generated_at": "2026-12-13T17:30:00Z",
-  "active_orchestrator": {"name": "Astra", "family": "family-b"},
+  "previous_slot": "primary",
+  "active_orchestrator": {"name": "Secondary", "family": "family-b", "slot": "fallback"},
   "failover_reason": "quota",
-  "quota_and_concurrency_caps": {"quota_remaining_pct": 12.5, "max_workers": 3, "max_open_prs": 10},
-  "cross_family_review_rule": "High-risk changes need a blind review from a different model family.",
-  "open_prs": [{"number": 101, "head_sha": "0123456789abcdef0123456789abcdef01234567", "state": "reviewing"}],
+  "quota_and_concurrency_caps": {
+    "quota_remaining_pct": 10,
+    "health": "Healthy",
+    "sustained_drift": false,
+    "max_workers": 3,
+    "max_open_prs": 10,
+    "providers": [{"provider_id": "example-provider", "max_concurrent_tasks": 1}]
+  },
+  "cross_family_review_rule": "blind_exclude_all_directing_families",
+  "open_prs": [{
+    "number": 101, "head_sha": "0123456789abcdef0123456789abcdef01234567",
+    "state": "reviewing", "directing_families": ["family-a"], "reviewer_family": "family-b"
+  }],
   "staged_accepted_branches": [{"branch": "feat/example-1", "accepted_sha": "89abcdef0123456789abcdef0123456789abcdef"}],
-  "in_flight_workers": [{"task_id": "feat-example-2", "role": "implementer", "model": "example-model-v1", "branch": "feat/example-2"}],
-  "next_actions": ["Open PR for feat/example-1 once the PR count is below the cap"],
+  "in_flight_workers": [{
+    "task_id": "feat-example-2", "role": "implementer", "model": "example-model-v1",
+    "provider_id": "example-provider", "branch": "feat/example-2"
+  }],
+  "next_actions": ["Wait for the provider slot before starting another worker"],
   "blockers": []
 }
 ```
 
 ## Template 4: Change / PR Packet
 
-Source for the PR body. Render `summary` as the `Human` and `AI` sections, then
-these lines at column 0:
+Render `summary` as Human (what and why) and AI (files, symbols and
+behavior). For a passing run, emit exactly one of each line below at
+column 0, outside Markdown lists, quotes and fences. The first matching
+lines matter to `neon_merge.py` and its regression guard. Reject duplicate
+labels and embedded line breaks. Use the full 40-hex head even where the
+parser tolerates a shorter prefix.
 
 ```text
 Regression: PASS at <exact_full_sha> (<cmd>, <counts>)
 Callers checked: <items joined with "; ">
 ```
 
-| Field | Rule |
-| --- | --- |
-| `summary` | `human` (what and why, plain language) and `ai` (files, symbols, behavior). |
-| `risk_tier` | `routine` or `high_risk`. `high_risk` requires `blind_review_sha` (an ACCEPT from Template 5 at that SHA). |
-| `regression` | `status` (`PASS`, `FAIL`, `NOT_RUN`), exact full `sha`, `command`, `counts`. Only `PASS` may be rendered as the line above. |
-| `callers_checked` | At least one entry; write `none: <reason>` if there are no callers. |
-| `unverified_scope` | What was not run or not proven; empty array only when everything was. |
-| `rollback_notes` | How to revert and what state remains. |
+- `regression` binds the command and counts to the tested `sha`. Re-read
+  the PR head before publication. Only `PASS` at that head produces the
+  evidence line. `FAIL` and `NOT_RUN` keep the packet blocked.
+- `callers_checked` names affected callers of changed exports, routes and
+  storage keys. Use `none (<reason>)` if there are none.
+- `risk_tier` is `routine` or `high_risk`. For high risk, require
+  `blind_review_sha` equal to the tested and current head and
+  `blind_review_families` listing at least two distinct independent
+  families. Enforce any named reviewer requirements as well. Verify an
+  authenticated Template 5 ACCEPT for each family at that SHA, excluding
+  the author and all directing families. An outstanding REVISE blocks
+  sign-off. A new commit invalidates the evidence. Routine packets omit
+  these two fields. Ordinary review policy still applies.
+- Include `unverified_scope` for skips and limits, plus `rollback_notes`
+  describing how to revert. A packet alone never authorizes a merge.
 
 ```json
 {
@@ -151,34 +230,35 @@ Callers checked: <items joined with "; ">
   "regression": {
     "status": "PASS",
     "sha": "0123456789abcdef0123456789abcdef01234567",
-    "command": "python -B -X utf8 -m unittest discover -s tests -p \"test_llm_work_templates.py\" -v",
+    "command": "python -B -X utf8 -m unittest discover -s tests -p \"test_example.py\" -v",
     "counts": "8 passed, 0 failed"
   },
   "callers_checked": ["tests/test_architecture_map.py", "tests/test_feature_catalog.py"],
   "unverified_scope": ["Full test suite"],
-  "rollback_notes": "Revert the commit; docs and tests only, no runtime state."
+  "rollback_notes": "Revert the docs and tests commit. Runtime state is unchanged."
 }
 ```
 
 ## Template 5: Blind Adversarial Review Verdict
 
-The reviewer sees the diff and the brief, not the author's reasoning. The
-verdict binds to one exact SHA; any new commit voids it.
+Set `blind` to true only after independently reviewing the diff and brief
+without seeing other verdicts or the author's rationale. Record the
+`reviewer` model and canonical family. Verify independence under Template 3
+and bind the `verdict` to the exact `reviewed_sha`.
 
-| Field | Rule |
-| --- | --- |
-| `verdict` | `ACCEPT` or `REVISE`. |
-| `reviewed_sha` | Exact full SHA reviewed. |
-| `reviewer` | `model`, `family`. Family must differ from the author's for `high_risk` changes. |
-| `findings` | Rows of `severity` (`blocker`, `high`, `medium`, `low`, `nit`), `file_line` (`path:123`), `evidence`. `REVISE` needs at least one. `ACCEPT` allows only `medium`, `low`, `nit`. |
-| `verified_safeguards` | Protections the reviewer confirmed. |
-| `verification_limits` | What the reviewer could not check. |
+- Record `findings` with a repo-relative `file_line` (positive line
+  number), concrete evidence and severity. `REVISE` needs at least one.
+- `blocker`, `high`, `P0` or `P1` always block ACCEPT. Only `medium`,
+  `low`, `nit`, `P2` or `P3` may remain on ACCEPT.
+- List `verified_safeguards` (at least one on ACCEPT) and
+  `verification_limits`. Disclose skipped checks.
 
 ```json
 {
   "template": "blind_review_verdict",
   "schema_version": 1,
   "verdict": "REVISE",
+  "blind": true,
   "reviewed_sha": "0123456789abcdef0123456789abcdef01234567",
   "reviewer": {"model": "example-model-v1", "family": "example"},
   "findings": [
@@ -191,19 +271,21 @@ verdict binds to one exact SHA; any new commit voids it.
 
 ## Template 6: Scheduled Investigation / OSS Harvest Proposal
 
-At most 3 proposals per run. Code reuse is limited to permissive licenses:
-`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `CC0-1.0`.
-Anything else (copyleft, unknown, no license) is not proposed.
+Submit 1?3 distinct `proposals` per run with a UTC `generated_at`.
+Use a public HTTPS `source_url` pointing to the project or file, without
+credentials, query or fragment. Verify the license of the actual files
+at the proposed revision before reuse. Record one exact `spdx_license`
+from this policy allowlist.
 
-| Field | Rule |
+| SPDX identifier | `attribution_required` |
 | --- | --- |
-| `generated_at` | UTC, `YYYY-MM-DDTHH:MM:SSZ`. |
-| `proposals` | 1-3 entries. |
-| `proposals[].source_url` | `https://` URL of the project or file. |
-| `proposals[].spdx_license` | One of the allowlist above. |
-| `proposals[].attribution_required` | Must be `true` for every license except `CC0-1.0`. |
-| `proposals[].target_orbis_surface` | Module, doc or endpoint that would change. |
-| `proposals[].estimated_roi`, `risk` | `low`, `medium` or `high`. |
+| `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC` | true |
+| `CC0-1.0` | true or false |
+
+Exclude unknown, absent, composite and copyleft licenses. Preserve required
+notices. Describe the `target_orbis_surface` and rate `estimated_roi` and
+`risk` as `low`, `medium` or `high`. Proposals confer no permission to
+fetch, install or import code.
 
 ```json
 {
