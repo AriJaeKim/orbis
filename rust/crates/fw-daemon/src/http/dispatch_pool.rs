@@ -11,12 +11,18 @@ use std::{
 const HANDLERS: usize = 8;
 const OVERFLOW_READERS: usize = 4;
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TestConfig {
+    fail_next_spawn: AtomicBool,
+    header_timeout: Option<Duration>,
+}
+
 pub(super) struct Request {
     pub(super) stream: crate::tls::HttpStream,
     pub(super) peer: SocketAddr,
     pub(super) secure: bool,
     pub(super) raw: Vec<u8>,
-    pub(super) until: Instant,
     pub(super) conn_slot: ActiveSlotGuard,
 }
 
@@ -91,18 +97,28 @@ impl LoopbackServer {
                                     if server.shutdown.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    let status = current.lock().unwrap().clone();
-                                    let snap = Snapshot {
-                                        status: &status,
-                                        providers: &providers,
+                                    let serve = || {
+                                        let status = current.lock().unwrap().clone();
+                                        let snap = Snapshot {
+                                            status: &status,
+                                            providers: &providers,
+                                        };
+                                        server.serve_request(
+                                            request,
+                                            &snap,
+                                            sessions.as_deref(),
+                                            worktrees.as_deref(),
+                                            verifier.clone(),
+                                        );
                                     };
-                                    server.serve_request(
-                                        request,
-                                        &snap,
-                                        sessions.as_deref(),
-                                        worktrees.as_deref(),
-                                        verifier.clone(),
-                                    );
+                                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve))
+                                        .is_err()
+                                    {
+                                        let _ = writeln!(
+                                            io::stderr(),
+                                            "HTTP handler panicked; continuing with next request"
+                                        );
+                                    }
                                 }
                             })?;
                     }
@@ -147,18 +163,12 @@ impl LoopbackServer {
                         let interrupt = Arc::new(handle);
                         sockets.retain(|s| s.strong_count() != 0);
                         sockets.push(Arc::downgrade(&interrupt));
-                        let tx = &tx;
-                        thread::Builder::new()
-                            .name("fw-http-head".into())
-                            .spawn_scoped(scope, move || {
-                                let _reserve = reserve;
-                                if let Some(request) = self.read_head(socket, tls)
-                                    && let Err(mpsc::TrySendError::Full((mut request, _))) =
-                                        tx.try_send((request, interrupt))
-                                {
-                                    reject_busy(&mut request.stream);
-                                }
-                            })?;
+                        // A failed spawn drops the socket and its permits. Keep accepting.
+                        if let Err(err) =
+                            self.spawn_reader(scope, &tx, socket, tls, interrupt, reserve)
+                        {
+                            let _ = writeln!(io::stderr(), "HTTP header thread unavailable: {err}");
+                        }
                     }
                     if !accepted {
                         thread::park_timeout(Duration::from_millis(5));
@@ -171,6 +181,45 @@ impl LoopbackServer {
             }
             result
         })
+    }
+
+    fn spawn_reader<'scope>(
+        &'scope self,
+        scope: &'scope thread::Scope<'scope, '_>,
+        tx: &'scope mpsc::SyncSender<(Request, Arc<TcpStream>)>,
+        socket: Socket,
+        tls: Option<&'scope crate::tls::Listener>,
+        interrupt: Arc<TcpStream>,
+        reserve: Option<ActiveSlotGuard>,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .dispatch_test
+            .fail_next_spawn
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(io::Error::other("injected header thread spawn failure"));
+        }
+        thread::Builder::new()
+            .name("fw-http-head".into())
+            .spawn_scoped(scope, move || {
+                let _reserve = reserve;
+                if let Some(request) = self.read_head(socket, tls)
+                    && let Err(mpsc::TrySendError::Full((mut request, _))) =
+                        tx.try_send((request, interrupt))
+                {
+                    reject_from_head(
+                        &mut request.stream,
+                        &error_with_retry_after(
+                            503,
+                            "handlers_busy",
+                            "HTTP handlers and queue are full; retry shortly.",
+                            1,
+                        ),
+                    );
+                }
+            })?;
+        Ok(())
     }
 
     pub(super) fn listeners(&self) -> impl Iterator<Item = Option<&crate::tls::Listener>> {
@@ -216,13 +265,14 @@ impl LoopbackServer {
         } else {
             stream.into()
         };
-        let until = Instant::now()
-            + if slot.is_some() {
-                IO_DEADLINE
-            } else {
-                HEALTH_OVERFLOW_READ_DEADLINE
-            };
-        let raw = read_request_head(&mut stream, until);
+        let timeout = if slot.is_some() {
+            IO_DEADLINE
+        } else {
+            HEALTH_OVERFLOW_READ_DEADLINE
+        };
+        #[cfg(test)]
+        let timeout = self.dispatch_test.header_timeout.unwrap_or(timeout);
+        let raw = read_request_head(&mut stream, Instant::now() + timeout);
         // Neither route requires credentials or allows a body. Use the normal parser
         // and preflight even for the overflow exception, before any auth DB I/O.
         if let Ok(raw) = &raw
@@ -247,7 +297,7 @@ impl LoopbackServer {
             return None;
         }
         let Some(conn_slot) = slot else {
-            reject_busy(&mut stream);
+            reject_connection_limit(&mut stream);
             return None;
         };
         let Ok(raw) = raw else {
@@ -259,13 +309,12 @@ impl LoopbackServer {
             peer,
             secure: tls.is_some(),
             raw,
-            until,
             conn_slot,
         })
     }
 }
 
-fn reject_busy(stream: &mut crate::tls::HttpStream) {
+fn reject_connection_limit(stream: &mut crate::tls::HttpStream) {
     write_response(
         stream,
         error_with_retry_after(

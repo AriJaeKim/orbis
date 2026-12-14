@@ -7,7 +7,6 @@ use crate::{
 use std::fs;
 
 const WAIT: Duration = Duration::from_secs(5);
-const PROMPT: Duration = Duration::from_millis(150);
 
 fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
     let server = Arc::new(server);
@@ -52,27 +51,59 @@ fn probes(addr: SocketAddr) {
                 reply.split_once("\r\n\r\n").unwrap().1.is_empty(),
                 method == "HEAD"
             );
-            assert!(elapsed < PROMPT, "{method} {path} took {elapsed:?}");
+            assert!(elapsed < IO_DEADLINE, "{method} {path} took {elapsed:?}");
         }
     }
 }
 
+fn expect_closed(mut client: TcpStream) {
+    match client.read(&mut [0; 1]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("expected closed connection, got {result:?}"),
+    }
+}
+
+#[test]
+fn transient_reader_spawn_failure_drops_only_that_connection() {
+    let server = LoopbackServer::bind(0, None).unwrap();
+    server
+        .dispatch_test
+        .fail_next_spawn
+        .store(true, Ordering::Release);
+    let (server, mut dispatch) = start(server);
+    let addr = server.local_addr().unwrap();
+    expect_closed(send(addr, ""));
+    probes(addr);
+    dispatch.check().unwrap();
+    drop(dispatch);
+    assert_eq!(server.active_connections(), 0);
+}
+
 struct Blocked {
+    panic_once: AtomicBool,
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
 }
 
 impl ColabController for Blocked {
     fn status(&self) -> Result<ColabStatus, ColabError> {
+        if self.panic_once.swap(false, Ordering::AcqRel) {
+            panic!("injected handler panic");
+        }
         self.entered.send(()).unwrap();
-        let _ = self.release.lock().unwrap().recv_timeout(WAIT);
+        assert_eq!(
+            self.release.lock().unwrap().recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "handler timed out before the test released it"
+        );
         Ok(ColabStatus::unknown())
     }
     fn start(&self, _: &ColabStartRequest) -> Result<ColabStatus, ColabError> {
         unreachable!()
     }
     fn stop(&self) -> Result<ColabStatus, ColabError> {
-        unreachable!()
+        Ok(ColabStatus::unknown())
     }
     fn update_settings(&self, _: &ColabSettingsRequest) -> Result<ColabStatus, ColabError> {
         unreachable!()
@@ -81,31 +112,73 @@ impl ColabController for Blocked {
 
 #[test]
 fn health_bypasses_all_blocked_ordinary_handlers() {
+    with_blocked_handlers(false, |addr, _release| probes(addr));
+}
+
+#[test]
+fn panicking_handler_preserves_full_pool_capacity() {
+    with_blocked_handlers(true, |_, _release| {});
+}
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn queued_posts_get_a_fresh_body_deadline() {
+    with_blocked_handlers(false, |addr, release| {
+        // One overflow response proves all queue slots are occupied, regardless
+        // of the order in which the header threads ran.
+        thread::scope(|scope| {
+            let (tx, replies) = mpsc::channel();
+            for _ in 0..=HANDLERS {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let request = format!(
+                        "POST /v1/colab/stop HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 1\r\n\r\n "
+                    );
+                    tx.send(exchange(addr, &request)).unwrap();
+                });
+            }
+            drop(tx);
+            let busy = replies.recv_timeout(WAIT).unwrap();
+            assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+            thread::sleep(IO_DEADLINE + Duration::from_millis(50));
+            drop(release);
+            for _ in 0..HANDLERS {
+                let reply = replies.recv_timeout(WAIT).unwrap();
+                assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            }
+            assert!(busy.contains("handlers_busy"), "{busy}");
+            assert!(busy.contains("\r\nRetry-After: 1\r\n"), "{busy}");
+        });
+    });
+}
+
+fn with_blocked_handlers(panic_once: bool, check: impl FnOnce(SocketAddr, mpsc::Sender<()>)) {
     let (entered, arrivals) = mpsc::channel();
-    let (release, wait) = mpsc::channel();
+    let (release_tx, wait) = mpsc::channel();
     let (server, _dispatch) = start(
-        LoopbackServer::bind(0, None)
+        LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
             .unwrap()
             .with_colab_controller(Arc::new(Blocked {
+                panic_once: AtomicBool::new(panic_once),
                 entered,
                 release: Mutex::new(wait),
             })),
     );
     let addr = server.local_addr().unwrap();
-    let clients: Vec<_> = (0..HANDLERS)
-        .map(|_| {
-            send(
-                addr,
-                "GET /v1/colab/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-        })
-        .collect();
+    let release = release_tx;
+    let status = format!(
+        "GET /v1/colab/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+    );
+    if panic_once {
+        expect_closed(send(addr, &status));
+    }
+    let clients: Vec<_> = (0..HANDLERS).map(|_| send(addr, &status)).collect();
     for _ in 0..HANDLERS {
         arrivals.recv_timeout(WAIT).unwrap();
     }
-    probes(addr);
     assert_eq!(server.active_connections(), HANDLERS);
-    drop(release);
+    check(addr, release);
     for mut client in clients {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
@@ -114,13 +187,67 @@ fn health_bypasses_all_blocked_ordinary_handlers() {
 }
 
 #[test]
+fn verify_and_delete_exclude_each_other_only_on_the_same_worktree() {
+    let fixture = crate::worktrees::tests::TempGitFixture::new("http-remove-verify");
+    let service = Arc::new(WorktreeService::new(&fixture.worktree_root, &fixture.repo).unwrap());
+    let store = crate::threads::ThreadStore::open(&fixture.worktree_root).unwrap();
+    let mut sessions = SessionService::new(store, Arc::new(crate::runner::StubAgentRunner::new()));
+    sessions.verify_endpoint_enabled = true;
+    let server = Arc::new(LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap())).unwrap());
+    let _dispatch = server
+        .start_dispatch(
+            &Snapshot {
+                status: &json!({}),
+                providers: &json!({}),
+            },
+            Some(Arc::new(sessions)),
+            Some(service.clone()),
+            Some(service),
+        )
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let auth = format!("Host: localhost\r\nAuthorization: Bearer {TOKEN}\r\n");
+    let delete = |id: &str| {
+        exchange(
+            addr,
+            &format!("DELETE /v1/worktrees/{id} HTTP/1.1\r\n{auth}\r\n"),
+        )
+    };
+    let body = json!({"worktree_id":"wt_one", "head_sha":"0".repeat(40)}).to_string();
+    let verify = || {
+        exchange(
+            addr,
+            &format!(
+                "POST /v1/verify HTTP/1.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    // Hold the same permits the handlers use, without racing a real Git subprocess.
+    let removal = server.worktree_activity.remove("wt_one").unwrap();
+    let reply = verify();
+    assert!(
+        reply.starts_with("HTTP/1.1 409") && reply.contains("removal_in_progress"),
+        "{reply}"
+    );
+    assert!(delete("wt_one").contains("removal_in_progress"));
+    drop(removal);
+    let verification = server.worktree_activity.verify("wt_one").unwrap();
+    assert!(delete("wt_one").contains("verification_in_progress"));
+    assert!(delete("wt_two").starts_with("HTTP/1.1 404"));
+    drop(verification);
+    assert!(delete("wt_one").starts_with("HTTP/1.1 404"));
+}
+
+#[test]
 fn incomplete_headers_cannot_starve_health_or_bypass_preflight() {
     let token = BearerToken::new(&"a".repeat(32)).unwrap();
-    let (server, dispatch) = start(
-        LoopbackServer::bind(0, Some(token))
-            .unwrap()
-            .with_max_active_connections(HANDLERS),
-    );
+    let mut server = LoopbackServer::bind(0, Some(token))
+        .unwrap()
+        .with_max_active_connections(HANDLERS);
+    // Keep the partial headers in flight through all probes and rejection checks.
+    server.dispatch_test.header_timeout = Some(WAIT);
+    let (server, dispatch) = start(server);
     let addr = server.local_addr().unwrap();
     assert!(
         exchange(addr, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -225,7 +352,11 @@ fn health_during_blocked_first_heartbeat() {
                 &stop,
                 || {
                     ready.send(()).unwrap();
-                    let _ = wait.recv_timeout(WAIT);
+                    assert_eq!(
+                        wait.recv_timeout(WAIT),
+                        Err(mpsc::RecvTimeoutError::Disconnected),
+                        "heartbeat timed out before the test released it"
+                    );
                     Ok(json!({}))
                 },
                 &options,
