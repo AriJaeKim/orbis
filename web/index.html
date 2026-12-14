@@ -80914,6 +80914,24 @@ function openServerOrigin(raw) {
       cadence: "0 */12 * * *",
       provider: "auto",
       prompt: "Review Fleet Watch open-source capability parity and token-efficiency features against current agent-orchestration workflows and surface the top 3 high-leverage, low-complexity improvements."
+    },
+    {
+      id: "polymath_investigation",
+      category: LOOP_CAT_IMPROVEMENT,
+      name: "Polymath Investigation",
+      desc: "Reads your enabled Polymath Packs against the architecture map and feature catalog, then files bounded, advisory improvement proposals.",
+      cadence: "30 3 * * *",
+      provider: "auto",
+      prompt: "Read-only cross-disciplinary investigation. " +
+        "Cross-check the Polymath Packs listed below against docs/ARCHITECTURE_MAP.md " +
+        "and docs/FEATURE_CATALOG.md to find ideas Orbis lacks or does only partly. " +
+        "File at most 3 proposals into the Orbis backlog (POST /v1/backlog), each concrete and bounded: " +
+        "the problem, the evidence (doc section or file:line), one smallest change, how to verify it, " +
+        "and the licence (MIT or Apache-2.0 only for any crate). " +
+        "Skip anything already in the catalog or already filed. " +
+        "Zero fluff: no speculation, no surveys, no restating the packs. " +
+        "Advisory only: never edit files, open or merge PRs, deploy, or approve your own proposals. " +
+        "Say so plainly if nothing clears the bar."
     }
   ];
 

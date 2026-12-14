@@ -115,6 +115,86 @@ fn calibration_catalog_opt_in_dispatch_edits_and_manual_one_shot() {
 }
 
 #[test]
+fn loop_polymath_investigation_schedule_follows_toggle_and_carries_enabled_packs() {
+    use crate::{
+        modular_choices::{LoopToggleRequest, ModularChoicesStore, POLYMATH_ID},
+        provider_ingest::CustomProviderStore,
+    };
+    let dir = crate::storage::tests::temp_root("polymath-schedule");
+    let choices = ModularChoicesStore::new(&dir);
+    let dispatcher = Arc::new(CaptureRunsDispatcher::default());
+    let service = ScheduleService::new(
+        ScheduleStore::in_memory(),
+        Box::new(Arc::clone(&dispatcher)),
+    )
+    .with_modular_choices(choices.clone());
+    let pack = serde_json::json!({
+        "id": "control_theory", "name": "Control Theory", "domain": "control",
+        "version": "1.0.0", "description": "PID tuning and stability margins.",
+        "assets": [], "connectors": [], "custom_cores": [], "workflow_presets": [],
+        "enabled": true, "built_in": false
+    });
+    let created = crate::packs::respond(
+        Some(&CustomProviderStore::new(dir.clone())),
+        "POST",
+        None,
+        pack.to_string().as_bytes(),
+    );
+    assert_eq!(created.status, 200);
+
+    let hour_ms = chrono::TimeDelta::hours(1).num_milliseconds();
+    let day_ms = chrono::TimeDelta::days(1).num_milliseconds();
+    let first = 3 * hour_ms + 30 * 60 * 1_000;
+    // Opt-in only: nothing is scheduled until toggled on.
+    service.tick(0);
+    assert_eq!(service.tick(first).succeeded, 0);
+
+    let mut edit = LoopToggleRequest {
+        id: POLYMATH_ID.into(),
+        enabled: Some(true),
+        ..Default::default()
+    };
+    choices.toggle_loop(&edit, 0).unwrap();
+    service.tick(0);
+    assert_eq!(service.tick(first - 1).succeeded, 0);
+    assert_eq!(service.tick(first).succeeded, 1);
+    let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+    assert_eq!(run.schedule_id, format!("loop:{POLYMATH_ID}"));
+    assert_eq!(run.category, ScheduleCategory::Autopilot);
+    assert_eq!(run.provider, None);
+    assert!(run.prompt.contains("docs/ARCHITECTURE_MAP.md"));
+    assert!(
+        run.prompt
+            .contains("- control_theory | Control Theory | control: PID tuning")
+    );
+    assert!(run.prompt.contains("- music | Music | music:"));
+    assert!(!run.prompt.contains("curated default set"));
+    assert!(run.prompt.contains("never edit files"));
+    assert!(run.prompt.contains(BUILTIN_LOOP_PROMPT_GUARDRAIL));
+    assert!(
+        run.prompt.len()
+            <= crate::packs::POLYMATH_MAX_PROMPT_BYTES + BUILTIN_LOOP_PROMPT_GUARDRAIL.len() + 128
+    );
+
+    // Daily cadence.
+    assert_eq!(service.tick(first + day_ms - 1).succeeded, 0);
+    assert_eq!(service.tick(first + day_ms).succeeded, 1);
+    dispatcher.runs.lock().unwrap().clear();
+
+    // Toggling off removes the schedule; toggling on again re-arms it.
+    edit.enabled = Some(false);
+    choices.toggle_loop(&edit, first + day_ms).unwrap();
+    assert_eq!(service.tick(first + 2 * day_ms).succeeded, 0);
+    assert!(dispatcher.take_ids().is_empty());
+    edit.enabled = Some(true);
+    choices.toggle_loop(&edit, first + 2 * day_ms).unwrap();
+    service.tick(first + 2 * day_ms);
+    assert_eq!(service.tick(first + 3 * day_ms).succeeded, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn loops_config_missing_does_not_auto_dispatch_without_opt_in_and_respects_tick_cap() {
     use crate::modular_choices::{LoopToggleRequest, ModularChoicesStore};
 

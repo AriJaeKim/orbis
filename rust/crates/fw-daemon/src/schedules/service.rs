@@ -420,6 +420,16 @@ impl ScheduleService {
                     let schedule_id = format!("{BUILTIN_LOOP_SCHEDULE_PREFIX}{}", entry.id);
                     let occurrence_id =
                         occurrence_id_for(&schedule_id, state.run_count, scheduled_for_ms);
+                    let mut loop_prompt = entry
+                        .prompt
+                        .clone()
+                        .unwrap_or_else(|| entry.description.clone());
+                    if entry.id == crate::modular_choices::POLYMATH_ID {
+                        loop_prompt = crate::packs::polymath_investigation_prompt(
+                            modular_choices.state_dir(),
+                            &loop_prompt,
+                        );
+                    }
                     let provider =
                         if entry.provider.is_empty() || entry.provider == LOOP_PROVIDER_AUTO {
                             None
@@ -437,10 +447,7 @@ impl ScheduleService {
                         name: entry.name.clone(),
                         prompt: format!(
                             "[Fleet Watch Loop: {} ({})] {} {}",
-                            entry.name,
-                            entry.id,
-                            entry.prompt.as_deref().unwrap_or(&entry.description),
-                            BUILTIN_LOOP_PROMPT_GUARDRAIL
+                            entry.name, entry.id, loop_prompt, BUILTIN_LOOP_PROMPT_GUARDRAIL
                         ),
                         legacy_target: false,
                         execution_mode: ExecutionMode::Direct,
