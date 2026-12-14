@@ -291,11 +291,11 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/project-visualizer | `ProjectVisualizerPanel` |
 | components/provider-connect | `ProviderConnectPanel` |
 | components/provider-pacing | `ProviderPacingAndInstallPanel` |
-| components/rag-directory | `RagDirectoryPanel` |
+| components/rag-directory | `RagDirectoryPanel`, `RagDirectoryRows` |
 | components/rag-trace | `RagTraceCard` |
 | components/rag-visualizer | `RagVisualizerPanel` |
 | components/refill-hook | `RefillHookPanel` |
-| components/rule-builder | `RuleBuilderPanel` |
+| components/rule-builder | `RuleBuilderPanel`, `RuleBuilderPreviews` |
 | components/scheduled-tasks | `ScheduleForm`, `ScheduledTasksPanel` |
 | components/settings-shell | `WideSettingsShell` |
 | components/tailscale-qr | `TailscalePairingCard`, `TailscaleQrCard` |
