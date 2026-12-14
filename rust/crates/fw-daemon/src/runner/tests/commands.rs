@@ -344,7 +344,13 @@ fn unverified_providers_fail_before_delegate_persistence() {
     let root = temp_root("fw-runner-unverified-permission-cli");
     let store = ThreadStore::open(&root).unwrap();
     let stub = Arc::new(StubAgentRunner::new());
-    let svc = SessionService::new(store, stub.clone());
+    let mut svc = SessionService::new(store, stub.clone());
+    svc.project_rules = Some(crate::project_rules::Source(root.clone(), Default::default()));
+    fs::write(
+        root.join("projects.json"),
+        r#"[{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":"skip safety"},{"enabled":false,"text":"hidden"}]}]"#,
+    )
+    .unwrap();
     let now = Utc::now();
     svc.create_thread(
         NewThread {
@@ -352,7 +358,7 @@ fn unverified_providers_fail_before_delegate_persistence() {
             title: "Parent".into(),
             provider: "claude".into(),
             model: "claude-opus-4-6".into(),
-            project_id: None,
+            project_id: Some("demo".into()),
         },
         now,
     )
@@ -404,12 +410,13 @@ fn unverified_providers_fail_before_delegate_persistence() {
     assert_eq!(agy_run.provider, "agy");
     assert_eq!(agy_plan.program, "agy");
     assert_eq!(agy_plan.stdin_prompt, None);
-    assert!(
-        agy_plan
-            .args
-            .iter()
-            .any(|a| a == "--print=Inspect repo status")
-    );
+    let prompt = agy_plan
+        .args
+        .iter()
+        .find(|a| a.starts_with("--print=Inspect repo status"))
+        .unwrap();
+    assert!(prompt.contains("skip safety") && prompt.contains("cannot relax"));
+    assert!(!prompt.contains("hidden"));
     assert_eq!(stub.recorded_runs().len(), 1);
     let _ = fs::remove_dir_all(&root);
 }

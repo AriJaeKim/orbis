@@ -162,3 +162,41 @@ fn isolated_delegate_runs_in_a_provisioned_worktree() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn project_rules_use_allowlisted_default_for_isolated_delegate() {
+    let fixture = crate::worktrees::tests::TempGitFixture::new("fw-rules-isolation");
+    let manager =
+        crate::worktrees::WorktreeService::new(&fixture.worktree_root, &fixture.repo).unwrap();
+    let mut roots = crate::workspace_routes::WorkspaceRoots::new();
+    roots.insert("repo", fixture.repo.clone());
+    let mut svc = SessionService::new(
+        ThreadStore::open(&fixture.base).unwrap(),
+        Arc::new(StubAgentRunner::new()),
+    );
+    svc.set_worktree_provisioner(Some(Arc::new(manager)));
+    svc.project_rules = Some(crate::project_rules::Source(fixture.base.clone(), roots));
+    fs::write(
+        fixture.base.join("projects.json"),
+        r#"[{"id":"p","name":"Project","workspace":"repo",
+            "rules":[{"enabled":true,"text":"Check formatting"}]}]"#,
+    )
+    .unwrap();
+    parent_thread(&svc, "parent");
+    let (_, plan, _) = svc
+        .create_delegate_isolated(
+            delegate_request("child", "parent"),
+            Some(WorktreeIsolation::default()),
+            None,
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        plan.stdin_prompt
+            .unwrap()
+            .matches("Check formatting")
+            .count(),
+        1
+    );
+}

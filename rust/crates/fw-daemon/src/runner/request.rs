@@ -39,6 +39,13 @@ pub struct ProvisionedWorktree {
 
 /// Worktree manager seam used for delegate isolation (mockable in tests).
 pub trait DelegateWorktrees: Send + Sync {
+    /// Resolve the repository before admission, including any configured default.
+    fn repository(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Option<std::path::PathBuf>, ServiceError> {
+        Ok(requested.map(Into::into))
+    }
     fn provision(
         &self,
         worktree_id: &str,
@@ -50,6 +57,15 @@ pub trait DelegateWorktrees: Send + Sync {
 }
 
 impl DelegateWorktrees for crate::worktrees::WorktreeService {
+    fn repository(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Option<std::path::PathBuf>, ServiceError> {
+        self.resolve_repository(requested.map(std::path::Path::new))
+            .map(|(_, repo)| Some(repo))
+            .map_err(worktree_service_error)
+    }
+
     fn provision(
         &self,
         worktree_id: &str,
