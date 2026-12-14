@@ -98,6 +98,13 @@ test("schedule dashboard is not green-active when the scheduler cannot execute",
   assert.ok(!idle.rows.includes("ACTIVE"));
 });
 
+test("stale running flags never show RUNNING when the scheduler cannot execute", () => {
+  const stale = {id: "s2", name: "Stale", enabled: true, running: true, last_run_status: "running"};
+  const idle = renderSchedules({items: [stale], scheduler: {mode: "record_only", executes: false}});
+  assert.ok(idle.rows.includes("NOT RUNNING"), "row pill");
+  assert.ok(!idle.rows.includes("RUNNING"), "no stale RUNNING pill");
+});
+
 test("custom loops do not count active when the scheduler cannot execute", () => {
   const counted = between("const activeCount = loopsNotRunning()", ";");
   const count = (executes, items) => vm.runInNewContext(
