@@ -7951,69 +7951,38 @@ window.__fwCreatePressHold = fwCreatePressHold;
   }
 
   /* Token & Cache Economics card */
-  .tok-kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
+  .tok-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   @media (min-width: 720px) {
     .tok-kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   }
   .tok-kpi {
-    background: var(--bg-shell);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    padding: 9px 10px;
-    min-width: 0;
+    background: var(--bg-shell); border: 1px solid var(--line);
+    border-radius: var(--radius-sm); padding: 9px 10px; min-width: 0;
   }
   .tok-kpi-label {
-    font-size: 10.5px;
-    color: var(--ink-3);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    margin-bottom: 3px;
+    font-size: 10.5px; color: var(--ink-3); text-transform: uppercase;
+    letter-spacing: 0.04em; margin-bottom: 3px;
   }
   .tok-kpi-val {
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    color: var(--ink);
-    line-height: 1.15;
+    font-size: 18px; font-weight: 700; letter-spacing: -0.02em;
+    color: var(--ink); line-height: 1.15;
   }
   .tok-kpi-val.is-ok { color: var(--ok); }
   .tok-kpi-sub {
-    font-size: 11px;
-    color: var(--ink-2);
-    margin-top: 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    font-size: 11px; color: var(--ink-2); margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .tok-cost-box {
-    background: var(--bg-shell);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+    background: var(--bg-shell); border: 1px solid var(--line); padding: 10px 12px;
+    border-radius: var(--radius-sm); display: flex; flex-direction: column; gap: 8px;
   }
   .tok-cost-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--ink);
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; font-size: 12px; font-weight: 600; color: var(--ink);
   }
   .tok-cost-bar {
-    display: flex;
-    height: 8px;
-    border-radius: 999px;
-    overflow: hidden;
-    background: var(--bg-well);
-    gap: 1px;
+    display: flex; height: 8px; border-radius: 999px;
+    overflow: hidden; background: var(--bg-well); gap: 1px;
   }
   .tok-cost-seg { height: 100%; min-width: 2px; }
   .tok-cost-seg.c-input { background: #64748b; }
@@ -8021,87 +7990,39 @@ window.__fwCreatePressHold = fwCreatePressHold;
   .tok-cost-seg.c-write { background: #f59e0b; }
   .tok-cost-seg.c-output { background: #a855f7; }
   .tok-cost-legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-    font-size: 11px;
-    color: var(--ink-2);
+    display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11px; color: var(--ink-2);
   }
-  .tok-cost-leg-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .tok-cost-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .tok-split-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 10px;
-  }
+  .tok-cost-leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .tok-cost-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .tok-split-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
   @media (min-width: 720px) {
     .tok-split-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .tok-list-card {
-    background: var(--bg-shell);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    min-width: 0;
+    background: var(--bg-shell); border: 1px solid var(--line); min-width: 0;
+    border-radius: var(--radius-sm); padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 8px;
   }
   .tok-list-title {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--ink-3);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: 11px; font-weight: 600; color: var(--ink-3);
+    text-transform: uppercase; letter-spacing: 0.04em;
   }
-  .tok-rank-row {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
-  }
+  .tok-rank-row { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .tok-rank-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    min-width: 0;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; font-size: 12px; min-width: 0;
   }
   .tok-rank-name {
-    font-weight: 600;
-    color: var(--ink);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
+    font-weight: 600; color: var(--ink); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; min-width: 0;
   }
   .tok-rank-meta {
-    font-size: 11px;
-    color: var(--ink-2);
-    white-space: nowrap;
-    flex-shrink: 0;
+    font-size: 11px; color: var(--ink-2); white-space: nowrap; flex-shrink: 0;
   }
   .tok-rank-track {
-    height: 4px;
-    border-radius: 999px;
-    background: var(--bg-well);
-    overflow: hidden;
+    height: 4px; border-radius: 999px; background: var(--bg-well); overflow: hidden;
   }
-  .tok-rank-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--accent);
-  }
+  .tok-rank-fill { height: 100%; border-radius: 999px; background: var(--accent); }
   .tok-rank-fill.p-claude { background: #e87a4a; }
   .tok-rank-fill.p-codex { background: #cbd5e1; }
   .tok-rank-fill.p-gemini { background: #8b5cf6; }
@@ -46274,8 +46195,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   .fwte-btn.is-active { color: var(--ink, #e2e8f0); border-color: var(--accent, #38bdf8); background: var(--accent-soft, rgba(56,189,248,.14)); font-weight: 600; }
   .fwte-btn:focus-visible { outline: 2px solid var(--accent, #38bdf8); outline-offset: 2px; }
   .fwte-meta { font-size: 11px; color: var(--ink-2, #94a3b8); font-family: var(--font-mono, ui-monospace, monospace); }
-  @media (max-width: 720px) { .fwte-compare, .fwte-donut-wrap { grid-template-columns: minmax(0, 1fr); } }
-
+  .fwte-gauge-sub { fill: var(--ink-2, #94a3b8); font: 9.5px var(--font-mono, monospace); }
+  .fwte-goal-tick { stroke: var(--ink, #e2e8f0); stroke-width: 2.2; stroke-linecap: round; }
+  .fwte-goal-dot { fill: var(--accent, #38bdf8); stroke: var(--bg-card, #0b1220); stroke-width: 1.5; }
+  .fwte-goal-lbl { fill: var(--ink, #e2e8f0); font: 600 9.5px var(--font-mono, monospace); }
+  .fwte-goal-cue { font-size: 10.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }
+  .fwte-goal-cue.is-ok { border: 1px solid rgba(52,211,153,.5); background: rgba(52,211,153,.12); }
+  .fwte-goal-cue.is-low { border: 1px solid rgba(245,158,11,.55); background: rgba(245,158,11,.12); }
+  @media (max-width: 768px) {
+    .fwte-compare, .fwte-donut-wrap { grid-template-columns: minmax(0, 1fr); }
+    .fwte-card, .fwte-toolbar {
+      padding-right: calc(60px + env(safe-area-inset-right, 0px));
+      box-sizing: border-box;
+    }
+  }
   /* Orbis page Visualizer: 3D Orbit | Token Economics view switcher. */
   .orb-view-switch { display: inline-flex; gap: 4px; align-items: center; }
   .orb-view-switch .orb-bar-btn[aria-selected="true"] { color: var(--orb-text, var(--ink)); border-color: var(--orb-accent, var(--accent)); }
@@ -46294,14 +46227,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
    * Token Economics panel and the Orbis visualizer never fetch twice. */
   const SVG_NS = "http://www.w3.org/2000/svg";
   const MAX_PERCENT = 100;
+  const CACHE_HIT_OPTIMAL_GOAL_PCT = 90;
+  const CACHE_HIT_GOAL_PREF_KEY = "fw_cache_hit_goal_pct";
+  const CACHE_HIT_GOAL_MIN_PCT = 1;
   const RANGE_KEYS = ["7d", "30d", "all"];
   const DEFAULT_RANGE = "all";
-
   const GEOM = Object.freeze({
     trend: Object.freeze({ w: 640, h: 230, padL: 54, padR: 54, padT: 14, padB: 28, barFill: 0.72, barMinPx: 1.5, yTicks: 4, xLabelsMax: 5, lineWidth: 2, markerR: 3.2, unpricedMarkHalf: 3 }),
     donut: Object.freeze({ size: 200, outerR: 88, innerR: 56, sliceGapRad: 0.015, maxGapShare: 0.4 }),
     bars: Object.freeze({ w: 520, rowH: 26, headH: 22, labelW: 150, valueW: 184, barH: 12, topN: 6, labelMaxChars: 22, badgeH: 15, badgeW: 56 }),
-    gauge: Object.freeze({ w: 220, h: 128, r: 84, stroke: 14, padTop: 14 })
+    gauge: Object.freeze({
+      w: 248, h: 142, r: 70, stroke: 13, padTop: 22, cy: 104, tickIn: 3, tickOut: 4,
+      dotR: 2.8, subGap: 26, lblGap: 9, lblLift: 11, lblMinY: 28, edgePct: 15, midCos: 0.25
+    })
   });
   const THRESH = Object.freeze({ cacheGood: 80, cacheOk: 50, fullCircleEps: 1e-6, minBarShare: 0.004 });
   const COLORS = Object.freeze({
@@ -46322,7 +46260,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     unavailable: ["Telemetry unavailable", "The daemon has no readable token summary. Charts stay empty instead of showing invented numbers."],
     error: ["Cannot read daemon telemetry", "Check your connection and refresh. No data is shown until the daemon answers."]
   });
-
   const USD = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
   const measured = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0;
   const money = (n) => (measured(n) ? USD.format(n) : "—");
@@ -46336,7 +46273,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   };
   const num = (n) => String(Math.round(n * 100) / 100);
   const clip = (s, max) => { const t = String(s == null ? "" : s); return t.length > max ? t.slice(0, max - 1) + "…" : t; };
-
   /* ---------- tiny DOM helpers (SVG + HTML) ---------- */
   function svgEl(tag, attrs, kids) {
     const n = document.createElementNS(SVG_NS, tag);
@@ -46355,7 +46291,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function svgRoot(w, h, label) {
     return svgEl("svg", { class: "fwte-svg", viewBox: "0 0 " + w + " " + h, role: "img", "aria-label": label, preserveAspectRatio: "xMidYMid meet" });
   }
-
   /* ---------- honest data model ---------- */
   function resolveScope(data, rangeKey) {
     const d = data && typeof data === "object" ? data : {};
@@ -46399,7 +46334,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * exp;
   }
   const cacheColor = (p) => (!measured(p) ? COLORS.unsplit : p >= THRESH.cacheGood ? COLORS.good : p >= THRESH.cacheOk ? COLORS.ok : COLORS.bad);
-
   function emptyState(kind, detail) {
     const m = MESSAGES[kind] || MESSAGES.idle;
     const box = htmlEl("div", "fwte-empty");
@@ -46433,7 +46367,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (t.cost_complete !== false) return "";
     return measured(t.unpriced_pct) ? "partial pricing · " + (t.unpriced_pct < 0.01 ? "<0.01" : t.unpriced_pct.toFixed(t.unpriced_pct < 10 ? 2 : 1)) + "% unpriced" : "partial pricing";
   }
-
   /* ---------- (a) Daily tokens & cost trend ---------- */
   function trendChart(scope) {
     const G = GEOM.trend;
@@ -46501,7 +46434,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     c.append(legend(items));
     return c;
   }
-
   /* ---------- (b) Cost breakdown donut + legend ---------- */
   function polar(cx, cy, r, a) { return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; }
   function slicePath(cx, cy, rO, rI, a0, a1) {
@@ -46553,25 +46485,76 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     return c;
   }
-
   /* ---------- (c) Provider & model comparison bars + cache hit gauge ---------- */
+  function resolveCacheHitGoalPct(totals) {
+    const ok = (v) => measured(v) && v >= CACHE_HIT_GOAL_MIN_PCT && v <= MAX_PERCENT;
+    if (totals && ok(totals.cache_hit_goal_pct)) return totals.cache_hit_goal_pct;
+    try {
+      const raw = window.localStorage?.getItem(CACHE_HIT_GOAL_PREF_KEY);
+      const val = raw != null && raw.trim() !== "" ? Number(raw) : NaN;
+      if (ok(val)) return val;
+    } catch (_) { /* storage unavailable */ }
+    return CACHE_HIT_OPTIMAL_GOAL_PCT;
+  }
   function gaugeChart(scope) {
-    const t = scope.totals || {};
-    const G = GEOM.gauge, cx = G.w / 2, cy = G.h - G.padTop;
+    const t = scope.totals || {}, G = GEOM.gauge, cx = G.w / 2, cy = G.cy;
+    const goalPct = resolveCacheHitGoalPct(t), goalTxt = "Goal " + pct(goalPct);
+    const known = measured(t.cache_hit_pct) && t.cache_hit_pct <= MAX_PERCENT;
     const c = htmlEl("div", "fwte-gauge");
     c.append(htmlEl("span", "fwte-title", "Cache hit rate"));
-    const svg = svgRoot(G.w, G.h, "Cache hit gauge: " + pct(t.cache_hit_pct));
+    const aria = "Cache hit gauge: " + pct(t.cache_hit_pct) + " (" + goalTxt + ")";
+    const svg = svgRoot(G.w, G.h, aria);
     const left = [cx - G.r, cy], right = [cx + G.r, cy];
-    svg.append(svgEl("path", { class: "fwte-track", "stroke-width": G.stroke, "stroke-linecap": "round", d: "M" + left.map(num).join(" ") + " A" + G.r + " " + G.r + " 0 0 1 " + right.map(num).join(" ") }));
-    const known = measured(t.cache_hit_pct) && t.cache_hit_pct <= MAX_PERCENT;
+    const arc = (to) => "M" + left.map(num).join(" ")
+      + " A" + G.r + " " + G.r + " 0 0 1 " + to.map(num).join(" ");
+    const cap = { "stroke-width": G.stroke, "stroke-linecap": "round" };
+    svg.append(svgEl("path", { ...cap, class: "fwte-track", d: arc(right) }));
     if (known && t.cache_hit_pct > 0) {
-      const theta = Math.PI * (1 - t.cache_hit_pct / MAX_PERCENT);
-      const end = [cx + G.r * Math.cos(theta), cy - G.r * Math.sin(theta)];
-      svg.append(svgEl("path", { fill: "none", stroke: cacheColor(t.cache_hit_pct), "stroke-width": G.stroke, "stroke-linecap": "round", d: "M" + left.map(num).join(" ") + " A" + G.r + " " + G.r + " 0 0 1 " + end.map(num).join(" ") }));
+      const th = Math.PI * (1 - t.cache_hit_pct / MAX_PERCENT);
+      const end = [cx + G.r * Math.cos(th), cy - G.r * Math.sin(th)];
+      svg.append(svgEl("path", {
+        ...cap, fill: "none", stroke: cacheColor(t.cache_hit_pct), d: arc(end)
+      }));
     }
-    svg.append(svgText(pct(t.cache_hit_pct), { class: "fwte-text-big", x: cx, y: cy - 8, "text-anchor": "middle" }));
-    svg.append(svgText(known ? "of input served from cache" : "unknown (not 0%)", { class: "fwte-text", x: cx, y: cy + 8, "text-anchor": "middle" }));
+    const gTh = Math.PI * (1 - goalPct / MAX_PERCENT);
+    const cos = Math.cos(gTh), sin = Math.sin(gTh);
+    const rIn = G.r - G.stroke / 2 - G.tickIn, rOut = G.r + G.stroke / 2 + G.tickOut;
+    const tx = cx + rOut * cos, ty = cy - rOut * sin;
+    const goal = svgEl("g", { class: "fwte-goal", "data-goal-pct": num(goalPct) });
+    goal.append(svgTitle("Optimal cache-hit target: " + pct(goalPct)));
+    goal.append(svgEl("line", {
+      class: "fwte-goal-tick", x1: num(cx + rIn * cos),
+      y1: num(cy - rIn * sin), x2: num(tx), y2: num(ty)
+    }));
+    goal.append(svgEl("circle", {
+      class: "fwte-goal-dot", cx: num(tx), cy: num(ty), r: G.dotR
+    }));
+    let anchor = "middle", lx = cx + (rOut + G.lblGap) * cos;
+    let ly = cy - (rOut + G.lblGap) * sin;
+    if (Math.abs(cos) > G.midCos) {
+      const rightSide = cos > 0;
+      const edge = rightSide ? goalPct >= MAX_PERCENT - G.edgePct : goalPct <= G.edgePct;
+      anchor = rightSide === edge ? "end" : "start";
+      lx = edge ? (rightSide ? G.w - 2 : 2) : (rightSide ? tx + 5 : tx - 5);
+      ly = edge ? Math.min(ty - G.lblLift, cy - G.lblMinY) : ty - 3;
+    }
+    goal.append(svgText(goalTxt, {
+      class: "fwte-goal-lbl", x: num(lx), y: num(ly), "text-anchor": anchor
+    }));
+    svg.append(goal);
+    svg.append(svgText(pct(t.cache_hit_pct), {
+      class: "fwte-text-big", x: cx, y: cy - 10, "text-anchor": "middle"
+    }));
+    const sub = known ? "of input served from cache" : "unknown (not 0%)";
+    svg.append(svgText(sub, {
+      class: "fwte-gauge-sub", x: cx, y: cy + G.subGap, "text-anchor": "middle"
+    }));
     c.append(svg);
+    if (known) {
+      const hit = t.cache_hit_pct >= goalPct;
+      const cue = hit ? "On target · " + goalTxt : "Below " + pct(goalPct) + " goal";
+      c.append(htmlEl("span", "fwte-goal-cue " + (hit ? "is-ok" : "is-low"), cue));
+    }
     return c;
   }
   function compareBars(title, rows, labelFn, totalTokens) {
@@ -46629,7 +46612,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     c.append(body);
     return c;
   }
-
   /* ---------- assembled chart set ---------- */
   function buildCharts(data, rangeKey) {
     const root = htmlEl("div", "fwte-root");
@@ -46643,7 +46625,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     root.append(donutChart(scope), comparisonChart(scope));
     return root;
   }
-
   /* ---------- shared live store: one daemon read (owned by the panel) feeds every mount ---------- */
   let state = { status: "idle", data: null, message: "" };
   let refresher = null;
@@ -46656,7 +46637,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function subscribe(fn) { subs.add(fn); return () => subs.delete(fn); }
   function setRefresher(fn) { refresher = typeof fn === "function" ? fn : null; }
   function requestRefresh() { if (refresher) refresher(); return !!refresher; }
-
   /* A mount owns its own range controls and re-renders whenever the shared state changes. */
   function mount(container, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
@@ -46702,7 +46682,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     render();
     return { render, setRange: (r) => { range = r; render(); }, getRange: () => range, destroy: () => { off(); container.replaceChildren(); } };
   }
-
   /* ---------- Orbis page Visualizer: 3D Orbit | Token Economics ---------- */
   function bindOrbisView() {
     const sw = document.getElementById("orbViewSwitch"), wrap = document.getElementById("orb-stage-wrap");
@@ -46742,8 +46721,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
     return { setView, getView: () => view, getMount: () => ctl };
   }
-
-  const api = { SVG_NS, GEOM, THRESH, COLORS, COST_TYPES, MESSAGES, buildCharts, trendChart, donutChart, comparisonChart, gaugeChart, emptyState, resolveScope, availableRanges, costOf, publish, subscribe, getState: () => state, setRefresher, requestRefresh, mount, bindOrbisView, orbisView: null };
+  const api = {
+    SVG_NS, GEOM, THRESH, COLORS, COST_TYPES, MESSAGES, CACHE_HIT_OPTIMAL_GOAL_PCT,
+    resolveCacheHitGoalPct, buildCharts, trendChart, donutChart, comparisonChart,
+    gaugeChart, emptyState, resolveScope, availableRanges, costOf, publish, subscribe,
+    getState: () => state, setRefresher, requestRefresh, mount, bindOrbisView,
+    orbisView: null
+  };
   window.FwTokenEconCharts = api;
   const boot = () => { try { api.orbisView = bindOrbisView(); } catch (err) { console.warn("[FW] token economics orbis view failed", err); } };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();
