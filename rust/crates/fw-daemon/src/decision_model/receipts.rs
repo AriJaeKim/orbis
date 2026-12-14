@@ -15,12 +15,13 @@ const DRIVE_FIXED: u32 = 3;
 const DRIVE_RAMDISK: u32 = 6;
 
 fn verify_local_receipt_dir(dir: &std::path::Path, allow_verbatim: bool) -> io::Result<()> {
-    if dir
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
     {
         return Err(storage::invalid(
-            "receipt directory contains parent traversal",
+            "receipt directory must be an absolute path without parent traversal",
         ));
     }
     #[cfg(windows)]
@@ -34,21 +35,22 @@ fn verify_local_receipt_dir(dir: &std::path::Path, allow_verbatim: bool) -> io::
         {
             return Err(storage::invalid("receipt directory must be a local path"));
         }
-        if let Some(std::path::Component::Prefix(p)) = dir.components().next() {
-            let letter = match p.kind() {
+        let letter = match dir.components().next() {
+            Some(std::path::Component::Prefix(p)) => match p.kind() {
                 std::path::Prefix::Disk(d) => d,
                 std::path::Prefix::VerbatimDisk(d) if allow_verbatim => d,
                 _ => return Err(storage::invalid("receipt directory must use a local disk")),
-            };
-            let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
-            // SAFETY: root is a NUL-terminated UTF-16 drive root valid for this call.
-            let kind =
-                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
-            if !matches!(kind, DRIVE_FIXED | DRIVE_RAMDISK) {
-                return Err(storage::invalid(
-                    "receipt directory must reside on a local fixed or RAM drive",
-                ));
-            }
+            },
+            _ => return Err(storage::invalid("receipt directory must use a local disk")),
+        };
+        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        // SAFETY: root is a NUL-terminated UTF-16 drive root valid for this call.
+        let kind =
+            unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+        if !matches!(kind, DRIVE_FIXED | DRIVE_RAMDISK) {
+            return Err(storage::invalid(
+                "receipt directory must reside on a local fixed or RAM drive",
+            ));
         }
     }
     #[cfg(not(windows))]
@@ -112,9 +114,8 @@ impl ReceiptStore {
         }
         verify_local_receipt_dir(&self.0, false)?;
         storage::ensure_dir_no_reparse(&self.0)?;
-        if let Ok(canon) = self.0.canonicalize() {
-            verify_local_receipt_dir(&canon, true)?;
-        }
+        let canon = self.0.canonicalize()?;
+        verify_local_receipt_dir(&canon, true)?;
         let lock_path = self.0.join("decision_receipts.lock");
         storage::regular_exists_no_follow(&lock_path)?;
         let (lock, _) = storage::regular(

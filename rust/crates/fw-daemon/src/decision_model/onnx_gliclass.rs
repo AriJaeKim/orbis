@@ -6,7 +6,7 @@ use ort::{session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Component, Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
 };
 use tokenizers::Tokenizer;
 
@@ -50,7 +50,7 @@ const DRIVE_FIXED: u32 = 3;
 #[cfg(windows)]
 const DRIVE_RAMDISK: u32 = 6;
 
-static LOADED_ORT_RUNTIME: OnceLock<PathBuf> = OnceLock::new();
+static ORT_INIT_GUARD: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[cfg(windows)]
 fn local_drive_type(kind: u32) -> bool {
@@ -139,20 +139,16 @@ impl Model {
         let bytes = artifact(&root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
         let runtime = verified_file(&runtime)?;
         let canonical_runtime = runtime.canonicalize().ok()?;
-        if let Some(loaded) = LOADED_ORT_RUNTIME.get()
-            && loaded != &canonical_runtime
-        {
-            return None;
+        let mut init_guard = ORT_INIT_GUARD.lock().ok()?;
+        match init_guard.as_ref() {
+            Some(loaded) if loaded != &canonical_runtime => return None,
+            Some(_) => {}
+            None => {
+                ort::init_from(runtime).ok()?.commit();
+                *init_guard = Some(canonical_runtime);
+            }
         }
-        let committed = ort::init_from(runtime).ok()?.commit();
-        if committed {
-            let _ = LOADED_ORT_RUNTIME.set(canonical_runtime);
-        } else if LOADED_ORT_RUNTIME
-            .get()
-            .is_none_or(|loaded| loaded != &canonical_runtime)
-        {
-            return None;
-        }
+        drop(init_guard);
         let session = Session::builder()
             .ok()?
             .with_intra_threads(INTRA_OP_NUM_THREADS)
