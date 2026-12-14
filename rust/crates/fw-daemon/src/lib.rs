@@ -82,6 +82,7 @@ mod custom_harnesses;
 mod packs;
 pub mod provider_ingest;
 mod rag_collections;
+mod rag_chunks_rank;
 mod rag_indexer;
 mod rag_rebuild;
 pub mod rag_sqlite;
