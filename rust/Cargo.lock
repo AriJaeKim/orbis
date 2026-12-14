@@ -879,6 +879,7 @@ name = "fw-meters"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "criterion",
  "libc",
  "serde",
  "serde_json",
