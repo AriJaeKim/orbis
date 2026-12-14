@@ -8581,6 +8581,20 @@ mod tests {
 
     #[test]
     fn dashboard_cookie_authenticates_automation_and_coach_aliases() {
+        use crate::hook_timers::{
+            HookExecutionResult, HookTimerExecutor, HookTimerRecord, HookTimerService, HookTimerStore,
+        };
+
+        struct NeverRun;
+        impl HookTimerExecutor for NeverRun {
+            fn execute(&self, _: &HookTimerRecord, _: i64) -> HookExecutionResult {
+                panic!("timer CRUD must not execute commands")
+            }
+        }
+        let timers = HookTimerAccess::Ready(Arc::new(HookTimerService::new(
+            HookTimerStore::in_memory(),
+            Box::new(NeverRun),
+        )));
         let root = crate::storage::tests::temp_root("dashboard-auth");
         let web = WebHostConfig::new().with_web_ui_index_path(root.join("index.html"));
         let scripts = CustomScriptsStore::new(&root);
@@ -8596,6 +8610,7 @@ mod tests {
                 &snap,
                 RouteServices {
                     web_host: Some(&web),
+                    hook_timers: Some(&timers),
                     custom_scripts: Some(&scripts),
                     ..RouteServices::default()
                 },
@@ -8605,6 +8620,51 @@ mod tests {
             )
         };
         let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let json = |method, path: &str, payload: Value| {
+            send(&json_request(method, path, &cookie, &serde_json::to_vec(&payload).unwrap()))
+        };
+
+        let collection = "/v1/hook-timers";
+        assert_eq!(send(&get(collection, "")).status, 401);
+        let created = json("POST", collection, json!({
+            "name": "repo-health", "command": "git", "args": ["status"],
+            "cadence": {"kind": "interval", "interval_secs": 60},
+            "timeout_ms": 5000
+        }));
+        assert_eq!(created.status, 201);
+        let id = body(&created)["hook_timer"]["id"].as_str().unwrap().to_owned();
+        let item = format!("{collection}/{id}");
+        let listed = send(&get(collection, &cookie));
+        assert_eq!(listed.status, 200);
+        assert_eq!(body(&listed)["hook_timers"][0]["id"], id);
+        let patched = json("PATCH", &item, json!({"name": "renamed"}));
+        assert_eq!(patched.status, 200);
+        let detail = send(&get(&item, &cookie));
+        assert_eq!(detail.status, 200);
+        assert_eq!(body(&detail)["hook_timer"]["name"], "renamed");
+        let deleted = send(&delete_req(&item, &cookie));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(body(&deleted)["id"], id);
+        assert_eq!(send(&get(&item, &cookie)).status, 404);
+
+        // Disabled as a backstop. Confirmation must be checked before execution eligibility.
+        std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
+        let path = scripts.default_scripts_dir().join("confirm.py");
+        std::fs::write(&path, "# inert fixture").unwrap();
+        let registered = json("POST", "/api/custom-scripts", json!({
+            "name": "confirm", "path": path, "invocation": "python",
+            "permissions": {"policy": "confirm", "enabled": false}
+        }));
+        assert_eq!(registered.status, 201);
+        let script = &body(&registered)["script"];
+        let script_id = script["id"].as_str().unwrap();
+        let revision = script["updated_at_ms"].as_i64().unwrap();
+        let edited = json("PATCH", &format!("/v1/custom-scripts/{script_id}"), json!({
+            "name": "edited"
+        }));
+        assert_eq!(edited.status, 200);
+        assert!(body(&edited)["script"]["updated_at_ms"].as_i64().unwrap() > revision);
+
         for prefix in ["/api", "/v1"] {
             let list = format!("{prefix}/custom-scripts");
             assert_eq!(send(&get(&list, "")).status, 401);
@@ -8617,6 +8677,12 @@ mod tests {
                 .status,
                 401
             );
+            let run = format!("{list}/{script_id}/run");
+            for request in [json!({}), json!({"confirmed_revision": revision})] {
+                let refused = json("POST", &run, request);
+                assert_eq!(refused.status, 403);
+                assert_eq!(body(&refused)["error"]["code"], "script_confirmation_required");
+            }
             let tick = format!("{prefix}/coach/tick");
             assert_eq!(send(&post(&tick, "", b"{}")).status, 401);
             // Authenticated and dispatched, but this fixture has no intake runner.
