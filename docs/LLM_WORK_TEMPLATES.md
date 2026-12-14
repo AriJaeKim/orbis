@@ -29,9 +29,9 @@ packet is advisory. Auto Policy still decides admission.
 | `source`, `discovered_at` | `auto_ingested`, `user_custom` or `builtin`, with UTC discovery time (fractional seconds allowed). |
 | `provenance`, `probe_status` | `observed` requires an observation. `inferred_from_family` is pending. `unknown` can also follow a manual edit to a previously observed row. |
 | `capabilities` | Positive token limits and four nullable support flags as shown below. A measured `false` differs from `null`. |
-| `efficiency_profile` | Keep every field below. Count the last 0?32 valid samples. With no samples all four metrics are null. Cache and acceptance rates range from 0 to 1. Output/input can exceed 1. |
+| `efficiency_profile` | Keep every field below. Count the last 0-32 valid samples. With no samples all four metrics are null. Cache and acceptance rates range from 0 to 1. Output/input can exceed 1. |
 | `billing_class` | Provider billing evidence gives `api`, `subscription` or `local`. Use `null` when unknown. |
-| `concurrency_cap` | Copy the provider report's `concurrency.max_concurrent_tasks` (1?1024) or `null` if unavailable. A missing cap blocks dispatch. |
+| `concurrency_cap` | Copy the provider report's `concurrency.max_concurrent_tasks` (1-1024) or `null` if unavailable. A missing cap blocks dispatch. |
 
 The last two fields come from provider policy outside the registry. A known
 billing identity can seed `api_pay_per_token` or `subscription_quota` before
@@ -271,7 +271,7 @@ and bind the `verdict` to the exact `reviewed_sha`.
 
 ## Template 6: Scheduled Investigation / OSS Harvest Proposal
 
-Submit 1?3 distinct `proposals` per run with a UTC `generated_at`.
+Submit 1-3 distinct `proposals` per run with a UTC `generated_at`.
 Use a public HTTPS `source_url` pointing to the project or file, without
 credentials, query or fragment. Verify the license of the actual files
 at the proposed revision before reuse. Record one exact `spdx_license`

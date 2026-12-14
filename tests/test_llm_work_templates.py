@@ -163,6 +163,17 @@ class LlmWorkTemplateTests(unittest.TestCase):
         p.update(pinned_by_user=True, recommended_roles=["fast"])
         self.check(m, False)
 
+    def test_unknown_rejects_recommended_effort_and_compact_threshold(self):
+        m = self.model
+        m["provenance"] = "unknown"
+        p = m["efficiency_profile"]
+        p.update(recommended_roles=[], recommended_reasoning_effort=None,
+                 recommended_compact_threshold_tokens=None)
+        m["capabilities"] = dict.fromkeys(m["capabilities"])
+        self.check(m)
+        self.check(dict(m, efficiency_profile=dict(p, recommended_reasoning_effort="high")), False)
+        self.check(dict(m, efficiency_profile=dict(p, recommended_compact_threshold_tokens=48000)), False)
+
     def test_pending_advertised_capabilities_and_missing_metrics(self):
         m = self.model
         m.update(provenance="inferred_from_family", probe_status="pending", billing_class=None, concurrency_cap=None)
@@ -292,6 +303,8 @@ class LlmWorkTemplateTests(unittest.TestCase):
         v = self.review
         self.check(dict(v, blind=False), False)
         self.check(dict(v, findings=[]), False)
+        for bad_verdict in ("APPROVE", "MAYBE", "accept", ""):
+            self.check(dict(v, verdict=bad_verdict), False)
         finding = v["findings"][0]
         for bad in ("file", "path:0", "../outside:3", "a//b:1", "a/:1", "x:3\n", "a\x00:1"):
             self.check(dict(v, findings=[dict(finding, file_line=bad)]), False)
