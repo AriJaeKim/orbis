@@ -9,7 +9,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Workspace crates | 6 |
 | API route families | 78 |
 | Route literals and prefixes | 227 |
-| MCP tools | 49 |
+| MCP tools | 50 |
 | CLI commands | 12 |
 | Web tabs | 5 |
 | Settings groups | 53 |
@@ -25,12 +25,12 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **102 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **183** entries. Manifest overrides determine **84** entries.
+Found client requests for **102 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **184** entries. Manifest overrides determine **84** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
 | API route families | 18 | 25 | 16 | 19 | 78 |
-| MCP tools | 20 | 26 | 3 | 0 | 49 |
+| MCP tools | 21 | 26 | 3 | 0 | 50 |
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
@@ -39,7 +39,7 @@ Found client requests for **102 of 227** cataloged routes and reachable mounts f
 | Hook modes | 0 | 10 | 0 | 0 | 10 |
 | Curated loops | 0 | 12 | 3 | 0 | 15 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 102 | 103 | 41 | 21 | 267 |
+| **Total** | 103 | 103 | 41 | 21 | 268 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -49,7 +49,7 @@ Found client requests for **102 of 227** cataloged routes and reachable mounts f
 | API route families | Built / Unwired | `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/backlog`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake`, `v1/worktrees` |
 | API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace` |
 | API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
-| MCP tools | Live & Wired | `device_action`, `device_list`, `device_screenshot`, `orchestrator_capabilities`, `pace_status`, `preview_open`, `preview_screenshot`, `preview_status`, `rag_search`, `request_secret`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_list`, `thread_organize`, `thread_read`, `usage_history`, `usage_status` |
+| MCP tools | Live & Wired | `device_action`, `device_list`, `device_screenshot`, `orchestrator_capabilities`, `pace_status`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `rag_search`, `request_secret`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_list`, `thread_organize`, `thread_read`, `usage_history`, `usage_status` |
 | MCP tools | Built / Unwired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `pr_list`, `pr_unwatch`, `pr_watch`, `queue_status`, `roster_status`, `schedule_delete`, `schedule_list`, `worktree_create`, `worktree_list`, `worktree_remove` |
 | MCP tools | Partially Wired / Drifted | `schedule_task`, `thread_launch`, `thread_send` |
 | CLI commands | Live & Wired | `auth`, `diagnostics`, `doctor`, `license`, `pace`, `providers`, `status`, `watch` |
@@ -318,7 +318,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | Capability | Tool names |
 | --- | --- |
 | Collab | `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `roster_status` |
-| Delegate | `delegate_task`, `task_cancel`, `task_list`, `task_status` |
+| Delegate | `delegate_task`, `project_rules`, `task_cancel`, `task_list`, `task_status` |
 | Device | `device_action`, `device_list`, `device_screenshot` |
 | Lesson | `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify` |
 | Mcp Manager | `mcp_server_update` |
