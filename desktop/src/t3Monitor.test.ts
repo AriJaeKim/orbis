@@ -72,6 +72,7 @@ function mountViews() {
     ${section("function esc(s) {", "\n  }")}
     }
     ${section("function isRunningStatus(st)", "function isCompletedStatus(st)")}
+    ${section("function isScheduledThreadRecord(t)", "const SCHEDULED_SORT_STORAGE_KEY")}
     ${section("const T3_ROOT =", "  t3Monitor();")}
     ${section("function t3Button(", "function t3Render()")}
     ${section("const ORCH_OUTPUTS_COLLAPSED_KEY", 'window.addEventListener("fw:orch-prompt-finished"')}

@@ -81,7 +81,7 @@ fn mock_transport_capability_and_speed_ingestion() {
                         "reasoning_content": "checking"
                     }
                 }],
-                "usage": {"completion_tokens": 12}
+                "usage": {"prompt_tokens": 24, "completion_tokens": 12}
             }))
             .unwrap()
         } else {
@@ -139,6 +139,8 @@ fn mock_transport_capability_and_speed_ingestion() {
     assert_eq!(report["model_source"], "endpoint_models");
     assert_eq!(report["sample_models_cap"], 2);
     assert_eq!(report["run_speed_probe"], true);
+    let registered = store.registry.list().unwrap();
+    assert!(registered.is_empty(), "slash IDs stay outside the registry");
     assert_eq!(report["discovered_count"], 3);
     assert_eq!(report["skipped_denied_count"], 1);
     assert_eq!(report["ingested_count"], 2);

@@ -364,7 +364,12 @@ fn evaluate_candidate_row(
             }
             let duration = m * 60.0;
             let seconds_left = r - now;
-            let elapsed = ((duration - seconds_left) / duration).clamp(0.0, 1.0);
+            let offset = cand.get("deadline_offset_s").and_then(finite_f64).unwrap_or(0.0);
+            if !(0.0..duration).contains(&offset) {
+                all_ok = false;
+                break;
+            }
+            let elapsed = ((duration - seconds_left) / (duration - offset)).clamp(0.0, 1.0);
             let even = RESERVE_CEILING * elapsed;
             validated_windows.push((u, up, m, even, r, (r - now).max(0.0)));
         }

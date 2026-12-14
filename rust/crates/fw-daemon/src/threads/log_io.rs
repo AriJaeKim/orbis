@@ -151,12 +151,13 @@ impl ThreadStore {
         })
     }
 
-    pub(super) fn read_message_log(
+    /// Return the end of complete records and the start of the last such record.
+    fn read_message_log(
         &self,
         file: &File,
         thread: &mut ThreadRecord,
         message_count: usize,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<(u64, u64), StoreError> {
         if file.metadata()?.len() > self.max_thread_log_bytes {
             return Err(StoreError::Corrupt(
                 "message log exceeds storage limit".into(),
@@ -166,6 +167,7 @@ impl ThreadStore {
         let mut line = Vec::new();
         let mut ids = HashSet::new();
         let mut complete_bytes = 0;
+        let mut last_start = 0;
         loop {
             line.clear();
             // A legacy message can occupy almost the entire old record.
@@ -206,6 +208,7 @@ impl ThreadStore {
                     break;
                 }
             };
+            last_start = complete_bytes;
             complete_bytes += line.len() as u64;
             thread.messages.push(message);
         }
@@ -220,7 +223,21 @@ impl ThreadStore {
                 .updated_at
                 .clone_from(&thread.messages.last().unwrap().created_at);
         }
-        Ok(complete_bytes)
+        Ok((complete_bytes, last_start))
+    }
+
+    fn read_reconciled_log(
+        &self,
+        file: &File,
+        thread: &mut ThreadRecord,
+        count: usize,
+    ) -> Result<u64, StoreError> {
+        let (end, last_start) = self.read_message_log(file, thread, count)?;
+        thread.clear_events = self.reconcile_clear(thread, Some(count))?;
+        if self.rollback_orphan_snapshot(thread, last_start)? {
+            return Ok(last_start);
+        }
+        Ok(end)
     }
 
     // Read metadata only; callers load the log and reconcile clear events under the lock.
@@ -262,9 +279,10 @@ impl ThreadStore {
         if let Some(count) = message_count {
             let (log, _) =
                 self.open_message_log(&self.messages_path(id), OpenOptions::new().read(true))?;
-            self.read_message_log(&log, &mut thread, count)?;
+            self.read_reconciled_log(&log, &mut thread, count)?;
+        } else {
+            thread.clear_events = self.reconcile_clear(&thread, None)?;
         }
-        thread.clear_events = self.reconcile_clear(&thread, message_count)?;
         Ok((thread, message_count))
     }
 
@@ -347,8 +365,7 @@ impl ThreadStore {
             &self.messages_path(thread_id),
             OpenOptions::new().read(true).write(true),
         )?;
-        let complete_bytes = self.read_message_log(&log, &mut thread, count)?;
-        thread.clear_events = self.reconcile_clear(&thread, Some(count))?;
+        let complete_bytes = self.read_reconciled_log(&log, &mut thread, count)?;
         if thread.messages.iter().any(|m| m.id == msg_id) {
             return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
         }
@@ -375,7 +392,22 @@ impl ThreadStore {
             log.set_len(complete_bytes)?;
         }
         log.seek(SeekFrom::Start(complete_bytes))?;
-        if let Err(error) = log.write_all(&line).and_then(|()| log.sync_all()) {
+        let written = (|| {
+            log.write_all(&line)?;
+            log.sync_all()?;
+            // Check the exact synced snapshot before raising the metadata count,
+            // while even a failed read can still use the ordinary append rollback.
+            if message.is_handoff_snapshot() {
+                let mut saved = vec![0; line.len()];
+                log.seek(SeekFrom::Start(complete_bytes))?;
+                log.read_exact(&mut saved)?;
+                if saved != line {
+                    return Err(io::Error::other("snapshot readback failed"));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = written {
             if let Err(rollback_error) = log.set_len(complete_bytes).and_then(|()| log.sync_all()) {
                 eprintln!(
                     "warning: failed to roll back message log for thread {thread_id}: {rollback_error}"

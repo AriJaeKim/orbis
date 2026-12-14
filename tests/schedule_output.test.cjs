@@ -7,24 +7,25 @@ const slice = (a,b) => html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)
 function el(tag, className, textContent) {
   return { tag, className, textContent, dataset:{}, children:[], style:{}, classList:{toggle(){}},
     append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
-    replaceChildren(){ this.children=[]; }, get options(){ return this.children; },
+    replaceChildren(...items){ this.children=items; }, get options(){ return this.children; },
     addEventListener(name,fn){ this[name]=fn; }, setAttribute(){}, close(){} };
 }
 const document = { createElement:el, body:el("body") };
 test("schedule detail renders complete replies and preserves collapse data and legacy fallback",async()=>{
   const streamEl = el("div");
   const full = "First line\n\t東京🪐\n".repeat(250);
-  const legacy = { id:"daily" };
+  const legacy = { id:"daily", name:full };
   const firstRun = {run_number:1,summary:"old",output:""};
   const context = { document,streamEl,window:{},activeThreadId:"other",MAIN_CONSOLE_ID:"main-console",
     allSchedules:[legacy],allThreads:[],renderThreadList(){},setDrawerOpen(){},
-    titleEl:null,orchTitleEl:null,srcTagEl:null,isDockedOrch:false,
+    titleEl:el("span"),orchTitleEl:el("h2"),srcTagEl:null,isDockedOrch:false,
     fetchChatList:async url=>{
       assert.equal(url,"/v1/schedules/daily");
       return {schedule:{run_history:[firstRun,{run_number:2,occurrence_id:"occ:daily:2:1",summary:"preview",output:full}]}};
     }};
   const open=vm.runInNewContext(slice("function openScheduleAsThread(", "function collectSubagentEntries(")+";openScheduleAsThread",context);
   await open("daily","");
+  for (const header of [context.titleEl,context.orchTitleEl]) assert.equal(header.children[0].textContent,full);
   const [first,last]=streamEl.children;
   assert.equal(first.children[1].textContent,"old");
   assert.equal(last.children[1].textContent,full);
@@ -107,4 +108,27 @@ test("custom schedules filter Delegate providers and keep rejected edits open", 
   assert.match(feedback.at(-1)[0],/400.*Unsupported provider/);
   assert.equal(feedback.at(-1)[1],"is-err");
   assert.equal(ctx.dlgSaveBtn.disabled,false);
+});
+
+test("Fleet keeps full native and T3 names, destinations and run summaries", () => {
+  const name = "????".repeat(60), output = "destination".repeat(40), summary = (name + "\n").repeat(6);
+  const list = el("div");
+  const context = { el, document, CFG:{schedMax:10}, T3S:{}, FWX_W4_DEMO:true,
+    $:()=>({querySelector:sel=>sel.endsWith("list") ? list : el("span")}),
+    t3SchedLabel:()=>"daily", fwsCadenceLabel:()=>"daily", fwsOutputLabel:s=>s.output_thread,
+    fwsEnabled:()=>false, fwsIsoFrom:()=>null, FWS:{nameMax:96} };
+  const render = vm.runInNewContext(slice("function renderSched(st,", "function t3LocalInput(")+"renderSched",context);
+  render({items:[{task_id:"t3",title:name,output_thread:output}]});
+  const native = vm.runInNewContext(slice("const renderRow = (s) =>", "const validItems = items.filter")+"renderRow",context);
+  for (const row of [list.children[0],native({id:"fw",name,output_thread:output})]) {
+    const [title,sub] = row.children[0].children;
+    assert.equal(title.textContent,name);
+    assert.ok(sub.textContent.includes(output));
+  }
+  for (const isFw of [true,false]) {
+    const wrap = el("div");
+    vm.runInNewContext(slice("const summaryText = isFw", 'const acts = el("div", "fws-menu-actions"'),
+      { el, wrap, isFw, item:isFw ? {last_run_summary:summary} : {last_run_error:summary} });
+    assert.equal(wrap.children[0].textContent,summary);
+  }
 });

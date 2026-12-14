@@ -100,3 +100,39 @@ for (const width of [390, 1440]) {
     });
   }
 }
+
+test("Scheduled drawer wraps full tagged, native and live task text while ordinary rows stay compact", t => {
+  const section = (start,end) => html.slice(html.indexOf(start),html.indexOf(end,html.indexOf(start)));
+  const css = section(".fw-chats-thread-title {",".fw-chats-main {") + section(".fws-compact-row {",".fws-actions {");
+  const dom = new JSDOM('<style>' + css + '</style><div class="fws-compact-row"><div class="list-row-title"></div><div class="list-row-sub"></div></div><main></main>');
+  t.after(() => dom.window.close());
+  const { document, getComputedStyle } = dom.window;
+  const listEl = document.querySelector("main");
+  const title = "????".repeat(60), detail = "long".repeat(200) + "?";
+  const ctx = { window:{liveData:{scheduled_tasks:[{id:"live",title,prompt:detail}]}}, listEl,
+    allThreads:[{id:"tagged",scheduled:true,title,snippet:detail}], archivedThreads:[],
+    allSchedules:[{id:"native",name:title,run_history:[{summary:detail}]},{id:"prompt",name:title,prompt:detail}],
+    activeFilter:"scheduled", activeSidebarTab:"threads", activeThreadId:"", pendingThreadPress:null,
+    renderedThreads:new Map(), collectRunningIdSet:()=>new Set(), schedSortBar:null, schedSortSelect:null,
+    isRunningStatus:()=>false, isFailedStatus:()=>false, normStatus:t=>t.status, isMainConsoleThread:()=>false,
+    THREAD_LIST_LIMIT:10, esc:String, t3Recent(){}, formatThreadSource:()=>"daily" };
+  const render = vm.runInNewContext(section("function isScheduledThreadRecord(", "const T3_ROOT =") +
+    section("let lastThreadMarkup =", "function openScheduleAsThread") + "renderThreadList",ctx);
+  render();
+  assert.equal(listEl.children.length,4);
+  for (const row of listEl.children) {
+    assert.equal(row.querySelector(".fw-chats-thread-title").textContent,title);
+    assert.equal(row.querySelector(".fw-chats-thread-snippet").textContent,detail);
+  }
+  for (const node of document.querySelectorAll(".list-row-title,.list-row-sub,.fw-chats-thread-title,.fw-chats-thread-snippet")) {
+    const style = getComputedStyle(node);
+    assert.equal(style.whiteSpace,"normal");
+    assert.equal(style.overflowWrap,"anywhere");
+    assert.equal(style.overflow,"visible");
+    assert.notEqual(style.textOverflow,"ellipsis");
+  }
+  ctx.activeFilter = "archived";
+  ctx.archivedThreads = [{id:"chat",archived:true,title,snippet:detail}];
+  render();
+  assert.equal(getComputedStyle(listEl.querySelector(".fw-chats-thread-title")).whiteSpace,"nowrap");
+});

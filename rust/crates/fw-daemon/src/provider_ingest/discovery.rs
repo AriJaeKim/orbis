@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModelDiscoveryHint {
     pub(super) id: String,
+    pub(super) max_output_tokens: Option<u64>,
+    pub(super) supports_prompt_cache: Option<bool>,
+    pub(super) supports_reasoning_effort: Option<bool>,
     pub(super) context_window: Option<u64>,
     pub(super) supports_tools: Option<bool>,
     pub(super) supports_json_mode: Option<bool>,
@@ -161,6 +164,18 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
 
     ModelDiscoveryHint {
         id: id.to_owned(),
+        max_output_tokens: item
+            .get("max_output_tokens")
+            .or_else(|| item.get("output_token_limit"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0),
+        supports_prompt_cache: caps
+            .and_then(|c| c.get("prompt_cache"))
+            .and_then(Value::as_bool),
+        supports_reasoning_effort: caps
+            .and_then(|c| c.get("reasoning_effort"))
+            .and_then(Value::as_bool)
+            .or_else(|| (has_param("reasoning_effort") || effort_levels.is_some()).then_some(true)),
         context_window,
         supports_tools,
         supports_json_mode,

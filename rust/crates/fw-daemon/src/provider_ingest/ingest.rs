@@ -159,168 +159,9 @@ fn build_json_mode_probe_body(kind: CustomProviderKind, model_id: &str) -> Optio
     }
 }
 
-fn inspect_speed_response(body: &[u8]) -> (u64, bool) {
-    let limits = Limits {
-        max_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
-        ..Limits::default()
-    };
-    let Ok(val) = parse_strict(body, limits) else {
-        return (0, false);
-    };
-
-    let usage_tokens = val
-        .pointer("/usage/completion_tokens")
-        .or_else(|| val.pointer("/usage/output_tokens"))
-        .and_then(Value::as_u64);
-
-    let thinking_detected = val
-        .pointer("/choices/0/message/reasoning_content")
-        .or_else(|| val.pointer("/choices/0/message/reasoning"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-        || val
-            .get("content")
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
-            });
-
-    let completion_tokens = usage_tokens.unwrap_or_else(|| {
-        let text = val
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .or_else(|| val.pointer("/content/0/text").and_then(Value::as_str))
-            .unwrap_or("");
-        if text.trim().is_empty() {
-            0
-        } else {
-            ((text.len() as u64) / 4).max(1)
-        }
-    });
-
-    (completion_tokens, thinking_detected)
-}
-
-fn probe_single_model(
-    record: &CustomProviderRecord,
-    hint: &ModelDiscoveryHint,
-    run_speed_probe: bool,
-    secret: Option<&str>,
-    transport: &dyn ProviderIngestTransport,
-    now_str: &str,
-) -> IngestedModelProfile {
-    let mut supports_tools = hint
-        .supports_tools
-        .unwrap_or_else(|| infer_supports_tools(record.kind, &hint.id));
-    let mut supports_json_mode = hint
-        .supports_json_mode
-        .unwrap_or_else(|| infer_supports_json_mode(record.kind, &hint.id));
-    let supports_vision = hint
-        .supports_vision
-        .unwrap_or_else(|| infer_supports_vision(&hint.id));
-    let mut supports_thinking = hint
-        .supports_thinking
-        .unwrap_or_else(|| infer_supports_thinking(&hint.id));
-    let context_window = hint
-        .context_window
-        .or_else(|| infer_context_window(&hint.id));
-
-    let mut ttft_ms = None;
-    let mut tokens_per_sec = None;
-    let mut speed_probed = false;
-    let mut probe_error = None;
-
-    if run_speed_probe && !record.base_url.is_empty() {
-        let completion_url = build_completion_url(record.kind, &record.base_url);
-        let headers = build_auth_headers(record.kind, secret);
-
-        // 1. Bounded speed + basic completion probe
-        let speed_req = TransportRequest {
-            method: HttpMethod::Post,
-            url: completion_url.clone(),
-            headers: headers.clone(),
-            body: build_speed_probe_body(record.kind, &hint.id),
-            timeout: DEFAULT_PROBE_TIMEOUT,
-            max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
-        };
-        match transport.execute(&speed_req) {
-            Ok(resp) if (200..=299).contains(&resp.status) => {
-                speed_probed = true;
-                let (tokens, saw_thinking) = inspect_speed_response(&resp.body);
-                if saw_thinking {
-                    supports_thinking = true;
-                }
-                if resp.ttft_ms.is_finite() && resp.ttft_ms >= 0.0 {
-                    ttft_ms = Some(round_2(resp.ttft_ms));
-                }
-                if tokens > 0 && resp.total_ms.is_finite() && resp.total_ms > 0.0 {
-                    tokens_per_sec = Some(round_2((tokens as f64) / (resp.total_ms / 1000.0)));
-                }
-
-                // 2. Bounded tools capability probe
-                let tools_req = TransportRequest {
-                    method: HttpMethod::Post,
-                    url: completion_url.clone(),
-                    headers: headers.clone(),
-                    body: build_tools_probe_body(record.kind, &hint.id),
-                    timeout: DEFAULT_PROBE_TIMEOUT,
-                    max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
-                };
-                match transport.execute(&tools_req) {
-                    Ok(r) if (200..=299).contains(&r.status) => supports_tools = true,
-                    Ok(r) if matches!(r.status, 400 | 404 | 422 | 501) => {
-                        supports_tools = false;
-                    }
-                    _ => {}
-                }
-
-                // 3. Bounded JSON-mode capability probe
-                if let Some(json_body) = build_json_mode_probe_body(record.kind, &hint.id) {
-                    let json_req = TransportRequest {
-                        method: HttpMethod::Post,
-                        url: completion_url,
-                        headers,
-                        body: json_body,
-                        timeout: DEFAULT_PROBE_TIMEOUT,
-                        max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
-                    };
-                    match transport.execute(&json_req) {
-                        Ok(r) if (200..=299).contains(&r.status) => supports_json_mode = true,
-                        Ok(r) if matches!(r.status, 400 | 404 | 422 | 501) => {
-                            supports_json_mode = false;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(resp) => {
-                probe_error = Some(scrub_error(&format!("http_{}", resp.status), secret));
-            }
-            Err(err) => {
-                probe_error = Some(scrub_error(&err.to_string(), secret));
-            }
-        }
-    }
-
-    let effort_levels = map_effort_levels(&hint.id, supports_thinking, hint.effort_levels.clone());
-
-    IngestedModelProfile {
-        id: hint.id.clone(),
-        ttft_ms,
-        tokens_per_sec,
-        supports_tools,
-        supports_json_mode,
-        supports_vision,
-        supports_thinking,
-        context_window,
-        effort_levels,
-        speed_probed,
-        probe_error,
-        ingested_at: now_str.to_owned(),
-    }
-}
+#[path = "profiling.rs"]
+mod profiling;
+use profiling::probe_single_model;
 
 /// Run bounded model capability ingestion for a configured custom provider and persist
 /// the resulting profiles back into `<state_dir>/custom-providers.json`.
@@ -397,7 +238,6 @@ pub fn ingest_provider_models(
                 }
             }
             let total = hints.len();
-            hints.truncate(cap);
             ("provided_ids", hints, total, 0)
         } else {
             if record.base_url.is_empty() {
@@ -423,9 +263,8 @@ pub fn ingest_provider_models(
                     resp.status
                 )));
             }
-            let (mut discovered, skipped_denied) = extract_models_from_response(&resp.body)?;
+            let (discovered, skipped_denied) = extract_models_from_response(&resp.body)?;
             let total = discovered.len();
-            discovered.truncate(cap);
             ("endpoint_models", discovered, total, skipped_denied)
         };
 
@@ -435,11 +274,33 @@ pub fn ingest_provider_models(
         ));
     }
 
+    store
+        .registry
+        .ingest_discovered_models(
+            &record.id,
+            hints.iter().map(|h| {
+                (
+                    h.id.as_str(),
+                    crate::model_registry::Capabilities {
+                        context_window_tokens: h.context_window,
+                        supports_tools: h.supports_tools,
+                        supports_vision: h.supports_vision,
+                        supports_reasoning_effort: h.supports_reasoning_effort,
+                        max_output_tokens: h.max_output_tokens,
+                        supports_prompt_cache: h.supports_prompt_cache,
+                    },
+                )
+            }),
+            now,
+        )
+        .map_err(|_| ProviderIngestError::StoreUnavailable)?;
     let now_str = now.to_rfc3339();
     let profiles: Vec<IngestedModelProfile> = hints
         .iter()
+        .take(cap)
         .map(|hint| {
             probe_single_model(
+                &store.registry,
                 &record,
                 hint,
                 req.run_speed_probe,
@@ -448,7 +309,7 @@ pub fn ingest_provider_models(
                 &now_str,
             )
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     let updated = store.record_ingested_models(&record.id, profiles.clone(), now)?;
     let view = updated.to_view(secrets);

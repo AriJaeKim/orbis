@@ -34,7 +34,7 @@ fn loopback_transport_round_trips_against_local_tcp_listener() {
             let body = if req.starts_with("GET /v1/models ") {
                 r#"{"data":[{"id":"qwen3-8b","context_window":32768}]}"#
             } else {
-                r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}],"usage":{"completion_tokens":4}}"#
+                r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":8,"completion_tokens":4}}"#
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -80,6 +80,14 @@ fn loopback_transport_round_trips_against_local_tcp_listener() {
     server.join().unwrap();
     assert_eq!(report.ingested_count, 1);
     let profile = &report.ingested_models[0];
+    let registered = store.registry.list().unwrap();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(
+        registered[0].efficiency_profile.output_to_input_ratio,
+        Some(0.5)
+    );
+    assert_eq!(registered[0].efficiency_profile.ttft_ms_p50, None);
+    assert_eq!(registered[0].family, "qwen");
     assert_eq!(profile.id, "qwen3-8b");
     assert!(profile.speed_probed);
     assert!(profile.ttft_ms.is_some());

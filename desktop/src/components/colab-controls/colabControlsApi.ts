@@ -23,7 +23,7 @@ export const COLAB_GPU_TIER_LABELS: Readonly<Record<ColabGpuTier, string>> = {
 
 export const DEFAULT_COLAB_GPU_TIER: ColabGpuTier = "l4";
 
-export const COLAB_RUNTIME_STATES = ["running", "stopped", "starting", "unknown"] as const;
+export const COLAB_RUNTIME_STATES = ["running", "stopped", "starting", "stopping", "unknown"] as const;
 export type ColabRuntimeState = (typeof COLAB_RUNTIME_STATES)[number];
 
 export interface ColabStatusSnapshot {

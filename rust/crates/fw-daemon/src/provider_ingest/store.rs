@@ -51,6 +51,7 @@ impl CustomProvidersDocument {
 /// Atomic, fail-closed store for `<state_dir>/custom-providers.json`.
 #[derive(Debug, Clone)]
 pub struct CustomProviderStore {
+    pub registry: crate::model_registry::ModelRegistry,
     state_dir: PathBuf,
     lock: Arc<Mutex<()>>,
 }
@@ -59,8 +60,10 @@ impl CustomProviderStore {
     /// Construct a store rooted at `state_dir`.
     #[must_use]
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        let state_dir = state_dir.into();
         Self {
-            state_dir: state_dir.into(),
+            registry: crate::model_registry::ModelRegistry::new(&state_dir),
+            state_dir,
             lock: Arc::new(Mutex::new(())),
         }
     }
