@@ -38,6 +38,7 @@ pub(super) struct LiveSnapshotFingerprint {
     team_gate_stamp: FileStatStamp,
     gate_queue_stamp: FileStatStamp,
     hooks_toggles_stamp: FileStatStamp,
+    hook_config_stamps: [FileStatStamp; 2],
     t3_schedules_stamp: FileStatStamp,
     rag_index_stamp: FileStatStamp,
     lessons_stamp: FileStatStamp,
@@ -83,6 +84,8 @@ pub(super) fn build_live_snapshot_fingerprint(
         team_gate_stamp,
         gate_queue_stamp,
         hooks_toggles_stamp,
+        hook_config_stamps: ["hooks-config.json", "hooks-guard-config.json"]
+            .map(|name| effective_fw_dir.and_then(|dir| file_stat_stamp(&dir.join(name)))),
         t3_schedules_stamp,
         rag_index_stamp,
         lessons_stamp,
