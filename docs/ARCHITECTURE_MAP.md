@@ -1,7 +1,7 @@
 # Orbis Application Architecture Map
 
 Generated from repository source. Edit `tools/generate_architecture_map.py` and regenerate.
-For design context see [Architecture](ARCHITECTURE.md).
+See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and [Architecture](ARCHITECTURE.md) for design context.
 
 ## System Topology Diagram
 
@@ -290,12 +290,15 @@ Main tabs (first button) · `chats L15535`, `project L15536`, `constellation L15
 | Guide & Help | 19871 |
 | License & Build | 19889 |
 | Experience Level | 19921 |
+| Model + Effort Routing | 21911 |
 | Engine Limits & Refill | 48311 |
 | Pro Routing Rules | 48324 |
 | Quick Connect | 48817 |
 | Per-Provider Granularity | 48822 |
+| Import & Export | 61224 |
 | Reset Layout (Per Page) | 75474 |
 | Drawer Swipes | 75613 |
+| Auto Mode Policy & Routing Matrix | 85148 |
 
 ### Global contracts
 
