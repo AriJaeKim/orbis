@@ -10,6 +10,7 @@
 mod config;
 mod cron;
 mod dispatch;
+mod execution;
 mod occurrence;
 mod preview;
 mod quota;
@@ -27,6 +28,7 @@ pub use cron::ParsedCron;
 pub use dispatch::{
     DispatchedOccurrenceOutcome, RecordOnlyDispatcher, ScheduleDispatcher, ScheduleTickReport,
 };
+pub use execution::{LastTickStatus, SchedulerMode, SchedulerStatus};
 pub use occurrence::{
     MAX_OUTCOME_SUMMARY_LEN, MAX_RUN_HISTORY, OccurrenceOutcome, OccurrenceOutcomeDisposition,
     OccurrenceStatus, ScheduleRunRecord, occurrence_id_for,

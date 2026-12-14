@@ -298,24 +298,37 @@ pub(crate) fn respond_live(
     } else {
         Vec::new()
     };
+    let scheduler = schedules.map_or_else(
+        crate::schedules::SchedulerStatus::unavailable,
+        ScheduleAccess::scheduler_status,
+    );
     let fw_schedules = match schedules {
-        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => match service.store().list() {
-            Ok(items) => {
-                let with_status = |status| items.iter().filter(|s| s.status == status).count();
-                json!({
-                    "available": true,
-                    "items": items,
-                    "counts": {
-                        "total": items.len(),
-                        "active": with_status(ScheduleStatus::Active),
-                        "paused": with_status(ScheduleStatus::Paused),
-                        "completed": with_status(ScheduleStatus::Completed),
-                    },
-                })
+        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => {
+            match service.store().list() {
+                Ok(items) => {
+                    let with_status = |status| items.iter().filter(|s| s.status == status).count();
+                    json!({
+                        "available": true,
+                        "executes": scheduler.executes,
+                        "scheduler": scheduler,
+                        "items": items,
+                        "counts": {
+                            "total": items.len(),
+                            "active": with_status(ScheduleStatus::Active),
+                            "paused": with_status(ScheduleStatus::Paused),
+                            "completed": with_status(ScheduleStatus::Completed),
+                        },
+                    })
+                }
+                Err(_) => json!({ "available": false, "executes": false, "items": [] }),
             }
-            Err(_) => json!({ "available": false, "items": [] }),
-        },
-        _ => json!({ "available": false, "items": [] }),
+        }
+        _ => json!({
+            "available": false,
+            "executes": false,
+            "scheduler": scheduler,
+            "items": [],
+        }),
     };
 
     let mut payload = Map::new();
