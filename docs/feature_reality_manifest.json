@@ -469,16 +469,6 @@
       "surface": "Web tabs",
       "status": "Partially Wired / Drifted",
       "items": [
-        "fleet"
-      ],
-      "source": "web/index.html",
-      "source_token": "api: \"/api/t3-schedules/\"",
-      "note": "Check schedule edits against registered endpoints."
-    },
-    {
-      "surface": "Web tabs",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "monitor"
       ],
       "source": "web/index.html",
@@ -535,8 +525,8 @@
       ],
       "source": "web/index.html",
       "route": "/v1/rag/engine",
-      "source_token": "custom_url: engine === \"custom_http\"",
-      "note": "Align engine IDs and external URL fields, then verify retrieval uses the selection."
+      "source_token": "engine === \"external_http\" ? { engine, external_url:",
+      "note": "Verify retrieval uses the selected engine after saving."
     },
     {
       "surface": "Settings groups",
@@ -565,8 +555,8 @@
         "Quick Connect"
       ],
       "source": "web/index.html",
-      "source_token": "root.fetch(\"/api/providers/install\",",
-      "note": "Check the provider installer against registered endpoints."
+      "source_token": "openScriptModal(r.provider, plat, installBtn)",
+      "note": "Provider installation requires running the displayed script manually."
     },
     {
       "surface": "Settings groups",
@@ -585,8 +575,8 @@
         "Install / Connect Your Own Core"
       ],
       "source": "web/index.html",
-      "source_token": "state.coreConfig.endpoint = check.value;\n    state.coreConfig.verified = true;",
-      "note": "Distinguish local input checks from remote or license verification."
+      "source_token": "Unverified: local binary and unix-socket paths cannot be checked from the browser.",
+      "note": "The browser checks network endpoints via /healthz but cannot verify local binaries or Unix sockets."
     },
     {
       "surface": "Settings groups",
