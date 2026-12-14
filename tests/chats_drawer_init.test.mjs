@@ -11,10 +11,10 @@ const html = fs.readFileSync(new URL("../web/index.html", import.meta.url), "utf
 const page = new JSDOM(html, { virtualConsole: new VirtualConsole() });
 const { document } = page.window;
 const scripts = [...document.scripts]
-  .filter(s => ["fwNetwork", "fwVisibleTimers", "fwPressHold", "chatContextScript"].includes(s.id)
+  .filter(s => ["fwNetwork", "fwVisibleTimers", "fwPressHold", "chatContextScript", "fwSubThreadStatus"].includes(s.id)
     || s.textContent.includes("function initFwChatsWorkspace("))
   .map(s => new vm.Script(s.textContent, { filename: s.id || "initFwChatsWorkspace" }));
-assert.equal(scripts.length, 5);
+assert.equal(scripts.length, 6);
 document.querySelectorAll("script, style").forEach(s => s.remove());
 const markup = page.serialize();
 page.window.close();
@@ -138,7 +138,7 @@ test("Scheduled drawer wraps full tagged, native and live task text while ordina
 });
 
 // Run the real drawer and its delegated handlers with delayed, synthetic API responses.
-async function navigation(t) {
+async function navigation(t, { delegates = [], adhoc = [] } = {}) {
   const dom = new JSDOM(markup, { url: "https://example.test/", runScripts: "outside-only", pretendToBeVisual: true });
   const { window: w } = dom, doc = w.document;
   t.after(() => w.close());
@@ -150,7 +150,6 @@ async function navigation(t) {
     run_history: [{ status: "pending", fired_at_ms: Date.now() - 65000 }] };
   const thread = { id: "test/a", title: "Live T3", status: "running", preview: "Draft" };
   const pending = new Map();
-  w.localStorage.setItem("fw.t3Console.v1", "1");
   w.addEventListener("error", e => errors.push(e.error));
   w.showToast = message => notices.push(message);
   w.switchTab = tab => tabs.push(tab);
@@ -159,10 +158,12 @@ async function navigation(t) {
     calls.push({ pathname, ...init });
     if (pathname === "/v1/threads") return response(200, { threads: [{ id: "a", status: "streaming" }] });
     if (pathname === "/v1/schedules") return response(200, { items: [schedule] });
+    if (pathname === "/api/adhoc") return response(200, { ok: true, threads: adhoc });
+    if (pathname.startsWith("/api/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });
     if (pathname === "/v1/integrations/t3/threads") return response(200, { threads: [thread] });
     if (pathname.endsWith("/run")) return response(200, { queued: true });
     if (/\/(threads|schedules)\//.test(pathname)) return new Promise(resolve => pending.set(pathname, resolve));
-    return response(200, { delegates: [], t3_leases: [] });
+    return response(200, { delegates, t3_leases: [] });
   };
   for (const script of scripts) script.runInContext(dom.getInternalVMContext());
   await tick();
@@ -171,8 +172,151 @@ async function navigation(t) {
   get("#chatsToggleSidebarBtn").click();
   assert.ok(get("#fwChatsSidebar.is-open"));
   t.after(() => assert.deepEqual(errors, []));
-  return { get, w, notices, calls, schedule, pending, tabs };
+  return { get, w, notices, calls, schedule, pending, tabs, thread };
 }
+
+const findCard = (w, selector, text) =>
+  [...w.document.querySelectorAll(selector)].find(row => row.textContent.includes(text));
+
+test("schedule moves from a ticking running row to its own outcome and opens its history", async t => {
+  const { w, get, schedule, pending } = await navigation(t);
+  const running = () => findCard(w, ".orch-feed-run", "Nightly");
+  const clock = running().querySelector(".fw-work-timer");
+  assert.match(clock.textContent, /1m \d+s/);
+  const before = clock.textContent;
+  const now = w.Date.now();
+  t.mock.method(w.Date, "now", () => now + 2000);
+  t.mock.timers.tick(1000);
+  assert.notEqual(clock.textContent, before);
+  assert.ok(!findCard(w, ".orch-feed-output", "Nightly"));
+  schedule.model = "schedule-model";
+  schedule.run_history = [{ status: "succeeded", summary: "Latest <img> result", finished_at_ms: now }];
+  get('[data-chat-filter="scheduled"]').click();
+  await tick();
+  assert.equal(running(), undefined);
+  const card = findCard(w, ".orch-feed-output button", "Nightly");
+  assert.match(card.textContent, /schedule-model · succeeded.*Latest <img> result/);
+  assert.equal(card.querySelector("img"), null);
+  card.click();
+  assert.equal(w.__fwActiveChatThreadId, "schedule:night/1");
+  assert.ok(pending.has("/v1/schedules/night%2F1"));
+});
+
+test("running schedules open live work from Main Console and refresh without a status change", async t => {
+  const { w, get, schedule, pending } = await navigation(t);
+  schedule.run_history[0].work_items = ["fetch", "parse", "verify"];
+  findCard(w, ".orch-feed-run", "Nightly").click();
+  pending.get("/v1/schedules/night%2F1")(response(200, { schedule }));
+  await tick();
+  assert.match(get(".fw-recent-work").textContent, /fetch\nStep · parse\nStep · verify/);
+  schedule.run_history[0].work_items.push("<script>test");
+  get('[data-chat-filter="scheduled"]').click();
+  await tick();
+  assert.match(get(".fw-recent-work").textContent, /<script>test/);
+  assert.equal(get(".fw-recent-work script"), null);
+});
+
+test("T3 completion replaces running status by default and opens the actual thread", async t => {
+  const { w, get, thread, pending } = await navigation(t);
+  Object.assign(thread, { status: "completed", model: "Astra", preview: "Resolved <b>issue</b>" });
+  get("#t3Refresh").click();
+  await tick();
+  assert.equal(get("#fwMainConsoleLiveFeed").dataset.collapsed, "0");
+  assert.equal(get("#fwOrchOutputs").hidden, false);
+  assert.ok(!findCard(w, ".orch-feed-run", "Live T3"));
+  const card = findCard(w, ".orch-feed-output button", "Live T3");
+  assert.match(card.textContent, /completed · Astra.*Resolved <b>issue/);
+  assert.equal(card.querySelector("b"), null);
+  card.click();
+  assert.ok(pending.has("/v1/integrations/t3/threads/test%2Fa"));
+  assert.equal(get(".fw-remote-work"), null);
+});
+
+test("T3 work keeps the latest five nonempty messages, safely and in order on repoll", async t => {
+  const { get, pending } = await navigation(t);
+  get("[data-t3-recent]").click();
+  const messages = ["drop", "two", "three", "four", "<img src=x>", "x".repeat(500), ""]
+    .map(content => ({ role: "assistant", content }));
+  const deliver = async () => {
+    pending.get("/v1/integrations/t3/threads/test%2Fa")(response(200, { messages }));
+    await tick();
+  };
+  await deliver();
+  const lines = () => get(".fw-remote-work .fw-recent-work").textContent.split("\n");
+  assert.deepEqual(lines().slice(0, 4), ["two", "three", "four", "<img src=x>"].map(s => "assistant · " + s));
+  assert.equal(lines().length, 5);
+  assert.equal(lines()[4].length, "assistant · ".length + 180);
+  assert.equal(get(".fw-recent-work img"), null);
+  t.mock.timers.tick(15000);
+  await tick();
+  messages.push({ role: "tool", content: "next" });
+  await deliver();
+  assert.equal(lines()[0], "assistant · three");
+  assert.equal(lines().at(-1), "tool · next");
+});
+
+test("native delegate state drives running, live updates, and completion without opening the inspector", async t => {
+  const sub = { id: "del_1", state: "working", model: "Worker", summary: "Planning" };
+  const { w, get } = await navigation(t, { delegates: [sub] });
+  assert.ok(!findCard(w, ".orch-feed-output", "del_1"));
+  findCard(w, ".orch-feed-run", "del_1").click();
+  assert.equal(w.__fwActiveChatThreadId, "delegate:del_1");
+  assert.match(get(".fw-recent-work").textContent, /Planning/);
+  sub.messages = ["plan", "edit", "test"];
+  w.__fwRefreshSubsConsole();
+  assert.match(get(".fw-recent-work").textContent, /plan\nStep · edit\nStep · test/);
+  Object.assign(sub, { state: "completed", summary: '{"result":"verified"}' });
+  w.__fwRefreshSubsConsole();
+  assert.equal(get(".fw-remote-work"), null);
+  assert.match(get("#orchStream").textContent, /verified/);
+  get('[data-chat-tid="main-console"]').click();
+  const card = findCard(w, ".orch-feed-output button", "del_1");
+  assert.match(card.textContent, /Worker · completed.*verified/);
+  card.click();
+  assert.equal(w.__fwActiveChatThreadId, "delegate:del_1");
+});
+
+test("ad-hoc work and outcome track the same thread through polls", async t => {
+  const a = { id: "adhoc_1", prompt_preview: "Ad-hoc job", status: "running", messages: ["one", "two", "three"] };
+  const { w, get } = await navigation(t, { adhoc: [a] });
+  findCard(w, ".orch-feed-run", "Ad-hoc job").click();
+  await tick();
+  assert.match(get(".fw-recent-work").textContent, /three/);
+  w.__fwSyncAdhocThreads([{ ...a, messages: ["one", "two", "three", "four"] }]);
+  assert.match(get(".fw-recent-work").textContent, /four/);
+  Object.assign(a, { status: "completed", model: "Astra", reply: "Finished cleanly" });
+  w.__fwSyncAdhocThreads([a]);
+  assert.equal(get(".fw-remote-work"), null);
+  get('[data-chat-tid="main-console"]').click();
+  const card = findCard(w, ".orch-feed-output button", "Ad-hoc job");
+  assert.match(card.textContent, /Astra · completed.*Finished cleanly/);
+  card.click();
+  await tick();
+  assert.equal(w.__fwActiveChatThreadId, "adhoc_1");
+  assert.match(get("#orchStream").textContent, /Finished cleanly/);
+});
+
+test("a pending occurrence remains visible alongside a later completed occurrence", async t => {
+  const { w, schedule, get } = await navigation(t);
+  schedule.run_history.push({ status: "succeeded", summary: "Separate occurrence", finished_at_ms: Date.now() });
+  get('[data-chat-filter="scheduled"]').click();
+  await tick();
+  assert.ok(findCard(w, ".orch-feed-run", "Nightly"));
+  assert.ok(findCard(w, ".orch-feed-output", "Separate occurrence"));
+});
+
+test("streaming trace updates patch the same bounded text with the latest delta", async t => {
+  const { w } = await navigation(t);
+  const host = w.document.createElement("div");
+  const traceEvents = [{ kind: "tool", title: "Read" }, { kind: "delta", detail: "x".repeat(250) }];
+  w.fwRecentWork(host, { traceEvents });
+  const log = host.firstChild;
+  traceEvents.at(-1).detail += "latest <img>";
+  w.fwRecentWork(host, { traceEvents });
+  assert.equal(host.firstChild, log);
+  assert.match(log.textContent, /^tool · Read\ndelta · ….*latest <img>$/);
+  assert.equal(log.children.length, 0);
+});
 
 test("pending schedule opens in Chats before detail arrives, then reconciles the completed run", async t => {
   const { get, w, schedule, pending, tabs } = await navigation(t);

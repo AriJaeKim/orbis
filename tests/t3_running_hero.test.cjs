@@ -5,7 +5,7 @@ const html = require("node:fs").readFileSync(require("node:path").join(__dirname
 
 function element() {
   return {
-    style: {}, children: [], setAttribute() {}, querySelector() { return null; },
+    style: {}, dataset: {}, children: [], setAttribute() {}, querySelector() { return null; },
     replaceChildren() { this.children = []; },
     append(...nodes) { this.children.push(...nodes); },
     appendChild(node) { this.append(node); },
@@ -16,7 +16,7 @@ function element() {
 function setup(saved = null) {
   const ctx = vm.createContext({
     document: { getElementById: element, createElement: element },
-    localStorage: { getItem: key => key === "fw.t3Running.v1" ? saved : null },
+    localStorage: { getItem: key => ["fw.t3Running.v1", "fw.t3Console.v1"].includes(key) ? saved : null },
     window: {}, allSchedules: [], allDelegates: [], streamEl: element(),
     activeFilter: "", activeThreadId: "", isDockedOrch: false,
     updateFloatingPill() { ctx.renderMainConsoleLiveFeed(); }, isRunningStatus: status => status === "running",
@@ -30,16 +30,17 @@ function setup(saved = null) {
     vm.runInContext(html.slice(i, j), ctx);
   }
   run("function delegatePreview(", "function subsCardPreview");
+  run("function parseScheduledTimestampMs(", "function firstScheduledTimestampMs(");
   run("let t3Snapshot = [];", "let t3Pending;");
   run("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"');
   return ctx;
 }
 
-test("Running defaults on, console output defaults off, and saved choices win", () => {
+test("Running and console output default on, and saved choices win", () => {
   for (const saved of [null, "0", "1"]) {
     const ctx = setup(saved);
     assert.equal(vm.runInContext("t3Running.checked", ctx), saved !== "0");
-    assert.equal(vm.runInContext("t3Console.checked", ctx), false);
+    assert.equal(vm.runInContext("t3Console.checked", ctx), saved !== "0");
   }
 });
 

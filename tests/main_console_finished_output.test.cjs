@@ -228,3 +228,18 @@ test("source wiring: every completed live turn (incl. stay-in-console) dispatche
   assert.ok(html.includes("\r\n"), "CRLF endings preserved");
   assert.equal(html.replace(/\r\n/g, "").includes("\r"), false);
 });
+
+test("persisted replies show up after reload without a local cache or partial output", () => {
+  const record = { updated_at: new Date().toISOString(), status: "completed", model: "Astra" };
+  const reply = { role: "assistant", content: "The final answer" };
+  const { render, stream } = feed({ allThreads: [
+    { ...record, id: "ready", messages: [reply] },
+    { ...record, id: "partial", messages: [{ ...reply, partial: true }] },
+    { ...record, id: "waiting", messages: [reply, { role: "user", content: "Next" }] }
+  ] });
+  render();
+  const rows = finRows(stream);
+  assert.deepEqual(rows.map(r => r.dataset.threadId), ["ready"]);
+  assert.equal(rows[0].querySelector(".orch-feed-fin-body").textContent, reply.content);
+  assert.match(rows[0].querySelector(".orch-feed-fin-meta").textContent, /completed · Astra/);
+});

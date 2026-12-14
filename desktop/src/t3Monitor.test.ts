@@ -67,7 +67,7 @@ function mountViews() {
   const section = (start: string, end: string) => html.slice(html.indexOf(start), html.indexOf(end, html.indexOf(start)));
   const refresh = new Function("fetch", "listEl", "orchStream", "t3Open", "loadThread", `
     const activeFilter = "running", searchInput = { value: "" }, isDockedOrch = true, activeThreadId = null;
-    const collectRunningItems = () => [], collectOrchestratorOutputItems = () => [];
+    const collectRunningItems = () => [], allDelegates = [], allSchedules = [];
     const updateFloatingPill = () => renderMainConsoleLiveFeed();
     ${section("function esc(s) {", "\n  }")}
     }
@@ -75,7 +75,8 @@ function mountViews() {
     ${section("function isScheduledThreadRecord(t)", "const SCHEDULED_SORT_STORAGE_KEY")}
     ${section("const T3_ROOT =", "  t3Monitor();")}
     ${section("function t3Button(", "function t3Render()")}
-    ${section("const ORCH_OUTPUTS_COLLAPSED_KEY", 'window.addEventListener("fw:orch-prompt-finished"')}
+    ${section("function parseScheduledTimestampMs(", "function firstScheduledTimestampMs(")}
+    ${section("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"')}
     return t3Monitor;
   `)(request, list, stream, open, (tid: string, _b: unknown, thread: unknown) => open(thread || { id: tid }));
   return { list, stream, open, refresh };
@@ -87,10 +88,13 @@ it("keeps display choices independent and restores them across reloads", async (
     ? { t3_leases: [] } : { threads: [thread, { id: "b", status: "idle" }] }));
   const { list, stream, open, refresh } = mountViews();
   await refresh();
-  // Running T3 threads default on; console outputs default off.
+  // Both views default on. Either can be disabled independently.
   expect(list.children).toHaveLength(1);
   expect(stream.textContent).toContain("Running now (1)");
+  expect(stream.querySelectorAll("article")).toHaveLength(1);
+  document.getElementById("t3Console")!.click();
   expect(stream.querySelectorAll("article")).toHaveLength(0);
+  expect(list.children).toHaveLength(1);
   document.getElementById("t3Running")!.click();
   expect(list.children).toHaveLength(0);
   expect(stream.children).toHaveLength(0);
