@@ -336,7 +336,10 @@ pub(super) fn verify_tree_no_reparse_bounded(
             let parent = dir
                 .parent()
                 .ok_or_else(|| io::Error::other("missing directory parent"))?;
-            crate::unix_dir::same_mount(&fs::File::open(parent)?, &fs::File::open(&dir)?)?;
+            crate::unix_dir::same_mount(
+                &crate::unix_dir::probe(parent)?,
+                &crate::unix_dir::probe(&dir)?,
+            )?;
         }
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;

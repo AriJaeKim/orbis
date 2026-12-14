@@ -7,6 +7,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
     },
+    path::Path,
 };
 
 fn component(name: &OsStr) -> io::Result<CString> {
@@ -16,6 +17,33 @@ fn component(name: &OsStr) -> io::Result<CString> {
     }
     CString::new(bytes).map_err(io::Error::other)
 }
+const DIRECTORY_FLAGS: libc::c_int =
+    libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+
+pub(crate) fn probe(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .custom_flags(DIRECTORY_FLAGS)
+        .open(path)
+}
+
+pub(crate) fn open_root(root: &Path) -> io::Result<File> {
+    use std::path::Component;
+    if !root.is_absolute() {
+        return Err(io::Error::other("invalid root"));
+    }
+    let mut parent = probe(Path::new("/"))?;
+    for part in root.components() {
+        match part {
+            Component::RootDir => (),
+            Component::Normal(name) => parent = open_ancestor(&parent, name)?,
+            _ => return Err(io::Error::other("invalid root")),
+        }
+    }
+    Ok(parent)
+}
+
 // Ancestors may legitimately cross onto the volume containing the managed root.
 pub(crate) fn open_ancestor(parent: &File, name: &OsStr) -> io::Result<File> {
     let name = component(name)?;
@@ -24,12 +52,13 @@ pub(crate) fn open_ancestor(parent: &File, name: &OsStr) -> io::Result<File> {
         libc::openat(
             parent.as_raw_fd(),
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | DIRECTORY_FLAGS,
         )
     };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: openat returned a fresh owned descriptor, transferred exactly once.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -51,6 +80,7 @@ fn mount(file: &File) -> io::Result<Vec<libc::c_char>> {
     if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: fstatfs succeeded and initialized stat.
     Ok(unsafe { stat.assume_init() }.f_mntonname.to_vec())
 }
 
@@ -71,6 +101,31 @@ pub(crate) fn open(parent: &File, name: &OsStr) -> io::Result<File> {
     let child = open_ancestor(parent, name)?;
     same_mount(parent, &child)?;
     Ok(child)
+}
+
+// Never overwrite a replacement, including when rolling a raced rename back.
+pub(crate) fn rename_exclusive(parent: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let from = component(from)?;
+    let to = component(to)?;
+    let fd = parent.as_raw_fd();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: parent owns the live descriptor, and both component strings
+    // are NUL-terminated and live until the synchronous call returns.
+    let result =
+        unsafe { libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: same live parent descriptor and NUL-terminated components as above.
+    let result =
+        unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let result = {
+        let _ = (fd, from, to);
+        -1
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(crate) fn unlink(parent: &File, name: &OsStr, dir: bool) -> io::Result<()> {
@@ -111,6 +166,7 @@ pub(crate) fn visit<E: From<io::Error>>(
         if entry.is_null() {
             return Ok(());
         }
+        // SAFETY: the non-null entry owns a terminated name valid until readdir/closedir.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
@@ -128,6 +184,7 @@ pub(crate) fn visit<E: From<io::Error>>(
         {
             return Err(io::Error::last_os_error().into());
         }
+        // SAFETY: the successful fstatat initialized the entire result.
         let kind = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
         if !matches!(kind, libc::S_IFDIR | libc::S_IFREG) {
             return Err(io::Error::other("unsafe quarantine entry").into());

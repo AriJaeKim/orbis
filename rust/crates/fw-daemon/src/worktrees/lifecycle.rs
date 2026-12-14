@@ -4,8 +4,8 @@
 use super::IGNORED_SCAN_OVERRIDE;
 use super::git::{
     collect_filter_drivers, git_command, git_command_with_dirs, neutralize_filter_drivers,
-    registered_worktree_head, resolve_repo_common_git_dir, run_git_bounded_with_timeout,
-    verify_repo_root,
+    registered_worktree_head, removal_command, resolve_repo_common_git_dir,
+    run_git_bounded_with_timeout, verify_repo_root,
 };
 use super::redaction::sanitized_stderr_bounded;
 use super::validation::{
@@ -59,7 +59,7 @@ pub(super) fn check_ignored_untracked(
             _ => unreachable!("invalid ignored scan test mode"),
         };
     }
-    let mut cmd = git_command_with_dirs(wt_git_dir, canonical_target);
+    let mut cmd = removal_command(wt_git_dir, canonical_target);
     cmd.args([
         "ls-files",
         "--others",
@@ -388,7 +388,9 @@ fn create_worktree_locked(
 
 #[path = "removal.rs"]
 mod removal;
-pub(super) use removal::{Directory, QuarantineGuard, Record, RECORD, unregister};
+#[cfg(test)]
+pub(super) use removal::SWAP_AT_RENAME;
+pub(super) use removal::{Directory, QuarantineGuard, RECORD, Record, inventory, unregister};
 pub(super) use removal::{
     QUARANTINE_PREFIX, quarantine, remove_worktree_with_options_and_timeout, resume_quarantine,
 };

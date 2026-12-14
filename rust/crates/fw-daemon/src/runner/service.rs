@@ -414,6 +414,12 @@ impl SessionService {
         self.runner.as_ref()?.active_delegate_count()
     }
 
+    pub(crate) fn has_live_or_unknown_delegates(&self) -> bool {
+        self.runner
+            .as_ref()
+            .is_some_and(|r| r.active_delegate_count().is_none_or(|n| n > 0))
+    }
+
     pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {
         let store = self
             .store

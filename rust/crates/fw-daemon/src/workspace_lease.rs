@@ -75,6 +75,10 @@ impl WorkspaceCoordinator {
             .expect("blocking lease")
     }
 
+    pub(crate) fn try_acquire_lease(&self, path: &Path) -> Option<WorkspaceLeaseGuard<'_>> {
+        self.acquire_key(workspace_key(path), false)
+    }
+
     // Resolve once and deduplicate aliases before taking non-reentrant locks.
     pub(crate) fn acquire_pair(
         &self,

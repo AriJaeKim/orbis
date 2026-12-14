@@ -75,6 +75,13 @@ pub(super) fn git_command_with_dirs(git_dir: &Path, work_tree: &Path) -> Command
     cmd
 }
 
+pub(super) fn removal_command(dir: &Path, target: &Path) -> Command {
+    let mut cmd = git_command_with_dirs(dir, target);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
 pub(super) fn removal_probe(
     dir: &Path,
     target: &Path,
@@ -82,7 +89,7 @@ pub(super) fn removal_probe(
     timeout: Duration,
     args: &[&str],
 ) -> Result<String, WorktreeError> {
-    let mut cmd = git_command_with_dirs(dir, target);
+    let mut cmd = removal_command(dir, target);
     neutralize_filter_drivers(&mut cmd, drivers);
     cmd.arg("--no-replace-objects").args(args);
     let out = run_git_bounded_with_timeout(cmd, MAX_LIST_BYTES, MAX_STDERR_BYTES, timeout)?;

@@ -2,20 +2,25 @@ use super::*;
 pub(super) fn conflict() -> WorktreeError {
     WorktreeError::Conflict("worktree activity or ownership uncertain".into())
 }
-pub(super) fn key(p: &Path) -> Option<String> {
-    let resolved = p.canonicalize().unwrap_or_else(|_| p.to_owned());
-    let raw = resolved.to_str()?.replace('\\', "/");
+pub(super) fn key(p: &Path) -> Option<PathBuf> {
+    let resolved = fw_core::shared_checkout_guard::canonicalize_nearest_ancestor(p).ok()?;
+    Some(path_for_git(&resolved))
+}
+
+fn claim_key(path: &Path) -> Option<PathBuf> {
+    // Slot keys use slash-separated, case-folded paths, including Windows
+    // spellings supplied by other clients.
+    let raw = path.to_str()?.replace('\\', "/");
     let plain = raw.strip_prefix("//?/").unwrap_or(&raw);
     let unc = plain.strip_prefix("UNC/").filter(|_| plain != raw);
     let path = unc.map_or_else(|| plain.to_owned(), |rest| format!("//{rest}"));
-    let normalized: PathBuf = Path::new(&path)
-        .components()
-        .filter(|part| *part != std::path::Component::CurDir)
-        .collect();
-    slots::normalize_conflict_key(normalized.to_str()?)
+    slots::normalize_conflict_key(key(Path::new(&path))?.to_str()?).map(PathBuf::from)
 }
+
 pub(super) fn overlaps(target: &Path, raw: &str) -> bool {
-    let Some(a) = key(target) else { return true };
+    let Some(a) = claim_key(target) else {
+        return true;
+    };
     let raw_path = Path::new(raw);
     if raw_path
         .components()
@@ -23,15 +28,30 @@ pub(super) fn overlaps(target: &Path, raw: &str) -> bool {
     {
         return true;
     }
-    let Some(b) = key(raw_path) else {
+    let Some(b) = claim_key(raw_path) else {
         return true;
     };
-    a == b
-        || a.starts_with(&format!("{b}/"))
-        || b.starts_with(&format!("{a}/"))
+    a.starts_with(&b)
+        || b.starts_with(&a)
         || target
             .file_name()
             .is_some_and(|id| id.eq_ignore_ascii_case(raw))
+}
+
+pub(super) fn verify_registration(target: &Path, admin: &Path) -> Result<(), WorktreeError> {
+    let bytes = storage::read(&target.join(".git"), MAX_REV_PARSE_PATH_BYTES)?;
+    let pointer = std::str::from_utf8(&bytes)
+        .map_err(|_| conflict())?
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("gitdir: ")
+        .ok_or_else(conflict)?;
+    if pointer.is_empty()
+        || pointer.contains(['\r', '\n', '\0'])
+        || fs::canonicalize(path_for_git(target).join(pointer)).map_err(|_| conflict())? != admin
+    {
+        return Err(conflict());
+    }
+    Ok(())
 }
 pub(super) fn claimed(dir: &Path, target: &Path) -> bool {
     for file in [slots::INPUT_FILE, slots::OUTPUT_FILE] {
@@ -87,8 +107,8 @@ pub(super) fn idle(path: &Path, ttl: Duration, depth: usize, left: &mut usize) -
         let Some(parent) = path.parent() else {
             return false;
         };
-        if fs::File::open(parent)
-            .and_then(|dir| crate::unix_dir::same_mount(&dir, &fs::File::open(path)?))
+        if crate::unix_dir::probe(parent)
+            .and_then(|dir| crate::unix_dir::same_mount(&dir, &crate::unix_dir::probe(path)?))
             .is_err()
         {
             return false;

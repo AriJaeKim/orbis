@@ -256,11 +256,16 @@ impl WorktreeService {
                 }
                 let admin = entry?.path();
                 if !matches!(fs::symlink_metadata(&admin), Ok(m) if m.is_dir() && !storage::is_reparse_or_symlink(&m))
-                    || !admin.join(RECORD).try_exists()?
+                    || !matches!(
+                        storage::regular_exists_no_follow(&admin.join(RECORD)),
+                        Ok(true)
+                    )
                 {
                     continue;
                 }
-                let record = Record::read(&admin)?;
+                let Ok(record) = Record::read(&admin) else {
+                    continue;
+                };
                 if record.hidden != hidden || record.admin != admin {
                     continue;
                 }
@@ -276,11 +281,14 @@ impl WorktreeService {
                     let _hidden = GLOBAL_COORDINATOR
                         .reserve_paths(&[&hidden], ReservationKind::Restore, true)
                         .ok_or_else(conflict)?;
+                    let _lease = GLOBAL_COORDINATOR
+                        .try_acquire_lease(&hidden)
+                        .ok_or_else(conflict)?;
                     verify_worktree_absent(original, id)?;
                     let gitdir = storage::read(&admin.join("gitdir"), MAX_REV_PARSE_PATH_BYTES)?;
                     let pointer = std::str::from_utf8(&gitdir).map_err(|_| conflict())?.trim();
                     let pin = record.pin_hidden()?;
-                    if key(&admin.join(pointer)).ok_or_else(conflict)?
+                    if key(&path_for_git(&admin).join(pointer)).ok_or_else(conflict)?
                         != key(&original.join(".git")).ok_or_else(conflict)?
                         || !idle(&admin, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
                         || !idle(&hidden, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
@@ -290,13 +298,10 @@ impl WorktreeService {
                     drop(pin); // finish reopens and checks the same identity before deletion.
                     let mut drivers = BTreeSet::new();
                     collect_filter_drivers(git_command(repo), &mut drivers, timeout)?;
-                    self.while_idle(&[original, &hidden], || {
-                        remaining(ttl)?;
-                        let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
-                        resume_quarantine(root, &record)?;
-                        unregister(repo, original, id, &drivers, timeout)?;
-                        Ok(())
-                    })?;
+                    self.while_idle(&[original, &hidden], || remaining(ttl))?;
+                    let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                    resume_quarantine(root, &record)?;
+                    unregister(repo, original, id, &drivers, timeout)?;
                     Ok(true)
                 });
             }
@@ -325,7 +330,7 @@ impl WorktreeService {
                 .into_iter()
                 .enumerate()
             {
-                if key(&path).as_ref() == Some(&target_key) {
+                if key(&path).ok_or_else(conflict)? == target_key {
                     if idx == 0 || owner.is_some() {
                         return Err(conflict());
                     }
@@ -353,18 +358,16 @@ impl WorktreeService {
             } else {
                 let timeout = self.git_timeout();
                 let dir = resolve_registered_worktree_git_dir(repo, &target, timeout)?;
+                verify_registration(&target, &dir)?;
                 if !idle(&dir, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
                     || dir.join("locked").try_exists()?
                     || dir.join("index.lock").try_exists()?
                 {
                     return Err(conflict());
                 }
-                collect_filter_drivers(
-                    git_command_with_dirs(&dir, &target),
-                    &mut drivers,
-                    timeout,
-                )?;
+                collect_filter_drivers(removal_command(&dir, &target), &mut drivers, timeout)?;
                 let git = |args: &[&str]| removal_probe(&dir, &target, &drivers, timeout, args);
+                let inventory = inventory(&target)?;
                 let head = git(&["rev-parse", "HEAD"])?;
                 check_removal_index(&dir, &target, &drivers, timeout)?;
                 if dir.join("modules").try_exists()? || target.join(".gitmodules").try_exists()? {
@@ -404,37 +407,43 @@ impl WorktreeService {
                 if git(&["rev-parse", "HEAD"])? != head {
                     return Err(conflict());
                 }
-                metadata = Some(dir);
+                metadata = Some((dir, inventory));
             }
             if !idle(&target, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
                 || metadata
                     .as_ref()
-                    .is_some_and(|d| !idle(d, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }))
+                    .is_some_and(|(d, _)| !idle(d, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }))
             {
                 return Err(conflict());
             }
-            self.while_idle(&[&target], || {
-                remaining(ttl)?;
-                if !s.dry_run {
-                    let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
-                    quarantine(root, &target, id, metadata.as_deref(), &identity)?;
-                    if owner.is_some() {
-                        unregister(repo, &target, id, &drivers, self.git_timeout())?;
+            if s.dry_run {
+                self.while_idle(&[&target], || remaining(ttl))?;
+            } else {
+                let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                let pending = self.while_idle(&[&target], || {
+                    remaining(ttl)?;
+                    if let Some((admin, _)) = &metadata {
+                        verify_registration(&target, admin)?;
                     }
+                    quarantine(root, &target, id, metadata, &identity)
+                })?;
+                // Keep the quarantine guard and workspace leases through unregister,
+                // but let unrelated sessions use the store during the file walk.
+                if let Some((record, _guard)) = pending {
+                    resume_quarantine(root, &record)?;
+                    unregister(repo, &target, id, &drivers, self.git_timeout())?;
                 }
-                s.candidates.push(id.into());
-                if !s.dry_run {
-                    s.removed_count += 1
-                }
-                Ok(())
-            })
+                s.removed_count += 1;
+            }
+            s.candidates.push(id.into());
+            Ok(())
         })
     }
-    fn while_idle(
+    fn while_idle<T>(
         &self,
         targets: &[&Path],
-        action: impl FnOnce() -> Result<(), WorktreeError>,
-    ) -> Result<(), WorktreeError> {
+        action: impl FnOnce() -> Result<T, WorktreeError>,
+    ) -> Result<T, WorktreeError> {
         let runtime = self.cleanup.runtime.get();
         let sessions = runtime
             .map(|r| r.sessions.upgrade().ok_or_else(conflict))
@@ -463,8 +472,7 @@ impl WorktreeService {
         }
         if sessions
             .as_ref()
-            .and_then(|s| s.active_delegate_count())
-            .is_some_and(|n| n > 0)
+            .is_some_and(|s| s.has_live_or_unknown_delegates())
         {
             return Err(conflict());
         }
