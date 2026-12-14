@@ -207,6 +207,10 @@ Web Settings includes **Subscription Optimization**.
 
 Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlite](../rust/crates/fw-daemon/src/rag_sqlite.rs), [rag_vector_provider](../rust/crates/fw-daemon/src/rag_vector_provider.rs), [dynamic_rag](../rust/crates/fw-daemon/src/dynamic_rag.rs), [thread_rag](../rust/crates/fw-daemon/src/thread_rag.rs)
 
+SQLite FTS5 supports lexical lookup.
+
+Hybrid RRF combines ranked results with compact int8 vector search.
+
 The project page exposes **Project Rules**.
 
 ## Governance, Safety & Review
