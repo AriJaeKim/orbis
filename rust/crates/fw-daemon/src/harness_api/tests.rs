@@ -1102,6 +1102,8 @@ fn pure_router_serves_harness_inline() {
     assert_eq!(service.usage_totals().prompts_ok, 1);
 }
 
+mod lifecycle;
+
 fn temp_sessions_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "fw-harness-ctx-{label}-{}",
@@ -1322,6 +1324,10 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
     pinned.metadata = Some(json!({"pinned":true}));
     pinned.content = "pinned note".into();
     snapshot.messages.push(pinned);
+    let mut completed = snapshot.messages[0].clone();
+    completed.id = "msg_completed".into();
+    completed.content = "work completed".into();
+    snapshot.messages.push(completed);
     let input: PromptBody = serde_json::from_value(json!({
         "target":"bonsai", "model":DEFAULT_BONSAI_MODEL, "prompt":"next",
         "task":"quick", "effort":"high", "used_tokens":8000
@@ -1344,12 +1350,15 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
         DEFAULT_THREAD_CONTEXT_BYTES,
         &input,
         &policy,
+        &store.registry,
     ).unwrap();
+    let handoff = prepared.clear.unwrap().summary;
+    assert!(handoff.contains("work completed"));
     assert_eq!(
-        prepared,
+        prepared.messages,
         vec![
             ChatMessage::system("system"),
-            ChatMessage::assistant("HANDOFF_SUMMARY: continue task"),
+            ChatMessage::assistant(handoff),
             ChatMessage::user("pinned note"),
             ChatMessage::user("next")
         ]
