@@ -17460,8 +17460,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <div class="panel simple-safety-list" id="fleetSafetySimpleSection" data-min-id="fleet-safety-simple">
         <div class="panel-head" style="margin-bottom:4px;">
           <div>
-            <h1 class="display-head">Safety Guardrails</h1>
-            <p class="section-sub">Simple protections that stay on in the background.</p>
+            <h1 class="display-head">Safety guard settings</h1>
+            <p class="section-sub">Guard preferences require valid rules and client registration. Enforcement is unverified.</p>
             <div class="trust-pill" data-trust-pill="safety-simple" style="margin-top:8px;"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
           </div>
           <div class="fw-head-right">
@@ -17473,23 +17473,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
         <div class="switch-row">
           <div>
-            <div class="switch-label">Don't let AI delete important files</div>
+            <div class="switch-label">Path guard</div>
+            <div class="switch-sub mono">guard_paths</div>
           </div>
-          <button class="hw-toggle" id="simpleSafeFiles" type="button" role="switch" aria-checked="true" data-safety-key="protectFiles" aria-label="Don't let AI delete important files"></button>
+          <button class="hw-toggle" id="simpleSafeFiles" type="button" role="switch" disabled aria-checked="false"
+            data-safety-key="protectFiles" aria-label="Path guard preference"></button>
         </div>
 
         <div class="switch-row">
           <div>
-            <div class="switch-label">Ask me before pushing live</div>
+            <div class="switch-label">Protected branch guard</div>
+            <div class="switch-sub mono">guard_protected_branches</div>
           </div>
-          <button class="hw-toggle" id="simpleSafeDeploy" type="button" role="switch" aria-checked="true" data-safety-key="confirmLive" aria-label="Ask me before pushing live"></button>
+          <button class="hw-toggle" id="simpleSafeDeploy" type="button" role="switch" disabled aria-checked="false"
+            data-safety-key="confirmLive" aria-label="Protected branch guard preference"></button>
         </div>
 
         <div class="switch-row">
           <div>
-            <div class="switch-label">Hide my passwords &amp; keys</div>
+            <div class="switch-label">Command guard</div>
+            <div class="switch-sub mono">guard_commands</div>
           </div>
-          <button class="hw-toggle" id="simpleSafeSecrets" type="button" role="switch" aria-checked="true" data-safety-key="redactSecrets" aria-label="Hide my passwords and keys"></button>
+          <button class="hw-toggle" id="simpleSafeSecrets" type="button" role="switch" disabled aria-checked="false"
+            data-safety-key="redactSecrets" aria-label="Command guard preference"></button>
         </div>
         <div class="fw-custom-cfg-section" data-custom-config-list="safety"></div>
       </div>
@@ -17850,8 +17856,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <div class="stack" id="fleetSafetyProSection">
         <div class="safety-pro-head">
           <div class="safety-pro-head-copy">
-            <h1 class="display-head">Policy &amp; Hook Enforcement</h1>
-            <p class="section-sub">Local deterministic interceptors evaluated before every tool invocation.</p>
+            <h1 class="display-head">Policy &amp; Hook Settings</h1>
+            <p class="section-sub">Guard selections require an enabled config, valid rules and client registration. Enforcement is unverified.</p>
             <div class="trust-pill" data-trust-pill="safety-pro" style="margin-top:4px;"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
           </div>
           <button class="keycap-btn is-accent" id="simBlockBtn" type="button">Refresh Audit</button>
@@ -17864,34 +17870,34 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="fw-backing-file-info mono" data-backing-subsystem="safety">path unavailable</span>
               <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="safety" title="View Safety JSON">JSON</button>
               <button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomRuleBtn" type="button" data-custom-config-add="safety" title="Create a custom safety rule">+ New Custom Rule</button>
-              <span class="tag ok mono" id="safetyRulesCountTag">Live Config</span>
+              <span class="tag mono" id="safetyRulesCountTag">Config unknown</span>
               <button class="fw-min-btn" type="button" data-min-target="safety-rules" aria-expanded="true" aria-label="Minimize Safety Rules" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
           <div class="stack">
             <div class="switch-row">
               <div style="min-width:0;flex:1;">
-                <div class="switch-label">Destructive FS &amp; Recursive Delete Guard</div>
-                <div class="switch-sub mono">hook: pre-tool/fs-guard · blocks rm -rf outside scratch</div>
-                <div class="pro-hook-involves"><span class="pro-hook-involves-lbl">Involves:</span>rm -rf, del /s /q, rmdir, chmod/chown outside worktree scratch</div>
+                <div class="switch-label">Path guard</div>
+                <div class="switch-sub mono">guard_paths</div>
               </div>
-              <button class="hw-toggle" id="proSafeFiles" type="button" role="switch" aria-checked="true" data-safety-key="protectFiles" aria-label="Destructive FS Guard"></button>
+              <button class="hw-toggle" id="proSafeFiles" type="button" role="switch" disabled aria-checked="false"
+                data-safety-key="protectFiles" aria-label="Path guard preference"></button>
             </div>
             <div class="switch-row">
               <div style="min-width:0;flex:1;">
-                <div class="switch-label">Production Deploy &amp; Protected Branch Gate</div>
-                <div class="switch-sub mono">hook: pre-push/prod-gate · blocks direct main &amp; prod deploys</div>
-                <div class="pro-hook-involves"><span class="pro-hook-involves-lbl">Involves:</span>git push origin main, git push --force, wrangler deploy --env prod, gh pr merge</div>
+                <div class="switch-label">Protected branch guard</div>
+                <div class="switch-sub mono">guard_protected_branches</div>
               </div>
-              <button class="hw-toggle" id="proSafeDeploy" type="button" role="switch" aria-checked="true" data-safety-key="confirmLive" aria-label="Production Deploy Gate"></button>
+              <button class="hw-toggle" id="proSafeDeploy" type="button" role="switch" disabled aria-checked="false"
+                data-safety-key="confirmLive" aria-label="Protected branch guard preference"></button>
             </div>
             <div class="switch-row">
               <div style="min-width:0;flex:1;">
-                <div class="switch-label">Outbound Secret &amp; Credential Redactor</div>
-                <div class="switch-sub mono">hook: io/secret-scrub · strips API keys, tokens, .env values</div>
-                <div class="pro-hook-involves"><span class="pro-hook-involves-lbl">Involves:</span>env, cat .env, Authorization/Bearer tokens, API keys, SSH private keys</div>
+                <div class="switch-label">Command guard</div>
+                <div class="switch-sub mono">guard_commands</div>
               </div>
-              <button class="hw-toggle" id="proSafeSecrets" type="button" role="switch" aria-checked="true" data-safety-key="redactSecrets" aria-label="Secret Redactor"></button>
+              <button class="hw-toggle" id="proSafeSecrets" type="button" role="switch" disabled aria-checked="false"
+                data-safety-key="redactSecrets" aria-label="Command guard preference"></button>
             </div>
           </div>
           <div class="fw-custom-cfg-section" data-custom-config-list="safety"></div>
@@ -17903,7 +17909,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <span class="fw-declutter-summary-left">
               <span class="led accent"></span>
               <span>Hooks &amp; Pre-Tools</span>
-              <span class="tag ok mono" id="fwSafetyHooksMirrorPill">5/5 active</span>
+              <span class="tag mono" id="fwSafetyHooksMirrorPill">Config unknown</span>
             </span>
             <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
           </summary>
@@ -17915,11 +17921,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="fw-backing-file-info mono" data-backing-subsystem="hooks">path unavailable</span>
               <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="hooks" title="View Hooks JSON">JSON</button>
               <button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomHookBtn" type="button" data-custom-config-add="hooks" title="Create a custom hook">+ New Custom Hook</button>
-              <span class="tag ok mono" id="safetyGranularHooksTag">5/5 active</span>
+              <span class="tag mono" id="safetyGranularHooksTag">Config unknown</span>
               <button class="fw-min-btn" type="button" data-min-target="safety-hooks" aria-expanded="true" aria-label="Minimize Hooks and Pre-Tools" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
           <div class="pro-hook-list" id="safetyGranularHooksList"></div>
+          <p class="setting-desc">Only guard settings are editable here. Handoff, lesson
+            and RAG hooks need separate opt-ins. Registration and last use are unknown.
+            Auto-refill needs fresh external input and only offers advice.</p>
           <div class="fw-custom-cfg-section" data-custom-config-list="hooks"></div>
         </div>
           </div>
@@ -17998,7 +18007,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <summary class="fw-declutter-summary">
             <span class="fw-declutter-summary-left">
               <span class="led ok"></span>
-              <span>Recent Hook Audit</span>
+              <span>Recent Run Log</span>
               <span class="tag mono" id="fwSafetyAuditMirrorPill">Events</span>
             </span>
             <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
@@ -18006,10 +18015,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div class="fw-declutter-body">
         <div class="panel" id="proAuditPanel" data-min-id="safety-audit">
           <div class="panel-head">
-            <div class="panel-title"><span class="led ok"></span><span>Recent Hook Audit</span></div>
+            <div class="panel-title"><span class="led ok"></span><span>Recent Run Log</span></div>
             <div class="fw-head-right">
               <span class="tag mono" id="auditCountTag">3 events</span>
-              <button class="fw-min-btn" type="button" data-min-target="safety-audit" aria-expanded="true" aria-label="Minimize Recent Hook Audit" title="Minimize / Expand">&minus;</button>
+              <button class="fw-min-btn" type="button" data-min-target="safety-audit" aria-expanded="true" aria-label="Minimize Recent Run Log" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
           <div class="stack" id="safetyAuditList"></div>
@@ -18531,7 +18540,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
               <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
               <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
-              <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Enable Strict Safety</button>
+              <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
               <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
             </div>
           </div>
@@ -19062,11 +19071,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <section id="reviewProcessPanel" style="display:grid;gap:10px;margin:16px 0">
               <div class="setting-row">
                 <div class="setting-group-label">FW Review Process</div>
-                <label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Review process on</label>
+                <label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Enable advisory profile selection</label>
                 <button type="button" class="mini-btn" id="rpLoad">Load</button>
                 <button type="button" class="mini-btn is-accent" id="rpNew" disabled>+ New custom profile</button>
               </div>
-              <div class="setting-desc">Connect with the private daemon bearer above, then Load.
+              <div class="setting-desc">Advisory only. These profiles do not
+                launch reviewers or gate runs. Review receipts are separate.
+                Connect with the private daemon bearer above, then Load.
                 Built-in profiles can be edited or reset; custom profiles can be created and deleted.
                 Saved to review-process.json in the daemon state folder; the raw JSON below is exactly what is stored.</div>
               <label>Default profile <select id="rpDefault" disabled></select></label>
@@ -19505,7 +19516,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <summary class="fwx-routing-summary">
                 <span class="fwx-routing-summary-left">
                   <span class="setting-group-label" style="margin:0;">Safety &amp; Hooks</span>
-                  <span class="tag ok mono" id="uthHooksSummaryTag">5/5 active</span>
+                  <span class="tag mono" id="uthHooksSummaryTag">Local preferences</span>
                 </span>
                 <span class="fwx-routing-chev" aria-hidden="true">▾</span>
               </summary>
@@ -19524,7 +19535,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <div class="uth-card-foot mono">
                 <span id="uthModuleCount">11 / 14 optional modules active</span>
-                <span id="uthSafetyFootNote">Core safety stays on</span>
+                <span id="uthSafetyFootNote">Client hooks unchanged</span>
               </div>
 
               <!-- (4) Under the Hood -> Explicit Hooks Enabled / Disabled toggle -->
@@ -19532,11 +19543,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="uth-hooks-info">
                   <div class="uth-hooks-title">
                     <span>Pre-Tool &amp; Safety Hooks</span>
-                    <span class="tag ok mono" id="uthHooksBadge">5/5 Hooks Active</span>
+                  <span class="tag mono" id="uthHooksBadge">Local preferences</span>
                   </div>
-                  <div class="uth-hooks-sub">Disable to run in dry/manual mode without automatic pre-tool interceptors.</div>
+                  <div class="uth-hooks-sub">Local preferences only. Use Safety for the
+                    daemon guard settings. This switch never changes client hooks.</div>
                 </div>
-                <button class="hw-toggle" id="uthHooksToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Pre-Tool and Safety Hooks"></button>
+                <button class="hw-toggle" id="uthHooksToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle local hook preferences"></button>
               </div>
 
               <!-- Pass #6: Granular Hooks & Pre-Tools (5 individual switches synced with Pro Onboarding) -->
@@ -19544,9 +19556,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <summary>
                   <span class="ob-collapse-head-left">
                     <span class="ob-collapse-chev" aria-hidden="true">▸</span>
-                    <span>Granular Hooks &amp; Pre-Tools</span>
+                    <span>Local hook preferences</span>
                   </span>
-                  <span class="tag ok mono" id="uthGranularHooksTag">5/5 active</span>
+                  <span class="tag mono" id="uthGranularHooksTag">Local preferences</span>
                 </summary>
                 <div class="pro-hook-list" id="settingsGranularHooksList" style="margin-top:8px;"></div>
               </details>
@@ -20085,7 +20097,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
             <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
             <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
-            <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Enable Strict Safety</button>
+            <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
             <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
           </div>
         </div>
@@ -20412,7 +20424,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
           <div class="glossary-card">
             <div class="glossary-term"><span>Agent Brain</span><span class="glossary-aka">Orchestrator</span></div>
-            <div class="glossary-def">The smart coordinator that picks the best model, splits work across devices, and keeps safety guardrails active.</div>
+            <div class="glossary-def">The coordinator picks a model and splits work
+              across devices. Client hooks require separate registration.</div>
           </div>
         </div>
       </div>
@@ -23861,11 +23874,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     attachments: [],
     ragEnabled: true,
     ragQueryIdx: 0,
-    safety: {
-      protectFiles: true,
-      confirmLive: true,
-      redactSecrets: true
-    },
     overviewBlocks: Object.assign({}, DEFAULT_OVERVIEW_BLOCKS),
     providers: [],
     inboxFilter: "all",
@@ -24664,8 +24672,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     renderHooksControl();
     if (!silent) {
       showToast(state.hooksEnabled
-        ? "Pre-tool & safety hooks active"
-        : "Hooks disabled — dry/manual mode active");
+        ? "Local hook preferences on"
+        : "Local hook preferences off");
     }
   }
 
@@ -24677,11 +24685,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const activeCount = countActiveProHooks(state.proEnv && state.proEnv.hooks);
     if (btn) btn.setAttribute("aria-checked", String(on));
     if (badge) {
-      badge.textContent = on ? (activeCount + "/5 Hooks Active") : "Hooks Disabled — dry/manual mode";
+      badge.textContent = on ? (activeCount + "/5 local selections") : "Local preferences off";
       badge.className = "tag mono " + (on && activeCount > 0 ? "ok" : "amber");
     }
     if (foot) {
-      foot.textContent = on ? "Core safety stays on" : "Hooks paused (dry/manual)";
+      foot.textContent = "Client hooks unchanged";
     }
     if (typeof renderProEnvSettings === "function") {
       renderProEnvSettings();
@@ -24846,20 +24854,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const masterHooksOn = !!state.hooksEnabled;
 
     if ($("uthGranularHooksTag")) {
-      $("uthGranularHooksTag").textContent = masterHooksOn ? (hookCount + "/5 active") : "Paused (master off)";
+      $("uthGranularHooksTag").textContent = masterHooksOn ? (hookCount + "/5 local selections") : "Local preferences off";
       $("uthGranularHooksTag").className = "tag mono " + (masterHooksOn && hookCount > 0 ? "ok" : "amber");
     }
     if ($("settingsGranularHooksList")) {
       $("settingsGranularHooksList").innerHTML = buildGranularHooksHtml(env.hooks, masterHooksOn, "data-env-hook");
     }
-    if ($("safetyGranularHooksTag") && !(liveData && liveData.hooks && liveData.hooks.available)) {
-      $("safetyGranularHooksTag").textContent = masterHooksOn ? (hookCount + "/5 active") : "Paused (master off)";
-      $("safetyGranularHooksTag").className = "tag mono " + (masterHooksOn && hookCount > 0 ? "ok" : "amber");
-    }
-    if ($("safetyGranularHooksList") && !(liveData && liveData.hooks && liveData.hooks.available)) {
-      $("safetyGranularHooksList").innerHTML = buildGranularHooksHtml(env.hooks, masterHooksOn, "data-env-hook");
-    }
-
     if ($("settingsComputeCountTag")) {
       $("settingsComputeCountTag").textContent = fleetCount + "/5 active";
       $("settingsComputeCountTag").className = "tag mono " + (fleetCount > 0 ? "ok" : "amber");
@@ -28807,12 +28807,57 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
-  function renderSafety() {
-    document.querySelectorAll("[data-safety-key]").forEach((btn) => {
-      const k = btn.getAttribute("data-safety-key");
-      btn.setAttribute("aria-checked", String(!!state.safety[k]));
-    });
+  const SAFETY_TO_HOOK_KEY = {
+    protectFiles: "guard_paths",
+    confirmLive: "guard_protected_branches",
+    redactSecrets: "guard_commands"
+  };
 
+  function guardModules(hooks) {
+    if (hooks?.available !== true || !Array.isArray(hooks.modules)) return [];
+    return hooks.modules.filter(m =>
+      Object.values(SAFETY_TO_HOOK_KEY).includes(m?.key) &&
+      typeof m.enabled === "boolean");
+  }
+
+  function guardSummary(hooks) {
+    const guards = guardModules(hooks);
+    if (!guards.length) return "Guard config unknown";
+    const global = hooks.enabled === true ? "global on"
+      : hooks.enabled === false ? "global off" : "global unknown";
+    return guards.filter(m => m.enabled).length + "/" + guards.length +
+      " guards selected · " + global;
+  }
+
+  function renderGuardSettings() {
+    const hooks = liveFetchErr || liveUsingCachedSnapshot ? null : liveData?.hooks;
+    const guards = guardModules(hooks);
+    document.querySelectorAll("[data-safety-key]").forEach(btn => {
+      const key = SAFETY_TO_HOOK_KEY[btn.getAttribute("data-safety-key")];
+      const guard = guards.find(m => m.key === key);
+      btn.disabled = !guard;
+      btn.setAttribute("aria-checked", String(guard?.enabled === true));
+    });
+    for (const id of ["safetyRulesCountTag", "safetyGranularHooksTag",
+                      "fwSafetyHooksMirrorPill"]) {
+      if ($(id)) $(id).textContent = guardSummary(hooks);
+    }
+    const list = $("safetyGranularHooksList");
+    if (list) list.innerHTML = guards.map(m =>
+      '<div class="pro-hook-row">' +
+        '<div class="pro-hook-copy">' +
+          '<div class="pro-hook-name">' + escapeHtml(m.label) + '</div>' +
+          '<div class="pro-hook-sub">' + escapeHtml(m.key) + '</div>' +
+        '</div>' +
+        '<button class="hw-toggle" type="button" role="switch" aria-checked="' +
+          String(m.enabled) + '" data-hook-key="' + escapeHtml(m.key) +
+          '" aria-label="Select ' + escapeHtml(m.label) + '"></button>' +
+      '</div>'
+    ).join("");
+  }
+
+  function renderSafety() {
+    renderGuardSettings();
     const auditList = $("safetyAuditList");
     auditList.innerHTML = "";
     state.audit.forEach((ev) => {
@@ -28828,35 +28873,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       auditList.appendChild(row);
     });
     if ($("auditCountTag")) $("auditCountTag").textContent = state.audit.length + " live events";
-    const safetyKeys = ["protectFiles", "confirmLive", "redactSecrets"];
-    const safetyActiveCount = safetyKeys.filter((k) => !!state.safety[k]).length;
-    if ($("safetyRulesCountTag")) {
-      $("safetyRulesCountTag").textContent = safetyActiveCount + "/" + safetyKeys.length + " Active";
-      $("safetyRulesCountTag").className = "tag " + (safetyActiveCount === safetyKeys.length ? "ok" : (safetyActiveCount > 0 ? "amber" : "")) + " mono";
-    }
-    const hooks = (liveData && liveData.hooks) || {};
-    if ($("safetyGranularHooksTag")) {
-      if (hooks.available) {
-        const activeN = hooks.active_count || 0;
-        const totalN = hooks.total_count || 0;
-        $("safetyGranularHooksTag").textContent = activeN + "/" + totalN + " Live";
-        $("safetyGranularHooksTag").className = "tag " + (activeN > 0 ? "ok" : "amber") + " mono";
-      } else {
-        $("safetyGranularHooksTag").textContent = "Config Unknown";
-        $("safetyGranularHooksTag").className = "tag mono";
-      }
-    }
-    if ($("safetyGranularHooksList") && Array.isArray(hooks.modules)) {
-      $("safetyGranularHooksList").innerHTML = hooks.modules.map((m) =>
-        '<div class="pro-hook-row' + (m.enabled ? "" : " is-dimmed") + '">' +
-          '<div class="pro-hook-copy" style="min-width:0;flex:1;">' +
-            '<div class="pro-hook-name">' + escapeHtml(m.label) + ' <span class="tag mono">' + escapeHtml(m.key) + '</span></div>' +
-            '<div class="pro-hook-sub">' + escapeHtml(m.desc) + '</div>' +
-          '</div>' +
-          '<button class="hw-toggle" type="button" role="switch" aria-checked="' + (m.enabled ? "true" : "false") + '" data-hook-key="' + escapeHtml(m.key) + '" aria-label="Toggle ' + escapeHtml(m.label) + '"></button>' +
-        '</div>'
-      ).join("");
-    }
   }
 
   function buildMachineSwipeCard(m, opts) {
@@ -29141,7 +29157,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             '<div class="list-row-title"><span class="mono">' + escapeHtml(pl.name) + '</span></div>' +
             '<div class="list-row-sub">' + escapeHtml(pl.desc) + '</div>' +
           '</div>' +
-          '<span class="tag ' + (pl.enabled ? "ok" : "") + ' mono">' + (pl.enabled ? "UP" : "OFF") + '</span>';
+          '<span class="tag mono">' + (pl.guard
+            ? (pl.enabled ? "Selected" : "Unselected")
+            : (pl.enabled ? "UP" : "OFF")) + '</span>';
         pEl.appendChild(row);
       });
     }
@@ -29269,11 +29287,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       changes.push("All providers -> Auto pace");
     }
     if (low.includes("strict safety")) {
-      state.safety.protectFiles = true;
-      state.safety.confirmLive = true;
-      state.safety.redactSecrets = true;
       state.simpleTempo = "safe";
-      changes.push("All 3 safety guards -> LOCKED ON, tempo -> Safe");
+      changes.push("Tempo -> Safe. Guard preferences unchanged.");
     }
     if (low.includes("fast mode")) {
       state.simpleTempo = "fast";
@@ -29584,7 +29599,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       { id: "rag", label: "RAG / BM25", shell: "mid", ring: 2, accent: "info", baseLoad: null, baseLat: "—",
         desc: "Hybrid lexical BM25 + dense vector retrieval engine serving grounded context slices." },
       { id: "hooks", label: "FW Hooks", shell: "mid", ring: 2, accent: "ok", baseLoad: null, baseLat: "—",
-        desc: "Pre/post tool guardrails enforcing policy and safety invariants." },
+        desc: "Guard settings. Client enforcement is unverified." },
       { id: "pace", label: "Pace Engine", shell: "mid", ring: 2, accent: "warn", baseLoad: null, baseLat: "—",
         desc: "Burn-rate governor balancing rolling quota windows and automatic local spillover." },
       { id: "gate-queue", label: "Gate Queue", shell: "mid", ring: 2, accent: "info", baseLoad: null, baseLat: "—",
@@ -31033,13 +31048,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       setN("hooks", {
         label: "FW Hooks",
-        desc: hooks.available ? ((hooks.active_count || 0) + " of " + (hooks.total_count || 0) + " coordinator hooks enabled in hooks-config.json.") : "hooks-config.json unavailable.",
-        loadText: hooks.available ? ((hooks.active_count || 0) + "/" + (hooks.total_count || 0)) : "UNKNOWN",
-        latText: hooks.role || "hooks",
-        status: hooks.available ? (hooks.enabled ? "ACTIVE" : "PAUSED") : "UNKNOWN",
-        tone: hooks.available ? "ok" : "unknown",
-        colorKey: hooks.available ? "ok" : "unknown",
-        isUnknown: !hooks.available,
+        desc: guardSummary(hooks) + ". Enforcement unverified.",
+        loadText: guardSummary(hooks),
+        latText: "registration unknown",
+        status: guardModules(hooks).length ? "SETTINGS" : "UNKNOWN",
+        tone: "unknown",
+        colorKey: "unknown",
+        isUnknown: true,
         isOff: false
       });
 
@@ -31320,16 +31335,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const realActiveStreams = (gq.available || typeof t3a.running_runs === "number" || subRunning > 0 || promptRunning > 0)
         ? (runLen + Math.max(t3Running, subRunning, promptRunning) + activeRemoteOuterIds.length)
         : null;
-      let hooksSummary = null;
-      if (hooks.available) {
-        if (hooks.latency_ms != null && isFinite(Number(hooks.latency_ms))) {
-          hooksSummary = Number(hooks.latency_ms).toFixed(1).replace(/\.0$/, "") + "ms hooks";
-        } else if (hooks.active_count != null && hooks.total_count != null) {
-          hooksSummary = hooks.active_count + "/" + hooks.total_count + " hooks";
-        } else {
-          hooksSummary = hooks.enabled ? "Hooks active" : "Hooks paused";
-        }
-      }
+      const hooksSummary = guardSummary(hooks);
       liveOrbitKpis = {
         hasLiveData: true,
         quotaText: claudeWeekly + " / " + codexWeekly,
@@ -37162,7 +37168,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         isActivePhase && !promptConsoleState.lastHandled
       ));
     } else {
-      const hkActive = hooks.available ? ((hooks.active_count || 0) + "/" + (hooks.total_count || 0) + " hooks ON") : "Guard active";
+      const hkActive = guardSummary(hooks);
       host.appendChild(pcCreateAgentCard("Safety Guard", hkActive, false));
     }
 
@@ -37416,9 +37422,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const queued = Array.isArray(gq.queued) ? gq.queued : [];
 
     pcAppendLog("SUBAGENT", "subagents", (promptConsoleState.lastHandled ? "UI Config Applier" : "Primary Router") + " bound to " + ctx.sel.resolvedModel + " · " + ctx.delSum.dispatchText);
-    pcAppendLog("HOOK", "events", hooks.available
-      ? ("Safety hooks verified: " + (hooks.active_count || 0) + "/" + (hooks.total_count || 0) + " active (role: " + (hooks.role || "coordinator") + ")")
-      : "Safety boundary: local read-only telemetry bridge");
+    pcAppendLog("HOOK", "events", guardSummary(hooks));
 
     if (promptConsoleState.clockTimer) {
       fwStopInterval(promptConsoleState.clockTimer);
@@ -38123,7 +38127,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       $("obProHooksToggle").setAttribute("aria-checked", String(!!onboardingDraft.proHooks));
     }
     if ($("obProHooksBadge")) {
-      $("obProHooksBadge").textContent = onboardingDraft.proHooks ? (draftHookCount + "/5 Hooks Active") : "Hooks Disabled — dry/manual";
+      $("obProHooksBadge").textContent = onboardingDraft.proHooks ? (draftHookCount + "/5 local selections") : "Local preferences off";
       $("obProHooksBadge").className = "tag mono " + (onboardingDraft.proHooks && draftHookCount > 0 ? "ok" : "amber");
     }
     if ($("obProGranularHooksList")) {
@@ -39273,20 +39277,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         renderHooksControl();
       });
     }
-    if ($("safetyGranularHooksList")) {
-      $("safetyGranularHooksList").addEventListener("click", (e) => {
-        const btn = e.target.closest("[data-env-hook]");
-        if (!btn) return;
-        const key = btn.getAttribute("data-env-hook");
-        state.proEnv.hooks[key] = !(state.proEnv.hooks[key] !== false);
-        if (state.proEnv.hooks[key] && !state.hooksEnabled) {
-          state.hooksEnabled = true;
-          savePass3State();
-        }
-        saveProEnv();
-        renderHooksControl();
-      });
-    }
     if ($("settingsComputeFleetGrid")) {
       $("settingsComputeFleetGrid").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-env-compute]");
@@ -39783,11 +39773,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
 
     // Safety switches reflect live hooks-config.json / hooks-guard-config.json and toggle via POST /api/hooks/toggle
-    const SAFETY_TO_HOOK_KEY = {
-      protectFiles: "guard_paths",
-      confirmLive: "guard_protected_branches",
-      redactSecrets: "guard_commands"
-    };
     document.querySelectorAll("[data-safety-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sKey = btn.getAttribute("data-safety-key");
@@ -41262,18 +41247,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
-  function syncHooksToSafetyState(hooks) {
-    const hookMods = (hooks && Array.isArray(hooks.modules)) ? hooks.modules : [];
-    const byKey = {};
-    hookMods.forEach((m) => { byKey[m.key] = !!m.enabled; });
-    state.hooksEnabled = !hooks || hooks.enabled !== false;
-    if (byKey.guard_paths != null) state.safety.protectFiles = byKey.guard_paths;
-    if (byKey.guard_protected_branches != null) state.safety.confirmLive = byKey.guard_protected_branches;
-    if (byKey.guard_commands != null) state.safety.redactSecrets = byKey.guard_commands;
-  }
-
   async function toggleLiveHook(hookKey, nextEnabled, triggerBtn) {
     if (!hookKey || hooksToggleInFlight[hookKey]) return;
+    if (liveFetchErr || liveUsingCachedSnapshot ||
+        !guardModules(liveData?.hooks).some(m => m.key === hookKey)) return;
     hooksToggleInFlight[hookKey] = true;
     const prevEnabled = !nextEnabled;
     if (triggerBtn) {
@@ -41295,11 +41272,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       if (!liveData) liveData = {};
       liveData.hooks = body.hooks;
-      syncHooksToSafetyState(body.hooks);
+      liveRenderFp.snapshot = liveRenderFp.safety = null;
       renderSafety();
       const mod = (body.hooks.modules || []).find((m) => m.key === hookKey);
-      const label = (mod && mod.label) ? mod.label : hookKey;
-      showToast(label + (nextEnabled ? " enabled" : " disabled"));
+      if (!mod || mod.enabled !== nextEnabled || body.hooks.available !== true) {
+        showToast("Guard preference saved. Current settings unavailable.");
+        return;
+      }
+      const label = mod.label || hookKey;
+      showToast(label + " preference saved. Enforcement unverified.");
     } catch (err) {
       if (triggerBtn) {
         triggerBtn.setAttribute("aria-checked", String(!!prevEnabled));
@@ -43145,15 +43126,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     state.machines = buildLiveMachines(data);
     populateComposerComputers((data && data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : []);
 
-    // Sync real hooks -> safety & proEnv
     const hooks = data.hooks || {};
-    const hookMods = Array.isArray(hooks.modules) ? hooks.modules : [];
-    const byKey = {};
-    hookMods.forEach((m) => { byKey[m.key] = !!m.enabled; });
-    state.hooksEnabled = hooks.enabled !== false;
-    state.safety.protectFiles = byKey.guard_paths != null ? byKey.guard_paths : true;
-    state.safety.confirmLive = byKey.guard_protected_branches != null ? byKey.guard_protected_branches : true;
-    state.safety.redactSecrets = byKey.guard_commands != null ? byKey.guard_commands : true;
+    const hookMods = guardModules(hooks);
 
     // Real audit log from run-log.jsonl
     const rawAudit = Array.isArray(data.audit_log) ? data.audit_log : [];
@@ -43257,13 +43231,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         cron: "native Rust :39180 · live poll 5s",
         active: true,
         next: "poll " + fmtClockShort(data.generated_at)
-      },
-      {
-        id: "live-auto-clear",
-        name: "Coordinator Auto-Clear / Auto-Restore",
-        cron: "hooks-config.json · role:" + (hooks.role || "coordinator"),
-        active: !!(byKey.auto_clear && byKey.auto_restore),
-        next: (hooks.active_count || 0) + "/" + (hooks.total_count || 0) + " hooks ON"
       }
     ];
 
@@ -43277,8 +43244,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     ].concat(hookMods.map((m) => ({
       id: "hk-" + m.key,
       name: "hook/" + m.key,
-      desc: m.desc,
-      enabled: !!m.enabled
+      desc: "Guard preference · enforcement unverified",
+      guard: true,
+      enabled: m.enabled
     })));
 
     // Real installed skills
@@ -43336,7 +43304,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     const safetyFp = state.hooksEnabled + "|" + fwSliceFingerprint({
-      safety: state.safety,
+      cached: liveUsingCachedSnapshot,
       hooks: data && data.hooks,
       audit: state.audit
     });
@@ -43438,6 +43406,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveConsecutiveErrors += 1;
       liveFetchErr = String(err && err.message ? err.message : err);
+      liveRenderFp.snapshot = liveRenderFp.safety = null;
+      renderGuardSettings();
       const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
       const markedOffline = browserOffline || liveConsecutiveErrors >= LIVE_OFFLINE_FAILURE_THRESHOLD;
       if (markedOffline) {
@@ -50328,7 +50298,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     bar.append(st, btns);
     sec.appendChild(bar);
 
-    // Insert unified Routing Rules panel right before Recent Hook Audit
+    // Insert unified Routing Rules panel right before Recent Run Log
     const auditPanel = document.querySelector('#tab-safety [data-min-id="safety-audit"]');
     if (auditPanel && auditPanel.parentElement) auditPanel.parentElement.insertBefore(sec, auditPanel);
     else tab.appendChild(sec);
@@ -61224,7 +61194,14 @@ function subsCardPreview(item) {
             format: "fw-info-export/1-client-fallback",
             exported_at: new Date().toISOString(),
             sections,
-            agent_files: sections.includes("agent_files") ? { skills_count: Array.isArray(ld.skills) ? ld.skills.length : 0, hooks: ld.hooks ? { enabled: ld.hooks.enabled, active_count: ld.hooks.active_count, total_count: ld.hooks.total_count } : null } : undefined,
+            agent_files: sections.includes("agent_files") ? {
+              skills_count: Array.isArray(ld.skills) ? ld.skills.length : 0,
+              hooks: ld.hooks ? {
+                enabled: ld.hooks.enabled,
+                selected_count: ld.hooks.selected_count,
+                total_count: ld.hooks.total_count
+              } : null
+            } : undefined,
             machines: sections.includes("machines") ? ((ld.fleet && ld.fleet.nodes) || ld.machines || []) : undefined,
             pipeline: sections.includes("pipeline") ? { parts: pipeline, gate_queue: ld.gate_queue || null, open_prs: ld.open_prs || ld.prs || [] } : undefined
           };
@@ -61441,10 +61418,16 @@ function subsCardPreview(item) {
       },
       engineer: {
         lead: "Fleet Watch is a local orchestration dashboard for AI coding CLIs (Claude Code, Codex, Gemini) and local models (Bonsai, Ollama). It routes prompts, paces usage against your plan limits, and shows agents, gates and PRs in one live view.",
-        points: ["24/7 Loop keeps queued work moving as capacity becomes available.", "Per-task model and effort routing: auto-generated or hand-picked.", "Per-provider pacing: auto, burn, hold, catch-up or slow.", "Agents, subagents, schedules and gates stream live from the local server.", "Every hook and module has its own on/off switch."]
+        points: [
+          "24/7 Loop keeps queued work moving as capacity becomes available.",
+          "Per-task model and effort routing: auto-generated or hand-picked.",
+          "Per-provider pacing: auto, burn, hold, catch-up or slow.",
+          "Agents, subagents, schedules and gates stream live from the local server.",
+          "Guard switches require separate client registration."
+        ]
       },
       complex: {
-        lead: "Fleet Watch is the control plane for a multi-provider agent fleet: routing, pacing, gates, schedules, RAG and hooks on one local server, with every module toggleable and every number taken from live data.",
+        lead: "Fleet Watch is the control plane for a multi-provider agent fleet: routing, pacing, gates, schedules, RAG and hooks on one local server, with separate client registration for hooks.",
         points: ["24/7 Loop keeps queued work moving as capacity becomes available.", "Custom per-task routing with effort tiers; falls back to auto when a provider drops.", "Weekly-pace balancer with a 5-hour reserve and a hard cap per provider.", "Schedules, Coach lessons, skills, stores, hooks and board settings export and import as Markdown.", "Unknown is shown as unknown, never as a made-up zero."]
       }
     },
@@ -61491,10 +61474,10 @@ function subsCardPreview(item) {
       pacingMissing: "Pacing settings are unavailable (the server didn't return them).",
       pacingSaved: "{name} pacing set to {mode}.",
       modulesTitle: "Modules",
-      modulesHint: "Each safety and automation module can be turned on or off.",
+      modulesHint: "Guard preferences require an enabled config and client registration. Enforcement is unverified.",
       modulesMissing: "Module list is unavailable (the server didn't return it).",
-      offConfirm: "Turn off \"{name}\"? Fleet Watch stops running this module until you turn it back on.",
-      moduleSaved: "{name} turned {state}.",
+      offConfirm: "Save the off preference for {name}?",
+      moduleSaved: "{name} preference saved as {state}.",
       loading: "Loading…",
       loadFailed: "Couldn't load: {err}",
       saveFailed: "Not saved: {err}"
@@ -62126,9 +62109,16 @@ function subsCardPreview(item) {
     msg.setAttribute("aria-live", "polite");
     sec.append(rows, msg);
     getJson(CFG.api.live).then((j) => {
-      const mods = j && j.hooks && Array.isArray(j.hooks.modules) ? j.hooks.modules : null;
+      const hooks = j?.hooks;
+      const mods = hooks?.available && Array.isArray(hooks.modules)
+        ? hooks.modules.filter(m => ["guard_commands", "guard_protected_branches",
+          "guard_paths"].includes(m?.key) && typeof m.enabled === "boolean") : [];
       msg.textContent = "";
-      if (!mods || !mods.length) { msg.textContent = S.modulesMissing; setTone(msg, "warn"); return; }
+      if (!mods.length) { msg.textContent = S.modulesMissing; setTone(msg, "warn"); return; }
+      if (hooks.enabled !== true) {
+        rows.appendChild(el("p", "fwt-check-sub", hooks.enabled === false
+          ? "Global guard config off" : "Global guard config unknown"));
+      }
       mods.forEach((m) => {
         if (!m || typeof m.key !== "string") return;
         const name = m.label || m.key;
@@ -78501,7 +78491,7 @@ function openServerOrigin(raw) {
           hooks_summary: (ld && ld.hooks) ? {
             enabled: ld.hooks.enabled,
             available: ld.hooks.available,
-            active_count: ld.hooks.active_count,
+            selected_count: ld.hooks.selected_count,
             total_count: ld.hooks.total_count,
             modules: ld.hooks.modules
           } : null,
@@ -82547,15 +82537,11 @@ function openServerOrigin(raw) {
 
       if (subKey === "hooks") {
         candidates.push(d.hooks, d.toggles);
-        if (d.hooks && typeof d.hooks.active_count === "number") {
-          statusTxt = d.hooks.active_count + "/" + (d.hooks.total_count != null ? d.hooks.total_count : d.hooks.active_count) + " active";
-        } else if (d.hooks && typeof d.hooks.available === "boolean") {
-          statusTxt = d.hooks.available ? "live" : "off";
-        }
+        statusTxt = d.hooks?.available ? "settings" : "unknown";
       } else if (subKey === "safety") {
         candidates.push(d.safety, d.toggles, d.hooks);
         if (d.safety && d.safety.status) statusTxt = String(d.safety.status);
-        else if (d.hooks && typeof d.hooks.enabled === "boolean") statusTxt = d.hooks.enabled ? "active" : "paused";
+        else statusTxt = d.hooks?.available ? "settings" : "unknown";
       } else if (subKey === "schedules") {
         candidates.push(d.fw_schedules, d.schedules, d.scheduled_tasks);
         const cnt = Array.isArray(d.scheduled_tasks) ? d.scheduled_tasks.length
@@ -82598,8 +82584,8 @@ function openServerOrigin(raw) {
     const DEFAULT_REL_FILES = {
       schedules: "schedules.json",
       rag: "rag/index.json",
-      hooks: "hooks-config.json",
-      safety: "hooks-config.json",
+      hooks: "daemon/hooks_toggles.json",
+      safety: "daemon/hooks_toggles.json",
       pace: "team_gate.json",
       token_mode: "toggles.json",
       services: "status.json",
@@ -83739,12 +83725,16 @@ function openServerOrigin(raw) {
       nameEl.textContent = schema.titleOf(entry);
 
       const stateTag = document.createElement("span");
-      stateTag.className = "tag mono " + (enabled ? "ok" : "");
-      stateTag.textContent = enabled ? "ACTIVE" : "PAUSED";
+      const localRule = domainKey === "hooks" || domainKey === "safety";
+      stateTag.className = "tag mono " + (enabled && !localRule ? "ok" : "");
+      stateTag.textContent = localRule
+        ? (enabled ? "Selected locally" : "Off locally")
+        : (enabled ? "ACTIVE" : "PAUSED");
 
       const syncTag = document.createElement("span");
       syncTag.className = "tag mono " + (entry.sync_target === "daemon" ? "accent" : "");
-      syncTag.textContent = entry.sync_target === "daemon" ? "Daemon" : "Local";
+      syncTag.textContent = localRule ? "No enforcement"
+        : entry.sync_target === "daemon" ? "Daemon" : "Local";
 
       top.append(nameEl, stateTag, syncTag);
 
