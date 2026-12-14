@@ -188,3 +188,27 @@ test("overlapping saves: an older response landing after a newer confirmed save 
   assert.equal(h.adv.anthropic.pacing, "burn");
   assert.deepEqual(active(c), ["burn"]);
 });
+
+test("overlapping saves: Burn failing before an older Hold succeeds leaves cache and selector on Hold", async () => {
+  const gates = {};
+  const h = harness({
+    fetchImpl: async (url, init) => {
+      const mode = JSON.parse(init.body).mode;
+      await new Promise((r) => { gates[mode] = r; });
+      return mode === "burn" ? resp(500, { error: { code: "config_write_failed" } }) : resp(200, {});
+    },
+  });
+  const c = h.cards.anthropic;
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  const holdSave = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "burn"));
+  const burnSave = h.ctx.saveAdv("anthropic", { pacing: "burn" }, c);
+  gates.burn(); await burnSave;
+  assert.deepEqual(active(c), ["burn"], "Hold still pending: the newer click is untouched");
+  assert.match(c.flag.textContent, /config_write_failed/);
+  gates.hold(); await holdSave;
+  assert.equal(h.adv.anthropic.pacing, "hold", "late Hold 200 is cached");
+  assert.deepEqual(active(c), ["hold"], "selector reconciles to the confirmed Hold, not Auto");
+  assert.match(c.flag.textContent, /config_write_failed/, "older success never clobbers the newest save's status");
+  assert.doesNotMatch(c.flag.textContent, /saved to daemon/);
+});

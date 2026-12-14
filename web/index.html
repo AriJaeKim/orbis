@@ -48825,7 +48825,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on));
     });
   }
-  const pacingSeq = {}, pacingDone = {};
+  const pacingSeq = {}, pacingDone = {}, pacingPend = {};
   let pacingEpoch = 0, pacingSaves = 0; /* a hydrate that overlaps a save is stale: it must not overwrite the save */
   async function hydratePacing() {
     if (FWX_DEMO || pacingSaves) return;
@@ -48849,20 +48849,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const flag = card && card.querySelector("[data-fwx-saved]");
     const say = (t) => { if (flag) flag.textContent = t; };
     if (Object.prototype.hasOwnProperty.call(patch, "pacing")) {
-      /* Per-provider sequence: only the newest save may reconcile the selector, and a response older than an
-         already-confirmed save never overwrites the confirmed cache. A failure reverts to the latest confirmed mode. */
+      /* Older responses never overwrite a newer confirmed cache or the newest status;
+         the selector reconciles to the confirmed mode once no save is pending. */
       const seq = pacingSeq[id] = (pacingSeq[id] || 0) + 1;
       say("Saving pacing…");
-      pacingSaves++; pacingEpoch++;
-      const r = await postPacing(id, patch.pacing).finally(() => { pacingSaves--; pacingEpoch++; });
+      pacingSaves++; pacingEpoch++; pacingPend[id] = (pacingPend[id] || 0) + 1;
+      const r = await postPacing(id, patch.pacing).finally(() => {
+        pacingSaves--; pacingEpoch++; pacingPend[id]--;
+      });
       if (r.ok && seq > (pacingDone[id] || 0)) {
         pacingDone[id] = seq;
         adv[id] = Object.assign(provAdv(id), { pacing: patch.pacing });
         store.set(KEYS.adv, adv);
       }
-      if (r.ok) say("✓ Pacing saved to daemon " + clock());
-      else say("⚠ " + r.msg);
-      if (card && seq === pacingSeq[id]) showPacing(card, provAdv(id).pacing);
+      if (seq === pacingSeq[id]) say(r.ok ? "✓ Pacing saved to daemon " + clock() : "⚠ " + r.msg);
+      if (card && !pacingPend[id]) showPacing(card, provAdv(id).pacing);
       return;
     }
     adv[id] = Object.assign(provAdv(id), patch);
