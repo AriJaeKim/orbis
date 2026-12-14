@@ -57,7 +57,7 @@ test("rejects corrupt storage and leaves rows intact on failed writes", () => {
   assert.equal(rows.length, 1);
 });
 
-function editor(profiles = [], phone) {
+function editor(profiles = [], phone, fetch) {
   const events = [];
   const location = { origin: "https://current.example", assign: url => events.push(["open", url]) };
   const localStorage = new Map([["orbis.environmentProfiles.v1", JSON.stringify(profiles)]]);
@@ -73,7 +73,9 @@ function editor(profiles = [], phone) {
     };
   }
   node("form").elements = Object.fromEntries(Object.keys(profile).map(key => [key, node(key)]));
+  node("settingsBuildName").textContent = html.match(/id="settingsBuildName">([^<]*)</)[1];
   const page = {
+    fetch, AbortSignal,
     URL, location, localStorage, window: { location, FleetWatchPhone: phone },
     document: { getElementById: node }, Option: class {}, fwVisibleInterval() {},
     FormData: class { constructor(form) {
@@ -85,6 +87,18 @@ function editor(profiles = [], phone) {
   node("environmentBadge").onclick();
   return { nodes, events, localStorage };
 }
+
+test("About shows the running daemon version only after health confirms it", async () => {
+  const release = fs.readFileSync(require.resolve("../VERSION"), "utf8").trim();
+  for (const [version, expected] of [[release, "Orbis v" + release], ["v1.2.3", "Orbis v1.2.3"], ["invalid", "Orbis"]]) {
+    const { nodes } = editor([], undefined, async url => ({
+      ok: url === "/v1/health", json: async () => ({ version }),
+    }));
+    assert.equal(nodes.settingsBuildName.textContent, "Orbis");
+    await new Promise(setImmediate);
+    assert.equal(nodes.settingsBuildName.textContent, expected);
+  }
+});
 
 test("saving a profile enables same-tab switching and persists on the phone first", () => {
   const { nodes, events } = editor([], { setServerUrl(url) { events.push(["save", url]); return true; } });

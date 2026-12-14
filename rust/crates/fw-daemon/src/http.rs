@@ -7952,7 +7952,7 @@ mod tests {
         let b = body(&r);
         assert_eq!(b["ok"], true);
         assert_eq!(b["schema_version"], 1);
-        assert_eq!(b["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(b["version"], include_str!("../../../../VERSION").trim());
         assert_eq!(b["environment"], ENVIRONMENT_PRODUCTION);
     }
 
