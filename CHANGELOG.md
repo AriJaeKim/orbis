@@ -4,6 +4,10 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
+### Added
+
+- **OSS Competitor & Ecosystem Harvest loop:** Opt-in weekly, read-only Improvement Loop (`oss_competitor_harvest`) that watches open-source competitors for permissively licensed code or crates. Its non-overridable license gate (MIT, Apache-2.0, BSD-2/3-Clause, ISC, CC0-1.0, Unlicense only; never GPL/AGPL/LGPL, source-available or unlicensed code) is prepended to every run, even with a custom prompt, and the dispatched prompt is capped at 6144 bytes.
+
 ### Fixed
 
 - **Android Main Console bubble and notifications (0.2.1):** Main Console conversation notifications now post whenever Android notifications are allowed, even under the Android 12+ and One UI default "Selected conversations can bubble". The old gate refused to post the first notification, so the conversation channel never existed and could never be selected. The app also asks for `POST_NOTIFICATIONS` once on first launch, creates the Orbis Messages channel when it is granted, resumes a pending **Float as Bubble**, and only suppresses the shade notification when Android will show an expanded bubble.

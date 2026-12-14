@@ -18,6 +18,7 @@ use crate::{
     },
     toggles::validate_provider_key,
 };
+use crate::oss_harvest::{OSS_HARVEST_CRON_UTC, OSS_HARVEST_ID, OSS_HARVEST_PROMPT};
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
@@ -485,6 +486,15 @@ pub const LOOP_CATALOG: &[LoopCatalogSpec] = &[
         description: "Compares token-efficiency features and workflow capabilities against external tooling.",
         default_enabled: false,
         default_cadence: "0 */12 * * *",
+        default_provider: "auto",
+    },
+    LoopCatalogSpec {
+        id: OSS_HARVEST_ID,
+        category: LoopCategory::Improvement,
+        name: "OSS Competitor & Ecosystem Harvest",
+        description: "Weekly read-only watch of open-source competitors for permissively licensed code or crates Orbis can adopt.",
+        default_enabled: false,
+        default_cadence: OSS_HARVEST_CRON_UTC,
         default_provider: "auto",
     },
     // 24/7 Autopilot Loops (`category: "autopilot"`)
@@ -1087,6 +1097,7 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
             .or_else(|| match spec.id {
                 AUDITOR_ID => Some(AUDITOR_PROMPT.to_owned()),
                 CALIBRATION_ID => Some(CALIBRATION_PROMPT.to_owned()),
+                OSS_HARVEST_ID => Some(OSS_HARVEST_PROMPT.to_owned()),
                 _ => None,
             }),
         has_override,
@@ -1512,6 +1523,7 @@ mod tests {
                 "docs_links_hygiene",
                 "oss_privacy_security",
                 "competitor_parity",
+                OSS_HARVEST_ID,
             ]
         );
         assert_eq!(
@@ -1927,9 +1939,9 @@ mod tests {
         assert_eq!(catalog_resp.status, 200);
         let body = parsed_body(&catalog_resp);
         assert_eq!(body["schema_version"], SCHEMA_VERSION);
-        assert_eq!(body["groups"]["improvement"].as_array().unwrap().len(), 7);
+        assert_eq!(body["groups"]["improvement"].as_array().unwrap().len(), 8);
         assert_eq!(body["groups"]["autopilot"].as_array().unwrap().len(), 7);
-        assert_eq!(body["loops"].as_array().unwrap().len(), 14);
+        assert_eq!(body["loops"].as_array().unwrap().len(), 15);
 
         let calibration = body["groups"]["autopilot"]
             .as_array()
@@ -1959,9 +1971,9 @@ mod tests {
         );
         assert_eq!(filtered.status, 200);
         let fbody = parsed_body(&filtered);
-        assert_eq!(fbody["groups"]["improvement"].as_array().unwrap().len(), 7);
+        assert_eq!(fbody["groups"]["improvement"].as_array().unwrap().len(), 8);
         assert_eq!(fbody["groups"]["autopilot"].as_array().unwrap().len(), 0);
-        assert_eq!(fbody["loops"].as_array().unwrap().len(), 7);
+        assert_eq!(fbody["loops"].as_array().unwrap().len(), 8);
         let auditor = fbody["loops"]
             .as_array()
             .unwrap()
@@ -1970,6 +1982,18 @@ mod tests {
             .unwrap();
         assert_eq!(auditor["prompt"], AUDITOR_PROMPT);
         assert_eq!(auditor["enabled"], false);
+        let harvest = fbody["loops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == OSS_HARVEST_ID)
+            .unwrap();
+        assert_eq!(harvest["category"], "improvement");
+        assert_eq!(harvest["enabled"], false);
+        assert_eq!(harvest["opted_in"], false);
+        assert_eq!(harvest["provider"], "auto");
+        assert_eq!(harvest["cadence"], OSS_HARVEST_CRON_UTC);
+        assert_eq!(harvest["prompt"], OSS_HARVEST_PROMPT);
         let audit_update = br#"{"id":"design_cohesiveness_auditor","name":"My design audit","prompt":"Report only verified findings.","category":"autopilot"}"#;
         let update = route_with_modular_choices(
             &req_bytes(

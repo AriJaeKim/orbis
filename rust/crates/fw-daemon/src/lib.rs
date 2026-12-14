@@ -59,6 +59,7 @@ pub mod model_catalog_routes;
 pub mod model_registry;
 pub mod modular_choices;
 pub mod native_harness;
+mod oss_harvest;
 mod pace;
 pub mod pairing_auth;
 mod file_policy;
