@@ -131,6 +131,18 @@ to opt in. An authenticated request to a disabled route returns HTTP 501.
   returns the current bounded tail with `gap: true` and a `gap_reason` of
   `retention_overflow` or `capture_replaced`. Use the new `next_cursor` to
   resume. An invalid cursor returns HTTP 400.
+- `POST /v1/worktrees/prune` requires bearer authentication and an enabled
+  `daemon_worktrees` service. Preview with `{"dry_run":true}`. To remove eligible
+  entries, send `{"dry_run":false}`. Optional `min_idle_secs` overrides the grace
+  period for this request. A preview lists candidate IDs and removes nothing.
+  `GET /v1/worktrees` includes the most recent summary in `last_prune`.
+  With worktrees enabled, `auto_prune` defaults to true, `prune_interval_secs`
+  to 900 and `min_idle_secs` to 1800 in the same configuration section. Set
+  `auto_prune` to false to run cleanup manually. Shared-state instances skip
+  removal. Each pass considers up to 64 direct children, advancing through
+  the root on successive live passes. Only empty unregistered directories
+  and clean, idle linked checkouts with verified commit coverage qualify.
+  Remote checks use local remote-tracking refs and never fetch over the network.
 - `POST /v1/verify` uses `verify_endpoint.enabled` and requires
   `daemon_worktrees`. Send JSON with `worktree_id` and a full lowercase
   `head_sha`. The verifier runs Git's whitespace check on that commit. Optional
