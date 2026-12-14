@@ -50,12 +50,6 @@
       "note": "Verify desktop projects survive a restart."
     },
     {
-      "surface": "API route families", "status": "Partially Wired / Drifted", "items": ["/v1/colab"],
-      "source": "desktop/src/components/colab-controls/colabControlsApi.ts",
-      "source_token": "response = await fetchImpl(path, {",
-      "note": "Verify native access to the same-origin Colab API."
-    },
-    {
       "surface": "API route families", "status": "Partially Wired / Drifted", "items": ["/v1/updater"],
       "source": "desktop/src/UpdatesPanel.tsx",
       "source_token": "This window never rolls back.",

@@ -25,7 +25,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **103 of 226** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **173** entries. Manifest overrides determine **93** entries.
+Found client requests for **100 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **174** entries. Manifest overrides determine **92** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -86,7 +86,6 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | API route families | `v1/worktrees` | [worktrees.rs](../rust/crates/fw-daemon/src/worktrees.rs) · Confirm worktree management is enabled. |
 | API route families | `api/hooks` | [web_host_routes.rs](../rust/crates/fw-daemon/src/web_host_routes.rs) · An overlay write cannot establish hook registration. |
 | API route families | `v1/projects` | [App.tsx](../desktop/src/App.tsx) · Verify desktop projects survive a restart. |
-| API route families | `v1/colab` | [colabControlsApi.ts](../desktop/src/components/colab-controls/colabControlsApi.ts) · Verify native access to the same-origin Colab API. |
 | API route families | `v1/updater` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Desktop rollback requires a separate command. |
 | API route families | 20 entries | [http.rs](../rust/crates/fw-daemon/src/http.rs) · Compatibility and duplicate paths. Check consumers before retiring aliases. |
 | API route families | `v1/schedules`, `v1/loops` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Distinguish enrollment, recording and actual execution. |
