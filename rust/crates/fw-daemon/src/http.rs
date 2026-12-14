@@ -916,6 +916,9 @@ enum Resource<'a> {
     WorktreeDiff(&'a str),
     Reviews,
     Review(&'a str),
+    Backlog,
+    BacklogClose,
+    BacklogSummary,
     FeatureRequests,
     FeatureRequest(&'a str),
     ModelRegistry,
@@ -1229,10 +1232,11 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/verify" => Some(Resource::Verify),
         "/v1/reviews" => Some(Resource::Reviews),
         "/v1/worktrees" => Some(Resource::Worktrees),
-        "/v1/feature-requests"
-        | "/api/feature-requests"
-        | "/v1/backlog"
-        | "/api/backlog" => Some(Resource::FeatureRequests),
+        "/v1/feature-requests" | "/api/feature-requests" => Some(Resource::FeatureRequests),
+        "/api/backlog" | "/v1/backlog" => Some(Resource::Backlog),
+        "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
+        _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
         _ => {
             if let Some(name) = path.strip_prefix(crate::mcp_manager::SERVER_PREFIX) {
                 return Some(Resource::McpServer(name));
@@ -1309,8 +1313,6 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(id) = path
                 .strip_prefix("/v1/feature-requests/")
                 .or_else(|| path.strip_prefix("/api/feature-requests/"))
-                .or_else(|| path.strip_prefix("/v1/backlog/"))
-                .or_else(|| path.strip_prefix("/api/backlog/"))
             {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::FeatureRequest(id));
@@ -1484,7 +1486,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
-        | Resource::PreviewStatus => ALLOW,
+        | Resource::BacklogSummary | Resource::PreviewStatus => ALLOW,
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1494,7 +1496,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagRebuild
         | Resource::RagSync
         | Resource::Worktrees => "GET, HEAD, POST",
-        Resource::FeatureRequests => "GET, HEAD, POST",
+        Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
         Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
         Resource::AdHocThread(_) => "GET, HEAD, DELETE",
@@ -1531,7 +1533,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagSyncConfig => "POST",
+        | Resource::BacklogClose | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
@@ -1662,7 +1664,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
-        | Resource::PreviewStatus => matches!(method, "GET" | "HEAD"),
+        | Resource::BacklogSummary | Resource::PreviewStatus => matches!(method, "GET" | "HEAD"),
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1674,7 +1676,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Worktrees => {
             matches!(method, "GET" | "HEAD" | "POST")
         }
-        Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::AdHocThreads => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Thread(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::AdHocThread(_) => matches!(method, "GET" | "HEAD" | "DELETE"),
@@ -1709,7 +1711,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagSyncConfig => {
+        | Resource::BacklogClose | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
@@ -1863,7 +1865,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::DiagnosticsExport => {
             crate::export_import_routes::MAX_DIAGNOSTICS_EXPORT_BODY_BYTES
         }
-        Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
+        Resource::Backlog | Resource::BacklogClose | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
         Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
@@ -2439,7 +2441,7 @@ fn representation(
         | Resource::WorktreeDiff(_)
         | Resource::Reviews
         | Resource::Review(_)
-        | Resource::FeatureRequests
+        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
         | Resource::FeatureRequest(_)
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
@@ -2964,7 +2966,7 @@ fn preflight_head<'a>(
                 | Resource::ColabClearLock
                 | Resource::ColabSettings
                 | Resource::RegressionSummary
-                | Resource::FeatureRequests
+                | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
                 | Resource::FeatureRequest(_)
                 | Resource::Projects
                 | Resource::Project(_)
@@ -6013,10 +6015,10 @@ fn respond_preflighted(
         );
     }
     if res == Resource::LoopsCatalog {
-        return respond_loops_catalog(head, modular_choices);
+        return respond_loops_catalog(head, modular_choices, schedules);
     }
     if res == Resource::LoopsToggle {
-        return respond_loops_toggle(head, modular_choices, now);
+        return respond_loops_toggle(head, modular_choices, schedules, now);
     }
     if res == Resource::AutoPolicy {
         return respond_auto_policy(head, auto_policy, now);
@@ -6097,6 +6099,9 @@ fn respond_preflighted(
     }
     if matches!(res, Resource::Reviews | Resource::Review(_)) {
         return respond_review(res, head, worktrees, token, now);
+    }
+    if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose) {
+        return crate::backlog::respond(head, feature_requests);
     }
     if matches!(
         res,
@@ -7868,6 +7873,7 @@ impl Drop for LoopbackServer {
 
 #[cfg(test)]
 mod tests {
+    include!("backlog/http_tests.rs");
     use std::net::TcpStream;
     use super::*;
 
@@ -14799,6 +14805,120 @@ mod tests {
         body(&r)["schedule"].clone()
     }
 
+    fn send_loops(
+        access: Option<&ScheduleAccess>,
+        choices: &ModularChoicesStore,
+        raw: &[u8],
+    ) -> Response {
+        let (s, p) = (status(), providers());
+        route_full(
+            raw,
+            &Snapshot {
+                status: &s,
+                providers: &p,
+            },
+            RouteServices {
+                schedules: access,
+                modular_choices: Some(choices),
+                ..RouteServices::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            at(NOW),
+        )
+    }
+    fn loop_row(catalog: &Value, id: &str) -> Value {
+        catalog["loops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn loops_catalog_reports_enrolled_loops_inactive_when_nothing_executes() {
+        let dir = crate::storage::tests::temp_root("fw-http-loops-honest");
+        let choices = ModularChoicesStore::new(&dir);
+        let hdr = schedule_auth();
+        let toggle = json!({"id": "rag_quality", "enabled": true}).to_string();
+        let (record_only, _) = ready_schedules();
+        let capture = Arc::new(ExecutingProbe);
+        let executing = ScheduleAccess::Ready(Arc::new(ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(capture),
+        )));
+        let cases: [(Option<&ScheduleAccess>, bool, &str); 4] = [
+            (Some(&record_only), false, "record_only"),
+            (Some(&ScheduleAccess::Disabled), false, "disabled"),
+            (None, false, "disabled"),
+            (Some(&executing), true, "executing"),
+        ];
+        for (access, runs, mode) in cases {
+            let toggled = send_loops(
+                access,
+                &choices,
+                &post("/v1/loops/toggle", &hdr, toggle.as_bytes()),
+            );
+            assert_eq!(toggled.status, 200, "{}", body(&toggled));
+            let toggled = body(&toggled);
+            assert_eq!(toggled["loop"]["enabled"], true);
+            assert_eq!(toggled["loop"]["effective_active"], runs, "{mode}");
+            assert_eq!(toggled["scheduler"]["mode"], mode);
+
+            let catalog = body(&send_loops(
+                access,
+                &choices,
+                &get("/v1/loops/catalog", &hdr),
+            ));
+            assert_eq!(catalog["scheduler"]["executes"], runs, "{mode}");
+            let row = loop_row(&catalog, "rag_quality");
+            assert_eq!(
+                (row["enabled"].clone(), row["opted_in"].clone()),
+                (json!(true), json!(true))
+            );
+            assert_eq!(row["effective_active"], runs, "{mode}");
+            if !runs {
+                assert!(
+                    row["inactive_reason"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("scheduler_"),
+                    "{row}"
+                );
+            }
+            // Template-enabled loops with no enrollment are never effective.
+            let template = loop_row(&catalog, "dispatch_queue_tick");
+            assert_eq!(template["enabled"], true);
+            assert_eq!(template["effective_active"], false);
+            assert_eq!(template["inactive_reason"], "not_opted_in");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dispatcher that launches real work (the default `executes() == true`).
+    struct ExecutingProbe;
+    impl crate::schedules::ScheduleDispatcher for ExecutingProbe {
+        fn dispatch(&self, _run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
+            Ok("ok".to_owned())
+        }
+    }
+
+    #[test]
+    fn schedules_list_reports_executes_for_a_wired_dispatcher() {
+        let service = Arc::new(ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(ExecutingProbe),
+        ));
+        let access = ScheduleAccess::Ready(service);
+        let listed = send_schedules(&access, &get(SCHEDULES_PATH, &schedule_auth()));
+        let listed = body(&listed);
+        assert_eq!(listed["scheduler"]["mode"], "executing");
+        assert_eq!(listed["scheduler"]["executes"], true);
+        assert_eq!(listed["scheduler"]["reason"], Value::Null);
+    }
+
     #[test]
     fn schedules_crud_matches_the_wire_contract() {
         let (access, service) = ready_schedules();
@@ -14813,6 +14933,13 @@ mod tests {
                 "schema_version": 1,
                 "schedules": [],
                 "counts": {"total": 0, "active": 0, "paused": 0, "completed": 0},
+                "scheduler": {
+                    "mode": "record_only",
+                    "executes": false,
+                    "degraded": false,
+                    "reason": "no prompt executor is wired; due runs are recorded but launch nothing",
+                    "last_tick": null,
+                },
             })
         );
 
@@ -14868,7 +14995,7 @@ mod tests {
         let listed = send_schedules(&access, &get(SCHEDULES_PATH, &hdr));
         assert_eq!(listed.status, 200);
         let listed = body(&listed);
-        assert_eq!(listed.as_object().unwrap().len(), 3, "{listed}");
+        assert_eq!(listed.as_object().unwrap().len(), 4, "{listed}");
         assert_eq!(listed["schema_version"], 1);
         assert_eq!(
             listed["counts"],

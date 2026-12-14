@@ -51120,14 +51120,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const tag = card.querySelector(".fws-tag");
     if (!list || !tag) return;
     const items = st && Array.isArray(st.items) ? st.items : (st && Array.isArray(st.schedules) ? st.schedules : null);
-    const sig = items ? JSON.stringify(items) : "none";
+    const sched = st && typeof st.scheduler === "object" ? st.scheduler : null, idle = !!(sched && sched.executes === false);
+    const sig = items ? JSON.stringify([items, sched]) : "none";
     if (!force && sig === FWS.sig && list.childElementCount) return; // keep buttons stable between identical ticks
     FWS.sig = sig;
     list.replaceChildren();
     if (!items) { tag.textContent = "unavailable"; tag.className = "tag mono fws-tag"; list.appendChild(el("div", "section-sub", "FW schedule store unavailable.")); return; }
     const on = items.filter((i) => fwsEnabled(i)).length;
-    tag.textContent = on + "/" + items.length + " active";
-    tag.className = "tag mono fws-tag " + (on ? "ok" : "");
+    tag.textContent = on + "/" + items.length + (idle ? " enabled · not running" : " active");
+    tag.className = "tag mono fws-tag " + (idle ? "amber" : on ? "ok" : "");
+    if (idle) list.appendChild(el("div", "section-sub", "Saved but NOT running: scheduler is " + String(sched.mode || "inactive").replace(/_/g, " ") + ". " + String(sched.reason || "")));
     if (!items.length) { list.appendChild(el("div", "section-sub", "No FW schedules yet. Tap “+ New Schedule” to add a recurring prompt.")); return; }
     const isCoreLoop = (s) => {
       const n = String(s.name || "").toLowerCase();
@@ -51138,7 +51140,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const isOn = fwsEnabled(s);
       const nextIso = fwsIsoFrom(s.next_run_at, s.next_run_at_ms);
       const running = s.running || s.last_run_status === "running";
-      const stv = running ? ["amber", "RUNNING"] : !isOn ? ["", "PAUSED"] : s.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"];
+      const stv = (isOn && idle) ? ["amber", "NOT RUNNING"] : running ? ["amber", "RUNNING"] : !isOn ? ["", "PAUSED"] : s.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"];
       const row = el("div", "list-row fws-compact-row");
       row.dataset.id = s.id;
       row.setAttribute("role", "button");
@@ -81188,6 +81190,8 @@ function openServerOrigin(raw) {
   ALL_CURATED_LOOPS.forEach((c) => { CURATED_LOOP_BY_ID[c.id] = c; });
 
   let loopsBackendAvailable = false;
+  let loopsScheduler = null; // daemon scheduler status; `executes:false` = saved, not running
+  const loopsNotRunning = () => !!(loopsScheduler && loopsScheduler.executes === false);
   let loopsLiveMap = {};
   let calibrationStatus = null;
   let nativeSchedulesById = {};
@@ -81587,6 +81591,8 @@ function openServerOrigin(raw) {
         cadence,
         provider,
         enabled,
+        runs: live && typeof live.effective_active === "boolean" ? live.effective_active : null,
+        whyOff: (live && live.inactive_reason) || "",
         isCustom,
         hasOverride: Boolean(ov),
         pendingSync: Boolean((ov && ov.pending_sync) || (custom && custom.pending_sync))
@@ -81731,7 +81737,12 @@ function openServerOrigin(raw) {
         store.custom[loopId].pending_sync = false;
         writeLoopOverrides(store);
       }
-      setBothLoopBanners("Saved to daemon · \"" + label + "\" " + (nextEnabled ? "active" : "paused") + ".", "is-ok");
+      const dres = res.data && typeof res.data === "object" ? res.data : {};
+      if (dres.scheduler && typeof dres.scheduler === "object") loopsScheduler = dres.scheduler;
+      const eff = [updatedFromDaemon, dres].find((o) => o && typeof o.effective_active === "boolean");
+      const idle = nextEnabled && ((eff && eff.effective_active === false) || loopsNotRunning()), saved = "Saved to daemon · \"" + label + "\" ";
+      const sc = loopsScheduler || {}, why = String((eff && eff.inactive_reason) || sc.reason || sc.mode || "inactive");
+      setBothLoopBanners(idle ? saved + "enabled but NOT running (" + why.replace(/_/g, " ") + ")." : saved + (nextEnabled ? "active" : "paused") + ".", idle ? "is-warn" : "is-ok");
       toast("Saved to daemon: " + label);
       renderAllLoops();
       return;
@@ -82163,6 +82174,9 @@ function openServerOrigin(raw) {
     prov.className = "tag accent mono";
     prov.textContent = providerDisplayLabel(item.provider);
     pills.append(cad, prov);
+    if (item.enabled === true && item.runs === false) {
+      const idle = document.createElement("span"); idle.className = "tag mono amber"; idle.textContent = "Not running · " + String(item.whyOff || "inactive").replace(/_/g, " "); pills.append(idle);
+    }
     if (item.id === CALIBRATION_LOOP_ID) {
       const measurement = document.createElement("span");
       measurement.className = "tag mono";
@@ -82234,7 +82248,7 @@ function openServerOrigin(raw) {
     const sub = document.createElement("div");
     sub.className = "fw-loop-mini-sub mono";
     sub.textContent = (item.cadence || "—") + " · " + providerDisplayLabel(item.provider)
-      + (item.isCustom ? " · Custom" : (item.pendingSync ? " · Local" : ""));
+      + (item.isCustom ? " · Custom" : (item.pendingSync ? " · Local" : "")) + (item.enabled === true && item.runs === false ? " · not running" : "");
     meta.append(title, sub);
 
     const actions = document.createElement("div");
@@ -82288,20 +82302,14 @@ function openServerOrigin(raw) {
 
     const allItems = impItems.concat(autoItems);
     const total = allItems.length;
-    const activeCount = allItems.filter((x) => x.enabled === true).length;
+    const activeCount = loopsNotRunning() ? 0 : allItems.filter((x) => x.enabled === true && x.runs !== false).length;
     const hasLocalState = allItems.some((x) => x.enabled !== null);
-    const badgeTxt = (loopsBackendAvailable || hasLocalState) ? (activeCount + "/" + total + " active") : (total + " editable");
-    if (loopsStatusTag) {
-      loopsStatusTag.textContent = badgeTxt;
-      loopsStatusTag.className = "tag mono" + (loopsBackendAvailable ? " ok" : (hasLocalState ? " accent" : ""));
-    }
-    if (engLoopsTag) {
-      engLoopsTag.textContent = badgeTxt;
-      engLoopsTag.className = "tag mono" + (loopsBackendAvailable ? " ok" : (hasLocalState ? " accent" : ""));
-    }
-    if (loopsLed) {
-      loopsLed.className = "led " + (loopsBackendAvailable ? "ok" : "accent");
-    }
+    const idleSched = loopsBackendAvailable && loopsNotRunning(), badgeOk = loopsBackendAvailable && !idleSched;
+    const badgeTxt = ((loopsBackendAvailable || hasLocalState) ? (activeCount + "/" + total + " active") : (total + " editable"))
+      + (idleSched ? " · scheduler " + String(loopsScheduler.mode).replace(/_/g, " ") : "");
+    if (loopsStatusTag) { loopsStatusTag.textContent = badgeTxt; loopsStatusTag.className = "tag mono" + (badgeOk ? " ok" : (hasLocalState || idleSched ? " accent" : "")); }
+    if (engLoopsTag) { engLoopsTag.textContent = badgeTxt; engLoopsTag.className = "tag mono" + (badgeOk ? " ok" : (hasLocalState || idleSched ? " accent" : "")); }
+    if (loopsLed) loopsLed.className = "led " + (badgeOk ? "ok" : "accent");
   }
 
   var loopsCatalogLive = false;
@@ -82332,6 +82340,7 @@ function openServerOrigin(raw) {
       });
     }
 
+    loopsScheduler = (res.ok && res.data && res.data.scheduler) || null;
     if (res.ok && res.data && typeof res.data === "object") {
       loopsBackendAvailable = true;
       loopsLiveMap = {};
@@ -82356,7 +82365,8 @@ function openServerOrigin(raw) {
         if (store.custom[gid]) { delete store.custom[gid]; pruned = true; }
       });
       if (pruned) writeLoopOverrides(store);
-      setBothLoopBanners("Synced live loop catalog from /v1/loops/catalog.", "is-ok");
+      if (loopsNotRunning()) setBothLoopBanners("Loops are saved but NOT running: scheduler is " + loopsScheduler.mode + ". " + (loopsScheduler.reason || ""), "is-warn");
+      else setBothLoopBanners("Synced live loop catalog from /v1/loops/catalog.", "is-ok");
     } else {
       loopsBackendAvailable = false;
       catalogImprovement = [];

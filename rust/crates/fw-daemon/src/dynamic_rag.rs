@@ -20,6 +20,7 @@ use std::time::Instant;
 
 mod local;
 mod policy;
+mod receipt;
 mod retrieval;
 mod routing;
 mod stage;
@@ -32,6 +33,7 @@ pub use policy::{
     RagPolicyConfig, RagPolicyError, RagPolicyUpdate, RagUiMode, default_mode_defaults,
 };
 pub(crate) use policy::{validate_label, validate_rag_project_id, validate_slug_id};
+pub use receipt::{ProjectScope, RetrievalReceipt};
 pub use retrieval::{
     CompactQuery, RagHitItem, RagRetrievalOutcome, RagRetriever, RagStageTimings,
     RagVectorProvider, VectorFallbackReason, VectorMode, VectorSearch,

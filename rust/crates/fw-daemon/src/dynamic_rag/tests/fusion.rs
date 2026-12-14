@@ -45,7 +45,7 @@ impl RagBackend for GoldenIndex {
         for (path, score) in [("lexical", 99.0), ("both", 5.0)] {
             report.hits.push(crate::live_routes::RagProbeHit {
                 path: path.into(),
-                source: "docs".into(),
+                source: "demo".into(),
                 kind: "file".into(),
                 lines: 1,
                 score: Some(score),
@@ -104,6 +104,11 @@ fn hybrid_compact_consensus_and_skipped_stages() {
     );
     assert_eq!(hits[0].score, 2.0 / 62.0);
     assert!(times.lexical_ms.is_some() && times.vector_ms.is_some() && times.fusion_ms.is_some());
+    let receipt = serde_json::to_value(times.retrieval).unwrap();
+    assert_eq!(
+        receipt.get("embedding_fresh"),
+        Some(&serde_json::Value::Null)
+    );
     let (fallback, absent) = run("missing");
     let (empty, searched) = run("empty");
     assert_eq!(fallback, empty);
