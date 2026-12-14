@@ -679,7 +679,10 @@ pub(crate) fn search_projected(
             }
         });
 
-        for msg in &thread.messages {
+        // Automatic clears retain the transcript for display. Retrieval must not
+        // re-inject pre-clear history or an unverified snapshot into a new prompt.
+        let Ok((history, _)) = thread.verified_history() else { continue };
+        for msg in history {
             if let Some(rf) = role_filter
                 && !msg.role.eq_ignore_ascii_case(rf)
             {
@@ -954,11 +957,24 @@ pub(crate) fn respond_thread_rag_search(
         }
     };
 
-    let threads = match svc.list_threads() {
-        Ok(t) => t,
-        Err(_) => return error(500, "thread_store_error"),
+    let threads = match req.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => match svc.get_thread(id) {
+            Ok(thread) => vec![thread],
+            Err(crate::runner::ServiceError::NotFound(_) | crate::runner::ServiceError::InvalidInput(_)) => Vec::new(),
+            Err(_) => return error(500, "thread_store_error"),
+        },
+        None => match svc.list_threads() {
+            Ok(threads) => threads,
+            Err(_) => return error(500, "thread_store_error"),
+        },
     };
-    let delegates = svc.list_delegates(500).unwrap_or_default();
+    let delegates = if req.include_delegates.unwrap_or(true) && !threads.is_empty()
+        && req.role.as_deref().is_none_or(|r| r.trim().is_empty() || r.trim().eq_ignore_ascii_case("delegate"))
+    {
+        svc.list_delegates(500).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     match search_records(&threads, &delegates, &req) {
         Ok(result) => json_response(200, &json!(result)),

@@ -241,7 +241,7 @@ fn local_colab_controller_start_stop_enforces_cu_cap_and_allowlisted_commands() 
         stderr: String::new(),
     });
     let stopped = ctrl.stop().unwrap();
-    assert_eq!(stopped.status, ColabRuntimeState::Stopped);
+    assert_eq!(stopped.status, ColabRuntimeState::Stopping);
     wait_until(|| !ctrl.is_in_flight() && runner.calls.lock().unwrap().len() == 2);
 
     let calls = runner.calls.lock().unwrap();

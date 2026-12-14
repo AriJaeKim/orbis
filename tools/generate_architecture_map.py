@@ -24,7 +24,7 @@ def table(header, rows):
                       for row in [header, ["---"] * len(header), *rows]])
 
 
-def workspace():
+def workspace_rows():
     # Only the literal members array and target tables used by this workspace.
     manifest = read(ROOT / "rust/Cargo.toml")
     members = re.search(r"(?ms)^members\s*=\s*\[(.*?)\]", manifest)[1]
@@ -50,14 +50,18 @@ def workspace():
                            key=lambda k: (-sizes[k], k))[:3])
         rows.append([name, codes(targets), str(len(sizes) - len({"lib.rs", "main.rs"} & sizes.keys())),
                      codes(f"{k} ({sizes[k]})" for k in keys)])
-    return table(["Crate", "Targets", "Module files", "Entry points and largest sources (lines)"], rows)
+    return rows
+
+
+def workspace():
+    return table(["Crate", "Targets", "Module files", "Entry points and largest sources (lines)"], workspace_rows())
 
 
 def production(path):
     return re.split(r"(?m)^(?:pub\(crate\) )?mod tests\s*\{", read(path), maxsplit=1)[0]
 
 
-def routes():
+def route_groups():
     src = CRATES / "fw-daemon/src"
     dispatch = "\n".join(production(src / n) for n in ("http.rs", "web_host_routes.rs"))
     dispatch = re.sub(r"(?m)^\s*//.*$", "", dispatch)
@@ -73,11 +77,16 @@ def routes():
     for path in sorted(paths):
         _, family, topic, *tail = path.split("/")
         groups[f"/{family}/" + (topic if tail else "(root)")].append(path)
+    return groups
+
+
+def routes():
+    groups = route_groups()
     return table(["Family", "Route literals"], [[k, codes(groups[k])] for k in sorted(groups)])
 
 
-def tools():
-    rows = []
+def tool_groups():
+    groups = {}
     for path in sorted((CRATES / "fw-mcp/src/tools").glob("*.rs")):
         source = production(path)
         descriptors = path.with_suffix("") / "descriptors.rs"
@@ -89,13 +98,22 @@ def tools():
         for block in re.findall(r"const NAMES:.*?=\s*&\[(.*?)\]", source, re.S):
             names.update(re.findall(r'"([a-z_0-9]+)"', block))
         if names:
-            rows.append([path.name, codes(sorted(names))])
+            groups[path.name] = sorted(names)
+    return groups
+
+
+def tools():
+    rows = [[module, codes(names)] for module, names in tool_groups().items()]
     return table(["Module under fw-mcp/src/tools", "Tools (some configuration-dependent)"], rows)
 
 
-def commands():
+def cli_commands():
     cli = production(CRATES / "fw-cli/src/lib.rs").split("match args[0].as_str() {", 1)[1]
-    commands = re.findall(r'(?m)^        "([a-z-]+)" =>', cli.split("other =>", 1)[0])
+    return re.findall(r'(?m)^        "([a-z-]+)" =>', cli.split("other =>", 1)[0])
+
+
+def commands():
+    commands = cli_commands()
     rows = [["fleet-watch", "fw-cli/src/main.rs → lib.rs", codes(commands)]]
     for name in ("fw-daemon", "fw-mcp"):
         entry = f"{name}/src/main.rs"
@@ -104,7 +122,7 @@ def commands():
     return table(["Binary", "Under rust/crates", "Commands or options"], rows)
 
 
-def web():
+def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
     scripts, settings, tabs = [], {}, {}
@@ -122,11 +140,19 @@ def web():
         for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
             tabs.setdefault(tab, number)
         label = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
+        if not label:
+            label = re.search(r'el\("div", (?:\{ class: )?"setting-group-label", '
+                              r'(?:style: "[^"]*" \}, \[)?"([^"]+)"', line)
         if label:
             value = html.unescape(label[1]).strip()
             if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
                 settings.setdefault(value, number)
     contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", page)))
+    return tabs, settings, scripts, contracts
+
+
+def web():
+    tabs, settings, scripts, contracts = web_inventory()
     return "\n\n".join([
         "Main tabs (first button) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
         "### Named scripts",
@@ -145,7 +171,7 @@ def render():
     return f"""# Orbis Application Architecture Map
 
 Generated from repository source. Edit `tools/generate_architecture_map.py` and regenerate.
-For design context see [Architecture](ARCHITECTURE.md).
+See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and [Architecture](ARCHITECTURE.md) for design context.
 
 ## System Topology Diagram
 
@@ -250,27 +276,31 @@ and check that path with `--check --out`. The next enabled RAG sync picks up cha
 """
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=OUTPUT)
+def generate(render, output, title, description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--out", type=Path, default=output)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--strict", action="store_true", help="Exact byte check (also the default for --check)")
     args = parser.parse_args()
     data = render().encode("utf-8")
     if args.check or args.strict:
         if not args.out.is_file():
-            print("Architecture map missing. Run the generator.", file=sys.stderr)
+            print(f"{title} missing. Run the generator.", file=sys.stderr)
             return 1
         old = args.out.read_bytes()
         if old != data:
             line = next((n for n, (a, b) in enumerate(zip(old.splitlines(True), data.splitlines(True)), 1)
                          if a != b), min(len(old.splitlines()), len(data.splitlines())) + 1)
-            print(f"Architecture map drift at line {line} ({len(old)} → {len(data)} bytes). Regenerate.", file=sys.stderr)
+            print(f"{title} drift at line {line} ({len(old)} → {len(data)} bytes). Regenerate.", file=sys.stderr)
             return 1
     else:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_bytes(data)
     return 0
+
+
+def main():
+    return generate(render, OUTPUT, "Architecture map", __doc__)
 
 
 if __name__ == "__main__":

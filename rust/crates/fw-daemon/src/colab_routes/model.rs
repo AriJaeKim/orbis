@@ -9,6 +9,8 @@ pub enum ColabRuntimeState {
     Running,
     Stopped,
     Starting,
+    /// A stop runner is in flight; teardown is not yet verified.
+    Stopping,
     Unknown,
 }
 
@@ -88,6 +90,8 @@ impl ColabStatus {
 }
 
 pub(super) fn sanitize_colab_error_detail(raw: &str) -> Option<String> {
+    let scrubbed = crate::colab_redact::scrub_colab_text(raw);
+    let raw = scrubbed.as_str();
     let mut out = String::new();
     let mut prev_ws = false;
     let mut count = 0usize;
@@ -212,6 +216,12 @@ pub trait ColabController: Send + Sync {
     fn stop(&self) -> Result<ColabStatus, ColabError>;
     /// Update persistent Colab runtime settings (e.g. `always_active`).
     fn update_settings(&self, req: &ColabSettingsRequest) -> Result<ColabStatus, ColabError>;
+    /// Clear a stale admission/teardown lock and `last_error`; `Conflict` while a runner is live.
+    fn clear_lock(&self, _req: &ColabClearLockRequest) -> Result<ColabStatus, ColabError> {
+        Err(ColabError::Unavailable(
+            "clear lock is not supported by this colab controller".into(),
+        ))
+    }
 }
 
 /// Lifecycle action passed to [`ColabProcessRunner`].

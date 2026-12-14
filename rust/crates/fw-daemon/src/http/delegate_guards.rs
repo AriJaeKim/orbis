@@ -1,0 +1,199 @@
+use super::{Response, error};
+use crate::{
+    auto_policy::{AutoDelegateMode, AutoPolicy},
+    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_auto_delegate},
+    live_routes::*,
+    runner::SessionService,
+    web_host_routes::PromptExecutor,
+};
+use chrono::{DateTime, Utc};
+use std::sync::Arc;
+
+// Keep the role check and balancer on the same peer observation.
+struct Eligible(Vec<FleetPeer>);
+impl FleetPeersBackend for Eligible {
+    fn list_peers(&self) -> Vec<FleetPeer> {
+        self.0.clone()
+    }
+}
+
+pub(super) fn admit(
+    policy: &AutoPolicy,
+    prompt: &str,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    now: DateTime<Utc>,
+) -> Result<LiveServices, Response> {
+    let mut services = live.cloned().unwrap_or_default();
+    let hw = services
+        .hardware_prober
+        .as_ref()
+        .map(|p| p.probe_hardware())
+        .unwrap_or_default();
+    let open_prs_in_repo = services.pr_snapshot.as_ref().and_then(|p| {
+        let prs = p
+            .pr_snapshot(services.daemon_dir.as_deref(), now, false)
+            .open_prs;
+        let fetched = DateTime::parse_from_rfc3339(prs.fetched_at.as_deref()?).ok()?;
+        let age = now.signed_duration_since(fetched).to_std().ok()?;
+        if !prs.ok || age >= PR_CACHE_TTL || prs.count? != prs.items.len() {
+            return None;
+        }
+        u32::try_from(prs.count?).ok()
+    });
+    let resources = AutoDelegateResources {
+        ram_pct: hw.ram.used_pct,
+        disk_free_gb: hw.disk_c.free_gb,
+        open_prs_in_repo,
+    };
+    let mut peers = match (&services.fleet_peers, policy.auto_delegate_mode) {
+        (Some(source), AutoDelegateMode::FullFleet) => source.list_peers(),
+        _ => Vec::new(),
+    };
+    let observed: Vec<_> = peers.iter().map(AutoDelegatePeer::from).collect();
+    let decision = evaluate_auto_delegate(
+        policy,
+        &resources,
+        &policy.classify_prompt(prompt, &[]),
+        &observed,
+    );
+    if !decision.allow_delegate {
+        return Err(error(503, &decision.reason));
+    }
+    // A daemon without a loopback executor cannot launch local inference.
+    if let Some(exec) = &svc.loopback_executor {
+        let slots = exec
+            .provider_slot_snapshot()
+            .ok_or_else(|| error(503, "local_requests_unavailable"))?;
+        if slots.local_in_flight >= policy.resource_guards.max_concurrent_local_requests as usize {
+            return Err(error(503, "local_request_limit_reached"));
+        }
+    }
+    peers.retain(|p| {
+        p.online
+            && !p.is_self
+            && decision
+                .eligible_peers
+                .contains(&AutoDelegatePeer::from(p).peer_id)
+    });
+    services.fleet_peers = Some(Arc::new(Eligible(peers)));
+    Ok(services)
+}
+
+#[cfg(test)]
+pub(super) fn healthy() -> LiveServices {
+    sample(Some(20.), Some(200.), Some(0))
+}
+#[cfg(test)]
+pub(super) fn sample(ram: Option<f64>, disk: Option<f64>, count: Option<usize>) -> LiveServices {
+    struct Sample(Option<f64>, Option<f64>, Option<usize>);
+    impl HardwareProbeBackend for Sample {
+        fn probe_hardware(&self) -> HardwareReport {
+            let mut report = HardwareReport::default();
+            report.ram.used_pct = self.0;
+            report.disk_c.free_gb = self.1;
+            report
+        }
+    }
+    impl PrSnapshotBackend for Sample {
+        fn pr_snapshot(
+            &self,
+            _: Option<&std::path::Path>,
+            now: DateTime<Utc>,
+            _: bool,
+        ) -> PrSnapshots {
+            let mut snap = PrSnapshots::unavailable();
+            snap.open_prs.ok = self.2.is_some();
+            snap.open_prs.fetched_at = Some(now.to_rfc3339());
+            snap.open_prs.count = self.2;
+            for number in 1..=self.2.unwrap_or_default() {
+                snap.open_prs.items.push(serde_json::from_value(serde_json::json!({
+                    "number": number, "title": "test"
+                })).unwrap());
+            }
+            snap
+        }
+    }
+    let backend = Arc::new(Sample(ram, disk, count));
+    LiveServices::new()
+        .with_hardware_prober(backend.clone())
+        .with_pr_snapshot(backend)
+}
+
+#[test]
+fn admission_denied_during_merged_fetch_after_open_pr_failure() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    struct Runner {
+        first_fetch: AtomicBool,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl PrCommandRunner for Runner {
+        fn fetch_open_prs_json(&self) -> Option<Vec<u8>> {
+            self.first_fetch.swap(false, Ordering::SeqCst).then(|| b"[]".to_vec())
+        }
+
+        fn fetch_merged_prs_json(&self) -> Option<Vec<u8>> {
+            self.entered.send(()).ok()?;
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .ok()?;
+            Some(b"[]".to_vec())
+        }
+    }
+
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::sync_channel(0);
+    let runner = Runner {
+        first_fetch: AtomicBool::new(true),
+        entered,
+        release: Mutex::new(resume),
+    };
+    let backend = Arc::new(LocalPrSnapshotBackend::with_runner_and_ttl(
+        Some(Arc::new(runner)),
+        PR_CACHE_TTL,
+    ));
+    let live = healthy().with_pr_snapshot(backend.clone());
+    let root = crate::storage::tests::temp_root("failed-pr-refresh");
+    let store = crate::threads::ThreadStore::open(&root).unwrap();
+    let svc = SessionService::new(store, Arc::new(crate::runner::StubAgentRunner::new()));
+    let check = || {
+        admit(
+            &AutoPolicy::default(),
+            "Adjust the palette",
+            &svc,
+            Some(&live),
+            Utc::now(),
+        )
+    };
+
+    backend.pr_snapshot(None, Utc::now(), true);
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while backend.pr_snapshot(None, Utc::now(), false).open_prs.count != Some(0) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(check().is_ok());
+
+    backend.pr_snapshot(None, Utc::now(), true);
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let result = check();
+    release.send(()).unwrap();
+    let denial = result
+        .err()
+        .expect("failed open PR refresh must block admission");
+    assert_eq!(denial.status, 503);
+    let body: serde_json::Value = serde_json::from_slice(&denial.body).unwrap();
+    assert_eq!(body["error"]["code"], "open_prs_unavailable");
+    let _ = std::fs::remove_dir_all(root);
+}

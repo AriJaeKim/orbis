@@ -1,0 +1,75 @@
+/* ── RESPONSIVE (MOBILE-FIRST ZERO HORIZONTAL OVERFLOW 360px-430px) ── */
+
+@media (max-width: 820px) {
+  .prio-main-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .prio-metrics-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 660px) {
+  .swimlane-board {
+    min-width: 0;
+    width: 100%;
+  }
+}
+
+@media (max-width: 560px) {
+  .prio-controls-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .fw-timeline-panel {
+    padding: 10px;
+  }
+
+  .swimlane-axis-row,
+  .swimlane-row {
+    grid-template-columns: 104px minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .swimlane-overlay-guides {
+    left: 112px;
+  }
+
+  .timeline-quota-summary {
+    padding: 10px 12px;
+  }
+
+  .timeline-quota-body {
+    padding: 10px 12px 14px;
+  }
+
+  .maxu-card {
+    padding: 11px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swimlane-bar.is-active .swimlane-bar-dot,
+  .maxu-fill,
+  .timeline-quota-chevron,
+  .fw-hw-toggle,
+  .fw-hw-toggle::after {
+    animation: none;
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .prio-alert,
+  .prio-item-row,
+  .swimlane-bar,
+  .swimlane-zoom-btn,
+  .swimlane-zoom-step,
+  .swimlane-zoom-live,
+  .swimlane-zoom-reset,
+  .fw-tl-tag,
+  .fw-hw-toggle {
+    border: 1px solid CanvasText;
+  }
+}

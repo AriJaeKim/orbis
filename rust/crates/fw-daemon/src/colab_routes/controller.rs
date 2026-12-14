@@ -4,6 +4,8 @@ mod process;
 mod status;
 
 pub use process::StdColabProcessRunner;
+#[cfg(test)]
+pub(super) use process::runner_failure_message;
 use process::validate_colab_command_spec;
 use status::read_strict_json_object;
 
@@ -131,6 +133,7 @@ pub struct LocalColabController {
     runner: Arc<dyn ColabProcessRunner>,
     lock: Mutex<()>,
     in_flight: Arc<Mutex<InFlightState>>,
+    admission_lock_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for LocalColabController {
@@ -162,7 +165,15 @@ impl LocalColabController {
             runner,
             lock: Mutex::new(()),
             in_flight: Arc::new(Mutex::new(InFlightState::default())),
+            admission_lock_path: crate::colab_clear_lock::default_admission_lock_path(),
         }
+    }
+
+    /// Override the shared Colab admission lock path cleared by `POST /v1/colab/clear-lock`.
+    #[must_use]
+    pub fn with_admission_lock_path(mut self, path: Option<PathBuf>) -> Self {
+        self.admission_lock_path = path;
+        self
     }
 
     /// Construct a controller using `<fw_dir>/personal-live/toggles.json` and the default
@@ -310,16 +321,8 @@ impl ColabController for LocalColabController {
                     st.gpu_tier = Some(tier);
                 }
             }
-            Some(ColabAction::Stop) => {
-                if matches!(
-                    st.status,
-                    ColabRuntimeState::Running
-                        | ColabRuntimeState::Starting
-                        | ColabRuntimeState::Unknown
-                ) {
-                    st.status = ColabRuntimeState::Stopped;
-                }
-            }
+            // Teardown is unverified until the stop runner exits: never report `Stopped` early.
+            Some(ColabAction::Stop) => st.status = ColabRuntimeState::Stopping,
             None => {}
         }
         st.last_error = inflight.last_error;
@@ -417,14 +420,7 @@ impl ColabController for LocalColabController {
             match inflight.action {
                 Some(ColabAction::Stop) => {
                     let mut updated = current;
-                    if matches!(
-                        updated.status,
-                        ColabRuntimeState::Running
-                            | ColabRuntimeState::Starting
-                            | ColabRuntimeState::Unknown
-                    ) {
-                        updated.status = ColabRuntimeState::Stopped;
-                    }
+                    updated.status = ColabRuntimeState::Stopping;
                     updated.last_error = inflight.last_error.clone();
                     return Ok(updated);
                 }
@@ -444,14 +440,30 @@ impl ColabController for LocalColabController {
         self.spawn_runner_async(spec)?;
 
         let mut updated = current;
-        if matches!(
-            updated.status,
-            ColabRuntimeState::Running | ColabRuntimeState::Starting | ColabRuntimeState::Unknown
-        ) {
-            updated.status = ColabRuntimeState::Stopped;
-        }
+        updated.status = ColabRuntimeState::Stopping;
         updated.last_error = None;
         Ok(updated)
+    }
+
+    fn clear_lock(&self, _req: &ColabClearLockRequest) -> Result<ColabStatus, ColabError> {
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inflight.action.is_some() {
+                return Err(ColabError::Conflict(
+                    "a colab start/stop runner is still running; wait for it to finish".into(),
+                ));
+            }
+            crate::colab_clear_lock::clear_stale_locks(
+                self.admission_lock_path.as_deref(),
+                &self.fw_dir,
+                &crate::launcher_watch::is_process_alive,
+            )?;
+            inflight.last_error = None;
+        }
+        self.status()
     }
 
     fn update_settings(&self, req: &ColabSettingsRequest) -> Result<ColabStatus, ColabError> {

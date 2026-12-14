@@ -56,6 +56,8 @@ pub(super) fn default_worktree_roots(fw_dir: Option<&Path>) -> Vec<PathBuf> {
     if let Some(fdir) = fw_dir {
         roots.push(fdir.join("worktrees"));
     }
+    // Either conventional location may be absent. Keep inaccessible roots to report errors.
+    roots.retain(|root| !matches!(root.try_exists(), Ok(false)));
     roots
 }
 
@@ -70,17 +72,29 @@ pub(super) fn build_live_worktrees(roots: &[PathBuf]) -> Value {
     let mut collected = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
 
+    let mut ok = !roots.is_empty();
     for root in roots {
         if root.as_os_str().is_empty() || has_parent_dir(root) {
+            ok = false;
             continue;
         }
         if verify_dir_no_reparse(root).is_err() {
+            ok = false;
             continue;
         }
         let Ok(entries) = std::fs::read_dir(root) else {
+            ok = false;
             continue;
         };
-        for entry in entries.take(MAX_WORKTREE_SCAN_ENTRIES).flatten() {
+        for (index, entry) in entries.enumerate() {
+            if index == MAX_WORKTREE_SCAN_ENTRIES {
+                ok = false;
+                break;
+            }
+            let Ok(entry) = entry else {
+                ok = false;
+                continue;
+            };
             let path = entry.path();
             let Some(name_str) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
@@ -89,16 +103,21 @@ pub(super) fn build_live_worktrees(roots: &[PathBuf]) -> Value {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                ok = false;
                 continue;
             };
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 continue;
             }
             if verify_dir_no_reparse(&path).is_err() {
+                ok = false;
                 continue;
             }
             let git_marker = path.join(".git");
-            if std::fs::symlink_metadata(&git_marker).is_err() {
+            if let Err(err) = std::fs::symlink_metadata(&git_marker) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    ok = false;
+                }
                 continue;
             }
             let norm_key = path.to_string_lossy().into_owned();
@@ -141,6 +160,7 @@ pub(super) fn build_live_worktrees(roots: &[PathBuf]) -> Value {
         .collect();
 
     json!({
+        "ok": ok,
         "total_count": total_count,
         "shown_count": items.len(),
         "items": items,

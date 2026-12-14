@@ -164,11 +164,11 @@ impl ColabProcessRunner for StdColabProcessRunner {
             .unwrap_or_default();
 
         if !status.success() {
-            return Err(ColabError::Unavailable(format!(
-                "colab runner exited with status {}",
-                status
-                    .code()
-                    .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+            let code = status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            return Err(ColabError::Unavailable(runner_failure_message(
+                spec, &code, &stdout, &stderr,
             )));
         }
 
@@ -177,5 +177,71 @@ impl ColabProcessRunner for StdColabProcessRunner {
             stdout,
             stderr,
         })
+    }
+}
+
+/// Longest runner-reported reason kept in a failure message, so the log hint survives
+/// `MAX_COLAB_ERROR_DETAIL_CHARS` truncation.
+const MAX_COLAB_RUNNER_REASON_CHARS: usize = 120;
+
+/// The runner's own failure reason: the last stdout JSON object's `error`, or its non-ready
+/// `status` and `reason`; else the last stderr line naming an `...Error:`.
+fn runner_failure_reason(stdout: &str, stderr: &str) -> Option<String> {
+    let from_json = |line: &str| -> Option<String> {
+        let value = serde_json::from_str::<Value>(line).ok()?;
+        let obj = value.as_object()?;
+        let text = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(err) = text("error") {
+            return Some(err.to_owned());
+        }
+        let status = text("status").filter(|s| !s.eq_ignore_ascii_case("ready"))?;
+        Some(text("reason").map_or_else(
+            || format!("runtime {status}"),
+            |reason| format!("runtime {status}: {reason}"),
+        ))
+    };
+    let reason = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .find_map(from_json)
+        .or_else(|| {
+            stderr
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| line.contains("Error:"))
+                .map(str::to_owned)
+        })?;
+    let clean = sanitize_colab_error_detail(&reason)?;
+    Some(clean.chars().take(MAX_COLAB_RUNNER_REASON_CHARS).collect())
+}
+
+/// Actionable `last_error` for a non-zero runner exit: action, exit code, the runner's own
+/// reason when it gave one, and the profile log that holds the full trace.
+pub(in crate::colab_routes) fn runner_failure_message(
+    spec: &ColabCommandSpec,
+    code: &str,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let action = spec.action.as_str();
+    let dir = COLAB_PROFILE_SPECS
+        .iter()
+        .find(|p| p.profile_name == spec.profile)
+        .map_or("qwen4-*-colab-*-warm", |p| p.dir_name);
+    match runner_failure_reason(stdout, stderr) {
+        Some(reason) => format!(
+            "colab {action} failed (exit {code}): {reason}; see ~/.fleet-watch/{dir}/last-error.txt"
+        ),
+        None => {
+            format!("colab {action} failed (exit {code}); see ~/.fleet-watch/{dir}/last-error.txt")
+        }
     }
 }

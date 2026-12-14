@@ -8,9 +8,11 @@
 //! - `POST /v1/colab/start`
 //! - `POST /v1/colab/stop`
 //! - `PATCH /v1/colab/settings`
+//! - `POST /v1/colab/clear-lock` (see [`crate::colab_clear_lock`])
 
 #![forbid(unsafe_code)]
 
+pub use crate::colab_clear_lock::ColabClearLockRequest;
 use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use crate::storage::{
     atomic, ensure_dir_no_reparse, is_reparse_or_symlink, read as storage_read,
@@ -34,6 +36,7 @@ pub const COLAB_STATUS_PATH: &str = "/v1/colab/status";
 pub const COLAB_START_PATH: &str = "/v1/colab/start";
 pub const COLAB_STOP_PATH: &str = "/v1/colab/stop";
 pub const COLAB_SETTINGS_PATH: &str = "/v1/colab/settings";
+pub const COLAB_CLEAR_LOCK_PATH: &str = "/v1/colab/clear-lock";
 
 /// Upper bound on request bodies for Colab control routes (8 KiB).
 pub const MAX_COLAB_BODY_BYTES: usize = 8 * 1024;
@@ -50,7 +53,6 @@ pub const MAX_COLAB_STATE_FILE_BYTES: usize = 256 * 1024;
 const COLAB_WARM_SCRIPT_REL: &str = "tools/qwen4_colab_warm_server.py";
 const COLAB_PROCESS_TIMEOUT: Duration = Duration::from_secs(300);
 const COLAB_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
-
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -58,11 +60,18 @@ mod controller;
 mod handlers;
 mod model;
 
+#[cfg(test)]
+use controller::runner_failure_message;
 pub use controller::{LocalColabController, StdColabProcessRunner};
 pub(crate) use handlers::{
-    respond_colab_settings, respond_colab_start, respond_colab_status, respond_colab_stop,
+    colab_no_controller, map_colab_error, reject_query, respond_colab_settings,
+    respond_colab_start, respond_colab_status, respond_colab_stop, status_json_response,
 };
 pub use model::*;
+
+#[cfg(test)]
+#[path = "colab_routes_hardening_tests.rs"]
+mod hardening_tests;
 
 #[cfg(test)]
 mod tests;

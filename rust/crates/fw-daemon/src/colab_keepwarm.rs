@@ -203,7 +203,10 @@ pub fn evaluate_keepwarm(
 
     match status.status {
         ColabRuntimeState::Running => return KeepWarmDecision::Healthy,
-        ColabRuntimeState::Starting => return KeepWarmDecision::WaitStarting,
+        // A stop in flight is also a wait: never start over unverified teardown.
+        ColabRuntimeState::Starting | ColabRuntimeState::Stopping => {
+            return KeepWarmDecision::WaitStarting;
+        }
         ColabRuntimeState::Stopped | ColabRuntimeState::Unknown => {}
     }
 

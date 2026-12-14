@@ -1,6 +1,6 @@
 use super::*;
 
-use super::super::handlers::map_colab_error;
+use super::super::handlers::COLAB_NO_CONTROLLER_MESSAGE;
 struct SlowMockProcessRunner {
     delay: Duration,
     calls: AtomicUsize,
@@ -104,7 +104,7 @@ fn local_controller_stop_returns_immediately_without_blocking() {
         stop_elapsed < Duration::from_millis(150),
         "stop() blocked for {stop_elapsed:?}"
     );
-    assert_eq!(stopped.status, ColabRuntimeState::Stopped);
+    assert_eq!(stopped.status, ColabRuntimeState::Stopping);
 
     let t1 = Instant::now();
     let live = ctrl.status().expect("status should not block");
@@ -113,7 +113,7 @@ fn local_controller_stop_returns_immediately_without_blocking() {
         status_elapsed < Duration::from_millis(50),
         "status() blocked for {status_elapsed:?} while stop was in-flight"
     );
-    assert_eq!(live.status, ColabRuntimeState::Stopped);
+    assert_eq!(live.status, ColabRuntimeState::Stopping);
 
     wait_until(|| !ctrl.is_in_flight());
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
@@ -231,4 +231,130 @@ fn local_controller_records_and_clears_background_error_and_surfaces_unavailable
     assert!(body_empty["error"].get("message").is_none());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+fn start_spec(profile: &'static str) -> ColabCommandSpec {
+    ColabCommandSpec {
+        program: "python".into(),
+        args: Vec::new(),
+        action: ColabAction::Start,
+        profile,
+        tier: GpuTier::T4,
+    }
+}
+
+#[test]
+fn runner_failure_message_surfaces_the_runner_reason_and_log_path() {
+    let spec = start_spec("t4-qwen4-abliterated");
+    // GuardError JSON on stdout (the warm-server's own failure line).
+    let msg = runner_failure_message(
+        &spec,
+        "1",
+        "noise\n{\"error\": \"Verified idle Colab and 1 CU available balance required\"}\n",
+        "",
+    );
+    assert_eq!(
+        msg,
+        "colab start failed (exit 1): Verified idle Colab and 1 CU available balance required; \
+         see ~/.fleet-watch/qwen4-abliterated-colab-t4-warm/last-error.txt"
+    );
+    // Non-ready result JSON -> status and reason.
+    let msg = runner_failure_message(
+        &spec,
+        "1",
+        r#"{"status": "unverified", "reason": "Teardown unverified; admission remains locked"}"#,
+        "",
+    );
+    assert!(
+        msg.contains("runtime unverified: Teardown unverified; admission remains locked"),
+        "{msg}"
+    );
+    // A ready result never counts as the reason; stderr Error line is used, URLs redacted.
+    let msg = runner_failure_message(
+        &spec,
+        "1",
+        r#"{"status": "ready"}"#,
+        "trace\nColabRequestError: Failed POST https://colab.research.google.com/tun/m/assign?nbh=abc: Service Unavailable\n",
+    );
+    assert!(
+        msg.contains("ColabRequestError: Failed POST <url> Service Unavailable"),
+        "{msg}"
+    );
+    assert!(!msg.contains("nbh=") && !msg.contains("https://"), "{msg}");
+    // No reason at all -> exit code and log path only.
+    assert_eq!(
+        runner_failure_message(&spec, "signal", "", "plain text\n"),
+        "colab start failed (exit signal); see ~/.fleet-watch/qwen4-abliterated-colab-t4-warm/last-error.txt"
+    );
+    // A long reason is clipped so the log hint survives sanitize truncation.
+    let long = format!("{{\"error\": \"{}\"}}", "x".repeat(400));
+    let msg = runner_failure_message(&spec, "1", &long, "");
+    let clipped = sanitize_colab_error_detail(&msg).expect("non-empty");
+    assert!(clipped.ends_with("last-error.txt"), "{clipped}");
+}
+
+#[test]
+fn colab_error_bodies_carry_actionable_messages_and_keep_codes() {
+    let body = |resp: Response| (resp.status, parse_body(&resp));
+    let (status, b) = body(map_colab_error(ColabError::CuBudgetUnknown));
+    assert_eq!(status, 503);
+    assert_eq!(b["error"]["code"], "cu_budget_unknown");
+    assert!(
+        b["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("budget.json")
+    );
+
+    let (status, b) = body(map_colab_error(ColabError::CuCapReached {
+        settled_cu: 30.0,
+        cap_cu: 25.0,
+    }));
+    assert_eq!(status, 409);
+    assert_eq!(b["error"]["code"], "cu_cap_reached");
+    assert_eq!(b["error"]["settled_cu"], 30.0);
+    assert!(
+        b["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("30.00/25.00 CU")
+    );
+
+    let (status, b) = body(map_colab_error(ColabError::Conflict(
+        "colab stop already in progress".into(),
+    )));
+    assert_eq!(status, 409);
+    assert_eq!(b["error"]["code"], "colab_state_conflict");
+    assert_eq!(b["error"]["message"], "colab stop already in progress");
+
+    let (status, b) = body(map_colab_error(ColabError::InvalidRequest(
+        "disallowed colab profile".into(),
+    )));
+    assert_eq!(status, 400);
+    assert_eq!(b["error"]["message"], "disallowed colab profile");
+
+    let (status, b) = body(map_colab_error(ColabError::Internal(" \n ".into())));
+    assert_eq!(status, 500);
+    assert_eq!(b["error"]["code"], "colab_internal_error");
+    assert!(b["error"].get("message").is_none());
+
+    // No controller attached: start explains how to recover, not just a bare code.
+    let (s, p) = empty_snap();
+    let snap = Snapshot {
+        status: &s,
+        providers: &p,
+    };
+    let tok = test_token();
+    let auth = format!("Bearer {TEST_TOKEN}");
+    let resp = route_with_colab(
+        &req_bytes("POST", COLAB_START_PATH, Some(&auth), r#"{"tier":"t4"}"#),
+        &snap,
+        None,
+        Some(&tok),
+        Utc::now(),
+    );
+    let (status, b) = body(resp);
+    assert_eq!(status, 503);
+    assert_eq!(b["error"]["code"], "colab_controller_unavailable");
+    assert_eq!(b["error"]["message"], COLAB_NO_CONTROLLER_MESSAGE);
 }

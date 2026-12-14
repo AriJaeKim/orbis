@@ -1,6 +1,6 @@
 use super::*;
 
-fn status_json_response(status: ColabStatus) -> Response {
+pub(crate) fn status_json_response(status: ColabStatus) -> Response {
     let status = status.sanitized();
     let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
@@ -22,21 +22,45 @@ fn status_json_response(status: ColabStatus) -> Response {
     json_response(200, &payload)
 }
 
-pub(super) fn map_colab_error(err: ColabError) -> Response {
+/// Fixed explanation for `cu_budget_unknown`: the start guard refuses fail-closed.
+const COLAB_CU_BUDGET_UNKNOWN_MESSAGE: &str = "Colab CU budget unknown: no readable CU ledger (~/.fleet-watch/qwen4-*-colab-*-warm/budget.json) or toggles.json; refusing to start fail-closed";
+/// Fixed explanation when the daemon has no Colab controller attached.
+pub(crate) const COLAB_NO_CONTROLLER_MESSAGE: &str =
+    "fw-daemon has no Colab controller attached; restart fw-daemon with its HTTP API enabled";
+
+/// Error body with a daemon-authored `message`. Messages never echo request bytes.
+pub(crate) fn colab_error_message(status: u16, code: &str, message: &str) -> Response {
+    json_response(
+        status,
+        &json!({
+            "schema_version": SCHEMA_VERSION,
+            "error": { "code": code, "message": message }
+        }),
+    )
+}
+
+/// 503 for a daemon without a Colab controller (shared by every Colab route).
+pub(crate) fn colab_no_controller() -> Response {
+    colab_error_message(
+        503,
+        "colab_controller_unavailable",
+        COLAB_NO_CONTROLLER_MESSAGE,
+    )
+}
+
+/// Error body with the sanitized controller-authored detail, or the bare code when empty.
+fn colab_error_detail(status: u16, code: &str, detail: &str) -> Response {
+    match sanitize_colab_error_detail(detail) {
+        Some(message) => colab_error_message(status, code, &message),
+        None => error(status, code),
+    }
+}
+
+pub(crate) fn map_colab_error(err: ColabError) -> Response {
     match err {
-        ColabError::Unavailable(detail) => match sanitize_colab_error_detail(&detail) {
-            Some(message) => json_response(
-                503,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "error": {
-                        "code": "colab_controller_unavailable",
-                        "message": message,
-                    }
-                }),
-            ),
-            None => error(503, "colab_controller_unavailable"),
-        },
+        ColabError::Unavailable(detail) => {
+            colab_error_detail(503, "colab_controller_unavailable", &detail)
+        }
         ColabError::CuCapReached { settled_cu, cap_cu } => json_response(
             409,
             &json!({
@@ -45,17 +69,22 @@ pub(super) fn map_colab_error(err: ColabError) -> Response {
                     "code": "cu_cap_reached",
                     "settled_cu": settled_cu,
                     "cap_cu": cap_cu,
+                    "message": format!(
+                        "Colab CU cap reached ({settled_cu:.2}/{cap_cu:.2} CU); raise the Colab CU/day limit or wait for the daily reset"
+                    ),
                 }
             }),
         ),
-        ColabError::CuBudgetUnknown => error(503, "cu_budget_unknown"),
-        ColabError::InvalidRequest(_) => error(400, "invalid_request"),
-        ColabError::Conflict(_) => error(409, "colab_state_conflict"),
-        ColabError::Internal(_) => error(500, "colab_internal_error"),
+        ColabError::CuBudgetUnknown => {
+            colab_error_message(503, "cu_budget_unknown", COLAB_CU_BUDGET_UNKNOWN_MESSAGE)
+        }
+        ColabError::InvalidRequest(detail) => colab_error_detail(400, "invalid_request", &detail),
+        ColabError::Conflict(detail) => colab_error_detail(409, "colab_state_conflict", &detail),
+        ColabError::Internal(detail) => colab_error_detail(500, "colab_internal_error", &detail),
     }
 }
 
-fn parse_strict_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
+pub(crate) fn parse_strict_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
     if body.len() > MAX_COLAB_BODY_BYTES {
         return Err(error(413, "payload_too_large"));
     }
@@ -67,7 +96,7 @@ fn parse_strict_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Res
     serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
 }
 
-fn reject_query(head: &Head<'_>) -> Result<(), Response> {
+pub(crate) fn reject_query(head: &Head<'_>) -> Result<(), Response> {
     if head.query.is_some_and(|q| !q.is_empty()) {
         return Err(error(400, "unknown_query_parameter"));
     }
@@ -126,7 +155,7 @@ pub(crate) fn respond_colab_start(
         return error(400, "invalid_project");
     }
     let Some(controller) = controller else {
-        return error(503, "colab_controller_unavailable");
+        return colab_no_controller();
     };
     let current = match controller.status() {
         Ok(status) => status,
@@ -159,7 +188,7 @@ pub(crate) fn respond_colab_stop(
         return error(400, "unexpected_body");
     }
     let Some(controller) = controller else {
-        return error(503, "colab_controller_unavailable");
+        return colab_no_controller();
     };
     match controller.stop() {
         Ok(status) => status_json_response(status),
@@ -191,7 +220,7 @@ pub(crate) fn respond_colab_settings(
         return error(400, code);
     }
     let Some(controller) = controller else {
-        return error(503, "colab_controller_unavailable");
+        return colab_no_controller();
     };
     match controller.update_settings(&req) {
         Ok(status) => status_json_response(status),
