@@ -1,6 +1,6 @@
 //! Descriptor-relative operations for Unix quarantine cleanup.
 use std::{
-    ffi::{CStr, CString, OsStr},
+    ffi::{CStr, CString, OsStr, OsString},
     fs::File,
     io,
     os::{
@@ -182,10 +182,12 @@ impl Drop for Stream {
         }
     }
 }
-pub(crate) fn visit<E: From<io::Error>>(
+// Finish reading and close DIR before the caller mutates this directory.
+pub(crate) fn entries<E: From<io::Error>>(
     dir: &File,
-    mut child: impl FnMut(&OsStr, bool) -> Result<(), E>,
-) -> Result<(), E> {
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<(OsString, bool)>, E> {
+    let mut children = Vec::new();
     let copy = dir.try_clone()?;
     // SAFETY: transfer ownership of the duplicate only on success.
     let raw = unsafe { libc::fdopendir(copy.as_raw_fd()) };
@@ -199,18 +201,22 @@ pub(crate) fn visit<E: From<io::Error>>(
         let entry = unsafe { libc::readdir(stream.0) };
         // A premature EOF leaves entries behind and AT_REMOVEDIR fails closed.
         if entry.is_null() {
-            return Ok(());
+            return Ok(children);
         }
         // SAFETY: the non-null entry owns a terminated name valid until readdir/closedir.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
+        charge()?;
         let kind = stat_child(dir, name)?.st_mode & libc::S_IFMT;
         if !matches!(kind, libc::S_IFDIR | libc::S_IFREG) {
             return Err(io::Error::other("unsafe quarantine entry").into());
         }
-        child(OsStr::from_bytes(name.to_bytes()), kind == libc::S_IFDIR)?;
+        children.push((
+            OsStr::from_bytes(name.to_bytes()).to_owned(),
+            kind == libc::S_IFDIR,
+        ));
     }
 }
 

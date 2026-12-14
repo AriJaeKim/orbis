@@ -2,7 +2,7 @@
 use super::{git::*, lifecycle::*, validation::*, *};
 use crate::{runner::SessionService, slot_refill_publisher as slots, storage};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -53,6 +53,9 @@ impl Default for Cleanup {
     }
 }
 impl Cleanup {
+    pub(super) fn shared(&self) -> bool {
+        self.runtime.get().is_some_and(|rt| rt.shared)
+    }
     pub(super) fn new(c: &WorktreeConfig) -> Self {
         Self {
             enabled: c.auto_prune.unwrap_or(true),
@@ -187,7 +190,11 @@ impl WorktreeService {
                 ids.push(id)
             }
         }
+        // A crash can leave only the registration after the last unlink.
+        let records = self.recovery_records(&root, ttl)?;
+        ids.extend(records.keys().cloned());
         ids.sort();
+        ids.dedup();
         let offset = ids.partition_point(|id| id <= &*cursor);
         ids.rotate_left(offset);
 
@@ -200,7 +207,7 @@ impl WorktreeService {
             }
             // The cursor mutex covers both fresh and interrupted deletions.
             if id.starts_with(QUARANTINE_PREFIX) {
-                match self.recover(&root, &id, ttl, req.dry_run) {
+                match self.recover(&root, &id, records.get(&id), ttl, req.dry_run) {
                     Ok(true) => {
                         result.candidates.push(id);
                         if !req.dry_run {
@@ -235,29 +242,23 @@ impl WorktreeService {
         *c.last.lock().map_err(|_| conflict())? = Some(result.clone());
         Ok(result)
     }
-    fn recover(
+    fn recovery_records(
         &self,
         root: &Path,
-        name: &str,
         ttl: Duration,
-        dry_run: bool,
-    ) -> Result<bool, WorktreeError> {
-        if self.cleanup.runtime.get().is_some_and(|rt| rt.shared) {
-            return Err(conflict());
+    ) -> Result<BTreeMap<String, (&Path, PathBuf)>, WorktreeError> {
+        let mut records = BTreeMap::new();
+        if self.cleanup.shared() {
+            return Ok(records);
         }
-        let hidden = root.join(name);
-        verify_direct_child(root, &hidden, name)?;
-        let Some(_guard) = QuarantineGuard::acquire(&hidden) else {
-            return Ok(false);
-        };
         let timeout = self.git_timeout();
         for repo in self.project_paths() {
             verify_repo_root(repo, timeout)?;
             let registrations = resolve_repo_common_git_dir(repo, timeout)?.join("worktrees");
-            if !registrations.try_exists()? {
+            storage::verify_dir_no_reparse(&registrations)?;
+            if !entry_present(&registrations)? {
                 continue;
             }
-            storage::verify_dir_no_reparse(&registrations)?;
             for (i, entry) in fs::read_dir(registrations)?.enumerate() {
                 remaining(ttl)?;
                 if i >= MAX_REMOVE_WALK_ENTRIES {
@@ -275,44 +276,82 @@ impl WorktreeService {
                 let Ok(record) = Record::read(&admin) else {
                     continue;
                 };
-                if record.hidden != hidden || record.admin != admin {
+                let Some(name) = record.hidden.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if record.admin != admin
+                    || !name.starts_with(QUARANTINE_PREFIX)
+                    || record.hidden != root.join(name)
+                {
                     continue;
                 }
-                let original = &record.original;
-                let id = original
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(conflict)?;
-                validate_worktree_id(id)?;
-                verify_direct_child(root, original, id)?;
-                return with_lifecycle_workspace(repo, original, self.bridge_db.as_deref(), || {
-                    use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
-                    let _hidden = GLOBAL_COORDINATOR
-                        .reserve_paths(&[&hidden], ReservationKind::Restore, true)
-                        .ok_or_else(conflict)?;
-                    let _lease = GLOBAL_COORDINATOR
-                        .try_acquire_lease(&hidden)
-                        .ok_or_else(conflict)?;
-                    verify_worktree_absent(original, id)?;
-                    let pin = record.pin_hidden()?;
-                    if !idle(&admin, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
-                        || !idle(&hidden, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
-                    {
-                        return Err(conflict());
-                    }
-                    drop(pin);
-                    self.while_idle(&[original, &hidden], || remaining(ttl))?;
-                    if dry_run {
-                        record.preflight()?;
-                    } else {
-                        let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
-                        resume_quarantine(root, &record)?;
-                    }
-                    Ok(true)
-                });
+                if records.len() >= MAX_REMOVE_WALK_ENTRIES
+                    || records
+                        .insert(name.to_owned(), (repo.as_path(), admin))
+                        .is_some()
+                {
+                    return Err(conflict());
+                }
             }
         }
-        Err(WorktreeError::NotFound("unrecognized quarantine".into()))
+        Ok(records)
+    }
+    fn recover(
+        &self,
+        root: &Path,
+        name: &str,
+        registration: Option<&(&Path, PathBuf)>,
+        ttl: Duration,
+        dry_run: bool,
+    ) -> Result<bool, WorktreeError> {
+        if self.cleanup.shared() {
+            return Err(conflict());
+        }
+        let hidden = root.join(name);
+        verify_direct_child(root, &hidden, name)?;
+        let Some(_guard) = QuarantineGuard::acquire(&hidden) else {
+            return Ok(false);
+        };
+        let (repo, admin) = registration
+            .ok_or_else(|| WorktreeError::NotFound("unrecognized quarantine".into()))?;
+        let record = Record::read(admin)?;
+        if record.hidden != hidden || record.admin != *admin {
+            return Err(conflict());
+        }
+        let original = &record.original;
+        let id = original
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(conflict)?;
+        validate_worktree_id(id)?;
+        verify_direct_child(root, original, id)?;
+        with_lifecycle_workspace(repo, original, self.bridge_db.as_deref(), || {
+            use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
+            let _hidden = GLOBAL_COORDINATOR
+                .reserve_paths(&[&hidden], ReservationKind::Restore, true)
+                .ok_or_else(conflict)?;
+            let _lease = GLOBAL_COORDINATOR
+                .try_acquire_lease(&hidden)
+                .ok_or_else(conflict)?;
+            verify_worktree_absent(original, id)?;
+            if !idle(admin, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }) {
+                return Err(conflict());
+            }
+            if entry_present(&hidden)? {
+                let _pin = record.pin_hidden()?;
+                if !idle(&hidden, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }) {
+                    return Err(conflict());
+                }
+            }
+            self.while_idle(&[original, &hidden], || remaining(ttl))?;
+            if dry_run {
+                record.preflight()?;
+            } else {
+                let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                resume_quarantine(root, &record)?;
+            }
+            Ok(true)
+        })
     }
     fn inspect(
         &self,
@@ -472,7 +511,7 @@ impl WorktreeService {
         {
             return Err(conflict());
         }
-        if runtime.is_some_and(|r| r.shared) {
+        if self.cleanup.shared() {
             return Err(conflict());
         }
         if sessions

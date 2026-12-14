@@ -266,6 +266,11 @@ impl WorktreeService {
 
     /// Quarantine the selected checkout and retire only its verified Git registration.
     pub fn remove(&self, worktree_id: &str, force: bool) -> Result<WorktreeRemoval, WorktreeError> {
+        if self.cleanup.shared() {
+            return Err(WorktreeError::Conflict(
+                "only the primary daemon can remove worktrees".into(),
+            ));
+        }
         validate_worktree_id(worktree_id)?;
         let canonical_root = validate_worktree_root(&self.worktree_root)?;
         let candidate = canonical_root.join(worktree_id);

@@ -258,9 +258,9 @@ fn equivalent_claim_paths_overlap() {
 
 fn interrupt(svc: &WorktreeService) -> PathBuf {
     let original = svc.worktree_root().join("wt_gc");
-    let admin =
-        resolve_registered_worktree_git_dir(&svc.project_paths()[0], &original, svc.git_timeout())
-            .unwrap();
+    // Older Git lists relative gitdir backlinks verbatim. Use the known
+    // fixture registration so recovery itself handles that spelling.
+    let admin = svc.project_paths()[0].join(".git/worktrees/wt_gc");
     let hidden = svc.worktree_root().join(".orbis-gc-deleting-interrupted");
     Record::write(
         &admin,
@@ -532,6 +532,104 @@ fn cleanup_requires_checkout_to_point_back_to_exact_registration() {
 }
 
 #[test]
+fn registration_rejects_unc_and_redirected_gitdir() {
+    let (f, svc, path) = fixture();
+    let admin = svc.project_paths()[0].join(".git/worktrees/wt_gc");
+    verify_registration(&path, &admin).unwrap();
+    NONLOCAL_VOLUME.set(true);
+    let blocked = verify_registration(&path, &admin);
+    NONLOCAL_VOLUME.set(false);
+    assert!(matches!(blocked, Err(WorktreeError::Conflict(_))));
+    fs::write(path.join(".git"), "gitdir: //example.invalid/share/admin\n").unwrap();
+    assert!(matches!(
+        verify_registration(&path, &admin),
+        Err(WorktreeError::Conflict(_))
+    ));
+    let alias = f.base.join("alias");
+    let _link = RedirectGuard::new(alias.clone(), &admin);
+    fs::write(path.join(".git"), format!("gitdir: {}\n", alias.display())).unwrap();
+    assert!(verify_registration(&path, &admin).is_err());
+    assert!(path.join("README.md").is_file());
+}
+
+#[test]
+fn paused_git_operations_block_prune_and_forced_removal() {
+    for marker in ["rebase-merge", "MERGE_HEAD"] {
+        let (f, svc, path) = fixture();
+        let state = f.repo.join(".git/worktrees/wt_gc").join(marker);
+        if marker == "rebase-merge" {
+            fs::create_dir(&state).unwrap();
+        } else {
+            fs::write(&state, run_test_git(&f.repo, &["rev-parse", "HEAD"])).unwrap();
+        }
+        assert!(prune(&svc, true).candidates.is_empty());
+        assert_eq!(prune(&svc, false).removed_count, 0);
+        assert!(matches!(
+            svc.remove("wt_gc", true),
+            Err(WorktreeError::Conflict(_))
+        ));
+        assert!(state.exists() && path.join("README.md").exists());
+    }
+}
+
+#[test]
+fn shared_state_secondary_rejects_manual_removal_even_with_force() {
+    let (f, svc, path) = fixture();
+    let svc = Arc::new(svc);
+    let sessions = Arc::new(SessionService::without_runner(
+        crate::threads::ThreadStore::open(&f.base).unwrap(),
+    ));
+    svc.start_cleanup(&f.base, &sessions, true).unwrap();
+    for force in [false, true] {
+        assert!(matches!(
+            svc.remove("wt_gc", force),
+            Err(WorktreeError::Conflict(_))
+        ));
+    }
+    assert!(path.join("README.md").exists());
+    assert!(!f.repo.join(".git/worktrees/wt_gc").join(RECORD).exists());
+}
+
+#[test]
+fn recovery_discovers_registration_after_hidden_directory_is_gone() {
+    let (f, svc, _) = fixture();
+    let hidden = interrupt(&svc);
+    fs::remove_dir_all(&hidden).unwrap();
+    let fresh = WorktreeService::new(&f.worktree_root, &f.repo).unwrap();
+    let admin = f.repo.join(".git/worktrees/wt_gc");
+    let lease = GLOBAL_COORDINATOR.acquire_lease(&hidden);
+    assert_eq!(prune(&fresh, false).skipped_active, 1);
+    drop(lease);
+    assert_eq!(
+        prune(&fresh, true).candidates,
+        [hidden.file_name().unwrap().to_str().unwrap()]
+    );
+    assert!(admin.join(RECORD).is_file());
+    assert_eq!(prune(&fresh, false).removed_count, 1);
+    assert!(!admin.exists());
+    assert!(!run_test_git(&f.repo, &["worktree", "list"]).contains("wt_gc"));
+}
+
+#[test]
+fn recovery_never_adopts_new_or_changed_admin_metadata() {
+    for removed in [false, true] {
+        let (f, svc, _) = fixture();
+        let hidden = interrupt(&svc);
+        let admin = f.repo.join(".git/worktrees/wt_gc");
+        if removed {
+            fs::remove_dir_all(&hidden).unwrap();
+        }
+        let changed = admin.join(if removed { "private" } else { "HEAD" });
+        fs::write(&changed, b"changed").unwrap();
+        assert!(prune(&svc, true).candidates.is_empty());
+        assert_eq!(prune(&svc, false).removed_count, 0);
+        assert_eq!(fs::read(changed).unwrap(), b"changed");
+        assert!(admin.join(RECORD).is_file());
+        assert_eq!(hidden.join("README.md").exists(), !removed);
+    }
+}
+
+#[test]
 fn recovery_skips_unrelated_corrupt_records_and_honors_hidden_lease() {
     let (f, svc, _) = fixture();
     let registrations = f.repo.join(".git").join("worktrees");
@@ -553,12 +651,12 @@ fn recovery_skips_unrelated_corrupt_records_and_honors_hidden_lease() {
 #[test]
 fn recovery_accepts_relative_admin_pointer_and_partial_deletion() {
     let (f, svc, _) = fixture();
-    let hidden = interrupt(&svc);
     fs::write(
         f.repo.join(".git/worktrees/wt_gc/gitdir"),
         "../../../../wt-root/wt_gc/.git\n",
     )
     .unwrap();
+    let hidden = interrupt(&svc);
     fs::remove_file(hidden.join("README.md")).unwrap();
     assert_eq!(prune(&svc, false).removed_count, 1);
     assert!(!hidden.exists());
@@ -650,7 +748,13 @@ fn competing_rename_is_denied_or_rolled_back_without_deleting_replacement() {
 fn manual_removal_rejects_dangling_admin_markers() {
     let (f, svc, target) = fixture();
     let admin = f.repo.join(".git").join("worktrees").join("wt_gc");
-    for marker in ["modules", "locked", "index.lock"] {
+    for marker in [
+        "modules",
+        "locked",
+        "index.lock",
+        "rebase-merge",
+        "MERGE_HEAD",
+    ] {
         let _link = RedirectGuard::new(admin.join(marker), &f.base.join("missing"));
         assert!(
             matches!(check_admin_markers(&admin), Err(WorktreeError::Conflict(_))),

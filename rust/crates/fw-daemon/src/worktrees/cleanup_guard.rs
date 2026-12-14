@@ -67,10 +67,13 @@ pub(in crate::worktrees) fn verify_registration(
         .trim_end_matches(['\r', '\n'])
         .strip_prefix("gitdir: ")
         .ok_or_else(conflict)?;
-    if pointer.is_empty()
-        || pointer.contains(['\r', '\n', '\0'])
-        || fs::canonicalize(path_for_git(target).join(pointer)).map_err(|_| conflict())? != admin
-    {
+    if pointer.is_empty() || pointer.contains(['\r', '\n', '\0']) {
+        return Err(conflict());
+    }
+    let target_admin = path_for_git(target).join(pointer);
+    local(&target_admin)?;
+    storage::verify_dir_no_reparse(&target_admin)?;
+    if fs::canonicalize(&target_admin).map_err(|_| conflict())? != admin {
         return Err(conflict());
     }
     Ok(())
