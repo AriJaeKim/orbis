@@ -13,7 +13,7 @@ use crate::{
 use std::{
     collections::BTreeSet,
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -155,13 +155,16 @@ impl CompositeLocalRagRetriever {
         query: &str,
         max_hits: usize,
         symbols_only: bool,
+        project: Option<&str>,
     ) -> Option<Vec<RagHitItem>> {
         let backend = self.rag_backend.as_deref()?;
         let terms = extract_query_terms(query);
         if terms.is_empty() {
             return Some(Vec::new());
         }
-        let report = if symbols_only {
+        let report = if let Some(project) = project {
+            backend.probe_project(&terms, project, !symbols_only)
+        } else if symbols_only {
             backend.probe_symbols_only(&terms)
         } else {
             backend.probe(&terms)
@@ -172,6 +175,7 @@ impl CompositeLocalRagRetriever {
         let hits = report
             .hits
             .into_iter()
+            .filter(|h| project.is_none_or(|id| h.source == id))
             .take(max_hits.max(1))
             .map(|h| RagHitItem {
                 source: if h.source.is_empty() {
@@ -196,6 +200,10 @@ impl Default for CompositeLocalRagRetriever {
 }
 
 impl RagRetriever for CompositeLocalRagRetriever {
+    fn index_path(&self) -> Option<&Path> {
+        self.rag_backend.as_deref()?.symbol_rebuild_path()
+    }
+
     fn retrieve(
         &self,
         engine: RagEngineKind,
@@ -224,10 +232,12 @@ impl RagRetriever for CompositeLocalRagRetriever {
             // No collection file is bound to this generic retriever. Never fall back to vectors.
             RagEngineKind::TreeIndex => RagRetrievalOutcome::Unavailable,
             RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
-            RagEngineKind::SymbolAst => match self.query_index_probe(query, max_hits, true) {
-                Some(hits) => RagRetrievalOutcome::Hits(hits),
-                None => RagRetrievalOutcome::Unavailable,
-            },
+            RagEngineKind::SymbolAst => {
+                match self.query_index_probe(query, max_hits, true, project) {
+                    Some(hits) => RagRetrievalOutcome::Hits(hits),
+                    None => RagRetrievalOutcome::Unavailable,
+                }
+            }
             RagEngineKind::DocThread => {
                 match self.query_threads(query, project, max_hits, metadata_only) {
                     Some(hits) => RagRetrievalOutcome::Hits(hits),
@@ -235,10 +245,11 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 }
             }
             RagEngineKind::Hybrid => {
-                let probe = self.query_index_probe(query, max_hits, false);
+                let probe = self.query_index_probe(query, max_hits, false, project);
                 let threads = self.query_threads(query, project, max_hits, metadata_only);
                 let available = probe.is_some() || threads.is_some();
                 let mut hits = probe.unwrap_or_default();
+                times.retrieval.indexed_present = !hits.is_empty();
                 hits.extend(threads.unwrap_or_default());
                 rank_hits(&mut hits);
                 if self.rag_backend.is_some() || self.thread_state_dir.is_some() {
@@ -252,11 +263,22 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     let cap = self.vector_stage_timeout;
                     let budget = cap.min(timeout.saturating_sub(started.elapsed()));
                     let top_k = max_hits.max(1);
-                    match run_vector_stage(provider, query, project, metadata_only, top_k, budget) {
-                        VectorSearch::Hits(vectors) => {
+                    let result =
+                        run_vector_stage(provider, query, project, metadata_only, top_k, budget);
+                    if let VectorSearch::Verified { hits, stale } = &result {
+                        times.retrieval.stale_excluded_count = *stale;
+                        if *stale > 0 || !hits.is_empty() {
+                            times.retrieval.embedding_fresh = Some(*stale == 0);
+                            times.retrieval.indexed_present = true;
+                        }
+                    }
+                    match result {
+                        VectorSearch::Hits(vectors)
+                        | VectorSearch::Verified { hits: vectors, .. } => {
                             times.vector_ms = Some(elapsed_ms(vector_start));
                             times.vector_mode = Some(VectorMode::HybridRrf);
                             if !vectors.is_empty() {
+                                times.retrieval.indexed_present = true;
                                 let fusion_start = Instant::now();
                                 hits = fuse(hits, vectors);
                                 times.fusion_ms = Some(elapsed_ms(fusion_start));
@@ -272,7 +294,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     }
                     times.total_ms = Some(elapsed_ms(started));
                 }
-                if !available && hits.is_empty() {
+                if !available && hits.is_empty() && !times.retrieval.indexed_present {
                     return (RagRetrievalOutcome::Unavailable, times);
                 }
                 hits.truncate(max_hits.max(1));
