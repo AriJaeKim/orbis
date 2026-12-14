@@ -202,6 +202,55 @@ fn missing_handoff_and_stale_tail_never_dispatch_or_clear() {
 }
 
 #[test]
+fn oversized_pin_is_skipped_with_policy_off_but_blocks_an_unsafe_clear() {
+    let dir = temp_sessions_dir("oversized-pin");
+    let store = ThreadStore::open(&dir).unwrap();
+    let (_, thread) = store
+        .append_project_output(
+            "demo",
+            "note",
+            &"long note ".repeat(500),
+            Some(json!({"pinned":true})),
+        )
+        .unwrap();
+    store
+        .append_project_output("demo", "status", "recent work", None)
+        .unwrap();
+    let upstream = spawn_upstream(completion("ok", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    let sessions = SessionService::without_runner(store.clone());
+    let prompt = json!({
+        "target":"bonsai", "model":DEFAULT_BONSAI_MODEL, "prompt":"continue",
+        "thread_id":thread.id, "used_tokens":9500, "max_context_bytes":2048,
+    })
+    .to_string();
+    let post = || post_with_sessions(&service, Some(&sessions), prompt.as_bytes());
+    assert_eq!(action(post()), "hold");
+    assert_eq!(
+        upstream_messages(&upstream, 0),
+        vec![
+            json!({"role":"assistant","content":"recent work"}),
+            json!({"role":"user","content":"continue"}),
+        ]
+    );
+    store.set_context_policy(policy()).unwrap();
+    let blocked = post();
+    assert_eq!(blocked.status, 400);
+    assert!(String::from_utf8_lossy(&blocked.body).contains("protected_context_too_large"));
+    assert!(
+        store
+            .get_thread(&thread.id)
+            .unwrap()
+            .clear_events
+            .is_empty()
+    );
+    assert_eq!(upstream.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn registry_recommendation_respects_provider_and_manual_policy() {
     let dir = temp_sessions_dir("registry");
     let store = ThreadStore::open(&dir).unwrap();

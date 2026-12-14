@@ -10941,6 +10941,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn context_policy_off_recorded_prompt_accepts_large_manual_handoff() {
+        let root = temp_dir("manual-handoff-budget");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        let tail =
+            append_thread_prompt_message(&store, id, "assistant", "old text", fixed_now()).unwrap();
+        let summary = "keep me.".repeat(2048);
+        assert_eq!(summary.len(), 16 * 1024);
+        store
+            .clear_with_handoff(id, &tail.id, &summary, fixed_now())
+            .unwrap();
+        let executor = Arc::new(StubPromptExecutor::new("recorded answer"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+            .with_prompt_executor(executor.clone());
+        let providers =
+            json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &providers,
+        };
+        for prompt in ["next", "again"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
+            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        }
+        let calls = executor.recorded.lock().unwrap();
+        assert_eq!(calls[0].history.len(), 1);
+        assert_eq!(calls[0].history[0], ChatMessage::assistant(summary));
+        assert_eq!(calls[1].history[0], calls[0].history[0]);
+        assert_eq!(calls[1].history[1], ChatMessage::user("next"));
+        assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
+        assert_eq!(store.get_thread(id).unwrap().messages.len(), 5);
+    }
+
+    #[test]
     fn context_policy_recorded_turn_clears_before_dispatch_and_restores_on_followup() {
         let root = temp_dir("recorded-lifecycle");
         let store = ThreadStore::open(&root).unwrap();

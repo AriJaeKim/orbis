@@ -69,8 +69,25 @@ pub(super) fn assemble_thread_messages(
         .verified_history()
         .map_err(|_| error(409, "invalid_handoff"))?;
 
-    let mut eligible: Vec<_> = post_clear
+    // Replay the verified bookmark first, followed by retained pins and newer turns.
+    // Never use a pre-clear assistant message as the source for another snapshot.
+    let pinned = |m: &crate::threads::ThreadMessage| {
+        m.metadata
+            .as_ref()
+            .and_then(|v| v.get("pinned"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    let (bookmark, newer) = post_clear.split_at(usize::from(handoff_active));
+    let earlier = &thread.messages[..thread.messages.len() - post_clear.len()];
+    let mut eligible: Vec<_> = bookmark
         .iter()
+        .chain(
+            earlier
+                .iter()
+                .filter(|m| pinned(m) && !m.is_handoff_snapshot()),
+        )
+        .chain(newer)
         .enumerate()
         .filter(|(_, m)| {
             (m.role == "user" || m.role == "assistant")
@@ -78,7 +95,8 @@ pub(super) fn assemble_thread_messages(
                 && !m.content.bytes().any(|b| b == 0)
         })
         .map(|(i, m)| {
-            let content = if handoff_active && i == 0 {
+            let protected = pinned(m) || (handoff_active && i == 0);
+            let content = if protected {
                 redact_text(&m.content)
             } else {
                 m.content.clone()
@@ -87,13 +105,7 @@ pub(super) fn assemble_thread_messages(
                 "user" => ChatMessage::user(content),
                 _ => ChatMessage::assistant(content),
             };
-            let pinned = m
-                .metadata
-                .as_ref()
-                .and_then(|v| v.get("pinned"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            (message, pinned || (handoff_active && i == 0))
+            (message, protected)
         })
         .collect();
 
@@ -139,11 +151,7 @@ pub(super) fn assemble_thread_messages(
     match action {
         ContextAction::ClearWithHandoff => {
             // Never turn a missing or partial completion into a metadata-only handoff.
-            let latest = post_clear
-                .iter()
-                .skip(usize::from(handoff_active))
-                .rev()
-                .find(|m| m.role == "assistant");
+            let latest = newer.iter().rev().find(|m| m.role == "assistant");
             if let Some(last) = latest {
                 if last.partial || last.content.trim().is_empty() {
                     return Err(error(409, "handoff_unavailable"));
@@ -188,12 +196,7 @@ pub(super) fn assemble_thread_messages(
                 |_| None,
             ) && let Some(CompactionSummary::Fallback(text)) = result.summary
             {
-                eligible = eligible
-                    .into_iter()
-                    .zip(result.turns)
-                    .filter_map(|(msg, turn)| (!turn.is_empty()).then_some(msg))
-                    .collect();
-                summary = Some(ChatMessage::assistant(text));
+                summary = Some((ChatMessage::assistant(text), result.turns));
             }
         }
         ContextAction::None => {}
@@ -202,10 +205,13 @@ pub(super) fn assemble_thread_messages(
     // Reserve protected history before spending the remaining budget on recent messages.
     let mut selected = vec![false; eligible.len()];
     for (index, (msg, protected)) in eligible.iter().enumerate() {
-        if *protected && msg.content.len() > remaining_history_bytes {
+        if *protected
+            && action == ContextAction::ClearWithHandoff
+            && msg.content.len() > remaining_history_bytes
+        {
             return Err(error(400, "protected_context_too_large"));
         }
-        if *protected {
+        if *protected && msg.content.len() <= remaining_history_bytes {
             remaining_history_bytes -= msg.content.len();
             selected[index] = true;
         }
@@ -214,16 +220,23 @@ pub(super) fn assemble_thread_messages(
     if let Some(sys) = system {
         messages.push(ChatMessage::system(sys));
     }
-    if let Some(msg) = summary {
-        if msg.content.len() > remaining_history_bytes {
-            return Err(error(400, "protected_context_too_large"));
-        }
+    let summarized = if let Some((msg, turns)) = summary
+        && msg.content.len() <= remaining_history_bytes
+    {
         outcome = "compact";
         remaining_history_bytes -= msg.content.len();
         messages.push(msg);
-    }
+        Some(turns)
+    } else {
+        None
+    };
     for (index, (msg, protected)) in eligible.iter().enumerate().rev() {
-        if *protected {
+        // Only drop summarized turns when the summary itself will be sent.
+        if *protected
+            || summarized
+                .as_ref()
+                .is_some_and(|turns| turns[index].is_empty())
+        {
             continue;
         }
         if msg.content.len() > remaining_history_bytes {
@@ -255,12 +268,19 @@ pub(crate) fn recorded_history(
     let policy = store
         .context_policy()
         .map_err(|_| error(500, "context_policy_unavailable"))?;
-    if !policy.auto_clear_enabled && !policy.auto_compact_enabled && thread.clear_events.is_empty()
-    {
-        thread
+    let mut history_budget = crate::web_host_routes::MAX_CLI_HISTORY_BYTES;
+    if !policy.auto_clear_enabled && !policy.auto_compact_enabled {
+        let (history, active) = thread
             .verified_history()
             .map_err(|_| error(409, "invalid_handoff"))?;
-        return Ok(None);
+        if !active {
+            return Ok(None);
+        }
+        // Reserve the verified manual handoff (at most MAX_SUMMARY_BYTES) separately
+        // so recent turns still fit. CLI formatting still bounds the final argv.
+        if !history[0].is_handoff_snapshot() {
+            history_budget += history[0].content.len();
+        }
     }
     let input = PromptBody {
         target: request.provider.clone(),
@@ -278,7 +298,7 @@ pub(crate) fn recorded_history(
         thread,
         None,
         request.prompt.clone(),
-        crate::web_host_routes::MAX_CLI_HISTORY_BYTES + request.prompt.len(),
+        history_budget + request.prompt.len(),
         &input,
         &policy,
         &store.registry,

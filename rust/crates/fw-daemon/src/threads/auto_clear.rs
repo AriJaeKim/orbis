@@ -5,6 +5,12 @@ use serde_json::json;
 
 const KIND: &str = "handoff_snapshot";
 
+impl ThreadMessage {
+    pub(crate) fn is_handoff_snapshot(&self) -> bool {
+        self.kind.as_deref() == Some(KIND)
+    }
+}
+
 pub(crate) struct PendingClear {
     thread_id: String,
     created_at: String,
@@ -36,7 +42,7 @@ impl ThreadRecord {
         let latest = self
             .messages
             .iter()
-            .rposition(|m| m.kind.as_deref() == Some(KIND));
+            .rposition(ThreadMessage::is_handoff_snapshot);
         if let Some(event) = self.clear_events.last() {
             let first = history.first().ok_or_else(corrupt)?;
             if first.role != "assistant"
@@ -107,9 +113,59 @@ impl ThreadRecord {
 }
 
 impl ThreadStore {
+    /// Only an intact, unaudited final snapshot can be an interrupted append. Never
+    /// repair a recorded boundary or hide a bad earlier handoff. The caller holds
+    /// the thread lock. Lower the committed count first so either crash state loads.
+    pub(super) fn rollback_orphan_snapshot(
+        &self,
+        thread: &mut ThreadRecord,
+        last_start: u64,
+    ) -> Result<bool, StoreError> {
+        let Some(last) = thread.messages.last().filter(|m| m.is_handoff_snapshot()) else {
+            return Ok(false);
+        };
+        let index = thread.messages.len() - 1;
+        if index == 0
+            || last.role != "assistant"
+            || last.partial
+            || thread
+                .clear_events
+                .iter()
+                .any(|e| e.handoff_message_id == last.id)
+            || last.id != snapshot_id(thread, index, &last.content)
+            || !last.content.starts_with(snapshot::MARKER)
+        {
+            return Ok(false);
+        }
+        let orphan = thread.messages.pop().unwrap();
+        if thread.verified_history().is_err() {
+            thread.messages.push(orphan);
+            return Ok(false);
+        }
+        thread
+            .updated_at
+            .clone_from(&thread.messages[index - 1].created_at);
+        let (log, _) = self.open_message_log(
+            &self.messages_path(&thread.id),
+            fs::OpenOptions::new().write(true),
+        )?;
+        self.write_thread_metadata(thread)?;
+        log.set_len(last_start)?;
+        log.sync_all()?;
+        Ok(true)
+    }
+
     /// The clear audit is the commit point. Never publish it or dispatch the reduced
     /// prompt until the synced JSONL snapshot has been read back under the thread lock.
     pub(crate) fn commit_auto_clear(&self, plan: PendingClear) -> Result<(), StoreError> {
+        self.commit_auto_clear_with_writer(plan, |path, bytes| atomic(path, bytes, None))
+    }
+
+    fn commit_auto_clear_with_writer(
+        &self,
+        plan: PendingClear,
+        publish: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+    ) -> Result<(), StoreError> {
         let id = &plan.thread_id;
         let _lock = self.thread_lock()?;
         let path = self.thread_path(id)?;
@@ -134,7 +190,8 @@ impl ThreadStore {
             audit.remove(0);
         }
         let bytes = self.serialize_clear_events(id, &audit)?;
-        let (saved, _) = self.append_message_locked(
+        let audit_path = self.clear_events_path(id)?;
+        let (_, mut verified) = self.append_message_locked(
             id,
             msg_id,
             "assistant".into(),
@@ -145,27 +202,32 @@ impl ThreadStore {
             None,
             plan.at,
         )?;
-        let mut verified = self.load_thread(id, &path)?;
-        if verified.messages.last() != Some(&saved) {
-            return Err(StoreError::Corrupt("snapshot readback failed".into()));
+        let result = (|| {
+            // append_message_locked already checked the exact persisted JSONL bytes.
+            verified.clear_events = audit;
+            verified.verified_history()?;
+            publish(&audit_path, &bytes)?;
+            if read(&audit_path, MAX_CLEAR_EVENTS_FILE_BYTES)? != bytes {
+                return Err(StoreError::Corrupt(
+                    "clear audit verification failed".into(),
+                ));
+            }
+            Ok(())
+        })();
+        // An atomic rename can land even on error. Reconcile against the actual
+        // audit now, or on the next access if storage is temporarily unavailable.
+        if result.is_err()
+            && let Err(err) = self.load_thread(id, &path)
+        {
+            eprintln!("warning: deferred automatic clear recovery for thread {id}: {err}");
         }
-        verified.clear_events = audit;
-        verified.verified_history()?;
-        let audit_path = self.clear_events_path(id)?;
-        atomic(&audit_path, &bytes, None)?;
-        if read(&audit_path, MAX_CLEAR_EVENTS_FILE_BYTES)? != bytes {
-            return Err(StoreError::Corrupt(
-                "clear audit verification failed".into(),
-            ));
-        }
-        Ok(())
+        result
     }
 }
 
-#[test]
-fn context_policy_snapshot_write_failure_keeps_original_history() {
-    let root = crate::storage::tests::temp_root("snapshot-full");
-    let mut store = ThreadStore::open(&root).unwrap();
+#[cfg(test)]
+fn prepared_thread(root: &Path) -> (ThreadStore, ThreadRecord) {
+    let store = ThreadStore::open(root).unwrap();
     let now = Utc::now();
     let id = MAIN_CONSOLE_THREAD_ID;
     store
@@ -187,8 +249,120 @@ fn context_policy_snapshot_write_failure_keeps_original_history() {
             now,
         )
         .unwrap();
+    (store, before)
+}
+
+#[test]
+fn context_policy_snapshot_write_failure_keeps_original_history() {
+    let root = crate::storage::tests::temp_root("snapshot-full");
+    let (mut store, before) = prepared_thread(&root);
+    let id = &before.id;
     store.max_thread_log_bytes = fs::metadata(store.messages_path(id)).unwrap().len();
-    let plan = before.plan_clear("still working", now).unwrap();
+    let plan = before.plan_clear("still working", Utc::now()).unwrap();
     assert!(store.commit_auto_clear(plan).is_err());
     assert_eq!(store.get_thread(id).unwrap(), before);
+}
+
+#[test]
+fn failed_audit_rolls_back_and_interrupted_append_recovers_on_reopen() {
+    let root = crate::storage::tests::temp_root("snapshot-orphan");
+    let (store, before) = prepared_thread(&root);
+    let id = &before.id;
+    let log = store.messages_path(id);
+    let metadata = store.thread_path(id).unwrap();
+    let original = fs::read(&log).unwrap();
+    let mut interrupted = None;
+    let plan = before.plan_clear("still working", Utc::now()).unwrap();
+    let result = store.commit_auto_clear_with_writer(plan, |_, _| {
+        interrupted = Some((fs::read(&log)?, fs::read(&metadata)?));
+        Err(io::Error::other("audit publication failed"))
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(&log).unwrap(), original);
+    assert_eq!(store.get_thread(id).unwrap(), before);
+
+    // Restore exactly the files a process exit before audit publication would leave.
+    let (orphan_log, orphan_metadata) = interrupted.unwrap();
+    fs::write(&log, orphan_log).unwrap();
+    fs::write(&metadata, orphan_metadata).unwrap();
+    let reopened = ThreadStore::open(&root).unwrap();
+    let recovered = reopened.get_thread(id).unwrap();
+    assert_eq!(recovered, before);
+    assert_eq!(recovered.verified_history().unwrap().0, before.messages);
+    assert_eq!(fs::read(&log).unwrap(), original);
+    reopened
+        .commit_auto_clear(recovered.plan_clear("retry", Utc::now()).unwrap())
+        .unwrap();
+    let retried = reopened.get_thread(id).unwrap();
+    assert!(retried.verified_history().unwrap().1);
+}
+
+#[test]
+fn append_recovers_orphan_after_a_previous_verified_clear() {
+    let root = crate::storage::tests::temp_root("snapshot-retry");
+    let (store, before) = prepared_thread(&root);
+    let id = &before.id;
+    store
+        .commit_auto_clear(before.plan_clear("original", Utc::now()).unwrap())
+        .unwrap();
+    let append = |content: &str| {
+        store
+            .append_message(
+                id,
+                NewMessage {
+                    id: None,
+                    role: "assistant".into(),
+                    content: content.into(),
+                    finish_reason: None,
+                    partial: false,
+                },
+                Utc::now(),
+            )
+            .unwrap()
+            .1
+    };
+    let prior = append("more work");
+    let plan = prior.plan_clear("more work", Utc::now()).unwrap();
+    // Simulate a crash after syncing the second snapshot, before publishing its audit.
+    {
+        let _lock = store.thread_lock().unwrap();
+        store
+            .append_message_locked(
+                id,
+                snapshot_id(&prior, prior.messages.len(), &plan.summary),
+                "assistant".into(),
+                plan.summary,
+                None,
+                false,
+                Some(KIND.into()),
+                None,
+                plan.at,
+            )
+            .unwrap();
+    }
+    let after = append("continued");
+    assert_eq!(after.clear_events, prior.clear_events);
+    let (history, active) = after.verified_history().unwrap();
+    assert!(active);
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[1].content, "more work");
+    assert_eq!(history[2].content, "continued");
+    assert_eq!(store.get_thread(id).unwrap(), after);
+}
+
+#[test]
+fn audit_rename_that_landed_despite_error_keeps_verified_boundary() {
+    let root = crate::storage::tests::temp_root("snapshot-published");
+    let (store, before) = prepared_thread(&root);
+    let plan = before.plan_clear("still working", Utc::now()).unwrap();
+    let result = store.commit_auto_clear_with_writer(plan, |path, bytes| {
+        atomic(path, bytes, None)?;
+        Err(io::Error::other("failed after rename"))
+    });
+    assert!(result.is_err());
+    let saved = store.get_thread(&before.id).unwrap();
+    let (history, active) = saved.verified_history().unwrap();
+    assert!(active);
+    assert_eq!(history.len(), 1);
+    assert!(history[0].is_handoff_snapshot());
 }

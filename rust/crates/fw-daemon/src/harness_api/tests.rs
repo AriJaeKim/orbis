@@ -1404,6 +1404,66 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
 }
 
 #[test]
+fn thread_context_replays_redacted_pins_on_next_turn_after_auto_clear() {
+    let dir = temp_sessions_dir("pin-replay");
+    let store = crate::threads::ThreadStore::open(&dir).unwrap();
+    store
+        .set_context_policy(crate::context_policy::ContextPolicy {
+            auto_clear_enabled: true,
+            auto_clear_threshold_tokens: Some(9500),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_, thread) = store
+        .append_project_output(
+            "demo",
+            "note",
+            "keep this note\npassword: hidden-fixture-value",
+            Some(json!({"pinned":true})),
+        )
+        .unwrap();
+    store
+        .append_project_output("demo", "status", "obsolete update", None)
+        .unwrap();
+    store
+        .append_project_output("demo", "status", "latest work", None)
+        .unwrap();
+    let upstream = spawn_upstream(completion("pong", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    for (index, used) in [9500, 50].into_iter().enumerate() {
+        let sessions =
+            SessionService::without_runner(crate::threads::ThreadStore::open(&dir).unwrap());
+        let body = json!({
+            "target":"bonsai", "model":DEFAULT_BONSAI_MODEL, "prompt":format!("turn {index}"),
+            "thread_id":thread.id, "used_tokens":used
+        })
+        .to_string();
+        let resp = post_with_sessions(&service, Some(&sessions), body.as_bytes());
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let messages = upstream_messages(&upstream, index);
+        assert_eq!(messages.len(), 3);
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("latest work")
+        );
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("keep this note")
+        );
+        assert!(!format!("{messages:?}").contains("hidden-fixture-value"));
+        assert_eq!(messages[2]["content"], format!("turn {index}"));
+    }
+    assert_eq!(store.get_thread(&thread.id).unwrap().clear_events.len(), 1);
+}
+
+#[test]
 fn thread_context_enforces_hard_byte_budget_on_oversized_history() {
     let dir = temp_sessions_dir("byte-budget");
     let store = crate::threads::ThreadStore::open(&dir).unwrap();
