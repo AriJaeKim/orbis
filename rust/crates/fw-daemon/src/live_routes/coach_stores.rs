@@ -3,6 +3,7 @@ use super::colab::ColabProfileSummary;
 use super::helpers::{
     KIB_BYTES, has_parent_dir, read_bounded_json_object, system_time_to_rfc3339, truncate_chars,
 };
+use crate::runtime::coach::{AUTO_DETAIL_FILE, AUTO_FILE, MANUAL_FILE, TICK_VERSION, TickError};
 use crate::{
     coach_lessons::{
         CoachLessonView, CoachLessonsSnapshot, load_snapshot_for_dirs, load_snapshot_from_path,
@@ -49,13 +50,13 @@ fn project_coach_lesson_live(view: &CoachLessonView) -> Value {
 
 // Three missed five-minute Coach intervals mean we no longer have evidence of activity.
 pub(super) const COACH_TICK_STALE_SECS: f64 = 900.0;
-const COACH_TICK_VERSION: u8 = 1;
 const COACH_TICK_JSON_DEPTH: usize = 16;
+const MICROS_PER_SECOND: f64 = 1_000_000.0;
 
 pub(super) fn read_coach_tick(dir: &Path) -> Value {
     // Only the intake scheduler owns coach_tick.json. Never mask its failures.
     read_bounded_json_object(
-        &dir.join("coach_tick.json"),
+        &dir.join(AUTO_FILE),
         MAX_COACH_TICK_FILE_BYTES,
         COACH_TICK_JSON_DEPTH,
     )
@@ -73,49 +74,24 @@ pub(super) fn read_coach_tick(dir: &Path) -> Value {
 
 fn read_manual_tick(dir: &Path) -> Option<Value> {
     read_bounded_json_object(
-        &dir.join("coach_manual_tick.json"),
+        &dir.join(MANUAL_FILE),
         MAX_COACH_TICK_FILE_BYTES,
         COACH_TICK_JSON_DEPTH,
     )
     .filter(|tick| tick["source"] == "manual")
 }
 
-pub(crate) fn run_coach_tick(
-    daemon_dir: Option<&Path>,
-    fw_dir: Option<&Path>,
-    now: DateTime<Utc>,
-) -> Response {
-    let (Some(dir), Some(fw)) = (daemon_dir, fw_dir) else {
+pub(crate) fn run_coach_tick(services: Option<&super::LiveServices>) -> Response {
+    let Some((runner, fw)) = services.and_then(|s| s.coach.as_ref().zip(s.fw_dir.as_deref()))
+    else {
         return error(503, "coach_unavailable");
     };
-    if verify_dir_no_reparse(dir).is_err() {
-        return error(503, "coach_unavailable");
+    match runner.manual(fw) {
+        Ok(tick) => json_response(if tick["ok"] == true { 200 } else { 503 }, &tick),
+        Err(TickError::Busy) => error(409, "coach_busy"),
+        Err(TickError::Unavailable) => error(503, "coach_unavailable"),
+        Err(TickError::Write) => error(503, "coach_tick_write_failed"),
     }
-    let _guard = match crate::storage::lock(&dir.join(".coach-tick.lock")) {
-        Ok(Some(file)) => file,
-        Ok(None) => return error(409, "coach_busy"),
-        Err(_) => return error(503, "coach_unavailable"),
-    };
-    let attempt = now.timestamp();
-    let previous = read_manual_tick(dir).unwrap_or_default()["last_success_at"]
-        .as_f64()
-        .filter(|t| *t > 0.0 && *t <= attempt as f64);
-    let snapshot = read_coach_lessons_sqlite(fw);
-    let pending = snapshot.and_then(|s| s.pending_l2_count);
-    let ok = pending.is_some();
-    let tick = json!({
-        "version": COACH_TICK_VERSION,
-        "source": "manual",
-        "attempt_at": attempt,
-        "last_success_at": if ok { Some(attempt as f64) } else { previous },
-        "outcome": if ok { "success" } else { "error" },
-        "pending_l2_count": pending,
-    });
-    let path = dir.join("coach_manual_tick.json");
-    if crate::storage::atomic(&path, tick.to_string().as_bytes(), None).is_err() {
-        return error(503, "coach_tick_write_failed");
-    }
-    json_response(if ok { 200 } else { 503 }, &tick)
 }
 
 fn coach_tick_source(tick: &Value) -> Option<&'static str> {
@@ -123,7 +99,11 @@ fn coach_tick_source(tick: &Value) -> Option<&'static str> {
         return Some("manual");
     }
     // Version 1 scheduler snapshots originally omitted source. Explicit null is invalid.
-    if tick["version"] == COACH_TICK_VERSION
+    if (tick["version"] == 1
+        || (tick["version"] == TICK_VERSION
+            && tick
+                .get("elapsed_s")
+                .is_some_and(|v| v.is_null() || v.as_f64().is_some_and(|n| n >= 0.0))))
         && (tick.get("source").is_none() || tick["source"] == "auto")
     {
         return Some("auto");
@@ -137,7 +117,9 @@ pub(super) fn coach_tick_state(tick: &Value, now: DateTime<Utc>, configured: boo
     }
     let fresh = |timestamp: &Value| {
         timestamp.as_f64().is_some_and(|t| {
-            t > 0.0 && (0.0..COACH_TICK_STALE_SECS).contains(&(now.timestamp() as f64 - t))
+            t > 0.0
+                && (0.0..COACH_TICK_STALE_SECS)
+                    .contains(&(now.timestamp_micros() as f64 / MICROS_PER_SECOND - t))
         })
     };
     if tick["outcome"] != "success" {
@@ -207,6 +189,24 @@ pub(super) fn build_coach_loop_projection(
         .filter(|dir| verify_dir_no_reparse(dir).is_ok())
         .map(read_coach_tick)
         .unwrap_or_default();
+    let detail = if coach_tick_source(&tick) == Some("auto") && tick["outcome"] != "success" {
+        daemon_dir
+            .and_then(|dir| {
+                read_bounded_json_object(
+                    &dir.join(AUTO_DETAIL_FILE),
+                    MAX_COACH_TICK_FILE_BYTES,
+                    COACH_TICK_JSON_DEPTH,
+                )
+            })
+            .filter(|doc| {
+                doc["attempt_at"] == tick["attempt_at"] && doc["outcome"] == tick["outcome"]
+            })
+    } else {
+        None
+    };
+    let last_error = detail.as_ref().unwrap_or(&tick)["error"]
+        .as_str()
+        .map(crate::runtime::coach::diagnostic);
     let last_outcome = truncate_chars(
         &redact_string(tick["outcome"].as_str().unwrap_or("unknown")),
         64,
@@ -253,6 +253,7 @@ pub(super) fn build_coach_loop_projection(
         "tick_enabled": tick_enabled,
         "refresh_enabled": refresh_enabled,
         "last_outcome": last_outcome,
+        "last_error": last_error,
         "lessons_available": lessons_snap.available,
         "active_count": lessons_snap.active_count,
         "approved_count": lessons_snap.approved_count,

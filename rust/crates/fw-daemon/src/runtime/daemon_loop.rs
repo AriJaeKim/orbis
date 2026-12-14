@@ -226,6 +226,12 @@ where
             ))
         })
     });
+    // Registered services can retain the staging state path but lose --staging.
+    // Both manual and automatic intake must use the primary daemon's lock.
+    let coach = (options.coach_daemon_dir.as_deref() == Some(dir)
+        && !options.shared_state
+        && options.environment == super::RuntimeEnvironment::Production)
+        .then(|| Arc::new(super::coach::Runner::new(dir, &skill_dir)));
     let mut rag_auto_sync_plan = None;
     let mut schedule_web = None;
     let http = http.map(|server| {
@@ -253,6 +259,7 @@ where
             .with_fleet_peers(Arc::new(TailscalePeersBackend::new_warmed_with_toggles(
                 crate::toggles::ToggleStore::new(dir),
             )));
+        live_services.coach = coach.clone();
         live_services.bridge_userdata = crate::t3_integration::userdata();
         live_services = live_services.with_fw_dir(&fw_dir);
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
@@ -514,6 +521,10 @@ where
     } else {
         None
     };
+    let coach_worker = coach
+        .filter(|_| !stop.load(Ordering::Acquire))
+        .map(|runner| runner.spawn())
+        .transpose()?;
     let mut poll = start_poll();
     let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);
     if !options.shared_state && !options.slot_refill {
@@ -604,6 +615,7 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
+    drop(coach_worker);
     drop(dispatch);
     if let Some(worker) = colab_keepwarm.as_mut() {
         worker.shutdown();
