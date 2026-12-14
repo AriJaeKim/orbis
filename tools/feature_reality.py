@@ -271,7 +271,7 @@ def hooks():
     guards = dict(re.findall(r'const (\w+): &str = "(\w+)"', rust(folder / "guards.rs")))
     names = re.findall(r'"(\w+)" =>', modes)
     names.extend(value for key, value in guards.items() if re.search(rf"\b{key}\b", modes))
-    for module in re.findall(r"(\w+)::MODULE_NAME =>", modes):
+    for module in re.findall(r"(\w+)::MODULE_NAME\s*(?:\||=>)", modes):
         names.append(re.search(r'const MODULE_NAME: &str = "(\w+)"', rust(folder / f"{module}.rs"))[1])
     # The shim offers these modes. Registration belongs to an external host.
     return dict.fromkeys(names, BUILT)

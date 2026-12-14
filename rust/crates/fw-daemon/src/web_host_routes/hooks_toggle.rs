@@ -7,6 +7,8 @@ pub const ALLOWED_HOOK_NAMES: &[&str] = &[
     "guard_protected_branches",
     "guard_paths",
     "guard_commands",
+    fw_hooks::prompt_cache_guard::MODULE_NAME,
+    fw_hooks::surgical_read_guard::MODULE_NAME,
 ];
 
 pub(super) const HOOK_METADATA: &[(&str, &str, &str)] = &[
@@ -17,6 +19,16 @@ pub(super) const HOOK_METADATA: &[(&str, &str, &str)] = &[
     ),
     ("guard_paths", "Path Guard", "Checks configured path rules"),
     ("guard_commands", "Command Guard", "Checks configured command rules"),
+    (
+        fw_hooks::prompt_cache_guard::MODULE_NAME,
+        "Prompt Cache Guard",
+        "Flags prefix edits and idle cache risk",
+    ),
+    (
+        fw_hooks::surgical_read_guard::MODULE_NAME,
+        "Surgical Read Guard",
+        "Suggests ranges for large file reads",
+    ),
 ];
 
 /// Validate a hook identifier against the strict Safety tab allowlist (no traversal/control chars).
