@@ -16,9 +16,18 @@
     },
     "expected": {
       "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": "fail_closed"
+      },
       "decision": "allow",
       "rule_id": "orchestrator_exempt",
-      "summary": "Allow claude: orchestrator is exempt from pacing",
+      "summary": "Allow claude: unavailable with no available fallback, orchestrator is exempt",
       "observed_readings": {
         "role": "orchestrator",
         "requested": {
@@ -28,7 +37,9 @@
           },
           "quota_pct": {
             "known": 100
-          },
+          }
+        },
+        "host": {
           "ram_pct": "unknown",
           "cpu_pct": "unknown"
         },
@@ -38,8 +49,14 @@
         {
           "rule_id": "orchestrator_exempt",
           "provider": null,
-          "outcome": "pass",
-          "detail": "orchestrators are never held by pacing"
+          "outcome": "bypass",
+          "detail": "orchestrators bypass quota, host ceilings and unknown telemetry"
+        },
+        {
+          "rule_id": "provider_availability",
+          "provider": "claude",
+          "outcome": "fail",
+          "detail": "unavailable"
         }
       ]
     }
@@ -54,13 +71,7 @@
       "requested": {
         "provider": "claude",
         "available": {
-          "known": true
-        },
-        "ram_pct": {
-          "known": 40
-        },
-        "cpu_pct": {
-          "known": 30
+          "known": false
         }
       },
       "candidates": [
@@ -71,18 +82,29 @@
           },
           "quota_pct": {
             "known": 10
-          },
-          "ram_pct": {
-            "known": 40
-          },
-          "cpu_pct": {
-            "known": 30
           }
         }
-      ]
+      ],
+      "host": {
+        "ram_pct": {
+          "known": 40
+        },
+        "cpu_pct": {
+          "known": 30
+        }
+      }
     },
     "expected": {
       "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": "fail_closed"
+      },
       "decision": {
         "hold": {
           "reason": {
@@ -93,15 +115,17 @@
         }
       },
       "rule_id": "unknown_reading",
-      "summary": "Hold: claude quota_pct is unknown and the policy fails closed",
+      "summary": "Hold: claude quota_pct is unknown, policy fail_closed",
       "observed_readings": {
         "role": "worker",
         "requested": {
           "provider": "claude",
           "available": {
-            "known": true
+            "known": false
           },
-          "quota_pct": "unknown",
+          "quota_pct": "unknown"
+        },
+        "host": {
           "ram_pct": {
             "known": 40
           },
@@ -117,12 +141,6 @@
             },
             "quota_pct": {
               "known": 10
-            },
-            "ram_pct": {
-              "known": 40
-            },
-            "cpu_pct": {
-              "known": 30
             }
           }
         ]
@@ -131,8 +149,8 @@
         {
           "rule_id": "provider_availability",
           "provider": "claude",
-          "outcome": "pass",
-          "detail": "available"
+          "outcome": "fail",
+          "detail": "unavailable"
         },
         {
           "rule_id": "quota_cap",
@@ -141,8 +159,20 @@
           "detail": "quota_pct is unknown"
         },
         {
+          "rule_id": "ram_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "ram_pct 40% is below the 90% limit"
+        },
+        {
+          "rule_id": "cpu_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "cpu_pct 30% is below the 90% limit"
+        },
+        {
           "rule_id": "unknown_reading",
-          "provider": "claude",
+          "provider": null,
           "outcome": "fail",
           "detail": "policy fail_closed"
         }
@@ -163,12 +193,6 @@
         },
         "quota_pct": {
           "known": 92
-        },
-        "ram_pct": {
-          "known": 40
-        },
-        "cpu_pct": {
-          "known": 30
         }
       },
       "candidates": [
@@ -176,12 +200,6 @@
           "provider": "agy",
           "available": {
             "known": true
-          },
-          "ram_pct": {
-            "known": 40
-          },
-          "cpu_pct": {
-            "known": 30
           }
         },
         {
@@ -191,25 +209,36 @@
           },
           "quota_pct": {
             "known": 35
-          },
-          "ram_pct": {
-            "known": 40
-          },
-          "cpu_pct": {
-            "known": 30
           }
         }
-      ]
+      ],
+      "host": {
+        "ram_pct": {
+          "known": 40
+        },
+        "cpu_pct": {
+          "known": 30
+        }
+      }
     },
     "expected": {
       "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 90,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": "fail_closed"
+      },
       "decision": {
         "route": {
           "provider": "codex"
         }
       },
       "rule_id": "fallback_eligibility",
-      "summary": "Route to codex: claude quota_pct 92% is at or above the 90% quota cap",
+      "summary": "Route to codex: claude quota_pct 92% is at or above the 90% limit",
       "observed_readings": {
         "role": "worker",
         "requested": {
@@ -219,7 +248,9 @@
           },
           "quota_pct": {
             "known": 92
-          },
+          }
+        },
+        "host": {
           "ram_pct": {
             "known": 40
           },
@@ -233,13 +264,7 @@
             "available": {
               "known": true
             },
-            "quota_pct": "unknown",
-            "ram_pct": {
-              "known": 40
-            },
-            "cpu_pct": {
-              "known": 30
-            }
+            "quota_pct": "unknown"
           },
           {
             "provider": "codex",
@@ -248,12 +273,6 @@
             },
             "quota_pct": {
               "known": 35
-            },
-            "ram_pct": {
-              "known": 40
-            },
-            "cpu_pct": {
-              "known": 30
             }
           }
         ]
@@ -269,7 +288,19 @@
           "rule_id": "quota_cap",
           "provider": "claude",
           "outcome": "fail",
-          "detail": "quota_pct 92% is at or above the 90% quota cap"
+          "detail": "quota_pct 92% is at or above the 90% limit"
+        },
+        {
+          "rule_id": "ram_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "ram_pct 40% is below the 90% limit"
+        },
+        {
+          "rule_id": "cpu_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "cpu_pct 30% is below the 90% limit"
         },
         {
           "rule_id": "fallback_eligibility",
@@ -281,7 +312,7 @@
           "rule_id": "fallback_eligibility",
           "provider": "codex",
           "outcome": "pass",
-          "detail": "all readings known and within limits"
+          "detail": "available and below quota cap"
         }
       ]
     }
@@ -298,12 +329,6 @@
         },
         "quota_pct": {
           "known": 81
-        },
-        "ram_pct": {
-          "known": 40
-        },
-        "cpu_pct": {
-          "known": 30
         }
       },
       "candidates": [
@@ -314,25 +339,36 @@
           },
           "quota_pct": {
             "known": 5
-          },
-          "ram_pct": {
-            "known": 40
-          },
-          "cpu_pct": {
-            "known": 30
           }
         }
-      ]
+      ],
+      "host": {
+        "ram_pct": {
+          "known": 40
+        },
+        "cpu_pct": {
+          "known": 30
+        }
+      }
     },
     "expected": {
       "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": "fail_closed"
+      },
       "decision": {
         "hold": {
           "reason": "quota_cap_reached"
         }
       },
       "rule_id": "quota_cap",
-      "summary": "Hold: claude quota_pct 81% is at or above the 80% quota cap and no candidate is eligible",
+      "summary": "Hold: claude quota_pct 81% is at or above the 80% limit and no candidate is eligible",
       "observed_readings": {
         "role": "background_loop",
         "requested": {
@@ -342,7 +378,9 @@
           },
           "quota_pct": {
             "known": 81
-          },
+          }
+        },
+        "host": {
           "ram_pct": {
             "known": 40
           },
@@ -358,12 +396,6 @@
             },
             "quota_pct": {
               "known": 5
-            },
-            "ram_pct": {
-              "known": 40
-            },
-            "cpu_pct": {
-              "known": 30
             }
           }
         ]
@@ -379,7 +411,19 @@
           "rule_id": "quota_cap",
           "provider": "claude",
           "outcome": "fail",
-          "detail": "quota_pct 81% is at or above the 80% quota cap"
+          "detail": "quota_pct 81% is at or above the 80% limit"
+        },
+        {
+          "rule_id": "ram_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "ram_pct 40% is below the 90% limit"
+        },
+        {
+          "rule_id": "cpu_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "cpu_pct 30% is below the 90% limit"
         },
         {
           "rule_id": "fallback_eligibility",
@@ -403,26 +447,46 @@
         "available": {
           "known": true
         },
-        "quota_pct": {
-          "known": 0
-        },
+        "quota_pct": "unmetered"
+      },
+      "host": {
         "ram_pct": {
           "known": 91
         },
         "cpu_pct": {
           "known": 30
         }
-      }
+      },
+      "candidates": [
+        {
+          "provider": "codex",
+          "available": {
+            "known": true
+          },
+          "quota_pct": {
+            "known": 25
+          }
+        }
+      ]
     },
     "expected": {
       "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 85,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 120,
+        "unknown_reading": "fail_closed"
+      },
       "decision": {
         "delay": {
           "retry_after_secs": 120
         }
       },
       "rule_id": "ram_ceiling",
-      "summary": "Delay 120s: qwen4 ram_pct 91% is at or above the 85% RAM ceiling and no candidate is eligible",
+      "summary": "Delay 120s: host ram_pct 91% is at or above the 85% limit",
       "observed_readings": {
         "role": "worker",
         "requested": {
@@ -430,9 +494,9 @@
           "available": {
             "known": true
           },
-          "quota_pct": {
-            "known": 0
-          },
+          "quota_pct": "unmetered"
+        },
+        "host": {
           "ram_pct": {
             "known": 91
           },
@@ -440,7 +504,17 @@
             "known": 30
           }
         },
-        "candidates": []
+        "candidates": [
+          {
+            "provider": "codex",
+            "available": {
+              "known": true
+            },
+            "quota_pct": {
+              "known": 25
+            }
+          }
+        ]
       },
       "evaluated_rules": [
         {
@@ -452,14 +526,20 @@
         {
           "rule_id": "quota_cap",
           "provider": "qwen4",
-          "outcome": "pass",
-          "detail": "quota_pct 0% is below the 95% quota cap"
+          "outcome": "bypass",
+          "detail": "unmetered provider bypasses quota cap"
         },
         {
           "rule_id": "ram_ceiling",
-          "provider": "qwen4",
+          "provider": null,
           "outcome": "fail",
-          "detail": "ram_pct 91% is at or above the 85% RAM ceiling"
+          "detail": "ram_pct 91% is at or above the 85% limit"
+        },
+        {
+          "rule_id": "cpu_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "cpu_pct 30% is below the 90% limit"
         }
       ]
     }
@@ -478,10 +558,19 @@
       "requested": {
         "provider": "claude",
         "available": {
-          "known": true
+          "known": false
         }
       },
       "candidates": [
+        {
+          "provider": "gemini",
+          "available": {
+            "known": true
+          },
+          "quota_pct": {
+            "known": 4
+          }
+        },
         {
           "provider": "codex",
           "available": {
@@ -489,37 +578,55 @@
           },
           "quota_pct": {
             "known": 20
-          },
-          "ram_pct": {
-            "known": 40
-          },
-          "cpu_pct": {
-            "known": 30
           }
         }
       ]
     },
     "expected": {
       "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": {
+          "fallback_route": {
+            "provider": "codex"
+          }
+        }
+      },
       "decision": {
         "route": {
           "provider": "codex"
         }
       },
       "rule_id": "unknown_reading",
-      "summary": "Route to codex: claude quota_pct is unknown and the configured fallback is eligible",
+      "summary": "Route to codex: claude quota_pct is unknown",
       "observed_readings": {
         "role": "worker",
         "requested": {
           "provider": "claude",
           "available": {
-            "known": true
+            "known": false
           },
-          "quota_pct": "unknown",
+          "quota_pct": "unknown"
+        },
+        "host": {
           "ram_pct": "unknown",
           "cpu_pct": "unknown"
         },
         "candidates": [
+          {
+            "provider": "gemini",
+            "available": {
+              "known": true
+            },
+            "quota_pct": {
+              "known": 4
+            }
+          },
           {
             "provider": "codex",
             "available": {
@@ -527,12 +634,6 @@
             },
             "quota_pct": {
               "known": 20
-            },
-            "ram_pct": {
-              "known": 40
-            },
-            "cpu_pct": {
-              "known": 30
             }
           }
         ]
@@ -541,14 +642,32 @@
         {
           "rule_id": "provider_availability",
           "provider": "claude",
-          "outcome": "pass",
-          "detail": "available"
+          "outcome": "fail",
+          "detail": "unavailable"
         },
         {
           "rule_id": "quota_cap",
           "provider": "claude",
           "outcome": "unknown",
           "detail": "quota_pct is unknown"
+        },
+        {
+          "rule_id": "ram_ceiling",
+          "provider": null,
+          "outcome": "unknown",
+          "detail": "ram_pct is unknown"
+        },
+        {
+          "rule_id": "cpu_ceiling",
+          "provider": null,
+          "outcome": "unknown",
+          "detail": "cpu_pct is unknown"
+        },
+        {
+          "rule_id": "fallback_eligibility",
+          "provider": "codex",
+          "outcome": "pass",
+          "detail": "available and below quota cap"
         },
         {
           "rule_id": "unknown_reading",
@@ -571,7 +690,9 @@
         },
         "quota_pct": {
           "known": 79
-        },
+        }
+      },
+      "host": {
         "ram_pct": {
           "known": 89
         },
@@ -582,9 +703,18 @@
     },
     "expected": {
       "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": "fail_closed"
+      },
       "decision": "allow",
       "rule_id": "all_gates_passed",
-      "summary": "Allow codex: every reading is known and within limits",
+      "summary": "Allow codex: all applicable gates passed",
       "observed_readings": {
         "role": "background_loop",
         "requested": {
@@ -594,7 +724,9 @@
           },
           "quota_pct": {
             "known": 79
-          },
+          }
+        },
+        "host": {
           "ram_pct": {
             "known": 89
           },
@@ -615,25 +747,253 @@
           "rule_id": "quota_cap",
           "provider": "codex",
           "outcome": "pass",
-          "detail": "quota_pct 79% is below the 80% quota cap"
+          "detail": "quota_pct 79% is below the 80% limit"
         },
         {
           "rule_id": "ram_ceiling",
-          "provider": "codex",
+          "provider": null,
           "outcome": "pass",
-          "detail": "ram_pct 89% is below the 90% RAM ceiling"
+          "detail": "ram_pct 89% is below the 90% limit"
         },
         {
           "rule_id": "cpu_ceiling",
-          "provider": "codex",
+          "provider": null,
           "outcome": "pass",
-          "detail": "cpu_pct 89% is below the 90% CPU ceiling"
+          "detail": "cpu_pct 89% is below the 90% limit"
         },
         {
           "rule_id": "all_gates_passed",
           "provider": "codex",
           "outcome": "pass",
-          "detail": "every reading is known and within limits"
+          "detail": "all applicable gates passed"
+        }
+      ]
+    }
+  },
+  {
+    "name": "overage_routes_to_unmetered_local",
+    "config": {
+      "schema_version": 1
+    },
+    "input": {
+      "role": "worker",
+      "requested": {
+        "provider": "claude",
+        "available": {
+          "known": true
+        },
+        "quota_pct": {
+          "known": 125
+        }
+      },
+      "host": {
+        "ram_pct": {
+          "known": 60
+        },
+        "cpu_pct": {
+          "known": 50
+        }
+      },
+      "candidates": [
+        {
+          "provider": "bonsai",
+          "available": {
+            "known": true
+          },
+          "quota_pct": "unmetered"
+        }
+      ]
+    },
+    "expected": {
+      "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": "fail_closed"
+      },
+      "decision": {
+        "route": {
+          "provider": "bonsai"
+        }
+      },
+      "rule_id": "fallback_eligibility",
+      "summary": "Route to bonsai: claude quota_pct 125% is at or above the 95% limit",
+      "observed_readings": {
+        "role": "worker",
+        "requested": {
+          "provider": "claude",
+          "available": {
+            "known": true
+          },
+          "quota_pct": {
+            "known": 125
+          }
+        },
+        "host": {
+          "ram_pct": {
+            "known": 60
+          },
+          "cpu_pct": {
+            "known": 50
+          }
+        },
+        "candidates": [
+          {
+            "provider": "bonsai",
+            "available": {
+              "known": true
+            },
+            "quota_pct": "unmetered"
+          }
+        ]
+      },
+      "evaluated_rules": [
+        {
+          "rule_id": "provider_availability",
+          "provider": "claude",
+          "outcome": "pass",
+          "detail": "available"
+        },
+        {
+          "rule_id": "quota_cap",
+          "provider": "claude",
+          "outcome": "fail",
+          "detail": "quota_pct 125% is at or above the 95% limit"
+        },
+        {
+          "rule_id": "ram_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "ram_pct 60% is below the 90% limit"
+        },
+        {
+          "rule_id": "cpu_ceiling",
+          "provider": null,
+          "outcome": "pass",
+          "detail": "cpu_pct 50% is below the 90% limit"
+        },
+        {
+          "rule_id": "quota_cap",
+          "provider": "bonsai",
+          "outcome": "bypass",
+          "detail": "unmetered provider bypasses quota cap"
+        },
+        {
+          "rule_id": "fallback_eligibility",
+          "provider": "bonsai",
+          "outcome": "pass",
+          "detail": "available and unmetered"
+        }
+      ]
+    }
+  },
+  {
+    "name": "offline_orchestrator_routes_despite_quota",
+    "config": {
+      "schema_version": 1
+    },
+    "input": {
+      "role": "orchestrator",
+      "requested": {
+        "provider": "claude",
+        "available": {
+          "known": false
+        },
+        "quota_pct": {
+          "known": 125
+        }
+      },
+      "host": {
+        "ram_pct": {
+          "known": 60
+        },
+        "cpu_pct": {
+          "known": 50
+        }
+      },
+      "candidates": [
+        {
+          "provider": "codex",
+          "available": {
+            "known": true
+          },
+          "quota_pct": {
+            "known": 120
+          }
+        }
+      ]
+    },
+    "expected": {
+      "schema_version": 1,
+      "config": {
+        "schema_version": 1,
+        "worker_quota_cap_pct": 95,
+        "background_quota_cap_pct": 80,
+        "ram_ceiling_pct": 90,
+        "cpu_ceiling_pct": 90,
+        "resource_retry_after_secs": 60,
+        "unknown_reading": "fail_closed"
+      },
+      "decision": {
+        "route": {
+          "provider": "codex"
+        }
+      },
+      "rule_id": "orchestrator_availability_route",
+      "summary": "Route to codex: claude is unavailable",
+      "observed_readings": {
+        "role": "orchestrator",
+        "requested": {
+          "provider": "claude",
+          "available": {
+            "known": false
+          },
+          "quota_pct": {
+            "known": 125
+          }
+        },
+        "host": {
+          "ram_pct": {
+            "known": 60
+          },
+          "cpu_pct": {
+            "known": 50
+          }
+        },
+        "candidates": [
+          {
+            "provider": "codex",
+            "available": {
+              "known": true
+            },
+            "quota_pct": {
+              "known": 120
+            }
+          }
+        ]
+      },
+      "evaluated_rules": [
+        {
+          "rule_id": "orchestrator_exempt",
+          "provider": null,
+          "outcome": "bypass",
+          "detail": "orchestrators bypass quota, host ceilings and unknown telemetry"
+        },
+        {
+          "rule_id": "provider_availability",
+          "provider": "claude",
+          "outcome": "fail",
+          "detail": "unavailable"
+        },
+        {
+          "rule_id": "orchestrator_availability_route",
+          "provider": "codex",
+          "outcome": "pass",
+          "detail": "first available alternative, pacing exempt"
         }
       ]
     }

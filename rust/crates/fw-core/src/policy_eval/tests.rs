@@ -3,20 +3,18 @@ use serde_json::{Value, json};
 
 const REPLAY_FIXTURES: &str = include_str!("replay_fixtures.json");
 
-type ClearReading = fn(&mut ProviderReadings);
+type ClearReading = fn(&mut EvaluationInput);
 
-fn provider(name: &str, available: bool, quota: u8, ram: u8, cpu: u8) -> ProviderReadings {
+fn provider(name: &str, available: bool, quota: u8) -> ProviderReadings {
     ProviderReadings {
         provider: name.to_owned(),
         available: Reading::Known(available),
-        quota_pct: Reading::Known(quota),
-        ram_pct: Reading::Known(ram),
-        cpu_pct: Reading::Known(cpu),
+        quota_pct: QuotaReading::Known(quota),
     }
 }
 
 fn healthy(name: &str) -> ProviderReadings {
-    provider(name, true, 10, 20, 30)
+    provider(name, true, 10)
 }
 
 fn input(
@@ -26,6 +24,10 @@ fn input(
 ) -> EvaluationInput {
     EvaluationInput {
         role,
+        host: HostReadings {
+            ram_pct: Reading::Known(20),
+            cpu_pct: Reading::Known(30),
+        },
         requested,
         candidates,
     }
@@ -39,14 +41,17 @@ fn run(config: &PolicyConfig, input: &EvaluationInput) -> DecisionTrace {
 fn absent_readings_deserialize_as_unknown_never_zero() {
     let readings: ProviderReadings = serde_json::from_value(json!({"provider": "claude"})).unwrap();
     assert_eq!(readings.available, Reading::Unknown);
-    assert_eq!(readings.quota_pct, Reading::Unknown);
-    assert_eq!(readings.ram_pct, Reading::Unknown);
-    assert_eq!(readings.cpu_pct, Reading::Unknown);
-    assert_ne!(readings.quota_pct, Reading::Known(0));
+    assert_eq!(readings.quota_pct, QuotaReading::Unknown);
+    let snapshot: EvaluationInput =
+        serde_json::from_value(json!({"role":"worker","requested":{"provider":"claude"}})).unwrap();
+    let host = snapshot.host;
+    assert_eq!(host.ram_pct, Reading::Unknown);
+    assert_eq!(host.cpu_pct, Reading::Unknown);
+    assert_ne!(readings.quota_pct, QuotaReading::Known(0));
     let encoded = serde_json::to_value(&readings).unwrap();
     assert_eq!(encoded["quota_pct"], json!("unknown"));
-    let zero: Reading<u8> = serde_json::from_value(json!({"known": 0})).unwrap();
-    assert_eq!(zero, Reading::Known(0));
+    let zero: QuotaReading = serde_json::from_value(json!({"known": 0})).unwrap();
+    assert_eq!(zero, QuotaReading::Known(0));
     assert!(serde_json::from_value::<Reading<u8>>(json!(null)).is_err());
     assert!(serde_json::from_value::<Reading<u8>>(json!(0)).is_err());
 }
@@ -55,18 +60,25 @@ fn absent_readings_deserialize_as_unknown_never_zero() {
 fn unknown_requested_readings_hold_under_fail_closed() {
     let config = PolicyConfig::default();
     let cases: [(ClearReading, Metric); 4] = [
-        (|p| p.available = Reading::Unknown, Metric::Availability),
-        (|p| p.quota_pct = Reading::Unknown, Metric::QuotaPct),
-        (|p| p.ram_pct = Reading::Unknown, Metric::RamPct),
-        (|p| p.cpu_pct = Reading::Unknown, Metric::CpuPct),
+        (
+            |p| p.requested.available = Reading::Unknown,
+            Metric::Availability,
+        ),
+        (
+            |p| p.requested.quota_pct = QuotaReading::Unknown,
+            Metric::QuotaPct,
+        ),
+        (|p| p.host.ram_pct = Reading::Unknown, Metric::RamPct),
+        (|p| p.host.cpu_pct = Reading::Unknown, Metric::CpuPct),
     ];
     for (clear, metric) in cases {
-        let mut requested = healthy("claude");
-        clear(&mut requested);
-        let trace = run(
-            &config,
-            &input(CallerRole::Worker, requested, vec![healthy("codex")]),
+        let mut snapshot = input(
+            CallerRole::Worker,
+            healthy("claude"),
+            vec![healthy("codex")],
         );
+        clear(&mut snapshot);
+        let trace = run(&config, &snapshot);
         assert_eq!(
             trace.decision,
             Decision::Hold {
@@ -90,13 +102,13 @@ fn unknown_requested_readings_hold_under_fail_closed() {
 fn known_zero_quota_is_distinct_from_unknown_quota() {
     let config = PolicyConfig::default();
     let mut zero = healthy("claude");
-    zero.quota_pct = Reading::Known(0);
+    zero.quota_pct = QuotaReading::Known(0);
     assert_eq!(
         run(&config, &input(CallerRole::Worker, zero, vec![])).decision,
         Decision::Allow
     );
     let mut unknown = healthy("claude");
-    unknown.quota_pct = Reading::Unknown;
+    unknown.quota_pct = QuotaReading::Unknown;
     let trace = run(&config, &input(CallerRole::Worker, unknown, vec![]));
     assert_ne!(trace.decision, Decision::Allow);
 }
@@ -110,7 +122,7 @@ fn unknown_with_fallback_route_policy_routes_only_to_eligible_fallback() {
         ..PolicyConfig::default()
     };
     let mut requested = healthy("claude");
-    requested.quota_pct = Reading::Unknown;
+    requested.quota_pct = QuotaReading::Unknown;
     let routed = run(
         &config,
         &input(
@@ -128,7 +140,7 @@ fn unknown_with_fallback_route_policy_routes_only_to_eligible_fallback() {
     assert_eq!(routed.rule_id, RuleId::UnknownReading);
 
     let mut unknown_fallback = healthy("codex");
-    unknown_fallback.cpu_pct = Reading::Unknown;
+    unknown_fallback.quota_pct = QuotaReading::Unknown;
     let held = run(
         &config,
         &input(
@@ -145,9 +157,10 @@ fn unknown_with_fallback_route_policy_routes_only_to_eligible_fallback() {
             }
         }
     );
-    assert_eq!(
-        held.evaluated_rules.last().unwrap().detail,
-        "cpu_pct is unknown"
+    assert!(
+        held.evaluated_rules
+            .iter()
+            .any(|r| r.provider.as_deref() == Some("codex") && r.detail == "quota_pct is unknown")
     );
 
     let missing = run(
@@ -165,15 +178,15 @@ fn unknown_with_fallback_route_policy_routes_only_to_eligible_fallback() {
 fn quota_cap_routes_to_first_eligible_candidate_in_preference_order() {
     let config = PolicyConfig::default();
     let mut unknown_quota = healthy("gemini");
-    unknown_quota.quota_pct = Reading::Unknown;
+    unknown_quota.quota_pct = QuotaReading::Unknown;
     let trace = run(
         &config,
         &input(
             CallerRole::Worker,
-            provider("claude", true, 97, 20, 30),
+            provider("claude", true, 97),
             vec![
                 unknown_quota,
-                provider("qwen4", false, 0, 20, 30),
+                provider("other", false, 10),
                 healthy("codex"),
                 healthy("agy"),
             ],
@@ -196,7 +209,7 @@ fn quota_cap_routes_to_first_eligible_candidate_in_preference_order() {
         fallbacks,
         [
             ("gemini", RuleOutcome::Fail),
-            ("qwen4", RuleOutcome::Fail),
+            ("other", RuleOutcome::Fail),
             ("codex", RuleOutcome::Pass)
         ]
     );
@@ -208,8 +221,8 @@ fn quota_cap_holds_when_no_candidate_is_eligible() {
         &PolicyConfig::default(),
         &input(
             CallerRole::Worker,
-            provider("claude", true, 95, 20, 30),
-            vec![provider("codex", true, 99, 20, 30)],
+            provider("claude", true, 95),
+            vec![provider("codex", true, 99)],
         ),
     );
     assert_eq!(
@@ -224,12 +237,12 @@ fn quota_cap_holds_when_no_candidate_is_eligible() {
 #[test]
 fn quota_cap_boundary_is_inclusive() {
     let config = PolicyConfig::default();
-    let below = provider("claude", true, DEFAULT_WORKER_QUOTA_CAP_PCT - 1, 20, 30);
+    let below = provider("claude", true, DEFAULT_WORKER_QUOTA_CAP_PCT - 1);
     assert_eq!(
         run(&config, &input(CallerRole::Worker, below, vec![])).decision,
         Decision::Allow
     );
-    let at = provider("claude", true, DEFAULT_WORKER_QUOTA_CAP_PCT, 20, 30);
+    let at = provider("claude", true, DEFAULT_WORKER_QUOTA_CAP_PCT);
     assert_eq!(
         run(&config, &input(CallerRole::Worker, at, vec![])).decision,
         Decision::Hold {
@@ -241,7 +254,7 @@ fn quota_cap_boundary_is_inclusive() {
 #[test]
 fn background_loops_use_the_lower_quota_cap() {
     let config = PolicyConfig::default();
-    let requested = provider("claude", true, 85, 20, 30);
+    let requested = provider("claude", true, 85);
     let worker = run(
         &config,
         &input(CallerRole::Worker, requested.clone(), vec![]),
@@ -262,50 +275,90 @@ fn background_loops_use_the_lower_quota_cap() {
 #[test]
 fn orchestrator_is_never_held_by_pacing() {
     let config = PolicyConfig::default();
-    let exhausted = provider("claude", false, 100, 100, 100);
     let unknown: ProviderReadings = serde_json::from_value(json!({"provider": "claude"})).unwrap();
-    for requested in [exhausted, unknown] {
-        let trace = run(&config, &input(CallerRole::Orchestrator, requested, vec![]));
-        assert_eq!(trace.decision, Decision::Allow);
-        assert_eq!(trace.rule_id, RuleId::OrchestratorExempt);
-        assert_eq!(trace.evaluated_rules.len(), 1);
-        assert_eq!(trace.evaluated_rules[0].outcome, RuleOutcome::Pass);
+    for requested in [
+        provider("claude", true, 125),
+        provider("claude", false, 125),
+        unknown,
+    ] {
+        let mut snapshot = input(
+            CallerRole::Orchestrator,
+            requested,
+            vec![healthy("."), healthy("claude"), provider("agy", false, 130)],
+        );
+        for ram in [Reading::Known(100), Reading::Unknown, Reading::Known(101)] {
+            snapshot.host = HostReadings {
+                ram_pct: ram,
+                cpu_pct: Reading::Known(100),
+            };
+            let trace = run(&config, &snapshot);
+            assert_eq!(trace.decision, Decision::Allow);
+            assert_eq!(trace.rule_id, RuleId::OrchestratorExempt);
+            assert_eq!(trace.evaluated_rules[0].outcome, RuleOutcome::Bypass);
+            if snapshot.requested.available == Reading::Known(false) {
+                assert!(trace.summary.contains("no available fallback"));
+            }
+            trace.validate().unwrap();
+        }
     }
 }
 
 #[test]
-fn non_exempt_orchestrator_is_paced_like_a_worker() {
-    let config = PolicyConfig {
-        orchestrator_exempt: false,
-        ..PolicyConfig::default()
-    };
-    let trace = run(
-        &config,
-        &input(
-            CallerRole::Orchestrator,
-            provider("claude", true, 99, 20, 30),
-            vec![],
-        ),
+fn offline_orchestrator_uses_first_valid_available_alternative_only() {
+    let mut unknown = healthy("agy");
+    unknown.available = Reading::Unknown;
+    let mut snapshot = input(
+        CallerRole::Orchestrator,
+        provider("claude", false, 120),
+        vec![
+            healthy(".."),
+            healthy("claude"),
+            unknown,
+            provider("codex", true, 125),
+            healthy("gemini"),
+        ],
     );
+    snapshot.host = HostReadings::default();
+    let config = PolicyConfig::default();
+    let trace = run(&config, &snapshot);
     assert_eq!(
         trace.decision,
-        Decision::Hold {
-            reason: HoldReason::QuotaCapReached
+        Decision::Route {
+            provider: "codex".into()
         }
     );
+    assert_eq!(trace.rule_id, RuleId::OrchestratorAvailabilityRoute);
+    for available in [Reading::Known(true), Reading::Unknown] {
+        snapshot.requested.available = available;
+        assert_eq!(run(&config, &snapshot).decision, Decision::Allow);
+    }
 }
 
 #[test]
-fn resource_ceilings_delay_without_fallback() {
+fn resource_ceilings_delay_even_with_an_eligible_fallback() {
     let config = PolicyConfig::default();
     for (ram, cpu, rule) in [(90, 10, RuleId::RamCeiling), (10, 95, RuleId::CpuCeiling)] {
-        let trace = run(
-            &config,
-            &input(
-                CallerRole::Worker,
-                provider("qwen4", true, 10, ram, cpu),
-                vec![],
-            ),
+        let mut snapshot = input(
+            CallerRole::Worker,
+            provider("claude", false, 125),
+            vec![healthy("codex")],
+        );
+        snapshot.host = HostReadings {
+            ram_pct: Reading::Known(ram),
+            cpu_pct: Reading::Known(cpu),
+        };
+        let trace = run(&config, &snapshot);
+        assert!(
+            !trace
+                .evaluated_rules
+                .iter()
+                .any(|r| r.rule_id == RuleId::FallbackEligibility)
+        );
+        assert!(
+            trace
+                .evaluated_rules
+                .iter()
+                .any(|r| r.rule_id == rule && r.provider.is_none())
         );
         assert_eq!(
             trace.decision,
@@ -321,11 +374,7 @@ fn resource_ceilings_delay_without_fallback() {
 fn unavailable_provider_holds_without_fallback() {
     let trace = run(
         &PolicyConfig::default(),
-        &input(
-            CallerRole::Worker,
-            provider("claude", false, 10, 20, 30),
-            vec![],
-        ),
+        &input(CallerRole::Worker, provider("claude", false, 10), vec![]),
     );
     assert_eq!(
         trace.decision,
@@ -344,13 +393,14 @@ fn partial_config_uses_named_defaults() {
         config.background_quota_cap_pct,
         DEFAULT_BACKGROUND_QUOTA_CAP_PCT
     );
-    assert_eq!(config.orchestrator_exempt, DEFAULT_ORCHESTRATOR_EXEMPT);
+    assert_eq!(config.schema_version, POLICY_EVAL_SCHEMA_VERSION);
     assert_eq!(config.unknown_reading, UnknownReadingPolicy::FailClosed);
 }
 
 #[test]
 fn unknown_fields_fail_closed() {
     let rejected = [
+        json!({"orchestrator_exempt": false}),
         json!({"worker_quota_cap": 50}),
         json!({"unknown_reading": {"fallback_route": {"provider": "codex", "force": true}}}),
         json!({"unknown_reading": "allow"}),
@@ -428,16 +478,12 @@ fn invalid_config_and_input_are_rejected() {
         assert_eq!(evaluate(&config, &base).unwrap_err(), expected);
     }
     let config = PolicyConfig::default();
-    let over = input(
-        CallerRole::Worker,
-        provider("claude", true, 101, 20, 30),
-        vec![],
-    );
+    let mut over = base.clone();
+    over.host.ram_pct = Reading::Known(101);
     assert_eq!(
         evaluate(&config, &over).unwrap_err(),
         PolicyEvalError::ReadingOutOfRange {
-            provider: "claude".to_owned(),
-            metric: Metric::QuotaPct,
+            metric: Metric::RamPct,
             value: 101
         }
     );
@@ -470,7 +516,7 @@ fn invalid_config_and_input_are_rejected() {
 #[test]
 fn snapshot_fixtures_replay_byte_identically() {
     let cases: Vec<Value> = serde_json::from_str(REPLAY_FIXTURES).unwrap();
-    assert!(cases.len() >= 6, "fixture file lost cases");
+    assert!(cases.len() >= 9, "fixture file lost cases");
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let config: PolicyConfig = serde_json::from_value(case["config"].clone()).unwrap();
@@ -485,10 +531,197 @@ fn snapshot_fixtures_replay_byte_identically() {
             "{name}: trace drifted from fixture"
         );
         let decoded: DecisionTrace = serde_json::from_slice(&first).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&run(&decoded.config, &decoded.observed_readings)).unwrap(),
+            first,
+            "{name}: standalone replay changed bytes"
+        );
         assert_eq!(
             serde_json::to_vec(&decoded).unwrap(),
             first,
             "{name}: round trip changed bytes"
         );
     }
+}
+
+#[test]
+fn unmetered_is_explicit_for_requested_and_fallback_providers() {
+    let config = PolicyConfig::default();
+    for name in ["qwen4", "bonsai", "local"] {
+        let local: ProviderReadings = serde_json::from_value(json!({
+            "provider": name, "available": {"known": true}, "quota_pct": "unmetered"
+        }))
+        .unwrap();
+        let direct = run(&config, &input(CallerRole::Worker, local.clone(), vec![]));
+        assert_eq!(direct.decision, Decision::Allow);
+        let fallback = run(
+            &config,
+            &input(
+                CallerRole::BackgroundLoop,
+                provider("claude", true, 125),
+                vec![provider("codex", true, 101), local],
+            ),
+        );
+        assert_eq!(
+            fallback.decision,
+            Decision::Route {
+                provider: name.into()
+            }
+        );
+        for trace in [direct, fallback] {
+            assert!(
+                trace
+                    .evaluated_rules
+                    .iter()
+                    .any(|r| r.rule_id == RuleId::QuotaCap
+                        && r.provider.as_deref() == Some(name)
+                        && r.outcome == RuleOutcome::Bypass)
+            );
+        }
+    }
+}
+
+#[test]
+fn overage_is_a_quota_failure_but_caps_cannot_exceed_100() {
+    let snapshot = input(CallerRole::Worker, provider("claude", true, 255), vec![]);
+    let mut config = PolicyConfig {
+        worker_quota_cap_pct: 100,
+        ..Default::default()
+    };
+    assert_eq!(
+        run(&config, &snapshot).decision,
+        Decision::Hold {
+            reason: HoldReason::QuotaCapReached
+        }
+    );
+    config.worker_quota_cap_pct = 101;
+    assert!(matches!(
+        evaluate(&config, &snapshot),
+        Err(PolicyEvalError::ThresholdOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn unknown_policy_precedes_ordinary_routing_even_when_offline() {
+    let closed = PolicyConfig::default();
+    let fallback = PolicyConfig {
+        unknown_reading: UnknownReadingPolicy::FallbackRoute {
+            provider: "codex".into(),
+        },
+        ..Default::default()
+    };
+    for metric in [Metric::QuotaPct, Metric::RamPct, Metric::CpuPct] {
+        let mut snapshot = input(
+            CallerRole::Worker,
+            provider("claude", false, 100),
+            vec![healthy("gemini"), healthy("codex")],
+        );
+        match metric {
+            Metric::QuotaPct => snapshot.requested.quota_pct = QuotaReading::Unknown,
+            Metric::RamPct => snapshot.host.ram_pct = Reading::Unknown,
+            Metric::CpuPct => snapshot.host.cpu_pct = Reading::Unknown,
+            Metric::Availability => unreachable!(),
+        }
+        assert_eq!(
+            run(&closed, &snapshot).decision,
+            Decision::Hold {
+                reason: HoldReason::UnknownReading { metric }
+            }
+        );
+        let route = run(&fallback, &snapshot);
+        assert_eq!(
+            route.decision,
+            Decision::Route {
+                provider: "codex".into()
+            }
+        );
+        assert_eq!(route.rule_id, RuleId::UnknownReading);
+        snapshot.candidates.pop();
+        assert!(matches!(
+            run(&fallback, &snapshot).decision,
+            Decision::Hold { .. }
+        ));
+    }
+}
+
+#[test]
+fn unknown_fallback_cannot_bypass_a_known_host_ceiling() {
+    let mut snapshot = input(
+        CallerRole::Worker,
+        healthy("claude"),
+        vec![healthy("codex")],
+    );
+    snapshot.host.ram_pct = Reading::Unknown;
+    snapshot.host.cpu_pct = Reading::Known(100);
+    let config = PolicyConfig {
+        unknown_reading: UnknownReadingPolicy::FallbackRoute {
+            provider: "codex".into(),
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        run(&config, &snapshot).decision,
+        Decision::Delay { .. }
+    ));
+}
+
+#[test]
+fn provider_ids_follow_registry_grammar() {
+    let config = PolicyConfig::default();
+    for bad in [
+        "",
+        ".",
+        "..",
+        "_abc",
+        "-abc",
+        "abc.def",
+        "UP",
+        "x\n",
+        &"x".repeat(65),
+    ] {
+        for snapshot in [
+            input(CallerRole::Worker, healthy(bad), vec![]),
+            input(CallerRole::Worker, healthy("claude"), vec![healthy(bad)]),
+        ] {
+            assert_eq!(
+                evaluate(&config, &snapshot).unwrap_err(),
+                PolicyEvalError::InvalidProviderId {
+                    provider: bad.into()
+                }
+            );
+        }
+    }
+    for good in ["0", "a_1-b", &"x".repeat(64)] {
+        assert_eq!(
+            run(&config, &input(CallerRole::Worker, healthy(good), vec![])).decision,
+            Decision::Allow
+        );
+    }
+}
+
+#[test]
+fn versions_are_checked_on_load_and_on_typed_values() {
+    let version = POLICY_EVAL_SCHEMA_VERSION + 1;
+    assert!(serde_json::from_value::<PolicyConfig>(json!({"schema_version":version})).is_err());
+    let mut trace = run(
+        &PolicyConfig::default(),
+        &input(CallerRole::Worker, healthy("claude"), vec![]),
+    );
+    let err = PolicyEvalError::UnsupportedSchemaVersion { version };
+    assert_eq!(
+        serde_json::to_value(&err).unwrap(),
+        json!({"unsupported_schema_version":{"version":version}})
+    );
+    trace.config.schema_version = version;
+    assert_eq!(trace.validate(), Err(err.clone()));
+    assert!(
+        serde_json::from_value::<DecisionTrace>(serde_json::to_value(&trace).unwrap()).is_err()
+    );
+    trace.config.schema_version = POLICY_EVAL_SCHEMA_VERSION;
+    trace.schema_version = version;
+    assert_eq!(trace.validate(), Err(err));
+    assert!(
+        serde_json::from_value::<DecisionTrace>(serde_json::to_value(&trace).unwrap()).is_err()
+    );
 }

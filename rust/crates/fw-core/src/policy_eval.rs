@@ -5,18 +5,11 @@
 //! a clock: every reading arrives in the input, so the same config and input
 //! JSON always replay to the same trace bytes.
 //!
-//! Rules:
-//! - A missing reading is [`Reading::Unknown`]. It is never treated as `0`.
-//!   An unknown reading on the requested provider is handled by
-//!   [`UnknownReadingPolicy`], and an unknown reading on a fallback candidate
-//!   makes that candidate ineligible.
-//! - With [`PolicyConfig::orchestrator_exempt`] set, the
-//!   [`CallerRole::Orchestrator`] role is never held by pacing.
-//! - Gates run in a fixed order: availability, quota, RAM, CPU. The first gate
-//!   that does not pass decides.
-//! - A failed gate routes to the first eligible candidate, in the caller's
-//!   preference order. If no candidate is eligible, a failed quota or
-//!   availability gate holds, and a failed RAM or CPU gate delays.
+//! Orchestrators bypass pacing and only reroute for known unavailability.
+//! For other roles, unknown provider or host readings invoke the configured
+//! unknown policy before ordinary routing. A known host ceiling prevents
+//! any route on that host. Otherwise only availability and quota determine
+//! fallback eligibility, in the caller's preference order.
 //!
 //! Config is plain serde data (JSON or TOML) with `deny_unknown_fields`, not a
 //! text rule language.
@@ -24,13 +17,13 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Schema version written on every [`DecisionTrace`].
+/// Schema version for config and every [`DecisionTrace`].
 pub const POLICY_EVAL_SCHEMA_VERSION: u32 = 1;
-/// Highest valid percentage reading or threshold.
+/// Highest valid host percentage or threshold. Quota usage may exceed it.
 pub const MAX_PCT: u8 = 100;
 /// Lowest valid percentage threshold. A threshold of `0` would hold everything.
 pub const MIN_THRESHOLD_PCT: u8 = 1;
-/// Default quota cap for workers and non-exempt orchestrators.
+/// Default quota cap for workers.
 pub const DEFAULT_WORKER_QUOTA_CAP_PCT: u8 = 95;
 /// Default quota cap for background loops, lower so they leave headroom.
 pub const DEFAULT_BACKGROUND_QUOTA_CAP_PCT: u8 = 80;
@@ -44,11 +37,7 @@ pub const DEFAULT_RESOURCE_RETRY_AFTER_SECS: u64 = 60;
 pub const MIN_RESOURCE_RETRY_AFTER_SECS: u64 = 1;
 /// Longest allowed resource retry delay (one day).
 pub const MAX_RESOURCE_RETRY_AFTER_SECS: u64 = 86_400;
-/// Default for [`PolicyConfig::orchestrator_exempt`].
-pub const DEFAULT_ORCHESTRATOR_EXEMPT: bool = true;
-/// Longest allowed provider ID.
-pub const MAX_PROVIDER_ID_LEN: usize = 64;
-/// Most fallback candidates one input may carry.
+/// Maximum fallback count for paced work.
 pub const MAX_CANDIDATES: usize = 32;
 
 /// A reading that is either known or explicitly unknown.
@@ -61,6 +50,16 @@ pub enum Reading<T> {
     Known(T),
     #[default]
     Unknown,
+}
+
+/// Quota usage may exceed 100%. Only explicitly unmetered providers skip the cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaReading {
+    Known(u8),
+    #[default]
+    Unknown,
+    Unmetered,
 }
 
 /// Who is asking to run work.
@@ -101,7 +100,7 @@ pub enum HoldReason {
     QuotaCapReached,
     /// The requested provider is unavailable and no candidate is eligible.
     ProviderUnavailable,
-    /// A reading on the requested provider is unknown and the policy fails closed.
+    /// A reading on the requested provider or host is unknown and the policy fails closed.
     UnknownReading { metric: Metric },
 }
 
@@ -115,7 +114,7 @@ pub enum Decision {
     Route { provider: String },
 }
 
-/// What to do when a reading on the requested provider is unknown.
+/// What to do when a reading on the requested provider or host is unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum UnknownReadingPolicy {
@@ -130,7 +129,9 @@ pub enum UnknownReadingPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
-    /// Quota cap for workers and non-exempt orchestrators. Usage at or above it fails.
+    #[serde(deserialize_with = "deserialize_version")]
+    pub schema_version: u32,
+    /// Quota cap for workers. Usage at or above it fails.
     pub worker_quota_cap_pct: u8,
     /// Quota cap for background loops. Must not exceed `worker_quota_cap_pct`.
     pub background_quota_cap_pct: u8,
@@ -138,23 +139,21 @@ pub struct PolicyConfig {
     pub ram_ceiling_pct: u8,
     /// CPU usage at or above this fails the CPU gate.
     pub cpu_ceiling_pct: u8,
-    /// Delay returned when a RAM or CPU gate fails with no eligible candidate.
+    /// Delay returned when a RAM or CPU gate fails.
     pub resource_retry_after_secs: u64,
-    /// When true, orchestrators are always allowed and never paced.
-    pub orchestrator_exempt: bool,
-    /// Handling for an unknown reading on the requested provider.
+    /// Handling for an unknown reading on the requested provider or host.
     pub unknown_reading: UnknownReadingPolicy,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
+            schema_version: POLICY_EVAL_SCHEMA_VERSION,
             worker_quota_cap_pct: DEFAULT_WORKER_QUOTA_CAP_PCT,
             background_quota_cap_pct: DEFAULT_BACKGROUND_QUOTA_CAP_PCT,
             ram_ceiling_pct: DEFAULT_RAM_CEILING_PCT,
             cpu_ceiling_pct: DEFAULT_CPU_CEILING_PCT,
             resource_retry_after_secs: DEFAULT_RESOURCE_RETRY_AFTER_SECS,
-            orchestrator_exempt: DEFAULT_ORCHESTRATOR_EXEMPT,
             unknown_reading: UnknownReadingPolicy::FailClosed,
         }
     }
@@ -168,7 +167,13 @@ pub struct ProviderReadings {
     #[serde(default)]
     pub available: Reading<bool>,
     #[serde(default)]
-    pub quota_pct: Reading<u8>,
+    pub quota_pct: QuotaReading,
+}
+
+/// All providers in this evaluation share a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostReadings {
     #[serde(default)]
     pub ram_pct: Reading<u8>,
     #[serde(default)]
@@ -182,6 +187,8 @@ pub struct EvaluationInput {
     pub role: CallerRole,
     /// The provider the caller asked for.
     pub requested: ProviderReadings,
+    #[serde(default)]
+    pub host: HostReadings,
     /// Fallback providers in preference order.
     #[serde(default)]
     pub candidates: Vec<ProviderReadings>,
@@ -192,6 +199,7 @@ pub struct EvaluationInput {
 #[serde(rename_all = "snake_case")]
 pub enum RuleId {
     OrchestratorExempt,
+    OrchestratorAvailabilityRoute,
     ProviderAvailability,
     QuotaCap,
     RamCeiling,
@@ -206,6 +214,7 @@ pub enum RuleId {
 #[serde(rename_all = "snake_case")]
 pub enum RuleOutcome {
     Pass,
+    Bypass,
     Fail,
     Unknown,
 }
@@ -221,20 +230,16 @@ pub struct RuleEvaluation {
     pub detail: String,
 }
 
-/// The readings the decision was based on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ObservedReadings {
-    pub role: CallerRole,
-    pub requested: ProviderReadings,
-    pub candidates: Vec<ProviderReadings>,
-}
+/// The complete snapshot needed to replay a decision.
+pub type ObservedReadings = EvaluationInput;
 
 /// Serializable explanation of a decision, for UI rendering and replay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionTrace {
+    #[serde(deserialize_with = "deserialize_version")]
     pub schema_version: u32,
+    pub config: PolicyConfig,
     pub decision: Decision,
     /// The rule that decided.
     pub rule_id: RuleId,
@@ -243,32 +248,61 @@ pub struct DecisionTrace {
     pub evaluated_rules: Vec<RuleEvaluation>,
 }
 
-/// Invalid config or input. Evaluation never guesses past these.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl DecisionTrace {
+    /// Check the schema and replay inputs using the same rules as evaluation.
+    pub fn validate(&self) -> Result<(), PolicyEvalError> {
+        validate_version(self.schema_version)?;
+        self.config.validate()?;
+        self.observed_readings.validate()
+    }
+}
+
+/// Invalid config or input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PolicyEvalError {
+    UnsupportedSchemaVersion {
+        version: u32,
+    },
     /// A threshold is outside `MIN_THRESHOLD_PCT..=MAX_PCT`.
-    ThresholdOutOfRange { field: &'static str, value: u8 },
+    ThresholdOutOfRange {
+        field: &'static str,
+        value: u8,
+    },
     /// `background_quota_cap_pct` exceeds `worker_quota_cap_pct`.
-    BackgroundCapAboveWorkerCap { background: u8, worker: u8 },
+    BackgroundCapAboveWorkerCap {
+        background: u8,
+        worker: u8,
+    },
     /// `resource_retry_after_secs` is outside the allowed range.
-    RetryAfterOutOfRange { value: u64 },
-    /// A provider ID is empty, too long or has characters outside `[a-z0-9._-]`.
-    InvalidProviderId { provider: String },
-    /// A percentage reading is above `MAX_PCT`.
-    ReadingOutOfRange {
+    RetryAfterOutOfRange {
+        value: u64,
+    },
+    /// A provider ID does not match the registry grammar.
+    InvalidProviderId {
         provider: String,
+    },
+    /// A host percentage reading is above MAX_PCT.
+    ReadingOutOfRange {
         metric: Metric,
         value: u8,
     },
     /// A candidate repeats another candidate or the requested provider.
-    DuplicateProvider { provider: String },
+    DuplicateProvider {
+        provider: String,
+    },
     /// More than `MAX_CANDIDATES` candidates.
-    TooManyCandidates { count: usize },
+    TooManyCandidates {
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for PolicyEvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnsupportedSchemaVersion { version } => {
+                write!(f, "unsupported policy schema version {version}")
+            }
             Self::ThresholdOutOfRange { field, value } => {
                 write!(
                     f,
@@ -285,13 +319,9 @@ impl std::fmt::Display for PolicyEvalError {
                  {MIN_RESOURCE_RETRY_AFTER_SECS}..={MAX_RESOURCE_RETRY_AFTER_SECS}, got {value}"
             ),
             Self::InvalidProviderId { provider } => write!(f, "invalid provider id {provider:?}"),
-            Self::ReadingOutOfRange {
-                provider,
-                metric,
-                value,
-            } => write!(
+            Self::ReadingOutOfRange { metric, value } => write!(
                 f,
-                "{provider} {} reading {value} exceeds {MAX_PCT}",
+                "host {} reading {value} exceeds {MAX_PCT}",
                 metric.label()
             ),
             Self::DuplicateProvider { provider } => write!(f, "duplicate provider {provider:?}"),
@@ -307,13 +337,22 @@ impl std::fmt::Display for PolicyEvalError {
 
 impl std::error::Error for PolicyEvalError {}
 
+fn validate_version(version: u32) -> Result<(), PolicyEvalError> {
+    if version == POLICY_EVAL_SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(PolicyEvalError::UnsupportedSchemaVersion { version })
+    }
+}
+
+fn deserialize_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let version = u32::deserialize(deserializer)?;
+    validate_version(version).map_err(serde::de::Error::custom)?;
+    Ok(version)
+}
+
 fn validate_provider_id(provider: &str) -> Result<(), PolicyEvalError> {
-    let valid = !provider.is_empty()
-        && provider.len() <= MAX_PROVIDER_ID_LEN
-        && provider.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        });
-    if valid {
+    if crate::providers::PROVIDER_ID.is_match(provider) {
         Ok(())
     } else {
         Err(PolicyEvalError::InvalidProviderId {
@@ -333,6 +372,7 @@ fn validate_threshold(field: &'static str, value: u8) -> Result<(), PolicyEvalEr
 impl PolicyConfig {
     /// Check thresholds, ordering and the fallback provider ID.
     pub fn validate(&self) -> Result<(), PolicyEvalError> {
+        validate_version(self.schema_version)?;
         validate_threshold("worker_quota_cap_pct", self.worker_quota_cap_pct)?;
         validate_threshold("background_quota_cap_pct", self.background_quota_cap_pct)?;
         validate_threshold("ram_ceiling_pct", self.ram_ceiling_pct)?;
@@ -356,50 +396,42 @@ impl PolicyConfig {
         }
     }
 
-    /// The quota cap that applies to `role`.
-    pub const fn quota_cap_pct(&self, role: CallerRole) -> u8 {
+    /// Orchestrators have no quota cap.
+    pub const fn quota_cap_pct(&self, role: CallerRole) -> Option<u8> {
         match role {
-            CallerRole::Orchestrator | CallerRole::Worker => self.worker_quota_cap_pct,
-            CallerRole::BackgroundLoop => self.background_quota_cap_pct,
+            CallerRole::Orchestrator => None,
+            CallerRole::Worker => Some(self.worker_quota_cap_pct),
+            CallerRole::BackgroundLoop => Some(self.background_quota_cap_pct),
         }
-    }
-}
-
-impl ProviderReadings {
-    fn validate(&self) -> Result<(), PolicyEvalError> {
-        validate_provider_id(&self.provider)?;
-        for (metric, reading) in [
-            (Metric::QuotaPct, self.quota_pct),
-            (Metric::RamPct, self.ram_pct),
-            (Metric::CpuPct, self.cpu_pct),
-        ] {
-            match reading {
-                Reading::Known(value) if value > MAX_PCT => {
-                    return Err(PolicyEvalError::ReadingOutOfRange {
-                        provider: self.provider.clone(),
-                        metric,
-                        value,
-                    });
-                }
-                Reading::Known(_) | Reading::Unknown => {}
-            }
-        }
-        Ok(())
     }
 }
 
 impl EvaluationInput {
-    /// Check provider IDs, reading ranges and candidate uniqueness.
+    /// Orchestrators only need a valid requested ID. Their fallbacks are
+    /// checked individually so a malformed candidate cannot block dispatch.
     pub fn validate(&self) -> Result<(), PolicyEvalError> {
+        validate_provider_id(&self.requested.provider)?;
+        if self.role == CallerRole::Orchestrator {
+            return Ok(());
+        }
+        for (metric, reading) in [
+            (Metric::RamPct, self.host.ram_pct),
+            (Metric::CpuPct, self.host.cpu_pct),
+        ] {
+            if let Reading::Known(value) = reading
+                && value > MAX_PCT
+            {
+                return Err(PolicyEvalError::ReadingOutOfRange { metric, value });
+            }
+        }
         if self.candidates.len() > MAX_CANDIDATES {
             return Err(PolicyEvalError::TooManyCandidates {
                 count: self.candidates.len(),
             });
         }
-        self.requested.validate()?;
         let mut seen = vec![self.requested.provider.as_str()];
         for candidate in &self.candidates {
-            candidate.validate()?;
+            validate_provider_id(&candidate.provider)?;
             if seen.contains(&candidate.provider.as_str()) {
                 return Err(PolicyEvalError::DuplicateProvider {
                     provider: candidate.provider.clone(),
@@ -411,96 +443,35 @@ impl EvaluationInput {
     }
 }
 
-/// Result of one gate on one provider.
-enum GateResult {
-    Pass(String),
-    Fail(String),
-    Unknown,
-}
-
-#[derive(Clone, Copy)]
-enum Gate {
-    Availability,
-    Quota { cap: u8 },
-    Ram { ceiling: u8 },
-    Cpu { ceiling: u8 },
-}
-
-impl Gate {
-    const fn rule_id(self) -> RuleId {
-        match self {
-            Self::Availability => RuleId::ProviderAvailability,
-            Self::Quota { .. } => RuleId::QuotaCap,
-            Self::Ram { .. } => RuleId::RamCeiling,
-            Self::Cpu { .. } => RuleId::CpuCeiling,
-        }
-    }
-
-    const fn metric(self) -> Metric {
-        match self {
-            Self::Availability => Metric::Availability,
-            Self::Quota { .. } => Metric::QuotaPct,
-            Self::Ram { .. } => Metric::RamPct,
-            Self::Cpu { .. } => Metric::CpuPct,
-        }
-    }
-
-    fn check(self, readings: &ProviderReadings) -> GateResult {
-        let (reading, limit, noun) = match self {
-            Self::Availability => {
-                return match readings.available {
-                    Reading::Known(true) => GateResult::Pass("available".to_owned()),
-                    Reading::Known(false) => GateResult::Fail("unavailable".to_owned()),
-                    Reading::Unknown => GateResult::Unknown,
-                };
-            }
-            Self::Quota { cap } => (readings.quota_pct, cap, "quota cap"),
-            Self::Ram { ceiling } => (readings.ram_pct, ceiling, "RAM ceiling"),
-            Self::Cpu { ceiling } => (readings.cpu_pct, ceiling, "CPU ceiling"),
-        };
-        let metric = self.metric().label();
-        match reading {
-            Reading::Known(value) if value >= limit => GateResult::Fail(format!(
-                "{metric} {value}% is at or above the {limit}% {noun}"
-            )),
-            Reading::Known(value) => {
-                GateResult::Pass(format!("{metric} {value}% is below the {limit}% {noun}"))
-            }
-            Reading::Unknown => GateResult::Unknown,
-        }
+/// The same quota check applies to the requested provider and every fallback.
+fn quota_check(quota: QuotaReading, cap: u8) -> (RuleOutcome, String) {
+    match quota {
+        QuotaReading::Unmetered => (
+            RuleOutcome::Bypass,
+            "unmetered provider bypasses quota cap".into(),
+        ),
+        QuotaReading::Unknown => (RuleOutcome::Unknown, "quota_pct is unknown".into()),
+        QuotaReading::Known(value) => percentage(Metric::QuotaPct, Reading::Known(value), cap),
     }
 }
 
-fn gates(config: &PolicyConfig, role: CallerRole) -> [Gate; 4] {
-    [
-        Gate::Availability,
-        Gate::Quota {
-            cap: config.quota_cap_pct(role),
-        },
-        Gate::Ram {
-            ceiling: config.ram_ceiling_pct,
-        },
-        Gate::Cpu {
-            ceiling: config.cpu_ceiling_pct,
-        },
-    ]
-}
-
-/// `Ok` when every reading on `candidate` is known and passes every gate; otherwise the first failure.
-fn candidate_eligible(gates: &[Gate; 4], candidate: &ProviderReadings) -> Result<(), String> {
-    for gate in gates {
-        match gate.check(candidate) {
-            GateResult::Pass(_) => {}
-            GateResult::Fail(detail) => return Err(detail),
-            GateResult::Unknown => {
-                return Err(format!("{} is unknown", gate.metric().label()));
-            }
-        }
+fn percentage(metric: Metric, reading: Reading<u8>, limit: u8) -> (RuleOutcome, String) {
+    let label = metric.label();
+    match reading {
+        Reading::Known(value) if value >= limit => (
+            RuleOutcome::Fail,
+            format!("{label} {value}% is at or above the {limit}% limit"),
+        ),
+        Reading::Known(value) => (
+            RuleOutcome::Pass,
+            format!("{label} {value}% is below the {limit}% limit"),
+        ),
+        Reading::Unknown => (RuleOutcome::Unknown, format!("{label} is unknown")),
     }
-    Ok(())
 }
 
 struct Evaluation<'a> {
+    config: &'a PolicyConfig,
     input: &'a EvaluationInput,
     rules: Vec<RuleEvaluation>,
 }
@@ -511,124 +482,253 @@ impl Evaluation<'_> {
         rule_id: RuleId,
         provider: Option<&str>,
         outcome: RuleOutcome,
-        detail: String,
+        detail: impl Into<String>,
     ) {
         self.rules.push(RuleEvaluation {
             rule_id,
             provider: provider.map(str::to_owned),
             outcome,
-            detail,
+            detail: detail.into(),
         });
     }
 
     fn finish(self, decision: Decision, rule_id: RuleId, summary: String) -> DecisionTrace {
         DecisionTrace {
             schema_version: POLICY_EVAL_SCHEMA_VERSION,
+            config: self.config.clone(),
             decision,
             rule_id,
             summary,
-            observed_readings: ObservedReadings {
-                role: self.input.role,
-                requested: self.input.requested.clone(),
-                candidates: self.input.candidates.clone(),
-            },
+            observed_readings: self.input.clone(),
             evaluated_rules: self.rules,
         }
     }
 
-    /// Record every candidate in order and return the first eligible one.
-    fn first_eligible(&mut self, gates: &[Gate; 4]) -> Option<String> {
-        let input = self.input;
-        for candidate in &input.candidates {
-            let provider = Some(candidate.provider.as_str());
-            match candidate_eligible(gates, candidate) {
-                Ok(()) => {
-                    self.record(
-                        RuleId::FallbackEligibility,
-                        provider,
-                        RuleOutcome::Pass,
-                        "all readings known and within limits".to_owned(),
-                    );
-                    return Some(candidate.provider.clone());
-                }
-                Err(detail) => {
-                    self.record(
-                        RuleId::FallbackEligibility,
-                        provider,
-                        RuleOutcome::Fail,
-                        detail,
-                    );
-                }
+    fn orchestrator(mut self) -> DecisionTrace {
+        self.record(
+            RuleId::OrchestratorExempt,
+            None,
+            RuleOutcome::Bypass,
+            "orchestrators bypass quota, host ceilings and unknown telemetry",
+        );
+        let requested = &self.input.requested;
+        let name = &requested.provider;
+        let summary = if requested.available == Reading::Known(false) {
+            self.record(
+                RuleId::ProviderAvailability,
+                Some(name),
+                RuleOutcome::Fail,
+                "unavailable",
+            );
+            if let Some(candidate) = self.input.candidates.iter().find(|c| {
+                c.available == Reading::Known(true)
+                    && c.provider != *name
+                    && crate::providers::PROVIDER_ID.is_match(&c.provider)
+            }) {
+                let provider = candidate.provider.clone();
+                self.record(
+                    RuleId::OrchestratorAvailabilityRoute,
+                    Some(&provider),
+                    RuleOutcome::Pass,
+                    "first available alternative, pacing exempt",
+                );
+                let summary = format!("Route to {provider}: {name} is unavailable");
+                return self.finish(
+                    Decision::Route { provider },
+                    RuleId::OrchestratorAvailabilityRoute,
+                    summary,
+                );
             }
-        }
-        None
+            format!("Allow {name}: unavailable with no available fallback, orchestrator is exempt")
+        } else {
+            format!("Allow {name}: orchestrator is exempt from pacing")
+        };
+        self.finish(Decision::Allow, RuleId::OrchestratorExempt, summary)
     }
 
-    /// Apply [`UnknownReadingPolicy`] for an unknown reading on the requested provider.
+    fn eligible(&mut self, candidate: &ProviderReadings, cap: u8) -> bool {
+        let provider = Some(candidate.provider.as_str());
+        let (outcome, detail) = match candidate.available {
+            Reading::Known(false) => (RuleOutcome::Fail, "unavailable".into()),
+            Reading::Unknown => (RuleOutcome::Fail, "availability is unknown".into()),
+            Reading::Known(true) => {
+                let (quota, detail) = quota_check(candidate.quota_pct, cap);
+                if quota == RuleOutcome::Bypass {
+                    self.record(RuleId::QuotaCap, provider, quota, detail);
+                    (RuleOutcome::Pass, "available and unmetered".into())
+                } else if quota == RuleOutcome::Pass {
+                    (RuleOutcome::Pass, "available and below quota cap".into())
+                } else {
+                    (RuleOutcome::Fail, detail)
+                }
+            }
+        };
+        self.record(RuleId::FallbackEligibility, provider, outcome, detail);
+        outcome == RuleOutcome::Pass
+    }
+
+    fn delay(self, rule: RuleId, failure: &str) -> DecisionTrace {
+        let retry_after_secs = self.config.resource_retry_after_secs;
+        self.finish(
+            Decision::Delay { retry_after_secs },
+            rule,
+            format!("Delay {retry_after_secs}s: host {failure}"),
+        )
+    }
+
     fn unknown(
         mut self,
-        config: &PolicyConfig,
-        gates: &[Gate; 4],
         metric: Metric,
+        source: &str,
+        cap: u8,
+        host_failure: Option<(RuleId, String)>,
     ) -> DecisionTrace {
-        let input = self.input;
-        let requested = &input.requested.provider;
-        let label = metric.label();
-        let hold = Decision::Hold {
-            reason: HoldReason::UnknownReading { metric },
-        };
-        match &config.unknown_reading {
-            UnknownReadingPolicy::FailClosed => {
-                self.record(
-                    RuleId::UnknownReading,
-                    Some(requested),
-                    RuleOutcome::Fail,
-                    "policy fail_closed".to_owned(),
-                );
-                let summary =
-                    format!("Hold: {requested} {label} is unknown and the policy fails closed");
-                self.finish(hold, RuleId::UnknownReading, summary)
-            }
+        let why = format!("{source} {} is unknown", metric.label());
+        let detail = match &self.config.unknown_reading {
+            UnknownReadingPolicy::FailClosed => "policy fail_closed",
             UnknownReadingPolicy::FallbackRoute { provider } => {
-                let found = input.candidates.iter().find(|c| &c.provider == provider);
-                let verdict = match found {
-                    None => Err("fallback provider is not among the candidates".to_owned()),
-                    Some(candidate) => candidate_eligible(gates, candidate),
-                };
-                match verdict {
-                    Ok(()) => {
+                if let Some((rule, failure)) = host_failure {
+                    return self.delay(rule, &failure);
+                }
+                match self
+                    .input
+                    .candidates
+                    .iter()
+                    .find(|c| &c.provider == provider)
+                {
+                    Some(candidate) if self.eligible(candidate, cap) => {
                         self.record(
                             RuleId::UnknownReading,
                             Some(provider),
                             RuleOutcome::Pass,
-                            "configured fallback is eligible".to_owned(),
+                            "configured fallback is eligible",
                         );
-                        let summary = format!(
-                            "Route to {provider}: {requested} {label} is unknown and the configured fallback is eligible"
-                        );
-                        self.finish(
+                        return self.finish(
                             Decision::Route {
                                 provider: provider.clone(),
                             },
                             RuleId::UnknownReading,
-                            summary,
-                        )
-                    }
-                    Err(detail) => {
-                        self.record(
-                            RuleId::UnknownReading,
-                            Some(provider),
-                            RuleOutcome::Fail,
-                            detail,
+                            format!("Route to {provider}: {why}"),
                         );
-                        let summary = format!(
-                            "Hold: {requested} {label} is unknown and the configured fallback {provider} is not eligible"
-                        );
-                        self.finish(hold, RuleId::UnknownReading, summary)
                     }
+                    Some(_) => "configured fallback is ineligible",
+                    None => "fallback provider is not among the candidates",
                 }
             }
+        };
+        self.record(RuleId::UnknownReading, None, RuleOutcome::Fail, detail);
+        self.finish(
+            Decision::Hold {
+                reason: HoldReason::UnknownReading { metric },
+            },
+            RuleId::UnknownReading,
+            format!("Hold: {why}, {detail}"),
+        )
+    }
+
+    fn paced(mut self, cap: u8) -> DecisionTrace {
+        let input = self.input;
+        let name = input.requested.provider.as_str();
+        let availability = match input.requested.available {
+            Reading::Known(true) => (RuleOutcome::Pass, "available".into()),
+            Reading::Known(false) => (RuleOutcome::Fail, "unavailable".into()),
+            Reading::Unknown => (RuleOutcome::Unknown, "availability is unknown".into()),
+        };
+        let gates = [
+            (
+                Metric::Availability,
+                RuleId::ProviderAvailability,
+                Some(name),
+                availability,
+            ),
+            (
+                Metric::QuotaPct,
+                RuleId::QuotaCap,
+                Some(name),
+                quota_check(input.requested.quota_pct, cap),
+            ),
+            (
+                Metric::RamPct,
+                RuleId::RamCeiling,
+                None,
+                percentage(
+                    Metric::RamPct,
+                    input.host.ram_pct,
+                    self.config.ram_ceiling_pct,
+                ),
+            ),
+            (
+                Metric::CpuPct,
+                RuleId::CpuCeiling,
+                None,
+                percentage(
+                    Metric::CpuPct,
+                    input.host.cpu_pct,
+                    self.config.cpu_ceiling_pct,
+                ),
+            ),
+        ];
+
+        // Collect all readings before resolving competing failures. A failed
+        // availability gate must never hide an unknown quota or host reading.
+        let mut unknown = None;
+        let mut host_failure = None;
+        let mut provider_failure = None;
+        for (metric, rule, provider, (outcome, detail)) in gates {
+            match outcome {
+                RuleOutcome::Unknown => {
+                    unknown.get_or_insert((metric, provider.unwrap_or("host")));
+                }
+                RuleOutcome::Fail if provider.is_none() => {
+                    host_failure.get_or_insert((rule, detail.clone()));
+                }
+                RuleOutcome::Fail => {
+                    provider_failure.get_or_insert((rule, detail.clone()));
+                }
+                RuleOutcome::Pass | RuleOutcome::Bypass => {}
+            }
+            self.record(rule, provider, outcome, detail);
         }
+
+        if let Some((metric, source)) = unknown {
+            return self.unknown(metric, source, cap, host_failure);
+        }
+        if let Some((rule, failure)) = host_failure {
+            return self.delay(rule, &failure);
+        }
+        if let Some((rule, failure)) = provider_failure {
+            if let Some(candidate) = input.candidates.iter().find(|c| self.eligible(c, cap)) {
+                let provider = candidate.provider.clone();
+                let summary = format!("Route to {provider}: {name} {failure}");
+                return self.finish(
+                    Decision::Route { provider },
+                    RuleId::FallbackEligibility,
+                    summary,
+                );
+            }
+            let reason = if rule == RuleId::ProviderAvailability {
+                HoldReason::ProviderUnavailable
+            } else {
+                HoldReason::QuotaCapReached
+            };
+            return self.finish(
+                Decision::Hold { reason },
+                rule,
+                format!("Hold: {name} {failure} and no candidate is eligible"),
+            );
+        }
+
+        self.record(
+            RuleId::AllGatesPassed,
+            Some(name),
+            RuleOutcome::Pass,
+            "all applicable gates passed",
+        );
+        self.finish(
+            Decision::Allow,
+            RuleId::AllGatesPassed,
+            format!("Allow {name}: all applicable gates passed"),
+        )
     }
 }
 
@@ -639,78 +739,15 @@ pub fn evaluate(
 ) -> Result<DecisionTrace, PolicyEvalError> {
     config.validate()?;
     input.validate()?;
-    let mut eval = Evaluation {
+    let eval = Evaluation {
+        config,
         input,
         rules: Vec::new(),
     };
-    let requested = input.requested.provider.as_str();
-
-    match (input.role, config.orchestrator_exempt) {
-        (CallerRole::Orchestrator, true) => {
-            eval.record(
-                RuleId::OrchestratorExempt,
-                None,
-                RuleOutcome::Pass,
-                "orchestrators are never held by pacing".to_owned(),
-            );
-            let summary = format!("Allow {requested}: orchestrator is exempt from pacing");
-            return Ok(eval.finish(Decision::Allow, RuleId::OrchestratorExempt, summary));
-        }
-        (CallerRole::Orchestrator, false)
-        | (CallerRole::Worker | CallerRole::BackgroundLoop, _) => {}
-    }
-
-    let gates = gates(config, input.role);
-    for gate in gates {
-        let rule_id = gate.rule_id();
-        let failure = match gate.check(&input.requested) {
-            GateResult::Pass(detail) => {
-                eval.record(rule_id, Some(requested), RuleOutcome::Pass, detail);
-                continue;
-            }
-            GateResult::Unknown => {
-                let detail = format!("{} is unknown", gate.metric().label());
-                eval.record(rule_id, Some(requested), RuleOutcome::Unknown, detail);
-                return Ok(eval.unknown(config, &gates, gate.metric()));
-            }
-            GateResult::Fail(detail) => detail,
-        };
-        eval.record(rule_id, Some(requested), RuleOutcome::Fail, failure.clone());
-        if let Some(provider) = eval.first_eligible(&gates) {
-            let summary = format!("Route to {provider}: {requested} {failure}");
-            return Ok(eval.finish(
-                Decision::Route { provider },
-                RuleId::FallbackEligibility,
-                summary,
-            ));
-        }
-        let decision = match gate {
-            Gate::Availability => Decision::Hold {
-                reason: HoldReason::ProviderUnavailable,
-            },
-            Gate::Quota { .. } => Decision::Hold {
-                reason: HoldReason::QuotaCapReached,
-            },
-            Gate::Ram { .. } | Gate::Cpu { .. } => Decision::Delay {
-                retry_after_secs: config.resource_retry_after_secs,
-            },
-        };
-        let verb = match &decision {
-            Decision::Delay { retry_after_secs } => format!("Delay {retry_after_secs}s"),
-            Decision::Allow | Decision::Hold { .. } | Decision::Route { .. } => "Hold".to_owned(),
-        };
-        let summary = format!("{verb}: {requested} {failure} and no candidate is eligible");
-        return Ok(eval.finish(decision, rule_id, summary));
-    }
-
-    eval.record(
-        RuleId::AllGatesPassed,
-        Some(requested),
-        RuleOutcome::Pass,
-        "every reading is known and within limits".to_owned(),
-    );
-    let summary = format!("Allow {requested}: every reading is known and within limits");
-    Ok(eval.finish(Decision::Allow, RuleId::AllGatesPassed, summary))
+    Ok(match config.quota_cap_pct(input.role) {
+        None => eval.orchestrator(),
+        Some(cap) => eval.paced(cap),
+    })
 }
 
 #[cfg(test)]
