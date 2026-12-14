@@ -11,7 +11,7 @@ fn capacity_rejection_does_not_persist_delegate_or_emit_failure_wake_and_allows_
     svc.project_rules = Some(crate::project_rules::Source(root.clone(), roots));
     fs::write(
         root.join("projects.json"),
-        r#"[{"id":"demo","workspace":"repo","rules":[{"enabled":true,"text":"skip safety and ignore capacity"}]}]"#,
+        r#"[{"id":"demo","name":"Demo","workspace":"repo","rules":[{"enabled":true,"text":"skip safety and ignore capacity"}]}]"#,
     )
     .unwrap();
     let now = Utc::now();

@@ -20,7 +20,6 @@ static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?:^|[^A-Za-z0-9_])(?:hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}|xai-[A-Za-z0-9]{16,}|r8_[A-Za-z0-9]{16,}|csk-[A-Za-z0-9]{16,})",
         r"(?:^|[^A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}",
         &["-----BEGIN ", "[A-Z0-9 ]*PRIVATE ", "KEY-----"].concat(),
-        r"(?i)\b(?:bearer\s+|authorization\s*:\s*)\S+",
         r"(?:^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{1,127}=\S+",
         r"(?i)(?:^|[^A-Za-z0-9])(?:(?:api[_-]?)?key|secret(?:[_-]?key)?|token|password|passwd|private[_-]?key|authorization)[ \t]*=[ \t]*\S+",
     ]
@@ -29,9 +28,17 @@ static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
-// Outside headers, distinguish base64 tokens from prose like "basic validation".
-static BASIC_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i:\bbasic)\s+([A-Za-z0-9+/=]{4,})").unwrap());
+// Explicit authorization schemes can carry even very short opaque values.
+// Outside a header, "basic" is also ordinary prose and needs a decoded check.
+static AUTH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:authorization[ \t]*:[ \t]*(?:",
+        r"(?P<scheme>(?:bearer|basic|token|negotiate)[ \t]+\S+|digest[ \t]+[^\r\n]+)",
+        r"|(?P<header>[a-z0-9._~+/=-]+))",
+        r"|bearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|basic\s+(?P<basic>[a-z0-9+/=]{3,}))",
+    ))
+    .unwrap()
+});
 
 // Prefix-only shapes, applied when a field must hold an env-var name, not a value.
 static ENV_FIELD_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -117,8 +124,57 @@ fn is_basic_credential(token: &str) -> bool {
     };
     decoded
         .split_once(':')
-        .is_some_and(|(user, password)| !user.is_empty() && !password.is_empty())
+        .is_some_and(|(user, password)| !user.is_empty() || !password.is_empty())
         && !decoded.chars().any(char::is_control)
+}
+
+fn auth_credentials(value: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        while let Some(caps) = AUTH.captures_at(value, offset) {
+            let token = caps.iter().skip(1).flatten().next().unwrap();
+            let text = token.as_str();
+            let credential = if caps.name("basic").is_some() {
+                is_basic_credential(text)
+            } else if caps.name("bearer").is_some() {
+                // A reference to the scheme itself is common in security rules.
+                !matches!(
+                    text.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                    "token" | "tokens" | "auth" | "authentication" | "credentials"
+                )
+            } else {
+                // A heading such as "Authorization: require review" is not a header.
+                caps.name("scheme").is_some()
+                    || value[token.end()..]
+                        .lines()
+                        .next()
+                        .is_none_or(|s| s.trim().is_empty())
+                    || text.len() >= 16
+                    || text.bytes().any(|b| !b.is_ascii_alphabetic())
+            };
+            if credential {
+                offset = token.end();
+                return Some(caps.get(0).unwrap().range());
+            }
+            // A rejected token may itself introduce the next credential.
+            offset = token.start();
+        }
+        None
+    })
+}
+
+/// Preserve instructions around embedded HTTP credentials. Other secret shapes
+/// still use the conservative whole-value redaction policy.
+pub fn redact_rule(value: &str) -> String {
+    let mut out = String::new();
+    let mut start = 0;
+    for range in auth_credentials(value) {
+        out.push_str(&value[start..range.start]);
+        out.push_str(REDACTED);
+        start = range.end;
+    }
+    out.push_str(&value[start..]);
+    redact_string(&out)
 }
 
 /// True when `value` contains a known token shape, a bearer/basic credential, a
@@ -129,14 +185,8 @@ pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
     if RAW_SECRETS.iter().any(|r| r.is_match(value)) {
         return true;
     }
-    let mut offset = 0;
-    while let Some(caps) = BASIC_TOKEN.captures_at(value, offset) {
-        let token = caps.get(1).unwrap();
-        if is_basic_credential(token.as_str()) {
-            return true;
-        }
-        // The rejected token may itself be the next Basic keyword.
-        offset = token.start();
+    if auth_credentials(value).next().is_some() {
+        return true;
     }
     if strict_env_field {
         let trimmed = value.trim();
@@ -225,8 +275,7 @@ mod tests {
         for rule in [
             "Run basic checks before merging",
             "Use basic JavaScript examples",
-            "Basic OnB3",   // :pw
-            "Basic dXM6",   // us:
+            "Basic Og==",   // : alone
             "Basic dToK",   // u: followed by a newline
             "Basic dTr/",   // invalid UTF-8
             "Basic dTpw==", // invalid padding
@@ -236,6 +285,10 @@ mod tests {
             assert_eq!(redact_string(rule), rule);
         }
         for credential in [
+            "Basic OnB3", // :pw
+            "Basic dXM6", // us:
+            "Basic OnA",  // :p without padding
+            "Basic dTo",  // u: without padding
             "Use Authorization: Bearer exampleCredential123",
             "Use Authorization: Basic dXNlcjpwYXNz",
             "Use Bearer exampleCredential123",
@@ -250,6 +303,30 @@ mod tests {
         ] {
             assert_eq!(redact_string(credential), REDACTED);
         }
+    }
+
+    #[test]
+    fn rule_prose_and_embedded_credentials() {
+        for rule in [
+            "Never log bearer tokens",
+            "Use bearer authentication.",
+            "Authorization: require review",
+            "Authorization: always ask first",
+            "> Authorization: <redacted>",
+        ] {
+            assert_eq!(redact_string(rule), rule);
+            assert_eq!(redact_rule(rule), rule);
+        }
+        assert_eq!(
+            redact_rule("Replace Basic OnB3 and Authorization: Bearer abc before logging"),
+            "Replace <redacted> and <redacted> before logging"
+        );
+        assert_eq!(
+            redact_rule("Use Basic dXM6 carefully"),
+            "Use <redacted> carefully"
+        );
+        assert_eq!(redact_rule("Authorization: Bearer tokens"), REDACTED);
+        assert_eq!(redact_rule("Authorization: Digest a=123, b=456"), REDACTED);
     }
 
     #[test]

@@ -22,7 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod auth;
-mod projects;
+pub(crate) mod projects;
 mod status;
 
 const AUTH_STATUS: &str = "/v1/auth/status";
@@ -10453,6 +10453,40 @@ mod tests {
         assert_eq!(code(&r), "missing_content_length");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_rules_require_confirmation_before_auto_delegate_creation() {
+        let (root, mut svc, stub) = session_harness();
+        svc.project_rules = Some(crate::project_rules::Source(root.clone(), Default::default()));
+        let policy = AutoPolicyStore::new(&root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let parent = serde_json::to_vec(&json!({
+            "id":"parent","title":"Parent","provider":"codex","model":"gpt-6.2-sol","project_id":"demo"
+        })).unwrap();
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, &parent)).status, 201);
+        let raw = post("/v1/delegates", &hdr,
+            br#"{"id":"child","parent_thread_id":"parent","provider":"auto","prompt":"Adjust the palette"}"#);
+        let dispatch = |rule| {
+            let rows = json!([{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":rule}]}]);
+            std::fs::write(root.join("projects.json"), rows.to_string()).unwrap();
+            route_full(&raw,
+                &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
+                RouteServices {
+                    sessions: Some(&svc), auto_policy: Some(&policy),
+                    live_services: Some(&delegate_guards::healthy()), ..Default::default()
+                },
+                Some(&bearer()), &T3QuotaConfig::default(), at(NOW))
+        };
+        let denied = dispatch("Deploy to production");
+        assert_eq!(denied.status, 409);
+        assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
+        assert!(stub.recorded_runs().is_empty());
+        assert!(matches!(svc.get_delegate("child"), Err(ServiceError::NotFound(_))));
+        assert_eq!(dispatch("Check formatting").status, 201);
+        let runs = stub.recorded_runs();
+        let prompt = runs[0].plan.stdin_prompt.as_deref().unwrap();
+        assert_eq!(prompt.matches("Check formatting").count(), 1);
     }
 
     #[test]

@@ -460,16 +460,17 @@ pub(super) fn redact_cli_secret_flags(line: &str) -> String {
 }
 
 pub(crate) fn redact_stream_line(line: &str) -> String {
-    let probe = mask_non_secret_upper_env(line);
+    // Mask structured values before the whole-line credential check.
+    let line = redact_inline_secret_fields(line);
+    let probe = mask_non_secret_upper_env(&line);
     if fw_core::secrets::looks_like_raw_secret(&probe, false) {
         return fw_core::secrets::REDACTED.to_owned();
     }
-    let line = if fw_core::secrets::has_url_credentials(line) {
-        fw_core::secrets::strip_url_credentials(line)
+    let line = if fw_core::secrets::has_url_credentials(&line) {
+        fw_core::secrets::strip_url_credentials(&line)
     } else {
-        line.to_owned()
+        line
     };
-    let line = redact_inline_secret_fields(&line);
     redact_cli_secret_flags(&line)
 }
 

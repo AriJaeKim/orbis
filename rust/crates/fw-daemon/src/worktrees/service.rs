@@ -215,14 +215,11 @@ impl WorktreeService {
         Ok(entries.into_values().collect())
     }
 
-    /// Create a new worktree under `self.worktree_root` for an allowlisted repository.
-    pub fn create(
+    /// Resolve the same allowlisted root for project matching and provisioning.
+    pub(crate) fn resolve_repository(
         &self,
-        worktree_id: &str,
-        branch_name: &str,
-        base_ref: Option<&str>,
         repo_path: Option<&Path>,
-    ) -> Result<WorktreeInfo, WorktreeError> {
+    ) -> Result<(PathBuf, PathBuf), WorktreeError> {
         let canonical_root = validate_worktree_root(&self.worktree_root)?;
         let resolved_repo = match repo_path {
             Some(requested) => {
@@ -240,6 +237,18 @@ impl WorktreeService {
                 )
             })?,
         };
+        Ok((canonical_root, resolved_repo))
+    }
+
+    /// Create a new worktree under `self.worktree_root` for an allowlisted repository.
+    pub fn create(
+        &self,
+        worktree_id: &str,
+        branch_name: &str,
+        base_ref: Option<&str>,
+        repo_path: Option<&Path>,
+    ) -> Result<WorktreeInfo, WorktreeError> {
+        let (canonical_root, resolved_repo) = self.resolve_repository(repo_path)?;
         let _mutation = DiffCacheMutation::begin(&self.diff_cache);
         create_worktree_with_timeout(
             &resolved_repo,

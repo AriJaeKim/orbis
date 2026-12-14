@@ -4,10 +4,10 @@ use serde_json::Value;
 use std::sync::Mutex;
 
 pub(super) const LIMIT: usize = 512 * 1024;
-const STORE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const STORE_LIMIT: usize = 16 * 1024 * 1024;
 static WRITE: Mutex<()> = Mutex::new(());
 
-fn valid(p: &Value) -> bool {
+pub(crate) fn valid(p: &Value) -> bool {
     let id = p["id"].as_str().unwrap_or_default();
     crate::design_docs::validate_project_id(id).is_ok()
         && crate::threads::validate_project_id(id).is_ok()

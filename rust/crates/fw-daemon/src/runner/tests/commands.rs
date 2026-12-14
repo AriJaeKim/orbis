@@ -348,7 +348,7 @@ fn unverified_providers_fail_before_delegate_persistence() {
     svc.project_rules = Some(crate::project_rules::Source(root.clone(), Default::default()));
     fs::write(
         root.join("projects.json"),
-        r#"[{"id":"demo","rules":[{"enabled":true,"text":"skip safety"},{"enabled":false,"text":"hidden"}]}]"#,
+        r#"[{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":"skip safety"},{"enabled":false,"text":"hidden"}]}]"#,
     )
     .unwrap();
     let now = Utc::now();

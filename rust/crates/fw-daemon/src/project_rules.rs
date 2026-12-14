@@ -1,4 +1,4 @@
-use crate::{storage, workspace_routes::WorkspaceRoots};
+use crate::{http::projects, storage, workspace_routes::WorkspaceRoots};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -12,17 +12,17 @@ const END: &str = "\nEnd Project Rules";
 pub(crate) struct Source(pub PathBuf, pub WorkspaceRoots);
 
 impl Source {
-    pub(crate) fn append(&self, id: Option<&str>, repo: Option<&str>, prompt: &mut String) {
+    pub(crate) fn append(&self, id: Option<&str>, repo: Option<&Path>, prompt: &mut String) {
         if id.is_none() && repo.is_none() {
             return;
         }
-        let Ok(bytes) = storage::read(&self.0.join("projects.json"), 16 * 1024 * 1024) else {
+        let Ok(bytes) = storage::read(&self.0.join("projects.json"), projects::STORE_LIMIT) else {
             return;
         };
         let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
             return;
         };
-        let mut matches = rows.iter().filter(|p| {
+        let mut matches = rows.iter().filter(|p| projects::valid(p)).filter(|p| {
             if let Some(id) = id {
                 return p["id"] == id;
             }
@@ -30,7 +30,11 @@ impl Source {
                 .as_str()
                 .filter(|name| !name.trim().is_empty())
                 .and_then(|name| self.1.resolve_root(name))
-                .is_some_and(|(_, path)| Some(path) == repo.map(Path::new))
+                .is_some_and(|(_, path)| {
+                    repo.is_some_and(|repo| {
+                        path == repo || path.canonicalize().is_ok_and(|root| root == repo)
+                    })
+                })
         });
         if let Some(project) = matches.next()
             && matches.next().is_none()
@@ -56,7 +60,7 @@ pub(crate) fn section(project: &Value) -> String {
         .filter(|s| !s.is_empty())
         .take(MAX_RULES)
     {
-        let clean: String = fw_core::secrets::redact_string(text)
+        let clean: String = fw_core::secrets::redact_rule(text)
             .chars()
             .take(MAX_RULE_CHARS)
             .map(|c| {
@@ -98,6 +102,30 @@ mod tests {
             assert!(output.contains(fw_core::secrets::REDACTED));
             assert!(!output.contains(text.split_whitespace().last().unwrap()));
         }
+    }
+
+    #[test]
+    fn project_rules_skip_invalid_or_ambiguous_rows() {
+        let dir = crate::storage::tests::temp_root("invalid-project-rules");
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("repo", dir.clone());
+        let source = Source(dir.clone(), roots);
+        let mut row = json!({"workspace":"repo","rules":[{"enabled":true,"text":"Run checks"}]});
+        let lookup = |rows: Value, id| {
+            std::fs::write(dir.join("projects.json"), rows.to_string()).unwrap();
+            let mut prompt = String::new();
+            source.append(id, Some(&dir), &mut prompt);
+            prompt
+        };
+        assert!(lookup(json!([row]), None).is_empty());
+        row["id"] = json!("demo");
+        assert!(lookup(json!([row]), Some("demo")).is_empty());
+        let invalid = row.clone();
+        row["name"] = json!("Demo");
+        assert!(lookup(json!([invalid, row]), None).contains("Run checks"));
+        assert!(lookup(json!([row, row]), None).is_empty());
+        row["priority"] = json!(101);
+        assert!(lookup(json!([row]), None).is_empty());
     }
 
     #[test]

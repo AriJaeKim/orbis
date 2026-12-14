@@ -436,6 +436,7 @@ pub const MAX_CLI_HISTORY_MESSAGE_CHARS: usize = 4_000;
 /// Conservative upper bound on prompt+history bytes passed via argv to stay safely under
 /// Windows `CreateProcessW`'s 32 KiB command-line limit.
 const MAX_CLI_ARGV_PROMPT_BYTES: usize = 28 * 1024;
+mod prompt_budget;
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Maximum length of a `thread_id` accepted by `GET /api/thread-output`.
@@ -703,6 +704,9 @@ fn prompt_backend_error_response(raw: &str) -> Response {
 
 /// Injectable backend that executes validated prompts for `POST /api/prompt`.
 pub trait PromptExecutor: Send + Sync {
+    /// Apply once before policy evaluation so retries use the same rule snapshot.
+    fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
+
     fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError>;
 
     /// Execute a validated prompt while optionally emitting real-time [`PromptTraceEvent`]
@@ -2876,7 +2880,11 @@ pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessag
     if history.is_empty() {
         return prompt.to_owned();
     }
-    let budget_bytes = MAX_CLI_HISTORY_BYTES.min(MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len()));
+    const HEADER: &str = "Conversation history (oldest to newest):\n";
+    const CURRENT: &str = "\n\nCurrent user message:\n";
+    let budget_bytes = MAX_CLI_HISTORY_BYTES.min(
+        MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len() + HEADER.len() + CURRENT.len()),
+    );
     if budget_bytes == 0 {
         return prompt.to_owned();
     }
@@ -2902,14 +2910,14 @@ pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessag
     }
     selected_rev.reverse();
 
-    let mut out = String::from("Conversation history (oldest to newest):\n");
+    let mut out = String::from(HEADER);
     for (idx, turn) in selected_rev.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         out.push_str(turn);
     }
-    out.push_str("\n\nCurrent user message:\n");
+    out.push_str(CURRENT);
     out.push_str(prompt);
     out
 }
@@ -4234,6 +4242,8 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
+        prompt_budget::validate(&cmd, stdin_prompt.as_deref())?;
+
         // Image references for providers without a native image flag are relative to
         // the upload directory. Attachment preparation stores them in one directory.
         let upload_dir = if request.provider == "codex" || api_key.is_some() {
@@ -5080,6 +5090,12 @@ impl HarnessPromptExecutor {
 }
 
 impl PromptExecutor for HarnessPromptExecutor {
+    fn append_project_rules(&self, project: Option<&str>, prompt: &mut String) {
+        if let Some(source) = &self.project_rules {
+            source.append(project, None, prompt);
+        }
+    }
+
     fn supports_local_auto_fallback(&self) -> bool {
         if let Some(service) = self.harness.as_ref()
             && !service.config().enabled
@@ -5136,14 +5152,9 @@ impl HarnessPromptExecutor {
             return Err(PromptError::ForbiddenModel("forbidden model".into()));
         }
 
-        let mut enriched;
-        let request = if let (Some(source), Some(id)) = (&self.project_rules, request.project.as_deref()) {
-            enriched = request.clone();
-            source.append(Some(id), None, &mut enriched.prompt);
-            &enriched
-        } else {
-            request
-        };
+        if request.prompt.len() > MAX_PROMPT_BODY_BYTES {
+            return Err(PromptError::InvalidInput("prompt_too_large".into()));
+        }
 
         // An explicit API profile must never fall through to an OAuth or
         // similarly named native-harness target, even if no key is available.
@@ -6308,8 +6319,10 @@ impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink 
         &self,
         record: &crate::feature_requests::FeatureRequestRecord,
     ) -> Result<crate::feature_requests::DispatchReceipt, String> {
+        let mut prompt = record.prompt.clone();
+        self.executor.append_project_rules(Some(&record.project_id), &mut prompt);
         let req = ResolvedPromptRequest {
-            prompt: record.prompt.clone(),
+            prompt,
             provider: "auto".to_owned(),
             model: None,
             effort: None,
@@ -9092,7 +9105,7 @@ fn respond_api_prompt_inner(
             Err(code) => return error(503, code),
         }
     } else { None };
-    let original_prompt = req.core_id.as_ref().map(|_| req.prompt.clone());
+    let raw_prompt = req.prompt.clone();
     let mut evidence = false;
     if let Some(id) = req.core_id.as_deref() {
         match crate::cores::apply(
@@ -9107,6 +9120,12 @@ fn respond_api_prompt_inner(
             Err(code) => return error(400, code),
         }
         req.resolved_model = None;
+    }
+    if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
+        exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+        if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
+            return error(413, "payload_too_large");
+        }
     }
     let history_messages = match validate_and_extract_prompt_history(req.history) {
         Ok(msgs) => msgs,
@@ -9451,7 +9470,6 @@ fn respond_api_prompt_inner(
             Err(response) => return response,
         };
 
-    let raw_prompt = original_prompt.unwrap_or_else(|| req.prompt.clone());
     let mut prompt_text = req.prompt;
     prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents.as_deref());
     if !saved_paths.is_empty() {
@@ -9514,7 +9532,7 @@ fn respond_api_prompt_inner(
         None => auto_policy
             .and_then(|store| store.load().ok())
             .unwrap_or_default()
-            .classify_prompt(&raw_prompt, &req.touched_paths)
+            .classify_prompt(&prompt_text, &req.touched_paths)
             .suggested_category,
     };
     let has_inline_file_context = !saved_paths.is_empty() || !processed_attachments.is_empty();
@@ -18182,7 +18200,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
-    fn post_api_prompt_auto_high_risk_and_corrupt_policy_escalate_to_cloud() {
+    fn post_api_prompt_auto_high_risk_project_rules_and_corrupt_policy_escalate_to_cloud() {
         use crate::http::route_with_web_host_and_auto_stores;
         use crate::storage::tests::temp_root;
 
@@ -18220,7 +18238,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             },
         )));
         let cli_runner = Arc::new(MockCliPromptRunner::new("cloud escalated"));
-        let exec = Arc::new(
+        let mut exec = Arc::new(
             HarnessPromptExecutor::loopback_only(
                 vec![
                     LoopbackPromptEndpoint::new(
@@ -18236,7 +18254,22 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_health_probe(probe)
             .with_colab_checker(Arc::new(StubColabChecker(true))),
         );
+        Arc::get_mut(&mut exec).unwrap().project_rules =
+            Some(crate::project_rules::Source(dir.clone(), Default::default()));
         let cfg = WebHostConfig::new().with_prompt_executor(exec);
+        let rows = json!([{"id":"demo","name":"Demo",
+            "rules":[{"enabled":true,"text":"Deploy to production"}]}]);
+        std::fs::write(dir.join("projects.json"), rows.to_string()).unwrap();
+        let prompt = br#"{"prompt":"Adjust the palette","project":"demo","provider":"auto"}"#;
+        let response = route_with_web_host_and_auto_stores(
+            &http_post("/api/prompt", prompt, ""), &cloud_snap, &cfg,
+            Some(&policy_store), Some(&eval_store), None, fixed_now(),
+        );
+        assert_eq!(response.status, 200);
+        let result = parse_json_body(&response);
+        assert_eq!(result["auto_classification"]["requires_action_confirmation"], true);
+        assert_eq!(result["auto_classification"]["routed_tier"], "cloud");
+        assert_eq!(cli_runner.recorded.lock().unwrap()[0].prompt.matches("Deploy to production").count(), 1);
 
         // 1. High-risk prompt escalates straight to cloud even when local & Colab are healthy.
         let high_risk_body = serde_json::to_vec(&json!({

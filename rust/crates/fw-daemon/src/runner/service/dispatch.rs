@@ -156,11 +156,6 @@ impl SessionService {
         if input.model == "auto" {
             input.model = default_model;
         }
-        let mut prompt = prompt;
-        self.append_rules(&input.parent_thread_id, None, &mut prompt);
-        if prompt.len() > MAX_PROMPT_BYTES {
-            return Err(ServiceError::InvalidInput("delegate prompt too large".into()));
-        }
         let request = ResolvedPromptRequest {
             prompt,
             provider: input.provider.clone(),
@@ -257,6 +252,45 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
+        validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        self.prepare_delegate_prompt(
+            &input.parent_thread_id,
+            isolation.as_ref(),
+            input.worktree.as_deref(),
+            &mut input.prompt,
+        )?;
+        self.create_prepared_delegate(input, isolation, effort, batch, now)
+    }
+
+    /// Apply rules once, before automatic admission or route selection. Direct
+    /// runner callers and HTTP placement share this preparation step.
+    pub(crate) fn prepare_delegate_prompt(
+        &self,
+        parent: &str,
+        isolation: Option<&WorktreeIsolation>,
+        worktree: Option<&str>,
+        prompt: &mut String,
+    ) -> Result<(), ServiceError> {
+        let Some(source) = &self.project_rules else {
+            return Ok(());
+        };
+        let id = self.get_thread(parent)?.project_id;
+        let repo = match (id.as_ref(), isolation, &self.worktrees) {
+            (None, Some(options), Some(manager)) => manager.repository(options.repo_path.as_deref())?,
+            _ => worktree.map(PathBuf::from),
+        };
+        source.append(id.as_deref(), repo.as_deref(), prompt);
+        Ok(())
+    }
+
+    pub(crate) fn create_prepared_delegate(
+        &self,
+        mut input: StartDelegateRequest,
+        isolation: Option<WorktreeIsolation>,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        batch: Option<DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
             return Err(ServiceError::RunnerUnconfigured);
         };
@@ -293,12 +327,6 @@ impl SessionService {
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
 
-        let repo = isolation
-            .as_ref()
-            .and_then(|i| i.repo_path.as_deref())
-            .or(input.worktree.as_deref());
-        self.append_rules(&input.parent_thread_id, repo, &mut input.prompt);
-        validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
         let mut provisioned = None;
         if let (Some(provisioner), Some(isolation)) = (provisioner, isolation.as_ref()) {
             let id = match input.id.take() {

@@ -194,13 +194,6 @@ impl SessionService {
         Self::with_optional_runner(store, None)
     }
 
-    pub(super) fn append_rules(&self, parent: &str, repo: Option<&str>, prompt: &mut String) {
-        if let Some(source) = &self.project_rules {
-            let id = self.get_thread(parent).ok().and_then(|t| t.project_id);
-            source.append(id.as_deref(), repo, prompt);
-        }
-    }
-
     /// Create a [`SessionService`] with an optional [`AgentRunner`].
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
         Self {
