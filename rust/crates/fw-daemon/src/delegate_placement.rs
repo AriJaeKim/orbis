@@ -35,6 +35,18 @@ fn place_delegate(
         }
         _ => return Err(error(400, "invalid_delegate_placement")),
     }
+    if input.prompt.trim().is_empty() || input.prompt.contains('\0') {
+        return Err(error(400, "invalid_prompt"));
+    }
+    svc.prepare_delegate_prompt(
+        &input.parent_thread_id,
+        isolation.as_ref(),
+        input.worktree.as_deref(),
+        &mut input.prompt,
+    ).map_err(map_service_error)?;
+    if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
+        return Err(error(400, "invalid_prompt"));
+    }
     let mut pinned = None;
     let text_only = isolation.is_none() && input.worktree.is_none()
         && input.permission_mode <= crate::runner::PermissionMode::Supervised;
@@ -44,12 +56,6 @@ fn place_delegate(
     let routing = if input.provider == "auto" || balance.inherited_auto {
         if input.provider == "auto" && !matches!(input.model.as_deref(), None | Some("auto")) {
             return Err(error(400, "auto_delegate_requires_auto_model"));
-        }
-        if input.prompt.trim().is_empty()
-            || input.prompt.len() > crate::runner::MAX_PROMPT_BYTES
-            || input.prompt.contains('\0')
-        {
-            return Err(error(400, "invalid_prompt"));
         }
         let policy = auto_policy.ok_or_else(|| error(503, "auto_policy_unavailable"))?;
         let flags = policy.frozen_security_flags();
@@ -281,7 +287,7 @@ fn place_delegate(
         "antigravity" | "gemini" => "agy".to_owned(),
         _ => provider,
     };
-    match svc.create_delegate_isolated(
+    match svc.create_prepared_delegate(
         StartDelegateRequest {
             id: input.id,
             parent_thread_id: input.parent_thread_id,

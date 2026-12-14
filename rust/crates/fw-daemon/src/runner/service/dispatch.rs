@@ -252,6 +252,45 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
+        validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        self.prepare_delegate_prompt(
+            &input.parent_thread_id,
+            isolation.as_ref(),
+            input.worktree.as_deref(),
+            &mut input.prompt,
+        )?;
+        self.create_prepared_delegate(input, isolation, effort, batch, now)
+    }
+
+    /// Apply rules once, before automatic admission or route selection. Direct
+    /// runner callers and HTTP placement share this preparation step.
+    pub(crate) fn prepare_delegate_prompt(
+        &self,
+        parent: &str,
+        isolation: Option<&WorktreeIsolation>,
+        worktree: Option<&str>,
+        prompt: &mut String,
+    ) -> Result<(), ServiceError> {
+        let Some(source) = &self.project_rules else {
+            return Ok(());
+        };
+        let id = self.get_thread(parent)?.project_id;
+        let repo = match (id.as_ref(), isolation, &self.worktrees) {
+            (None, Some(options), Some(manager)) => manager.repository(options.repo_path.as_deref())?,
+            _ => worktree.map(PathBuf::from),
+        };
+        source.append(id.as_deref(), repo.as_deref(), prompt);
+        Ok(())
+    }
+
+    pub(crate) fn create_prepared_delegate(
+        &self,
+        mut input: StartDelegateRequest,
+        isolation: Option<WorktreeIsolation>,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        batch: Option<DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
             return Err(ServiceError::RunnerUnconfigured);
         };

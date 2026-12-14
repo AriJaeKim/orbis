@@ -23,7 +23,7 @@
 
 mod auth;
 mod dispatch_pool;
-mod projects;
+pub(crate) mod projects;
 mod status;
 mod worktree_activity;
 
@@ -936,6 +936,8 @@ enum Resource<'a> {
     Schedule(&'a str),
     /// `POST /v1/schedules/{id}/run`.
     ScheduleRun(&'a str),
+    /// `GET /v1/schedules/{id}/runs/{number}/artifact`.
+    ScheduleArtifact(&'a str, u64),
     /// `GET`/`POST /v1/hook-timers`.
     HookTimers,
     /// `GET`/`PATCH`/`DELETE /v1/hook-timers/{id}`.
@@ -965,6 +967,7 @@ enum Resource<'a> {
     ThreadOutput,
     Projects,
     Project(&'a str),
+    ProjectRules(&'a str),
     ProjectDesignDoc(&'a str),
     MemoryFiles,
     MemoryFile(&'a str),
@@ -1388,6 +1391,12 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 .strip_prefix(PROJECTS_PREFIX)
                 .or_else(|| path.strip_prefix(API_PROJECTS_PREFIX))
             {
+                if let Some(id) = rest.strip_suffix("/rules")
+                    && !id.is_empty()
+                    && !id.contains('/')
+                {
+                    return Some(Resource::ProjectRules(id));
+                }
                 if let Some(id) = rest.strip_suffix(DESIGN_DOC_SUFFIX)
                     && !id.is_empty()
                     && !id.contains('/')
@@ -1407,6 +1416,13 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 .or_else(|| path.strip_prefix(API_SCHEDULE_ITEM_PREFIX))
             {
                 let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
+                if let Some(path) = rest.strip_suffix("/artifact") {
+                    let (id, raw) = path.split_once("/runs/")?;
+                    crate::threads::validate_id(id).ok()?;
+                    let number = raw.parse::<u64>().ok()?;
+                    return (number > 0 && raw == number.to_string())
+                        .then_some(Resource::ScheduleArtifact(id, number));
+                }
                 if let Some(id) = rest.strip_suffix(SCHEDULE_RUN_SUFFIX) {
                     return single_segment(id).then_some(Resource::ScheduleRun(id));
                 }
@@ -1604,6 +1620,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Review(_) => "GET",
         Resource::Worktree(_) => "DELETE",
         Resource::Projects => "GET, HEAD, POST",
+        Resource::ProjectRules(_) => "GET, HEAD",
         Resource::Project(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
         Resource::MemoryFiles => MEMORY_LIST_ALLOW,
@@ -1618,7 +1635,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HookTimers => "GET, HEAD, POST",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
-        Resource::HookTimerLogs(_) => ALLOW,
+        Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
         Resource::PrWatchCreate | Resource::PrCiRerun(_) => "POST",
         Resource::PrUnwatch(_) => "DELETE",
@@ -1785,6 +1802,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Review(_) => method == "GET",
         Resource::Worktree(_) => method == "DELETE",
         Resource::Projects => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::ProjectRules(_) => matches!(method, "GET" | "HEAD"),
         Resource::Project(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
         Resource::MemoryFiles => matches!(method, "GET" | "HEAD"),
@@ -1799,7 +1817,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::HookTimers => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::HookTimerRun(_) => method == "POST",
-        Resource::HookTimerLogs(_) => matches!(method, "GET" | "HEAD"),
+        Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => {
+            matches!(method, "GET" | "HEAD")
+        }
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => {
             matches!(method, "GET" | "HEAD")
         }
@@ -2477,6 +2497,7 @@ fn representation(
         | Resource::Schedules
         | Resource::Schedule(_)
         | Resource::ScheduleRun(_)
+        | Resource::ScheduleArtifact(..)
         | Resource::HarnessPrompt
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback
@@ -2496,7 +2517,7 @@ fn representation(
         | Resource::PromptSteer
         | Resource::ThreadOutput
         | Resource::Projects
-        | Resource::Project(_)
+        | Resource::Project(_) | Resource::ProjectRules(_)
         | Resource::ProjectDesignDoc(_)
         | Resource::MemoryFiles
         | Resource::MemoryFile(_)
@@ -2987,7 +3008,7 @@ fn preflight_head<'a>(
                 | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
                 | Resource::FeatureRequest(_)
                 | Resource::Projects
-                | Resource::Project(_)
+                | Resource::Project(_) | Resource::ProjectRules(_)
                 | Resource::ProjectDesignDoc(_)
                 | Resource::MemoryFiles
                 | Resource::MemoryFile(_)
@@ -3032,6 +3053,7 @@ fn preflight_head<'a>(
                 | Resource::Schedules
                 | Resource::Schedule(_)
                 | Resource::ScheduleRun(_)
+                | Resource::ScheduleArtifact(..)
                 | Resource::HookTimers
                 | Resource::HookTimer(_)
                 | Resource::HookTimerRun(_)
@@ -3675,7 +3697,10 @@ fn respond_dispatch_evaluate(
 fn is_schedule_resource(res: Resource<'_>) -> bool {
     matches!(
         res,
-        Resource::Schedules | Resource::Schedule(_) | Resource::ScheduleRun(_)
+        Resource::Schedules
+            | Resource::Schedule(_)
+            | Resource::ScheduleRun(_)
+            | Resource::ScheduleArtifact(..)
     )
 }
 
@@ -6205,7 +6230,7 @@ fn respond_preflighted(
     if res == Resource::UpdaterRestore {
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
-    if matches!(res, Resource::Projects | Resource::Project(_)) {
+    if matches!(res, Resource::Projects | Resource::Project(_) | Resource::ProjectRules(_)) {
         return projects::respond(
             res, head, design_docs, sessions, workspace_roots,
             rag_policy.map(RagPolicyStore::state_dir), now,
@@ -9328,7 +9353,7 @@ mod tests {
     }
 
     #[test]
-    fn project_crud_auth_and_persistence() {
+    fn project_rules_and_project_crud_auth_and_persistence() {
         let (root, svc, _) = session_harness();
         let hdr = auth(&format!("Bearer {TOKEN}"));
         let send = |method, path, authorization, data: Value| {
@@ -9356,8 +9381,11 @@ mod tests {
         };
         let list = "/v1/projects";
         let item = "/api/projects/demo";
-        let row = json!({"id":"demo","name":"Demo","priority":2,"queue":[{"title":"Check"}],
-                "docs":[{"title":"Notes"}],"target":{"provider":"custom","model":"example","effort":"high"},
+        let rules = "/v1/projects/demo/rules";
+        assert_eq!(send("GET", rules, "", Value::Null).status, 401);
+        let row = json!({"rules":[{"enabled":true,"text":"Run tests"}],
+                "id":"demo","name":"Demo","priority":2,"queue":[{"title":"Check"}],
+                "docs":[{"title":"Notes","body":"x".repeat(300_000)}],"target":{"provider":"custom","model":"example","effort":"high"},
                 "designDoc":[{"q":"Where?","a":"desktop"}],"milestones":[{"title":"Plan"}]});
         for (method, path) in [
             ("GET", list),
@@ -9397,6 +9425,10 @@ mod tests {
         let created = send("POST", list, &hdr, row.clone());
         assert_eq!(created.status, 201, "{:?}", body(&created));
         assert_eq!(send("POST", list, &hdr, row.clone()).status, 409);
+        let response = send("GET", rules, &hdr, Value::Null);
+        assert_eq!(response.status, 200);
+        assert_eq!(body(&response), json!({"active_rules":crate::project_rules::section(&row)}));
+        assert!(body(&response).to_string().len() < 256 * 1024);
         let thread = svc
             .get_thread(body(&created)["project"]["mainThreadId"].as_str().unwrap())
             .unwrap();
@@ -10335,6 +10367,40 @@ mod tests {
         assert_eq!(code(&r), "missing_content_length");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_rules_require_confirmation_before_auto_delegate_creation() {
+        let (root, mut svc, stub) = session_harness();
+        svc.project_rules = Some(crate::project_rules::Source(root.clone(), Default::default()));
+        let policy = AutoPolicyStore::new(&root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let parent = serde_json::to_vec(&json!({
+            "id":"parent","title":"Parent","provider":"codex","model":"gpt-6.2-sol","project_id":"demo"
+        })).unwrap();
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, &parent)).status, 201);
+        let raw = post("/v1/delegates", &hdr,
+            br#"{"id":"child","parent_thread_id":"parent","provider":"auto","prompt":"Adjust the palette"}"#);
+        let dispatch = |rule| {
+            let rows = json!([{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":rule}]}]);
+            std::fs::write(root.join("projects.json"), rows.to_string()).unwrap();
+            route_full(&raw,
+                &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
+                RouteServices {
+                    sessions: Some(&svc), auto_policy: Some(&policy),
+                    live_services: Some(&delegate_guards::healthy()), ..Default::default()
+                },
+                Some(&bearer()), &T3QuotaConfig::default(), at(NOW))
+        };
+        let denied = dispatch("Deploy to production");
+        assert_eq!(denied.status, 409);
+        assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
+        assert!(stub.recorded_runs().is_empty());
+        assert!(matches!(svc.get_delegate("child"), Err(ServiceError::NotFound(_))));
+        assert_eq!(dispatch("Check formatting").status, 201);
+        let runs = stub.recorded_runs();
+        let prompt = runs[0].plan.stdin_prompt.as_deref().unwrap();
+        assert_eq!(prompt.matches("Check formatting").count(), 1);
     }
 
     #[test]

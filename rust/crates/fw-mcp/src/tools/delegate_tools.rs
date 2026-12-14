@@ -35,7 +35,8 @@ pub const TASK_LIST: &str = "task_list";
 /// MCP tool name: cancel a delegated task.
 pub const TASK_CANCEL: &str = "task_cancel";
 /// Every tool name this module serves, in `tools/list` order.
-pub const TOOL_NAMES: [&str; 4] = [DELEGATE_TASK, TASK_STATUS, TASK_LIST, TASK_CANCEL];
+pub const TOOL_NAMES: [&str; 5] = [DELEGATE_TASK, TASK_STATUS, TASK_LIST, TASK_CANCEL, RULES];
+const RULES: &str = "project_rules";
 
 /// Environment variable overriding the daemon state directory.
 pub const DAEMON_DIR_ENV: &str = "FW_DAEMON_DIR";
@@ -167,6 +168,7 @@ pub enum DelegateRequest {
     Status {
         task_id: String,
     },
+    Rules { project_id: String },
     List {
         limit: u64,
     },
@@ -180,6 +182,7 @@ impl DelegateRequest {
         match self {
             Self::Create { .. } => DELEGATE_TASK,
             Self::Status { .. } => TASK_STATUS,
+            Self::Rules { .. } => RULES,
             Self::List { .. } => TASK_LIST,
             Self::Cancel { .. } => TASK_CANCEL,
         }
@@ -217,6 +220,7 @@ impl DelegateRequest {
                 ("POST", DELEGATES_PATH.to_owned(), Value::Object(body).to_string())
             }
             Self::Status { task_id } => ("GET", format!("{DELEGATES_PATH}/{task_id}"), String::new()),
+            Self::Rules { project_id } => ("GET", format!("/v1/projects/{project_id}/rules"), String::new()),
             Self::List { limit } => ("GET", format!("{DELEGATES_PATH}?limit={limit}"), String::new()),
             Self::Cancel { task_id } => (
                 "POST",
@@ -393,6 +397,9 @@ pub fn descriptors() -> Vec<Value> {
         task_status_descriptor(),
         task_list_descriptor(),
         task_cancel_descriptor(),
+        json!({"name":RULES,"description":"Read active additive rules before dispatching project work.",
+            "annotations":read_only_annotations(),"inputSchema":{"type":"object","additionalProperties":false,
+            "properties":{"project_id":{"type":"string"}},"required":["project_id"]}}),
     ]
 }
 
@@ -632,6 +639,10 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 task_id: required_id(args, "task_id")?,
             })
         }
+        RULES => {
+            reject_unknown_args(args, &["project_id"])?;
+            Ok(DelegateRequest::Rules { project_id: required_id(args, "project_id")? })
+        }
         TASK_LIST => {
             reject_unknown_args(args, &["limit"])?;
             let limit = match args.get("limit") {
@@ -687,7 +698,10 @@ pub fn execute(endpoint: &DaemonEndpoint, request: &DelegateRequest, timeout: Du
     match loopback_request(endpoint, method, &route, &body, deadline) {
         Err(err) => failure(tool, err.reason(), None, None, &endpoint.token),
         Ok(resp) if (HTTP_STATUS_OK_MIN..=HTTP_STATUS_OK_MAX).contains(&resp.status) => {
-            let result = resp.body.map(|v| redact_value(v, &endpoint.token));
+            let body = if tool == RULES {
+                resp.body.and_then(|v| v.get("active_rules").cloned())
+            } else { resp.body };
+            let result = body.map(|v| redact_value(v, &endpoint.token));
             let payload = json!({
                 "available": true,
                 "reason": null,
@@ -1239,6 +1253,15 @@ mod tests {
         assert!(captured.body.is_empty());
         assert!(!out.is_error);
         assert_eq!(out.payload["result"]["delegate"]["state"], "completed");
+    }
+
+    #[test]
+    fn project_rules_reads_only_active_section() {
+        let (dir, server) = mock_daemon("rules", "HTTP/1.1 200 OK",
+            json!({"active_rules":"enabled","project":{"docs":["private"]}}));
+        let out = call(RULES, json!({"project_id":"demo"}), &dir.0);
+        assert_eq!(server.join().unwrap().request_line, "GET /v1/projects/demo/rules HTTP/1.1");
+        assert_eq!(out.payload["result"], "enabled");
     }
 
     #[test]

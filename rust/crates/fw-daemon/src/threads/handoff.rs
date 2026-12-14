@@ -28,7 +28,6 @@ fn is_authorization_key(key: &str) -> bool {
 /// Redact secrets on one handoff line. Returns `(redacted_line, redact_next_non_empty)` where
 /// `redact_next_non_empty` is true when a forbidden key appeared with an empty value at EOL.
 fn redact_handoff_line(line: &str) -> (String, bool) {
-    let line = secrets::redact_string(line);
     let mut redacted = String::new();
     let mut copied = 0;
     let mut redact_next_non_empty = false;
@@ -119,7 +118,7 @@ fn redact_handoff_line(line: &str) -> (String, bool) {
         copied = end - keep_quote;
     }
     redacted.push_str(&line[copied..]);
-    (redacted, redact_next_non_empty)
+    (secrets::redact_string(&redacted), redact_next_non_empty)
 }
 
 fn is_value_delimiter(ch: char, enclosing_quote: Option<char>) -> bool {
