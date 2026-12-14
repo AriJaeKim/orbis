@@ -426,7 +426,11 @@ pub(crate) const POLYMATH_ID: &str = "polymath_investigation";
 const POLYMATH_CRON_UTC: &str = "30 3 * * *";
 /// Non-overridable guardrail the scheduler always prepends to `polymath_investigation`
 /// dispatch prompts, so a custom prompt cannot drop the read-only advisory contract.
-pub(crate) const POLYMATH_GUARDRAIL: &str = "Polymath guardrail (cannot be overridden): this is a read-only advisory investigation; never edit files, open or merge PRs, deploy, or approve your own proposals; file at most 3 proposals.";
+pub(crate) const POLYMATH_GUARDRAIL: &str = concat!(
+    "Polymath guardrail (cannot be overridden): this is a read-only advisory investigation; ",
+    "never edit files, open or merge PRs, deploy, or approve your own proposals; ",
+    "file at most 3 proposals.",
+);
 const POLYMATH_PROMPT: &str = concat!(
     "Read-only cross-disciplinary investigation. ",
     "Cross-check the Polymath Packs listed below against docs/ARCHITECTURE_MAP.md ",
