@@ -7,7 +7,7 @@ use crate::{
         extract_query_terms, truncate_utf8_bytes,
     },
     html_render_safety::{MIME_SVG, file_header_mime_type},
-    storage::{is_reparse_or_symlink, read, verify_dir_no_reparse},
+    storage::{is_reparse_or_symlink, read, verify_dir_no_reparse, verify_parent_no_reparse},
     workspace_routes::{BLOCKED_DIRS, is_blocked_file, is_windows_device_name},
 };
 use std::{
@@ -121,27 +121,34 @@ fn resolve_policy_path(value: &str, directory: bool) -> Result<PathBuf, RagPolic
     }) {
         return Err(invalid);
     }
-    let parent = path.parent().ok_or(invalid.clone())?;
-    verify_dir_no_reparse(parent).map_err(|_| invalid.clone())?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if is_reparse_or_symlink(&meta) || (directory && !meta.is_dir()) => {
-            return Err(invalid);
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(invalid),
+    resolve_no_reparse(path, directory, true).map_err(|_| invalid)
+}
+
+// Check the entire chain before resolving a spelling. Only targets and source
+// validation may use an existing ancestor for a missing suffix.
+fn resolve_no_reparse(path: &Path, directory: bool, allow_missing: bool) -> io::Result<PathBuf> {
+    // A trailing separator can make a Unix lstat follow the final symlink.
+    let path = path.components().as_path();
+    if path.parent().is_some() {
+        verify_parent_no_reparse(path)?;
     }
     for ancestor in path.ancestors() {
-        match ancestor.canonicalize() {
-            Ok(canonical) => {
-                let suffix = path.strip_prefix(ancestor).map_err(|_| invalid.clone())?;
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta)
+                    || ((directory || ancestor != path) && !meta.is_dir())
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let canonical = ancestor.canonicalize()?;
+                let suffix = path.strip_prefix(ancestor).map_err(|_| io::ErrorKind::InvalidData)?;
                 return Ok(canonical.join(suffix));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(invalid),
+            Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
-    Err(invalid)
+    Err(io::ErrorKind::NotFound.into())
 }
 
 pub(crate) fn valid_path(value: &str) -> bool {
@@ -213,10 +220,14 @@ pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
 }
 
 pub(crate) fn explicitly_excluded(path: &Path, excluded: &[Vec<String>]) -> bool {
-    !excluded.is_empty() && {
-        let key = path_key(path);
-        excluded.iter().any(|rule| key.starts_with(rule))
+    if excluded.is_empty() {
+        return false;
     }
+    let matches = |key: &[String]| excluded.iter().any(|rule| key.starts_with(rule));
+    matches(&path_key(path))
+        || canonical_key(path, false, true)
+            .map(|key| key.is_some_and(|key| matches(&key)))
+            .unwrap_or(true)
 }
 
 pub(crate) struct Withdrawals {
@@ -243,24 +254,33 @@ impl Withdrawals {
         if !self.active() {
             return Ok(false);
         }
-        let path = path_key(target);
-        let registered = registered.map(path_key);
-        for root in self.removed.iter().filter(|root| path.starts_with(root)) {
+        let lexical = path_key(target);
+        let canonical = canonical_key(target, false, true)?;
+        let paths = || std::iter::once(&lexical).chain(&canonical);
+        let under = |root: &[String]| paths().any(|path| path.starts_with(root));
+        let mut removed = self.removed.iter().filter(|root| under(root)).peekable();
+        if removed.peek().is_none() {
+            return Ok(false);
+        }
+        let mut registrations = Vec::new();
+        if let Some(live) = registered {
+            registrations.push(path_key(live));
+            registrations.extend(canonical_key(live, true, true)?);
+        }
+        for root in removed {
             // An explicit child registration survives a parent withdrawal.
             // An exact withdrawal still wins over the same repo registration.
-            if registered.as_ref().is_some_and(|live| {
-                live.len() > root.len() && path.starts_with(live)
-            }) {
+            if registrations.iter().any(|live| live.len() > root.len() && under(live)) {
                 continue;
             }
             let mut selected = self.selected.iter().filter(|live| live.starts_with(root));
-            if selected.clone().any(|live| path.starts_with(live)) {
+            if selected.clone().any(|live| under(live)) {
                 continue;
             }
             // Traverse only directories leading to an explicitly reselected child.
-            if selected.any(|live| live.starts_with(&path)) {
+            if canonical.is_some() && selected.any(|live| paths().any(|path| live.starts_with(path))) {
                 match fs::symlink_metadata(target) {
-                    Ok(meta) if meta.is_dir() => continue,
+                    Ok(meta) if meta.is_dir() && !is_reparse_or_symlink(&meta) => continue,
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                     _ => {}
                 }
@@ -280,27 +300,24 @@ fn path_keys(paths: &[String], roots: bool) -> io::Result<Vec<Vec<String>>> {
     for value in paths {
         let path = Path::new(value);
         keys.push(path_key(path));
-        // A replaced root must not transfer its withdrawal or selection to
-        // the destination of a new junction. Keep its lexical key only.
-        if roots && let Err(err) = verify_dir_no_reparse(path) {
-            if err.kind() == io::ErrorKind::InvalidData {
-                continue;
-            }
-            return Err(err);
-        }
-        // Include the filesystem's canonical spelling, such as an existing Windows short name.
-        match path.canonicalize() {
-            Ok(canonical) => {
-                let key = path_key(&canonical);
-                if keys.last() != Some(&key) {
-                    keys.push(key);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+        if let Some(key) = canonical_key(path, roots, false)?
+            && keys.last() != Some(&key)
+        {
+            keys.push(key);
         }
     }
     Ok(keys)
+}
+
+fn canonical_key(path: &Path, directory: bool, allow_missing: bool) -> io::Result<Option<Vec<String>>> {
+    use io::ErrorKind::{InvalidData, NotADirectory, NotFound};
+    match resolve_no_reparse(path, directory, allow_missing) {
+        Ok(canonical) => Ok(Some(path_key(&canonical))),
+        // A replaced path keeps its lexical key, never its redirect's destination.
+        Err(err) if matches!(err.kind(), NotFound | InvalidData) => Ok(None),
+        Err(err) if !allow_missing && err.kind() == NotADirectory => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn text_file(path: &Path, remaining_bytes: &mut usize) -> Option<String> {
@@ -478,6 +495,54 @@ mod tests {
             assert!(withdrawn.contains(&root.join("guide.md"), None).unwrap());
         }
         assert!(!withdrawn.contains(&sibling.join("guide.md"), None).unwrap());
+    }
+
+    #[test]
+    fn withdrawal_and_exclusion_match_aliased_targets_and_registrations() {
+        let fixture = crate::rag_indexer::Fixture::new();
+        let child = fixture.0.join("dynamic_rag");
+        let repo = child.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("guide.md"), "live").unwrap();
+        let short = fixture.0.join("DYNAMI~1");
+        // Exercise a distinct spelling even on volumes without 8.3 names.
+        let alias = if short.exists() {
+            short
+        } else {
+            fs::create_dir(fixture.0.join("other")).unwrap();
+            fixture.0.join("other/../dynamic_rag")
+        };
+        assert_ne!(path_key(&alias), path_key(&child));
+        let target = alias.join("repo/guide.md");
+        assert_eq!(target.canonicalize().unwrap(), repo.join("guide.md").canonicalize().unwrap());
+        let policy = RagPolicyConfig {
+            withdrawn_roots: vec![child.display().to_string()],
+            ..Default::default()
+        };
+        let withdrawn = Withdrawals::new(&policy).unwrap();
+        let excluded = exclusion_keys(&policy.withdrawn_roots).unwrap();
+        assert!(withdrawn.contains(&target, None).unwrap());
+        assert!(explicitly_excluded(&target, &excluded));
+        let missing = alias.join("repo/deleted.md");
+        assert!(withdrawn.contains(&missing, None).unwrap());
+        assert!(explicitly_excluded(&missing, &excluded));
+        assert!(!withdrawn.contains(&target, Some(&repo)).unwrap());
+        assert!(!withdrawn.contains(&repo.join("guide.md"), Some(&alias.join("repo"))).unwrap());
+    }
+
+    #[test]
+    fn exclusion_does_not_transfer_through_redirects_or_replaced_parents() {
+        let f = crate::storage::tests::RedirectFixture::new("rag-exclusion");
+        let live = f.target.join("guide.md");
+        fs::write(&live, "live").unwrap();
+        for path in [f.link.clone(), f.link.join(""), f.link.join("guide.md"), live.join("missing")] {
+            let excluded = exclusion_keys(&[path.display().to_string()]).unwrap();
+            assert_eq!(excluded, [path_key(&path)]);
+            assert!(explicitly_excluded(&path, &excluded));
+            assert!(!explicitly_excluded(&live, &excluded));
+        }
+        let excluded = exclusion_keys(&[live.display().to_string()]).unwrap();
+        assert!(!explicitly_excluded(&f.link.join("guide.md"), &excluded));
     }
 
     #[test]
