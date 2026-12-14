@@ -15,6 +15,10 @@ use std::time::Instant;
 
 pub const MAX_DECISION_QUESTIONS: usize = 32;
 pub const MIN_CONFIDENCE_THRESHOLD: f64 = 0.80;
+/// Escalate when the normalized Shannon entropy of the class distribution
+/// exceeds this value. 0.0 is a one-hot distribution, 1.0 is uniform.
+pub const DEFAULT_MAX_NORMALIZED_ENTROPY: f64 = 0.75;
+const DISTRIBUTION_SUM_TOLERANCE: f64 = 1e-6;
 const MAX_PROMPT_BYTES: usize = 16384;
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_LABELS: usize = 128;
@@ -41,17 +45,22 @@ pub struct Decision {
     pub label: String,
     pub predicted_label: Option<String>,
     pub confidence: f64,
+    /// Normalized Shannon entropy in `[0, 1]`; 1.0 when no valid distribution.
+    pub normalized_entropy: f64,
     pub provenance: DecisionBackendKind,
     pub latency_ms: u128,
     pub escalated: bool,
 }
 pub struct DecisionPolicy {
     pub min_confidence: f64,
+    /// Must be in `(0.0, 1.0]`; anything else fails closed.
+    pub max_normalized_entropy: f64,
 }
 impl Default for DecisionPolicy {
     fn default() -> Self {
         Self {
             min_confidence: MIN_CONFIDENCE_THRESHOLD,
+            max_normalized_entropy: DEFAULT_MAX_NORMALIZED_ENTROPY,
         }
     }
 }
@@ -65,6 +74,34 @@ pub trait DecisionClassifier {
 trait Backend {
     const KIND: DecisionBackendKind;
     fn predict(&self, q: &Question) -> Option<(String, f64)>;
+    /// Full class distribution behind a prediction. Backends that only know
+    /// the top-1 probability use the binary `[p, 1 - p]` split.
+    fn distribution(&self, _: &Question, _label: &str, top: f64) -> Vec<f64> {
+        vec![top, 1. - top]
+    }
+}
+/// Normalized Shannon entropy `-sum(p ln p) / ln(K)` with `0 ln 0 = 0`.
+/// `None` for an empty, non-finite, out-of-range or non-normalized
+/// distribution. A single class has no uncertainty and returns 0.0.
+pub fn normalized_entropy(probabilities: &[f64]) -> Option<f64> {
+    if probabilities.is_empty()
+        || probabilities.len() > MAX_LABELS
+        || probabilities
+            .iter()
+            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+        || (probabilities.iter().sum::<f64>() - 1.).abs() > DISTRIBUTION_SUM_TOLERANCE
+    {
+        return None;
+    }
+    if probabilities.len() == 1 {
+        return Some(0.);
+    }
+    let h: f64 = probabilities
+        .iter()
+        .filter(|p| **p > 0.)
+        .map(|p| -p * p.ln())
+        .sum();
+    Some((h / (probabilities.len() as f64).ln()).clamp(0., 1.))
 }
 impl<B: Backend> DecisionClassifier for B {
     fn classify(
@@ -92,13 +129,21 @@ impl<B: Backend> DecisionClassifier for B {
             .map(|q| {
                 let start = Instant::now();
                 let prediction = (q.prompt.len() <= MAX_PROMPT_BYTES
-                    && (0.0..=1.0).contains(&policy.min_confidence))
+                    && (0.0..=1.0).contains(&policy.min_confidence)
+                    && policy.max_normalized_entropy > 0.
+                    && policy.max_normalized_entropy <= 1.)
                 .then(|| self.predict(q))
                 .flatten()
-                .filter(|(label, p)| q.allowed_labels.contains(label) && (0.0..=1.0).contains(p));
+                .filter(|(label, p)| q.allowed_labels.contains(label) && (0.0..=1.0).contains(p))
+                .and_then(|(label, p)| {
+                    let h = normalized_entropy(&self.distribution(q, &label, p))?;
+                    Some((label, p, h))
+                });
                 let confidence = prediction.as_ref().map_or(0., |p| p.1);
+                let normalized_entropy = prediction.as_ref().map_or(1., |p| p.2);
                 let predicted_label = prediction.map(|p| p.0);
                 let escalated = confidence < policy.min_confidence
+                    || normalized_entropy > policy.max_normalized_entropy
                     || predicted_label
                         .as_ref()
                         .is_none_or(|l| l == &q.escalate_label);
@@ -112,6 +157,7 @@ impl<B: Backend> DecisionClassifier for B {
                     label,
                     predicted_label,
                     confidence,
+                    normalized_entropy,
                     escalated,
                     provenance: B::KIND,
                     latency_ms: start.elapsed().as_millis(),

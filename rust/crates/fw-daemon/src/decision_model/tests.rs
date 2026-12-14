@@ -43,7 +43,8 @@ fn safety() {
             .classify(
                 &[question()],
                 &DecisionPolicy {
-                    min_confidence: 0.9
+                    min_confidence: 0.9,
+                    ..DecisionPolicy::default()
                 }
             )
             .unwrap()[0]
@@ -199,5 +200,131 @@ fn receipt_hashes_opaque_alphanumeric_secrets() {
     for field in ["question_id", "predicted_label", "actual_outcome"] {
         assert_eq!(parsed[field], "hash:2d87de27b0e8dcbb");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Multi-class backend returning an explicit probability distribution.
+struct Dist(Vec<f64>);
+impl Backend for Dist {
+    const KIND: DecisionBackendKind = DecisionBackendKind::LocalLlm;
+    fn predict(&self, _: &Question) -> Option<(String, f64)> {
+        let top = self.0.iter().copied().fold(f64::NAN, f64::max);
+        Some(("light".into(), top))
+    }
+    fn distribution(&self, _: &Question, _: &str, _: f64) -> Vec<f64> {
+        self.0.clone()
+    }
+}
+fn lax(min_confidence: f64) -> DecisionPolicy {
+    DecisionPolicy {
+        min_confidence,
+        ..DecisionPolicy::default()
+    }
+}
+fn classify_dist(p: Vec<f64>, policy: &DecisionPolicy) -> Decision {
+    Dist(p).classify(&[question()], policy).unwrap().remove(0)
+}
+
+#[test]
+fn entropy_math() {
+    assert_eq!(normalized_entropy(&[1.0]), Some(0.));
+    assert_eq!(normalized_entropy(&[1.0, 0.0, 0.0]), Some(0.));
+    assert!((normalized_entropy(&[0.5, 0.5]).unwrap() - 1.).abs() < 1e-12);
+    assert!((normalized_entropy(&[0.25; 4]).unwrap() - 1.).abs() < 1e-12);
+    let h = normalized_entropy(&[0.9, 0.05, 0.05]).unwrap();
+    assert!(h > 0. && h < 0.5);
+    for bad in [
+        vec![],
+        vec![f64::NAN, 0.5],
+        vec![f64::INFINITY, 0.],
+        vec![-0.1, 1.1],
+        vec![0.4, 0.4],
+        vec![0.5, 0.5, 0.5],
+    ] {
+        assert_eq!(normalized_entropy(&bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn sharp_distribution_accepts() {
+    let d = classify_dist(vec![0.96, 0.02, 0.02], &DecisionPolicy::default());
+    assert!(!d.escalated && d.label == "light");
+    assert!(d.normalized_entropy < DEFAULT_MAX_NORMALIZED_ENTROPY);
+}
+
+#[test]
+fn near_uniform_tie_escalates_despite_low_min_confidence() {
+    let d = classify_dist(vec![0.36, 0.33, 0.31], &lax(0.1));
+    assert!(d.confidence >= 0.1 && d.normalized_entropy > 0.99);
+    assert!(d.escalated && d.label == "review");
+}
+
+#[test]
+fn binary_even_split_has_unit_entropy_and_escalates() {
+    let d = classify_dist(vec![0.5, 0.5], &lax(0.1));
+    assert!((d.normalized_entropy - 1.).abs() < 1e-12);
+    assert!(d.escalated && d.label == "review");
+    let d = Fake(0.5, "light")
+        .classify(&[question()], &lax(0.1))
+        .unwrap()
+        .remove(0);
+    assert!((d.normalized_entropy - 1.).abs() < 1e-12 && d.escalated);
+}
+
+#[test]
+fn entropy_gate_applies_when_confidence_barely_clears() {
+    // Top-1 0.82 clears min_confidence 0.80 but the tail is spread out.
+    let spread = vec![0.82, 0.06, 0.06, 0.06];
+    let d = classify_dist(spread.clone(), &lax(0.80));
+    assert!(d.confidence >= 0.80 && d.normalized_entropy > 0.4);
+    let strict = DecisionPolicy {
+        max_normalized_entropy: 0.4,
+        ..lax(0.80)
+    };
+    assert!(classify_dist(spread.clone(), &strict).escalated);
+    assert!(!classify_dist(spread, &lax(0.80)).escalated);
+}
+
+#[test]
+fn invalid_distribution_or_entropy_policy_fails_closed() {
+    for p in [
+        vec![f64::NAN, 0.5],
+        vec![f64::INFINITY, 0.0],
+        vec![0.9, 0.9],
+        vec![],
+    ] {
+        let d = Dist(p).classify(&[question()], &lax(0.0)).unwrap().remove(0);
+        assert!(d.escalated && d.label == "review" && d.predicted_label.is_none());
+        assert_eq!(d.normalized_entropy, 1.);
+    }
+    for m in [0., -0.5, 1.01, f64::NAN, f64::INFINITY] {
+        let policy = DecisionPolicy {
+            max_normalized_entropy: m,
+            ..DecisionPolicy::default()
+        };
+        let d = Fake(1., "light")
+            .classify(&[question()], &policy)
+            .unwrap()
+            .remove(0);
+        assert!(d.escalated, "max_normalized_entropy={m}");
+    }
+    let max = DecisionPolicy {
+        max_normalized_entropy: 1.,
+        ..DecisionPolicy::default()
+    };
+    assert!(!Fake(0.9, "light").classify(&[question()], &max).unwrap()[0].escalated);
+}
+
+#[test]
+fn receipt_surfaces_entropy_without_leaking() {
+    let dir = crate::storage::tests::temp_root("receipt-entropy");
+    let mut d = classify_dist(vec![0.9, 0.05, 0.05], &DecisionPolicy::default());
+    d.question_id = "token=secret".into();
+    ReceiptStore(dir.clone()).append(&d, None).unwrap();
+    let row = std::fs::read_to_string(dir.join("decision_receipts.jsonl")).unwrap();
+    assert!(!row.contains("secret"));
+    let parsed: serde_json::Value = serde_json::from_str(&row).unwrap();
+    assert!((parsed["normalized_entropy"].as_f64().unwrap() - d.normalized_entropy).abs() < 1e-12);
+    assert!(parsed["question_id"].as_str().unwrap().starts_with("hash:"));
     std::fs::remove_dir_all(dir).unwrap();
 }

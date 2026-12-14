@@ -28,7 +28,7 @@ impl ReceiptStore {
         };
         let mut row = serde_json::to_vec(&serde_json::json!({
         "timestamp":chrono::Utc::now(),"question_id":clean(&d.question_id),
-        "predicted_label":d.predicted_label.as_deref().map(clean),"confidence":d.confidence,
+        "predicted_label":d.predicted_label.as_deref().map(clean),"confidence":d.confidence,"normalized_entropy":d.normalized_entropy,
         "escalated":d.escalated,"backend":d.provenance,"actual_outcome":outcome.map(clean)
         }))?;
         row.push(b'\n');
