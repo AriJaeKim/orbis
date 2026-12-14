@@ -191,7 +191,7 @@ test("custom core: unreachable, HTTP error, wrong body and CORS block all stay u
     [async () => jsonRes(200, "not-an-object"), /unexpected \/healthz response/]
   ]) {
     const h = coreHarness(impl);
-    h.input.value = "http://10.0.0.5:7842";
+    h.input.value = "http://unreachable.test:7842";
     await h.verify("customCoreEndpoint");
     assert.equal(h.state.coreConfig.verified, false);
     assert.match(h.state.coreConfig.note, reason);
