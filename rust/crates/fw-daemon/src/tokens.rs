@@ -186,8 +186,8 @@ fn parse_line(raw: &[u8]) -> Option<Record> {
     Some(Record { id, at, weighted })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FileIdentity {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileIdentity {
     #[cfg(windows)]
     volume_serial_number: u32,
     #[cfg(windows)]
@@ -201,7 +201,7 @@ struct FileIdentity {
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File, _meta: &fs::Metadata) -> Option<FileIdentity> {
+pub(crate) fn file_identity(file: &File, _meta: &fs::Metadata) -> Option<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -222,7 +222,7 @@ fn file_identity(file: &File, _meta: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 #[cfg(unix)]
-fn file_identity(_file: &File, meta: &fs::Metadata) -> Option<FileIdentity> {
+pub(crate) fn file_identity(_file: &File, meta: &fs::Metadata) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     Some(FileIdentity {
         dev: meta.dev(),
@@ -231,7 +231,7 @@ fn file_identity(_file: &File, meta: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn file_identity(_file: &File, _meta: &fs::Metadata) -> Option<FileIdentity> {
+pub(crate) fn file_identity(_file: &File, _meta: &fs::Metadata) -> Option<FileIdentity> {
     None
 }
 

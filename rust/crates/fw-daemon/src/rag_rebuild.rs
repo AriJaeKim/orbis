@@ -79,7 +79,7 @@ pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response 
 
 fn rebuild(path: &Path) -> Result<usize, &'static str> {
     let deadline = Instant::now() + REBUILD_TIMEOUT;
-    write_index(path, deadline, "rebuild_timeout", |tx| {
+    write_index(path, deadline, "rebuild_timeout", true, |tx| {
         // Keep the same rowids and token fields used by the symbol producer.
         tx.execute("DELETE FROM symbols_fts", [])?;
         let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
@@ -99,6 +99,7 @@ pub(crate) fn write_index<T>(
     path: &Path,
     deadline: Instant,
     timeout: &'static str,
+    symbols: bool,
     update: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, &'static str> {
     if !validate_sidecars_no_reparse(path) {
@@ -130,15 +131,19 @@ pub(crate) fn write_index<T>(
         .map_err(|_| "index_busy_or_unwritable")?;
     let supported: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='symbols_fts'
-         AND replace(lower(sql),' ','')='createvirtualtablesymbols_ftsusingfts5(name,signature,doc_summary,path)')
+            "SELECT (NOT ?1 OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='symbols_fts'
+         AND replace(lower(sql),' ','')='createvirtualtablesymbols_ftsusingfts5(name,signature,doc_summary,path)'))
          AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger')",
-            [],
+            [symbols],
             |r| r.get(0),
         )
         .map_err(fail)?;
     if !supported {
-        return Err("unsupported_symbol_index");
+        return Err(if symbols {
+            "unsupported_symbol_index"
+        } else {
+            "unsupported_projection"
+        });
     }
     let result = update(&tx).map_err(|err| match err {
         rusqlite::Error::QueryReturnedNoRows => "empty_symbol_inventory",
@@ -230,7 +235,7 @@ mod tests {
         let dir = temp_root("rag-maintain-commit");
         let path = seeded_index(&dir);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let wrote = write_index(&path, deadline, "t", insert_fts).unwrap();
+        let wrote = write_index(&path, deadline, "t", true, insert_fts).unwrap();
         assert_eq!(wrote, 1);
         assert_eq!(fts_rows(&path), 1);
         // A second writer must get the lock immediately after maintenance returned.
@@ -287,7 +292,7 @@ mod tests {
         let path = seeded_index(&dir);
         // Plenty for the tiny write, but nowhere near the maintenance budget.
         let deadline = Instant::now() + Duration::from_millis(250);
-        let result = write_index(&path, deadline, "t", insert_fts);
+        let result = write_index(&path, deadline, "t", true, insert_fts);
         // Either the write finished (maintenance best-effort) or it hit its own timeout;
         // maintenance itself must never turn a committed write into an error.
         match result {

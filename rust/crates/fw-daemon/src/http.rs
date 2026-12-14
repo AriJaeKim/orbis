@@ -7,7 +7,7 @@
 //!
 //! With a [`BearerToken`] configured, `/v1/status`, `/v1/pacing`, `/v1/providers`,
 //! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/t3/quota`, `/v1/colab/pacing`,
-//! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/settings`,
+//! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/clear-lock`, `/v1/colab/settings`,
 //! `/v1/token-economics`, `/v1/telemetry/resources`, `/v1/dispatch/evaluate`, `/v1/coach/lessons`, `/v1/license*`, and
 //! `/v1/events/stream` require `Authorization: Bearer <token>`.
 //! Token economics, resource telemetry, license import, and Colab control mutations always require a configured token.
@@ -22,7 +22,10 @@
 #![forbid(unsafe_code)]
 
 mod auth;
-mod projects;
+mod dispatch_pool;
+pub(crate) mod projects;
+mod status;
+mod worktree_activity;
 
 const AUTH_STATUS: &str = "/v1/auth/status";
 const AUTH_LOGIN: &str = "/v1/auth/login";
@@ -45,7 +48,8 @@ use crate::{
         MAX_COACH_WRITE_BODY_BYTES,
     },
     colab_routes::{
-        COLAB_SETTINGS_PATH, COLAB_START_PATH, COLAB_STATUS_PATH, COLAB_STOP_PATH,
+        COLAB_CLEAR_LOCK_PATH, COLAB_SETTINGS_PATH, COLAB_START_PATH, COLAB_STATUS_PATH,
+        COLAB_STOP_PATH,
         ColabController, MAX_COLAB_BODY_BYTES, respond_colab_settings, respond_colab_start,
         respond_colab_status, respond_colab_stop,
     },
@@ -75,6 +79,9 @@ use crate::{
     dynamic_rag::{
         DYNAMIC_RAG_POLICY_PATH, LEGACY_DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES,
         RagPolicyStore, respond_rag_policy,
+    },
+    experiment_routes::{
+        EXPERIMENTS_ITEM_PREFIX, EXPERIMENTS_PATH, EXPERIMENTS_SETTINGS_PATH, Route as ExperimentRoute,
     },
     feature_requests::{
         CreateFeatureRequest, FeatureRequestDispatcher, FeatureRequestError, FeatureRequestPatch,
@@ -799,7 +806,7 @@ impl Response {
     /// `Connection: close` so reverse proxies (such as Tailscale) never pool stale
     /// keep-alive sockets against the single-request loopback server.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status)).into_bytes();
+        let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, status::reason(self.status)).into_bytes();
         let sse = self.is_sse();
         let mut has_close = false;
         for (name, value) in &self.headers {
@@ -818,33 +825,6 @@ impl Response {
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&self.body);
         out
-    }
-}
-
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        410 => "Gone",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        505 => "HTTP Version Not Supported",
-        _ => "Error",
     }
 }
 
@@ -886,6 +866,7 @@ enum Resource<'a> {
     ColabStatus,
     ColabStart,
     ColabStop,
+    ColabClearLock,
     ColabSettings,
     RegressionSummary,
     TokenEconomics,
@@ -910,6 +891,8 @@ enum Resource<'a> {
     Packs,
     Pack(&'a str),
     PackExport(&'a str),
+    ReviewProcess(crate::review_process_routes::Target<'a>),
+    Experiments(ExperimentRoute<'a>),
     CustomHarnesses,
     CustomProviders,
     CustomProvider(&'a str),
@@ -930,13 +913,20 @@ enum Resource<'a> {
     DelegateCancel(&'a str),
     DelegateLogs(&'a str),
     Verify,
+    WorktreePrune,
     Worktrees,
     Worktree(&'a str),
     WorktreeDiff(&'a str),
     Reviews,
     Review(&'a str),
+    Backlog,
+    BacklogClose,
+    BacklogSummary,
     FeatureRequests,
     FeatureRequest(&'a str),
+    ModelRegistry,
+    RegistryItem,
+    RegistryProbe,
     ModelCatalog,
     ModelRefresh,
     DispatchEvaluate,
@@ -947,6 +937,8 @@ enum Resource<'a> {
     Schedule(&'a str),
     /// `POST /v1/schedules/{id}/run`.
     ScheduleRun(&'a str),
+    /// `GET /v1/schedules/{id}/runs/{number}/artifact`.
+    ScheduleArtifact(&'a str, u64),
     /// `GET`/`POST /v1/hook-timers`.
     HookTimers,
     /// `GET`/`PATCH`/`DELETE /v1/hook-timers/{id}`.
@@ -976,6 +968,7 @@ enum Resource<'a> {
     ThreadOutput,
     Projects,
     Project(&'a str),
+    ProjectRules(&'a str),
     ProjectDesignDoc(&'a str),
     MemoryFiles,
     MemoryFile(&'a str),
@@ -1014,6 +1007,7 @@ enum Resource<'a> {
     ProviderCapabilities,
     ProviderEval,
     ProviderOutcome,
+    ModelDrift(crate::model_drift::routes::DriftRoute),
     LegacyThreadDetail,
     ExportConfigsMd,
     ExportInfo,
@@ -1057,6 +1051,11 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         });
     }
     match path {
+        EXPERIMENTS_PATH => Some(Resource::Experiments(ExperimentRoute::Collection)),
+        EXPERIMENTS_SETTINGS_PATH => Some(Resource::Experiments(ExperimentRoute::Settings)),
+        p if p.starts_with(EXPERIMENTS_ITEM_PREFIX) => {
+            ExperimentRoute::item(p.strip_prefix(EXPERIMENTS_ITEM_PREFIX)?).map(Resource::Experiments)
+        }
         "/v1/integrations/t3/threads" => Some(Resource::T3Threads),
         WEB_UI_INDEX_PATH => Some(Resource::WebUiIndex),
         APK_DOWNLOAD_PATH => Some(Resource::ApkDownload),
@@ -1121,13 +1120,22 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
         AUTO_CLASSIFY_PATH | LEGACY_AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
         ADHOC_THREADS_PATH | LEGACY_ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
-        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" => Some(Resource::CustomScripts),
-        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
+        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" | "/api/custom-scripts" => Some(Resource::CustomScripts),
+        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" | "/api/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
         PROVIDER_CAPABILITIES_PATH | LEGACY_PROVIDER_CAPABILITIES_PATH => {
             Some(Resource::ProviderCapabilities)
         }
         PROVIDER_EVAL_PATH | LEGACY_PROVIDER_EVAL_PATH => Some(Resource::ProviderEval),
         PROVIDER_OUTCOME_PATH | LEGACY_PROVIDER_OUTCOME_PATH => Some(Resource::ProviderOutcome),
+        crate::model_drift::MODEL_DRIFT_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::View,
+        )),
+        crate::model_drift::MODEL_DRIFT_OUTCOME_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::Outcome,
+        )),
+        crate::model_drift::MODEL_DRIFT_CONFIG_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::Config,
+        )),
         "/api/thread" => Some(Resource::LegacyThreadDetail),
         crate::export_import_routes::EXPORT_CONFIGS_MD_PATH
         | crate::export_import_routes::LEGACY_EXPORT_CONFIGS_MD_PATH => {
@@ -1153,6 +1161,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/providers/codex-api" | "/api/providers/codex-api" => Some(Resource::CodexApiSettings),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
         "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
+        _ if path.starts_with(crate::review_process_routes::ROOT) => {
+            crate::review_process_routes::Target::parse(path).map(Resource::ReviewProcess)
+        }
         "/v1/packs" => Some(Resource::Packs),
         _ if path.starts_with("/v1/packs/") => {
             let rest = path.strip_prefix("/v1/packs/")?;
@@ -1164,6 +1175,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             })
         }
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
+        "/v1/models/registry" => Some(Resource::ModelRegistry),
+        "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
+        p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
         "/v1/dashboard" | "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
@@ -1176,6 +1190,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         COLAB_STATUS_PATH => Some(Resource::ColabStatus),
         COLAB_START_PATH => Some(Resource::ColabStart),
         COLAB_STOP_PATH => Some(Resource::ColabStop),
+        COLAB_CLEAR_LOCK_PATH => Some(Resource::ColabClearLock),
         COLAB_SETTINGS_PATH => Some(Resource::ColabSettings),
         UPDATER_STATUS_PATH => Some(Resource::UpdaterStatus),
         UPDATER_CHECK_PATH => Some(Resource::UpdaterCheck),
@@ -1232,11 +1247,13 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/delegates" => Some(Resource::Delegates),
         "/v1/verify" => Some(Resource::Verify),
         "/v1/reviews" => Some(Resource::Reviews),
+        "/v1/worktrees/prune" => Some(Resource::WorktreePrune),
         "/v1/worktrees" => Some(Resource::Worktrees),
-        "/v1/feature-requests"
-        | "/api/feature-requests"
-        | "/v1/backlog"
-        | "/api/backlog" => Some(Resource::FeatureRequests),
+        "/v1/feature-requests" | "/api/feature-requests" => Some(Resource::FeatureRequests),
+        "/api/backlog" | "/v1/backlog" => Some(Resource::Backlog),
+        "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
+        _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
         _ => {
             if let Some(name) = path.strip_prefix(crate::mcp_manager::SERVER_PREFIX) {
                 return Some(Resource::McpServer(name));
@@ -1313,8 +1330,6 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(id) = path
                 .strip_prefix("/v1/feature-requests/")
                 .or_else(|| path.strip_prefix("/api/feature-requests/"))
-                .or_else(|| path.strip_prefix("/v1/backlog/"))
-                .or_else(|| path.strip_prefix("/api/backlog/"))
             {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::FeatureRequest(id));
@@ -1342,7 +1357,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 return None;
             }
             if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix("/v1/custom-scripts/")) {
+                .or_else(|| path.strip_prefix("/v1/custom-scripts/"))
+                .or_else(|| path.strip_prefix("/api/custom-scripts/")) {
                 if let Some(id) = rest.strip_suffix(CUSTOM_SCRIPTS_RUN_SUFFIX) {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::CustomScriptRun(id));
@@ -1378,6 +1394,12 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 .strip_prefix(PROJECTS_PREFIX)
                 .or_else(|| path.strip_prefix(API_PROJECTS_PREFIX))
             {
+                if let Some(id) = rest.strip_suffix("/rules")
+                    && !id.is_empty()
+                    && !id.contains('/')
+                {
+                    return Some(Resource::ProjectRules(id));
+                }
                 if let Some(id) = rest.strip_suffix(DESIGN_DOC_SUFFIX)
                     && !id.is_empty()
                     && !id.contains('/')
@@ -1397,6 +1419,13 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 .or_else(|| path.strip_prefix(API_SCHEDULE_ITEM_PREFIX))
             {
                 let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
+                if let Some(path) = rest.strip_suffix("/artifact") {
+                    let (id, raw) = path.split_once("/runs/")?;
+                    crate::threads::validate_id(id).ok()?;
+                    let number = raw.parse::<u64>().ok()?;
+                    return (number > 0 && raw == number.to_string())
+                        .then_some(Resource::ScheduleArtifact(id, number));
+                }
                 if let Some(id) = rest.strip_suffix(SCHEDULE_RUN_SUFFIX) {
                     return single_segment(id).then_some(Resource::ScheduleRun(id));
                 }
@@ -1488,16 +1517,18 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
-        | Resource::PreviewStatus => ALLOW,
+        | Resource::BacklogSummary | Resource::PreviewStatus => ALLOW,
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
+        | Resource::RagQuery
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
         | Resource::RagSync
         | Resource::Worktrees => "GET, HEAD, POST",
-        Resource::FeatureRequests => "GET, HEAD, POST",
+        Resource::WorktreePrune => "POST",
+        Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
         Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
         Resource::AdHocThread(_) => "GET, HEAD, DELETE",
@@ -1509,7 +1540,12 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Packs => "GET, POST",
         Resource::Pack(_) => "PUT, DELETE",
         Resource::PackExport(_) => "POST",
+        Resource::ReviewProcess(target) => target.allowed_methods(),
+        Resource::Experiments(route) => route.allow(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
+        Resource::ModelRegistry => "GET, HEAD, POST",
+        Resource::RegistryItem => "PUT, DELETE",
+        Resource::RegistryProbe => "POST",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
         Resource::ProviderIngest => "POST",
@@ -1529,8 +1565,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery
-        | Resource::RagSyncConfig => "POST",
+        | Resource::BacklogClose | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
@@ -1552,6 +1587,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::HarnessPrompt
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
         | Resource::Clarify
@@ -1583,10 +1619,12 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::PreviewScreenshot
         | Resource::PreviewHtmlValidate => "POST",
         Resource::ColabSettings => "PATCH",
+        Resource::ModelDrift(route) => route.allow(),
         Resource::FeatureRequest(_) => "PATCH, DELETE",
         Resource::Review(_) => "GET",
         Resource::Worktree(_) => "DELETE",
         Resource::Projects => "GET, HEAD, POST",
+        Resource::ProjectRules(_) => "GET, HEAD",
         Resource::Project(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
         Resource::MemoryFiles => MEMORY_LIST_ALLOW,
@@ -1596,12 +1634,12 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::T3Detail(_) => ALLOW,
         Resource::T3Send(_) => "POST",
         Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
-        Resource::Schedule(_) => "PATCH, DELETE",
+        Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ScheduleRun(_) => "POST",
         Resource::HookTimers => "GET, HEAD, POST",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
-        Resource::HookTimerLogs(_) => ALLOW,
+        Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
         Resource::PrWatchCreate | Resource::PrCiRerun(_) => "POST",
         Resource::PrUnwatch(_) => "DELETE",
@@ -1660,10 +1698,11 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
-        | Resource::PreviewStatus => matches!(method, "GET" | "HEAD"),
+        | Resource::BacklogSummary | Resource::PreviewStatus => matches!(method, "GET" | "HEAD"),
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
+        | Resource::RagQuery
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
@@ -1671,19 +1710,24 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Worktrees => {
             matches!(method, "GET" | "HEAD" | "POST")
         }
-        Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::AdHocThreads => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Thread(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::AdHocThread(_) => matches!(method, "GET" | "HEAD" | "DELETE"),
         Resource::CustomScripts => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomScriptsConfig => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
-        Resource::CustomScriptRun(_) => method == "POST",
+        Resource::WorktreePrune | Resource::CustomScriptRun(_) => method == "POST",
         Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
         Resource::Packs => matches!(method, "GET" | "POST"),
         Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
         Resource::PackExport(_) => method == "POST",
+        Resource::ReviewProcess(target) => target.allows(method),
+        Resource::Experiments(route) => route.allows(method),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
+        Resource::ModelRegistry => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::RegistryItem => matches!(method, "PUT" | "DELETE"),
+        Resource::RegistryProbe => method == "POST",
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
         Resource::ProviderIngest => method == "POST",
@@ -1701,8 +1745,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery
-        | Resource::RagSyncConfig => {
+        | Resource::BacklogClose | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
@@ -1726,6 +1769,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::HarnessPrompt
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
         | Resource::Clarify
@@ -1757,10 +1801,12 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::PreviewScreenshot
         | Resource::PreviewHtmlValidate => method == "POST",
         Resource::ColabSettings => method == "PATCH",
+        Resource::ModelDrift(route) => route.accepts(method),
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
         Resource::Worktree(_) => method == "DELETE",
         Resource::Projects => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::ProjectRules(_) => matches!(method, "GET" | "HEAD"),
         Resource::Project(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
         Resource::MemoryFiles => matches!(method, "GET" | "HEAD"),
@@ -1770,12 +1816,14 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::T3Detail(_) => matches!(method, "GET" | "HEAD"),
         Resource::T3Send(_) => method == "POST",
         Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
-        Resource::Schedule(_) => matches!(method, "PATCH" | "DELETE"),
+        Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ScheduleRun(_) => method == "POST",
         Resource::HookTimers => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::HookTimerRun(_) => method == "POST",
-        Resource::HookTimerLogs(_) => matches!(method, "GET" | "HEAD"),
+        Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => {
+            matches!(method, "GET" | "HEAD")
+        }
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => {
             matches!(method, "GET" | "HEAD")
         }
@@ -1806,7 +1854,10 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::HookTimerRun(_) => MAX_HOOK_TIMER_RUN_BODY_BYTES,
         Resource::LicenseImport => MAX_LICENSE_BYTES,
         Resource::HarnessPrompt => MAX_HARNESS_BODY_BYTES,
-        Resource::ColabStart | Resource::ColabStop | Resource::ColabSettings => {
+        Resource::ColabStart
+        | Resource::ColabStop
+        | Resource::ColabClearLock
+        | Resource::ColabSettings => {
             MAX_COLAB_BODY_BYTES
         }
         Resource::UpdaterCheck | Resource::UpdaterRemove | Resource::UpdaterRestore => {
@@ -1852,10 +1903,13 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::DiagnosticsExport => {
             crate::export_import_routes::MAX_DIAGNOSTICS_EXPORT_BODY_BYTES
         }
-        Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
+        Resource::Backlog | Resource::BacklogClose | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
         Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
+        Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
+        Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
+        Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
@@ -1878,6 +1932,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::CustomScriptRun(_) => MAX_SCRIPT_RUN_BODY_BYTES,
         Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
+        Resource::ModelDrift(route) => route.max_body_bytes(),
         Resource::Projects | Resource::Project(_) => projects::LIMIT,
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::MemoryFile(_) => MAX_MEMORY_FILE_BODY_BYTES,
@@ -1898,13 +1953,13 @@ fn base_headers(cache: &'static str) -> Vec<(&'static str, String)> {
 }
 
 // Error bodies are fixed strings. They never echo request bytes.
-pub(crate) fn error(status: u16, code: &'static str) -> Response {
+pub(crate) fn error(status: u16, code: &str) -> Response {
     error_with_allow(status, code, (status == 405).then_some(ALLOW))
 }
 
 pub(crate) fn error_with_allow(
     status: u16,
-    code: &'static str,
+    code: &str,
     allow: Option<&'static str>,
 ) -> Response {
     let body = serde_json::to_vec(&json!({"schema_version":SCHEMA_VERSION,"error":{"code":code}}))
@@ -2322,6 +2377,16 @@ fn dashboard_snapshot_response(
     )
 }
 
+fn health_value(environment: RuntimeEnvironment) -> Value {
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "service": "fw-daemon",
+        "version": env!("CARGO_PKG_VERSION"),
+        "environment": environment.as_str(),
+    })
+}
+
 fn representation(
     res: Resource<'_>,
     snap: &Snapshot,
@@ -2337,16 +2402,7 @@ fn representation(
             }),
             "no-store",
         ),
-        Resource::Health => (
-            json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "service": "fw-daemon",
-                "version": env!("CARGO_PKG_VERSION"),
-                "environment": environment.as_str(),
-            }),
-            "no-store",
-        ),
+        Resource::Health => (health_value(environment), "no-store"),
         Resource::Status => (
             json!({
                 "schema_version": SCHEMA_VERSION,
@@ -2373,6 +2429,7 @@ fn representation(
         | Resource::ColabStatus
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::ColabSettings
         | Resource::TokenEconomics
         | Resource::TelemetryResources
@@ -2393,8 +2450,12 @@ fn representation(
         | Resource::McpServer(_)
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
+        | Resource::Experiments(_)
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::ReviewProcess(_)
+        | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
+
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
         | Resource::ProviderIngest
@@ -2415,12 +2476,13 @@ fn representation(
         | Resource::DelegateCancel(_)
         | Resource::DelegateLogs(_)
         | Resource::Verify
+        | Resource::WorktreePrune
         | Resource::Worktrees
         | Resource::Worktree(_)
         | Resource::WorktreeDiff(_)
         | Resource::Reviews
         | Resource::Review(_)
-        | Resource::FeatureRequests
+        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
         | Resource::FeatureRequest(_)
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
@@ -2440,6 +2502,7 @@ fn representation(
         | Resource::Schedules
         | Resource::Schedule(_)
         | Resource::ScheduleRun(_)
+        | Resource::ScheduleArtifact(..)
         | Resource::HarnessPrompt
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback
@@ -2459,7 +2522,7 @@ fn representation(
         | Resource::PromptSteer
         | Resource::ThreadOutput
         | Resource::Projects
-        | Resource::Project(_)
+        | Resource::Project(_) | Resource::ProjectRules(_)
         | Resource::ProjectDesignDoc(_)
         | Resource::MemoryFiles
         | Resource::MemoryFile(_)
@@ -2497,6 +2560,7 @@ fn representation(
         | Resource::ProviderCapabilities
         | Resource::ProviderEval
         | Resource::ProviderOutcome
+        | Resource::ModelDrift(_)
         | Resource::LegacyThreadDetail
         | Resource::ExportConfigsMd
         | Resource::ExportInfo
@@ -2614,6 +2678,8 @@ fn loopback_host(host: &str) -> bool {
 pub(crate) struct Head<'a> {
     pub(crate) tls_group: &'static str,
     pub(crate) secure_cookie: bool,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) origin: Option<&'a str>,
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
@@ -2664,6 +2730,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         });
     }
     let mut host = None;
+    let mut origin = None;
     let mut if_none_match = None;
     let mut secure_cookie = false;
     let mut if_modified_since = None;
@@ -2691,6 +2758,9 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             if host.replace(value).is_some() {
                 return Err(error(400, "duplicate_host"));
             }
+        } else if name.eq_ignore_ascii_case("origin") {
+            // Repeated Origin fields can never identify a single caller.
+            origin = Some(if origin.is_some() { "" } else { value });
         } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
             secure_cookie |= value.eq_ignore_ascii_case("https");
         } else if name.eq_ignore_ascii_case("if-modified-since") {
@@ -2761,6 +2831,8 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     Ok(Head {
         tls_group: "unknown",
         secure_cookie,
+        host,
+        origin,
         method,
         path,
         query,
@@ -2843,7 +2915,7 @@ fn preflight_head<'a>(
     web_host_cookie_auth: bool,
     web_host_spa_fallback: bool,
 ) -> Result<Resource<'a>, Response> {
-    let res = match resource(head.path) {
+    let res = match worktree_routes::request_resource(head) {
         Some(Resource::ImportHandoff) if head.method != "POST" => Resource::Thread("import-handoff"),
         Some(res) => res,
         None if web_host_spa_fallback && is_spa_fallback_path(head.path) => {
@@ -2851,12 +2923,16 @@ fn preflight_head<'a>(
         }
         None => return Err(error(404, "not_found")),
     };
-    // MCP configs can configure processes that provider CLIs may launch. Require the
-    // private local API bearer even when this listener also accepts browser cookies.
+    // Configuration and control routes require the private local API bearer even when
+    // this listener also accepts browser cookies.
     if matches!(
         res,
-        Resource::CustomHarnesses
+        Resource::WorktreePrune
+            | Resource::Experiments(_)
+            | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
+            | Resource::CustomHarnesses
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+            | Resource::ReviewProcess(_)
             | Resource::WakeStatus
             | Resource::WakePoll
             | Resource::WakeDelivery
@@ -2930,6 +3006,8 @@ fn preflight_head<'a>(
                 | Resource::ProviderPacingMode
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+                | Resource::ReviewProcess(_)
+                | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
                 | Resource::ProviderIngest
@@ -2938,12 +3016,13 @@ fn preflight_head<'a>(
                 | Resource::ProviderAuth
                 | Resource::ColabStart
                 | Resource::ColabStop
+                | Resource::ColabClearLock
                 | Resource::ColabSettings
                 | Resource::RegressionSummary
-                | Resource::FeatureRequests
+                | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
                 | Resource::FeatureRequest(_)
                 | Resource::Projects
-                | Resource::Project(_)
+                | Resource::Project(_) | Resource::ProjectRules(_)
                 | Resource::ProjectDesignDoc(_)
                 | Resource::MemoryFiles
                 | Resource::MemoryFile(_)
@@ -2988,9 +3067,11 @@ fn preflight_head<'a>(
                 | Resource::Schedules
                 | Resource::Schedule(_)
                 | Resource::ScheduleRun(_)
+                | Resource::ScheduleArtifact(..)
                 | Resource::HookTimers
                 | Resource::HookTimer(_)
                 | Resource::HookTimerRun(_)
+                | Resource::ModelDrift(_)
                 | Resource::HookTimerLogs(_)
                 | Resource::UpdaterStatus
                 | Resource::UpdaterCheck
@@ -3018,6 +3099,14 @@ fn preflight_head<'a>(
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {
         return Err(error(401, "unauthorized"));
+    }
+    // Scoped browser bearers also rely on the session cookie. Only the
+    // primary API bearer can authorize a mutation independently of Origin.
+    if web_host_cookie_auth
+        && matches!(head.method, "POST" | "PATCH" | "PUT" | "DELETE")
+        && token.is_some_and(|t| !t.authorizes(head.authorization) && t.authorizes_cookie(head.cookie))
+    {
+        auth::check_origin(head)?;
     }
     if !method_allowed(res, head.method) {
         return Err(error_with_allow(
@@ -3496,102 +3585,9 @@ fn respond_review(
     }
 }
 
-fn respond_worktree(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    worktrees: Option<&WorktreeService>,
-    token: Option<&BearerToken>,
-    cookie_auth_enabled: bool,
-) -> Response {
-    let Some(tok) = token else {
-        return error(503, "worktree_auth_required");
-    };
-    if !authorized(head, tok, cookie_auth_enabled) {
-        return error(401, "unauthorized");
-    }
-    let Some(svc) = worktrees else {
-        return error(503, "worktrees_unavailable");
-    };
-    match (res, head.method) {
-        (Resource::Worktrees, "GET" | "HEAD") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            match svc.list() {
-                Ok(worktrees) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "worktrees": worktrees}),
-                ),
-                Err(err) => map_worktree_error(err),
-            }
-        }
-        (Resource::Worktrees, "POST") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            let input: CreateWorktreeBody =
-                match parse_json_body_with_limit(head.body, MAX_WORKTREE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match svc.create(
-                &input.id,
-                &input.branch,
-                input.base_ref.as_deref(),
-                input.repo_path.as_deref().map(std::path::Path::new),
-            ) {
-                Ok(worktree) => json_response(
-                    201,
-                    &json!({"schema_version": SCHEMA_VERSION, "worktree": worktree}),
-                ),
-                Err(e) => map_worktree_error(e),
-            }
-        }
-        (Resource::WorktreeDiff(id), "GET" | "HEAD") => {
-            if validate_worktree_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let max_bytes = match query_byte_options(head.query, MAX_DIFF_MAX_BYTES, false) {
-                Ok((cap, _)) => cap,
-                Err(code) => return error(400, code),
-            };
-            match svc.diff(id, max_bytes) {
-                Ok(diff) => json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "id": id,
-                        "status": diff.status,
-                        "status_truncated": diff.status_truncated,
-                        "diff_stat": diff.diff_stat,
-                        "stat_truncated": diff.stat_truncated,
-                        "diff": diff.diff,
-                        "truncated": diff.truncated,
-                        "max_bytes": diff.max_bytes,
-                    }),
-                ),
-                Err(e) => map_worktree_error(e),
-            }
-        }
-        (Resource::Worktree(id), "DELETE") => {
-            if validate_worktree_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let force = match worktree_remove_force(head.query) {
-                Ok(v) => v,
-                Err(code) => return error(400, code),
-            };
-            match svc.remove(id, force) {
-                Ok(removal) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "worktree": removal}),
-                ),
-                Err(e) => map_worktree_error(e),
-            }
-        }
-        _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    }
-}
+#[path = "worktree_routes.rs"]
+mod worktree_routes;
+use worktree_routes::respond_worktree;
 
 fn respond_dispatch_evaluate(
     head: &Head<'_>,
@@ -3630,7 +3626,10 @@ fn respond_dispatch_evaluate(
 fn is_schedule_resource(res: Resource<'_>) -> bool {
     matches!(
         res,
-        Resource::Schedules | Resource::Schedule(_) | Resource::ScheduleRun(_)
+        Resource::Schedules
+            | Resource::Schedule(_)
+            | Resource::ScheduleRun(_)
+            | Resource::ScheduleArtifact(..)
     )
 }
 
@@ -3877,114 +3876,9 @@ fn respond_wake(
 /// Stored-schedule CRUD and run-now. Preflight has already enforced the bearer
 /// token, the method allow-list, and the per-route body cap. A run is recorded
 /// here and handed to the scheduler thread; nothing is dispatched on this thread.
-fn respond_schedules(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    access: Option<&ScheduleAccess>,
-    now: DateTime<Utc>,
-) -> Response {
-    let service = match access {
-        None | Some(ScheduleAccess::Disabled) => return error(503, "endpoint_unavailable"),
-        Some(ScheduleAccess::StoreUnavailable) => {
-            return error(503, "schedules_store_unavailable");
-        }
-        Some(ScheduleAccess::EditOnly(_)) if matches!(res, Resource::ScheduleRun(_)) => {
-            return error(503, "endpoint_unavailable");
-        }
-        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => service,
-    };
-    let now_ms = now.timestamp_millis();
-    match (res, head.method) {
-        (Resource::Schedules, "GET" | "HEAD") => {
-            let query = match schedules_list_query(head.query) {
-                Ok(parsed) => parsed,
-                Err(code) => return error(400, code),
-            };
-            match service.store().list_filtered(query.category) {
-                Ok(schedules) => {
-                    let with_status = |status| schedules.iter().filter(|s| s.status == status).count();
-                    let counts = json!({
-                        "total": schedules.len(),
-                        "active": with_status(ScheduleStatus::Active),
-                        "paused": with_status(ScheduleStatus::Paused),
-                        "completed": with_status(ScheduleStatus::Completed),
-                    });
-                    if query.compact {
-                        let compact: Vec<_> = schedules
-                            .iter()
-                            .map(crate::schedules::ScheduleRecord::to_compact)
-                            .collect();
-                        json_response(
-                            200,
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "compact": true,
-                                "schedules": compact,
-                                "counts": counts,
-                            }),
-                        )
-                    } else {
-                        json_response(
-                            200,
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "schedules": schedules,
-                                "counts": counts,
-                            }),
-                        )
-                    }
-                }
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        (Resource::Schedules, "POST") => {
-            let input: CreateScheduleRequest =
-                match parse_json_body_with_limit(head.body, MAX_SCHEDULE_WRITE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match service.store().create(input, now_ms) {
-                Ok(schedule) => schedule_response(201, "schedule", &schedule),
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        (Resource::Schedule(id), "PATCH") => {
-            let patch: UpdateScheduleRequest =
-                match parse_json_body_with_limit(head.body, MAX_SCHEDULE_WRITE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match service.store().update(id, patch, now_ms) {
-                Ok(schedule) => schedule_response(200, "schedule", &schedule),
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        (Resource::Schedule(id), "DELETE") => match service.store().delete(id) {
-            Ok(removed) => json_response(
-                200,
-                &json!({"schema_version": SCHEMA_VERSION, "deleted": true, "id": removed.id}),
-            ),
-            Err(err) => map_schedule_error(err),
-        },
-        (Resource::ScheduleRun(id), "POST") => {
-            if let Err(r) = require_empty_run_body(head.body) {
-                return r;
-            }
-            match service.request_run(id, now_ms) {
-                Ok(schedule) => json_response(
-                    202,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "schedule": schedule,
-                        "queued": true,
-                    }),
-                ),
-                Err(err) => map_schedule_error(err),
-            }
-        }
-        _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    }
-}
+#[path = "schedule_dispatch.rs"]
+pub(crate) mod schedule_dispatch;
+use schedule_dispatch::respond_schedules;
 
 fn respond_schedule_preview(head: &Head<'_>, now: DateTime<Utc>) -> Response {
     if head.method != "POST" {
@@ -4068,6 +3962,9 @@ fn legacy_thread_id_query(query: Option<&str>) -> Result<String, &'static str> {
 
 #[derive(Default)]
 struct BalanceContext<'a> {
+    // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
+    inherited_auto: bool,
+    is_orchestrator: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
     authenticated: bool,
@@ -4095,293 +3992,12 @@ fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<Stri
     Ok(requirements)
 }
 
-fn place_delegate(
-    head: &Head<'_>,
-    svc: &SessionService,
-    snap: &Snapshot<'_>,
-    toggles: Option<&ToggleStore>,
-    auto_policy: Option<&AutoPolicyStore>,
-    balance: BalanceContext<'_>,
-    now: DateTime<Utc>,
-) -> Result<DelegatePlacement, Response> {
-    let mut input: CreateDelegateBody = parse_json_body(head.body)?;
-    let batch = crate::wake_inbox::DelegateBatch::from_fields(
-        input.batch_group_id.take(),
-        input.batch_size.take(),
-    )
-    .map_err(|code| error(400, code))?;
-    let isolation = match crate::runner::validate_isolation(
-        input.isolation.as_deref(),
-        input.base_branch.as_deref(),
-        input.repo_path.as_deref(),
-        input.worktree.is_some(),
-    ) {
-        Ok(isolation) => isolation,
-        Err(_) => return Err(error(400, "invalid_isolation")),
-    };
-    use crate::workload_balancer::{BalanceDecision, PlacementScope, valid_capabilities};
-    match input.target_node.as_deref() {
-        None if input.required_capabilities.is_empty() => {}
-        Some("auto" | "local") if valid_capabilities(&input.required_capabilities) => {
-            if !balance.authenticated {
-                return Err(error(401, "unauthorized"));
-            }
-            if balance.balancer.is_none() {
-                return Err(error(503, "balance_unavailable"));
-            }
-        }
-        _ => return Err(error(400, "invalid_delegate_placement")),
-    }
-    let mut pinned = None;
-    let text_only = isolation.is_none() && input.worktree.is_none()
-        && input.permission_mode <= crate::runner::PermissionMode::Supervised;
-    let mut preferred_peer = None;
-    let mut prefer = false;
-    let mut loopback = match input.provider.as_str() {
-        "local" | "qwen4" => Some("qwen4"),
-        "colab" | "qwen4_colab" => Some("colab"),
-        _ => None,
-    };
-    let (provider, model, effort) = if let Some(provider) = loopback {
-        if !text_only {
-            return Err(error(400, "loopback_delegate_read_only"));
-        }
-        (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
-    } else if input.provider == "auto" {
-        if !matches!(input.model.as_deref(), None | Some("auto")) {
-            return Err(error(400, "auto_delegate_requires_auto_model"));
-        }
-        if input.prompt.trim().is_empty()
-            || input.prompt.len() > crate::runner::MAX_PROMPT_BYTES
-            || input.prompt.contains('\0')
-        {
-            return Err(error(400, "invalid_prompt"));
-        }
-        let rules = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => {
-                prefer = state.prefer_local_colab_mesh_delegates;
-                state.auto_routing_rules
-            }
-            Ok(None) => crate::auto_task_routing::default_rules(),
-            Err(_) => return Err(error(503, "auto_routing_unavailable")),
-        };
-        let policy = auto_policy.ok_or_else(|| error(503, "auto_policy_unavailable"))?;
-        let flags = policy.frozen_security_flags();
-        input.permission_mode = input.permission_mode.min(flags.max_runtime_mode());
-        if flags.enforce_grants() {
-            // Resolve the parent through its persisted grant before admitting its
-            // identity to the breaker. The runner rechecks before dispatch.
-            input.permission_mode = svc
-                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode))
-                .map_err(map_service_error)?;
-        }
-        let route_policy = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, || {
-                let parent = svc
-                    .get_thread(&input.parent_thread_id)
-                    .map_err(|err| match err {
-                        ServiceError::NotFound(_) => (404, "not_found"),
-                        _ => (503, "auto_policy_unavailable"),
-                    })?;
-                if parent.archived {
-                    return Err((409, "thread_archived"));
-                }
-                Ok(())
-            })
-            .map_err(|(status, code)| error(status, code))?;
-        let rule = crate::auto_task_routing::resolve_rule(
-            &rules,
-            &input.prompt,
-            &[],
-            route_policy.is_high_risk,
-        );
-        // Cloud admission supplies the provider capability for peer placement. A
-        // missing cloud route must not prevent an eligible text-only delegate.
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now);
-        if prefer && balance.authenticated && batch.is_none()
-            && input.worktree.is_none() && input.repo_path.is_none()
-            && matches!(input.target_node.as_deref(), None | Some("auto"))
-            && let Some(balancer) = balance.balancer
-            && let Ok(route) = &cloud
-        {
-            let requirements = delegate_requirements(&input.required_capabilities, &route.provider)?;
-            let peers = balancer.snapshot(
-                balance.live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
-            )?;
-            if matches!(peers.decision, BalanceDecision::Selected { .. }) {
-                preferred_peer = Some(peers);
-                input.target_node = Some("auto".into());
-            }
-        }
-        if prefer && preferred_peer.is_none() && text_only
-            && let Some(exec) = svc.loopback_executor.as_ref()
-        {
-            // Explicit placement still requires the configured local capabilities.
-            // An unavailable local provider must leave the cloud fallback eligible.
-            let local = match (input.target_node.as_ref(), balance.balancer) {
-                (Some(_), Some(balancer)) => Some(balancer.local_capabilities()?),
-                _ => None,
-            };
-            if let Some((provider, executor, model)) = exec.preferred_text_delegate(&route_policy, |name| {
-                let capability = format!("provider:{name}");
-                local.as_ref().is_none_or(|caps| caps.contains(&capability))
-                    && input.required_capabilities.iter()
-                        .all(|cap| !cap.starts_with("provider:") || cap == &capability)
-            }) {
-                loopback = Some(provider);
-                pinned = Some((executor, model));
-            }
-        }
-        if let Some(provider) = loopback {
-            (provider.to_owned(), "auto".into(), None)
-        } else {
-            let route = cloud.map_err(|code| error(503, code))?;
-            (route.provider, route.model, Some(route.effort))
-        }
-    } else {
-        let Some(model) = input.model.clone() else {
-            return Err(error(400, "invalid_request"));
-        };
-        (input.provider.clone(), model, None)
-    };
-    // A retry must not run locally if the previous peer has gone offline.
-    if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
-        && let Some(id) = &input.id
-    {
-        if validate_id(id).is_err() {
-            return Err(error(400, "invalid_id"));
-        }
-        balancer.check_remote_claim(id, None, now)?;
-    }
-    if let (Some(target), Some(balancer)) = (input.target_node.as_deref(), balance.balancer) {
-        // A batch's completions must reach the same process-local parent inbox.
-        let local_only = loopback.is_some() || target == "local"
-            || input.worktree.is_some()
-            || input.repo_path.is_some()
-            || batch.is_some();
-        let requirements = delegate_requirements(&input.required_capabilities, &provider)?;
-        let scope = if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
-        let placement = match preferred_peer {
-            Some(placement) => placement,
-            None => balancer.snapshot(
-                balance.live, Some(svc), balance.telemetry, scope, &requirements,
-            )?,
-        };
-        match placement.decision {
-            BalanceDecision::Saturated { .. } => {
-                return Err(json_response(
-                    503,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION, "error": {"code": "delegation_saturated"},
-                        "decision": placement.decision,
-                    }),
-                ));
-            }
-            BalanceDecision::Selected { node_id, .. } if node_id != "local" => {
-                let Some(endpoint) = placement.endpoints.get(&node_id) else {
-                    return Err(error(503, "balance_peer_unavailable"));
-                };
-                crate::runner::validate_delegate_fields(&provider, &model, &input.prompt)
-                    .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode)) {
-                    Ok(mode) => input.permission_mode = mode,
-                    Err(err) => return Err(map_service_error(err)),
-                }
-                let id = match input.id.take() {
-                    Some(id) => id,
-                    None => match crate::threads::generate_id("del") {
-                        Ok(id) => id,
-                        Err(err) => return Err(map_service_error(err.into())),
-                    },
-                };
-                input.id = Some(id.clone());
-                input.target_node = Some("local".into());
-                if input.provider == "auto" {
-                    input.required_capabilities = requirements;
-                }
-                match svc.get_delegate(&id) {
-                    Ok(_) => return Err(error(409, "delegate_id_already_exists")),
-                    Err(ServiceError::NotFound(_)) => {}
-                    Err(err) => return Err(map_service_error(err)),
-                }
-                return Ok(DelegatePlacement::Remote {
-                    endpoint: endpoint.clone(),
-                    id,
-                    input: Box::new(input),
-                });
-            }
-            BalanceDecision::Selected { .. } => {}
-        }
-    }
-    if let Some(endpoint) = loopback {
-        let delegate = svc.create_loopback_delegate(crate::threads::NewDelegate {
-            id: input.id,
-            parent_thread_id: input.parent_thread_id,
-            provider,
-            model,
-            worktree: None,
-        }, input.prompt, pinned, batch, now).map_err(map_service_error)?;
-        if let Some(balancer) = balance.balancer {
-            balancer.record_dispatch("local");
-        }
-        return Ok(DelegatePlacement::Local(json_response(201, &json!({
-            "schema_version": SCHEMA_VERSION,
-            "delegate": delegate,
-            "command_plan": null,
-            "routing_reason": if endpoint == "qwen4" { "prefer_local_llm" } else { "prefer_colab" },
-            "isolation": {"mode": "none"},
-            "target_node": "local",
-        }))));
-    }
-    match svc.create_delegate_isolated(
-        StartDelegateRequest {
-            id: input.id,
-            parent_thread_id: input.parent_thread_id,
-            provider,
-            model,
-            prompt: input.prompt,
-            worktree: input.worktree,
-            permission_mode: Some(input.permission_mode),
-            parent_permission_ceiling: None,
-        },
-        isolation,
-        effort,
-        batch,
-        now,
-    ) {
-        Ok((delegate, command_plan, provisioned)) => {
-            if let Some(balancer) = balance.balancer {
-                balancer.record_dispatch("local");
-            }
+include!("delegate_placement.rs");
+mod delegate_guards;
 
-            let isolation = match provisioned {
-                Some(worktree) => json!({
-                    "mode": "worktree",
-                    "worktree_id": worktree.id,
-                    "branch": worktree.branch,
-                    "path": worktree.path,
-                }),
-                None => json!({"mode": "none"}),
-            };
-            let mut payload = json!({
-                "schema_version": SCHEMA_VERSION,
-                "delegate": delegate,
-                "command_plan": command_plan,
-                "isolation": isolation,
-            });
-            if prefer {
-                payload["routing_reason"] = json!("cloud_fallback");
-            }
-            if input.target_node.is_some() {
-                payload["target_node"] = json!("local");
-            }
-            Ok(DelegatePlacement::Local(json_response(201, &payload)))
-        }
-        Err(e) => Err(map_service_error(e)),
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn respond_session(
+    live: Option<&crate::live_routes::LiveServices>,
     res: Resource<'_>,
     head: &Head<'_>,
     sessions: Option<&SessionService>,
@@ -4498,9 +4114,11 @@ fn respond_session(
                 threads
             });
             match listed {
-                Ok(threads) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "threads": threads}),
+                Ok(threads) => tagged_json(
+                    head,
+                    serde_json::to_vec(&json!({"schema_version": SCHEMA_VERSION, "threads": threads}))
+                        .expect("serializable thread list"),
+                    "private, no-cache",
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -4674,15 +4292,17 @@ fn respond_session(
                 Err(code) => return error(400, code),
             };
             match svc.list_delegates(limit) {
-                Ok(delegates) => json_response(
-                    200,
-                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})),
+                Ok(delegates) => tagged_json(
+                    head,
+                    serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
+                        .expect("serializable delegate list"),
+                    "private, no-cache",
                 ),
                 Err(e) => map_service_error(e),
             }
         }
         (Resource::Delegates, "POST") => {
-            match place_delegate(head, svc, snap, toggles, auto_policy, BalanceContext::default(), now) {
+            match place_delegate(head.body, svc, snap, toggles, auto_policy, BalanceContext { live, ..Default::default() }, now) {
                 Ok(DelegatePlacement::Local(response)) | Err(response) => response,
                 Ok(DelegatePlacement::Remote { .. }) => error(503, "balance_unavailable"),
             }
@@ -4898,7 +4518,7 @@ fn respond_pr_watch(
     }
 }
 
-fn decode_query_component(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn decode_query_component(raw: &str) -> Result<String, &'static str> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -6023,11 +5643,7 @@ fn respond_preflighted(
         if let Err(resp) = require_empty_run_body(head.body) {
             return resp;
         }
-        return crate::live_routes::run_coach_tick(
-            rw.map(|r| r.daemon_dir.as_path()).or_else(|| live_services?.daemon_dir.as_deref()),
-            live_services.and_then(|s| s.fw_dir.as_deref()),
-            now,
-        );
+        return crate::live_routes::run_coach_tick(live_services);
     }
     if res == Resource::CoachLessons {
         return crate::coach_lessons::respond(
@@ -6274,8 +5890,13 @@ fn respond_preflighted(
     if matches!(res, Resource::Verify | Resource::DelegateLogs(_)) {
         return respond_verification(res, head, sessions, worktrees, token);
     }
+    let registry = || custom_providers.map(|s| s.registry.clone())
+        .or_else(|| effective_daemon_dir.map(crate::model_registry::ModelRegistry::new));
+    if matches!(res, Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe) {
+        return crate::model_registry::respond(head, registry().as_ref(), now);
+    }
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
-        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers);
+        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
     }
     if res == Resource::DispatchEvaluate {
         return respond_dispatch_evaluate(head, snap, now, host_memory);
@@ -6307,12 +5928,19 @@ fn respond_preflighted(
             now,
         );
     }
+    if let Resource::ReviewProcess(target) = res {
+        return crate::review_process_routes::respond(custom_providers, head.method, target, head.query, head.body);
+    }
     if let Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) = res {
         let id = match res {
             Resource::Pack(id) | Resource::PackExport(id) => Some(id),
             _ => None,
         };
         return crate::packs::respond(custom_providers, head.method, id, head.body);
+    }
+    if let Resource::Experiments(route) = res {
+        let dir = live_services.and_then(|services| services.daemon_dir.as_deref());
+        return crate::experiment_routes::respond(head, route, dir, now);
     }
     if res == Resource::CustomHarnesses {
         return crate::custom_harnesses::respond(custom_providers, head.method, head.query, head.body);
@@ -6356,10 +5984,10 @@ fn respond_preflighted(
         );
     }
     if res == Resource::LoopsCatalog {
-        return respond_loops_catalog(head, modular_choices);
+        return respond_loops_catalog(head, modular_choices, schedules);
     }
     if res == Resource::LoopsToggle {
-        return respond_loops_toggle(head, modular_choices, now);
+        return respond_loops_toggle(head, modular_choices, schedules, now);
     }
     if res == Resource::AutoPolicy {
         return respond_auto_policy(head, auto_policy, now);
@@ -6429,17 +6057,24 @@ fn respond_preflighted(
             | Resource::PrCiLogs(_)
             | Resource::PrCiRerun(_)
     ) {
-        return respond_session(res, head, sessions, snap, toggles, auto_policy, now);
+        return respond_session(live_services, res, head, sessions, snap, toggles, auto_policy, now);
     }
     if matches!(
         res,
-        Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_)
+        Resource::WorktreePrune | Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_)
     ) {
         let cookie_auth_enabled = web_host.is_some_and(WebHostConfig::has_web_ui);
         return respond_worktree(res, head, worktrees, token, cookie_auth_enabled);
     }
     if matches!(res, Resource::Reviews | Resource::Review(_)) {
         return respond_review(res, head, worktrees, token, now);
+    }
+    if let Resource::ModelDrift(route) = res {
+        let drift = provider_eval.map(ProviderEvalStore::drift);
+        return crate::model_drift::routes::respond(route, head, drift, now);
+    }
+    if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose) {
+        return crate::backlog::respond(head, feature_requests);
     }
     if matches!(
         res,
@@ -6502,6 +6137,9 @@ fn respond_preflighted(
     if res == Resource::ColabStop {
         return respond_colab_stop(head, colab);
     }
+    if res == Resource::ColabClearLock {
+        return crate::colab_clear_lock::respond_colab_clear_lock(head, colab);
+    }
     if res == Resource::ColabSettings {
         return respond_colab_settings(head, colab);
     }
@@ -6517,7 +6155,7 @@ fn respond_preflighted(
     if res == Resource::UpdaterRestore {
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
-    if matches!(res, Resource::Projects | Resource::Project(_)) {
+    if matches!(res, Resource::Projects | Resource::Project(_) | Resource::ProjectRules(_)) {
         return projects::respond(
             res, head, design_docs, sessions, workspace_roots,
             rag_policy.map(RagPolicyStore::state_dir), now,
@@ -6568,7 +6206,7 @@ fn respond_preflighted(
             snap,
             toggles,
             live_services,
-            effective_daemon_dir,
+            effective_daemon_dir.or_else(|| custom_providers.map(CustomProviderStore::state_dir)),
             effective_skill_dir,
             coach_lessons_path,
             schedules,
@@ -6869,7 +6507,9 @@ pub struct LoopbackServer {
     secrets_prompt: Arc<SecretPromptStore>,
     preview_sessions: PreviewSessionStore,
     shutdown: Arc<AtomicBool>,
-    verifying_worktree: Arc<Mutex<Option<String>>>,
+    #[cfg(test)]
+    dispatch_test: dispatch_pool::TestConfig,
+    worktree_activity: Arc<worktree_activity::Activity>,
     active_connections: Arc<AtomicUsize>,
     max_active_connections: usize,
     active_web_prompts: Arc<AtomicUsize>,
@@ -6879,18 +6519,8 @@ pub struct LoopbackServer {
     active_trace_sse: Arc<AtomicUsize>,
     active_secret_waits: Arc<AtomicUsize>,
     active_device_ops: Arc<AtomicUsize>,
+    active_prunes: Arc<AtomicUsize>,
     active_preview_ops: Arc<AtomicUsize>,
-}
-
-struct ActiveVerifyGuard(Arc<Mutex<Option<String>>>);
-
-impl Drop for ActiveVerifyGuard {
-    fn drop(&mut self) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
 }
 
 struct ActiveSlotGuard(Arc<AtomicUsize>);
@@ -6977,7 +6607,9 @@ impl LoopbackServer {
             secrets_prompt: Arc::new(SecretPromptStore::new()),
             preview_sessions: PreviewSessionStore::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
-            verifying_worktree: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            dispatch_test: Default::default(),
+            worktree_activity: Arc::default(),
             active_connections: Arc::new(AtomicUsize::new(0)),
             max_active_connections: MAX_ACTIVE_CONNECTIONS,
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
@@ -6987,6 +6619,7 @@ impl LoopbackServer {
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
             active_secret_waits: Arc::new(AtomicUsize::new(0)),
             active_device_ops: Arc::new(AtomicUsize::new(0)),
+            active_prunes: Arc::default(),
             active_preview_ops: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -7330,170 +6963,54 @@ impl LoopbackServer {
         sessions: Option<&SessionService>,
         worktrees: Option<&WorktreeService>,
     ) -> io::Result<bool> {
-        self.serve_one_with_verifier(snap, sessions, worktrees, None)
-    }
-    /// Serve one request and dispatch native verification to a single bounded worker.
-    pub(crate) fn serve_one_with_verifier(
-        &self,
-        snap: &Snapshot,
-        sessions: Option<&SessionService>,
-        worktrees: Option<&WorktreeService>,
-        verifier: Option<Arc<dyn VerifyBackend>>,
-    ) -> io::Result<bool> {
-        let plain = self.serve_listener(snap, sessions, worktrees, verifier.clone(), None)?;
-        if let Some(tls) = &self.tls {
-            return Ok(self.serve_listener(snap, sessions, worktrees, verifier, Some(tls))? || plain);
+        let mut accepted = false;
+        for tls in self.listeners() {
+            if let Some(socket) = self.accept(tls)? {
+                accepted = true;
+                if let Some(request) = self.read_head(socket, tls) {
+                    self.serve_request(request, snap, sessions, worktrees, None);
+                }
+            }
         }
-        Ok(plain)
+        Ok(accepted)
     }
 
-    fn serve_listener(
+    fn serve_request(
         &self,
+        request: dispatch_pool::Request,
         snap: &Snapshot,
         sessions: Option<&SessionService>,
         worktrees: Option<&WorktreeService>,
         verifier: Option<Arc<dyn VerifyBackend>>,
-        tls: Option<&crate::tls::Listener>,
-    ) -> io::Result<bool> {
-        let listener = tls.map_or(&self.listener, |t| &t.socket);
-        let (stream, peer) = match listener.accept() {
-            Ok(pair) => pair,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
-        if !peer.ip().is_loopback()
-            || stream.set_nonblocking(false).is_err()
-            || stream.set_read_timeout(Some(IO_DEADLINE)).is_err()
-            || stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
-        {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Ok(true);
-        }
-        let mut stream = if let Some(tls) = tls {
-            let Some(state) = self.toggles.as_ref().and_then(|s| s.load().ok()) else {
-                return Ok(true);
-            };
-            let Ok(stream) = tls.handshake(stream, state.pq_tls, IO_DEADLINE) else {
-                return Ok(true);
-            };
-            stream
-        } else {
-            stream.into()
-        };
-        let Some(conn_slot) =
-            try_acquire_slot(&self.active_connections, self.max_active_connections)
-        else {
-            // Even when all connection slots are occupied (for example by SSE streams or
-            // slow proxy clients), allow fast liveness probes through so `/v1/health` and
-            // `/healthz` are never starved.
-            let probe_until = Instant::now() + HEALTH_OVERFLOW_READ_DEADLINE;
-            if let Ok(raw) = read_request_head(&mut stream, probe_until)
-                && let Ok(head) = parse_head(&raw)
-                && matches!(head.method, "GET" | "HEAD")
-                && let Some(res @ (Resource::Health | Resource::Healthz)) = resource(head.path)
-            {
-                let mut resp = if res == Resource::Healthz {
-                    respond_healthz(head.query, self.environment)
-                } else {
-                    respond_preflighted(
-                        Resource::Health,
-                        &head,
-                        None,
-                        snap,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &self.t3_quota,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        self.environment,
-                        Utc::now(),
-                        None,
-                        None,
-                        None,
-                    )
-                };
-                encode_api_json(&head, &mut resp);
-                if head.method == "HEAD" {
-                    resp.body.clear();
-                }
-                write_response(&mut stream, resp);
-            } else {
-                write_response(
-                    &mut stream,
-                    error_with_retry_after(
-                        503,
-                        "too_many_connections",
-                        "Active HTTP connection limit reached; retry shortly.",
-                        1,
-                    ),
-                );
-            }
-            return Ok(true);
-        };
-        let until = Instant::now() + IO_DEADLINE;
-        let Ok(mut raw) = read_request_head(&mut stream, until) else {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Ok(true);
-        };
+    ) {
+        let dispatch_pool::Request {
+            mut stream, peer, secure, mut raw, conn_slot,
+        } = request;
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
         let seconds = Utc::now().timestamp().max(0) as u64;
-        let parsed = parse_head(&raw);
+        let mut parsed = parse_head(&raw);
+        if let Ok(head) = &mut parsed {
+            head.secure_cookie |= secure;
+        }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
             let length = match auth::preflight(head) {
                 Ok(n) => n,
                 Err(response) => {
                     reject_from_head(&mut stream, &response);
-                    return Ok(true);
+                    return;
                 }
             };
             let start = head.body_start;
+            let until = Instant::now() + IO_DEADLINE;
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let response = auth::respond(
-                    &raw, root, &source, seconds, tls.is_some(), self.environment,
+                    &raw, root, &source, seconds, secure, self.environment,
                 );
                 write_response(&mut stream, response);
             }
-            return Ok(true);
+            return;
         }
         let scoped = self.token.as_ref().and_then(|token| {
             auth::scoped(token, root, parsed.as_ref().ok()?, &source, seconds)
@@ -7518,10 +7035,10 @@ impl LoopbackServer {
                             error(503, "harness_requires_auth")
                         };
                         reject_from_head(&mut stream, &response);
-                        return Ok(true);
+                        return;
                     }
                     if res == Resource::EventsStream && head.method == "GET" {
-                        let last_event_id = crate::sse::parse_last_event_id(head.last_event_id);
+                        let last_event_id = crate::sse::request_cursor(head.last_event_id);
                         match self.events.subscribe(last_event_id) {
                             Ok(subscription) => {
                                 let config = self.sse_config;
@@ -7548,7 +7065,7 @@ impl LoopbackServer {
                                 reject_from_head(&mut stream, &error(503, code));
                             }
                         }
-                        return Ok(true);
+                        return;
                     }
                     if res == Resource::PromptTrace && head.method == "GET" {
                         let wants_sse = head
@@ -7583,12 +7100,12 @@ impl LoopbackServer {
                                 } else {
                                     reject_from_head(&mut stream, &error(503, "too_many_subscribers"));
                                 }
-                                return Ok(true);
+                                return;
                             }
                             Ok(_) => {}
                             Err(code) => {
                                 reject_from_head(&mut stream, &error(400, code));
-                                return Ok(true);
+                                return;
                             }
                         }
                     }
@@ -7604,38 +7121,38 @@ impl LoopbackServer {
                         response.body.clear();
                     }
                     reject_from_head(&mut stream, &response);
-                    return Ok(true);
+                    return;
                 }
             },
             Err(response) => {
                 reject_from_head(&mut stream, &response);
-                return Ok(true);
+                return;
             }
         };
 
         if let Some(content_len) = need_body {
-            let body_until = if content_len > MAX_BODY_BYTES {
-                Instant::now() + LARGE_BODY_IO_DEADLINE
+            let body_until = Instant::now() + if content_len > MAX_BODY_BYTES {
+                LARGE_BODY_IO_DEADLINE
             } else {
-                until
+                IO_DEADLINE
             };
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
                 .is_err()
             {
                 let _ = stream.shutdown(Shutdown::Both);
-                return Ok(true);
+                return;
             }
             if raw.len().saturating_sub(body_start) != content_len {
                 write_response(&mut stream, error(400, "malformed_request"));
-                return Ok(true);
+                return;
             }
         }
 
         if let Ok(mut head) = parse_head(&raw)
-            && let Some(res) = resource(head.path)
+            && let Some(res) = worktree_routes::request_resource(&head)
         {
             head.tls_group = stream.group;
-            head.secure_cookie |= tls.is_some();
+            head.secure_cookie |= secure;
             if let Resource::LocalLlm(action) = res {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -7646,11 +7163,11 @@ impl LoopbackServer {
                 };
                 let Some(slot) = try_acquire_slot(&self.active_local_llm, 1) else {
                     write_response(&mut stream, unavailable("local_llm_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let Ok(mut reply) = stream.try_clone() else {
                     write_response(&mut stream, unavailable("local_llm_unavailable"));
-                    return Ok(true);
+                    return;
                 };
                 let web_host = self.web_host.clone();
                 let live = self.live_services.clone();
@@ -7680,17 +7197,17 @@ impl LoopbackServer {
                 {
                     write_response(&mut stream, unavailable("local_llm_unavailable"));
                 }
-                return Ok(true);
+                return;
             }
             if res == Resource::HarnessPrompt {
                 self.serve_harness(stream, &head, sessions, conn_slot, request_token);
-                return Ok(true);
+                return;
             }
             if res == Resource::WebPrompt {
                 let Some(slot) = try_acquire_slot(&self.active_web_prompts, MAX_CONCURRENT_WEB_PROMPTS)
                 else {
                     write_response(&mut stream, error(429, "prompt_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
@@ -7741,57 +7258,73 @@ impl LoopbackServer {
                 {
                     // Guard drops if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
-            if res == Resource::Verify
-                && let Some(verifier) = verifier
-            {
+            if res == Resource::WorktreePrune {
+                let Some(slot) = try_acquire_slot(&self.active_prunes, 1) else {
+                    write_response(&mut stream, error(503, "prune_at_capacity"));
+                    return;
+                };
+                let svc = worktrees.cloned();
+                let token = self.token.clone();
+                dispatch_prune(stream, move |mut reply| {
+                    std::thread::Builder::new().name("fw-prune".into()).spawn(move || {
+                        let (_conn_slot, _slot) = (conn_slot, slot);
+                        let response = match parse_head(&raw) {
+                            Ok(head) => respond_worktree(
+                                Resource::WorktreePrune, &head, svc.as_ref(), token.as_ref(), false,
+                            ),
+                            Err(response) => response,
+                        };
+                        write_response(&mut reply, response);
+                    })
+                });
+                return;
+            }
+            if res == Resource::Verify {
                 if self.token.is_none() {
                     write_response(&mut stream, error(503, "endpoint_auth_required"));
-                } else {
-                    match verify_job(&head, sessions, worktrees) {
-                        Err(response) => write_response(&mut stream, response),
-                        Ok(job) => {
-                            let mut active = self
-                                .verifying_worktree
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if active.is_some() {
-                                drop(active);
-                                write_response(&mut stream, error(503, "verify_at_capacity"));
-                            } else {
-                                *active = Some(job.worktree_id.clone());
-                                drop(active);
-                                let active = Arc::clone(&self.verifying_worktree);
-                                let cleanup = Arc::clone(&active);
-                                match std::thread::Builder::new().name("fw-verify".into()).spawn(
-                                    move || {
-                                        let _conn_slot = conn_slot;
-                                        let _permit = ActiveVerifyGuard(active);
-                                        let response = verify_response(job, verifier.as_ref());
-                                        write_response(&mut stream, response);
-                                    },
-                                ) {
-                                    Ok(_) => {}
-                                    Err(_) => {
-                                        *cleanup
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                            None;
-                                    }
-                                }
-                            }
+                    return;
+                }
+                let job = verify_job(&head, sessions, worktrees).and_then(|job| {
+                    let permit = self.worktree_activity.verify(&job.worktree_id)?;
+                    let reservation = worktrees
+                        .expect("verified worktree service")
+                        .reserve_verification(&job.worktree_id)
+                        .map_err(map_worktree_error)?;
+                    Ok((job, permit, reservation))
+                });
+                match job {
+                    Err(response) => write_response(&mut stream, response),
+                    Ok((job, permit, reservation)) => {
+                        if let Some(verifier) = verifier {
+                            // A failed spawn drops the closure, releasing all permits.
+                            let _ = std::thread::Builder::new().name("fw-verify".into()).spawn(
+                                move || {
+                                    let _conn_slot = conn_slot;
+                                    let _permit = permit;
+                                    let _reservation = reservation;
+                                    let response = verify_response(job, verifier.as_ref());
+                                    write_response(&mut stream, response);
+                                },
+                            );
+                        } else {
+                            let _permit = permit;
+                            let _reservation = reservation;
+                            let service = worktrees.expect("verified worktree service");
+                            let response = verify_response(job, service);
+                            write_response(&mut stream, response);
                         }
                     }
                 }
-                return Ok(true);
+                return;
             }
             if res == Resource::SecretsRequest {
                 let Some(slot) =
                     try_acquire_slot(&self.active_secret_waits, MAX_CONCURRENT_SECRET_WAITS)
                 else {
                     write_response(&mut stream, error(429, "secret_wait_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let store_owned = Arc::clone(&self.secrets_prompt);
                 let shutdown_owned = Arc::clone(&self.shutdown);
@@ -7815,7 +7348,7 @@ impl LoopbackServer {
                 {
                     // Guard drops if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
             if let Resource::CustomScriptRun(id) = res {
                 let Some(slot) = try_acquire_slot(
@@ -7823,7 +7356,7 @@ impl LoopbackServer {
                     crate::custom_scripts::MAX_CONCURRENT_SCRIPT_RUNS,
                 ) else {
                     write_response(&mut stream, error(429, "script_concurrency_limit"));
-                    return Ok(true);
+                    return;
                 };
                 let script_id = id.to_owned();
                 let store_owned = self.custom_scripts.clone();
@@ -7848,7 +7381,7 @@ impl LoopbackServer {
                 {
                     // Guard drops if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
             if matches!(
                 res,
@@ -7858,7 +7391,7 @@ impl LoopbackServer {
                     try_acquire_slot(&self.active_device_ops, MAX_CONCURRENT_DEVICE_OPS)
                 else {
                     write_response(&mut stream, error(429, "device_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let web_host_owned = self.web_host.clone();
                 let daemon_dir_owned = self
@@ -7907,14 +7440,14 @@ impl LoopbackServer {
                 {
                     // Guards drop if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
             if res == Resource::PreviewScreenshot {
                 let Some(slot) =
                     try_acquire_slot(&self.active_preview_ops, MAX_CONCURRENT_PREVIEW_OPS)
                 else {
                     write_response(&mut stream, error(429, "preview_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let preview_store = self.preview_sessions.clone();
                 let web_host_owned = self.web_host.clone();
@@ -7946,24 +7479,18 @@ impl LoopbackServer {
                 {
                     // Guards drop if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
-            let is_removing_verified = matches!(res, Resource::Worktree(id) if head.method == "DELETE"
-                && self
-                    .verifying_worktree
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_deref()
-                    == Some(id));
             if res == Resource::Delegates && head.method == "POST" {
                 let response = match sessions {
                     Some(svc) => place_delegate(
-                        &head, svc, snap, self.toggles.as_ref(), self.auto_policy.as_ref(),
+                        head.body, svc, snap, self.toggles.as_ref(), self.auto_policy.as_ref(),
                         BalanceContext {
                             balancer: self.workload_balancer.as_ref(),
                             live: self.live_services.as_ref(),
                             telemetry: self.resource_telemetry.as_ref(),
                             authenticated: self.token.is_some(),
+                            ..Default::default()
                         },
                         Utc::now(),
                     ),
@@ -7982,11 +7509,20 @@ impl LoopbackServer {
                         write_response(&mut stream, response);
                     }
                 }
-                return Ok(true);
+                return;
             }
-            let mut response = if is_removing_verified {
-                error(409, "verification_in_progress")
-            } else if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
+            let removal = if let (Resource::Worktree(id), "DELETE") = (res, head.method) {
+                match self.worktree_activity.remove(id) {
+                    Ok(permit) => Some(permit),
+                    Err(response) => {
+                        write_response(&mut stream, response);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let mut response = if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
                 rw_options_response(res, &head, self.rw_options.as_ref())
             } else if matches!(
                 res,
@@ -8054,6 +7590,7 @@ impl LoopbackServer {
                     self.workload_balancer.as_ref(),
                 )
             };
+            drop(removal);
             encode_api_json(&head, &mut response);
             if is_head {
                 response.body.clear();
@@ -8065,8 +7602,6 @@ impl LoopbackServer {
             }
             write_response(&mut stream, response);
         }
-        drop(conn_slot);
-        Ok(true)
     }
 
     fn serve_peer_dispatch(
@@ -8187,6 +7722,16 @@ fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
     }
 }
 
+fn dispatch_prune(
+    mut stream: crate::tls::HttpStream,
+    spawn: impl FnOnce(crate::tls::HttpStream) -> io::Result<std::thread::JoinHandle<()>>,
+) {
+    // Keep the original stream until the worker owns the reply.
+    if stream.try_clone().and_then(spawn).is_err() {
+        write_response(&mut stream, error(503, "prune_at_capacity"));
+    }
+}
+
 fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
     if stream
         .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
@@ -8197,16 +7742,23 @@ fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
     }
     let _ = stream.shutdown(Shutdown::Write);
 }
-impl Drop for LoopbackServer {
-    fn drop(&mut self) {
+impl LoopbackServer {
+    fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.events.notify_all();
         self.secrets_prompt.notify_all();
     }
 }
 
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        self.signal_shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    include!("backlog/http_tests.rs");
     use std::net::TcpStream;
     use super::*;
 
@@ -8348,6 +7900,14 @@ mod tests {
             ("PUT", "/v1/packs/music", Resource::Pack("music")),
             ("DELETE", "/v1/packs/music", Resource::Pack("music")),
             ("POST", "/v1/packs/music/export", Resource::PackExport("music")),
+            ("GET", "/v1/review-process", Resource::ReviewProcess(crate::review_process_routes::Target::Root)),
+            ("PUT", "/v1/review-process", Resource::ReviewProcess(crate::review_process_routes::Target::Root)),
+            ("POST", "/v1/review-process/profiles", Resource::ReviewProcess(crate::review_process_routes::Target::Profiles)),
+            (
+                "DELETE",
+                "/v1/review-process/profiles/custom-a",
+                Resource::ReviewProcess(crate::review_process_routes::Target::Profile("custom-a")),
+            ),
             ("GET", "/v1/harnesses", Resource::CustomHarnesses),
             ("POST", "/api/harnesses", Resource::CustomHarnesses),
             ("DELETE", "/v1/harnesses?id=example", Resource::CustomHarnesses),
@@ -9036,6 +8596,196 @@ mod tests {
         assert!(!is_tailscale_ip_host("192.168.1.1"));
         assert!(!is_tailscale_ip_host("8.8.8.8"));
         assert!(!is_tailscale_ip_host("fd7a:115c:a1e0::1"));
+    }
+
+    #[test]
+    fn dashboard_cookie_mutations_require_same_origin() {
+        let root = crate::storage::tests::temp_root("dashboard-origin");
+        let web = WebHostConfig::new().with_web_ui_index_path(root.join("index.html"));
+        let scripts = CustomScriptsStore::new(&root);
+        std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
+        let path = scripts.default_scripts_dir().join("inert.py");
+        std::fs::write(&path, "# inert fixture").unwrap();
+        let script = json!({"name":"inert", "path":path, "invocation":"python",
+            "permissions":{"policy":"confirm","enabled":false}})
+        .to_string();
+
+        crate::runtime::coach::tests::fixture(&root, "return {'ran': True}");
+        rusqlite::Connection::open(root.join("lessons.sqlite3")).unwrap()
+            .execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);")
+            .unwrap();
+        let mut live = crate::live_routes::LiveServices::new().with_fw_dir(&root);
+        live.coach = Some(Arc::new(crate::runtime::coach::Runner::new(&root, &root)));
+        let token = bearer();
+        let snap = Snapshot {
+            status: &status(),
+            providers: &providers(),
+        };
+        let send = |raw: Vec<u8>| {
+            route_full(
+                &raw,
+                &snap,
+                RouteServices {
+                    web_host: Some(&web),
+                    custom_scripts: Some(&scripts),
+                    live_services: Some(&live),
+                    ..RouteServices::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let same = format!("{cookie}Origin: http://127.0.0.1:7777\r\n");
+        let cross = format!("{cookie}Origin: http://127.0.0.1:7778\r\n");
+        let tick = "/v1/coach/tick";
+        let list = "/v1/custom-scripts";
+        for headers in [
+            &cookie,
+            &cross,
+            &format!("{same}Origin: null\r\n"),
+            &format!("{cookie}Origin: https://127.0.0.1:7777\r\n"),
+        ] {
+            for req in [
+                post(tick, headers, b"{}"),
+                post(list, headers, script.as_bytes()),
+            ] {
+                let denied = send(req);
+                assert_eq!(denied.status, 403);
+                assert_eq!(code(&denied), "origin_mismatch");
+            }
+        }
+        assert!(!root.join("calls").exists());
+        assert_eq!(send(post(tick, &same, b"{}")).status, 200);
+        assert_eq!(send(post(list, &same, script.as_bytes())).status, 201);
+        let item = "/v1/custom-scripts/inert";
+        for req in [
+            post(&format!("{item}/run"), &cross, b"{}"),
+            json_request("PATCH", item, &cross, b"{}"),
+            json_request("PUT", item, &cross, b"{}"),
+            delete_req(item, &cross),
+        ] {
+            let denied = send(req);
+            assert_eq!(denied.status, 403);
+            assert_eq!(code(&denied), "origin_mismatch");
+        }
+        let bearer = auth(&format!("Bearer {TOKEN}"));
+        assert_eq!(send(post(tick, &bearer, b"{}")).status, 200);
+        assert_eq!(send(get(list, &cross)).status, 200);
+    }
+
+    #[test]
+    fn dashboard_cookie_authenticates_automation_and_coach_aliases() {
+        use crate::hook_timers::{
+            HookExecutionResult, HookTimerExecutor, HookTimerRecord, HookTimerService, HookTimerStore,
+        };
+
+        struct NeverRun;
+        impl HookTimerExecutor for NeverRun {
+            fn execute(&self, _: &HookTimerRecord, _: i64) -> HookExecutionResult {
+                panic!("timer CRUD must not execute commands")
+            }
+        }
+        let timers = HookTimerAccess::Ready(Arc::new(HookTimerService::new(
+            HookTimerStore::in_memory(),
+            Box::new(NeverRun),
+        )));
+        let root = crate::storage::tests::temp_root("dashboard-auth");
+        let web = WebHostConfig::new().with_web_ui_index_path(root.join("index.html"));
+        let scripts = CustomScriptsStore::new(&root);
+        let (s, p) = (status(), providers());
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+        let token = bearer();
+        let send = |raw: &[u8]| {
+            route_full(
+                raw,
+                &snap,
+                RouteServices {
+                    web_host: Some(&web),
+                    hook_timers: Some(&timers),
+                    custom_scripts: Some(&scripts),
+                    ..RouteServices::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
+        let json = |method, path: &str, payload: Value| {
+            send(&json_request(method, path, &cookie, &serde_json::to_vec(&payload).unwrap()))
+        };
+
+        let collection = "/v1/hook-timers";
+        assert_eq!(send(&get(collection, "")).status, 401);
+        let created = json("POST", collection, json!({
+            "name": "repo-health", "command": "git", "args": ["status"],
+            "cadence": {"kind": "interval", "interval_secs": 60},
+            "timeout_ms": 5000
+        }));
+        assert_eq!(created.status, 201);
+        let id = body(&created)["hook_timer"]["id"].as_str().unwrap().to_owned();
+        let item = format!("{collection}/{id}");
+        let listed = send(&get(collection, &cookie));
+        assert_eq!(listed.status, 200);
+        assert_eq!(body(&listed)["hook_timers"][0]["id"], id);
+        let patched = json("PATCH", &item, json!({"name": "renamed"}));
+        assert_eq!(patched.status, 200);
+        let detail = send(&get(&item, &cookie));
+        assert_eq!(detail.status, 200);
+        assert_eq!(body(&detail)["hook_timer"]["name"], "renamed");
+        let deleted = send(&delete_req(&item, &cookie));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(body(&deleted)["id"], id);
+        assert_eq!(send(&get(&item, &cookie)).status, 404);
+
+        // Disabled as a backstop. Confirmation must be checked before execution eligibility.
+        std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
+        let path = scripts.default_scripts_dir().join("confirm.py");
+        std::fs::write(&path, "# inert fixture").unwrap();
+        let registered = json("POST", "/api/custom-scripts", json!({
+            "name": "confirm", "path": path, "invocation": "python",
+            "permissions": {"policy": "confirm", "enabled": false}
+        }));
+        assert_eq!(registered.status, 201);
+        let script = &body(&registered)["script"];
+        let script_id = script["id"].as_str().unwrap();
+        let revision = script["updated_at_ms"].as_i64().unwrap();
+        let edited = json("PATCH", &format!("/v1/custom-scripts/{script_id}"), json!({
+            "name": "edited"
+        }));
+        assert_eq!(edited.status, 200);
+        assert!(body(&edited)["script"]["updated_at_ms"].as_i64().unwrap() > revision);
+
+        for prefix in ["/api", "/v1"] {
+            let list = format!("{prefix}/custom-scripts");
+            assert_eq!(send(&get(&list, "")).status, 401);
+            assert_eq!(send(&get(&list, &cookie)).status, 200);
+            assert_eq!(
+                send(&get(
+                    &list,
+                    &format!("{cookie}Authorization: Bearer bad\r\n")
+                ))
+                .status,
+                401
+            );
+            let run = format!("{list}/{script_id}/run");
+            for request in [json!({}), json!({"confirmed_revision": revision})] {
+                let refused = json("POST", &run, request);
+                assert_eq!(refused.status, 403);
+                assert_eq!(body(&refused)["error"]["code"], "script_confirmation_required");
+            }
+            let tick = format!("{prefix}/coach/tick");
+            assert_eq!(send(&post(&tick, "", b"{}")).status, 401);
+            // Authenticated and dispatched, but this fixture has no intake runner.
+            let result = send(&post(&tick, &cookie, b"{}"));
+            assert_eq!(result.status, 503);
+            assert!(String::from_utf8_lossy(&result.body).contains("coach_unavailable"));
+        }
     }
 
     #[test]
@@ -9761,7 +9511,7 @@ mod tests {
     }
 
     #[test]
-    fn project_crud_auth_and_persistence() {
+    fn project_rules_and_project_crud_auth_and_persistence() {
         let (root, svc, _) = session_harness();
         let hdr = auth(&format!("Bearer {TOKEN}"));
         let send = |method, path, authorization, data: Value| {
@@ -9789,8 +9539,11 @@ mod tests {
         };
         let list = "/v1/projects";
         let item = "/api/projects/demo";
-        let row = json!({"id":"demo","name":"Demo","priority":2,"queue":[{"title":"Check"}],
-                "docs":[{"title":"Notes"}],"target":{"provider":"custom","model":"example","effort":"high"},
+        let rules = "/v1/projects/demo/rules";
+        assert_eq!(send("GET", rules, "", Value::Null).status, 401);
+        let row = json!({"rules":[{"enabled":true,"text":"Run tests"}],
+                "id":"demo","name":"Demo","priority":2,"queue":[{"title":"Check"}],
+                "docs":[{"title":"Notes","body":"x".repeat(300_000)}],"target":{"provider":"custom","model":"example","effort":"high"},
                 "designDoc":[{"q":"Where?","a":"desktop"}],"milestones":[{"title":"Plan"}]});
         for (method, path) in [
             ("GET", list),
@@ -9830,6 +9583,10 @@ mod tests {
         let created = send("POST", list, &hdr, row.clone());
         assert_eq!(created.status, 201, "{:?}", body(&created));
         assert_eq!(send("POST", list, &hdr, row.clone()).status, 409);
+        let response = send("GET", rules, &hdr, Value::Null);
+        assert_eq!(response.status, 200);
+        assert_eq!(body(&response), json!({"active_rules":crate::project_rules::section(&row)}));
+        assert!(body(&response).to_string().len() < 256 * 1024);
         let thread = svc
             .get_thread(body(&created)["project"]["mainThreadId"].as_str().unwrap())
             .unwrap();
@@ -9870,100 +9627,20 @@ mod tests {
         for key in ["queue", "target"] {
             assert_eq!(p[key], row[key]);
         }
+        assert_eq!(send("PATCH", item, &hdr, json!({"assigned_providers":["Claude","agy"]})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"providers":["codex",null]})).status, 400);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"target":null})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert!(saved["projects"][0].get("providers").is_none());
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
     }
 
-    #[test]
-    fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
-        use crate::live_routes::{LiveServices, LocalRagBackend};
-        let dir = crate::storage::tests::temp_root("rag-query-route");
-        let path = dir.join("symbols.sqlite3");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
-        db.execute_batch(
-            "INSERT INTO repos VALUES ('demo', '/workspace/demo'), ('other', '/workspace/other');
-             INSERT INTO symbols (id, repo, file, name, qualname, kind, start_line, end_line,
-                                  signature, doc_summary, is_private, is_test, sha, name_words)
-             VALUES (1, 'demo', 'src/demo.rs', 'route_example', 'route_example', 'function',
-                     1, 2, 'fn route_example()', 'Indexed playground excerpt', 0, 0, '', 'route example'),
-                    (2, 'other', 'src/other.rs', 'route_example', 'route_example', 'function',
-                     1, 2, 'fn route_example()', 'Other project excerpt', 0, 0, '', 'route example');
-             INSERT INTO symbols_fts(rowid, name, signature, doc_summary, path)
-                 SELECT id, name, signature, doc_summary, file FROM symbols;",
-        ).unwrap();
-        let secret_marker = "synthetic-secret-value";
-        let long_excerpt = format!("password={secret_marker} {}", "x".repeat(1_024));
-        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 2", [&long_excerpt]).unwrap();
-        let clean_excerpt = format!("Indexed playground excerpt {}", "x".repeat(1_024));
-        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 1", [&clean_excerpt]).unwrap();
-        drop(db);
-        let before = std::fs::read(&path).unwrap();
-        let live = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(&path)));
-        let hdr = auth(&format!("Bearer {TOKEN}"));
-        let send = |raw: &[u8], token: Option<&BearerToken>| route_full(
-            raw,
-            &Snapshot { status: &status(), providers: &providers() },
-            RouteServices { live_services: Some(&live), ..Default::default() },
-            token, &T3QuotaConfig::default(), at(NOW),
-        );
-        let url = "/v1/rag/query";
-        let query = br#"{"query":"route_example","project_id":"demo","limit":1}"#;
-        assert_eq!(send(&post(url, "", query), Some(&bearer())).status, 401);
-        assert_eq!(send(&post(url, &hdr, query), None).status, 401);
-        assert_eq!(send(&get(url, &hdr), Some(&bearer())).status, 405);
-        let response = send(&post(url, &hdr, query), Some(&bearer()));
-        assert_eq!(response.status, 200, "{:?}", body(&response));
-        let report = body(&response);
-        assert_eq!(report["engine"], "sqlite");
-        assert_eq!(report["hit_count"], 1);
-        assert_eq!(report["hits"][0]["source"], "demo");
-        assert_eq!(report["hits"][0]["path"], "src/demo.rs");
-        assert_eq!(report["hits"][0]["symbol"], "route_example");
-        assert_eq!(report["hits"][0]["kind"], "function");
-        let snippet = report["hits"][0]["snippet"].as_str().unwrap();
-        assert!(snippet.starts_with("Indexed playground excerpt "));
-        assert_eq!(snippet.chars().count(), 512);
-        let all = send(
-            &post(url, &hdr, br#"{"query":"route_example"}"#),
-            Some(&bearer()),
-        );
-        let all = body(&all);
-        assert_eq!(all["hit_count"], 2);
-        let excerpt = all["hits"].as_array().unwrap().iter()
-            .find(|hit| hit["source"] == "other").unwrap()["snippet"].as_str().unwrap();
-        assert!(!excerpt.contains(secret_marker));
-        assert!(excerpt.contains("<redacted>"));
-        assert!(report["hits"][0]["score"].is_number());
-        assert!(report["total_ms"].is_number());
-        let empty = send(
-            &post(url, &hdr, br#"{"query":"route_example","project_id":"absent","limit":20}"#),
-            Some(&bearer()),
-        );
-        assert_eq!(body(&empty)["hits"], json!([]));
-        let invalid = [
-            (json!({"query": " \t"}), "invalid_query"),
-            (json!({"query": "\u{03bb}".repeat(513)}), "invalid_query"),
-            (json!({"query": "demo", "limit": 0}), "invalid_limit"),
-            (json!({"query": "demo", "limit": 21}), "invalid_limit"),
-            (json!({"query": "demo", "limit": 2.5}), "invalid_request"),
-            (json!({"query": "demo", "project_id": "../demo"}), "invalid_project_id"),
-            (json!({"query": "demo", "extra": true}), "invalid_request"),
-        ];
-        for (payload, code) in invalid {
-            let response = send(&post(url, &hdr, &serde_json::to_vec(&payload).unwrap()), Some(&bearer()));
-            assert_eq!(response.status, 400);
-            assert_eq!(body(&response)["error"]["code"], code);
-        }
-        for target in ["/v1/rag/query?project_id=demo", "/v1/rag/query?"] {
-            let response = send(&post(target, &hdr, query), Some(&bearer()));
-            assert_eq!(response.status, 400);
-            assert_eq!(body(&response)["error"]["code"], "unknown_query_parameter");
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+    include!("http/retrieval_tests.rs");
 
     #[test]
     fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes() {
@@ -10851,12 +10528,92 @@ mod tests {
     }
 
     #[test]
+    fn project_rules_require_confirmation_before_auto_delegate_creation() {
+        let (root, mut svc, stub) = session_harness();
+        svc.project_rules = Some(crate::project_rules::Source(root.clone(), Default::default()));
+        let policy = AutoPolicyStore::new(&root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let parent = serde_json::to_vec(&json!({
+            "id":"parent","title":"Parent","provider":"codex","model":"gpt-6.2-sol","project_id":"demo"
+        })).unwrap();
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, &parent)).status, 201);
+        let raw = post("/v1/delegates", &hdr,
+            br#"{"id":"child","parent_thread_id":"parent","provider":"auto","prompt":"Adjust the palette"}"#);
+        let dispatch = |rule| {
+            let rows = json!([{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":rule}]}]);
+            std::fs::write(root.join("projects.json"), rows.to_string()).unwrap();
+            route_full(&raw,
+                &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
+                RouteServices {
+                    sessions: Some(&svc), auto_policy: Some(&policy),
+                    live_services: Some(&delegate_guards::healthy()), ..Default::default()
+                },
+                Some(&bearer()), &T3QuotaConfig::default(), at(NOW))
+        };
+        let denied = dispatch("Deploy to production");
+        assert_eq!(denied.status, 409);
+        assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
+        assert!(stub.recorded_runs().is_empty());
+        assert!(matches!(svc.get_delegate("child"), Err(ServiceError::NotFound(_))));
+        assert_eq!(dispatch("Check formatting").status, 201);
+        let runs = stub.recorded_runs();
+        let prompt = runs[0].plan.stdin_prompt.as_deref().unwrap();
+        assert_eq!(prompt.matches("Check formatting").count(), 1);
+    }
+
+    #[test]
+    fn auto_delegate_live_guards_prevent_creation() {
+        let (root, mut svc, stub) = session_harness();
+        let tracker = Arc::new(crate::auto_router::LocalConcurrencyTracker::new(1));
+        let executor = crate::web_host_routes::tests::delegate_executor(false, false);
+        svc.loopback_executor = Some(Arc::new(Arc::into_inner(executor).unwrap()
+            .with_local_concurrency(tracker.clone())));
+        let policy = AutoPolicyStore::new(&root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let parent = br#"{"id":"thr_guard","title":"Guard","provider":"codex","model":"gpt-6.2-sol"}"#;
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, parent)).status, 201);
+        let raw = post("/v1/delegates", &hdr, br#"{"id":"del_guard","parent_thread_id":"thr_guard","provider":"auto","prompt":"Adjust the palette"}"#);
+        let dispatch = |live| route_full(&raw,
+            &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
+            RouteServices { sessions: Some(&svc), auto_policy: Some(&policy), live_services: Some(&live), ..Default::default() },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW));
+        for (ram, disk, count, reason) in [
+            (Some(99.), Some(100.), Some(0), "ram_limit_exceeded"),
+            (None, Some(100.), Some(0), "ram_telemetry_unavailable"),
+            (Some(20.), Some(1.), Some(0), "disk_space_low"),
+            (Some(20.), None, Some(0), "disk_telemetry_unavailable"),
+            (Some(20.), Some(100.), Some(10), "open_prs_limit_reached"),
+            (Some(20.), Some(100.), None, "open_prs_unavailable"),
+        ] {
+            let response = dispatch(delegate_guards::sample(ram, disk, count));
+            assert_eq!(response.status, 503);
+            assert_eq!(code(&response), reason);
+            assert!(stub.recorded_runs().is_empty());
+            assert!(matches!(svc.get_delegate("del_guard"), Err(ServiceError::NotFound(_))));
+        }
+        let permit = tracker.try_acquire("http://127.0.0.1:8096").unwrap();
+        assert_eq!(code(&dispatch(delegate_guards::healthy())), "local_request_limit_reached");
+        assert!(stub.recorded_runs().is_empty());
+        drop(permit);
+        assert_eq!(dispatch(delegate_guards::healthy()).status, 201);
+        stub.finish_success("del_guard", "done").unwrap();
+    }
+
+    #[test]
     fn preferred_auto_delegates_try_mesh_then_text_endpoints_then_cloud() {
         let (root, mut svc, stub) = session_harness();
         let store = ToggleStore::new(&root);
         let policy = AutoPolicyStore::new(&root);
         let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
-        let live = balancer.simulated_peer();
+        let local_live = delegate_guards::healthy();
+        let mut live = delegate_guards::healthy();
+        live.fleet_peers = balancer.simulated_peer().fleet_peers;
+        let mut fleet = crate::auto_policy::AutoPolicy {
+            auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+            ..Default::default()
+        };
+        fleet.peer_roles.insert("first".into(), crate::auto_policy::PeerRole::FullWorker);
+        std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
         let hdr = auth(&format!("Bearer {TOKEN}"));
         let parent = br#"{"id":"thr_pref","title":"Auto","provider":"codex","model":"gpt-6.2-sol"}"#;
         assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, parent)).status, 201);
@@ -10880,11 +10637,11 @@ mod tests {
                 "permission_mode": mode, "prompt": "Say hello",
             })).unwrap());
             let result = place_delegate(
-                &parse(&raw).unwrap(), &svc,
+                parse(&raw).unwrap().body, &svc,
                 &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
-                    authenticated: true, balancer: Some(&balancer), live: peer.then_some(&live),
-                    telemetry: None,
+                    authenticated: true, balancer: Some(&balancer), live: Some(if peer { &live } else { &local_live }),
+                    telemetry: None, ..Default::default()
                 }, at(NOW),
             ).unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
             match result {
@@ -10934,7 +10691,7 @@ mod tests {
                 &post("/v1/delegates", &hdr, payload.as_bytes()),
                 &Snapshot { status: &dispatch_status(15.0, quota, 10.0), providers: &json!({}) },
                 RouteServices {
-                    sessions: Some(&svc), toggles: Some(&store), auto_policy: Some(&policy),
+                    sessions: Some(&svc), toggles: Some(&store), auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
                     ..Default::default()
                 },
                 Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
@@ -10985,7 +10742,7 @@ mod tests {
                 },
                 RouteServices {
                     sessions: Some(&svc),
-                    auto_policy: Some(&policy),
+                    auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
                     ..Default::default()
                 },
                 Some(&bearer()),
@@ -11857,6 +11614,8 @@ mod tests {
             at(NOW),
         )
     }
+
+    include!("http_prune_test.rs");
 
     // ---- POST /v1/dispatch/evaluate ----
     fn dispatch_status(claude_5h: f64, codex_5h: f64, agy_5h: f64) -> Value {
@@ -13101,7 +12860,9 @@ mod tests {
         assert_ne!(scoped, TOKEN);
         let scoped_header = auth(&format!("Bearer {scoped}"));
         assert!(request("PUT", CONFIG, &scoped_header, &config).starts_with("HTTP/1.1 401"));
-        let browser = format!("{scoped_header}{cookie}");
+        let cross = format!("{scoped_header}{cookie}Origin: http://localhost:7778\r\n");
+        assert!(request("PUT", CONFIG, &cross, &config).starts_with("HTTP/1.1 403"));
+        let browser = format!("{scoped_header}{cookie}Origin: http://localhost\r\n");
         assert!(request("GET", "/api/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
         assert!(request("PUT", CONFIG, &browser, &config).starts_with("HTTP/1.1 200"));
         assert!(request("GET", START, &primary, b"").starts_with("HTTP/1.1 405"));
@@ -15096,6 +14857,8 @@ mod tests {
     const SCHEDULE_HOUR_MS: i64 = SCHEDULE_HOUR_SECS * 1000;
     const SCHEDULE_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
+    include!("schedule_tests.rs");
+
     fn ready_schedules() -> (ScheduleAccess, Arc<ScheduleService>) {
         let service = Arc::new(ScheduleService::new(
             ScheduleStore::in_memory(),
@@ -15162,6 +14925,120 @@ mod tests {
         body(&r)["schedule"].clone()
     }
 
+    fn send_loops(
+        access: Option<&ScheduleAccess>,
+        choices: &ModularChoicesStore,
+        raw: &[u8],
+    ) -> Response {
+        let (s, p) = (status(), providers());
+        route_full(
+            raw,
+            &Snapshot {
+                status: &s,
+                providers: &p,
+            },
+            RouteServices {
+                schedules: access,
+                modular_choices: Some(choices),
+                ..RouteServices::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            at(NOW),
+        )
+    }
+    fn loop_row(catalog: &Value, id: &str) -> Value {
+        catalog["loops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn loops_catalog_reports_enrolled_loops_inactive_when_nothing_executes() {
+        let dir = crate::storage::tests::temp_root("fw-http-loops-honest");
+        let choices = ModularChoicesStore::new(&dir);
+        let hdr = schedule_auth();
+        let toggle = json!({"id": "rag_quality", "enabled": true}).to_string();
+        let (record_only, _) = ready_schedules();
+        let capture = Arc::new(ExecutingProbe);
+        let executing = ScheduleAccess::Ready(Arc::new(ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(capture),
+        )));
+        let cases: [(Option<&ScheduleAccess>, bool, &str); 4] = [
+            (Some(&record_only), false, "record_only"),
+            (Some(&ScheduleAccess::Disabled), false, "disabled"),
+            (None, false, "disabled"),
+            (Some(&executing), true, "executing"),
+        ];
+        for (access, runs, mode) in cases {
+            let toggled = send_loops(
+                access,
+                &choices,
+                &post("/v1/loops/toggle", &hdr, toggle.as_bytes()),
+            );
+            assert_eq!(toggled.status, 200, "{}", body(&toggled));
+            let toggled = body(&toggled);
+            assert_eq!(toggled["loop"]["enabled"], true);
+            assert_eq!(toggled["loop"]["effective_active"], runs, "{mode}");
+            assert_eq!(toggled["scheduler"]["mode"], mode);
+
+            let catalog = body(&send_loops(
+                access,
+                &choices,
+                &get("/v1/loops/catalog", &hdr),
+            ));
+            assert_eq!(catalog["scheduler"]["executes"], runs, "{mode}");
+            let row = loop_row(&catalog, "rag_quality");
+            assert_eq!(
+                (row["enabled"].clone(), row["opted_in"].clone()),
+                (json!(true), json!(true))
+            );
+            assert_eq!(row["effective_active"], runs, "{mode}");
+            if !runs {
+                assert!(
+                    row["inactive_reason"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("scheduler_"),
+                    "{row}"
+                );
+            }
+            // Template-enabled loops with no enrollment are never effective.
+            let template = loop_row(&catalog, "dispatch_queue_tick");
+            assert_eq!(template["enabled"], true);
+            assert_eq!(template["effective_active"], false);
+            assert_eq!(template["inactive_reason"], "not_opted_in");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dispatcher that launches real work (the default `executes() == true`).
+    struct ExecutingProbe;
+    impl crate::schedules::ScheduleDispatcher for ExecutingProbe {
+        fn dispatch(&self, _run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
+            Ok("ok".to_owned())
+        }
+    }
+
+    #[test]
+    fn schedules_list_reports_executes_for_a_wired_dispatcher() {
+        let service = Arc::new(ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(ExecutingProbe),
+        ));
+        let access = ScheduleAccess::Ready(service);
+        let listed = send_schedules(&access, &get(SCHEDULES_PATH, &schedule_auth()));
+        let listed = body(&listed);
+        assert_eq!(listed["scheduler"]["mode"], "executing");
+        assert_eq!(listed["scheduler"]["executes"], true);
+        assert_eq!(listed["scheduler"]["reason"], Value::Null);
+    }
+
     #[test]
     fn schedules_crud_matches_the_wire_contract() {
         let (access, service) = ready_schedules();
@@ -15176,6 +15053,13 @@ mod tests {
                 "schema_version": 1,
                 "schedules": [],
                 "counts": {"total": 0, "active": 0, "paused": 0, "completed": 0},
+                "scheduler": {
+                    "mode": "record_only",
+                    "executes": false,
+                    "degraded": false,
+                    "reason": "no prompt executor is wired; due runs are recorded but launch nothing",
+                    "last_tick": null,
+                },
             })
         );
 
@@ -15196,6 +15080,7 @@ mod tests {
             first,
             json!({
                 "id": id,
+                "execution_mode": "console", "target_thread_id": "main-console",
                 "name": "Hourly sweep",
                 "prompt": "sweep the queue",
                 "cadence": {"kind": "interval", "interval_secs": SCHEDULE_HOUR_SECS},
@@ -15230,7 +15115,7 @@ mod tests {
         let listed = send_schedules(&access, &get(SCHEDULES_PATH, &hdr));
         assert_eq!(listed.status, 200);
         let listed = body(&listed);
-        assert_eq!(listed.as_object().unwrap().len(), 3, "{listed}");
+        assert_eq!(listed.as_object().unwrap().len(), 4, "{listed}");
         assert_eq!(listed["schema_version"], 1);
         assert_eq!(
             listed["counts"],
@@ -15274,6 +15159,7 @@ mod tests {
             patched["schedule"],
             json!({
                 "id": id,
+                "execution_mode": "console", "target_thread_id": "main-console",
                 "name": "Top of the hour",
                 "prompt": "sweep again",
                 "cadence": {"kind": "cron", "expression": "0 * * * *"},
@@ -15662,8 +15548,7 @@ mod tests {
                 "GET, HEAD, POST",
             ),
             (delete_req(SCHEDULES_PATH, &hdr), "GET, HEAD, POST"),
-            (get(&item, &hdr), "PATCH, DELETE"),
-            (post(&item, &hdr, b"{}"), "PATCH, DELETE"),
+            (post(&item, &hdr, b"{}"), "GET, HEAD, PATCH, DELETE"),
             (get(&run, &hdr), "POST"),
             (delete_req(&run, &hdr), "POST"),
             (json_request("PATCH", &run, &hdr, b"{}"), "POST"),
@@ -15852,14 +15737,15 @@ mod tests {
             .map(|s| s.id)
             .collect();
         let run = schedule_run(&ids[0]);
-        for _ in 0..MAX_PENDING_MANUAL_RUNS {
+        for id in ids.iter().take(MAX_PENDING_MANUAL_RUNS) {
+            let run = schedule_run(id);
             assert_eq!(send_schedules(&access, &post(&run, &hdr, b"")).status, 202);
         }
         let refused = send_schedules(&access, &post(&run, &hdr, b""));
         assert_eq!(refused.status, 429);
         assert_eq!(code(&refused), "schedule_run_backlog_full");
         let run_count = service.store().get(&ids[0]).unwrap().unwrap().run_count;
-        assert_eq!(usize::try_from(run_count).unwrap(), MAX_PENDING_MANUAL_RUNS);
+        assert_eq!(run_count, 1);
         // One tick drains the backlog and run-now works again.
         let report = service.tick(now_ms);
         assert_eq!(
@@ -16189,7 +16075,7 @@ mod tests {
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
         let (access, _) = ready_schedules();
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /api/fw-schedules*.
         let server = LoopbackServer::bind(0, Some(bearer()))
@@ -16261,7 +16147,7 @@ mod tests {
         let design_docs = crate::design_docs::DesignDocStore::new(&dir);
         let feature_requests =
             std::sync::Arc::new(crate::feature_requests::FeatureRequestStore::new(&dir));
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
@@ -16410,7 +16296,7 @@ mod tests {
                     prompt: "check fleet health".into(),
                     cadence: crate::schedules::ScheduleCadence::Interval { interval_secs: 3600 },
                     category: None,
-                    target_thread_id: None,
+                    execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
                     provider: None,
                     model: None,
                     reasoning_effort: None,
@@ -16568,6 +16454,82 @@ mod tests {
         assert_eq!(del.status, 200);
         assert_eq!(body(&del)["dismissed"], true);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adhoc_v1_and_api_routes_crud_round_trip_and_surface_errors() {
+        struct QuickExecutor;
+        impl PromptExecutor for QuickExecutor {
+            fn execute(
+                &self,
+                req: &crate::web_host_routes::ResolvedPromptRequest,
+            ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+                Ok(crate::web_host_routes::PromptExecutionOutput {
+                    reply: format!("inbox ok: {}", req.prompt),
+                    provider: "qwen4_local".into(),
+                    model: "qwen4-local".into(),
+                    latency_ms: Some(2),
+                })
+            }
+        }
+        let dir = crate::storage::tests::temp_root("fw-adhoc-crud-http");
+        let ad_hoc = AdHocStore::new(&dir);
+        let web_host = WebHostConfig::new().with_prompt_executor(std::sync::Arc::new(QuickExecutor));
+        let (st, prov) = (status(), providers());
+        let snap = Snapshot { status: &st, providers: &prov };
+        let hdr = format!("Authorization: Bearer {TOKEN}\r\n");
+        let services = RouteServices { ad_hoc: Some(&ad_hoc), web_host: Some(&web_host), ..RouteServices::default() };
+        let (t3, now) = (T3QuotaConfig::default(), Utc::now());
+        let send = |method: &str, path: &str, payload: Option<&str>| {
+            let b = payload.unwrap_or("");
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            );
+            route_full(raw.as_bytes(), &snap, services, Some(&bearer()), &t3, now)
+        };
+        for list_path in ["/v1/adhoc", "/api/adhoc"] {
+            let empty = send("GET", list_path, None);
+            assert_eq!(empty.status, 200);
+            assert_eq!(body(&empty)["threads"], json!([]));
+            assert_eq!(body(&empty)["counts"]["total"], 0);
+        }
+        let created = send("POST", "/v1/adhoc", Some(r#"{"prompt":"inbox check","provider":"qwen4_local"}"#));
+        assert_eq!(created.status, 202);
+        let tid = body(&created)["thread"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(body(&created)["thread"]["status"], "running");
+        let mut item = Value::Null;
+        for _ in 0..100 {
+            let resp = send("GET", &format!("/api/adhoc/{tid}"), None);
+            assert_eq!(resp.status, 200);
+            item = body(&resp)["thread"].clone();
+            if item["status"] != "running" { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(item["status"], "completed");
+        assert!(item["reply"].as_str().unwrap().starts_with("inbox ok: inbox check"));
+        assert!(item["updated_at_ms"].as_i64().unwrap() >= item["created_at_ms"].as_i64().unwrap());
+        let listed = body(&send("GET", "/api/adhoc?status=completed", None));
+        assert_eq!(listed["threads"][0]["id"], tid.as_str());
+        // Errors carry a machine-readable code instead of an empty success.
+        let bad = send("POST", "/api/adhoc", Some(r#"{"prompt":"   "}"#));
+        assert_eq!((bad.status, body(&bad)["error"]["code"].clone()), (400, json!("empty_prompt")));
+        let bad_query = send("GET", "/v1/adhoc?status=bogus", None);
+        assert_eq!((bad_query.status, body(&bad_query)["error"]["code"].clone()), (400, json!("invalid_status")));
+        assert_eq!(send("DELETE", &format!("/v1/adhoc/{tid}"), None).status, 200);
+        let gone = send("GET", &format!("/api/adhoc/{tid}"), None);
+        assert_eq!((gone.status, body(&gone)["error"]["code"].clone()), (404, json!("not_found")));
+        assert_eq!(send("DELETE", &format!("/api/adhoc/{tid}"), None).status, 404);
+        // A record left `running` by a previous daemon process is surfaced as failed and is dismissable.
+        let orphan = json!({"schema_version": 1, "threads": [{"id": "adhoc_prev", "prompt_id": "adhoc_p_prev",
+            "prompt_preview": "before restart", "provider": "qwen4_local", "status": "running",
+            "created_at_ms": 5, "updated_at_ms": 5}]});
+        std::fs::write(dir.join(crate::ad_hoc::ADHOC_THREADS_FILE_NAME), orphan.to_string()).unwrap();
+        let after = body(&send("GET", "/api/adhoc", None));
+        assert_eq!(after["threads"][0]["status"], "failed");
+        assert_eq!(after["threads"][0]["error"], crate::ad_hoc::ADHOC_INTERRUPTED_ERROR);
+        assert_eq!(send("DELETE", "/api/adhoc/adhoc_prev", None).status, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

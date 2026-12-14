@@ -1,0 +1,464 @@
+//! Schedule persistence, atomic mutations and record management.
+
+use super::validation::{
+    validate_core_id, validate_display_timezone, validate_optional_id, validate_prompt,
+    validate_requested_status,
+};
+use super::*;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+
+mod runs;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct PersistedSchedules {
+    pub(super) version: u32,
+    #[serde(deserialize_with = "schedule_output::read_items")]
+    pub(super) items: Vec<ScheduleRecord>,
+}
+
+fn generate_schedule_id(
+    existing: &BTreeMap<String, ScheduleRecord>,
+) -> Result<String, ScheduleError> {
+    for _ in 0..16 {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| ScheduleError::Io("schedule ID entropy failed".into()))?;
+        let id = format!("sched-{}", hex::encode(bytes));
+        if !existing.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+    Err(ScheduleError::Io(
+        "unable to allocate unique schedule ID".into(),
+    ))
+}
+
+#[derive(Debug)]
+pub struct ScheduleStore {
+    pub(super) path: Option<PathBuf>,
+    items: Mutex<BTreeMap<String, ScheduleRecord>>,
+    due_hint: crate::due_hint::DueHint,
+    #[cfg(test)]
+    pub(super) fail_persist: AtomicBool,
+    #[cfg(test)]
+    pub(super) persist_count: AtomicUsize,
+    #[cfg(test)]
+    pub(super) scan_count: AtomicUsize,
+}
+
+impl ScheduleStore {
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            items: Mutex::new(BTreeMap::new()),
+            due_hint: crate::due_hint::DueHint::new(),
+            #[cfg(test)]
+            fail_persist: AtomicBool::new(false),
+            #[cfg(test)]
+            persist_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            scan_count: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
+        let path = path.as_ref().to_path_buf();
+        let map = Self::read_records(&path)?;
+        Ok(Self {
+            path: Some(path),
+            items: Mutex::new(map),
+            ..Self::in_memory()
+        })
+    }
+
+    fn read_records(path: &Path) -> Result<BTreeMap<String, ScheduleRecord>, ScheduleError> {
+        let mut map = BTreeMap::new();
+        if crate::storage::regular_exists_no_follow(path)? {
+            let bytes = crate::storage::read(path, MAX_SCHEDULES_FILE_BYTES)?;
+            let raw = String::from_utf8(bytes)
+                .map_err(|e| ScheduleError::Io(format!("corrupt schedules file: {e}")))?;
+            let parsed: PersistedSchedules = serde_json::from_str(&raw)
+                .map_err(|e| ScheduleError::Io(format!("corrupt schedules file: {e}")))?;
+            if parsed.version != SCHEDULES_FILE_VERSION {
+                return Err(ScheduleError::Io(format!(
+                    "unsupported schedules file version: {}",
+                    parsed.version
+                )));
+            }
+            if parsed.items.len() > MAX_SCHEDULES {
+                return Err(ScheduleError::CapacityExceeded);
+            }
+            for mut item in parsed.items {
+                if item.category == ScheduleCategory::ModelCalibration {
+                    item.execution_mode = ExecutionMode::Direct;
+                }
+                let target = item.target_thread_id.as_deref().unwrap_or_default();
+                if (item.execution_mode != ExecutionMode::Direct && target.is_empty())
+                    || (item.legacy_target && crate::threads::validate_id(target).is_err())
+                {
+                    item.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+                }
+                if item.id.trim().is_empty() {
+                    return Err(ScheduleError::Io("schedule record missing id".into()));
+                }
+                if map.contains_key(&item.id) {
+                    return Err(ScheduleError::Io(format!(
+                        "duplicate schedule id in store: {}",
+                        item.id
+                    )));
+                }
+                if item.run_history.len() > MAX_RUN_HISTORY {
+                    return Err(ScheduleError::Io(format!(
+                        "run history exceeds {MAX_RUN_HISTORY} entries for schedule: {}",
+                        item.id
+                    )));
+                }
+                map.insert(item.id.clone(), item);
+            }
+        }
+        Ok(map)
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        require_fresh: bool,
+    ) -> Result<MutexGuard<'_, BTreeMap<String, ScheduleRecord>>, ScheduleError> {
+        let mut map = self
+            .items
+            .lock()
+            .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
+        // Atomic replacement gives readers a complete document even during edits.
+        if let Some(path) = &self.path {
+            match Self::read_records(path) {
+                Ok(records) => *map = records,
+                Err(err) if require_fresh => return Err(err),
+                // Preserve the last committed view on a failed read. Never write or
+                // schedule from that fallback.
+                Err(_) => {}
+            }
+        }
+        Ok(map)
+    }
+
+    fn persist_locked(&self, map: &BTreeMap<String, ScheduleRecord>) -> Result<(), ScheduleError> {
+        #[cfg(test)]
+        if self.fail_persist.load(Ordering::SeqCst) {
+            return Err(ScheduleError::Io("injected persist failure".into()));
+        }
+        #[cfg(test)]
+        self.persist_count.fetch_add(1, Ordering::SeqCst);
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::storage::ensure_dir_no_reparse(parent)?;
+        }
+        let payload = PersistedSchedules {
+            version: SCHEDULES_FILE_VERSION,
+            items: map.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| ScheduleError::Io(format!("serialize failed: {e}")))?;
+        if bytes.len() > MAX_SCHEDULES_FILE_BYTES {
+            return Err(ScheduleError::CapacityExceeded);
+        }
+        crate::storage::atomic(path, &bytes, None)?;
+        Ok(())
+    }
+
+    /// Stage mutations on a cloned snapshot, persist atomically to disk, and
+    /// commit to in-memory state only after persistence succeeds.
+    pub(super) fn mutate_and_persist<T>(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<String, ScheduleRecord>) -> Result<(bool, T), ScheduleError>,
+    ) -> Result<T, ScheduleError> {
+        // Serialize the entire read/modify/replace across primary and staging.
+        let _writer = if let Some(path) = &self.path {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::storage::ensure_dir_no_reparse(parent)?;
+            }
+            Some(fw_core::storage::lock_sidecar(
+                &path.with_extension("json.lock"),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+            )?)
+        } else {
+            None
+        };
+        let mut map = self.snapshot(true)?;
+        let mut staged = map.clone();
+        let (changed, result) = f(&mut staged)?;
+        if changed {
+            self.persist_locked(&staged)?;
+            self.prune_outputs(&map, &staged);
+            *map = staged;
+            self.due_hint.invalidate();
+        }
+        Ok(result)
+    }
+
+    pub fn create(
+        &self,
+        req: CreateScheduleRequest,
+        now_ms: i64,
+    ) -> Result<ScheduleRecord, ScheduleError> {
+        validate_core_id(req.core_id.as_deref())?;
+        let name = validate_short_label(&req.name, "name", MAX_NAME_LEN)?;
+        let prompt = validate_prompt(&req.prompt)?;
+        let status = req.status.unwrap_or(ScheduleStatus::Active);
+        validate_requested_status(&status)?;
+        let category = req.category.unwrap_or_default();
+        let timezone = validate_display_timezone(req.timezone.as_deref())?;
+        if let Some(0) = req.max_iterations {
+            return Err(ScheduleError::InvalidInput(
+                "max_iterations must be >= 1 when set".into(),
+            ));
+        }
+        let target_thread_id = Some(schedule_output::target(
+            req.target_thread_id.unwrap_or_default(),
+        )?);
+        let provider = validate_optional_id(req.provider, "provider")?;
+        let model = validate_optional_id(req.model, "model")?;
+        let reasoning_effort = validate_reasoning_effort(req.reasoning_effort)?;
+        let next_run_at_ms = compute_next_run_ms(&req.cadence, now_ms)?;
+
+        self.mutate_and_persist(|staged| {
+            if staged.len() >= MAX_SCHEDULES {
+                return Err(ScheduleError::CapacityExceeded);
+            }
+            let id = generate_schedule_id(staged)?;
+            let record = ScheduleRecord {
+                core_id: req.core_id,
+                id: id.clone(),
+                name,
+                prompt,
+                cadence: req.cadence,
+                status,
+                category,
+                legacy_target: false,
+                execution_mode: if category == ScheduleCategory::ModelCalibration {
+                    ExecutionMode::Direct
+                } else {
+                    req.execution_mode
+                },
+                target_thread_id,
+                provider,
+                model,
+                reasoning_effort,
+                max_iterations: req.max_iterations,
+                timezone,
+                run_count: 0,
+                created_at_ms: now_ms,
+                next_run_at_ms: Some(next_run_at_ms),
+                last_run_at_ms: None,
+                last_outcome: None,
+                run_history: Vec::new(),
+            };
+            record.validate_delegate_provider()?;
+            staged.insert(id, record.clone());
+            Ok((true, record))
+        })
+    }
+
+    pub fn list(&self) -> Result<Vec<ScheduleRecord>, ScheduleError> {
+        self.list_filtered(None)
+    }
+
+    pub fn list_filtered(
+        &self,
+        category: Option<ScheduleCategory>,
+    ) -> Result<Vec<ScheduleRecord>, ScheduleError> {
+        let map = self.snapshot(false)?;
+        Ok(map
+            .values()
+            .filter(|r| category.is_none_or(|c| r.category == c))
+            .cloned()
+            .collect())
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<ScheduleRecord>, ScheduleError> {
+        let map = self.snapshot(false)?;
+        Ok(map.get(id).cloned())
+    }
+
+    pub fn pause(&self, id: &str) -> Result<ScheduleRecord, ScheduleError> {
+        self.mutate_and_persist(|staged| {
+            let record = staged
+                .get_mut(id)
+                .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
+            let changed = if record.status == ScheduleStatus::Active {
+                record.status = ScheduleStatus::Paused;
+                true
+            } else {
+                false
+            };
+            Ok((changed, record.clone()))
+        })
+    }
+
+    pub fn resume(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
+        self.mutate_and_persist(|staged| {
+            let record = staged
+                .get_mut(id)
+                .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
+            let changed = if record.status == ScheduleStatus::Paused {
+                record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
+                record.status = ScheduleStatus::Active;
+                true
+            } else {
+                false
+            };
+            Ok((changed, record.clone()))
+        })
+    }
+
+    pub fn delete(&self, id: &str) -> Result<ScheduleRecord, ScheduleError> {
+        self.mutate_and_persist(|staged| {
+            let removed = staged
+                .remove(id)
+                .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
+            Ok((true, removed))
+        })
+    }
+
+    /// Edit a schedule in place. A cadence change recomputes `next_run_at_ms`
+    /// from `now_ms`, and so does resuming a paused schedule; pausing keeps it.
+    /// A completed schedule can be renamed or re-prompted but never restarted.
+    pub fn update(
+        &self,
+        id: &str,
+        patch: UpdateScheduleRequest,
+        now_ms: i64,
+    ) -> Result<ScheduleRecord, ScheduleError> {
+        let UpdateScheduleRequest {
+            execution_mode,
+            target_thread_id,
+            model,
+            core_id,
+            name,
+            prompt,
+            cadence,
+            category,
+            status,
+            provider,
+            timezone,
+            reasoning_effort,
+        } = patch;
+        validate_core_id(core_id.as_deref().filter(|v| !v.is_empty()))?;
+        let model = model
+            .map(|raw| validate_optional_id(Some(raw), "model"))
+            .transpose()?;
+        let target = target_thread_id.map(schedule_output::target).transpose()?;
+        if core_id.is_none()
+            && execution_mode.is_none()
+            && target.is_none()
+            && model.is_none()
+            && name.is_none()
+            && prompt.is_none()
+            && cadence.is_none()
+            && category.is_none()
+            && status.is_none()
+            && timezone.is_none()
+            && provider.is_none()
+            && reasoning_effort.is_none()
+        {
+            return Err(ScheduleError::InvalidInput("no fields to update".into()));
+        }
+        let name = name
+            .map(|raw| validate_short_label(&raw, "name", MAX_NAME_LEN))
+            .transpose()?;
+        let prompt = prompt.map(|raw| validate_prompt(&raw)).transpose()?;
+        let provider = provider
+            .map(|raw| validate_optional_id(Some(raw), "provider"))
+            .transpose()?;
+        if let Some(status) = &status {
+            validate_requested_status(status)?;
+        }
+        // `Some(None)` clears the stored time zone; `None` leaves it untouched.
+        let timezone = timezone
+            .map(|raw| validate_display_timezone(Some(&raw)))
+            .transpose()?;
+        // `Some(None)` clears the stored reasoning effort; `None` leaves it untouched.
+        let reasoning_effort = reasoning_effort
+            .map(|raw| validate_reasoning_effort(Some(raw)))
+            .transpose()?;
+        // Validated before the lock so an invalid cadence never reaches the store.
+        let cadence_next_ms = cadence
+            .as_ref()
+            .map(|cadence| compute_next_run_ms(cadence, now_ms))
+            .transpose()?;
+
+        self.mutate_and_persist(|staged| {
+            let record = staged
+                .get_mut(id)
+                .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
+            let before = record.clone();
+            if let Some(model) = model {
+                record.model = model;
+            }
+            if execution_mode.is_some_and(|mode| mode != record.execution_mode)
+                || (target.is_some() && target != record.target_thread_id)
+            {
+                record.legacy_target = false;
+            }
+            if let Some(mode) = execution_mode {
+                record.execution_mode = mode;
+            }
+            if let Some(id) = target {
+                record.target_thread_id = Some(id);
+            }
+            if record.status == ScheduleStatus::Completed && (status.is_some() || cadence.is_some())
+            {
+                return Err(ScheduleError::InvalidInput(
+                    "a completed schedule cannot change status or cadence".into(),
+                ));
+            }
+            if let Some(id) = core_id {
+                record.core_id = (!id.is_empty()).then_some(id);
+            }
+            if let Some(name) = name {
+                record.name = name;
+            }
+            if let Some(prompt) = prompt {
+                record.prompt = prompt;
+            }
+            if let Some(timezone) = timezone {
+                record.timezone = timezone;
+            }
+            if let Some(provider) = provider {
+                record.provider = provider;
+            }
+            if let Some(reasoning_effort) = reasoning_effort {
+                record.reasoning_effort = reasoning_effort;
+            }
+            if let Some(category) = category {
+                record.category = category;
+            }
+            if record.category == ScheduleCategory::ModelCalibration {
+                record.execution_mode = ExecutionMode::Direct;
+            }
+            record.validate_delegate_provider()?;
+            let resumed =
+                status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;
+            if let Some(status) = status {
+                record.status = status;
+            }
+            if let Some(cadence) = cadence {
+                record.cadence = cadence;
+                record.next_run_at_ms = cadence_next_ms;
+            } else if resumed {
+                record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
+            }
+            Ok((*record != before, record.clone()))
+        })
+    }
+}

@@ -1,0 +1,166 @@
+use super::*;
+
+#[test]
+fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
+    let store = ToggleStore::new(temp_root("dashboard-engine"));
+    let (status, providers) = snap_values();
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let send = |body: &Value| {
+        let bytes = body.to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
+        route_with_toggles(
+            &req_bytes("POST", "/api/toggles", &headers, bytes.as_bytes()),
+            &snap,
+            Some(&store),
+            Some(&bearer()),
+            at_now(),
+        )
+    };
+    let mut body = json!({"pq_tls":"hybrid_preferred", "engine_settings":{
+        "disk_free_gb":50, "tailscale_enabled":true, "tailscale_hosts":"pc.tail.ts.net",
+        "phone_https_bridge":false, "parallel_streams":null,
+        "slot_refill":{"enabled":true,"min_active_streams":2},
+        "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
+    }});
+    assert_eq!(send(&body).status, 200);
+    let saved = store.load().unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved.engine_settings).unwrap(),
+        body["engine_settings"]
+    );
+    for (key, value) in [
+        ("disk_free_gb", json!(501)),
+        ("tailscale_hosts", json!("workstation.example.com")),
+        ("controls", json!({"#automationEdit":"private"})),
+        ("parallel_streams", json!(0)),
+    ] {
+        let mut bad = body.clone();
+        bad["engine_settings"][key] = value;
+        assert_eq!(send(&bad).status, 400);
+        assert_eq!(store.load().unwrap(), saved);
+    }
+    body["engine_settings"]["disk_free_gb"] = Value::Null;
+    assert_eq!(send(&body).status, 200);
+    assert_eq!(
+        store.load().unwrap().engine_settings.unwrap().disk_free_gb,
+        None
+    );
+}
+
+#[test]
+fn engine_numeric_limits_match_dashboard_ceiling() {
+    let mut body = json!({"engine_settings":{
+        "disk_free_gb":null, "tailscale_enabled":true, "tailscale_hosts":"",
+        "phone_https_bridge":false, "parallel_streams":100_000,
+        "slot_refill":{"enabled":true,"min_active_streams":100_000},
+        "limits":{"max_concurrent_agents":100_000,"max_open_prs":100_000,"max_backlog_items":100_000}
+    }});
+    let validate = |body: &Value| {
+        serde_json::from_value::<TogglePatch>(body.clone())
+            .unwrap()
+            .validate()
+    };
+    validate(&body).unwrap();
+    for path in [
+        "/parallel_streams",
+        "/slot_refill/min_active_streams",
+        "/limits/max_concurrent_agents",
+        "/limits/max_open_prs",
+        "/limits/max_backlog_items",
+    ] {
+        let field = format!("/engine_settings{path}");
+        *body.pointer_mut(&field).unwrap() = json!(100_001);
+        assert!(validate(&body).is_err(), "{path}");
+        *body.pointer_mut(&field).unwrap() = json!(100_000);
+    }
+}
+
+#[test]
+fn pace_goal_round_trip_and_bounds() {
+    let mut body = json!({"pace_goal":{"selected":0,"profiles":[
+        {"name":"Optimal","strategy":"optimal","weight":75,"budget_usd":0}
+    ]}});
+    let patch = parse_toggle_patch(body.to_string().as_bytes())
+        .ok()
+        .unwrap();
+    let store = ToggleStore::new(temp_root("fw-pace-goal"));
+    store.apply_patch(&patch, 1).unwrap();
+    assert_eq!(store.load().unwrap().pace_goal, patch.pace_goal);
+    body["pace_goal"]["profiles"][0]["weight"] = json!(101);
+    assert!(parse_toggle_patch(body.to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn auto_delegation_round_trip_and_bounds() {
+    let store = ToggleStore::new(temp_root("fw-auto-delegation"));
+    let valid = json!({
+        "auto_delegation": {
+            "enabled": true,
+            "mode": "full",
+            "max_streams": "12",
+            "agent_count": "auto"
+        }
+    });
+    let patch = parse_toggle_patch(valid.to_string().as_bytes()).unwrap();
+    store.apply_patch(&patch, 1).unwrap();
+    assert_eq!(store.load().unwrap().auto_delegation, patch.auto_delegation);
+
+    for invalid in [
+        json!({"auto_delegation": {"enabled": true, "mode": "off", "max_streams": "auto", "agent_count": "auto"}}),
+        json!({"auto_delegation": {"enabled": false, "mode": "smart", "max_streams": "auto", "agent_count": "auto"}}),
+        json!({"auto_delegation": {"enabled": true, "mode": "bogus", "max_streams": "auto", "agent_count": "auto"}}),
+        json!({"auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "0", "agent_count": "auto"}}),
+        json!({"auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "65", "agent_count": "auto"}}),
+        json!({"auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "auto", "agent_count": "unlimited"}}),
+    ] {
+        assert!(parse_toggle_patch(invalid.to_string().as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn build_tempo_round_trip_and_bounds() {
+    let store = ToggleStore::new(temp_root("fw-build-tempo"));
+    for tempo in ["safe", "fast"] {
+        let patch =
+            parse_toggle_patch(json!({"build_tempo": tempo}).to_string().as_bytes()).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        assert_eq!(store.load().unwrap().build_tempo.as_deref(), Some(tempo));
+    }
+    assert!(parse_toggle_patch(json!({"build_tempo": "turbo"}).to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
+    let root = temp_root("fw-maximize-usage");
+    let store = ToggleStore::new(&root);
+    assert!(store.load().unwrap().maximize_usage.is_none());
+    let settings = json!({
+        "enabled": false,
+        "modules": {
+            "kickoff": true, "glidePath": true, "endBurn": false,
+            "cacheBatch": true, "spillover": false
+        }
+    });
+    let body = json!({"maximize_usage": settings}).to_string();
+    let (status, providers) = snap_values();
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let bearer = bearer();
+    let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), body.len());
+    let request = req_bytes("POST", TOGGLES_PATH, &headers, body.as_bytes());
+    let response = route_with_toggles(&request, &snap, Some(&store), Some(&bearer), at_now());
+    assert_eq!(response.status, 200);
+    let reopened = ToggleStore::new(&root);
+    let request = req_bytes("GET", TOGGLES_PATH, &auth_hdr(), b"");
+    let response = route_with_toggles(&request, &snap, Some(&reopened), Some(&bearer), at_now());
+    assert_eq!(
+        parsed_body(&response)["toggles"]["maximize_usage"],
+        settings
+    );
+    fs::remove_dir_all(root).unwrap();
+}

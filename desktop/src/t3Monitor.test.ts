@@ -65,18 +65,19 @@ function mountViews() {
   const stream = document.createElement("div");
   const open = vi.fn();
   const section = (start: string, end: string) => html.slice(html.indexOf(start), html.indexOf(end, html.indexOf(start)));
-  const refresh = new Function("fetch", "listEl", "orchStream", "t3Open", `
+  const refresh = new Function("fetch", "listEl", "orchStream", "t3Open", "loadThread", `
     const activeFilter = "running", searchInput = { value: "" }, isDockedOrch = true, activeThreadId = null;
     const collectRunningItems = () => [], collectOrchestratorOutputItems = () => [];
     const updateFloatingPill = () => renderMainConsoleLiveFeed();
     ${section("function esc(s) {", "\n  }")}
     }
     ${section("function isRunningStatus(st)", "function isCompletedStatus(st)")}
+    ${section("function isScheduledThreadRecord(t)", "const SCHEDULED_SORT_STORAGE_KEY")}
     ${section("const T3_ROOT =", "  t3Monitor();")}
     ${section("function t3Button(", "function t3Render()")}
     ${section("const ORCH_OUTPUTS_COLLAPSED_KEY", 'window.addEventListener("fw:orch-prompt-finished"')}
     return t3Monitor;
-  `)(request, list, stream, open);
+  `)(request, list, stream, open, (tid: string, _b: unknown, thread: unknown) => open(thread || { id: tid }));
   return { list, stream, open, refresh };
 }
 

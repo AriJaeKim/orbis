@@ -203,7 +203,10 @@ pub fn evaluate_keepwarm(
 
     match status.status {
         ColabRuntimeState::Running => return KeepWarmDecision::Healthy,
-        ColabRuntimeState::Starting => return KeepWarmDecision::WaitStarting,
+        // A stop in flight is also a wait: never start over unverified teardown.
+        ColabRuntimeState::Starting | ColabRuntimeState::Stopping => {
+            return KeepWarmDecision::WaitStarting;
+        }
         ColabRuntimeState::Stopped | ColabRuntimeState::Unknown => {}
     }
 
@@ -260,8 +263,11 @@ pub fn compute_backoff(
 /// redirected, corrupt, or non-finite values (never coerces unknown to `0.0`).
 #[must_use]
 pub fn read_colab_balance_for_dir(daemon_dir: &Path) -> Option<f64> {
-    if let Some(balance) = read_colab_balance_file(&daemon_dir.join(COLAB_BALANCE_FILE_NAME)) {
-        return Some(balance);
+    let local = daemon_dir.join(COLAB_BALANCE_FILE_NAME);
+    match std::fs::symlink_metadata(&local) {
+        Ok(_) => return read_colab_balance_file(&local),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
     let skill_dir = daemon_dir.parent().filter(|p| !p.as_os_str().is_empty())?;
     read_colab_balance_file(&skill_dir.join(COLAB_BALANCE_FILE_NAME))
@@ -821,6 +827,9 @@ mod tests {
         fs::create_dir_all(&daemon).unwrap();
 
         assert_eq!(read_colab_balance_for_dir(&daemon), None);
+
+        fs::write(root.join(COLAB_BALANCE_FILE_NAME), br#"{"balance_cu": 42}"#).unwrap();
+        assert_eq!(read_colab_balance_for_dir(&daemon), Some(42.0));
 
         fs::write(daemon.join(COLAB_BALANCE_FILE_NAME), b"{corrupt").unwrap();
         assert_eq!(read_colab_balance_for_dir(&daemon), None);

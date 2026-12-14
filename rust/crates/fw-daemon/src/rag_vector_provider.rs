@@ -24,7 +24,7 @@ use std::{
 /// Vector candidates fetched per requested hit so path demotion can reorder before the cut.
 const CANDIDATE_OVERFETCH: usize = 2;
 /// Directory (under the Fleet Watch dir) holding the sharded compact vector collections.
-const VECTORS_SUBDIR: &str = "index/vectors";
+pub(crate) const VECTORS_SUBDIR: &str = "index/vectors";
 /// Tokens-per-line estimate used when a chunk row carries no token count (matches the lexical probe).
 const FALLBACK_TOKENS_PER_LINE: i64 = 10;
 
@@ -514,6 +514,8 @@ impl CompactCollectionVectorProvider {
                 dbs.push(parent.join("docs.sqlite3"));
             }
         }
+        // Either sibling may be absent. Once configured, a failed open is an error.
+        dbs.retain(|db| db.try_exists().unwrap_or(true));
         Some(Self::new(root, embedder, dbs))
     }
 
@@ -524,51 +526,65 @@ impl CompactCollectionVectorProvider {
         self
     }
 
-    fn previews(&self, digests: &[String], deadline: Instant) -> HashMap<String, ChunkPreview> {
+    fn previews(
+        &self,
+        digests: &[String],
+        project: Option<&str>,
+        deadline: Instant,
+    ) -> Option<HashMap<String, ChunkPreview>> {
         let mut found = HashMap::new();
         let marks = vec!["?"; digests.len()].join(",");
-        let sql = format!(
-            "SELECT embed_digest, file, start_line, end_line, token_estimate
-             FROM chunks WHERE embed_digest IN ({marks})"
-        );
+        let mut checked = false;
         for db in &self.chunk_dbs {
-            let Some(conn) = rag_sqlite::open_readonly_sqlite(db, deadline) else {
+            let conn = rag_sqlite::open_readonly_sqlite(db, deadline)?;
+            // A symbols-only index has no chunks table.
+            let mut schema = conn
+                .prepare("SELECT name FROM pragma_table_info('chunks')")
+                .ok()?;
+            let columns = schema
+                .query_map([], |row| row.get::<_, String>(0))
+                .ok()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .ok()?;
+            if columns.is_empty() {
                 continue;
-            };
-            let source = db
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("index")
-                .to_owned();
-            // A database without a digest-bearing chunks table simply contributes nothing.
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                continue;
-            };
-            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(digests.iter())) else {
-                continue;
-            };
-            while let Ok(Some(row)) = rows.next() {
-                let (Ok(digest), Ok(file)) = (row.get::<_, String>(0), row.get::<_, String>(1))
-                else {
-                    continue;
-                };
-                let start: i64 = row.get(2).unwrap_or(1);
-                let end: i64 = row.get(3).unwrap_or(start);
+            }
+            let scope = ["repo", "root", "source"].into_iter().find(|name| {
+                columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(name))
+            })?;
+            let sql = format!(
+                "SELECT embed_digest, file, start_line, end_line, token_estimate, {scope}
+                 FROM chunks WHERE embed_digest IN ({marks}) AND (?{param} IS NULL OR {scope} COLLATE BINARY = ?{param})",
+                param = digests.len() + 1
+            );
+            let mut stmt = conn.prepare(&sql).ok()?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(
+                    digests.iter().map(|d| Some(d.as_str())).chain([project]),
+                ))
+                .ok()?;
+            while let Some(row) = rows.next().ok()? {
+                let digest = row.get::<_, String>(0).ok()?;
+                let file = row.get::<_, String>(1).ok()?;
+                let start = row.get::<_, Option<i64>>(2).ok()?.unwrap_or(1);
+                let end = row.get::<_, Option<i64>>(3).ok()?.unwrap_or(start);
                 let lines = end.saturating_sub(start).saturating_add(1).max(1);
                 let tokens_est = row
                     .get::<_, Option<i64>>(4)
-                    .ok()
-                    .flatten()
+                    .ok()?
                     .unwrap_or_else(|| lines.saturating_mul(FALLBACK_TOKENS_PER_LINE));
                 found.entry(digest).or_insert(ChunkPreview {
-                    source: source.clone(),
+                    source: row.get(5).ok()?,
                     file,
                     lines,
                     tokens_est,
                 });
             }
+            checked = true;
         }
-        found
+        checked.then_some(found)
     }
 }
 
@@ -616,12 +632,19 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             Err(ShardSearchError::Failed) => return VectorSearch::Fallback(Reason::SearchFailed),
         };
         let digests: Vec<String> = shard_hits.iter().map(|hit| hit.digest.clone()).collect();
-        let previews = if digests.is_empty() {
-            HashMap::new()
-        } else {
-            let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-            self.previews(&digests, deadline)
+        if digests.is_empty() {
+            return VectorSearch::Hits(Vec::new());
+        }
+        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+        let Some(previews) =
+            self.previews(&digests, project.filter(|_| !self.cross_project), deadline)
+        else {
+            return VectorSearch::Fallback(Reason::SearchFailed);
         };
+        let stale = shard_hits
+            .iter()
+            .filter(|h| !previews.contains_key(&h.digest))
+            .count();
         let terms = extract_query_terms(text);
         let mut hits: Vec<RagHitItem> = shard_hits
             .into_iter()
@@ -643,7 +666,7 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
                 .then_with(|| a.path_or_id.cmp(&b.path_or_id))
         });
         hits.truncate(top_k);
-        VectorSearch::Hits(hits)
+        VectorSearch::Verified { hits, stale }
     }
 }
 
@@ -1133,8 +1156,8 @@ mod tests {
         .enumerate()
         {
             conn.execute(
-                "INSERT INTO chunks VALUES (?1,'docs',?2,1,20,'text',80,?3)",
-                params![i as i64 + 1, file, digest],
+                "INSERT INTO chunks VALUES (?1,?4,?2,1,20,'text',80,?3)",
+                params![i as i64 + 1, file, digest, PROJECT],
             )
             .unwrap();
             put_for_test(&vectors, Some(PROJECT), "docs", MODEL, digest, &vector);
@@ -1151,6 +1174,57 @@ mod tests {
             Some(&fw_dir.join("symbols.sqlite3")),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn dynamic_rag_excludes_stale_embeddings_and_reports_remaining_matches() {
+        let root = temp_root("vector-receipt");
+        fixture(&root);
+        let db = Connection::open(root.join("docs.sqlite3")).unwrap();
+        let server = MockServer::start(vec![ok_reply(&[1.0, 0.0, 0.0, 0.0])], Duration::ZERO);
+        let retriever = CompositeLocalRagRetriever::new()
+            .with_vectors(Arc::new(provider(&root, server.embedder())))
+            .with_vector_stage_timeout(OK_BUDGET);
+        let run = || {
+            retriever.retrieve_timed(
+                RagEngineKind::Hybrid,
+                QUERY,
+                Some(PROJECT),
+                5,
+                false,
+                OK_BUDGET,
+            )
+        };
+        assert_eq!(run().1.retrieval.embedding_fresh, Some(true));
+        db.execute(
+            "UPDATE chunks SET embed_digest='replacement' WHERE file='docs/auth.md'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chunks VALUES (3,'other','private.md',1,20,'text',80,'d-auth')",
+            [],
+        )
+        .unwrap();
+        let (outcome, times) = run();
+        let RagRetrievalOutcome::Hits(hits) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path_or_id, "docs/billing.md");
+        assert_eq!(times.retrieval.embedding_fresh, Some(false));
+        assert_eq!(times.retrieval.stale_excluded_count, 1);
+
+        // An unreadable preview query cannot establish that any digest is stale.
+        db.execute("ALTER TABLE chunks RENAME COLUMN file TO unavailable", [])
+            .unwrap();
+        let (_, failed) = run();
+        assert_eq!(
+            failed.vector_fallback_reason,
+            Some(VectorFallbackReason::SearchFailed)
+        );
+        assert_eq!(failed.retrieval.stale_excluded_count, 0);
+        assert_eq!(failed.retrieval.embedding_fresh, None);
     }
 
     #[test]

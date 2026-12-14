@@ -1,0 +1,399 @@
+use super::{
+    MAX_QUERY_TERMS, MAX_THREAD_RAG_DELEGATES, MIN_TERM_LEN, RAG_STAGE_WORKER_THREAD_NAME,
+    RagEngineKind, RagHitItem, RagRetrievalOutcome, RagRetriever, RagStageTimings,
+    RagVectorProvider, VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch,
+    elapsed_ms,
+    retrieval::{fuse, rank_hits},
+};
+use crate::{
+    live_routes::RagBackend,
+    thread_rag::{MIN_SUBSTANTIVE_TERM_CHARS, ThreadRagQuery, is_rag_stopword, search_records},
+    threads::ThreadStore,
+};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+const SCORE_FALLBACK_PROBE: f64 = 1.0;
+
+const STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "when", "where",
+    "which", "have", "does", "should", "could", "would", "please", "help", "can", "you", "are",
+    "was", "were", "will", "just", "only", "also", "then", "than", "your", "our", "their",
+];
+
+/// Production pure-Rust local retriever combining [`ThreadStore`] conversation RAG
+/// and an optional read-only [`RagBackend`] (`symbols.sqlite3` / `docs.sqlite3`).
+#[derive(Clone)]
+pub struct CompositeLocalRagRetriever {
+    thread_state_dir: Option<PathBuf>,
+    rag_backend: Option<Arc<dyn RagBackend>>,
+    vectors: Option<Arc<dyn RagVectorProvider>>,
+    #[cfg(test)]
+    vector_stage_timeout: Duration,
+    federated: Option<Arc<dyn RagRetriever>>,
+}
+
+impl fmt::Debug for CompositeLocalRagRetriever {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompositeLocalRagRetriever")
+            .field("thread_state_dir", &self.thread_state_dir)
+            .field("has_rag_backend", &self.rag_backend.is_some())
+            .field("has_vectors", &self.vectors.is_some())
+            .field("has_federated", &self.federated.is_some())
+            .finish()
+    }
+}
+
+impl CompositeLocalRagRetriever {
+    /// Construct an empty composite retriever (fails open with `Unavailable` until backends are attached).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            thread_state_dir: None,
+            rag_backend: None,
+            vectors: None,
+            #[cfg(test)]
+            vector_stage_timeout: Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
+            federated: None,
+        }
+    }
+
+    /// Attach `<state_dir>` containing `threads.json` for pure-Rust `DocThread` / `Hybrid` retrieval.
+    #[must_use]
+    pub fn with_thread_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.thread_state_dir = Some(dir.into());
+        self
+    }
+
+    /// Attach a read-only [`RagBackend`] (`symbols.sqlite3` / `docs.sqlite3`).
+    #[must_use]
+    pub fn with_rag_backend(mut self, backend: Arc<dyn RagBackend>) -> Self {
+        self.rag_backend = Some(backend);
+        self
+    }
+
+    /// Attach an optional federated peer retriever.
+    #[must_use]
+    pub fn with_federated(mut self, federated: Arc<dyn RagRetriever>) -> Self {
+        self.federated = Some(federated);
+        self
+    }
+
+    /// Attach a vector provider for hybrid BM25 + vector reciprocal-rank fusion.
+    #[must_use]
+    pub fn with_vectors(mut self, provider: Arc<dyn RagVectorProvider>) -> Self {
+        self.vectors = Some(provider);
+        self
+    }
+
+    /// Allow recall tests to tolerate scheduling delays on shared runners.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_vector_stage_timeout(mut self, timeout: Duration) -> Self {
+        self.vector_stage_timeout = timeout;
+        self
+    }
+
+    fn query_threads(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        max_hits: usize,
+        metadata_only: bool,
+    ) -> Option<Vec<RagHitItem>> {
+        let dir = self.thread_state_dir.as_deref()?;
+        let store = ThreadStore::open(dir).ok()?;
+        let threads = store.list_threads().ok()?;
+        let delegates = store
+            .list_delegates()
+            .map(|mut items| {
+                items.truncate(MAX_THREAD_RAG_DELEGATES);
+                items
+            })
+            .unwrap_or_default();
+        if threads.is_empty() && delegates.is_empty() {
+            return None;
+        }
+        let req = ThreadRagQuery {
+            query: query.to_owned(),
+            project_id: project.map(str::to_owned),
+            thread_id: None,
+            role: None,
+            limit: Some(max_hits.max(1)),
+            include_delegates: Some(true),
+        };
+        let res = search_records(&threads, &delegates, &req).ok()?;
+        let hits = res
+            .hits
+            .into_iter()
+            .map(|h| {
+                let snippet = if metadata_only {
+                    format!("title={} role={}", h.thread_title, h.role)
+                } else {
+                    h.snippet
+                };
+                RagHitItem {
+                    source: "thread_rag".to_owned(),
+                    path_or_id: format!("thread:{}", h.thread_id),
+                    kind: h.kind.to_owned(),
+                    score: h.score,
+                    snippet,
+                }
+            })
+            .collect();
+        Some(hits)
+    }
+
+    fn query_index_probe(
+        &self,
+        query: &str,
+        max_hits: usize,
+        symbols_only: bool,
+        project: Option<&str>,
+    ) -> Option<Vec<RagHitItem>> {
+        let backend = self.rag_backend.as_deref()?;
+        let terms = extract_query_terms(query);
+        if terms.is_empty() {
+            return Some(Vec::new());
+        }
+        let report = if let Some(project) = project {
+            backend.probe_project(&terms, project, !symbols_only)
+        } else if symbols_only {
+            backend.probe_symbols_only(&terms)
+        } else {
+            backend.probe(&terms)
+        };
+        if !report.available {
+            return None;
+        }
+        let hits = report
+            .hits
+            .into_iter()
+            .filter(|h| project.is_none_or(|id| h.source == id))
+            .take(max_hits.max(1))
+            .map(|h| RagHitItem {
+                source: if h.source.is_empty() {
+                    "symbol_index".to_owned()
+                } else {
+                    h.source
+                },
+                path_or_id: h.path,
+                kind: h.kind,
+                score: h.score.unwrap_or(SCORE_FALLBACK_PROBE),
+                snippet: format!("lines={} est_tokens={}", h.lines, h.tokens_est),
+            })
+            .collect();
+        Some(hits)
+    }
+}
+
+impl Default for CompositeLocalRagRetriever {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RagRetriever for CompositeLocalRagRetriever {
+    fn index_path(&self) -> Option<&Path> {
+        self.rag_backend.as_deref()?.sync_path()
+    }
+
+    fn retrieve(
+        &self,
+        engine: RagEngineKind,
+        query: &str,
+        project: Option<&str>,
+        max_hits: usize,
+        metadata_only: bool,
+        timeout: Duration,
+    ) -> RagRetrievalOutcome {
+        self.retrieve_timed(engine, query, project, max_hits, metadata_only, timeout)
+            .0
+    }
+
+    fn retrieve_timed(
+        &self,
+        engine: RagEngineKind,
+        query: &str,
+        project: Option<&str>,
+        max_hits: usize,
+        metadata_only: bool,
+        timeout: Duration,
+    ) -> (RagRetrievalOutcome, RagStageTimings) {
+        let mut times = RagStageTimings::default();
+        let started = Instant::now();
+        let outcome = match engine {
+            // No collection file is bound to this generic retriever. Never fall back to vectors.
+            RagEngineKind::TreeIndex => RagRetrievalOutcome::Unavailable,
+            RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
+            RagEngineKind::SymbolAst => {
+                match self.query_index_probe(query, max_hits, true, project) {
+                    Some(hits) => RagRetrievalOutcome::Hits(hits),
+                    None => RagRetrievalOutcome::Unavailable,
+                }
+            }
+            RagEngineKind::DocThread => {
+                match self.query_threads(query, project, max_hits, metadata_only) {
+                    Some(hits) => RagRetrievalOutcome::Hits(hits),
+                    None => RagRetrievalOutcome::Unavailable,
+                }
+            }
+            RagEngineKind::Hybrid => {
+                let probe = self.query_index_probe(query, max_hits, false, project);
+                let threads = self.query_threads(query, project, max_hits, metadata_only);
+                let available = probe.is_some() || threads.is_some();
+                let mut hits = probe.unwrap_or_default();
+                times.retrieval.indexed_present = !hits.is_empty();
+                hits.extend(threads.unwrap_or_default());
+                rank_hits(&mut hits);
+                if self.rag_backend.is_some() || self.thread_state_dir.is_some() {
+                    times.lexical_ms = Some(elapsed_ms(started));
+                }
+                if let Some(provider) = &self.vectors {
+                    let vector_start = Instant::now();
+                    #[cfg(not(test))]
+                    let cap = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS);
+                    #[cfg(test)]
+                    let cap = self.vector_stage_timeout;
+                    let budget = cap.min(timeout.saturating_sub(started.elapsed()));
+                    let top_k = max_hits.max(1);
+                    let result =
+                        run_vector_stage(provider, query, project, metadata_only, top_k, budget);
+                    if let VectorSearch::Verified { hits, stale } = &result {
+                        times.retrieval.stale_excluded_count = *stale;
+                        if *stale > 0 || !hits.is_empty() {
+                            times.retrieval.embedding_fresh = Some(*stale == 0);
+                            times.retrieval.indexed_present = true;
+                        }
+                    }
+                    match result {
+                        VectorSearch::Hits(vectors)
+                        | VectorSearch::Verified { hits: vectors, .. } => {
+                            times.vector_ms = Some(elapsed_ms(vector_start));
+                            times.vector_mode = Some(VectorMode::HybridRrf);
+                            if !vectors.is_empty() {
+                                times.retrieval.indexed_present = true;
+                                let fusion_start = Instant::now();
+                                hits = fuse(hits, vectors);
+                                times.fusion_ms = Some(elapsed_ms(fusion_start));
+                            }
+                        }
+                        VectorSearch::Fallback(reason) => {
+                            if reason == VectorFallbackReason::StageTimeout {
+                                times.vector_ms = Some(elapsed_ms(vector_start));
+                            }
+                            times.vector_mode = Some(VectorMode::LexicalFallback);
+                            times.vector_fallback_reason = Some(reason);
+                        }
+                    }
+                    times.total_ms = Some(elapsed_ms(started));
+                }
+                if !available && hits.is_empty() && !times.retrieval.indexed_present {
+                    return (RagRetrievalOutcome::Unavailable, times);
+                }
+                hits.truncate(max_hits.max(1));
+                RagRetrievalOutcome::Hits(hits)
+            }
+            RagEngineKind::Federated => match self.federated.as_deref() {
+                Some(peer) => {
+                    peer.retrieve(engine, query, project, max_hits, metadata_only, timeout)
+                }
+                None => RagRetrievalOutcome::Unavailable,
+            },
+        };
+        if (engine == RagEngineKind::SymbolAst && self.rag_backend.is_some())
+            || (engine == RagEngineKind::DocThread && self.thread_state_dir.is_some())
+        {
+            times.lexical_ms = Some(elapsed_ms(started));
+        }
+        (outcome, times)
+    }
+}
+
+/// Run one vector search on a worker so a slow embedder or shard scan cannot stall the turn.
+fn run_vector_stage(
+    provider: &Arc<dyn RagVectorProvider>,
+    query: &str,
+    project: Option<&str>,
+    metadata_only: bool,
+    top_k: usize,
+    budget: Duration,
+) -> VectorSearch {
+    if budget.is_zero() {
+        return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
+    }
+    let (tx, rx) = mpsc::channel();
+    let provider = Arc::clone(provider);
+    let (query, project) = (query.to_owned(), project.map(str::to_owned));
+    let spawned = thread::Builder::new()
+        .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
+        .spawn(move || {
+            let _ = tx.send(provider.search(&query, project.as_deref(), metadata_only, top_k));
+        });
+    if spawned.is_err() {
+        return VectorSearch::Fallback(VectorFallbackReason::ProviderFailed);
+    }
+    match rx.recv_timeout(budget) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            VectorSearch::Fallback(VectorFallbackReason::StageTimeout)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            VectorSearch::Fallback(VectorFallbackReason::ProviderFailed)
+        }
+    }
+}
+
+/// Extract bounded, normalized lowercase search terms from a prompt for index probing.
+#[must_use]
+pub fn extract_query_terms(prompt: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let push_term = |raw: &str, seen: &mut BTreeSet<String>, terms: &mut Vec<String>| {
+        let trimmed = raw.trim_matches(|c| c == '_' || c == '-' || c == '.');
+        let min_chars = MIN_TERM_LEN.max(MIN_SUBSTANTIVE_TERM_CHARS);
+        if trimmed.chars().count() < min_chars
+            || STOP_WORDS.contains(&trimmed)
+            || is_rag_stopword(trimmed)
+        {
+            return;
+        }
+        if (trimmed.contains('-') || trimmed.contains('_'))
+            && !trimmed.split(['-', '_', '.']).any(|part| {
+                part.chars().count() >= min_chars
+                    && !STOP_WORDS.contains(&part)
+                    && !is_rag_stopword(part)
+            })
+        {
+            return;
+        }
+        if terms.len() < MAX_QUERY_TERMS && seen.insert(trimmed.to_owned()) {
+            terms.push(trimmed.to_owned());
+        }
+    };
+
+    for ch in prompt.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
+        } else if !current.is_empty() {
+            push_term(&current, &mut seen, &mut terms);
+            current.clear();
+            if terms.len() >= MAX_QUERY_TERMS {
+                break;
+            }
+        }
+    }
+    if !current.is_empty() && terms.len() < MAX_QUERY_TERMS {
+        push_term(&current, &mut seen, &mut terms);
+    }
+    terms
+}

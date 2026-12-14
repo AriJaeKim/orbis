@@ -1,0 +1,337 @@
+//! Schedule requests, records, compact projections and execution modes.
+
+use super::*;
+use std::io;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScheduleError {
+    InvalidInput(String),
+    NotFound(String),
+    CapacityExceeded,
+    /// The manual-run backlog is full; the scheduler tick has not drained it yet.
+    Backlogged,
+    Io(String),
+}
+
+impl std::fmt::Display for ScheduleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid schedule input: {msg}"),
+            Self::NotFound(id) => write!(f, "schedule not found: {id}"),
+            Self::CapacityExceeded => write!(f, "schedule limit ({MAX_SCHEDULES}) reached"),
+            Self::Backlogged => {
+                write!(f, "manual run backlog ({MAX_PENDING_MANUAL_RUNS}) is full")
+            }
+            Self::Io(msg) => write!(f, "schedule store I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ScheduleError {}
+
+impl From<io::Error> for ScheduleError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleCadence {
+    Interval { interval_secs: u64 },
+    Cron { expression: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleStatus {
+    Active,
+    Paused,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleCategory {
+    Autopilot,
+    ModelCalibration,
+    #[default]
+    Custom,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateScheduleRequest {
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
+    pub name: String,
+    pub prompt: String,
+    pub cadence: ScheduleCadence,
+    #[serde(default)]
+    pub category: Option<ScheduleCategory>,
+    #[serde(default)]
+    pub target_thread_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional per-schedule reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub max_iterations: Option<u64>,
+    /// Initial status: `active` (the default) or `paused`.
+    #[serde(default)]
+    pub status: Option<ScheduleStatus>,
+    /// Display-only time zone for previews. Cadences always fire in UTC.
+    #[serde(default, alias = "time_zone")]
+    pub timezone: Option<String>,
+}
+
+/// Request payload for `PATCH /v1/schedules/{id}`. Every field is optional; at
+/// least one must be present. `status` accepts only `active` or `paused`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateScheduleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "schedule_output::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_mode: Option<ExecutionMode>,
+    #[serde(
+        default,
+        deserialize_with = "schedule_output::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub cadence: Option<ScheduleCadence>,
+    #[serde(default)]
+    pub category: Option<ScheduleCategory>,
+    #[serde(default)]
+    pub status: Option<ScheduleStatus>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Display-only time zone for previews; an empty string clears it.
+    #[serde(default, alias = "time_zone")]
+    pub timezone: Option<String>,
+    /// Optional per-schedule reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`);
+    /// an empty string clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ScheduleRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_target: bool,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub cadence: ScheduleCadence,
+    pub status: ScheduleStatus,
+    #[serde(default)]
+    pub category: ScheduleCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-schedule reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u64>,
+    /// Display-only time zone for previews. Cadences always fire in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub run_count: u64,
+    pub created_at_ms: i64,
+    pub next_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    /// Bounded ring of the most recent fired occurrences (oldest first, at most
+    /// [`MAX_RUN_HISTORY`]); each entry stays `Pending` until its outcome is bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_history: Vec<ScheduleRunRecord>,
+}
+
+/// Compact list projection of [`ScheduleRecord`] that omits the full `prompt` body and
+/// exposes `prompt_len` (UTF-8 byte length) plus a bounded single-line `prompt_preview`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CompactScheduleRecord {
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
+    pub id: String,
+    pub name: String,
+    pub prompt_len: usize,
+    pub prompt_preview: String,
+    pub cadence: ScheduleCadence,
+    pub status: ScheduleStatus,
+    #[serde(default)]
+    pub category: ScheduleCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub run_count: u64,
+    pub created_at_ms: i64,
+    pub next_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_history: Vec<ScheduleRunRecord>,
+}
+
+/// Normalize control characters/whitespace and bound a prompt preview to
+/// [`COMPACT_SCHEDULE_PROMPT_PREVIEW_MAX_BYTES`] bytes on a valid UTF-8 boundary.
+pub fn compact_prompt_preview(prompt: &str) -> String {
+    let mut normalized =
+        String::with_capacity(prompt.len().min(COMPACT_SCHEDULE_PROMPT_PREVIEW_MAX_BYTES));
+    let mut prev_space = true;
+    for ch in prompt.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim_end();
+    if trimmed.len() <= COMPACT_SCHEDULE_PROMPT_PREVIEW_MAX_BYTES {
+        return trimmed.to_owned();
+    }
+    let budget = COMPACT_SCHEDULE_PROMPT_PREVIEW_MAX_BYTES
+        .saturating_sub(COMPACT_PROMPT_PREVIEW_ELLIPSIS.len());
+    let mut end = budget.min(trimmed.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = trimmed[..end].trim_end();
+    format!("{prefix}{COMPACT_PROMPT_PREVIEW_ELLIPSIS}")
+}
+
+impl ScheduleRecord {
+    pub(super) fn validate_delegate_provider(&self) -> Result<(), ScheduleError> {
+        if self.execution_mode == ExecutionMode::Delegate
+            && self.provider.as_deref().is_some_and(|p| {
+                p.eq_ignore_ascii_case("bonsai")
+                    || p.eq_ignore_ascii_case("ollama")
+                    || p.eq_ignore_ascii_case("freehand")
+            })
+        {
+            return Err(ScheduleError::InvalidInput(
+                "unsupported delegate provider".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_run_slot(&mut self) -> bool {
+        if self.run_history.len() < MAX_RUN_HISTORY {
+            return true;
+        }
+        let Some(index) = self
+            .run_history
+            .iter()
+            .position(|r| r.status != OccurrenceStatus::Pending)
+        else {
+            return false;
+        };
+        self.run_history.remove(index);
+        true
+    }
+
+    /// Project this record into a compact list row without serializing the full `prompt`.
+    pub fn to_compact(&self) -> CompactScheduleRecord {
+        CompactScheduleRecord {
+            core_id: self.core_id.clone(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            prompt_len: self.prompt.len(),
+            prompt_preview: compact_prompt_preview(&self.prompt),
+            cadence: self.cadence.clone(),
+            status: self.status.clone(),
+            category: self.category,
+            execution_mode: self.execution_mode,
+            target_thread_id: self.target_thread_id.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            max_iterations: self.max_iterations,
+            timezone: self.timezone.clone(),
+            run_count: self.run_count,
+            created_at_ms: self.created_at_ms,
+            next_run_at_ms: self.next_run_at_ms,
+            last_run_at_ms: self.last_run_at_ms,
+            last_outcome: self.last_outcome.clone(),
+            run_history: self.run_history.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DueScheduleRun {
+    #[serde(skip)]
+    pub legacy_target: bool,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
+    pub category: ScheduleCategory,
+    pub schedule_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub target_thread_id: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    pub scheduled_for_ms: i64,
+    pub run_number: u64,
+    /// Stable token binding this firing to its later outcome report; pass it
+    /// back to [`ScheduleStore::record_occurrence_outcome`].
+    pub occurrence_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Console,
+    Delegate,
+    Direct,
+}

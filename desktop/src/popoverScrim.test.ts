@@ -2,16 +2,11 @@
 // the clear-glass canvas. They must use the named elevated dark glass scrim tokens: a near-opaque
 // surface plus a strong backdrop blur, so content behind them never bleeds through. The canvas
 // itself must stay untouched.
+import { readCss } from "./__tests__/readCss";
 import { beforeAll, describe, expect, it } from "vitest";
 
-interface FsReadSync {
-  readFileSync: (path: URL, encoding: "utf8") => string;
-}
-
-async function readCss(relative: string): Promise<string> {
-  const mod = "node:fs";
-  const fs = (await import(/* @vite-ignore */ mod)) as FsReadSync;
-  return fs.readFileSync(new URL(relative, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+async function withoutComments(relative: string): Promise<string> {
+  return (await readCss(relative)).replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
 function ruleBody(css: string, selector: string): string {
@@ -32,9 +27,9 @@ function declarations(body: string): Map<string, string> {
 }
 
 const POPOVERS: Array<[file: string, selector: string]> = [
-  ["./components/orchestrator-page/orchestratorPage.css", ".orch-menu"],
-  ["./components/live-chat/live-chat.css", ".lc-popover"],
-  ["./components/layout-canvas/layout-canvas.css", ".lc-picker-popover"],
+  ["components/orchestrator-page/orchestratorPage.css", ".orch-menu"],
+  ["components/live-chat/live-chat.css", ".lc-popover"],
+  ["components/layout-canvas/layout-canvas.css", ".lc-picker-popover"],
 ];
 
 describe("popover glass scrim", () => {
@@ -42,7 +37,7 @@ describe("popover glass scrim", () => {
   let styles: string;
 
   beforeAll(async () => {
-    styles = await readCss("./styles.css");
+    styles = await withoutComments("styles.css");
     root = declarations(ruleBody(styles, ":root"));
   });
 
@@ -68,7 +63,7 @@ describe("popover glass scrim", () => {
   });
 
   it.each(POPOVERS)("%s %s uses the scrim tokens", async (file, selector) => {
-    const decls = declarations(ruleBody(await readCss(file), selector));
+    const decls = declarations(ruleBody(await withoutComments(file), selector));
     expect(decls.get("background")).toMatch(/^var\(--popover-scrim-bg\b/);
     expect(decls.get("border")).toContain("var(--popover-scrim-border");
     expect(decls.get("backdrop-filter")).toMatch(/^var\(--popover-scrim-filter\b/);

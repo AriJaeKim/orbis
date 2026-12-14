@@ -1,0 +1,200 @@
+#![forbid(unsafe_code)]
+
+use super::{
+    model::{
+        DelegateRun, DelegateState, MAX_DELEGATE_FILE_BYTES, MAX_SUMMARY_BYTES, NewDelegate,
+        STORE_SCHEMA_VERSION, StoreError, StoredDelegate,
+    },
+    store::ThreadStore,
+    validation::{
+        generate_id, parse_strict_record, validate_id, validate_model, validate_provider_name,
+        validate_timestamp, validate_worktree,
+    },
+};
+use crate::storage::{atomic, read, verify_dir_no_reparse};
+use chrono::{DateTime, Utc};
+use std::{fs, io, path::Path};
+
+impl ThreadStore {
+    pub(super) fn write_delegate(&self, delegate: &DelegateRun) -> Result<(), StoreError> {
+        let path = self.delegate_path(&delegate.id)?;
+        let envelope = StoredDelegate {
+            schema_version: STORE_SCHEMA_VERSION,
+            delegate: delegate.clone(),
+        };
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
+        if bytes.len() > MAX_DELEGATE_FILE_BYTES {
+            return Err(StoreError::InvalidInput(
+                "delegate record exceeds maximum storage size".into(),
+            ));
+        }
+        atomic(&path, &bytes, None)?;
+        Ok(())
+    }
+
+    fn read_delegate_file(
+        &self,
+        expected_id: &str,
+        path: &Path,
+    ) -> Result<DelegateRun, StoreError> {
+        let bytes = read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => StoreError::NotFound(format!("delegate {expected_id}")),
+            io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
+            _ => StoreError::Io(e),
+        })?;
+        let stored: StoredDelegate = parse_strict_record(&bytes, MAX_DELEGATE_FILE_BYTES)?;
+        if stored.schema_version != STORE_SCHEMA_VERSION {
+            return Err(StoreError::Corrupt(format!(
+                "unsupported delegate schema_version {}",
+                stored.schema_version
+            )));
+        }
+        let delegate = stored.delegate;
+        validate_id(&delegate.id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if delegate.id != expected_id {
+            return Err(StoreError::Corrupt(
+                "delegate id does not match filename".into(),
+            ));
+        }
+        validate_id(&delegate.parent_thread_id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        validate_timestamp(&delegate.updated_at)?;
+        Ok(delegate)
+    }
+
+    /// Create and atomically persist a new delegate run in [`DelegateState::Starting`].
+    /// Verifies that `parent_thread_id` exists in this store.
+    pub fn create_delegate(
+        &self,
+        input: NewDelegate,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        // Parent thread must exist and be readable.
+        let parent_path = self.thread_path(&input.parent_thread_id)?;
+        let _guard = self.thread_lock()?;
+        let parent = self.load_thread(&input.parent_thread_id, &parent_path)?;
+        if let Some(ids) = self.project_assignment(parent.project_id.as_deref())
+            .map_err(|code| StoreError::InvalidInput(code.into()))?
+            && !ids.is_empty()
+            && !ids.contains(&super::project_assignment::canonical(&input.provider)
+                .map_err(|code| StoreError::InvalidInput(code.into()))?)
+        {
+            return Err(StoreError::InvalidInput("project_provider_not_assigned".into()));
+        }
+        let id = match input.id {
+            Some(id) => {
+                validate_id(&id)?;
+                id
+            }
+            None => generate_id("del")?,
+        };
+        let path = self.delegate_path(&id)?;
+        if crate::storage::regular_exists_no_follow(&path)? {
+            return Err(StoreError::AlreadyExists(format!("delegate {id}")));
+        }
+        let provider = match input.provider.as_str() {
+            "qwen4" | "colab" => input.provider,
+            _ => validate_provider_name(&input.provider)?,
+        };
+        validate_model(&input.model)?;
+        let worktree = validate_worktree(input.worktree)?;
+        let record = DelegateRun {
+            id,
+            parent_thread_id: input.parent_thread_id,
+            provider,
+            model: input.model,
+            worktree,
+            state: DelegateState::Starting,
+            restart_continuation: None,
+            summary: None,
+            updated_at: now.to_rfc3339(),
+        };
+        self.write_delegate(&record)?;
+        Ok(record)
+    }
+
+    /// Fetch one persisted delegate run by ID. Fails closed on malformed JSON or unsafe IDs.
+    pub fn get_delegate(&self, id: &str) -> Result<DelegateRun, StoreError> {
+        let path = self.delegate_path(id)?;
+        self.read_delegate_file(id, &path)
+    }
+
+    /// List all persisted delegate runs, sorted newest-updated first.
+    pub fn list_delegates(&self) -> Result<Vec<DelegateRun>, StoreError> {
+        let mut runs = Vec::new();
+        self.all_delegates(
+            || true,
+            |run| {
+                runs.push(run);
+                true
+            },
+        )?;
+        runs.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(runs)
+    }
+
+    /// Stream records without sorting. An incomplete scan never authorizes cleanup.
+    pub(crate) fn all_delegates(
+        &self,
+        mut within_budget: impl FnMut() -> bool,
+        mut accept: impl FnMut(DelegateRun) -> bool,
+    ) -> Result<bool, StoreError> {
+        verify_dir_no_reparse(&self.delegates_dir)?;
+        for entry in fs::read_dir(&self.delegates_dir)? {
+            if !within_budget() {
+                return Ok(false);
+            }
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Err(StoreError::Corrupt("non-UTF-8 delegate filename".into()));
+            };
+            if name.starts_with(".fw-") && name.ends_with(".tmp") {
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".json") else {
+                continue;
+            };
+            validate_id(stem).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            if !accept(self.read_delegate_file(stem, &path)?) {
+                return Ok(false);
+            }
+        }
+        Ok(within_budget())
+    }
+
+    /// Transition an existing delegate run to a new [`DelegateState`] and persist atomically.
+    pub fn transition_delegate(
+        &self,
+        id: &str,
+        next: DelegateState,
+        summary: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        if let Some(ref s) = summary
+            && s.len() > MAX_SUMMARY_BYTES
+        {
+            return Err(StoreError::InvalidInput(
+                "summary exceeds maximum size".into(),
+            ));
+        }
+        let mut run = self.get_delegate(id)?;
+        if !run.state.can_transition_to(next) {
+            return Err(StoreError::InvalidTransition {
+                from: run.state,
+                to: next,
+            });
+        }
+        run.state = next;
+        if summary.is_some() {
+            run.summary = summary;
+        }
+        run.updated_at = now.to_rfc3339();
+        self.write_delegate(&run)?;
+        Ok(run)
+    }
+}

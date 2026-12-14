@@ -5,21 +5,28 @@ const { join } = require("node:path");
 const html = readFileSync(join(__dirname, "../web/index.html"), "utf8");
 const setup = html.slice(html.indexOf("  function setupAutomation()"), html.indexOf("  function setupHarnesses()"));
 
-async function dashboard() {
+async function dashboard(bearer = "test") {
   const calls = [], controls = {}, fields = {};
   const make = () => ({
     children: [], append(child) { this.children.push(child); },
     replaceChildren() { this.children = []; }, reset() {}, focus() {}
   });
-  const markup = html.slice(html.indexOf('id="automationPanel"'), html.indexOf('id="settingsBuiltinProvidersList"'));
+  const start = html.indexOf('id="automationPanel"');
+  const markup = html.slice(start, html.indexOf("</section>", start));
   for (const [, id] of markup.matchAll(/id="([^"]+)"/g)) controls[id] = make();
   for (const [, name] of markup.matchAll(/name="([^"]+)"/g)) fields[name] = make();
   controls.automationEdit.elements = fields;
+  const fold = { open: true, addEventListener(name, fn) { this[name] = fn; } };
+  controls.automationPanel.closest = () => fold;
+  controls.automationRefresh.click = () => controls.automationRefresh.onclick();
+  controls.automationEdit.hidden = true;
   let approved = false;
   const script = {id:"hello", name:"Hello", path:"hello.py", updated_at_ms:12,
     permissions:{policy:"confirm", enabled:true, timeout_ms:500, allow_env_passthrough:["LANG"]}};
   const timer = {id:"clock", name:"Clock", status:"paused", cadence:{kind:"interval", interval_secs:60}};
   async function fetch(path, options) {
+    assert.equal(options.credentials, "same-origin");
+    if (!bearer) assert.equal(options.headers.Authorization, undefined);
     calls.push([path, options.method, options.body && JSON.parse(options.body)]);
     const data = path.endsWith("/logs") ? {logs:[{timed_out:true, error:"deadline"}]}
       : path.endsWith("/run") ? {result:{success:false, exit_code:7, stderr:"<failed>"}}
@@ -27,8 +34,9 @@ async function dashboard() {
     return {ok:true, text:async () => JSON.stringify(data)};
   }
   new Function("$", "document", "fetch", "confirm", "harnessBearer", "harnessHeaders",
-    setup + "\nsetupAutomation();")(id => controls[id], {createElement:make}, fetch, () => approved, "test", () => ({}));
-  await controls.automationRefresh.onclick();
+    setup + "\nsetupAutomation();")(id => controls[id], {createElement:make}, fetch, () => approved, bearer, () => ({Authorization: "Bearer " + bearer}));
+  if (bearer) await controls.automationRefresh.onclick();
+  else { fold.toggle(); await new Promise(resolve => setImmediate(resolve)); }
   function click(group, label) {
     const children = controls[group + "Rows"].children;
     return children.flatMap(child => [child, ...child.children]).find(b => b.textContent === label).onclick();
@@ -37,6 +45,12 @@ async function dashboard() {
     output:() => controls.automationOutput.textContent,
     save:() => controls.automationEdit.onsubmit({preventDefault(){}})};
 }
+
+test("opening the fold loads scripts and timers without a private bearer", async () => {
+  const ui = await dashboard("");
+  assert.deepEqual(ui.calls.map(call => call[0]), ["/v1/custom-scripts", "/v1/hook-timers"]);
+  assert.equal(ui.output(), "");
+});
 
 test("confirmation gates each invocation and failed output stays text", async () => {
   const ui = await dashboard();

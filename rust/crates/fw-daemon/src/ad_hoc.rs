@@ -41,6 +41,7 @@ use std::{
     fmt, io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -86,6 +87,8 @@ pub const MAX_ADHOC_META_LEN: usize = 128;
 
 const ADHOC_WORKER_THREAD_NAME: &str = "fw-adhoc-worker";
 const ADHOC_PANIC_ERROR: &str = "ad-hoc worker panicked";
+/// Error recorded on a `running` record that no worker in this process owns any more.
+pub const ADHOC_INTERRUPTED_ERROR: &str = "interrupted: worker no longer running (daemon restarted)";
 
 /// Lifecycle status of a detached Ad-Hoc background thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -304,10 +307,27 @@ fn counts_for(threads: &[AdHocThreadRecord]) -> AdHocCounts {
 
 struct ActiveWorkerGuard {
     counter: Arc<AtomicUsize>,
+    live: Arc<Mutex<HashSet<String>>>,
+    id: Option<String>,
+}
+
+impl ActiveWorkerGuard {
+    /// Mark `id` as owned by a live worker until this guard drops (after the record is finalized).
+    fn track(&mut self, id: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.insert(id.to_owned());
+        }
+        self.id = Some(id.to_owned());
+    }
 }
 
 impl Drop for ActiveWorkerGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.id.take()
+            && let Ok(mut live) = self.live.lock()
+        {
+            live.remove(&id);
+        }
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -318,6 +338,7 @@ pub struct AdHocStore {
     state_dir: PathBuf,
     lock: Arc<Mutex<()>>,
     active_workers: Arc<AtomicUsize>,
+    live: Arc<Mutex<HashSet<String>>>,
 }
 
 impl fmt::Debug for AdHocStore {
@@ -337,6 +358,7 @@ impl AdHocStore {
             state_dir: state_dir.into(),
             lock: Arc::new(Mutex::new(())),
             active_workers: Arc::new(AtomicUsize::new(0)),
+            live: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -386,6 +408,36 @@ impl AdHocStore {
         Ok(file)
     }
 
+    /// Fail `running` records no live worker in this process owns (daemon restart, lost finalize),
+    /// so they never stay `running` forever, refuse dismissal and hold capacity.
+    fn load_reconciled(&self) -> Result<AdHocStoreFile, AdHocError> {
+        let mut file = self.read_unlocked()?;
+        let now_ms = Utc::now().timestamp_millis();
+        let mut changed = false;
+        {
+            let live = self
+                .live
+                .lock()
+                .map_err(|_| AdHocError::StoreUnavailable("live mutex poisoned".to_owned()))?;
+            for rec in file
+                .threads
+                .iter_mut()
+                .filter(|rec| rec.status == AdHocStatus::Running && !live.contains(&rec.id))
+            {
+                rec.status = AdHocStatus::Failed;
+                rec.error = Some(ADHOC_INTERRUPTED_ERROR.to_owned());
+                rec.updated_at_ms = now_ms;
+                rec.finished_at_ms = Some(now_ms);
+                rec.duration_ms = u64::try_from(now_ms.saturating_sub(rec.created_at_ms)).ok();
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_unlocked(&file)?;
+        }
+        Ok(file)
+    }
+
     fn write_unlocked(&self, file: &AdHocStoreFile) -> Result<(), AdHocError> {
         ensure_dir_no_reparse(&self.state_dir)
             .map_err(|e| AdHocError::StoreUnavailable(e.to_string()))?;
@@ -405,7 +457,7 @@ impl AdHocStore {
             .lock
             .lock()
             .map_err(|_| AdHocError::StoreUnavailable("store mutex poisoned".to_owned()))?;
-        let file = self.read_unlocked()?;
+        let file = self.load_reconciled()?;
         let mut filtered: Vec<AdHocThreadRecord> = file
             .threads
             .into_iter()
@@ -426,7 +478,7 @@ impl AdHocStore {
             .lock
             .lock()
             .map_err(|_| AdHocError::StoreUnavailable("store mutex poisoned".to_owned()))?;
-        let file = self.read_unlocked()?;
+        let file = self.load_reconciled()?;
         file.threads
             .into_iter()
             .find(|item| item.id == id)
@@ -442,7 +494,7 @@ impl AdHocStore {
             .lock
             .lock()
             .map_err(|_| AdHocError::StoreUnavailable("store mutex poisoned".to_owned()))?;
-        let mut file = self.read_unlocked()?;
+        let mut file = self.load_reconciled()?;
         let Some(pos) = file.threads.iter().position(|item| item.id == id) else {
             return Err(AdHocError::NotFound);
         };
@@ -458,7 +510,7 @@ impl AdHocStore {
             .lock
             .lock()
             .map_err(|_| AdHocError::StoreUnavailable("store mutex poisoned".to_owned()))?;
-        let mut file = self.read_unlocked()?;
+        let mut file = self.load_reconciled()?;
         if file.threads.len() >= MAX_ADHOC_THREADS {
             // Evict the oldest terminal record; fail closed if all slots are still running.
             if let Some(evict_idx) = file
@@ -529,6 +581,8 @@ impl AdHocStore {
                 Ok(_) => {
                     return Ok(ActiveWorkerGuard {
                         counter: Arc::clone(&self.active_workers),
+                        live: Arc::clone(&self.live),
+                        id: None,
                     });
                 }
                 Err(actual) => current = actual,
@@ -547,7 +601,7 @@ impl AdHocStore {
         provider_eval: Option<&ProviderEvalStore>,
         now: DateTime<Utc>,
     ) -> Result<AdHocThreadRecord, AdHocError> {
-        let prompt = req.prompt.trim().to_owned();
+        let mut prompt = req.prompt.trim().to_owned();
         if prompt.is_empty() {
             return Err(AdHocError::InvalidInput("empty_prompt"));
         }
@@ -677,6 +731,11 @@ impl AdHocStore {
         let dynamic_rag: Option<Arc<DynamicRagStage>> =
             config.and_then(|cfg| cfg.dynamic_rag.clone());
 
+        let prompt_preview = bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS);
+        executor.append_project_rules(project.as_deref(), &mut prompt);
+        if prompt.len() > MAX_ADHOC_PROMPT_BYTES {
+            return Err(AdHocError::InvalidInput("prompt_too_large"));
+        }
         let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
         let has_image = req.attachments.iter().any(is_image_attachment);
         let local_auto_fallback = executor.supports_local_auto_fallback();
@@ -805,7 +864,7 @@ impl AdHocStore {
         if has_image && !is_vision_provider(&provider) {
             return Err(AdHocError::Vision(vision_unavailable()));
         }
-        let worker_guard = self.try_reserve_worker_slot()?;
+        let mut worker_guard = self.try_reserve_worker_slot()?;
         let (attachments, _) = prepare_prompt_attachments(
             req.attachments,
             config.and_then(|cfg| cfg.uploads_dir.as_deref()),
@@ -813,11 +872,13 @@ impl AdHocStore {
         ).map_err(AdHocError::Attachment)?;
         let n = nonce().map_err(|e| AdHocError::StoreUnavailable(e.to_string()))?;
         let thread_id = format!("adhoc_{n}");
+        // Tracked before the record is persisted so a concurrent read never fails it as orphaned.
+        worker_guard.track(&thread_id);
         let now_ms = now.timestamp_millis();
         let record = AdHocThreadRecord {
             id: thread_id.clone(),
             prompt_id: prompt_id.clone(),
-            prompt_preview: bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS),
+            prompt_preview,
             project: project.clone(),
             provider: provider.clone(),
             model: resolved_model.clone(),
@@ -1430,6 +1491,49 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         store.dismiss(&rec.id).expect("dismiss after completion");
+    }
+
+    #[test]
+    fn orphaned_running_record_is_failed_dismissable_and_frees_capacity() {
+        let dir = crate::storage::tests::temp_root("fw-adhoc-orphan");
+        let orphan = json!({"id": "adhoc_orphan", "prompt_id": "adhoc_p_orphan", "prompt_preview": "left running",
+            "provider": "qwen4_local", "status": "running", "created_at_ms": 1_000, "updated_at_ms": 1_000});
+        let threads: Vec<Value> = (0..MAX_ADHOC_THREADS)
+            .map(|i| { let mut rec = orphan.clone(); rec["id"] = json!(format!("adhoc_orphan_{i}")); rec })
+            .collect();
+        std::fs::write(
+            dir.join(ADHOC_THREADS_FILE_NAME),
+            serde_json::to_vec(&json!({"schema_version": ADHOC_SCHEMA_VERSION, "threads": threads})).unwrap(),
+        ).unwrap();
+        // A restarted daemon owns none of these workers: every record reads back as failed.
+        let store = AdHocStore::new(&dir);
+        let (threads, counts) = store.list(None, None).expect("list");
+        assert_eq!((counts.running, counts.failed), (0, MAX_ADHOC_THREADS));
+        assert!(threads.iter().all(|t| t.error.as_deref() == Some(ADHOC_INTERRUPTED_ERROR) && t.finished_at_ms.is_some()));
+        let reread = AdHocStore::new(&dir).get("adhoc_orphan_0").expect("persisted");
+        assert_eq!(reread.status, AdHocStatus::Failed);
+        store.dismiss("adhoc_orphan_0").expect("orphan dismissable");
+
+        // A full store of orphans no longer blocks new work, and a live worker is never reconciled.
+        let (status, providers) = dummy_snap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        let (entered, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let web_host = WebHostConfig::new().with_prompt_executor(Arc::new(BlockingExecutor {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+        let req: AdHocCreateRequest =
+            serde_json::from_value(json!({"prompt": "after restart", "provider": "qwen4_local"})).unwrap();
+        let rec = store.spawn_detached(req, &snap, Some(&web_host), None, None, Utc::now()).expect("spawn");
+        entered.wait();
+        assert_eq!(store.get(&rec.id).unwrap().status, AdHocStatus::Running);
+        release.wait();
+        for _ in 0..100 {
+            if store.get(&rec.id).unwrap().status.is_terminal() { break; }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store.get(&rec.id).unwrap().status, AdHocStatus::Completed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::{
         CATEGORY_TESTING_VERIFICATION, ClassifyPromptResponse, PeerRole,
         RiskLevel as PolicyRiskLevel, validate_peer_id,
     },
+    model_drift::routing::{LiveSnapshot, effective_capability_score},
     provider_eval::{BASELINE_OUTCOME_SCORE, ProviderCapabilitiesFile},
 };
 use serde::{Deserialize, Serialize};
@@ -316,6 +317,25 @@ impl LocalConcurrencyTracker {
         })
     }
 
+    /// Reserve across all local endpoints before persisting an automatic delegate.
+    pub(crate) fn reserve_local_delegate(
+        self: &Arc<Self>,
+        base_url: &str,
+        limit: usize,
+    ) -> Option<LocalConcurrencyPermit> {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.local_in_flight.values().sum::<usize>() >= limit
+            || guard.local_in_flight.get(base_url).copied().unwrap_or_default() >= self.max_concurrent
+        {
+            return None;
+        }
+        *guard.local_in_flight.entry(base_url.to_owned()).or_default() += 1;
+        Some(LocalConcurrencyPermit {
+            tracker: Arc::clone(self),
+            kind: ConcurrencyPermitKind::Local(base_url.to_owned()),
+        })
+    }
+
     /// Try to acquire the global Colab in-flight work slot using `self.max_concurrent_colab`.
     /// Returns `None` when saturated.
     pub fn try_acquire_colab(self: &Arc<Self>) -> Option<LocalConcurrencyPermit> {
@@ -460,6 +480,7 @@ pub struct AutoRoutePolicy {
     pub allowed_providers: Vec<String>,
     pub max_concurrent_local_requests: usize,
     pub capability_scores: BTreeMap<(String, String), f64>,
+    pub(crate) drift: BTreeMap<(String, String), LiveSnapshot>,
     pub(crate) calibration: crate::calibration::Rankings,
     pub(crate) task_routing_applied: bool,
 }
@@ -478,6 +499,7 @@ impl Default for AutoRoutePolicy {
             ],
             max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
             capability_scores: BTreeMap::new(),
+            drift: BTreeMap::new(),
             calibration: Default::default(),
             task_routing_applied: false,
         }
@@ -504,6 +526,22 @@ impl AutoRoutePolicy {
             && let Some(store) = eval_store
         {
             route.calibration = crate::calibration::Rankings::load(store.state_dir(), now);
+            if let Ok(file) = store.drift().load()
+                && file.config.enabled
+            {
+                for entry in file.models.values() {
+                    let key = || (entry.provider.clone(), entry.model.clone());
+                    let snapshot = || file.snapshot(entry, now.timestamp_millis());
+                    if entry.task_kind == route.category {
+                        route.drift.insert(key(), snapshot());
+                    } else if route.category == CATEGORY_GENERAL_CHAT
+                        && entry.task_kind == crate::model_drift::store::DEFAULT_TASK_KIND
+                    {
+                        // Uncategorized outcomes are a fallback only for general chat.
+                        route.drift.entry(key()).or_insert_with(snapshot);
+                    }
+                }
+            }
         }
         route
     }
@@ -546,6 +584,7 @@ impl AutoRoutePolicy {
             max_concurrent_local_requests: policy.resource_guards.max_concurrent_local_requests
                 as usize,
             capability_scores,
+            drift: BTreeMap::new(),
             calibration: Default::default(),
             task_routing_applied: false,
         }
@@ -562,6 +601,7 @@ impl AutoRoutePolicy {
             allowed_providers: vec!["cloud".to_owned()],
             max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
             capability_scores: BTreeMap::new(),
+            drift: BTreeMap::new(),
             calibration: Default::default(),
             task_routing_applied: false,
         }
@@ -623,6 +663,14 @@ impl AutoRoutePolicy {
             .is_none_or(|score| score.is_finite() && score >= MIN_AUTO_CAPABILITY_SCORE)
     }
 
+    pub(crate) fn drift_score(&self, provider: &str, model: &str, prior: f64) -> f64 {
+        if self.drift.is_empty() {
+            return prior;
+        }
+        let live = self.drift.get(&(provider.to_owned(), model.to_owned()));
+        effective_capability_score(prior, live)
+    }
+
     /// Filter candidates by `allows_endpoint` + [`MIN_AUTO_CAPABILITY_SCORE`] and
     /// stable-sort higher-scoring candidates ahead of lower-scoring ones within a tier.
     pub fn order_tier_candidates<'a, T>(
@@ -644,6 +692,12 @@ impl AutoRoutePolicy {
                     .capability_score(provider, model)
                     .filter(|s| s.is_finite())
                     .unwrap_or(BASELINE_OUTCOME_SCORE);
+                // Drift can reorder peers, never change the capability floor or a pin.
+                let score = if model_override.is_none() {
+                    self.drift_score(provider, model, score)
+                } else {
+                    score
+                };
                 Some((item, score))
             })
             .collect();
@@ -1005,6 +1059,25 @@ mod tests {
                 model: "qwen4-colab".into(),
             },
         ]
+    }
+
+    #[test]
+    fn auto_delegate_reservations_are_atomic_across_endpoints() {
+        let tracker = Arc::new(LocalConcurrencyTracker::new(2));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers = ["a", "b"].map(|endpoint| {
+            let tracker = tracker.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                tracker.reserve_local_delegate(endpoint, 1)
+            })
+        });
+        let permits = workers.map(|worker| worker.join().unwrap());
+        assert_eq!(permits.iter().flatten().count(), 1);
+        assert_eq!(tracker.local_in_flight_total(), 1);
+        drop(permits);
+        assert!(tracker.reserve_local_delegate("c", 1).is_some());
     }
 
     #[test]

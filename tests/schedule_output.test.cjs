@@ -1,0 +1,232 @@
+﻿"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const slice = (a,b) => html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
+const scheduleSource = slice("function scheduleActivity(", "function collectScheduledItems(")
+  + slice("function openScheduleAsThread(", "function collectSubagentEntries(");
+function el(tag, className, textContent) {
+  return { tag, className, textContent, dataset:{}, children:[], style:{}, classList:{toggle(){}},
+    append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
+    replaceChildren(...items){ this.children=items; }, get options(){ return this.children; },
+    addEventListener(name,fn){ this[name]=fn; }, setAttribute(){}, close(){} };
+}
+const document = { createElement:el, body:el("body") };
+test("schedule detail renders complete replies and preserves collapse data and legacy fallback",async()=>{
+  const streamEl = el("div");
+  const full = "First line\n\t東京🪐\n".repeat(250);
+  const legacy = { id:"daily", name:full };
+  const firstRun = {run_number:1,summary:"old",output:""};
+  const context = { document,streamEl,window:{},activeThreadId:"other",MAIN_CONSOLE_ID:"main-console",
+    allSchedules:[legacy],allThreads:[],renderThreadList(){},setDrawerOpen(){},
+    titleEl:el("span"),orchTitleEl:el("h2"),srcTagEl:null,isDockedOrch:false,
+    fetchChatList:async url=>{
+      assert.equal(url,"/v1/schedules/daily");
+      return {schedule:{run_history:[firstRun,{run_number:2,occurrence_id:"occ:daily:2:1",summary:"preview",output:full}]}};
+    }};
+  const open=vm.runInNewContext(scheduleSource+";openScheduleAsThread",context);
+  await open("daily","");
+  for (const header of [context.titleEl,context.orchTitleEl]) assert.equal(header.children[0].textContent,full);
+  const [first,last]=streamEl.children;
+  assert.equal(first.children[1].textContent,"old");
+  assert.equal(last.children[1].textContent,full);
+  assert.equal(last.dataset.rawMessage,full);
+  assert.equal(last.dataset.replyId,"occ:daily:2:1");
+  assert.match(last.children[0].textContent,/Run #2/);
+  streamEl.replaceChildren();
+  legacy.run_history=[firstRun];
+  context.fetchChatList=async()=>{throw Error("legacy daemon");};
+  await open("daily","");
+  assert.equal(streamEl.children[0].dataset.rawMessage,"old");
+});
+test("drawer schedules load full artifacts without discarding previews or trusting file paths", async () => {
+  const streamEl = el("div"), requests = [];
+  const output = "inline preview";
+  const run = { output, summary:"short", truncated:true, artifact_ref:"never/fetch/this.full" };
+  const runs = [
+    {...run, run_number:1}, {...run, run_number:2}, {...run, run_number:3},
+    {...run, run_number:4, truncated:false}, {...run, run_number:5, artifact_ref:null},
+    {...run, run_number:null}, {...run, run_number:6}
+  ];
+  const full = "東京 <example>\n".repeat(9000) + "FINAL";
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const context = {
+    document, streamEl, window:{}, activeThreadId:"other", MAIN_CONSOLE_ID:"main-console",
+    allSchedules:[], allThreads:[], renderThreadList(){}, setDrawerOpen(){},
+    collectScheduledItems:()=>[{_scheduleObj:{id:"daily", run_history:[{summary:"stale"}]}}],
+    titleEl:null, orchTitleEl:null, srcTagEl:null, isDockedOrch:false,
+    fetchChatList:async url=>{
+      requests.push(url);
+      if (url === "/v1/schedules/daily") return {schedule:{run_history:runs}};
+      if (url.endsWith("/1/artifact")) return pending;
+      if (url.endsWith("/2/artifact")) throw Error("unavailable");
+      if (url.endsWith("/3/artifact")) return {output:"start … end", artifact_truncated:true};
+      return {output, truncated:true}; // Pruned between detail and artifact requests.
+    }
+  };
+  const open = vm.runInNewContext(scheduleSource
+    + ";openScheduleAsThread", context);
+  await open("daily");
+  assert.deepEqual(requests, ["/v1/schedules/daily", ...[1,2,3,6].map(n=>"/v1/schedules/daily/runs/"+n+"/artifact")]);
+  const [first, failed, clipped, complete, expired, unnumbered, pruned] = streamEl.children;
+  assert.match(first.children[0].textContent, /Loading full output/);
+  assert.equal(first.children[1].textContent, output);
+  finish({output:full, truncated:true, artifact_truncated:false});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first.children[1].textContent, full);
+  assert.equal(first.dataset.rawMessage, full);
+  assert.doesNotMatch(first.children[0].textContent, /Loading|clipped|unavailable/);
+  assert.doesNotMatch(complete.children[0].textContent, /unavailable/);
+  for (const row of [failed, expired, unnumbered, pruned]) {
+    assert.equal(row.children[1].textContent, output);
+    assert.equal(row.dataset.rawMessage, output);
+    assert.match(row.children[0].textContent, /unavailable/);
+  }
+  assert.equal(clipped.children[1].textContent, "start … end");
+  assert.match(clipped.children[0].textContent, /clipped at 4 MiB/);
+});
+test("console and delegate labels default to the main thread",()=>{
+  const label=vm.runInNewContext(slice("function fwsOutputLabel(", "function openScheduleActionMenu(")+";fwsOutputLabel");
+  assert.equal(label({execution_mode:"console"}),"main-console");
+  assert.equal(label({execution_mode:"delegate",target_thread_id:""}),"Delegate \u00b7 main-console");
+});
+test("native schedule editor sends console defaults and round-trips all modes",async()=>{
+  const fields={}, calls=[];
+  const ctx={document,el,$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
+    fwsField:(label,input)=>fields[label]=input,fwsToast(){},fwsRefresh(){},fwsEnabled:s=>s.status==="active",
+    fwsCall:(...args)=>calls.push(args),FWS:{presets:[],providers:["auto","bonsai","ollama","codex"],providerLabels:{},units:[["hours",3600]],promptMaxBytes:8192}};
+  const dialog=vm.runInNewContext(slice("function fwsBuildDialog()", "function fwsOpenDialog(")+";fwsBuildDialog()",ctx);
+  dialog.fwsLoad(null);
+  const submit=()=>dialog.children[0].submit({preventDefault(){}});
+  const mode=fields["Execution Mode"];
+  assert.deepEqual(mode.options.map(o=>o.textContent),["Main Console","Subagent (Delegate)","Direct CLI"]);
+  fields.Title.value="Daily"; fields.Prompt.value="Run";
+  await submit();
+  assert.equal(calls[0][0],"POST");
+  assert.equal(calls[0][2].execution_mode,"console");
+  assert.equal(calls[0][2].target_thread_id,"main-console");
+  assert.equal(calls[0][2].cadence.interval_secs,3600);
+  dialog.fwsLoad({...calls[0][2],id:"daily",execution_mode:"delegate",target_thread_id:"team"});
+  assert.equal(mode.value,"delegate");
+  const provider=fields.Provider;
+  const choices=()=>provider.options.filter(o=>!o.hidden && !o.disabled).map(o=>o.value);
+  assert.deepEqual(choices(),["auto","codex"]);
+  mode.value="console"; mode.change();
+  assert.deepEqual(choices(),["auto","bonsai","ollama","codex"]);
+  provider.value="ollama"; fields.Model.value="qwen4-35b";
+  mode.value="delegate"; mode.change();
+  assert.equal(provider.value,"auto");
+  assert.equal(fields.Model.value,"");
+  assert.equal(fields["Target Thread"].value,"team");
+  mode.value="direct"; fields["Target Thread"].value="another";
+  await submit();
+  assert.equal(calls[1][0],"PATCH");
+  assert.equal(calls[1][1],"/daily");
+  assert.equal(calls[1][2].execution_mode,"direct");
+  assert.equal(calls[1][2].target_thread_id,"another");
+});
+
+test("custom schedules filter Delegate providers and keep rejected edits open", async () => {
+  const fields = [{key:"provider",type:"provider_select"},
+    {key:"execution_mode",type:"select",options:["console","delegate","direct"]}];
+  const feedback = [];
+  const ctx = {
+    document:{...document,querySelector:()=>null}, dlgFields:el("div"), dlgSaveBtn:{},
+    DOMAIN_SCHEMAS:{schedules:{fields,supportsDaemonApi:true}}, activeDomain:"schedules",
+    activeEditingId:null, dlgEnabledToggle:null, readStore:()=>({}), slugify:s=>s,
+    getProviderOptions:()=>["auto","bonsai","ollama","codex"].map(value=>({value,label:value})),
+    parseScheduleCadence:()=>({every_secs:60}), setFeedback:(...args)=>feedback.push(args),
+    apiJson:async()=>({ok:false,status:400,data:{error:{message:"Unsupported provider"}}}),
+    writeStore:()=>assert.fail("rejected edits must not be saved locally"),
+    closeModal:()=>assert.fail("keep the modal open")
+  };
+  vm.runInNewContext(slice("function buildFormFields(domainKey,", "function openCustomConfigModal(")
+    + slice("async function saveActiveModalEntry(", "async function toggleCustomEntry("), ctx);
+  ctx.buildFormFields("schedules",{execution_mode:"delegate",provider:"bonsai"});
+  const {provider,execution_mode:mode} = ctx.activeFieldControls;
+  const choices = ()=>provider.options.filter(o=>!o.hidden && !o.disabled).map(o=>o.value);
+  assert.deepEqual(choices(),["auto","codex"]);
+  assert.equal(provider.value,"auto");
+  mode.value="direct"; mode.change();
+  assert.equal(choices().length,4);
+  provider.value="ollama"; mode.value="delegate"; mode.change();
+  assert.equal(provider.value,"auto");
+  await ctx.saveActiveModalEntry();
+  assert.match(feedback.at(-1)[0],/400.*Unsupported provider/);
+  assert.equal(feedback.at(-1)[1],"is-err");
+  assert.equal(ctx.dlgSaveBtn.disabled,false);
+});
+
+test("Schedules opens the linked chat while retaining separate menu and keyboard controls", () => {
+  const opened = [], menus = [];
+  const ctx = {
+    FWX_W4_DEMO:false, window:{__fwLoadChatThread:(...args)=>opened.push(args)},
+    fwsBtn:(_label,_cls,click)=>({click}), openScheduleActionMenu:(kind, item)=>menus.push([kind,item])
+  };
+  const wire = vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu(")+"wireScheduleRow",ctx);
+  const native = {id:"night", target_thread_id:"shared"}, t3 = {task_id:"daily",thread_id:"child",last_run_status:"running"};
+  for (const [kind, item] of [["fw",native],["t3",t3]]) {
+    const row = el("div"), right = el("div");
+    wire(row, right, kind, item, "Task");
+    right.children[0].click({stopPropagation(){}});
+    row.keydown({target:right.children[0], key:"Enter"});
+    row.keydown({target:row, key:"Enter", preventDefault(){}});
+    assert.equal(row.dataset.runSchedule, kind === "fw" ? native.id : undefined);
+  }
+  assert.deepEqual(menus,[["fw",native],["t3",t3]]);
+  assert.deepEqual(opened.map(args=>args[0]),["schedule:night","t3:child"]);
+  assert.equal(opened[0][3].schedule,native);
+  assert.equal(opened[1][2].status,"running");
+});
+
+test("Fleet keeps full native and T3 names, destinations and run summaries", () => {
+  const name = "????".repeat(60), output = "destination".repeat(40), summary = (name + "\n").repeat(6);
+  const list = el("div");
+  const context = { el, document, CFG:{schedMax:10}, T3S:{}, FWX_W4_DEMO:true,
+    $:()=>({querySelector:sel=>sel.endsWith("list") ? list : el("span")}),
+    t3SchedLabel:()=>"daily", fwsCadenceLabel:()=>"daily", fwsOutputLabel:s=>s.output_thread,
+    fwsEnabled:()=>false, fwsIsoFrom:()=>null, FWS:{nameMax:96} };
+  vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu("), Object.assign(context, { fwsBtn: el }));
+  const render = vm.runInNewContext(slice("function renderSched(st,", "function t3LocalInput(")+"renderSched",context);
+  render({items:[{task_id:"t3",title:name,output_thread:output}]});
+  const native = vm.runInNewContext(slice("const renderRow = (s) =>", "const validItems = items.filter")+"renderRow",context);
+  for (const row of [list.children[0],native({id:"fw",name,output_thread:output})]) {
+    const [title,sub] = row.children[0].children;
+    assert.equal(title.textContent,name);
+    assert.ok(sub.textContent.includes(output));
+  }
+  for (const isFw of [true,false]) {
+    const wrap = el("div");
+    vm.runInNewContext(slice("const summaryText = isFw", 'const acts = el("div", "fws-menu-actions"'),
+      { el, wrap, isFw, item:isFw ? {last_run_summary:summary} : {last_run_error:summary} });
+    assert.equal(wrap.children[0].textContent,summary);
+  }
+});
+
+test("orchestrator disclosure follows the thread action and toggles only the reply", () => {
+  const action = el("button"), body = el("div", "orch-feed-body", "Details");
+  const row = el("article", "orch-feed-output"), toolbar = el("button");
+  row.classList.contains = name => name === row.className;
+  action.hidden = false;
+  row.append(action);
+  action.append(body);
+  body.closest = () => null;
+  row.querySelector = () => body;
+  const stream = { querySelectorAll: () => [row] };
+  const doc = { createElement: el, getElementById: id => id === "orchStream" ? stream : toolbar };
+  vm.runInNewContext(slice('<script id="orchReplyDisclosure">', '</script>').replace(/^[^>]*>/, ""), {
+    document: doc, window: {}, MutationObserver: class { observe() {} }
+  });
+  const [first, toggle, preview] = row.children;
+  assert.equal(first, action);
+  assert.equal(toggle.className, "reply-toggle");
+  assert.equal(preview.hidden, true);
+  toggle.click();
+  assert.equal(body.hidden, true);
+  assert.equal(preview.hidden, false);
+  assert.equal(action.hidden, false);
+  toggle.click();
+  assert.equal(body.hidden, false);
+});

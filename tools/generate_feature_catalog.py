@@ -1,0 +1,281 @@
+"""Generate the Orbis feature catalog from public source declarations."""
+from collections import defaultdict
+from pathlib import Path
+import re
+import sys
+
+# Isolated script execution (-I) omits the repository from sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import feature_reality, generate_architecture_map as atlas
+
+ROOT = atlas.ROOT
+OUTPUT = ROOT / "docs/FEATURE_CATALOG.md"
+DAEMON = atlas.CRATES / "fw-daemon/src"
+DESKTOP = ROOT / "desktop/src"
+codes, table = atlas.codes, atlas.table
+
+# Editorial groupings only. Each row needs matching dispatch entries. More
+# specific prefixes win, including when the general group comes first.
+PLATFORM = "Core Platform & Control Plane"
+ROUTING = "Multi-Agent Orchestration & Routing"
+ECONOMICS = "Token Economics, Meters & Pacing"
+KNOWLEDGE = "RAG, Knowledge & Memory"
+GOVERNANCE = "Governance, Safety & Review"
+
+DOMAINS = {
+    PLATFORM: {
+        "Authentication & sessions": "auth devices",
+        "Tailscale & Serve proxy": "tailscale",
+        "Updater & rollback": "updater",
+        "Diagnostics & health": "diagnostics health ready status telemetry",
+        "Licensing": "license",
+        "Secrets request flow": "secrets",
+        "SSE events": "events/stream",
+        "Worktrees": "worktrees",
+        "PR watch & CI": "prs",
+        "Workspace files & Git": "workspace",
+        "Fleet & dashboard": "fleet dashboard live",
+        "Import & export": "import export",
+        "Standalone cutover": "standalone cutover",
+        "Preview": "preview",
+        "Attachments & transcription": "attachments transcribe",
+        "Feature requests & backlog": "feature-requests backlog",
+        "Runtime switches & capabilities": "toggles capabilities",
+    },
+    ROUTING: {
+        "Auto-delegation & resource guards": "auto delegates",
+        "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
+        "Dispatch evaluation & ledger": "dispatch",
+        "Multi-provider adapters & models": "providers models local-llm",
+        "Custom harnesses": "harness harnesses",
+        "Polymath Packs": "packs",
+        "Schedules": "schedules fw-schedules",
+        "24/7 improvement loops": "loops",
+        "Coach loop & lessons": "coach",
+        "T3 bridge": "t3 integrations/t3",
+        "Threads & output": "thread threads thread-output",
+        "Wake delivery": "wake",
+        "MCP servers": "mcp",
+        "Experiments": "experiments",
+    },
+    ECONOMICS: {
+        "Usage meters & token economics": "token-economics",
+        "Pacing modes": "pacing providers/pacing-mode",
+        "Delegation balance policy": "delegation/balance",
+        "Colab pacing": "colab/pacing",
+        "Colab runtime": "colab",
+    },
+    KNOWLEDGE: {
+        "Retrieval & collections": "rag",
+        "Incremental sync": "rag/sync",
+        "Memory files": "memory-files",
+        "Thread search": "rag/threads/search",
+        "Context policy": "context-policy",
+        "Projects": "projects",
+    },
+    GOVERNANCE: {
+        "File visibility policy": "file-policy",
+        "Hooks, timers & scripts": "hooks hook-timers custom-scripts scripts",
+        "Grants": "grants",
+        "Review process": "review-process reviews",
+        "Verification gates & regression": "verify regression",
+    },
+}
+
+
+def capabilities(paths):
+    index = {prefix: (heading, label) for heading, groups in DOMAINS.items()
+             for label, prefixes in groups.items() for prefix in prefixes.split()}
+    rows = defaultdict(list)
+    for path in sorted(paths):
+        topic = path.split("/", 2)[2].rstrip("/")
+        while topic and topic not in index:
+            topic = topic.rpartition("/")[0]
+        rows[index.get(topic, ("Other API surfaces", path.split("/")[2]))].append(path)
+    for heading in [*DOMAINS, "Other API surfaces"]:
+        entries = [[label, codes(routes)] for (domain, label), routes in rows.items() if domain == heading]
+        if entries:
+            yield heading, table(["Capability", "API entry points"], sorted(entries))
+
+
+def declarations():
+    harness = atlas.production(atlas.CRATES / "fw-core/src/harness_adapter.rs")
+    kinds = harness.split("pub enum HarnessKind {", 1)[1].split("}", 1)[0]
+    packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
+    modes = atlas.production(DAEMON / "toggles" / "providers.rs").split("fn validate_pacing_mode(", 1)[1].split("}", 1)[0]
+    return {
+        "Built-in harness adapters": re.findall(r"(?m)^\s*(\w+),", kinds),
+        "Starter packs": re.findall(r'\(\s*"([\w-]+)"', packs),
+        "Accepted provider pacing modes": re.findall(r'"([a-z_]+)"', modes),
+    }
+
+
+def evidence(settings, tools):
+    details = defaultdict(list)
+    if {"ci_logs", "ci_rerun"} <= tools:
+        details[PLATFORM].append("Use `ci_logs` and `ci_rerun` for watched pull requests.")
+    for label, values in declarations().items():
+        if not values:
+            raise ValueError(f"Missing source declarations for {label}")
+        group = ECONOMICS if "pacing" in label else ROUTING
+        details[group].append(f"{label} · {codes(values)}")
+    for group, modules in (
+        (PLATFORM, ("auth_store", "tailscale", "updater", "secrets_prompt", "sse", "pr_watch")),
+        (ROUTING, ("http/delegate_guards", "queued_run_order", "auto_router", "schedule_runner", "t3_integration")),
+        (ECONOMICS, ("meters", "token_economics", "balance_input", "colab_pacing")),
+        (KNOWLEDGE, ("rag_indexer", "rag_sqlite", "rag_vector_provider", "dynamic_rag", "thread_rag")),
+        (GOVERNANCE, ("file_policy", "hook_timers", "grants", "review_process", "regression")),
+    ):
+        links = [f"[{m}](../rust/crates/fw-daemon/src/{m}.rs)" for m in modules if (DAEMON / f"{m}.rs").is_file()]
+        if links:
+            details[group].append("Source · " + ", ".join(links))
+    if "Subscription Optimization" in settings:
+        details[ECONOMICS].append("Web Settings includes **Subscription Optimization**.")
+    dynamic = "\n".join(
+        atlas.production(p)
+        for p in [DAEMON / "dynamic_rag.rs", *sorted((DAEMON / "dynamic_rag").glob("*.rs"))]
+        if p.is_file()
+    )
+    if "FTS5" in dynamic and (DAEMON / "rag_sqlite.rs").is_file():
+        details[KNOWLEDGE].append("SQLite FTS5 supports lexical lookup.")
+    if "int8" in atlas.production(DAEMON / "rag_vector_provider.rs") and "HybridRrf" in dynamic:
+        details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
+    if 'data-proj-card="rules"' in atlas.read(ROOT / "web/index.html"):
+        details[KNOWLEDGE].append("The project page exposes **Project Rules**.")
+    gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
+    if gates:
+        details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
+    return details
+
+
+def settings_rows(labels):
+    categories = {
+        "Appearance & layout": "theme|background|wallpaper|color|avatar|style|size|layout|drawer|ring|display",
+        "Automation & governance": "hook|loop|review|delegation|visibility|policy|safety",
+        "Providers & routing": "provider|harness|model|routing|core|pack|rag|engine|subscription|compute",
+        "Connections & operations": "connect|phone|t3|diagnostic|license|inspector|import|operator",
+    }
+    groups = defaultdict(list)
+    for label in labels:
+        category = next((k for k, pattern in categories.items() if re.search(pattern, label, re.I)),
+                        "General & experience")
+        groups[category].append(label)
+    return [[k, codes(v)] for k, v in sorted(groups.items())]
+
+
+def desktop():
+    app = atlas.read(DESKTOP / "App.tsx")
+    views = app.split("export const VIEWS:", 1)[1].split("];", 1)[0]
+    labels = re.findall(r'label:\s*"([\w -]+)"', views)
+    groups = defaultdict(list)
+    for path in sorted(DESKTOP.rglob("*.tsx"), key=lambda p: p.as_posix()):
+        if re.fullmatch(r"[A-Z]\w*", path.stem) and "__tests__" not in path.parts:
+            groups[path.parent.relative_to(DESKTOP).as_posix()].append(path.stem)
+    return labels, groups
+
+
+def mobile():
+    rows = []
+    for build in sorted((ROOT / "android").glob("**/build*apk.py")):
+        manifest = build.with_name("AndroidManifest.xml")
+        if manifest.is_file():
+            package = re.search(r'package="([\w.]+)"', atlas.read(manifest))[1]
+            rows.append(["Android APK", f"`{package}`", f"`{build.relative_to(ROOT).as_posix()}`"])
+    app = atlas.read(ROOT / "mobile/src/App.tsx")
+    screens = sorted(set(re.findall(r'import .*? from [\'"]\./screens/(\w+)[\'"]', app)))
+    rows.append(["Mobile Expo", codes(screens), "`mobile/src/App.tsx`"])
+    return table(["Shell", "Package or screens", "Entry point"], rows)
+
+
+def suites():
+    # Count stand-alone suite files, excluding Rust support modules and inline tests.
+    patterns = {
+        "Python": "tests/test_*.py",
+        "Web & shell scripts": "tests/**/*.test.*",
+        "Rust integration": "rust/crates/*/tests/*.rs",
+        "Desktop": "desktop/src/**/*.test.*",
+        "Mobile": "mobile/tests/*.test.*",
+        "Android Java": "android/*/test/**/*Test.java",
+        "Android JS": "android/*/test/*.test.js",
+    }
+    return [[name, str(sum(p.is_file() for p in ROOT.glob(pattern))), f"`{pattern}`"]
+            for name, pattern in patterns.items()]
+
+
+def render():
+    crates = [row[0] for row in atlas.workspace_rows()]
+    families = atlas.route_groups()
+    paths = {p for group in families.values() for p in group}
+    modules = atlas.tool_groups()
+    tools = {t for group in modules.values() for t in group}
+    commands = atlas.cli_commands()
+    tabs, settings, _, _ = atlas.web_inventory()
+    views, components = desktop()
+    panels = [name for group in components.values() for name in group if name.endswith("Panel")]
+    tests = suites()
+    counts = {
+        "Workspace crates": len(crates),
+        "API route families": len(families),
+        "Route literals and prefixes": len(paths),
+        "MCP tools": len(tools),
+        "CLI commands": len(commands),
+        "Web tabs": len(tabs),
+        "Settings groups": len(settings),
+        "Desktop views": len(views),
+        "Desktop panels": len(panels),
+        "Test suites (files)": sum(int(row[1]) for row in tests),
+    }
+    sections = [
+        "# Orbis Feature Catalog",
+        "Generated from repository source. Some capabilities depend on build flags, configuration or access. "
+        "See the [Architecture Map](ARCHITECTURE_MAP.md) for dispatch, storage and system topology.",
+        "## Executive Feature Summary",
+        table(["Surface", "Count"], [[name, str(n)] for name, n in counts.items()]),
+        "Workspace · " + codes(crates),
+        "Route families follow the architecture map. Each namespace groups single-segment paths under "
+        "`(root)`. Trailing slashes indicate dynamic prefixes. The tables below group paths by task.",
+        feature_reality.scorecard(*feature_reality.classify(
+            families, modules, commands, tabs, settings, views, panels)),
+    ]
+    notes = evidence(settings, tools)
+    for heading, routes in capabilities(paths):
+        sections.extend(["## " + heading, routes, *notes[heading]])
+        if heading == GOVERNANCE:
+            sections.extend(["### Test suites", table(["Suite", "Files", "Discovery"], tests),
+                             "Counts exclude inline Rust tests and nested integration helpers."])
+    sections.extend([
+        "## Client Surfaces",
+        "### Web tabs & Settings groups",
+        "Tab IDs · " + codes(tabs),
+        table(["Catalog category", "Settings labels"], settings_rows(settings)),
+        "### Desktop Tauri views, panels & components",
+        "Navigation · " + codes(views),
+        "Panels are components whose names end in `Panel`. Paths are relative to `desktop/src`.",
+        table(["Folder", "TSX components"], [[k, codes(v)] for k, v in components.items()]),
+        "### Android APK & Mobile Expo shells", mobile(),
+        "### `fleet-watch` commands", codes(commands),
+        "### `fw-mcp` tools by capability",
+        table(["Capability", "Tool names"], [
+            [module.split(".")[0].removesuffix("_tools").replace("_", " ").title(), codes(names)]
+            for module, names in modules.items()]),
+        """## How Continuous Updates Work
+
+Run from the repository root and commit the regenerated catalog with the source change.
+
+```sh
+python -I -B -X utf8 tools/generate_feature_catalog.py
+python -I -B -X utf8 tools/generate_feature_catalog.py --check
+```
+
+Python test discovery checks the committed bytes. Update the shared scanners when declaration
+formats change. New route topics appear under Other API surfaces until categorized.
+
+For a daily scheduler, use `--out <registered-root>/docs/FEATURE_CATALOG.md` and verify that
+path with `--check --out`. The next enabled RAG sync indexes changed Markdown.""",
+    ])
+    return "\n\n".join(sections) + "\n"
+
+
+if __name__ == "__main__":
+    sys.exit(atlas.generate(render, OUTPUT, "Feature catalog", __doc__))

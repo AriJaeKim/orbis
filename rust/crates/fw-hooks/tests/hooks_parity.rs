@@ -77,6 +77,116 @@ fn run_shim(args: &[&str], stdin_bytes: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
     (out.status.code().unwrap_or(-1), out.stdout, out.stderr)
 }
 
+#[test]
+fn token_guards_use_registered_modes_and_leave_range_reads_untouched() {
+    let dir = TempDir::new("token-guards");
+    let config = dir.path().join("hooks.json");
+    let file = dir.path().join("large.rs");
+    fs::write(&file, "let x = 1;\n".repeat(401)).unwrap();
+    let invoke = |module: &str, tool: &str, input: Value| {
+        let event = json!({"hook_event_name":"PreToolUse","session_id":"test","cwd":dir.path(),
+                           "tool_name":tool,"tool_input":input});
+        let (code, stdout, stderr) = run_shim(
+            &["--config", config.to_str().unwrap(), "--module", module],
+            &serde_json::to_vec(&event).unwrap(),
+        );
+        assert_eq!(code, 0, "{stderr:?}");
+        serde_json::from_slice::<Value>(&stdout).unwrap()
+    };
+    let read = "surgical_read_guard";
+    let cache = "prompt_cache_guard";
+    let whole = json!({"AbsolutePath":"large.rs"});
+    fs::write(&config, r#"{"enabled":true}"#).unwrap();
+    assert_eq!(invoke(read, "view_file", whole.clone()), json!({}));
+    fs::write(&config, json!({"enabled":true,"modules":{
+        (read):{"enabled":true},(cache):{"enabled":true,"strict":true}
+    }}).to_string()).unwrap();
+    for path in ["Path", "absolute_path"] {
+        let params = json!({(path):"large.rs","file_path":"missing.rs","path":"missing.rs"});
+        let hint = invoke(read, "read_file", params);
+        assert!(hint["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("outline"));
+    }
+    assert_eq!(invoke(read, "read_file", json!({"Path":"missing.rs","path":"large.rs"})), json!({}));
+    let hint = invoke(read, "view_file", whole.clone());
+    let output = &hint["hookSpecificOutput"];
+    assert!(output["additionalContext"].as_str().unwrap().contains("outline"));
+    assert!(output.get("permissionDecision").is_none() && output.get("updatedInput").is_none());
+    for mut input in [json!({"StartLine":1,"EndLine":10}), json!({"offset":0,"limit":50}),
+                      json!({"offset":10}), json!({"limit":1})] {
+        input["file_path"] = json!(file);
+        assert_eq!(invoke(read, "Read", input), json!({}));
+    }
+    assert_eq!(invoke(read, "Write", whole), json!({}));
+    assert_eq!(invoke(read, "Read", json!({"file_path":"missing.rs"})), json!({}));
+    let denied = invoke(cache, "Edit", json!({"file_path":"GEMINI.md"}));
+    assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn advisory_errors_allow_and_strict_tool_failures_ask() {
+    use std::io::{self, Read};
+    struct InterruptedInput;
+    impl Read for InterruptedInput {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("hook input unavailable"))
+        }
+    }
+    const LIMIT_BYTES: usize = 128;
+    let dir = TempDir::new("token-guard-errors");
+    let config = dir.path().join("hooks.json");
+    for (module, settings, strict) in [
+        ("surgical_read_guard", json!({"enabled":true,"on_error":"ask"}), false),
+        ("prompt_cache_guard", json!({"enabled":true}), false),
+        ("prompt_cache_guard", json!({"enabled":true,"strict":true}), true),
+    ] {
+        let cli = guards::GuardCli { config: config.clone(), module: module.to_owned() };
+        fs::write(&config, json!({"enabled":true,"limits":{"input_bytes":LIMIT_BYTES},
+            "modules":{(module):settings}}).to_string()).unwrap();
+        let pre = br#"{"hook_event_name":"PreToolUse","tool_input":{},"session_id":"s","tool_name":"edit_file"}"#;
+        let duplicate = br#"{"hook_event_name":"UserPromptSubmit","hook_event_name":"PreToolUse"}"#;
+        let oversized = [pre.as_slice(), &[b' '; LIMIT_BYTES]].concat();
+        for output in [
+            guards::run_with_reader(&cli, InterruptedInput),
+            guards::run_with_reader(&cli, oversized.as_slice()),
+            guards::run_with_reader(&cli, duplicate.as_slice()),
+            guards::run_with_reader(&cli, pre.as_slice()),
+            guards::run_with_reader(&cli, b"{".as_slice()),
+        ] {
+            if strict {
+                let value: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "ask");
+            } else {
+                assert_eq!(output, ALLOW);
+            }
+        }
+        let submit = br#"{"hook_event_name":"UserPromptSubmit","stop_hook_active":"bad"}"#;
+        assert_eq!(guards::run_with_reader(&cli, submit.as_slice()), ALLOW);
+        let header = br#"{"hook_event_name":"UserPromptSubmit","prompt":""#;
+        assert_eq!(guards::run_with_reader(&cli, header.as_slice().chain(InterruptedInput)), ALLOW);
+        let oversized = [header.as_slice(), &[b'x'; LIMIT_BYTES], b"\"}"].concat();
+        assert_eq!(guards::run_with_reader(&cli, oversized.as_slice()), ALLOW);
+        let with_bom = [b"\xEF\xBB\xBF".as_slice(), &oversized].concat();
+        assert_eq!(guards::run_with_reader(&cli, with_bom.as_slice()), ALLOW);
+    }
+}
+
+#[test]
+fn invalid_config_never_prompts_for_read_advice_or_prompt_submission() {
+    let dir = TempDir::new("invalid-token-guard-config");
+    let config = dir.path().join("hooks.json");
+    fs::write(&config, "{").unwrap();
+    let mut cli = guards::GuardCli { config, module: "surgical_read_guard".to_owned() };
+    let pre = br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#;
+    assert_eq!(guards::run_with_reader(&cli, pre.as_slice()), ALLOW);
+    cli.module = "prompt_cache_guard".to_owned();
+    let submit = br#"{"hook_event_name":"UserPromptSubmit","prompt":"hello"}"#;
+    assert_eq!(guards::run_with_reader(&cli, submit.as_slice()), ALLOW);
+    let output = guards::run_with_reader(&cli, pre.as_slice());
+    let value: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert!(output.contains("invalid_config"));
+}
+
 fn make_row(
     provider: &str,
     window: &str,
@@ -1877,6 +1987,14 @@ fn installed_command_guard_uses_the_safety_switch_and_full_input_error_policy() 
         assert_eq!(run(event)["hookSpecificOutput"]["permissionDecision"].as_str(), enabled.then_some("deny"));
         assert_eq!(run(b"{"), json!({}));
     }
+    fs::write(&switches, r#"{"schema_version":1,"hooks":{"guard_commands":true}}"#).unwrap();
+    // A selected overlay cannot override the global opt-in. A corrupt
+    // overlay on an enabled guard must ask instead of silently allowing.
+    fs::write(&config, r#"{"enabled":false}"#).unwrap();
+    assert_eq!(run(event), json!({}));
+    fs::write(&config, r#"{"enabled":true}"#).unwrap();
+    fs::write(&switches, b"{").unwrap();
+    assert_eq!(run(event)["hookSpecificOutput"]["permissionDecision"], "ask");
     fs::write(&switches, r#"{"schema_version":1,"hooks":{"guard_commands":true}}"#).unwrap();
     fs::write(&config, r#"{"enabled":true,"limits":{"input_bytes":16},"modules":{"guard_commands":{"on_error":"allow"}}}"#).unwrap();
     assert_eq!(run(event)["hookSpecificOutput"]["permissionDecision"], "ask");

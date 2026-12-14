@@ -560,15 +560,20 @@ Coach intake bridge drives both features, including passes that release nothing.
 `coach_intake.py run --json` as the bridge command. A source bridge can call `coach_intake.run_once` with the
 same absolute channel path as its source. The CLI JSON includes a `loop` result with delivery counts and any error.
 
-The usage daemon can be that bridge. `loop.tick_enabled` (default false; `coach_intake.py --set-tick on|off`
-writes it) makes the long-running daemon call `coach_intake.tick()` every `loop.tick_seconds` (default 300,
-60 to 3600). `--once` never does. At most one tick runs at a time, on its own thread. A tick runs one
-`run_once()` over `intake.channel`, unless committed memory is at or over `workflow_rules.memory_max_pct`
-(gate_go's own check). Unknown memory also skips. Every wake keeps its own per-pool pace gate. The daemon
-loads `coach_intake.py` from its `coach_tools_dir` setting. When that is null, it uses the `tools` folder
-beside the skill folder, and if no such folder exists the tick stays quietly off. Each distinct failure or
-skip is logged once. On shutdown no new tick starts, and the daemon keeps `daemon.lock` until the running
-tick ends. `coach_intake.py tick` runs one tick by hand.
+The primary Rust daemon runs Coach on a background thread when both Coach and intake are
+in `on` or `shadow` mode and `workflow_rules.coach.loop.tick_enabled` is true. An explicit
+`dispatch_enabled: false` also stops execution. Staging, shared-state daemons and unrelated
+`--config` overrides cannot start intake. The primary directory check recognizes a physical state path
+and a default installation junction pointing to the same directory. The scheduler
+checks the installed config before each attempt. It runs immediately and then every `loop.tick_seconds` (default 300, bounded
+to 60 to 3600 seconds between starts). Python still checks committed memory, per-pool pace,
+generation and dispatch policy. Unknown memory skips the pass.
+
+Install Python and the Coach tools beside the skill folder in `tools/`. To use a separate
+installation, set top-level `coach_tools_dir` (absolute or relative to the skill folder)
+and optionally `coach_python` (absolute interpreter path) in the skill's `config.json`.
+The daemon starts `coach_intake.py` in an isolated headless interpreter, calls `tick(skill_dir)`
+and stops the process tree on shutdown or after 90 seconds.
 
 Congestion metering (ramp metering for optional wakes): `loop.congestion_metering.enabled` (default false;
 `coach_intake.py --set-congestion-metering on|off` writes it) lets dispatch hold back new propose wakes while
@@ -589,16 +594,20 @@ go out on a later pass under the usual pace gates and `max_dispatch`. When enabl
 `congestion` (`state` `normal`, `metering` or `unknown`, `deferred`, and the sample and ratio when known), and
 `stop_reason` is `congestion` when proposals were deferred.
 
-Tick telemetry: after each completed tick the daemon's main thread (never the tick's worker thread) atomically
-replaces `<skill>/daemon/coach_tick.json` (temp file, fsync, `os.replace`) with
-`{"version": 1, "attempt_at", "outcome", "last_success_at"}` (epoch seconds). `outcome` is one of `success`,
-`skipped`, `off`, `retry` or `error` (`coach_intake.tick_outcome`): `success` only for `ran: true` with no
-`error` at the top level or in any nested phase (`loop`, `refresh`, `dispatch`); `retry` for a retryable
-refusal (the channel, policy or store changed during the pass); `error` for any other exception or a pass that
-ran with a phase error. Only a success moves `last_success_at`; skips and failures keep it, and a restarted
-daemon reads the previous snapshot's value first. A failed write keeps the newest snapshot and is tried again on
-the next poll, and on shutdown once the running tick has ended. A tick still in flight changes nothing.
-`coach_intake.py tick`, `run` and the daemon's `--once` never write the snapshot.
+After each automatic attempt, the daemon atomically replaces `<skill>/daemon/coach_tick.json`.
+The Python v2 reader expects exactly `version`, `attempt_at`, `outcome`, `last_success_at`
+and `elapsed_s`. Times use epoch seconds and duration uses a monotonic clock. Only success
+advances the last successful time. A memory hold yields `skipped`, a disabled Python policy
+yields `off`, and a retryable refusal yields `retry`. A nested dispatch error, uncertain delivery
+or failed subprocess yields `error`. The live API reads the diagnostic from `coach_tick_detail.json`
+only when its timestamp and outcome match. It still accepts legacy v1 snapshots.
+
+Run Tick Now sends an authenticated POST to `/api/coach/tick` (also `/v1/coach/tick`).
+It takes the same lock as the scheduler, returns HTTP 409 while busy, and otherwise runs
+the same guarded intake before counting pending L2 lessons. The response and
+`coach_manual_tick.json` include the outcome, count, success flag and error. A disabled
+or unavailable runner returns HTTP 503. The card prefers automatic telemetry even when
+it is stale or failed. A manual run never advances the automatic success timestamp.
 
 For dispatch, set the lesson and intake modes to `on`, enable the lesson MCP tools, and set `intake.channel`
 to the absolute path shared by the bridge and the pinned MCP servers. In private local config, set

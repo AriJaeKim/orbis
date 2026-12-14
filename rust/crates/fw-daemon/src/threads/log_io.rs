@@ -1,0 +1,425 @@
+#![forbid(unsafe_code)]
+
+use super::{
+    model::{
+        MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, STORE_SCHEMA_VERSION,
+        StoreError, StoredPermissionCeiling, StoredThread, StoredThreadBody, ThreadMessage,
+        ThreadRecord,
+    },
+    store::ThreadStore,
+    validation::{
+        generate_id, parse_strict_record, validate_finish_reason, validate_id,
+        validate_message_metadata, validate_output_kind, validate_project_id, validate_role,
+        validate_thread_role, validate_timestamp,
+    },
+};
+use crate::storage::{atomic, read};
+use chrono::{DateTime, Utc};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+impl ThreadStore {
+    pub(super) fn write_thread_metadata(&self, thread: &ThreadRecord) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_metadata_write {
+            return Err(io::Error::other("injected metadata write failure").into());
+        }
+        let path = self.thread_path(&thread.id)?;
+        atomic(&path, &Self::thread_metadata_bytes(thread)?, None)?;
+        Ok(())
+    }
+
+    pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
+        let path = self.permission_ceiling_path(id)?;
+        let bytes = serde_json::to_vec(&StoredPermissionCeiling {
+            schema_version: STORE_SCHEMA_VERSION,
+            permission_ceiling: "supervised".into(),
+        })
+        .map_err(io::Error::other)?;
+        atomic(&path, &bytes, None)?;
+        Ok(())
+    }
+
+    // Serialize metadata in the base on-disk format so rolled-back readers still parse it.
+    pub(super) fn thread_metadata_bytes(thread: &ThreadRecord) -> Result<Vec<u8>, StoreError> {
+        let envelope = StoredThread {
+            schema_version: STORE_SCHEMA_VERSION,
+            thread: StoredThreadBody {
+                id: thread.id.clone(),
+                title: thread.title.clone(),
+                provider: thread.provider.clone(),
+                model: thread.model.clone(),
+                created_at: thread.created_at.clone(),
+                updated_at: thread.updated_at.clone(),
+                messages: Vec::new(),
+                project_id: thread.project_id.clone(),
+                role: thread.role.clone(),
+            },
+            message_count: Some(thread.messages.len()),
+        };
+        Ok(serde_json::to_vec(&envelope).map_err(io::Error::other)?)
+    }
+
+    pub(super) fn initialize_log(&self, thread: &ThreadRecord) -> Result<(), StoreError> {
+        let mut bytes = Vec::new();
+        for message in &thread.messages {
+            serde_json::to_writer(&mut bytes, message).map_err(io::Error::other)?;
+            bytes.push(b'\n');
+        }
+        self.check_log_append_size(bytes.len() as u64)?;
+        let path = self.messages_path(&thread.id);
+        crate::storage::regular_exists_no_follow(&path)?;
+        atomic(&path, &bytes, None)?;
+        self.write_thread_metadata(thread)
+    }
+
+    pub(super) fn read_thread_file(&self, expected_id: &str, path: &Path) -> Result<StoredThread, StoreError> {
+        let bytes = read(path, MAX_THREAD_FILE_BYTES).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => StoreError::NotFound(format!("thread {expected_id}")),
+            io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
+            _ => StoreError::Io(e),
+        })?;
+        let stored: StoredThread = parse_strict_record(&bytes, MAX_THREAD_FILE_BYTES)?;
+        if stored.schema_version != STORE_SCHEMA_VERSION {
+            return Err(StoreError::Corrupt(format!(
+                "unsupported thread schema_version {}",
+                stored.schema_version
+            )));
+        }
+        let body = &stored.thread;
+        validate_id(&body.id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if body.id != expected_id {
+            return Err(StoreError::Corrupt(
+                "thread id does not match filename".into(),
+            ));
+        }
+        validate_timestamp(&body.created_at)?;
+        validate_timestamp(&body.updated_at)?;
+        if let Some(project_id) = body.project_id.as_deref() {
+            validate_project_id(project_id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        }
+        if let Some(role) = body.role.as_deref() {
+            validate_thread_role(role).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        }
+        if stored.message_count.is_some() && !body.messages.is_empty() {
+            return Err(StoreError::Corrupt(
+                "metadata contains inline messages".into(),
+            ));
+        }
+        for message in &body.messages {
+            Self::validate_stored_message(message)?;
+        }
+        Ok(stored)
+    }
+
+    pub(super) fn validate_stored_message(message: &ThreadMessage) -> Result<(), StoreError> {
+        validate_id(&message.id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        validate_role(&message.role).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if let Some(reason) = message.finish_reason.as_deref() {
+            validate_finish_reason(reason).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        }
+        if let Some(kind) = message.kind.as_deref() {
+            validate_output_kind(kind).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        }
+        if let Some(metadata) = message.metadata.as_ref() {
+            validate_message_metadata(metadata).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        }
+        validate_timestamp(&message.created_at)
+    }
+
+    pub(super) fn check_log_append_size(&self, bytes: u64) -> Result<(), StoreError> {
+        if bytes > self.max_thread_log_bytes {
+            return Err(StoreError::InvalidInput(
+                "message log exceeds storage limit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_message_log(
+        &self,
+        path: &Path,
+        options: &mut OpenOptions,
+    ) -> Result<(File, fs::Metadata), StoreError> {
+        crate::storage::regular(path, options).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => StoreError::Corrupt("message log missing".into()),
+            _ => StoreError::Io(e),
+        })
+    }
+
+    /// Return the end of complete records and the start of the last such record.
+    fn read_message_log(
+        &self,
+        file: &File,
+        thread: &mut ThreadRecord,
+        message_count: usize,
+    ) -> Result<(u64, u64), StoreError> {
+        if file.metadata()?.len() > self.max_thread_log_bytes {
+            return Err(StoreError::Corrupt(
+                "message log exceeds storage limit".into(),
+            ));
+        }
+        let mut reader = BufReader::new(file.take(self.max_thread_log_bytes.saturating_add(1)));
+        let mut line = Vec::new();
+        let mut ids = HashSet::new();
+        let mut complete_bytes = 0;
+        let mut last_start = 0;
+        loop {
+            line.clear();
+            // A legacy message can occupy almost the entire old record.
+            (&mut reader)
+                .take(MAX_THREAD_FILE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)?;
+            if complete_bytes + line.len() as u64 > self.max_thread_log_bytes {
+                return Err(StoreError::Corrupt(
+                    "message log exceeds storage limit".into(),
+                ));
+            }
+            if line.len() > MAX_THREAD_FILE_BYTES {
+                return Err(StoreError::Corrupt(
+                    "message log line exceeds storage limit".into(),
+                ));
+            }
+            if line.last() != Some(&b'\n') {
+                break;
+            }
+            let message = parse_strict_record::<ThreadMessage>(&line, MAX_THREAD_FILE_BYTES)
+                .and_then(|message| {
+                    Self::validate_stored_message(&message)?;
+                    if !ids.insert(message.id.clone()) {
+                        return Err(StoreError::Corrupt("duplicate message id in log".into()));
+                    }
+                    Ok(message)
+                });
+            let message = match message {
+                Ok(message) => message,
+                Err(error) => {
+                    if thread.messages.len() < message_count || !reader.fill_buf()?.is_empty() {
+                        return Err(error);
+                    }
+                    eprintln!(
+                        "warning: ignoring invalid final message in thread {}: {error}",
+                        thread.id
+                    );
+                    break;
+                }
+            };
+            last_start = complete_bytes;
+            complete_bytes += line.len() as u64;
+            thread.messages.push(message);
+        }
+        if thread.messages.len() < message_count {
+            return Err(StoreError::Corrupt(
+                "message log is missing committed entries".into(),
+            ));
+        }
+        if thread.messages.len() > message_count {
+            // The last complete append survived a crash before metadata replacement.
+            thread
+                .updated_at
+                .clone_from(&thread.messages.last().unwrap().created_at);
+        }
+        Ok((complete_bytes, last_start))
+    }
+
+    fn read_reconciled_log(
+        &self,
+        file: &File,
+        thread: &mut ThreadRecord,
+        count: usize,
+    ) -> Result<u64, StoreError> {
+        let (end, last_start) = self.read_message_log(file, thread, count)?;
+        thread.clear_events = self.reconcile_clear(thread, Some(count))?;
+        if self.rollback_orphan_snapshot(thread, last_start)? {
+            return Ok(last_start);
+        }
+        Ok(end)
+    }
+
+    // Read metadata only; callers load the log and reconcile clear events under the lock.
+    pub(super) fn read_thread_record(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
+        let StoredThread {
+            thread: body,
+            message_count,
+            ..
+        } = self.read_thread_file(id, path)?;
+        let preferences = self.read_preferences(id)?;
+        let thread = ThreadRecord {
+            id: body.id,
+            title: preferences.title.unwrap_or(body.title),
+            provider: body.provider,
+            model: body.model,
+            created_at: body.created_at,
+            updated_at: body.updated_at,
+            messages: body.messages,
+            clear_events: Vec::new(),
+            project_id: body.project_id,
+            role: body.role,
+            pinned: preferences.pinned,
+            starred: preferences.starred,
+            archived: preferences.archived,
+        };
+        Ok((thread, message_count))
+    }
+
+    pub(super) fn load_thread_state(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
+        let (mut thread, message_count) = self.read_thread_record(id, path)?;
+        if let Some(count) = message_count {
+            let (log, _) =
+                self.open_message_log(&self.messages_path(id), OpenOptions::new().read(true))?;
+            self.read_reconciled_log(&log, &mut thread, count)?;
+        } else {
+            thread.clear_events = self.reconcile_clear(&thread, None)?;
+        }
+        Ok((thread, message_count))
+    }
+
+    pub(super) fn load_thread(&self, id: &str, path: &Path) -> Result<ThreadRecord, StoreError> {
+        self.load_thread_state(id, path).map(|(thread, _)| thread)
+    }
+
+    /// Append a message to an existing thread. Syncing the log commits the message.
+    /// If metadata replacement fails afterward, readers recover the message from the log.
+    pub fn append_message(
+        &self,
+        thread_id: &str,
+        input: NewMessage,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        validate_role(&input.role)?;
+        if let Some(reason) = input.finish_reason.as_deref() {
+            validate_finish_reason(reason)?;
+        }
+        if input.content.is_empty() || input.content.len() > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(StoreError::InvalidInput(
+                "message content must be 1..=131072 bytes".into(),
+            ));
+        }
+        let msg_id = match input.id {
+            Some(id) => {
+                validate_id(&id)?;
+                id
+            }
+            None => generate_id("msg")?,
+        };
+        let _guard = self.thread_lock()?;
+        self.append_message_locked(
+            thread_id,
+            msg_id,
+            input.role,
+            input.content,
+            input.finish_reason,
+            input.partial,
+            None,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_message_locked(
+        &self,
+        thread_id: &str,
+        msg_id: String,
+        role: String,
+        content: String,
+        finish_reason: Option<String>,
+        partial: bool,
+        kind: Option<String>,
+        metadata: Option<serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        let path = self.thread_path(thread_id)?;
+        let (mut thread, message_count) = self.read_thread_record(thread_id, &path)?;
+        let count = match message_count {
+            Some(count) => count,
+            None => {
+                let mut ids = HashSet::new();
+                for message in &thread.messages {
+                    if message.id == msg_id {
+                        return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
+                    }
+                    if !ids.insert(&message.id) {
+                        return Err(StoreError::Corrupt("duplicate legacy message id".into()));
+                    }
+                }
+                self.initialize_log(&thread)?;
+                let count = thread.messages.len();
+                thread.messages.clear();
+                count
+            }
+        };
+        let (mut log, meta) = self.open_message_log(
+            &self.messages_path(thread_id),
+            OpenOptions::new().read(true).write(true),
+        )?;
+        let complete_bytes = self.read_reconciled_log(&log, &mut thread, count)?;
+        if thread.messages.iter().any(|m| m.id == msg_id) {
+            return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
+        }
+        let stamp = now.to_rfc3339();
+        let partial = partial
+            || matches!(
+                finish_reason.as_deref(),
+                Some("length" | "max_tokens")
+            );
+        let message = ThreadMessage {
+            id: msg_id,
+            role,
+            content,
+            created_at: stamp.clone(),
+            finish_reason,
+            partial,
+            kind,
+            metadata,
+        };
+        let mut line = serde_json::to_vec(&message).map_err(io::Error::other)?;
+        line.push(b'\n');
+        self.check_log_append_size(complete_bytes + line.len() as u64)?;
+        if meta.len() != complete_bytes {
+            log.set_len(complete_bytes)?;
+        }
+        log.seek(SeekFrom::Start(complete_bytes))?;
+        let written = (|| {
+            log.write_all(&line)?;
+            log.sync_all()?;
+            // Check the exact synced snapshot before raising the metadata count,
+            // while even a failed read can still use the ordinary append rollback.
+            if message.is_handoff_snapshot() {
+                let mut saved = vec![0; line.len()];
+                log.seek(SeekFrom::Start(complete_bytes))?;
+                log.read_exact(&mut saved)?;
+                if saved != line {
+                    return Err(io::Error::other("snapshot readback failed"));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            if let Err(rollback_error) = log.set_len(complete_bytes).and_then(|()| log.sync_all()) {
+                eprintln!(
+                    "warning: failed to roll back message log for thread {thread_id}: {rollback_error}"
+                );
+            }
+            return Err(error.into());
+        }
+        thread.messages.push(message.clone());
+        thread.updated_at = stamp;
+        if let Err(error) = self.write_thread_metadata(&thread) {
+            eprintln!("warning: failed to update metadata for thread {thread_id}: {error}");
+        }
+        Ok((message, thread))
+    }
+}

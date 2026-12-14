@@ -23,8 +23,8 @@ function card(fetch) {
   return { elements, poll };
 }
 
-const live = (tick_state, last_outcome) => ({ ok: true, json: async () => ({
-  coach_loop: { enabled: true, closed_loop: true, tick_state, last_outcome,
+const live = (tick_state, last_outcome, tick_source) => ({ ok: true, json: async () => ({
+  coach_loop: { enabled: true, closed_loop: true, tick_source, tick_state, last_outcome,
     active_count: 0, approved_count: 0, pending_l2_count: 0 },
 }) });
 
@@ -45,6 +45,7 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
   const { elements } = card(async (path, opts) => {
     calls.push(path);
     if (opts.method === "POST") {
+      assert.equal(opts.credentials, "same-origin");
       assert.equal(opts.body, "{}");
       return { ok: true, json: async () => ({ outcome: "success", pending_l2_count: 0 }) };
     }
@@ -55,4 +56,41 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
   assert.equal(elements.fwCoachRunTick.disabled, false);
   assert.match(elements.fwCoachTickResult.textContent, /Refreshed/);
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
+});
+
+test("tick displays both daemon error envelopes and intake diagnostics", async () => {
+  for (const [status, error, reason] of [[409, {code:"coach_busy"}, "coach_busy"],
+    [503, "tick.loop.dispatch: queue closed", "queue closed"]]) {
+    const { elements } = card(async (_, opts) => opts.method === "POST"
+      ? {ok:false, status, json: async () => ({error})} : live("stale", "error"));
+    await elements.fwCoachRunTick.click();
+    assert.ok(elements.fwCoachTickResult.textContent.includes("HTTP " + status));
+    assert.ok(elements.fwCoachTickResult.textContent.includes(reason));
+    assert.equal(elements.fwCoachRunTick.disabled, false);
+  }
+});
+
+test("manual refresh is distinct from automatic intake", async () => {
+  const { elements, poll } = card(async () => live("manual", "success"));
+  await poll();
+  assert.match(elements.fwCoachSummary.textContent, /No automatic intake recorded.*Manual refresh: success/);
+});
+
+test("failed and stale refreshes retain their source", async () => {
+  for (const [state, outcome, badge] of [["idle", "error", "IDLE"], ["stale", "success", "STALE"]]) {
+    for (const source of ["manual", "auto"]) {
+      const { elements, poll } = card(async () => live(state, outcome, source));
+      await poll();
+      assert.equal(elements.fwCoachModeTag.textContent, badge);
+      const label = source === "manual" ? "Manual refresh" : "Last tick";
+      assert.ok(elements.fwCoachSummary.textContent.includes(label + ": " + outcome));
+    }
+  }
+});
+
+test("tick button and live status share a spaced wrapping row", () => {
+  const row = html.match(/<div style="[^"]*">\s*<button [^>]*id="fwCoachRunTick"[\s\S]*?<\/div>/)[0];
+  assert.match(row, /display:flex;align-items:center;flex-wrap:wrap;gap:12px/);
+  assert.match(row, /class="mini-btn" id="fwCoachRunTick">Run Tick Now<\/button>/);
+  assert.match(row, /<span role="status" class="section-sub" id="fwCoachTickResult"/);
 });

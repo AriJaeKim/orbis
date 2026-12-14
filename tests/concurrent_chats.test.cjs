@@ -131,7 +131,9 @@ test("switching A, B and idle C keeps each live bubble and its own timer", async
   assert.equal(stream.children.at(-1), bubbleA);
   assert.ok(!stream.children.includes(bubbleB));
 
-  await ctx.loadThread("b");
+  const loadingB = ctx.loadThread("b");
+  assert.equal(stream.children.at(-1), bubbleB, "reattach before the transcript request resolves");
+  await loadingB;
   assert.equal(window.__fwWorkingTurn, turns.get("b"));
   assert.equal(stream.children.at(-1), bubbleB);
   assert.ok(!stream.children.includes(bubbleA));

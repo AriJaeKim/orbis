@@ -18,6 +18,7 @@ pub mod managed_policy;
 pub mod maximize_usage;
 pub mod output_compactor;
 pub mod pacing;
+pub mod policy_eval;
 pub mod project_config;
 pub mod project_trust;
 pub mod provider_capabilities;

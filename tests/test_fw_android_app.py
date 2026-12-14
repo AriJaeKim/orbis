@@ -716,6 +716,103 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("@mipmap/ic_launcher_foreground", adaptive)
         self.assertIn("@drawable/ic_launcher_bg", adaptive)
 
+    def test_android_bubbles_settings_and_notification_preferences(self) -> None:
+        ns = {"android": "http://schemas.android.com/apk/res/android"}
+        root = ET.parse(FW_APP / "AndroidManifest.xml").getroot()
+        main_act = next(
+            (
+                a for a in root.findall("./application/activity")
+                if a.attrib.get(f"{{{ns['android']}}}name") == ".MainActivity"
+            ),
+            None,
+        )
+        self.assertIsNotNone(main_act)
+        has_notif_prefs = any(
+            any(
+                el.attrib.get(f"{{{ns['android']}}}name") == "android.intent.action.MAIN"
+                for el in flt.findall("action")
+            )
+            and any(
+                el.attrib.get(f"{{{ns['android']}}}name")
+                == "android.intent.category.NOTIFICATION_PREFERENCES"
+                for el in flt.findall("category")
+            )
+            for flt in main_act.findall("intent-filter")
+        )
+        self.assertTrue(has_notif_prefs)
+
+        main_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "MainActivity.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("INTENT_CATEGORY_NOTIFICATION_PREFERENCES", main_java)
+        self.assertIn("FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY", main_java)
+        self.assertIn("consumed.removeCategory(", main_java)
+        self.assertIn("savedInstanceState == null && isNotificationPreferencesIntent(", main_java)
+        self.assertIn("setMessageBubblesEnabled(true, false)", main_java)
+        self.assertIn("catch (ActivityNotFoundException | SecurityException", main_java)
+        self.assertIn("Settings.ACTION_APP_NOTIFICATION_SETTINGS", main_java)
+        self.assertIn("Android Bubbles: ", main_java)
+        self.assertIn("PageBubbles.bubblePreferenceLabel(this)", main_java)
+        self.assertIn("PageBubbles.migrateLegacyPageChannelName(this)", main_java)
+        self.assertIn("STATE_PENDING_BUBBLE_SETTINGS", main_java)
+        self.assertIn("protected void onSaveInstanceState(Bundle outState)", main_java)
+        self.assertLess(
+            main_java.index("pendingBubbleSettings = false;"),
+            main_java.index("if (results == null || results.length == 0) return;"),
+        )
+
+        bubbles_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "PageBubbles.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"Orbis Pages"', bubbles_java)
+        self.assertIn('"Fleet Watch pages".contentEquals(', bubbles_java)
+        self.assertIn('"Selected or None"', bubbles_java)
+        self.assertIn("static String bubblePreferenceLabel(Activity activity)", bubbles_java)
+        self.assertIn("static void migrateLegacyPageChannelName(Activity activity)", bubbles_java)
+
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("autoExpand: manual || document.hidden || autoFloat", html)
+        self.assertIn("window.__fwMessageBubblePoll?.(data.threads || [], true)", html)
+
+        node = shutil.which("node")
+        if node:
+            m = re.search(
+                r'<script id="fwMessageBubbles">\s*(.*?)\s*</script>',
+                html,
+                re.S,
+            )
+            self.assertIsNotNone(m)
+            js_probe = (
+                "const posted = [];\n"
+                "const mk = () => ({ hidden: false, disabled: false, textContent: '', "
+                "setAttribute() {}, addEventListener() {}, dataset: {}, querySelector() { return null; } });\n"
+                "const els = {};\n"
+                "global.document = { hidden: false, getElementById(id) { return els[id] || (els[id] = mk()); }, "
+                "querySelector() { return null; }, querySelectorAll() { return []; }, addEventListener() {} };\n"
+                "global.MutationObserver = class { observe() {} };\n"
+                "global.window = { addEventListener() {}, FleetWatchAndroid: { "
+                "getMessageBubblesEnabled: () => true, canUseMessageBubbles: () => true, "
+                "notifyMessageBubble: (j) => { posted.push(JSON.parse(j)); return true; } } };\n"
+                + m.group(1)
+                + "\nconst now = Date.now() + 5000;\n"
+                "window.__fwMessageBubblePoll([{ id: 'ah1', status: 'running', reply: '', "
+                "prompt_preview: 'Demo' }], true);\n"
+                "window.__fwMessageBubblePoll([{ id: 'ah1', status: 'completed', reply: 'First', "
+                "prompt_preview: 'Demo', finished_at_ms: now }], true);\n"
+                "window.__fwMessageBubblePoll([{ id: 'ah1', status: 'completed', reply: 'First', "
+                "prompt_preview: 'Demo', finished_at_ms: now }], true);\n"
+                "window.__fwMessageBubblePoll([{ id: 'ah1', status: 'completed', reply: 'Second', "
+                "prompt_preview: 'Demo', finished_at_ms: now + 1000 }], true);\n"
+                "console.log(JSON.stringify(posted));\n"
+            )
+            out = subprocess.check_output(
+                [node, "-e", js_probe], text=True, timeout=15, creationflags=NO_WINDOW
+            )
+            posted = json.loads(out)
+            self.assertEqual([p["text"] for p in posted], ["First", "Second"])
+            self.assertTrue(all(p["autoExpand"] is True for p in posted))
+            self.assertTrue(all(p["title"] == "Ad-Hoc: Demo" for p in posted))
+
     def test_hygiene_lf_line_length_and_python39(self) -> None:
         files: list[Path] = []
         for base in (FW_APP, ROOT / "tests" / "fw_android"):

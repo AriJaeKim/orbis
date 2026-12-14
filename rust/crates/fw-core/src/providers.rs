@@ -83,7 +83,8 @@ pub struct Caps {
     pub monthly_usd: Option<f64>,
 }
 
-static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9_-]{0,63}\z").unwrap());
+pub(crate) static PROVIDER_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9_-]{0,63}\z").unwrap());
 static ENV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[A-Z][A-Z0-9_]{1,127}\z").unwrap());
 static MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\z").unwrap());
@@ -579,7 +580,7 @@ pub fn validate(config: &Value, env_present: impl Fn(&str) -> bool) -> RegistryV
             )
         } else if id == "schema_version" {
             out.error("invalid_provider_id","providers.schema_version","use top-level providers_schema_version or per-provider schema_version, not as a provider ID")
-        } else if !ID.is_match(id) {
+        } else if !PROVIDER_ID.is_match(id) {
             out.error(
                 "invalid_provider_id",
                 "providers.?",
@@ -602,7 +603,9 @@ pub const CODEX_API_URL: &str = "https://api.openai.com/v1";
 pub fn codex_api_id(id: &str) -> Option<&str> {
     match id {
         CODEX_API | "codex api key" => Some(CODEX_API),
-        _ if id.starts_with("codex_api_") && id != "codex_api_" && ID.is_match(id) => Some(id),
+        _ if id.starts_with("codex_api_") && id != "codex_api_" && PROVIDER_ID.is_match(id) => {
+            Some(id)
+        }
         _ => None,
     }
 }

@@ -1,0 +1,511 @@
+use super::*;
+
+/// Individual Maximize Token Mode levers as named by the web controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MaximizeUsageModules {
+    pub kickoff: bool,
+    pub glide_path: bool,
+    pub end_burn: bool,
+    pub cache_batch: bool,
+    pub spillover: bool,
+}
+
+/// Saved Maximize Token Mode master switch and its armed levers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaximizeUsageSettings {
+    pub enabled: bool,
+    pub modules: MaximizeUsageModules,
+}
+
+const MAX_GOAL_PROFILES: usize = 32;
+const MAX_GOAL_NAME_BYTES: usize = 80;
+const MAX_DELEGATION_CONCURRENCY: u32 = 64;
+
+fn default_delegation_streams() -> String {
+    "auto".into()
+}
+
+fn default_delegation_agents() -> String {
+    "auto".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoDelegationSettings {
+    pub enabled: bool,
+    pub mode: String,
+    #[serde(default = "default_delegation_streams")]
+    pub max_streams: String,
+    #[serde(default = "default_delegation_agents")]
+    pub agent_count: String,
+}
+
+impl AutoDelegationSettings {
+    fn valid_bound(value: &str, allow_unlimited: bool) -> bool {
+        if value == "auto" || (allow_unlimited && value == "unlimited") {
+            return true;
+        }
+        value.parse::<u32>().ok().is_some_and(|n| {
+            (1..=MAX_DELEGATION_CONCURRENCY).contains(&n) && n.to_string() == value
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        let valid_mode = matches!(self.mode.as_str(), "off" | "smart" | "full");
+        let mode_consistent = if self.mode == "off" {
+            !self.enabled
+        } else {
+            self.enabled
+        };
+        if !valid_mode
+            || !mode_consistent
+            || !Self::valid_bound(&self.max_streams, true)
+            || !Self::valid_bound(&self.agent_count, false)
+        {
+            return Err(ToggleError::InvalidInput("invalid_auto_delegation"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaceGoal {
+    selected: usize,
+    profiles: Vec<GoalProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoalProfile {
+    name: String,
+    strategy: String,
+    weight: u8,
+    budget_usd: Option<f64>,
+    monthly_mtokens: Option<f64>,
+}
+
+impl PaceGoal {
+    fn validate(&self) -> Result<(), ToggleError> {
+        if self.selected >= self.profiles.len()
+            || self.profiles.len() > MAX_GOAL_PROFILES
+            || self.profiles.iter().any(|p| {
+                p.name.trim().is_empty()
+                    || p.name.len() > MAX_GOAL_NAME_BYTES
+                    || p.name.chars().any(char::is_control)
+                    || !matches!(
+                        p.strategy.as_str(),
+                        "optimal" | "balanced" | "quality" | "cost"
+                    )
+                    || p.weight > 100
+                    || p.budget_usd.is_some_and(|v| !v.is_finite() || v < 0.0)
+                    || p.monthly_mtokens
+                        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+            })
+        {
+            return Err(ToggleError::InvalidInput("invalid_pace_goal"));
+        }
+        Ok(())
+    }
+}
+
+/// Dashboard preferences only. Never persist a raw form snapshot (scripts,
+/// provider credentials, and other independent controls share the Engine tab).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineSettings {
+    pub disk_free_gb: Option<u16>,
+    pub tailscale_enabled: bool,
+    pub tailscale_hosts: String,
+    pub phone_https_bridge: bool,
+    pub parallel_streams: Option<std::num::NonZeroU32>,
+    pub slot_refill: SlotRefill,
+    pub limits: EngineLimits,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotRefill {
+    pub enabled: bool,
+    pub min_active_streams: std::num::NonZeroU32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineLimits {
+    pub max_concurrent_agents: Option<std::num::NonZeroU32>,
+    pub max_open_prs: Option<std::num::NonZeroU32>,
+    pub max_backlog_items: Option<std::num::NonZeroU32>,
+}
+
+impl EngineSettings {
+    fn validate(&self) -> Result<(), ToggleError> {
+        let counts = [
+            self.parallel_streams,
+            Some(self.slot_refill.min_active_streams),
+            self.limits.max_concurrent_agents,
+            self.limits.max_open_prs,
+            self.limits.max_backlog_items,
+        ];
+        if counts.into_iter().flatten().any(|n| n.get() > 100_000)
+            || self.disk_free_gb.is_some_and(|gb| !(5..=500).contains(&gb))
+            || self.tailscale_hosts.len() > 240
+            || self.tailscale_hosts.chars().any(char::is_control)
+            || self.tailscale_hosts.split(',').any(|host| {
+                let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                host == "example.com" || host.ends_with(".example.com")
+            })
+        {
+            return Err(ToggleError::InvalidInput("invalid_engine_settings"));
+        }
+        Ok(())
+    }
+}
+
+/// Persisted live toggle state at `<state_dir>/toggles.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleState {
+    pub schema_version: u8,
+    pub auto_clear: bool,
+    pub auto_restore: bool,
+    pub ad_hoc_mode: bool,
+    pub gate_queue_enabled: bool,
+    #[serde(default)]
+    pub token_cache_economics_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_dispatch_feature_requests: bool,
+    #[serde(default = "default_true")]
+    pub share_tailscale_local_llms: bool,
+    #[serde(default)]
+    pub fleet_sharing: FleetSharingConfig,
+    pub providers: BTreeMap<String, ProviderToggleSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_goal: Option<PaceGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_delegation: Option<AutoDelegationSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_tempo: Option<String>,
+    #[serde(default)]
+    pub pq_tls: crate::tls::Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_settings: Option<EngineSettings>,
+    #[serde(default)]
+    pub provider_pacing: BTreeMap<String, ProviderPacingSettings>,
+    #[serde(default)]
+    pub burn_mode_models: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximize_usage: Option<MaximizeUsageSettings>,
+    #[serde(default)]
+    pub prefer_local_colab_mesh_delegates: bool,
+    #[serde(default = "default_rules")]
+    pub auto_routing_rules: Vec<AutoRoutingRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schedule_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schedule_model: Option<String>,
+    #[serde(default)]
+    pub multi_family_approval: MultiFamilyApprovalConfig,
+    pub updated_at_ms: i64,
+}
+
+impl Default for ToggleState {
+    fn default() -> Self {
+        Self {
+            schema_version: TOGGLES_SCHEMA_VERSION,
+            auto_clear: false,
+            auto_restore: false,
+            ad_hoc_mode: false,
+            gate_queue_enabled: false,
+            token_cache_economics_enabled: false,
+            auto_dispatch_feature_requests: true,
+            share_tailscale_local_llms: true,
+            fleet_sharing: FleetSharingConfig::default(),
+            providers: BTreeMap::new(),
+            pace_goal: None,
+            auto_delegation: None,
+            build_tempo: None,
+            pq_tls: Default::default(),
+            engine_settings: None,
+            provider_pacing: BTreeMap::new(),
+            burn_mode_models: BTreeMap::new(),
+            maximize_usage: None,
+            prefer_local_colab_mesh_delegates: false,
+            auto_routing_rules: default_rules(),
+            default_schedule_provider: None,
+            default_schedule_model: None,
+            multi_family_approval: MultiFamilyApprovalConfig::default(),
+            updated_at_ms: 0,
+        }
+    }
+}
+
+impl ToggleState {
+    /// Validate schema version, provider count/keys, and per-provider settings.
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(settings) = &self.engine_settings {
+            settings.validate()?;
+        }
+        if let Some(goal) = &self.pace_goal {
+            goal.validate()?;
+        }
+        if let Some(delegation) = &self.auto_delegation {
+            delegation.validate()?;
+        }
+        if let Some(tempo) = &self.build_tempo
+            && !matches!(tempo.as_str(), "safe" | "fast")
+        {
+            return Err(ToggleError::InvalidInput("invalid_build_tempo"));
+        }
+        if self.schema_version != TOGGLES_SCHEMA_VERSION {
+            return Err(ToggleError::StoreUnavailable);
+        }
+        validate_rules(&self.auto_routing_rules).map_err(ToggleError::InvalidInput)?;
+        if self.providers.len() > MAX_TOGGLE_PROVIDERS
+            || self.provider_pacing.len() > MAX_TOGGLE_PROVIDERS
+        {
+            return Err(ToggleError::TooManyProviders);
+        }
+        for (key, settings) in &self.providers {
+            if !validate_provider_key(key) {
+                return Err(ToggleError::InvalidInput("invalid_provider_key"));
+            }
+            settings.validate()?;
+        }
+        for (key, pacing) in &self.provider_pacing {
+            if !validate_provider_key(key) {
+                return Err(ToggleError::InvalidInput("invalid_provider_key"));
+            }
+            pacing.validate()?;
+        }
+        if self.burn_mode_models.len() > MAX_BURN_MODE_MODELS {
+            return Err(ToggleError::InvalidInput("too_many_burn_mode_models"));
+        }
+        for model_id in self.burn_mode_models.keys() {
+            if !validate_model_id(model_id) {
+                return Err(ToggleError::InvalidInput("invalid_model_id"));
+            }
+        }
+        self.fleet_sharing.validate()?;
+        if let Some(ref provider) = self.default_schedule_provider
+            && !validate_schedule_provider(provider)
+        {
+            return Err(ToggleError::InvalidInput(
+                "invalid_default_schedule_provider",
+            ));
+        }
+        if let Some(ref model) = self.default_schedule_model
+            && !validate_schedule_model(model)
+        {
+            return Err(ToggleError::InvalidInput("invalid_default_schedule_model"));
+        }
+        self.multi_family_approval.validate()?;
+        Ok(())
+    }
+
+    /// Resolve whether burn mode is enabled for `(provider, model)`.
+    ///
+    /// An explicit per-model override in [`Self::burn_mode_models`] takes precedence
+    /// over provider-level [`ProviderToggleSettings::burn_mode`], allowing shared
+    /// providers to burn specific models without burning other models on the same
+    /// provider. When no per-model override is set, falls back to the provider-level
+    /// `burn_mode` (defaulting to `false` when unset).
+    #[must_use]
+    pub fn is_model_burn_enabled(&self, provider: &str, model: &str) -> bool {
+        let trimmed_model = model.trim();
+        if !trimmed_model.is_empty() {
+            if let Some(&enabled) = self.burn_mode_models.get(trimmed_model) {
+                return enabled;
+            }
+            if let Some((_, &enabled)) = self
+                .burn_mode_models
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_model))
+            {
+                return enabled;
+            }
+        }
+        let trimmed_provider = provider.trim();
+        if trimmed_provider.is_empty() {
+            return false;
+        }
+        let canonical = canonical_provider_key(trimmed_provider);
+        if let Some(settings) = self
+            .providers
+            .get(trimmed_provider)
+            .or_else(|| self.providers.get(canonical))
+        {
+            return settings.burn_mode;
+        }
+        let lower = trimmed_provider.to_ascii_lowercase();
+        let canonical_lower = canonical_provider_key(&lower);
+        self.providers
+            .get(&lower)
+            .or_else(|| self.providers.get(canonical_lower))
+            .is_some_and(|settings| settings.burn_mode)
+    }
+}
+
+/// Partial update payload accepted by `POST` / `PATCH /v1/toggles`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TogglePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_tls: Option<crate::tls::Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_settings: Option<EngineSettings>,
+    #[serde(default)]
+    pub auto_clear: Option<bool>,
+    #[serde(default)]
+    pub auto_restore: Option<bool>,
+    #[serde(default)]
+    pub ad_hoc_mode: Option<bool>,
+    #[serde(default)]
+    pub gate_queue_enabled: Option<bool>,
+    #[serde(default)]
+    pub token_cache_economics_enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_dispatch_feature_requests: Option<bool>,
+    #[serde(default)]
+    pub share_tailscale_local_llms: Option<bool>,
+    #[serde(default)]
+    pub fleet_sharing: Option<FleetSharingPatch>,
+    #[serde(default)]
+    pub providers: Option<BTreeMap<String, Option<ProviderTogglePatch>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_goal: Option<PaceGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_delegation: Option<AutoDelegationSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_tempo: Option<String>,
+    #[serde(default)]
+    pub provider_pacing: Option<BTreeMap<String, Option<ProviderPacingPatch>>>,
+    #[serde(default)]
+    pub burn_mode: Option<BTreeMap<String, bool>>,
+    #[serde(default)]
+    pub burn_mode_models: Option<BTreeMap<String, Option<bool>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximize_usage: Option<MaximizeUsageSettings>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_routing_rules_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_routing_rules: Option<Vec<AutoRoutingRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_local_colab_mesh_delegates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schedule_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schedule_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_family_approval: Option<MultiFamilyApprovalPatch>,
+}
+
+fn deserialize_routing_rules_patch<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<AutoRoutingRule>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::deserialize(deserializer).map(Some)
+}
+
+impl TogglePatch {
+    /// Validate provider keys, provider patch count, fleet sharing keys, and numeric CU cap bounds.
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(settings) = &self.engine_settings {
+            settings.validate()?;
+        }
+        if let Some(goal) = &self.pace_goal {
+            goal.validate()?;
+        }
+        if let Some(delegation) = &self.auto_delegation {
+            delegation.validate()?;
+        }
+        if let Some(tempo) = &self.build_tempo
+            && !matches!(tempo.as_str(), "safe" | "fast")
+        {
+            return Err(ToggleError::InvalidInput("invalid_build_tempo"));
+        }
+        if let Some(rules) = &self.auto_routing_rules {
+            validate_rules(rules).map_err(ToggleError::InvalidInput)?;
+        }
+        if let Some(legacy_v) = self.share_tailscale_local_llms
+            && let Some(ref fs_patch) = self.fleet_sharing
+            && let Some(matrix_v) = fs_patch.local_llms
+            && legacy_v != matrix_v
+        {
+            return Err(ToggleError::InvalidInput("conflicting_local_llms_toggle"));
+        }
+        if let Some(ref fs_patch) = self.fleet_sharing {
+            fs_patch.validate()?;
+        }
+        if let Some(providers) = &self.providers {
+            if providers.len() > MAX_TOGGLE_PROVIDERS {
+                return Err(ToggleError::TooManyProviders);
+            }
+            for (key, maybe_patch) in providers {
+                if !validate_provider_key(key) {
+                    return Err(ToggleError::InvalidInput("invalid_provider_key"));
+                }
+                if let Some(patch) = maybe_patch {
+                    patch.validate()?;
+                }
+            }
+        }
+        if let Some(pacing) = &self.provider_pacing {
+            if pacing.len() > MAX_TOGGLE_PROVIDERS {
+                return Err(ToggleError::TooManyProviders);
+            }
+            for (key, maybe_patch) in pacing {
+                if !validate_provider_key(key) {
+                    return Err(ToggleError::InvalidInput("invalid_provider_key"));
+                }
+                if let Some(patch) = maybe_patch {
+                    patch.validate()?;
+                }
+            }
+        }
+        if let Some(burn_mode) = &self.burn_mode {
+            if burn_mode.len() > MAX_TOGGLE_PROVIDERS {
+                return Err(ToggleError::TooManyProviders);
+            }
+            for key in burn_mode.keys() {
+                if !validate_provider_key(key) {
+                    return Err(ToggleError::InvalidInput("invalid_provider_key"));
+                }
+            }
+        }
+        if let Some(burn_mode_models) = &self.burn_mode_models {
+            if burn_mode_models.len() > MAX_BURN_MODE_MODELS {
+                return Err(ToggleError::InvalidInput("too_many_burn_mode_models"));
+            }
+            for model_id in burn_mode_models.keys() {
+                if !validate_model_id(model_id) {
+                    return Err(ToggleError::InvalidInput("invalid_model_id"));
+                }
+            }
+        }
+        if let Some(ref provider) = self.default_schedule_provider
+            && !provider.is_empty()
+            && !validate_schedule_provider(provider)
+        {
+            return Err(ToggleError::InvalidInput(
+                "invalid_default_schedule_provider",
+            ));
+        }
+        if let Some(ref model) = self.default_schedule_model
+            && !model.is_empty()
+            && !validate_schedule_model(model)
+        {
+            return Err(ToggleError::InvalidInput("invalid_default_schedule_model"));
+        }
+        if let Some(ref mfa_patch) = self.multi_family_approval {
+            mfa_patch.validate()?;
+        }
+        Ok(())
+    }
+}

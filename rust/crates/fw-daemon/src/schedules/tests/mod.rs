@@ -1,0 +1,87 @@
+use super::service::is_transient_cli_failure;
+use super::store::PersistedSchedules;
+use super::*;
+use chrono::{DateTime, Utc};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::Ordering},
+    thread,
+    time::Duration,
+};
+
+mod cadence;
+mod catalog;
+mod dispatch;
+mod editing;
+mod execution;
+mod occurrences;
+mod persistence;
+mod preview;
+mod quota;
+mod resource_limits;
+
+fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
+    CreateScheduleRequest {
+        core_id: None,
+        name: "15-min FW tick".into(),
+        prompt: "Drain CORE and refill freed slots.".into(),
+        cadence,
+        category: None,
+        execution_mode: ExecutionMode::Direct,
+        target_thread_id: Some("neon-main".into()),
+        provider: Some("gemini".into()),
+        model: Some("gemini-4-neon".into()),
+        reasoning_effort: None,
+        max_iterations: None,
+        status: None,
+        timezone: None,
+    }
+}
+
+fn temp_test_dir(prefix: &str) -> PathBuf {
+    let mut suffix = [0u8; 4];
+    getrandom::fill(&mut suffix).unwrap();
+    std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(suffix)))
+}
+
+fn rfc3339_ms(raw: &str) -> i64 {
+    DateTime::parse_from_rfc3339(raw)
+        .expect("valid RFC3339 timestamp")
+        .timestamp_millis()
+}
+
+/// Interval used by the occurrence-outcome tests, and its length in ms.
+const OUTCOME_TEST_INTERVAL_SECS: u64 = 60;
+const OUTCOME_TEST_INTERVAL_MS: i64 = 60_000;
+const OUTCOME_TEST_START_MS: i64 = 1_000_000;
+
+fn interval_req(name: &str, interval_secs: u64) -> CreateScheduleRequest {
+    let mut req = sample_req(ScheduleCadence::Interval { interval_secs });
+    req.name = name.into();
+    req
+}
+
+fn invalid_input(result: Result<impl std::fmt::Debug, ScheduleError>) -> bool {
+    matches!(result, Err(ScheduleError::InvalidInput(_)))
+}
+
+fn outcome_of(service: &ScheduleService, id: &str) -> Option<String> {
+    service.store().get(id).unwrap().unwrap().last_outcome
+}
+
+/// Longest a worker test waits for the background thread to act.
+const WORKER_TEST_WAIT: Duration = Duration::from_secs(10);
+const WORKER_TEST_POLL: Duration = Duration::from_millis(5);
+
+fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + WORKER_TEST_WAIT;
+    while std::time::Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        thread::sleep(WORKER_TEST_POLL);
+    }
+    done()
+}

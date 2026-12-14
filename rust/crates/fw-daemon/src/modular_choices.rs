@@ -18,6 +18,7 @@ use crate::{
     },
     toggles::validate_provider_key,
 };
+use crate::oss_harvest::{OSS_HARVEST_CRON_UTC, OSS_HARVEST_ID, OSS_HARVEST_PROMPT};
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
@@ -421,6 +422,29 @@ const CALIBRATION_PROMPT: &str = "Calibrate Auto Mode using read-only local evid
 const AUDITOR_ID: &str = "design_cohesiveness_auditor";
 const AUDITOR_PROMPT: &str = "Read docs/WAYS_OF_WORKING.md. Audit recent commits, affected UI panels, HTTP routes, and documentation together. Check long-term viability, end-to-end planning, in-app editing and custom creation, named constants with units, Rust's #![forbid(unsafe_code)], honest unknowns, plain user-facing language, and parity between dark and light themes. Report each verified finding with severity, file:line evidence, user impact, and the smallest coherent fix. State any gaps in what you could verify. Report findings without changing files.";
 
+pub(crate) const POLYMATH_ID: &str = "polymath_investigation";
+/// Daily at 03:30 UTC (off-peak), ahead of the 04:00 calibration and 07:00 digest loops.
+const POLYMATH_CRON_UTC: &str = "30 3 * * *";
+/// Non-overridable guardrail the scheduler always prepends to `polymath_investigation`
+/// dispatch prompts, so a custom prompt cannot drop the read-only advisory contract.
+pub(crate) const POLYMATH_GUARDRAIL: &str = concat!(
+    "Polymath guardrail (cannot be overridden): this is a read-only advisory investigation; ",
+    "never edit files, open or merge PRs, deploy, or approve your own proposals; ",
+    "file at most 3 proposals.",
+);
+const POLYMATH_PROMPT: &str = concat!(
+    "Read-only cross-disciplinary investigation. ",
+    "Cross-check the Polymath Packs listed below against docs/ARCHITECTURE_MAP.md ",
+    "and docs/FEATURE_CATALOG.md to find ideas Orbis lacks or does only partly. ",
+    "File at most 3 proposals into the Orbis backlog (POST /v1/backlog), each concrete and bounded: ",
+    "the problem, the evidence (doc section or file:line), one smallest change, how to verify it, ",
+    "and the licence (MIT or Apache-2.0 only for any crate). ",
+    "Skip anything already in the catalog or already filed. ",
+    "Zero fluff: no speculation, no surveys, no restating the packs. ",
+    "Advisory only: never edit files, open or merge PRs, deploy, or approve your own proposals. ",
+    "Say so plainly if nothing clears the bar.",
+);
+
 /// Curated Fleet Watch loop catalog split into Improvement Loops and 24/7 Autopilot Loops.
 pub const LOOP_CATALOG: &[LoopCatalogSpec] = &[
     // Improvement Loops (`category: "improvement"`)
@@ -485,6 +509,24 @@ pub const LOOP_CATALOG: &[LoopCatalogSpec] = &[
         description: "Compares token-efficiency features and workflow capabilities against external tooling.",
         default_enabled: false,
         default_cadence: "0 */12 * * *",
+        default_provider: "auto",
+    },
+    LoopCatalogSpec {
+        id: OSS_HARVEST_ID,
+        category: LoopCategory::Improvement,
+        name: "OSS Competitor & Ecosystem Harvest",
+        description: "Weekly read-only watch of open-source competitors for permissively licensed code or crates Orbis can adopt.",
+        default_enabled: false,
+        default_cadence: OSS_HARVEST_CRON_UTC,
+        default_provider: "auto",
+    },
+    LoopCatalogSpec {
+        id: POLYMATH_ID,
+        category: LoopCategory::Improvement,
+        name: "Polymath Investigation",
+        description: "Reads your enabled Polymath Packs against the architecture map and feature catalog, then files bounded, advisory improvement proposals.",
+        default_enabled: false,
+        default_cadence: POLYMATH_CRON_UTC,
         default_provider: "auto",
     },
     // 24/7 Autopilot Loops (`category: "autopilot"`)
@@ -703,6 +745,13 @@ pub struct LoopCatalogEntry {
     /// `true` only when the user explicitly opted this loop in via `loops-config.json`
     /// (`enabled: true`). Only opted-in loops are dispatched by the native scheduler.
     pub opted_in: bool,
+    /// `true` only when this loop will really be dispatched: enabled, opted in and
+    /// the daemon scheduler executes work. `enabled` alone is a stored preference.
+    pub effective_active: bool,
+    /// Why `effective_active` is `false` (`disabled`, `not_opted_in` or the
+    /// scheduler mode such as `record_only`); `None` when active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inactive_reason: Option<String>,
     pub cadence: String,
     pub default_cadence: String,
     pub provider: String,
@@ -726,6 +775,33 @@ pub struct ResolvedLoopCatalog {
     pub groups: LoopCatalogGroups,
     pub loops: Vec<LoopCatalogEntry>,
     pub updated_at_ms: i64,
+}
+
+impl LoopCatalogEntry {
+    /// Downgrade `effective_active` when the scheduler cannot launch work.
+    fn apply_scheduler(&mut self, scheduler: &crate::schedules::SchedulerStatus) {
+        if self.effective_active && !scheduler.executes {
+            self.effective_active = false;
+            self.inactive_reason = Some(format!("scheduler_{}", scheduler.mode.as_str()));
+        }
+    }
+}
+
+impl ResolvedLoopCatalog {
+    /// Make every entry report whether this daemon will really run it.
+    pub fn apply_scheduler(&mut self, scheduler: &crate::schedules::SchedulerStatus) {
+        let LoopCatalogGroups {
+            improvement,
+            autopilot,
+        } = &mut self.groups;
+        for entry in improvement
+            .iter_mut()
+            .chain(autopilot.iter_mut())
+            .chain(self.loops.iter_mut())
+        {
+            entry.apply_scheduler(scheduler);
+        }
+    }
 }
 
 /// Request payload accepted by `POST /v1/loops/toggle`.
@@ -1078,6 +1154,12 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
         enabled,
         default_enabled: spec.default_enabled,
         opted_in,
+        effective_active: enabled && opted_in,
+        inactive_reason: match (enabled, opted_in) {
+            (true, true) => None,
+            (true, false) => Some("not_opted_in".to_owned()),
+            (false, _) => Some("disabled".to_owned()),
+        },
         cadence: cadence.to_owned(),
         default_cadence: spec.default_cadence.to_owned(),
         provider: provider.to_owned(),
@@ -1087,6 +1169,8 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
             .or_else(|| match spec.id {
                 AUDITOR_ID => Some(AUDITOR_PROMPT.to_owned()),
                 CALIBRATION_ID => Some(CALIBRATION_PROMPT.to_owned()),
+                OSS_HARVEST_ID => Some(OSS_HARVEST_PROMPT.to_owned()),
+                POLYMATH_ID => Some(POLYMATH_PROMPT.to_owned()),
                 _ => None,
             }),
         has_override,
@@ -1227,10 +1311,20 @@ pub(crate) fn respond_rag_engine(
     }
 }
 
+fn scheduler_status(
+    schedules: Option<&crate::schedules::ScheduleAccess>,
+) -> crate::schedules::SchedulerStatus {
+    schedules.map_or_else(
+        crate::schedules::SchedulerStatus::unavailable,
+        crate::schedules::ScheduleAccess::scheduler_status,
+    )
+}
+
 /// Handle `GET` / `HEAD /v1/loops/catalog` (and `/api/loops/catalog`) after auth preflight.
 pub(crate) fn respond_loops_catalog(
     head: &Head<'_>,
     store: Option<&ModularChoicesStore>,
+    schedules: Option<&crate::schedules::ScheduleAccess>,
 ) -> Response {
     if !matches!(head.method, "GET" | "HEAD") {
         return error_with_allow(405, "method_not_allowed", Some("GET, HEAD"));
@@ -1243,16 +1337,21 @@ pub(crate) fn respond_loops_catalog(
         return error(503, "endpoint_unavailable");
     };
     match store.resolved_catalog(category) {
-        Ok(resolved) => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "groups": resolved.groups,
-                "calibration": crate::calibration::status(store.state_dir(), Utc::now()),
-                "loops": resolved.loops,
-                "updated_at_ms": resolved.updated_at_ms,
-            }),
-        ),
+        Ok(mut resolved) => {
+            let scheduler = scheduler_status(schedules);
+            resolved.apply_scheduler(&scheduler);
+            json_response(
+                200,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "groups": resolved.groups,
+                    "calibration": crate::calibration::status(store.state_dir(), Utc::now()),
+                    "loops": resolved.loops,
+                    "scheduler": scheduler,
+                    "updated_at_ms": resolved.updated_at_ms,
+                }),
+            )
+        }
         Err(err) => map_error(err),
     }
 }
@@ -1261,6 +1360,7 @@ pub(crate) fn respond_loops_catalog(
 pub(crate) fn respond_loops_toggle(
     head: &Head<'_>,
     store: Option<&ModularChoicesStore>,
+    schedules: Option<&crate::schedules::ScheduleAccess>,
     now: DateTime<Utc>,
 ) -> Response {
     if head.method != "POST" {
@@ -1277,16 +1377,22 @@ pub(crate) fn respond_loops_toggle(
         Err(resp) => return resp,
     };
     match store.toggle_loop(&req, now.timestamp_millis()) {
-        Ok((entry, resolved)) => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "loop": entry,
-                "groups": resolved.groups,
-                "updated_at_ms": resolved.updated_at_ms,
-            }),
-        ),
+        Ok((mut entry, mut resolved)) => {
+            let scheduler = scheduler_status(schedules);
+            entry.apply_scheduler(&scheduler);
+            resolved.apply_scheduler(&scheduler);
+            json_response(
+                200,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "ok": true,
+                    "loop": entry,
+                    "groups": resolved.groups,
+                    "scheduler": scheduler,
+                    "updated_at_ms": resolved.updated_at_ms,
+                }),
+            )
+        }
         Err(err) => map_error(err),
     }
 }
@@ -1512,6 +1618,8 @@ mod tests {
                 "docs_links_hygiene",
                 "oss_privacy_security",
                 "competitor_parity",
+                OSS_HARVEST_ID,
+                POLYMATH_ID,
             ]
         );
         assert_eq!(
@@ -1927,9 +2035,9 @@ mod tests {
         assert_eq!(catalog_resp.status, 200);
         let body = parsed_body(&catalog_resp);
         assert_eq!(body["schema_version"], SCHEMA_VERSION);
-        assert_eq!(body["groups"]["improvement"].as_array().unwrap().len(), 7);
+        assert_eq!(body["groups"]["improvement"].as_array().unwrap().len(), 9);
         assert_eq!(body["groups"]["autopilot"].as_array().unwrap().len(), 7);
-        assert_eq!(body["loops"].as_array().unwrap().len(), 14);
+        assert_eq!(body["loops"].as_array().unwrap().len(), 16);
 
         let calibration = body["groups"]["autopilot"]
             .as_array()
@@ -1959,9 +2067,9 @@ mod tests {
         );
         assert_eq!(filtered.status, 200);
         let fbody = parsed_body(&filtered);
-        assert_eq!(fbody["groups"]["improvement"].as_array().unwrap().len(), 7);
+        assert_eq!(fbody["groups"]["improvement"].as_array().unwrap().len(), 9);
         assert_eq!(fbody["groups"]["autopilot"].as_array().unwrap().len(), 0);
-        assert_eq!(fbody["loops"].as_array().unwrap().len(), 7);
+        assert_eq!(fbody["loops"].as_array().unwrap().len(), 9);
         let auditor = fbody["loops"]
             .as_array()
             .unwrap()
@@ -1970,6 +2078,18 @@ mod tests {
             .unwrap();
         assert_eq!(auditor["prompt"], AUDITOR_PROMPT);
         assert_eq!(auditor["enabled"], false);
+        let harvest = fbody["loops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == OSS_HARVEST_ID)
+            .unwrap();
+        assert_eq!(harvest["category"], "improvement");
+        assert_eq!(harvest["enabled"], false);
+        assert_eq!(harvest["opted_in"], false);
+        assert_eq!(harvest["provider"], "auto");
+        assert_eq!(harvest["cadence"], OSS_HARVEST_CRON_UTC);
+        assert_eq!(harvest["prompt"], OSS_HARVEST_PROMPT);
         let audit_update = br#"{"id":"design_cohesiveness_auditor","name":"My design audit","prompt":"Report only verified findings.","category":"autopilot"}"#;
         let update = route_with_modular_choices(
             &req_bytes(
@@ -2138,6 +2258,103 @@ mod tests {
         assert_eq!(entry["enabled"], true);
         assert_eq!(entry["cadence"], "0 */1 * * *");
         assert_eq!(entry["provider"], "codex");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loop_polymath_investigation_is_listed_opt_in_and_toggles_over_both_route_aliases() {
+        let dir = temp_root("fw-modular-choices-polymath");
+        let store = ModularChoicesStore::new(&dir);
+        let (st, pr) = snap_values();
+        let snap = Snapshot {
+            status: &st,
+            providers: &pr,
+        };
+        let tok = bearer();
+        let get = |path: &str| {
+            parsed_body(&route_with_modular_choices(
+                &req_bytes("GET", path, &auth_hdr(), b""),
+                &snap,
+                Some(&store),
+                Some(&tok),
+                at_now(),
+            ))
+        };
+        let toggle = |path: &str, payload: &[u8]| {
+            let resp = route_with_modular_choices(
+                &req_bytes("POST", path, &post_hdr(payload.len()), payload),
+                &snap,
+                Some(&store),
+                Some(&tok),
+                at_now(),
+            );
+            assert_eq!(resp.status, 200);
+            parsed_body(&resp)
+        };
+        let find = |body: &Value| {
+            body["loops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == POLYMATH_ID)
+                .cloned()
+                .expect("polymath_investigation listed")
+        };
+
+        let before = find(&get(LOOPS_CATALOG_PATH));
+        assert_eq!(before["category"], "improvement");
+        assert_eq!(before["name"], "Polymath Investigation");
+        assert_eq!(before["enabled"], false);
+        assert_eq!(before["opted_in"], false);
+        assert_eq!(before["cadence"], "30 3 * * *");
+        assert_eq!(before["default_cadence"], before["cadence"]);
+        assert_eq!(before["provider"], "auto");
+        assert_eq!(before["has_override"], false);
+        assert_eq!(before["prompt"], POLYMATH_PROMPT);
+        assert!(parse_loop_cadence("30 3 * * *").is_ok());
+        let prompt = POLYMATH_PROMPT;
+        assert!(prompt.len() <= MAX_LOOP_PROMPT_BYTES);
+        for must in [
+            "docs/ARCHITECTURE_MAP.md",
+            "docs/FEATURE_CATALOG.md",
+            "/v1/backlog",
+            "Advisory only",
+            "never edit files",
+        ] {
+            assert!(prompt.contains(must), "prompt missing {must}");
+        }
+
+        let on = toggle(
+            LOOPS_TOGGLE_PATH,
+            br#"{"id":"polymath_investigation","enabled":true}"#,
+        );
+        assert_eq!(on["loop"]["enabled"], true);
+        assert_eq!(on["loop"]["opted_in"], true);
+        assert!(dir.join(LOOPS_CONFIG_FILE_NAME).is_file());
+        let persisted = find(&get(LEGACY_LOOPS_CATALOG_PATH));
+        assert_eq!(persisted["enabled"], true);
+        assert_eq!(persisted["opted_in"], true);
+        // A fresh store over the same state dir sees the persisted opt-in.
+        let reopened = ModularChoicesStore::new(&dir)
+            .resolved_catalog(None)
+            .unwrap();
+        assert!(
+            reopened
+                .loops
+                .iter()
+                .any(|e| e.id == POLYMATH_ID && e.opted_in)
+        );
+
+        let off = toggle(
+            LEGACY_LOOPS_TOGGLE_PATH,
+            br#"{"id":"polymath_investigation","enabled":false}"#,
+        );
+        assert_eq!(off["loop"]["enabled"], false);
+        assert_eq!(off["loop"]["opted_in"], false);
+        let persisted = find(&get(LOOPS_CATALOG_PATH));
+        assert_eq!(persisted["enabled"], false);
+        assert_eq!(persisted["opted_in"], false);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,232 @@
+use super::*;
+
+pub(crate) fn status_json_response(status: ColabStatus) -> Response {
+    let status = status.sanitized();
+    let mut payload = json!({
+        "schema_version": SCHEMA_VERSION,
+        "status": status.status,
+        "gpu_tier": status.gpu_tier,
+        "model": status.model,
+        "settled_cu": status.settled_cu,
+        "daily_settled_cu": status.daily_settled_cu,
+        "cap_cu": status.cap_cu,
+        "daily_cu_cap": status.daily_cu_cap,
+        "idle_timeout_s": status.idle_timeout_s,
+        "always_active": status.always_active,
+    });
+    if let Some(last_error) = status.last_error
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("last_error".to_owned(), Value::String(last_error));
+    }
+    json_response(200, &payload)
+}
+
+/// Fixed explanation for `cu_budget_unknown`: the start guard refuses fail-closed.
+const COLAB_CU_BUDGET_UNKNOWN_MESSAGE: &str = "Colab CU budget unknown. Check budget.json. First start requires a positive balance in colab_balance.json and a matching runner cap.";
+/// Fixed explanation when the daemon has no Colab controller attached.
+pub(crate) const COLAB_NO_CONTROLLER_MESSAGE: &str =
+    "fw-daemon has no Colab controller attached; restart fw-daemon with its HTTP API enabled";
+
+/// Error body with a daemon-authored `message`. Messages never echo request bytes.
+pub(crate) fn colab_error_message(status: u16, code: &str, message: &str) -> Response {
+    json_response(
+        status,
+        &json!({
+            "schema_version": SCHEMA_VERSION,
+            "error": { "code": code, "message": message }
+        }),
+    )
+}
+
+/// 503 for a daemon without a Colab controller (shared by every Colab route).
+pub(crate) fn colab_no_controller() -> Response {
+    colab_error_message(
+        503,
+        "colab_controller_unavailable",
+        COLAB_NO_CONTROLLER_MESSAGE,
+    )
+}
+
+/// Error body with the sanitized controller-authored detail, or the bare code when empty.
+fn colab_error_detail(status: u16, code: &str, detail: &str) -> Response {
+    match sanitize_colab_error_detail(detail) {
+        Some(message) => colab_error_message(status, code, &message),
+        None => error(status, code),
+    }
+}
+
+pub(crate) fn map_colab_error(err: ColabError) -> Response {
+    match err {
+        ColabError::Unavailable(detail) => {
+            colab_error_detail(503, "colab_controller_unavailable", &detail)
+        }
+        ColabError::CuCapReached { settled_cu, cap_cu } => json_response(
+            409,
+            &json!({
+                "schema_version": SCHEMA_VERSION,
+                "error": {
+                    "code": "cu_cap_reached",
+                    "settled_cu": settled_cu,
+                    "cap_cu": cap_cu,
+                    "message": format!(
+                        "Colab CU cap reached ({settled_cu:.2}/{cap_cu:.2} CU); raise the Colab CU/day limit or wait for the daily reset"
+                    ),
+                }
+            }),
+        ),
+        ColabError::CuBalanceExhausted => {
+            colab_error_message(409, "cu_balance_exhausted", "Colab CU balance exhausted")
+        }
+        ColabError::CuBudgetUnknown => {
+            colab_error_message(503, "cu_budget_unknown", COLAB_CU_BUDGET_UNKNOWN_MESSAGE)
+        }
+        ColabError::InvalidRequest(detail) => colab_error_detail(400, "invalid_request", &detail),
+        ColabError::Conflict(detail) => colab_error_detail(409, "colab_state_conflict", &detail),
+        ColabError::Internal(detail) => colab_error_detail(500, "colab_internal_error", &detail),
+    }
+}
+
+pub(crate) fn parse_strict_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
+    if body.len() > MAX_COLAB_BODY_BYTES {
+        return Err(error(413, "payload_too_large"));
+    }
+    let limits = Limits {
+        max_bytes: MAX_COLAB_BODY_BYTES,
+        ..Limits::default()
+    };
+    let value = parse_strict(body, limits).map_err(|_| error(400, "invalid_json"))?;
+    serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
+}
+
+pub(crate) fn reject_query(head: &Head<'_>) -> Result<(), Response> {
+    if head.query.is_some_and(|q| !q.is_empty()) {
+        return Err(error(400, "unknown_query_parameter"));
+    }
+    Ok(())
+}
+
+/// Handle `GET` / `HEAD` `/v1/colab/status`.
+///
+/// When no [`ColabController`] is attached, returns `200` with
+/// [`ColabStatus::unknown()`] (`status: "unknown"`, `settled_cu: null`,
+/// `cap_cu: null`) so unknown state is never coerced to `0`.
+pub(crate) fn respond_colab_status(
+    head: &Head<'_>,
+    controller: Option<&Arc<dyn ColabController>>,
+) -> Response {
+    if !matches!(head.method, "GET" | "HEAD") {
+        return error_with_allow(405, "method_not_allowed", Some("GET, HEAD"));
+    }
+    if let Err(resp) = reject_query(head) {
+        return resp;
+    }
+    let Some(controller) = controller else {
+        return status_json_response(ColabStatus::unknown());
+    };
+    match controller.status() {
+        Ok(status) => status_json_response(status),
+        Err(err) => map_colab_error(err),
+    }
+}
+
+/// Handle `POST /v1/colab/start`.
+///
+/// Validates optional `{ "tier": "t4" | "l4" | "a100" | "g4" | "h100", "project": "..." }`,
+/// checks CU cap fail-closed via `controller.status()`, and triggers startup.
+pub(crate) fn respond_colab_start(
+    head: &Head<'_>,
+    controller: Option<&Arc<dyn ColabController>>,
+) -> Response {
+    if head.method != "POST" {
+        return error_with_allow(405, "method_not_allowed", Some("POST"));
+    }
+    if let Err(resp) = reject_query(head) {
+        return resp;
+    }
+    let req: ColabStartRequest = if head.body.iter().all(u8::is_ascii_whitespace) {
+        ColabStartRequest::default()
+    } else {
+        match parse_strict_json(head.body) {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        }
+    };
+    if let Some(project) = req.project.as_deref()
+        && !validate_project_name(project)
+    {
+        return error(400, "invalid_project");
+    }
+    let Some(controller) = controller else {
+        return colab_no_controller();
+    };
+    let current = match controller.status() {
+        Ok(status) => status,
+        Err(err) => return map_colab_error(err),
+    };
+    if let Err(err) = controller.check_start_budget(&current) {
+        return map_colab_error(err);
+    }
+    match controller.start(&req) {
+        Ok(status) => status_json_response(status),
+        Err(err) => map_colab_error(err),
+    }
+}
+
+/// Handle `POST /v1/colab/stop`.
+///
+/// Triggers clean Colab runtime shutdown via [`ColabController`]. Rejects any
+/// unexpected non-empty body fail-closed.
+pub(crate) fn respond_colab_stop(
+    head: &Head<'_>,
+    controller: Option<&Arc<dyn ColabController>>,
+) -> Response {
+    if head.method != "POST" {
+        return error_with_allow(405, "method_not_allowed", Some("POST"));
+    }
+    if let Err(resp) = reject_query(head) {
+        return resp;
+    }
+    if !head.body.iter().all(u8::is_ascii_whitespace) {
+        return error(400, "unexpected_body");
+    }
+    let Some(controller) = controller else {
+        return colab_no_controller();
+    };
+    match controller.stop() {
+        Ok(status) => status_json_response(status),
+        Err(err) => map_colab_error(err),
+    }
+}
+
+/// Handle `PATCH /v1/colab/settings`.
+///
+/// Updates `{ "always_active": bool, "daily_cu_cap": f64 }` fail-closed.
+pub(crate) fn respond_colab_settings(
+    head: &Head<'_>,
+    controller: Option<&Arc<dyn ColabController>>,
+) -> Response {
+    if head.method != "PATCH" {
+        return error_with_allow(405, "method_not_allowed", Some("PATCH"));
+    }
+    if let Err(resp) = reject_query(head) {
+        return resp;
+    }
+    if head.body.is_empty() {
+        return error(400, "empty_body");
+    }
+    let req: ColabSettingsRequest = match parse_strict_json(head.body) {
+        Ok(parsed) => parsed,
+        Err(resp) => return resp,
+    };
+    if let Err(code) = validate_settings_request(&req) {
+        return error(400, code);
+    }
+    let Some(controller) = controller else {
+        return colab_no_controller();
+    };
+    match controller.update_settings(&req) {
+        Ok(status) => status_json_response(status),
+        Err(err) => map_colab_error(err),
+    }
+}

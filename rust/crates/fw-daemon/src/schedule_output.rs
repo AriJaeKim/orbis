@@ -1,0 +1,737 @@
+use super::service::RetryEntry;
+use super::*;
+use chrono::Utc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+};
+
+// Keep migration provenance across writes until the user chooses a target.
+pub(super) fn read_items<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ScheduleRecord>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default, deserialize_with = "present")]
+        execution_mode: Option<ExecutionMode>,
+        #[serde(flatten)]
+        record: ScheduleRecord,
+    }
+    Ok(Vec::<Stored>::deserialize(d)?
+        .into_iter()
+        .map(|mut item| {
+            item.record.legacy_target |= item.execution_mode.is_none();
+            item.record.execution_mode = item.execution_mode.unwrap_or_default();
+            item.record
+        })
+        .collect())
+}
+
+impl ScheduleStore {
+    /// Apply a batch of dispatched occurrence outcomes (`last_outcome` plus the
+    /// matching `run_history` entry's terminal `status`, `finished_at_ms`, and
+    /// `summary`) in a single atomic store write.
+    pub fn record_tick_outcomes(
+        &self,
+        outcomes: &[DispatchedOccurrenceOutcome],
+    ) -> Result<(), ScheduleError> {
+        self.record_with_outputs(outcomes, &[]).map(|_| ())
+    }
+
+    fn record_with_outputs(
+        &self,
+        outcomes: &[DispatchedOccurrenceOutcome],
+        outputs: &[Output],
+    ) -> Result<Vec<(String, String, Output)>, ScheduleError> {
+        if outcomes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(outcomes.len());
+        for (index, item) in outcomes.iter().enumerate() {
+            if item.status == OccurrenceStatus::Pending {
+                return Err(ScheduleError::InvalidInput(
+                    "occurrence outcome status must be terminal".into(),
+                ));
+            }
+            let cleaned = validate_short_label(&item.outcome, "outcome", MAX_OUTCOME_LEN)?;
+            let summary = Some(bounded_summary(&item.outcome)).filter(|s| !s.is_empty());
+            prepared.push((
+                outputs.get(index),
+                item.schedule_id.as_str(),
+                item.occurrence_id.as_str(),
+                item.status,
+                item.finished_at_ms,
+                cleaned,
+                summary,
+            ));
+        }
+        let publications = self.mutate_and_persist(|staged| {
+            let mut changed = false;
+            let mut publications = Vec::new();
+            for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary) in
+                prepared
+            {
+                // A schedule deleted while its run was in flight has nowhere to record.
+                let Some(record) = staged.get_mut(schedule_id) else {
+                    continue;
+                };
+                if let Some(run) = record.run_history.iter_mut().find(|run| {
+                    run.occurrence_id == occurrence_id && run.status == OccurrenceStatus::Pending
+                }) {
+                    if let Some(output) = output {
+                        publications.push((
+                            schedule_id.to_owned(),
+                            occurrence_id.to_owned(),
+                            output,
+                        ));
+                    }
+                    record.last_outcome = Some(cleaned);
+                    run.status = status;
+                    run.finished_at_ms = Some(finished_at_ms);
+                    run.summary = summary;
+                    changed = true;
+                }
+            }
+            Ok((changed, publications))
+        })?;
+        // The receipt is durable before any output becomes visible. Recheck
+        // retention under the lock in case trim/delete won the gap.
+        let Some(path) = self.path.as_deref() else {
+            return Ok(Vec::new());
+        };
+        if publications.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut failed = Vec::new();
+        let result = self.mutate_and_persist(|staged| {
+            for (id, occ, output) in &publications {
+                if !staged
+                    .get(id)
+                    .is_some_and(|r| r.run_history.iter().any(|e| e.occurrence_id == *occ))
+                {
+                    continue;
+                }
+                if let Err(err) = output_path(path, id, occ).and_then(|file| {
+                    crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+                    output.write(&file)
+                }) {
+                    eprintln!("schedule output write failed ({id}/{occ}): {err}");
+                    failed.push((id.clone(), occ.clone(), (*output).clone()));
+                }
+                #[cfg(test)]
+                if std::env::var_os("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT").is_some() {
+                    std::process::exit(43);
+                }
+            }
+            Ok((false, ()))
+        });
+        if result.is_err() {
+            return Ok(publications
+                .into_iter()
+                .map(|(id, occ, out)| (id, occ, out.clone()))
+                .collect());
+        }
+        Ok(failed)
+    }
+}
+impl ScheduleService {
+    pub(super) fn flush_pending_commits(&self, report: &mut ScheduleTickReport) {
+        let pending = std::mem::take(&mut self.lock_retries().pending_commits);
+        if !pending.is_empty() {
+            let (outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+            match self.store.record_with_outputs(&outcomes, &outputs) {
+                Ok(failed_outputs) => {
+                    self.lock_retries().pending_outputs.extend(failed_outputs);
+                }
+                Err(err) => {
+                    report
+                        .store_error
+                        .get_or_insert_with(|| format_error_outcome(&err));
+                    if let Some(path) = self.store.path.as_deref() {
+                        for item in &outcomes {
+                            if let Ok(file) =
+                                output_path(path, &item.schedule_id, &item.occurrence_id)
+                            {
+                                let marker = file.with_extension("started");
+                                let _ =
+                                    crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
+                                        .and_then(|()| crate::storage::atomic(&marker, b"", None));
+                            }
+                        }
+                    }
+                    self.lock_retries()
+                        .pending_commits
+                        .extend(outcomes.into_iter().zip(outputs));
+                }
+            }
+        }
+        let pending_out = std::mem::take(&mut self.lock_retries().pending_outputs);
+        if !pending_out.is_empty()
+            && let Some(path) = self.store.path.as_deref()
+        {
+            match self.store.mutate_and_persist(|staged| {
+                let mut still_failed = Vec::new();
+                for (schedule_id, occurrence_id, output) in &pending_out {
+                    let retained = staged.get(schedule_id).is_some_and(|r| {
+                        r.run_history
+                            .iter()
+                            .any(|e| e.occurrence_id == *occurrence_id)
+                    });
+                    if !retained {
+                        continue;
+                    }
+                    let res = output_path(path, schedule_id, occurrence_id).and_then(|file| {
+                        crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+                        output.write(&file)?;
+                        Ok(())
+                    });
+                    if let Err(err) = res {
+                        still_failed.push((
+                            schedule_id.clone(),
+                            occurrence_id.clone(),
+                            output.clone(),
+                            err.to_string(),
+                        ));
+                    }
+                }
+                Ok((false, still_failed))
+            }) {
+                Ok(still_failed) => {
+                    for (schedule_id, occurrence_id, output, err) in still_failed {
+                        report
+                            .store_error
+                            .get_or_insert_with(|| format_error_outcome(&ScheduleError::Io(err)));
+                        self.lock_retries().pending_outputs.push((
+                            schedule_id,
+                            occurrence_id,
+                            output,
+                        ));
+                    }
+                }
+                Err(err) => {
+                    report
+                        .store_error
+                        .get_or_insert_with(|| format_error_outcome(&err));
+                    self.lock_retries().pending_outputs.extend(pending_out);
+                }
+            }
+        }
+    }
+
+    pub(super) fn dispatch_runs(
+        &self,
+        runs: Vec<DueScheduleRun>,
+        now_ms: i64,
+        started: std::time::Instant,
+        mut report: ScheduleTickReport,
+    ) -> ScheduleTickReport {
+        let _keep_awake_guard = if runs.is_empty() {
+            None
+        } else {
+            self.keep_awake.as_ref().map(|ka| ka.acquire())
+        };
+        // Keep occurrence locks through the batch commit so another worker
+        // can distinguish an active submission from a crashed owner.
+        let mut claims = Vec::new();
+        let mut outputs = Vec::new();
+        let mut outcomes = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let effective_mode = if run.core_id.is_some() {
+                ExecutionMode::Direct
+            } else {
+                run.execution_mode
+            };
+            // A provider can acknowledge a direct run before the batch commits.
+            let must_claim = self.dispatcher.durable_claim()
+                && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
+            if must_claim && self.store.path.is_some() {
+                match self.store.claim(run, now_ms) {
+                    Ok(Some(lock)) => claims.push(lock),
+                    Ok(None) => {
+                        self.lock_retries().recover_orphans = true;
+                        continue;
+                    }
+                    Err(err) => {
+                        let msg = format_error_outcome(&err);
+                        report.store_error.get_or_insert_with(|| msg.clone());
+                        report.failed += 1;
+                        self.lock_retries().attempted.remove(&run.occurrence_id);
+                        let outcome = DispatchedOccurrenceOutcome {
+                            schedule_id: run.schedule_id.clone(),
+                            occurrence_id: run.occurrence_id.clone(),
+                            status: OccurrenceStatus::Failed,
+                            finished_at_ms: Utc::now().timestamp_millis().max(now_ms),
+                            outcome: sanitize_outcome(&format!(
+                                "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
+                            )),
+                        };
+                        let output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
+                        match self.store.record_with_outputs(
+                            std::slice::from_ref(&outcome),
+                            std::slice::from_ref(&output),
+                        ) {
+                            Ok(failed_outputs) => {
+                                if !failed_outputs.is_empty() {
+                                    report.store_error.get_or_insert_with(|| {
+                                        "schedule output write failed".to_owned()
+                                    });
+                                    self.lock_retries().pending_outputs.extend(failed_outputs);
+                                }
+                            }
+                            Err(rec_err) => {
+                                report
+                                    .store_error
+                                    .get_or_insert_with(|| format_error_outcome(&rec_err));
+                                self.lock_retries().pending_commits.push((outcome, output));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                if let Some(id) = run.core_id.as_deref() {
+                    let mut task = run.clone();
+                    task.execution_mode = ExecutionMode::Direct;
+                    let dir = self.store.path.as_deref().and_then(Path::parent);
+                    let evidence = crate::cores::apply(
+                        dir,
+                        id,
+                        &mut task.prompt,
+                        &mut task.provider,
+                        &mut task.model,
+                        false,
+                    )?;
+                    let reply = self.dispatcher.dispatch(&task)?;
+                    if evidence && !crate::cores::verified(&reply) {
+                        return Err("core_evidence_missing".into());
+                    }
+                    return Ok(reply);
+                }
+                // Earlier runs and claim I/O can consume the remaining busy
+                // window after the tick's initial reconciliation.
+                if effective_mode == ExecutionMode::Console
+                    && let Some(since) = self.lock_retries().busy_since.get(&run.occurrence_id)
+                    && now_ms
+                        .saturating_add(started.elapsed().as_millis() as i64)
+                        .saturating_sub(*since)
+                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
+                {
+                    return Err("timed out waiting for console admission".into());
+                }
+                self.dispatcher.dispatch(run)
+            }));
+            let (status, outcome) = match dispatched {
+                Ok(Ok(detail)) => {
+                    report.succeeded += 1;
+                    outputs.push(Output::new(&detail));
+                    let detail = sanitize_outcome(&crate::harness_api::redact_text(&detail));
+                    let text = if detail.is_empty() {
+                        SCHEDULE_OUTCOME_OK.to_owned()
+                    } else {
+                        detail
+                    };
+                    (OccurrenceStatus::Succeeded, text)
+                }
+                Ok(Err(reason)) => {
+                    if effective_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {
+                        // Admission failed before recording or submitting a turn.
+                        let mut release_ok = true;
+                        let mut settled_in_place = false;
+                        if must_claim && let Some(path) = self.store.path.as_deref() {
+                            let lock = claims.pop().expect("claimed before dispatch");
+                            let released = self.store.mutate_and_persist(|staged| {
+                                let marker =
+                                    output_path(path, &run.schedule_id, &run.occurrence_id)?
+                                        .with_extension("started");
+                                drop(lock);
+                                if crate::storage::regular_exists_no_follow(&marker)?
+                                    && let Err(err) = std::fs::remove_file(&marker)
+                                {
+                                    let text = sanitize_outcome(&format!(
+                                        "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                                    ));
+                                    let summary =
+                                        Some(bounded_summary(&text)).filter(|s| !s.is_empty());
+                                    if let Some(record) = staged.get_mut(&run.schedule_id)
+                                        && let Some(entry) =
+                                            record.run_history.iter_mut().find(|e| {
+                                                e.occurrence_id == run.occurrence_id
+                                                    && e.status == OccurrenceStatus::Pending
+                                            })
+                                    {
+                                        record.last_outcome = Some(text);
+                                        entry.status = OccurrenceStatus::Failed;
+                                        entry.finished_at_ms =
+                                            Some(Utc::now().timestamp_millis().max(now_ms));
+                                        entry.summary = summary;
+                                        return Ok((true, Some(err)));
+                                    }
+                                    return Ok((false, Some(err)));
+                                }
+                                Ok((false, None))
+                            });
+                            match released {
+                                Ok(None) => {}
+                                Ok(Some(err)) => {
+                                    report.store_error = Some(format_error_outcome(
+                                        &ScheduleError::Io(err.to_string()),
+                                    ));
+                                    report.failed += 1;
+                                    self.lock_retries().attempted.remove(&run.occurrence_id);
+                                    settled_in_place = true;
+                                }
+                                Err(err) => {
+                                    report.store_error = Some(format_error_outcome(&err));
+                                    release_ok = false;
+                                }
+                            }
+                        }
+                        if settled_in_place {
+                            continue;
+                        }
+                        if release_ok {
+                            let mut state = self.lock_retries();
+                            state
+                                .busy_since
+                                .entry(run.occurrence_id.clone())
+                                .or_insert(now_ms);
+                            state.waiting.push(RetryEntry {
+                                run: run.clone(),
+                                ready_at_ms: now_ms,
+                            });
+                            report.deferred_busy += 1;
+                            continue;
+                        }
+                    }
+                    if effective_mode == ExecutionMode::Direct
+                        // A provider error cannot establish that submission never happened.
+                        && !must_claim
+                        && self.schedule_transient_retry(run, &reason, now_ms)
+                    {
+                        report.retried += 1;
+                        continue;
+                    }
+                    outputs.push(Output::new(&format!(
+                        "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                    )));
+                    report.failed += 1;
+                    (
+                        OccurrenceStatus::Failed,
+                        sanitize_outcome(&crate::harness_api::redact_text(&format!(
+                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                        ))),
+                    )
+                }
+                Err(_) => {
+                    outputs.push(Output::new(SCHEDULE_OUTCOME_PANIC));
+                    report.failed += 1;
+                    (OccurrenceStatus::Failed, SCHEDULE_OUTCOME_PANIC.to_owned())
+                }
+            };
+            self.lock_retries().attempted.remove(&run.occurrence_id);
+            let finished_at_ms = Utc::now().timestamp_millis().max(now_ms);
+            if run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
+                eprintln!(
+                    "fw-daemon: loop run {} ({}): {:?} — {}",
+                    run.schedule_id, run.occurrence_id, status, outcome
+                );
+            }
+            outcomes.push(DispatchedOccurrenceOutcome {
+                schedule_id: run.schedule_id.clone(),
+                occurrence_id: run.occurrence_id.clone(),
+                status,
+                finished_at_ms,
+                outcome,
+            });
+        }
+        if !outcomes.is_empty() {
+            match self.store.record_with_outputs(&outcomes, &outputs) {
+                Ok(failed_outputs) => {
+                    if !failed_outputs.is_empty() {
+                        report
+                            .store_error
+                            .get_or_insert_with(|| "schedule output write failed".to_owned());
+                        self.lock_retries().pending_outputs.extend(failed_outputs);
+                    }
+                }
+                Err(err) => {
+                    report
+                        .store_error
+                        .get_or_insert_with(|| format_error_outcome(&err));
+                    if let Some(path) = self.store.path.as_deref() {
+                        for item in &outcomes {
+                            if let Ok(file) =
+                                output_path(path, &item.schedule_id, &item.occurrence_id)
+                            {
+                                let marker = file.with_extension("started");
+                                let _ =
+                                    crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
+                                        .and_then(|()| crate::storage::atomic(&marker, b"", None));
+                            }
+                        }
+                    }
+                    self.lock_retries()
+                        .pending_commits
+                        .extend(outcomes.into_iter().zip(outputs));
+                }
+            }
+        }
+        self.record_last_tick(report.clone());
+        report
+    }
+}
+
+#[path = "schedules/artifacts.rs"]
+mod artifacts;
+pub(super) use artifacts::Output;
+use artifacts::*;
+const MARKER: &str = "\n... [truncated at 64 KiB]";
+
+pub(super) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub(super) fn target(raw: String) -> Result<String, ScheduleError> {
+    if raw.is_empty() {
+        return Ok(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+    }
+    crate::threads::validate_id(&raw)
+        .map_err(|_| ScheduleError::InvalidInput("invalid target_thread_id".into()))?;
+    Ok(raw)
+}
+
+fn sanitize_full(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len().min(LIMIT));
+    for ch in raw
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+    {
+        if text.len() + ch.len_utf8() > LIMIT {
+            while text.len() > LIMIT - MARKER.len() {
+                text.pop();
+            }
+            text.push_str(MARKER);
+            break;
+        }
+        text.push(ch);
+    }
+    text
+}
+
+// Canonical occurrence tokens contain colons, illegal in Windows file names.
+// The monotonic run number is unique within a schedule.
+fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid schedule output id");
+    crate::threads::validate_id(id).map_err(|_| invalid())?;
+    let (_, number) = parse_occurrence_id(occ)
+        .filter(|(owner, _)| *owner == id)
+        .ok_or_else(invalid)?;
+    Ok(store
+        .with_file_name("schedule-outputs")
+        .join(id)
+        .join(format!("{number}.txt")))
+}
+
+impl ScheduleStore {
+    fn has_active_claim(&self, id: &str, occurrence: &str) -> io::Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let marker = output_path(path, id, occurrence)?.with_extension("started");
+        crate::storage::verify_parent_no_reparse(&marker)?;
+        Ok(crate::storage::regular_exists_no_follow(&marker)?
+            && crate::storage::lock(&marker)?.is_none())
+    }
+
+    /// Settle abandoned occurrences without redispatching their prompts. A
+    /// marker alone survives crashes. Its nonblocking lock proves live ownership.
+    pub(super) fn reconcile_pending(
+        &self,
+        now_ms: i64,
+        owned: &BTreeSet<&String>,
+        expired: &BTreeSet<String>,
+        report: &mut ScheduleTickReport,
+    ) -> Result<(usize, bool), ScheduleError> {
+        self.mutate_and_persist(|records| {
+            let mut failed = 0;
+            let mut active = false;
+            for record in records.values_mut() {
+                for entry in &mut record.run_history {
+                    if entry.status != OccurrenceStatus::Pending
+                        || owned.contains(&entry.occurrence_id)
+                    {
+                        continue;
+                    }
+                    // The store writer lock excludes any new claim until commit.
+                    match self.has_active_claim(&record.id, &entry.occurrence_id) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            active = true;
+                            continue;
+                        }
+                        Err(err) => {
+                            // Leave uncertain ownership alone, but recover unrelated runs.
+                            report.store_error.get_or_insert_with(|| format_error_outcome(&err.into()));
+                            active = true;
+                            continue;
+                        }
+                    }
+                    let reason = if expired.contains(&entry.occurrence_id) {
+                        "error: timed out waiting for console admission"
+                    } else {
+                        "interrupted by scheduler restart or panic; outcome unknown, replay suppressed"
+                    };
+                    entry.status = OccurrenceStatus::Failed;
+                    entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
+                    entry.summary = Some(reason.into());
+                    if entry.run_number == record.run_count {
+                        record.last_outcome = entry.summary.clone();
+                    }
+                    failed += 1;
+                }
+            }
+            Ok((failed > 0, (failed, active)))
+        })
+    }
+
+    // Serialize the claim with trim/delete, including across daemon processes.
+    // Fail closed after a crash between submission and outcome persistence.
+    fn claim(
+        &self,
+        run: &DueScheduleRun,
+        now_ms: i64,
+    ) -> Result<Option<std::fs::File>, ScheduleError> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(None);
+        };
+        let marker =
+            output_path(path, &run.schedule_id, &run.occurrence_id)?.with_extension("started");
+        self.mutate_and_persist(|records| {
+            let Some(record) = records.get_mut(&run.schedule_id) else {
+                return Ok((false, None));
+            };
+            let Some(entry) = record.run_history.iter_mut().find(|entry| {
+                entry.occurrence_id == run.occurrence_id
+                    && entry.status == OccurrenceStatus::Pending
+            }) else {
+                return Ok((false, None));
+            };
+            crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())?;
+            let submitted = crate::storage::regular_exists_no_follow(&marker)?;
+            let Some(lock) = crate::storage::lock(&marker)? else {
+                return Ok((false, None));
+            };
+            if submitted {
+                let reason =
+                    "interrupted after claim; outcome unknown, replay suppressed".to_owned();
+                entry.status = OccurrenceStatus::Failed;
+                entry.finished_at_ms = Some(now_ms);
+                entry.summary = Some(reason.clone());
+                if record.run_count == entry.run_number {
+                    record.last_outcome = Some(reason);
+                }
+                return Ok((true, None));
+            }
+            Ok((false, Some(lock)))
+        })
+    }
+
+    pub(super) fn prune_outputs(
+        &self,
+        old: &BTreeMap<String, ScheduleRecord>,
+        new: &BTreeMap<String, ScheduleRecord>,
+    ) {
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        for (id, record) in old {
+            let retained = new.get(id);
+            if retained.is_some_and(|r| r.run_count == record.run_count) {
+                continue;
+            }
+            for entry in &record.run_history {
+                if retained.is_some_and(|r| {
+                    r.run_history
+                        .iter()
+                        .any(|e| e.occurrence_id == entry.occurrence_id)
+                }) {
+                    continue;
+                }
+                let Ok(file) = output_path(path, id, &entry.occurrence_id) else {
+                    continue;
+                };
+                if crate::storage::verify_parent_no_reparse(&file).is_err() {
+                    continue;
+                }
+                for artifact in [
+                    &file,
+                    &file.with_extension("started"),
+                    &file.with_extension("full"),
+                    &file.with_extension("meta"),
+                ] {
+                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Err(e) = crate::storage::remove_if_present(artifact)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        eprintln!("fw-daemon: cannot prune schedule output: {e}");
+                    }
+                }
+                if retained.is_none() {
+                    let _ = std::fs::remove_dir(file.parent().unwrap());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn run_artifact(
+        &self,
+        id: &str,
+        number: u64,
+    ) -> Result<serde_json::Value, ScheduleError> {
+        // Only retained runs own output. Never resolve an artifact_ref supplied by a client.
+        let missing = || ScheduleError::NotFound(id.into());
+        let path = self.path.as_deref().ok_or_else(missing)?;
+        let record = self.get(id)?.ok_or_else(missing)?;
+        let run = record
+            .run_history
+            .iter()
+            .find(|run| run.run_number == number)
+            .ok_or_else(missing)?;
+        let file = output_path(path, id, &run.occurrence_id)?;
+        artifacts::read_artifact(&file).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => missing(),
+            _ => err.into(),
+        })
+    }
+
+    pub(crate) fn detail(&self, id: &str) -> Result<serde_json::Value, ScheduleError> {
+        let record = self
+            .get(id)?
+            .ok_or_else(|| ScheduleError::NotFound(id.into()))?;
+        let mut value = serde_json::json!(record);
+        if let Some(path) = self.path.as_deref() {
+            for (index, entry) in record.run_history.iter().enumerate() {
+                if let Ok(file) = output_path(path, id, &entry.occurrence_id)
+                    && let Ok(bytes) = crate::storage::read(&file, LIMIT)
+                    && let Ok(output) = String::from_utf8(bytes)
+                {
+                    let row = &mut value["run_history"][index];
+                    row["output"] = output.into();
+                    artifacts::attach_metadata(&file, row);
+                }
+            }
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+#[path = "schedules/tests/output.rs"]
+mod tests;

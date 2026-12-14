@@ -32,6 +32,7 @@ function mount() {
     const state = { composer: {}, enabledProviders: {} };
     function syncComposerModelCascade() {}
     function renderProvidersModelsSettings() {}
+    function fwVisibleInterval() { return 0; }
     window.FW_T3_MODEL_CATALOG = [{provider: "Codex", id: "shared-model"}];
     ${section("const apiProfiles = new Map();", "const COMPOSER_EFFORTS")}
     ${section("function isProviderGroupEnabled(group)", "function fmtEff(raw)")}

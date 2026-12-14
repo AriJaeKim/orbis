@@ -436,6 +436,7 @@ pub const MAX_CLI_HISTORY_MESSAGE_CHARS: usize = 4_000;
 /// Conservative upper bound on prompt+history bytes passed via argv to stay safely under
 /// Windows `CreateProcessW`'s 32 KiB command-line limit.
 const MAX_CLI_ARGV_PROMPT_BYTES: usize = 28 * 1024;
+mod prompt_budget;
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Maximum length of a `thread_id` accepted by `GET /api/thread-output`.
@@ -703,6 +704,9 @@ fn prompt_backend_error_response(raw: &str) -> Response {
 
 /// Injectable backend that executes validated prompts for `POST /api/prompt`.
 pub trait PromptExecutor: Send + Sync {
+    /// Apply once before policy evaluation so retries use the same rule snapshot.
+    fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
+
     fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError>;
 
     /// Execute a validated prompt while optionally emitting real-time [`PromptTraceEvent`]
@@ -1043,6 +1047,8 @@ pub struct RagTraceItem {
 /// Full redacted, bounded RAG retrieval trace attached to chat turn responses and turn metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RagTracePayload {
+    #[serde(default)]
+    pub retrieval_receipt: crate::dynamic_rag::RetrievalReceipt,
     pub engine: String,
     pub status: String,
     pub hits: usize,
@@ -1183,6 +1189,7 @@ fn sanitize_rag_trace_payload(payload: RagTracePayload) -> RagTracePayload {
         status: bound_redacted_text(&payload.status, MAX_TRACE_TITLE_CHARS),
         hits: payload.hits,
         latency_ms: payload.latency_ms,
+        retrieval_receipt: payload.retrieval_receipt,
         stage_timings: payload.stage_timings,
         injected_bytes: payload.injected_bytes,
         sources: payload
@@ -1216,6 +1223,7 @@ fn build_rag_trace_payload(
         status: record.rag_status.clone(),
         hits: record.rag_hits,
         latency_ms: record.rag_latency_ms,
+        retrieval_receipt: record.retrieval_receipt,
         stage_timings: record.stage_timings,
         injected_bytes: record.injected_bytes,
         sources: record.rag_sources.clone(),
@@ -1224,632 +1232,11 @@ fn build_rag_trace_payload(
     })
 }
 
-/// Snapshot of buffered [`PromptTraceEvent`] entries for one `prompt_id`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PromptTraceSnapshot {
-    pub prompt_id: String,
-    pub found: bool,
-    pub done: bool,
-    pub events: Vec<PromptTraceEvent>,
-    pub next_index: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rag: Option<RagTraceRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rag_trace: Option<RagTracePayload>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attempts: Vec<PromptAttemptRecord>,
-}
+mod prompt_trace_store;
+pub use prompt_trace_store::*;
 
-#[derive(Debug, Default)]
-struct PromptTraceEntry {
-    events: VecDeque<PromptTraceEvent>,
-    base_seq: usize,
-    done: bool,
-    defer_terminal: bool,
-    updated_seq: u64,
-    rag: Option<RagTraceRecord>,
-    rag_trace: Option<RagTracePayload>,
-    attempts: Vec<PromptAttemptRecord>,
-}
-
-#[derive(Debug, Default)]
-struct PromptTraceInner {
-    entries: BTreeMap<String, PromptTraceEntry>,
-    seq_counter: u64,
-}
-
-/// Thread-safe, bounded in-memory ring buffer of live [`PromptTraceEvent`]s keyed by `prompt_id`.
-#[derive(Debug, Default)]
-pub struct PromptTraceStore {
-    inner: Mutex<PromptTraceInner>,
-    changed: Condvar,
-}
-
-impl PromptTraceStore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Append one redacted, bounded trace event for `prompt_id`.
-    pub fn push_event(&self, prompt_id: &str, event: PromptTraceEvent) {
-        if !is_valid_thread_output_id(prompt_id) {
-            return;
-        }
-        let mut event = event.normalized();
-        let is_terminal = matches!(event.kind.as_str(), "done" | "error");
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
-        if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-            && let Some(evict_key) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.entries.remove(&evict_key);
-        }
-        let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
-        if is_terminal && entry.defer_terminal {
-            if event.kind == "done" {
-                return;
-            }
-            event.kind = "status".to_owned();
-        }
-        if entry.events.len() >= MAX_PROMPT_TRACE_EVENTS_PER_PROMPT {
-            entry.events.pop_front();
-            entry.base_seq = entry.base_seq.saturating_add(1);
-        }
-        entry.events.push_back(event);
-        entry.updated_seq = seq;
-        if is_terminal && !entry.defer_terminal {
-            entry.done = true;
-        }
-        drop(inner);
-        self.changed.notify_all();
-    }
-
-    fn defer_terminal(&self, prompt_id: &str, defer: bool) {
-        if !is_valid_thread_output_id(prompt_id) {
-            return;
-        }
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if defer {
-            if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-                && let Some(evict_key) = inner
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                    .map(|(k, _)| k.clone())
-            {
-                inner.entries.remove(&evict_key);
-            }
-            inner.entries.entry(prompt_id.to_owned()).or_default().defer_terminal = true;
-        } else if let Some(entry) = inner.entries.get_mut(prompt_id) {
-            entry.defer_terminal = false;
-        }
-    }
-
-    /// Record one bounded, redacted provider/model execution attempt for `prompt_id`.
-    pub fn record_attempt(&self, prompt_id: &str, record: PromptAttemptRecord) {
-        if !is_valid_thread_output_id(prompt_id) {
-            return;
-        }
-        let sanitized = PromptAttemptRecord {
-            attempt: record.attempt,
-            provider: bound_redacted_text(&record.provider, MAX_TRACE_TITLE_CHARS),
-            model: record
-                .model
-                .map(|m| bound_redacted_text(&m, MAX_TRACE_TITLE_CHARS)),
-            status: record.status,
-            failure_reason: record
-                .failure_reason
-                .map(|r| bound_redacted_text(&r, MAX_TRACE_DETAIL_CHARS)),
-            elapsed_ms: record.elapsed_ms,
-        };
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
-        if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-            && let Some(evict_key) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.entries.remove(&evict_key);
-        }
-        let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
-        if entry.attempts.len() < MAX_PROMPT_TRACE_EVENTS_PER_PROMPT {
-            entry.attempts.push(sanitized);
-        }
-        entry.updated_seq = seq;
-        drop(inner);
-        self.changed.notify_all();
-    }
-
-    /// Record structured pre-execution RAG stage metadata `{rag_engine, rag_hits, rag_latency_ms, rag_status}`
-    /// and emit a live `"rag"` trace event for `prompt_id`.
-    pub fn record_rag_stage(&self, prompt_id: &str, record: RagTraceRecord) {
-        let fallback_trace = RagTracePayload {
-            engine: record.rag_engine.clone(),
-            status: record.rag_status.clone(),
-            hits: record.rag_hits,
-            latency_ms: record.rag_latency_ms,
-            stage_timings: record.stage_timings,
-            injected_bytes: record.injected_bytes,
-            sources: record.rag_sources.clone(),
-            items: Vec::new(),
-            retrieved_context: None,
-        };
-        self.record_rag_stage_with_trace(prompt_id, record, fallback_trace);
-    }
-
-    /// Record structured pre-execution RAG stage metadata alongside bounded, redacted
-    /// retrieved items/context preview for Engineer & Complex trace inspection.
-    pub fn record_rag_stage_with_trace(
-        &self,
-        prompt_id: &str,
-        record: RagTraceRecord,
-        detail_trace: RagTracePayload,
-    ) {
-        if !is_valid_thread_output_id(prompt_id) {
-            return;
-        }
-        let sanitized = RagTraceRecord {
-            rag_engine: bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS),
-            rag_hits: record.rag_hits,
-            rag_latency_ms: record.rag_latency_ms,
-            stage_timings: record.stage_timings,
-            rag_status: bound_redacted_text(&record.rag_status, MAX_TRACE_TITLE_CHARS),
-            rag_sources: record
-                .rag_sources
-                .into_iter()
-                .map(|s| bound_redacted_text(&s, MAX_TRACE_TITLE_CHARS))
-                .collect(),
-            injected_bytes: record.injected_bytes,
-        };
-        let sanitized_detail = sanitize_rag_trace_payload(detail_trace);
-        let event = PromptTraceEvent::from_rag_trace(&sanitized);
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
-        if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-            && let Some(evict_key) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.entries.remove(&evict_key);
-        }
-        let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
-        if entry.events.len() >= MAX_PROMPT_TRACE_EVENTS_PER_PROMPT {
-            entry.events.pop_front();
-            entry.base_seq = entry.base_seq.saturating_add(1);
-        }
-        entry.rag = Some(sanitized);
-        entry.rag_trace = Some(sanitized_detail);
-        entry.events.push_back(event);
-        entry.updated_seq = seq;
-        drop(inner);
-        self.changed.notify_all();
-    }
-
-    /// Read buffered trace events for `prompt_id`, optionally skipping up to `after` sequence index.
-    #[must_use]
-    pub fn snapshot(&self, prompt_id: &str, after: Option<usize>) -> PromptTraceSnapshot {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = inner.entries.get(prompt_id) else {
-            return PromptTraceSnapshot {
-                prompt_id: prompt_id.to_owned(),
-                found: false,
-                done: false,
-                events: Vec::new(),
-                next_index: 0,
-                rag: None,
-                rag_trace: None,
-                attempts: Vec::new(),
-            };
-        };
-        let skip = after.unwrap_or(0).saturating_sub(entry.base_seq);
-        let events: Vec<PromptTraceEvent> = entry.events.iter().skip(skip).cloned().collect();
-        let next_index = entry.base_seq.saturating_add(entry.events.len());
-        PromptTraceSnapshot {
-            prompt_id: prompt_id.to_owned(),
-            found: true,
-            done: entry.done,
-            events,
-            next_index,
-            rag: entry.rag.clone(),
-            rag_trace: entry.rag_trace.clone(),
-            attempts: entry.attempts.clone(),
-        }
-    }
-
-    /// Stream buffered and live [`PromptTraceEvent`] frames for `prompt_id` over SSE.
-    pub(crate) fn serve_sse(
-        &self,
-        mut stream: crate::tls::HttpStream,
-        prompt_id: &str,
-        after: Option<usize>,
-        shutdown: Option<&AtomicBool>,
-    ) {
-        if stream
-            .set_write_timeout(Some(PROMPT_TRACE_SSE_WRITE_TIMEOUT))
-            .is_err()
-        {
-            return;
-        }
-        let head = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: text/event-stream\r\n",
-            "Cache-Control: no-store\r\n",
-            "X-Content-Type-Options: nosniff\r\n",
-            "Connection: close\r\n\r\n",
-        );
-        if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
-            return;
-        }
-
-        let started = Instant::now();
-        let mut cursor = after.unwrap_or(0);
-        let mut last_send = Instant::now();
-
-        loop {
-            if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
-                || started.elapsed() >= MAX_PROMPT_TRACE_SSE_DURATION
-            {
-                break;
-            }
-            let snap = self.snapshot(prompt_id, Some(cursor));
-            if !snap.events.is_empty() {
-                let mut seq = snap.next_index.saturating_sub(snap.events.len());
-                for ev in &snap.events {
-                    seq = seq.saturating_add(1);
-                    let Ok(payload) = serde_json::to_string(ev) else {
-                        continue;
-                    };
-                    let frame = format!("id: {seq}\nevent: trace\ndata: {payload}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() {
-                        return;
-                    }
-                }
-                if stream.flush().is_err() {
-                    return;
-                }
-                cursor = snap.next_index;
-                last_send = Instant::now();
-            }
-            if snap.done {
-                let _ = stream.write_all(b"event: done\ndata: {\"done\":true}\n\n");
-                let _ = stream.flush();
-                return;
-            }
-            if crate::http_guards::reserve_heartbeat(
-                &mut last_send,
-                Instant::now(),
-                Some(PROMPT_TRACE_SSE_HEARTBEAT),
-            ) && (stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err()) {
-                return;
-            }
-            let wait_for = PROMPT_TRACE_SSE_HEARTBEAT
-                .saturating_sub(last_send.elapsed())
-                .min(Duration::from_millis(500));
-            let inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current_next = inner
-                .entries
-                .get(prompt_id)
-                .map_or(0, |e| e.base_seq.saturating_add(e.events.len()));
-            let current_done = inner.entries.get(prompt_id).is_some_and(|e| e.done);
-            if current_next <= cursor && !current_done {
-                let _ = self.changed.wait_timeout(inner, wait_for);
-            }
-        }
-    }
-}
-
-/// One queued mid-turn steer message waiting to be read by the active or next turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptSteerItem {
-    pub id: String,
-    pub target_id: String,
-    pub message: String,
-    pub status: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Default)]
-struct SteerBucket {
-    items: VecDeque<PromptSteerItem>,
-    updated_seq: u64,
-}
-
-#[derive(Debug, Default)]
-struct SteerQueueInner {
-    buckets: BTreeMap<String, SteerBucket>,
-    submissions: SubmissionDeduplicator,
-    seq_counter: u64,
-}
-
-/// Thread-safe, bounded in-memory mid-turn steer queue keyed by `prompt_id` or `thread_id`.
-#[derive(Debug, Default)]
-pub struct PromptSteerQueue {
-    inner: Mutex<SteerQueueInner>,
-}
-
-impl PromptSteerQueue {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Validate, secret-redact, and enqueue one steer message for `target_id`.
-    pub fn enqueue(
-        &self,
-        target_id: &str,
-        message: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(PromptSteerItem, usize), (u16, &'static str)> {
-        self.enqueue_submission(
-            target_id,
-            message,
-            now,
-            None,
-            IdleDispatchMode::Queue,
-            false,
-        )
-    }
-
-    fn enqueue_submission(
-        &self,
-        target_id: &str,
-        message: &str,
-        now: DateTime<Utc>,
-        request_id: Option<&str>,
-        when_idle: IdleDispatchMode,
-        target_active: bool,
-    ) -> Result<(PromptSteerItem, usize), (u16, &'static str)> {
-        if request_id.is_some_and(|id| validate_id(id).is_err()) {
-            return Err((400, "invalid_request_id"));
-        }
-        if !is_valid_thread_output_id(target_id) {
-            return Err((400, "invalid_id"));
-        }
-        if message.trim().is_empty() {
-            return Err((400, "empty_steer"));
-        }
-        if message.bytes().any(|b| b == 0) {
-            return Err((400, "invalid_steer"));
-        }
-        if message.len() > MAX_STEER_MESSAGE_BYTES {
-            return Err((413, "payload_too_large"));
-        }
-        let redacted = secrets::redact_string(message.trim());
-        let bounded_msg: String = if redacted.len() > MAX_STEER_MESSAGE_BYTES {
-            redacted
-                .char_indices()
-                .take_while(|(idx, ch)| idx + ch.len_utf8() <= MAX_STEER_MESSAGE_BYTES)
-                .map(|(_, ch)| ch)
-                .collect()
-        } else {
-            redacted
-        };
-
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let admitted_at = Instant::now();
-        if request_id.is_some_and(|id| inner.submissions.contains(target_id, id, admitted_at)) {
-            return Err((409, "duplicate_request_id"));
-        }
-        if when_idle.rejects(target_active) {
-            return Err((409, "thread_idle"));
-        }
-        if !inner.buckets.contains_key(target_id) && inner.buckets.len() >= MAX_STEER_QUEUES
-            && let Some(evict_key) = inner
-                .buckets
-                .iter()
-                .min_by_key(|(_, b)| (!b.items.is_empty(), b.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.buckets.remove(&evict_key);
-        }
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
-        let bucket = inner.buckets.entry(target_id.to_owned()).or_default();
-        if bucket.items.len() >= MAX_QUEUED_STEERS {
-            return Err((429, "steer_queue_full"));
-        }
-        let item = PromptSteerItem {
-            id: format!("steer_{seq}"),
-            target_id: target_id.to_owned(),
-            message: bounded_msg,
-            status: "waiting".to_owned(),
-            created_at: now.to_rfc3339(),
-        };
-        bucket.items.push_back(item.clone());
-        bucket.updated_seq = seq;
-        let count = bucket.items.len();
-        if let Some(id) = request_id {
-            inner
-                .submissions
-                .record_accepted(target_id, id, admitted_at);
-        }
-        Ok((item, count))
-    }
-
-    /// Snapshot queued steers for `target_id` without draining them.
-    #[must_use]
-    pub fn list(&self, target_id: &str) -> Vec<PromptSteerItem> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner
-            .buckets
-            .get(target_id)
-            .map(|b| b.items.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// Drain all queued steers for `target_id` in FIFO order.
-    #[must_use]
-    pub fn drain(&self, target_id: &str) -> Vec<PromptSteerItem> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(bucket) = inner.buckets.get_mut(target_id) else {
-            return Vec::new();
-        };
-        bucket.items.drain(..).collect()
-    }
-
-    /// Append queued input in delivery order and return the steers applied to this turn.
-    /// The active-thread guard serializes turns for the same thread.
-    fn apply_to_prompt(
-        &self,
-        thread_id: &str,
-        inbox: &WakeInbox,
-        prompt: &mut String,
-    ) -> (Vec<PromptSteerItem>, std::collections::HashSet<u64>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut empty = VecDeque::new();
-        let steers = inner
-            .buckets
-            .get_mut(thread_id)
-            .map_or(&mut empty, |bucket| &mut bucket.items);
-        let wakes = inbox.pending_for_prompt(thread_id);
-        let requested_at_ms = |timestamp: &str| {
-            DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
-        };
-        let runs: Vec<_> = steers
-            .iter()
-            .enumerate()
-            .map(|(position, steer)| QueuedRun {
-                id: steer.id.clone(),
-                ordinal: position as u64,
-                queue_position: None,
-                requested_at_ms: requested_at_ms(&steer.created_at),
-                lane: Lane::UserFollowUp,
-            })
-            .chain(wakes.iter().enumerate().map(|(position, wake)| QueuedRun {
-                id: wake.sequence.to_string(),
-                ordinal: position as u64,
-                queue_position: None,
-                requested_at_ms: requested_at_ms(&wake.emitted_at),
-                lane: if matches!(
-                    wake.kind.as_str(),
-                    KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
-                ) {
-                    Lane::DelegatedCompletion
-                } else {
-                    Lane::Wake
-                },
-            }))
-            .collect();
-        if runs.is_empty() {
-            return (Vec::new(), std::collections::HashSet::new());
-        }
-
-        prompt.push_str(if wakes.is_empty() {
-            "\n\n[Steer instructions]:\n"
-        } else {
-            "\n\n[Queued thread updates]:\n"
-        });
-        let mut applied_steers = Vec::new();
-        let mut applied_wakes = std::collections::HashSet::new();
-        for run in queued_runs_in_delivery_order(&runs) {
-            if run.lane == Lane::UserFollowUp {
-                let steer = steers.pop_front().expect("ordered steer is still queued");
-                prompt.push_str("- ");
-                prompt.push_str(&steer.message);
-                prompt.push('\n');
-                applied_steers.push(steer);
-            } else {
-                if applied_wakes.len() == MAX_QUEUED_WAKE_NOTICES_PER_PROMPT {
-                    continue;
-                }
-                let wake = &wakes[run.ordinal as usize];
-                let (notice_body, notice_limit) =
-                    if wake.kind == crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH {
-                        let summary = format_delegate_batch_wake_notice(&wake.payload)
-                            .unwrap_or_else(|| wake.payload.to_string());
-                        (secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES)
-                    } else {
-                        (
-                            secrets::redact_string(&wake.payload.to_string()),
-                            MAX_QUEUED_WAKE_NOTICE_BYTES,
-                        )
-                    };
-                prompt.push_str("- Wake event (");
-                prompt.push_str(&wake.kind);
-                prompt.push_str("): ");
-                prompt.push_str(truncate_utf8_bytes(&notice_body, notice_limit));
-                prompt.push('\n');
-                applied_wakes.insert(wake.sequence);
-            }
-        }
-        (applied_steers, applied_wakes)
-    }
-
-    /// Move every steer queued under `from` to the front of `to`, keeping FIFO order.
-    ///
-    /// CLI executors cannot read stdin mid-turn, so steers that arrive while a turn runs are
-    /// carried to the thread's queue and applied by its next turn instead of being dropped.
-    /// Carried items were already admitted under the per-target cap, so none are rejected here.
-    pub fn carry_over(&self, from: &str, to: &str) -> usize {
-        if from == to {
-            return 0;
-        }
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(source) = inner.buckets.remove(from) else {
-            return 0;
-        };
-        let mut moved = source.items;
-        if moved.is_empty() {
-            return 0;
-        }
-        let count = moved.len();
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
-        let bucket = inner.buckets.entry(to.to_owned()).or_default();
-        for item in &mut moved {
-            to.clone_into(&mut item.target_id);
-        }
-        moved.extend(bucket.items.drain(..));
-        bucket.items = moved;
-        bucket.updated_seq = seq;
-        count
-    }
-}
+mod steer_queue;
+pub use steer_queue::*;
 
 fn first_line_preview(raw: &str) -> &str {
     raw.lines().next().map(str::trim).unwrap_or_default()
@@ -2870,7 +2257,11 @@ pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessag
     if history.is_empty() {
         return prompt.to_owned();
     }
-    let budget_bytes = MAX_CLI_HISTORY_BYTES.min(MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len()));
+    const HEADER: &str = "Conversation history (oldest to newest):\n";
+    const CURRENT: &str = "\n\nCurrent user message:\n";
+    let budget_bytes = MAX_CLI_HISTORY_BYTES.min(
+        MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len() + HEADER.len() + CURRENT.len()),
+    );
     if budget_bytes == 0 {
         return prompt.to_owned();
     }
@@ -2896,14 +2287,14 @@ pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessag
     }
     selected_rev.reverse();
 
-    let mut out = String::from("Conversation history (oldest to newest):\n");
+    let mut out = String::from(HEADER);
     for (idx, turn) in selected_rev.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         out.push_str(turn);
     }
-    out.push_str("\n\nCurrent user message:\n");
+    out.push_str(CURRENT);
     out.push_str(prompt);
     out
 }
@@ -2994,7 +2385,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
             args.push(effective_prompt);
             Ok(("codex", args))
         }
-        "gemini" | "antigravity" => {
+        "gemini" | "antigravity" | "agy" => {
             let mut args = vec!["-p".to_owned(), effective_prompt];
             if let Some(model) = validated_model {
                 args.push("--model".to_owned());
@@ -3066,7 +2457,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             args.push("-".to_owned());
             Ok(("codex", args, stdin_prompt))
         }
-        "gemini" | "antigravity" => {
+        "gemini" | "antigravity" | "agy" => {
             let mut args = vec!["-p".to_owned(), String::new()];
             if let Some(model) = validated_model {
                 args.push("--model".to_owned());
@@ -3081,474 +2472,8 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ResolvedCliTarget {
-    /// Direct native executable (e.g. `claude.exe` or Unix binary).
-    Direct(PathBuf),
-    /// Standard Windows npm `.cmd` shim resolved directly to `(node_exe, entry_js)`
-    /// so `cmd.exe` is not needed.
-    #[cfg(windows)]
-    NodeScript { node_exe: PathBuf, script: PathBuf },
-    /// Fallback Windows batch wrapper invoked via `cmd.exe` with prompt
-    /// passed strictly via stdin.
-    #[cfg(windows)]
-    CmdShim(PathBuf),
-}
-
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path
-}
-
-fn canonical_regular_file(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let meta = fs::symlink_metadata(path).ok()?;
-    if is_reparse_or_symlink(&meta) || !meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return None;
-        }
-    }
-    let canonical = fs::canonicalize(path).ok()?;
-    let canon_meta = fs::metadata(&canonical).ok()?;
-    if !canon_meta.is_file() {
-        return None;
-    }
-    Some(strip_windows_verbatim_prefix(canonical))
-}
-
-#[cfg(windows)]
-fn resolve_exe_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    let path_var = path_var?;
-    let exe_name = if program
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
-    {
-        program.to_owned()
-    } else {
-        format!("{program}.exe")
-    };
-    for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            continue;
-        }
-        if let Some(canonical) = canonical_regular_file(&dir.join(&exe_name)) {
-            return Some(canonical);
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn extract_npm_shim_rel_script(contents: &str) -> Option<&str> {
-    let marker = "\"%dp0%\\";
-    for line in contents.lines() {
-        let lower = line.to_ascii_lowercase();
-        if !lower.contains("\"%_prog%\"") {
-            continue;
-        }
-        let Some(pos) = lower.find(marker) else {
-            continue;
-        };
-        let rest = &line[pos + marker.len()..];
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        let after_quote = rest[end + 1..].trim();
-        if after_quote != "%*" {
-            continue;
-        }
-        let rel = &rest[..end];
-        if rel.is_empty()
-            || rel.starts_with('\\')
-            || rel.starts_with('/')
-            || rel.contains(':')
-            || rel.contains("..")
-            || rel.bytes().any(|b| b < 0x20 || b"\"&|<>^%!".contains(&b))
-        {
-            continue;
-        }
-        let Some((_, ext)) = rel.rsplit_once('.') else {
-            continue;
-        };
-        if matches!(ext.to_ascii_lowercase().as_str(), "js" | "mjs" | "cjs") {
-            return Some(rel);
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn resolve_npm_cmd_shim(cmd_path: &Path, path_var: &OsStr) -> Option<(PathBuf, PathBuf)> {
-    let mut buf = Vec::new();
-    let file = OpenOptions::new().read(true).open(cmd_path).ok()?;
-    file.take(8193).read_to_end(&mut buf).ok()?;
-    if buf.len() > 8192 {
-        return None;
-    }
-    let text = std::str::from_utf8(&buf).ok()?;
-    let rel_script = extract_npm_shim_rel_script(text)?;
-    let cmd_dir = cmd_path.parent()?;
-    let script_candidate = cmd_dir.join(rel_script);
-    let script = canonical_regular_file(&script_candidate)?;
-    let canon_dir = strip_windows_verbatim_prefix(fs::canonicalize(cmd_dir).ok()?);
-    if !script.starts_with(&canon_dir) {
-        return None;
-    }
-    let node_exe = canonical_regular_file(&cmd_dir.join("node.exe"))
-        .or_else(|| resolve_exe_in_path("node", Some(path_var)))?;
-    Some((node_exe, script))
-}
-
-#[cfg(windows)]
-fn cmd_shim_command(cmd_path: &Path, args: &[String]) -> Result<Command, PromptError> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    crate::windows_spawn::batch_command(cmd_path, &args).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::InvalidInput {
-            PromptError::InvalidInput("invalid path or arguments for CLI shim".into())
-        } else {
-            PromptError::Unavailable("cli_shell_unavailable".into())
-        }
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn macos_linked_cli(dir: &Path, program: &str) -> Option<PathBuf> {
-    // Homebrew and global npm installs expose symlinks from prefix/bin.
-    // Restrict targets to the same installation, never arbitrary redirects.
-    if dir.file_name()? != "bin" {
-        return None;
-    }
-    let link = dir.join(program);
-    if !link.is_symlink() {
-        return None;
-    }
-    let prefix = dir.canonicalize().ok()?.parent()?.to_path_buf();
-    let target = link.canonicalize().ok()?;
-    let relative = target.strip_prefix(&prefix).ok()?;
-    let brew = matches!(prefix.to_str(), Some("/opt/homebrew" | "/usr/local"));
-    if relative.starts_with("lib/node_modules")
-        || (brew && (relative.starts_with("Cellar") || relative.starts_with("Caskroom")))
-        || (program == "claude" && relative.starts_with("share/claude/versions"))
-    {
-        return canonical_regular_file(&target);
-    }
-    None
-}
-
-/// Resolve an allowlisted CLI binary across trusted absolute `PATH` entries.
-/// On Windows, prefers `.exe` in each directory before `.cmd` or `.bat` shims.
-pub(crate) fn resolve_cli_target(
-    program: &str,
-    path_var: Option<&OsStr>,
-) -> Option<ResolvedCliTarget> {
-    let path_var = path_var?;
-    if program.is_empty()
-        || program.contains('/')
-        || program.contains('\\')
-        || program.contains("..")
-    {
-        return None;
-    }
-
-    for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            continue;
-        }
-        #[cfg(windows)]
-        {
-            if let Some(exe) = canonical_regular_file(&dir.join(format!("{program}.exe"))) {
-                return Some(ResolvedCliTarget::Direct(exe));
-            }
-            if let Some(cmd) = canonical_regular_file(&dir.join(format!("{program}.cmd"))) {
-                if let Some((node_exe, script)) = resolve_npm_cmd_shim(&cmd, path_var) {
-                    return Some(ResolvedCliTarget::NodeScript { node_exe, script });
-                }
-                return Some(ResolvedCliTarget::CmdShim(cmd));
-            }
-            if let Some(bat) = canonical_regular_file(&dir.join(format!("{program}.bat"))) {
-                return Some(ResolvedCliTarget::CmdShim(bat));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if let Some(exe) = canonical_regular_file(&dir.join(program)) {
-                return Some(ResolvedCliTarget::Direct(exe));
-            }
-            #[cfg(target_os = "macos")]
-            if let Some(exe) = macos_linked_cli(&dir, program) {
-                return Some(ResolvedCliTarget::Direct(exe));
-            }
-        }
-    }
-    None
-}
-
-const AGY_DEFAULT_MODEL: &str = "gemini-4-neon";
-const AGY_PRINT_TIMEOUT_MARGIN_SECS: u64 = 8;
-const AGY_MIN_PRINT_TIMEOUT_SECS: u64 = 10;
-
-fn default_user_home_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .or_else(|| std::env::var_os("HOME"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn is_existing_dir(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && path.is_absolute()
-        && !has_parent_dir_component(path)
-        && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
-}
-
-/// Deterministic resolver backing [`resolve_cli_workspace_dir`]:
-/// (a) `env_val` (`FW_WORKSPACE_DIR`) if set to an existing non-reparse absolute directory,
-/// (b) `<user_home>/Documents` if it exists and is a directory,
-/// (c) `<user_home>` if it exists and is a directory.
-pub(crate) fn resolve_cli_workspace_dir_from(
-    env_val: Option<&OsStr>,
-    user_home: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(raw) = env_val.filter(|v| !v.is_empty()) {
-        let lossy = raw.to_string_lossy();
-        if !lossy.trim().is_empty() {
-            let candidate = Path::new(raw);
-            if candidate.is_absolute() && validate_dir_path(candidate).is_ok() {
-                return Some(candidate.to_path_buf());
-            }
-        }
-    }
-
-    if let Some(home) = user_home.filter(|p| is_existing_dir(p)) {
-        let docs = home.join("Documents");
-        if is_existing_dir(&docs) {
-            return Some(docs);
-        }
-        return Some(home.to_path_buf());
-    }
-
-    None
-}
-
-/// Resolve the working directory for spawned CLI prompt runners (`agy`, `claude`, `codex`,
-/// `gemini`) so background service runs never inherit `System32`:
-/// (a) `FW_WORKSPACE_DIR` if set to an existing non-reparse directory,
-/// (b) `<user_home>/Documents` if it exists and is a directory,
-/// (c) `<user_home>` if it exists and is a directory.
-pub(crate) fn resolve_cli_workspace_dir() -> Option<PathBuf> {
-    let env_dir = std::env::var_os(CLI_WORKSPACE_DIR_ENV);
-    let user_home = default_user_home_dir();
-    resolve_cli_workspace_dir_from(env_dir.as_deref(), user_home.as_deref())
-}
-
-fn find_agy_executable(path_var: Option<&OsStr>, allow_default_location: bool) -> Option<PathBuf> {
-    if let Some(ResolvedCliTarget::Direct(exe)) = resolve_cli_target("agy", path_var) {
-        return Some(exe);
-    }
-    #[cfg(windows)]
-    if allow_default_location {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                default_user_home_dir().map(|h| h.join("AppData").join("Local"))
-            });
-        if let Some(base) = local_app_data {
-            let candidate = base.join("agy").join("bin").join("agy.exe");
-            if let Some(canon) = canonical_regular_file(&candidate) {
-                return Some(canon);
-            }
-        }
-    }
-    let _ = allow_default_location;
-    None
-}
-
-/// Check whether `home_dir/.gemini/antigravity-cli/antigravity-oauth-token` is a non-empty regular
-/// file (rejecting symlinks/reparse points) and return its modification timestamp.
-fn agy_home_token_mtime(home_dir: &Path) -> Option<std::time::SystemTime> {
-    let token_path = home_dir
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
-    let meta = fs::symlink_metadata(&token_path).ok()?;
-    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() == 0 {
-        return None;
-    }
-    Some(meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH))
-}
-
-/// Locate an authenticated Antigravity OAuth token home:
-/// 1. Standalone `~/.agy` home (`~/.agy/.gemini/antigravity-cli/antigravity-oauth-token`),
-/// 2. Standalone user home (`~/.gemini/antigravity-cli/antigravity-oauth-token`),
-/// 3. Fallback to newest T3 provider home (`~/.t3/userdata/providers/antigravity/*/usage-home`).
-pub(crate) fn find_authenticated_agy_home(user_home: Option<&Path>) -> Option<PathBuf> {
-    let home = user_home?;
-
-    let standalone_agy_home = home.join(".agy");
-    if let Ok(meta) = fs::symlink_metadata(&standalone_agy_home)
-        && !is_reparse_or_symlink(&meta)
-        && meta.is_dir()
-        && agy_home_token_mtime(&standalone_agy_home).is_some()
-    {
-        return Some(standalone_agy_home);
-    }
-
-    if agy_home_token_mtime(home).is_some() {
-        return Some(home.to_path_buf());
-    }
-
-    let providers_dir = home
-        .join(".t3")
-        .join("userdata")
-        .join("providers")
-        .join("antigravity");
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    if let Ok(entries) = fs::read_dir(&providers_dir) {
-        for entry in entries.flatten() {
-            let usage_home = entry.path().join("usage-home");
-            if let Some(mtime) = agy_home_token_mtime(&usage_home)
-                && best.as_ref().is_none_or(|(prev, _)| mtime > *prev)
-            {
-                best = Some((mtime, usage_home));
-            }
-        }
-    }
-    best.map(|(_, usage_home)| usage_home)
-}
-
-fn normalize_agy_effort(raw: Option<&str>) -> Option<&'static str> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" | "max" => Some("xhigh"),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn build_agy_command_args(
-    request: &ResolvedPromptRequest,
-    timeout: Duration,
-) -> Result<(Vec<String>, String), PromptError> {
-    build_agy_command_args_for_mode(request, timeout, false)
-}
-
-pub(crate) fn build_agy_command_args_for_mode(
-    request: &ResolvedPromptRequest,
-    timeout: Duration,
-    stream_json: bool,
-) -> Result<(Vec<String>, String), PromptError> {
-    let validated_model = validate_cli_prompt_and_model(request)?;
-    let mut model = validated_model.unwrap_or_else(|| AGY_DEFAULT_MODEL.to_owned());
-    let mut effort = normalize_agy_effort(request.effort.as_deref());
-
-    let lower = model.to_ascii_lowercase();
-    for (suffix, eff) in [
-        ("-xhigh", "xhigh"),
-        ("-medium", "medium"),
-        ("-high", "high"),
-        ("-low", "low"),
-    ] {
-        if lower.ends_with(suffix) && model.len() > suffix.len() {
-            model.truncate(model.len() - suffix.len());
-            if effort.is_none() {
-                effort = Some(eff);
-            }
-            break;
-        }
-    }
-
-    let agy_ceiling = cli_activity_hard_ceiling(timeout);
-    let print_timeout_s = agy_ceiling
-        .as_secs()
-        .saturating_sub(AGY_PRINT_TIMEOUT_MARGIN_SECS)
-        .max(AGY_MIN_PRINT_TIMEOUT_SECS);
-    let mut args = vec![
-        "--output-format".to_owned(),
-        if stream_json {
-            "stream-json".to_owned()
-        } else {
-            "json".to_owned()
-        },
-        "--disable-slash-commands".to_owned(),
-        "--mode".to_owned(),
-        "auto".to_owned(),
-        "--print-timeout".to_owned(),
-        format!("{print_timeout_s}s"),
-        "--model".to_owned(),
-        model.clone(),
-    ];
-    if let Some(eff) = effort {
-        args.push("--effort".to_owned());
-        args.push(eff.to_owned());
-    }
-    let effective_prompt = cli_prompt_with_image_names(request)?;
-    args.push(format!("--print={effective_prompt}"));
-    Ok((args, model))
-}
-
-pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Err(PromptError::Backend(AGY_EMPTY_OUTPUT.into()));
-    }
-    let parsed: Value = serde_json::from_str(trimmed)
-        .or_else(|_| {
-            trimmed
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| line.starts_with('{'))
-                .ok_or_else(|| serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, "no json")))
-                .and_then(serde_json::from_str)
-        })
-        .map_err(|_| PromptError::Backend("agy_bad_json".into()))?;
-    let Some(outer_obj) = parsed.as_object() else {
-        return Err(PromptError::Backend("agy_bad_json".into()));
-    };
-    let obj = outer_obj
-        .get("result")
-        .and_then(Value::as_object)
-        .unwrap_or(outer_obj);
-    if let Some(status) = obj.get("status").and_then(Value::as_str)
-        && !status.eq_ignore_ascii_case("SUCCESS")
-        && !status.eq_ignore_ascii_case("OK")
-    {
-        let short: String = status.to_ascii_lowercase().chars().take(24).collect();
-        return Err(PromptError::Backend(format!("agy_status_{short}")));
-    }
-    let raw_reply = ["response", "result", "text", "output", "content"]
-        .iter()
-        .find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| {
-            obj.get("message")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .ok_or_else(|| PromptError::Backend(AGY_EMPTY_REPLY.into()))?;
-    Ok(secrets::redact_string(raw_reply))
-}
+mod cli_resolve;
+pub(crate) use cli_resolve::*;
 
 /// Detect when a provider CLI exited non-zero due to its own internal timeout
 /// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
@@ -4048,7 +2973,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let program = match provider {
             "claude" => "claude",
             "codex" => "codex",
-            "gemini" | "antigravity" => {
+            "gemini" | "antigravity" | "agy" => {
                 if self.path_override.is_none()
                     && find_authenticated_agy_home(default_user_home_dir().as_deref()).is_some()
                     && find_agy_executable(path.as_deref(), true).is_some()
@@ -4141,7 +3066,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             (cmd, Some(prompt))
         } else if matches!(
             request.provider.as_str(),
-            "gemini" | "antigravity"
+            "gemini" | "antigravity" | "agy"
         ) {
             let agy_home = if self.path_override.is_none() {
                 find_authenticated_agy_home(default_user_home_dir().as_deref())
@@ -4227,6 +3152,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             }
         };
+
+        prompt_budget::validate(&cmd, stdin_prompt.as_deref())?;
 
         // Image references for providers without a native image flag are relative to
         // the upload directory. Attachment preparation stores them in one directory.
@@ -4604,6 +3531,7 @@ impl ColabAvailabilityChecker for FsColabAvailabilityChecker {
 /// `bonsai`, `local`, `auto`). Fails closed when missing or disabled.
 #[derive(Clone)]
 pub struct HarnessPromptExecutor {
+    pub(crate) project_rules: Option<crate::project_rules::Source>,
     harness: Option<Arc<HarnessService>>,
     loopback_runner: Option<Arc<NativeHarnessRunner>>,
     loopback_endpoints: Vec<LoopbackPromptEndpoint>,
@@ -4652,6 +3580,7 @@ impl HarnessPromptExecutor {
             loopback_endpoints: default_loopback_prompt_endpoints(),
             cli_runner: Some(Arc::new(StdCliPromptRunner::default())),
             fw_dir,
+            project_rules: None,
             local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
             health_probe: Some(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
                 TcpLoopbackHealthProbe,
@@ -4669,6 +3598,7 @@ impl HarnessPromptExecutor {
             loopback_endpoints: Vec::new(),
             cli_runner: None,
             fw_dir: None,
+            project_rules: None,
             local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
             health_probe: None,
             colab_checker: None,
@@ -4688,6 +3618,7 @@ impl HarnessPromptExecutor {
             loopback_endpoints: endpoints,
             cli_runner: None,
             fw_dir: None,
+            project_rules: None,
             local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
             health_probe: None,
             colab_checker: None,
@@ -4877,17 +3808,16 @@ impl HarnessPromptExecutor {
         Some((self.clone().with_loopback_endpoints(vec![endpoint.clone()]), endpoint.model.clone()))
     }
 
-    pub(crate) fn execute_via_loopback(
-        &self,
-        request: &ResolvedPromptRequest,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_via_loopback_with_policy(request, None)
+    pub(crate) fn reserve_pinned_local(&self, limit: usize) -> Option<LocalConcurrencyPermit> {
+        let [endpoint] = self.loopback_endpoints.as_slice() else { return None };
+        self.local_concurrency.reserve_local_delegate(&endpoint.base_url, limit)
     }
 
-    fn execute_via_loopback_with_policy(
+    pub(crate) fn execute_via_loopback_with_policy(
         &self,
         request: &ResolvedPromptRequest,
         auto_policy: Option<&AutoRoutePolicy>,
+        mut reserved: Option<LocalConcurrencyPermit>,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let Some(runner) = self.loopback_runner.as_ref() else {
             return Err(PromptError::Unavailable(format!(
@@ -4954,9 +3884,8 @@ impl HarnessPromptExecutor {
             }
             let _slot_permit: Option<LocalConcurrencyPermit> =
                 if is_local_provider(&endpoint.provider) {
-                    match self
-                        .local_concurrency
-                        .try_acquire_with_limit(&endpoint.base_url, local_limit)
+                    match reserved.take().or_else(|| self.local_concurrency
+                        .try_acquire_with_limit(&endpoint.base_url, local_limit))
                     {
                         Some(permit) => Some(permit),
                         None => {
@@ -5072,6 +4001,12 @@ impl HarnessPromptExecutor {
 }
 
 impl PromptExecutor for HarnessPromptExecutor {
+    fn append_project_rules(&self, project: Option<&str>, prompt: &mut String) {
+        if let Some(source) = &self.project_rules {
+            source.append(project, None, prompt);
+        }
+    }
+
     fn supports_local_auto_fallback(&self) -> bool {
         if let Some(service) = self.harness.as_ref()
             && !service.config().enabled
@@ -5126,6 +4061,10 @@ impl HarnessPromptExecutor {
             && is_forbidden_model(model)
         {
             return Err(PromptError::ForbiddenModel("forbidden model".into()));
+        }
+
+        if request.prompt.len() > MAX_PROMPT_BODY_BYTES {
+            return Err(PromptError::InvalidInput("prompt_too_large".into()));
         }
 
         // An explicit API profile must never fall through to an OAuth or
@@ -5260,7 +4199,7 @@ impl HarnessPromptExecutor {
                     );
                 }
 
-                let resp = service.handle(&payload);
+                let resp = service.handle_with_history(&payload, &request.history);
                 let parsed: Value = serde_json::from_slice(&resp.body)
                     .map_err(|e| PromptError::Backend(format!("invalid harness response: {e}")))?;
 
@@ -5331,7 +4270,7 @@ impl HarnessPromptExecutor {
 
         if matches!(
             request.provider.as_str(),
-            "claude" | "codex" | "gemini" | "antigravity"
+            "claude" | "codex" | "gemini" | "antigravity" | "agy"
         ) && let Some(cli_runner) = self.cli_runner.as_ref()
         {
             return cli_runner.run_prompt_with_trace(request, trace_store);
@@ -5349,10 +4288,7 @@ impl HarnessPromptExecutor {
                 ),
             );
         }
-        let result = match auto_policy {
-            Some(policy) => self.execute_via_loopback_with_policy(request, Some(policy)),
-            None => self.execute_via_loopback(request),
-        };
+        let result = self.execute_via_loopback_with_policy(request, auto_policy, None);
         if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
             match &result {
                 Ok(out) => store.push_event(
@@ -5503,6 +4439,7 @@ pub struct WebHostConfig {
     pub prompt_trace_store: Arc<PromptTraceStore>,
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
+    scheduled_turn: bool,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
@@ -5621,6 +4558,11 @@ impl fmt::Debug for WebHostConfig {
 }
 
 impl WebHostConfig {
+    #[cfg(test)]
+    pub(crate) fn hold_schedule_test_prompt<'a>(&'a self, id: &'a str) -> impl Drop + 'a {
+        self.begin_thread_prompt(id).unwrap()
+    }
+
     fn begin_thread_prompt<'a>(&'a self, id: &'a str) -> Option<ActiveThreadPrompt<'a>> {
         use std::collections::btree_map::Entry;
 
@@ -5711,6 +4653,14 @@ impl WebHostConfig {
         json_response(202, &json!({"thread_id":id,"interrupt_requested":true}))
     }
 
+    // A scheduled turn already has a durable occurrence claim. It must not be
+    // resubmitted independently by interactive quota recovery.
+    pub(crate) fn for_schedule(mut self) -> Self {
+        self.scheduled_turn = true;
+        self.held_prompts = None;
+        self
+    }
+
     pub(crate) fn with_prompt_threads(mut self, store: Arc<Mutex<ThreadStore>>) -> Self {
         self.prompt_threads = Some(store);
         self
@@ -5740,6 +4690,7 @@ impl WebHostConfig {
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
+            scheduled_turn: false,
             held_prompts: None,
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
@@ -6020,6 +4971,7 @@ impl SchedulePromptExecutor {
 pub type ScheduleCloudSnapshot = dyn Fn() -> Option<(Value, Value)> + Send + Sync;
 
 pub struct PromptExecutorScheduleDispatcher {
+    pub(crate) routes: crate::http::schedule_dispatch::Routes,
     executor: SchedulePromptExecutor,
     cli_timeout: Option<Duration>,
     toggles: Option<crate::toggles::ToggleStore>,
@@ -6048,6 +5000,7 @@ impl PromptExecutorScheduleDispatcher {
             executor: SchedulePromptExecutor::Custom(executor),
             cli_timeout: None,
             toggles: None,
+            routes: Default::default(),
             cloud_snapshot: None,
             now_fn: Utc::now,
         }
@@ -6111,6 +5064,7 @@ impl PromptExecutorScheduleDispatcher {
             executor: SchedulePromptExecutor::Harness(executor),
             cli_timeout: Some(cli_timeout),
             toggles: None,
+            routes: Default::default(),
             cloud_snapshot: None,
             now_fn: Utc::now,
         }
@@ -6222,7 +5176,7 @@ impl PromptExecutorScheduleDispatcher {
 }
 
 /// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
-fn disable_provider_in_map(providers: &mut Value, provider: &str) {
+pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     if !providers.is_object() {
         *providers = Value::Object(Map::new());
     }
@@ -6254,154 +5208,8 @@ fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     }
 }
 
-impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
-    fn quota_windows(&self, now_ms: i64) -> crate::schedules::ScheduleQuotaWindows {
-        let mut windows = crate::schedules::ScheduleQuotaWindows::default();
-        let Some(now) = DateTime::from_timestamp_millis(now_ms) else {
-            return windows;
-        };
-        let Some((status, providers)) =
-            self.cloud_snapshot.as_ref().and_then(|snapshot| snapshot())
-        else {
-            return windows;
-        };
-        windows.default_provider = self
-            .toggles
-            .as_ref()
-            .and_then(|store| store.load().ok())
-            .and_then(|toggles| toggles.default_schedule_provider)
-            .map(|provider| provider.trim().to_ascii_lowercase())
-            .filter(|provider| !provider.is_empty());
-        let mut auto_resets = Vec::new();
-        for provider in SCHEDULE_TOOL_CAPABLE_PROVIDERS {
-            let reset_ms =
-                crate::dispatch_eval::schedule_quota_reset_ms(&status, provider.as_str(), now);
-            if let Some(reset_ms) = reset_ms {
-                windows.reset_by_provider_ms.extend(
-                    provider_aliases(provider)
-                        .iter()
-                        .map(|alias| ((*alias).to_owned(), reset_ms)),
-                );
-            }
-            if !crate::dispatch_eval::provider_is_disabled(&providers, provider) {
-                auto_resets.push(reset_ms);
-            }
-        }
-        // Auto may route to another provider. Wait only when every enabled
-        // candidate has a known reset, and retry at the earliest of those.
-        if let Some(resets) = auto_resets.into_iter().collect::<Option<Vec<_>>>()
-            && let Some(first_reset) = resets.into_iter().min()
-        {
-            windows
-                .reset_by_provider_ms
-                .insert("auto".to_owned(), first_reset);
-        }
-        windows
-    }
-
-    fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
-        let calibration = run.category == crate::schedules::ScheduleCategory::ModelCalibration;
-        if calibration {
-            crate::calibration::check_memory(crate::host::sample_memory())?;
-        }
-        let explicit_provider = run
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase)
-            .filter(|s| s != "auto");
-        let explicit_model = run
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        // Calibration must never inherit a toolless default from unrelated schedules.
-        let toggle_defaults = if !calibration
-            && (explicit_provider.is_none() || explicit_model.is_none())
-        {
-            self.toggles.as_ref().and_then(|store| store.load().ok())
-        } else {
-            None
-        };
-        let provider = explicit_provider
-            .or_else(|| {
-                toggle_defaults
-                    .as_ref()
-                    .and_then(|t| t.default_schedule_provider.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase)
-            })
-            .unwrap_or_else(|| "auto".to_owned());
-        let model = explicit_model.or_else(|| {
-            toggle_defaults
-                .as_ref()
-                .and_then(|t| t.default_schedule_model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-        let req = ResolvedPromptRequest {
-            prompt: if calibration {
-                format!("{}\n{}", run.prompt, crate::calibration::OUTPUT_CONTRACT)
-            } else {
-                run.prompt.clone()
-            },
-            provider,
-            model,
-            effort: run.reasoning_effort.clone(),
-            project: None,
-            attachments: Vec::new(),
-            history: Vec::new(),
-            prompt_id: None,
-            permission_mode: None,
-        };
-        let is_auto = req.provider == "auto";
-        if calibration
-            && !is_auto
-            && !SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                .iter()
-                .any(|&kind| provider_aliases(kind).contains(&req.provider.as_str()))
-        {
-            return Err(NO_TOOL_CAPABLE_PROVIDER.into());
-        }
-        let is_orchestrator = !calibration
-            && crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
-        if !is_auto
-            && !is_orchestrator
-            && let Some((status, providers)) = self.cloud_snapshot.as_ref().and_then(|f| f())
-        {
-            if endpoint_is_held(&status, &providers, None, &req.provider) {
-                return Err(format!("provider '{}' is on pacing hold", req.provider));
-            }
-            if let Some(kind) = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity]
-                .into_iter()
-                .find(|&kind| provider_aliases(kind).contains(&req.provider.as_str()))
-                && crate::dispatch_eval::known_quota_exhausted(&status, kind, (self.now_fn)())
-            {
-                return Err(format!("provider '{}' has used all of its quota", req.provider));
-            }
-        }
-        let result = if is_auto {
-            self.execute_auto_on_tool_capable_cli(&req, is_orchestrator)
-        } else {
-            self.executor.execute(&req)
-        };
-        match result {
-            Ok(out) if calibration => {
-                let store = self
-                    .toggles
-                    .as_ref()
-                    .ok_or("calibration_store_unavailable")?;
-                crate::calibration::record(store.state_dir(), &out.reply, (self.now_fn)())
-            }
-            Ok(out) => Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply)),
-            Err(err) => Err(err.to_string()),
-        }
-    }
-}
+#[path = "schedule_runner.rs"]
+pub(crate) mod schedule_runner;
 
 /// [`crate::feature_requests::DispatchSink`] backed by a [`PromptExecutor`] (such as
 /// [`HarnessPromptExecutor`]). Dispatches queued feature requests through `"auto"`
@@ -6422,8 +5230,10 @@ impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink 
         &self,
         record: &crate::feature_requests::FeatureRequestRecord,
     ) -> Result<crate::feature_requests::DispatchReceipt, String> {
+        let mut prompt = record.prompt.clone();
+        self.executor.append_project_rules(Some(&record.project_id), &mut prompt);
         let req = ResolvedPromptRequest {
-            prompt: record.prompt.clone(),
+            prompt,
             provider: "auto".to_owned(),
             model: None,
             effort: None,
@@ -6446,7 +5256,7 @@ fn provider_aliases(provider: ProviderKind) -> &'static [&'static str] {
     match provider {
         ProviderKind::Claude => &["claude", "anthropic"],
         ProviderKind::Codex => &["codex", "openai"],
-        ProviderKind::Antigravity => &["antigravity", "gemini"],
+        ProviderKind::Antigravity => &["antigravity", "gemini", "agy"],
         ProviderKind::Bonsai => &["bonsai"],
     }
 }
@@ -6461,11 +5271,11 @@ fn value_is_burn_mode(val: &Value) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("burn"))
 }
 
-fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
+pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
     match provider {
         "claude" | "anthropic" => &["claude", "anthropic"],
         "codex" | "openai" => &["codex", "openai"],
-        "antigravity" | "gemini" => &["antigravity", "gemini"],
+        "antigravity" | "gemini" | "agy" => &["antigravity", "gemini", "agy"],
         "bonsai" => &["bonsai"],
         "qwen4" | "qwen4_local" => &["qwen4", "qwen4_local", "local"],
         "local" => &["local", "qwen4", "qwen4_local", "bonsai"],
@@ -6727,6 +5537,17 @@ pub(crate) fn select_vision_candidate_from_map(
     Ok((selected, model))
 }
 
+/// Trims a requested project id once, before assignment lookup, backlog, ad-hoc and execution,
+/// so a whitespace-padded id cannot miss the project's provider assignment and then be trimmed
+/// into the real project at dispatch.
+fn normalize_request_project(project: &mut Option<String>) {
+    *project = project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+}
+
 pub(crate) fn auto_project(project: &str) -> bool {
     project.eq_ignore_ascii_case("Auto (RAG)") || project.eq_ignore_ascii_case("auto")
 }
@@ -6832,7 +5653,7 @@ pub(crate) fn select_auto_provider_for_policy(
         now,
         TierSelection {
             tier: None,
-            calibration: policy.map(|p| &p.calibration),
+            policy,
         },
         |_| true,
     );
@@ -6951,7 +5772,7 @@ pub(crate) fn select_task_route_from_providers(
         now,
         TierSelection {
             tier: Some(rule.tier.model_tier()),
-            calibration: policy.map(|p| &p.calibration),
+            policy,
         },
         |provider| {
             matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
@@ -6992,802 +5813,14 @@ pub(crate) fn configured_task_route_with_rule(
     select_task_route(snap, &rule, Some(policy), now).map(|route| Some((route, rule)))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Coding {
-    Gzip,
-    Zstd,
-}
+mod compression;
+pub use compression::*;
 
-impl Coding {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Gzip => "gzip",
-            Self::Zstd => "zstd",
-        }
-    }
+mod web_ui;
+pub use web_ui::*;
 
-    pub(crate) fn compress(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        match self {
-            Self::Gzip => gzip_compress(bytes),
-            Self::Zstd => zstd_compress(bytes),
-        }
-    }
-}
-
-// RFC 9110 section 12.4.2: integer thousandths, no exponent or extra digits.
-fn parse_qvalue(param: &str) -> u16 {
-    let Some((key, value)) = param.trim().split_once('=') else {
-        return 0;
-    };
-    if !key.trim().eq_ignore_ascii_case("q") {
-        return 0;
-    }
-    let value = value.trim();
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return 0;
-    }
-    match whole {
-        "1" if fraction.bytes().all(|b| b == b'0') => 1000,
-        "0" => fraction
-            .bytes()
-            .zip([100, 10, 1])
-            .map(|(b, weight)| u16::from(b - b'0') * weight)
-            .sum(),
-        _ => 0,
-    }
-}
-
-pub(crate) fn negotiate(header: Option<&str>, len: usize) -> Option<Coding> {
-    if len < MIN_COMPRESS_BYTES {
-        return None;
-    }
-    let (mut gzip, mut zstd, mut identity, mut wildcard) = (None, None, None, None);
-    for item in header?.split(',') {
-        let mut parts = item.splitn(2, ';');
-        let slot = match parts.next()?.trim() {
-            "*" => &mut wildcard,
-            name if name.eq_ignore_ascii_case("gzip") => &mut gzip,
-            name if name.eq_ignore_ascii_case("zstd") => &mut zstd,
-            name if name.eq_ignore_ascii_case("identity") => &mut identity,
-            _ => continue,
-        };
-        let q = parts.next().map_or(1000, parse_qvalue);
-        // Preserve explicit exclusions even across repeated header fields.
-        *slot = Some(slot.unwrap_or(q).min(q));
-    }
-    let gzip = gzip.or(wildcard).unwrap_or(0);
-    let zstd = zstd.or(wildcard).unwrap_or(0);
-    if gzip.max(zstd) == 0 || identity.unwrap_or(0) > gzip.max(zstd) {
-        None
-    } else if zstd >= gzip {
-        Some(Coding::Zstd)
-    } else {
-        Some(Coding::Gzip)
-    }
-}
-
-/// Exposed for the hot_paths benchmark.
-#[doc(hidden)]
-pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    zstd::bulk::compress(input, 3)
-}
-
-/// Exposed for the hot_paths benchmark.
-#[doc(hidden)]
-pub fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(input)?;
-    encoder.finish()
-}
-
-fn clear_web_ui_index_cache(cfg: &WebHostConfig) {
-    let mut guard = cfg
-        .index_cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.entry = None;
-}
-
-fn load_or_cache_web_ui_index(
-    cfg: &WebHostConfig,
-    path: &Path,
-) -> Result<Arc<CachedWebUiIndex>, Response> {
-    if let Err(err) = validate_regular_file_path(path) {
-        clear_web_ui_index_cache(cfg);
-        return Err(if err.kind() == io::ErrorKind::NotFound {
-            error(404, "not_found")
-        } else {
-            error(403, "web_ui_forbidden")
-        });
-    }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            clear_web_ui_index_cache(cfg);
-            return Err(error(404, "not_found"));
-        }
-        Err(_) => {
-            clear_web_ui_index_cache(cfg);
-            return Err(error(403, "web_ui_forbidden"));
-        }
-    };
-    if is_reparse_or_symlink(&meta) || !meta.is_file() {
-        clear_web_ui_index_cache(cfg);
-        return Err(error(403, "web_ui_forbidden"));
-    }
-    let max_bytes = cfg.max_web_ui_bytes;
-    let disk_len = meta.len();
-    if disk_len > max_bytes as u64 {
-        clear_web_ui_index_cache(cfg);
-        return Err(error(503, "web_ui_too_large"));
-    }
-    let disk_mtime = meta.modified().ok();
-    if let Some(mtime) = disk_mtime {
-        let mut guard = cfg
-            .index_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.entry.as_ref()
-            && entry.path == path
-            && entry.mtime == mtime
-            && entry.len == disk_len
-        {
-            let hit = Arc::clone(entry);
-            guard.hits = guard.hits.saturating_add(1);
-            return Ok(hit);
-        }
-    }
-
-    let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
-    let (file, file_meta) = match regular(path, &mut open_opts) {
-        Ok(pair) => pair,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            clear_web_ui_index_cache(cfg);
-            return Err(error(404, "not_found"));
-        }
-        Err(_) => {
-            clear_web_ui_index_cache(cfg);
-            return Err(error(403, "web_ui_forbidden"));
-        }
-    };
-    let mut raw = Vec::new();
-    if file
-        .take((max_bytes.saturating_add(1)) as u64)
-        .read_to_end(&mut raw)
-        .is_err()
-    {
-        return Err(error(500, "web_ui_read_failed"));
-    }
-    if raw.len() > max_bytes {
-        clear_web_ui_index_cache(cfg);
-        return Err(error(503, "web_ui_too_large"));
-    }
-
-    let actual_len = raw.len() as u64;
-    // Only legacy dashboards need the fallback controls in General.
-    if cfg.ui_dir.is_none()
-        && let Ok(html) = std::str::from_utf8(&raw)
-        && !html.contains(r#"id="fwPhoneSettingsGroup""#)
-        && let Some(start) = html.find(" id=\"settingsPageGeneral\"")
-        && let Some(end) = html[start..].find('>')
-    {
-        let panel = include_bytes!("phone_settings.html");
-        if raw.len().saturating_add(panel.len()) > max_bytes {
-            clear_web_ui_index_cache(cfg);
-            return Err(error(503, "web_ui_too_large"));
-        }
-        let insert_at = start + end + 1;
-        raw.splice(insert_at..insert_at, panel.iter().copied());
-    }
-
-    let tag = etag(&raw);
-    let raw_bytes: Arc<[u8]> = Arc::from(raw);
-    let cache_mtime = file_meta.modified().ok().or(disk_mtime);
-    let entry = Arc::new(CachedWebUiIndex {
-        path: path.to_path_buf(),
-        mtime: cache_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
-        len: actual_len,
-        raw_bytes,
-        gzip: OnceLock::new(),
-        zstd: OnceLock::new(),
-        etag: tag,
-    });
-    let mut guard = cfg
-        .index_cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.misses = guard.misses.saturating_add(1);
-    if cache_mtime.is_some() && actual_len == file_meta.len() {
-        guard.entry = Some(Arc::clone(&entry));
-    } else {
-        guard.entry = None;
-    }
-    Ok(entry)
-}
-
-fn resolve_web_ui_index_path(cfg: &WebHostConfig) -> Result<PathBuf, Response> {
-    if let Some(ui_dir) = cfg.ui_dir.as_deref() {
-        match validate_dir_path(ui_dir) {
-            Ok(()) => {
-                let candidate = ui_dir.join(WEB_UI_INDEX_FILENAME);
-                match validate_regular_file_path(&candidate) {
-                    Ok(()) => {
-                        let Ok(canon_root) = fs::canonicalize(ui_dir) else {
-                            return Err(error(403, "web_ui_forbidden"));
-                        };
-                        let Ok(canon_index) = fs::canonicalize(&candidate) else {
-                            return Err(error(403, "web_ui_forbidden"));
-                        };
-                        if !canon_index.starts_with(&canon_root) {
-                            return Err(error(403, "web_ui_forbidden"));
-                        }
-                        return Ok(candidate);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        if let Some(legacy) = cfg.web_ui_index_path.as_deref() {
-                            return Ok(legacy.to_path_buf());
-                        }
-                        return Err(error(404, "not_found"));
-                    }
-                    Err(_) => return Err(error(403, "web_ui_forbidden")),
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if let Some(legacy) = cfg.web_ui_index_path.as_deref() {
-                    return Ok(legacy.to_path_buf());
-                }
-                return Err(error(404, "not_found"));
-            }
-            Err(_) => return Err(error(403, "web_ui_forbidden")),
-        }
-    }
-    if let Some(path) = cfg.web_ui_index_path.as_deref() {
-        return Ok(path.to_path_buf());
-    }
-    Err(error(404, "not_found"))
-}
-
-fn serve_web_ui_index_response(
-    cfg: &WebHostConfig,
-    token: Option<&BearerToken>,
-    accept_encoding: Option<&str>,
-    if_none_match: Option<&str>,
-    secure_cookie: bool,
-) -> Response {
-    let path = match resolve_web_ui_index_path(cfg) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let cached = match load_or_cache_web_ui_index(cfg, &path) {
-        Ok(entry) => entry,
-        Err(resp) => return resp,
-    };
-    let cache_control = if token.is_some() {
-        WEB_UI_INDEX_AUTH_CACHE_CONTROL
-    } else {
-        WEB_UI_INDEX_CACHE_CONTROL
-    };
-    let variant = negotiate(accept_encoding, cached.raw_bytes.len()).and_then(|coding| {
-        let slot = match coding {
-            Coding::Gzip => &cached.gzip,
-            Coding::Zstd => &cached.zstd,
-        };
-        slot.get_or_init(|| {
-            let bytes = coding.compress(&cached.raw_bytes).ok()?;
-            let tag = etag(&bytes);
-            Some((bytes, tag))
-        })
-        .as_ref()
-        .map(|(bytes, tag)| (bytes.as_slice(), tag, Some(coding)))
-    });
-    let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
-    let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {
-        let secure = if secure_cookie { "; Secure" } else { "" };
-        ("Set-Cookie", format!(
-            "{}={}; HttpOnly; SameSite=Strict; Path=/{secure}",
-            tok.environment.session_cookie(), tok.raw_token()
-        ))
-    });
-    if if_none_match.is_some_and(|h| none_match(h, tag)) {
-        let mut headers = vec![
-            ("Cache-Control", cache_control.into()),
-            ("X-Content-Type-Options", "nosniff".into()),
-            ("Connection", "close".into()),
-            ("Vary", "Accept-Encoding".into()),
-            ("ETag", tag.clone()),
-        ];
-        headers.extend(session_cookie);
-        return Response {
-            status: 304,
-            headers,
-            body: Vec::new(),
-        };
-    }
-    let body = bytes.to_vec();
-    let mut headers = vec![
-        ("Cache-Control", cache_control.into()),
-        ("X-Content-Type-Options", "nosniff".into()),
-        ("Connection", "close".into()),
-        ("Content-Type", WEB_UI_CONTENT_TYPE_HTML.into()),
-        ("Vary", "Accept-Encoding".into()),
-        ("ETag", tag.clone()),
-        ("Content-Length", body.len().to_string()),
-    ];
-    if let Some(coding) = coding {
-        headers.push(("Content-Encoding", coding.name().into()));
-    }
-    headers.extend(session_cookie);
-    Response {
-        status: 200,
-        headers,
-        body,
-    }
-}
-
-/// Handle `GET /` (or `HEAD /`).
-///
-/// Serves the configured Vite/Tauri `<ui_dir>/index.html` or falls back to the legacy
-/// single-file `web_ui_index_path` with `Content-Type: text/html; charset=utf-8`,
-/// `ETag`, and `Cache-Control: no-cache`, enforcing strict regular-file, no-reparse,
-/// zero-traversal, and bounded-size checks. Returns `404` when unconfigured.
-pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
-    respond_web_ui_index_with_token(query, config, None, None, None, false)
-}
-
-/// Handle `GET /` (or `HEAD /`) with optional daemon [`BearerToken`], `Accept-Encoding`,
-/// and `If-None-Match` conditional revalidation.
-///
-/// Uses an mtime+size-keyed in-memory cache of raw bytes and lazily encoded variants with individual ETags.
-/// Returns `304 Not Modified` with an empty body when `if_none_match` matches the current `ETag`.
-/// When `token` is configured, sets the environment-specific HttpOnly session cookie
-/// and `Cache-Control: private, no-cache` so same-origin browser requests authenticate cleanly and
-/// revalidate via `ETag` / `304 Not Modified` without shared proxy caching. Eligible responses include
-/// `Vary: Accept-Encoding`, and updated `Content-Length`.
-pub(crate) fn respond_web_ui_index_with_token(
-    query: Option<&str>,
-    config: Option<&WebHostConfig>,
-    token: Option<&BearerToken>,
-    accept_encoding: Option<&str>,
-    if_none_match: Option<&str>,
-    secure_cookie: bool,
-) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
-    let Some(cfg) = config else {
-        return error(404, "not_found");
-    };
-    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match, secure_cookie)
-}
-
-/// Handle SPA client-side fallback routes (e.g. `GET /settings`, `GET /threads/abc`)
-/// when `ui_dir` is configured, serving `index.html` with `Cache-Control: no-cache`
-/// (or `private, no-cache` when setting the session cookie).
-pub(crate) fn respond_web_ui_spa_fallback_with_token(
-    config: Option<&WebHostConfig>,
-    token: Option<&BearerToken>,
-    accept_encoding: Option<&str>,
-    if_none_match: Option<&str>,
-    secure_cookie: bool,
-) -> Response {
-    let Some(cfg) = config else {
-        return error(404, "not_found");
-    };
-    if cfg.ui_dir.is_none() {
-        return error(404, "not_found");
-    }
-    serve_web_ui_index_response(cfg, token, accept_encoding, if_none_match, secure_cookie)
-}
-
-/// Returns `true` when `path` is eligible for SPA `index.html` fallback while `ui_dir`
-/// is enabled. API, download, asset, health, traversal, and file-extension paths are
-/// strictly excluded so missing endpoints and files continue returning `404`.
-pub(crate) fn is_spa_fallback_path(path: &str) -> bool {
-    if !path.starts_with('/') || path == WEB_UI_INDEX_PATH {
-        return false;
-    }
-    if path == HEALTHZ_PATH
-        || path == "/v1"
-        || path.starts_with("/v1/")
-        || path == "/api"
-        || path.starts_with("/api/")
-        || path == "/download"
-        || path.starts_with(APK_DOWNLOAD_PREFIX)
-        || path == "/assets"
-        || path.starts_with(WEB_UI_ASSETS_PREFIX)
-    {
-        return false;
-    }
-    if path.contains("..")
-        || path.contains('\\')
-        || path.contains('%')
-        || path.bytes().any(|b| b.is_ascii_control() || b == b'\0')
-    {
-        return false;
-    }
-    let trimmed = path.trim_end_matches('/');
-    let last_segment = trimmed.rsplit('/').next().unwrap_or_default();
-    !last_segment.is_empty() && !last_segment.contains('.')
-}
-
-/// Map an asset filename extension to an allowlisted MIME type and whether gzip
-/// compression is beneficial for payloads at or above [`MIN_COMPRESS_BYTES`].
-fn web_ui_asset_mime_type(path: &Path) -> Option<(&'static str, bool)> {
-    let ext = path.extension()?.to_str()?;
-    match ext.to_ascii_lowercase().as_str() {
-        "js" => Some((WEB_UI_CONTENT_TYPE_JS, true)),
-        "css" => Some((WEB_UI_CONTENT_TYPE_CSS, true)),
-        "svg" => Some((MIME_SVG, true)),
-        "png" => Some((MIME_PNG, false)),
-        "woff2" => Some((WEB_UI_CONTENT_TYPE_WOFF2, false)),
-        "json" => Some((WEB_UI_CONTENT_TYPE_JSON, true)),
-        "ico" => Some((WEB_UI_CONTENT_TYPE_ICO, false)),
-        _ => None,
-    }
-}
-
-/// Validate a relative path under `/assets/*` and return safe path segments.
-/// Rejects empty paths, oversized paths, traversal (`..`, `.`), backslashes,
-/// percent-encoding, drive/ADS colons, control characters, and unsafe bytes.
-fn parse_safe_asset_segments(rel_path: &str) -> Option<Vec<&str>> {
-    if rel_path.is_empty()
-        || rel_path.len() > MAX_WEB_UI_ASSET_PATH_LEN
-        || rel_path.starts_with('/')
-        || rel_path.ends_with('/')
-        || rel_path.contains('\\')
-        || rel_path.contains('%')
-        || rel_path.contains(':')
-        || rel_path.bytes().any(|b| b.is_ascii_control() || b == b'\0')
-    {
-        return None;
-    }
-    let mut segments = Vec::new();
-    for seg in rel_path.split('/') {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || !seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        {
-            return None;
-        }
-        segments.push(seg);
-    }
-    (!segments.is_empty()).then_some(segments)
-}
-
-/// Handle `GET /assets/*` (or `HEAD /assets/*`) for built Vite/Tauri static assets
-/// inside the configured `ui_dir`.
-///
-/// Enforces strict relative path validation, allowlisted MIME types (`.js`, `.css`,
-/// `.svg`, `.png`, `.woff2`, `.json`, `.ico`), zero symlinks/reparse points, canonical
-/// path containment inside `ui_dir/assets`, bounded file size, and
-/// `Cache-Control: public, max-age=31536000, immutable`.
-pub fn respond_web_ui_asset(
-    rel_path: &str,
-    query: Option<&str>,
-    config: Option<&WebHostConfig>,
-    accept_encoding: Option<&str>,
-    if_none_match: Option<&str>,
-) -> Response {
-    respond_web_ui_asset_conditional(rel_path, query, config, accept_encoding, if_none_match, None)
-}
-
-pub(crate) fn respond_web_ui_asset_conditional(
-    rel_path: &str,
-    query: Option<&str>,
-    config: Option<&WebHostConfig>,
-    accept_encoding: Option<&str>,
-    if_none_match: Option<&str>,
-    if_modified_since: Option<&str>,
-) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
-    let Some(cfg) = config else {
-        return error(404, "not_found");
-    };
-    let Some(ui_dir) = cfg.ui_dir.as_deref() else {
-        return error(404, "not_found");
-    };
-    let Some(segments) = parse_safe_asset_segments(rel_path) else {
-        return error(403, "web_ui_asset_forbidden");
-    };
-    let assets_dir = ui_dir.join(WEB_UI_ASSETS_SUBDIR);
-    let mut candidate = assets_dir.clone();
-    for seg in segments {
-        candidate.push(seg);
-    }
-    let Some((content_type, compressible)) = web_ui_asset_mime_type(&candidate) else {
-        return error(403, "web_ui_asset_forbidden");
-    };
-    if let Err(err) = validate_dir_path(ui_dir) {
-        return if err.kind() == io::ErrorKind::NotFound {
-            error(404, "not_found")
-        } else {
-            error(403, "web_ui_asset_forbidden")
-        };
-    }
-    if let Err(err) = validate_dir_path(&assets_dir) {
-        return if err.kind() == io::ErrorKind::NotFound {
-            error(404, "not_found")
-        } else {
-            error(403, "web_ui_asset_forbidden")
-        };
-    }
-    if let Err(err) = validate_regular_file_path(&candidate) {
-        return if err.kind() == io::ErrorKind::NotFound {
-            error(404, "not_found")
-        } else {
-            error(403, "web_ui_asset_forbidden")
-        };
-    }
-    let (Ok(canon_root), Ok(canon_assets), Ok(canon_file)) = (
-        fs::canonicalize(ui_dir),
-        fs::canonicalize(&assets_dir),
-        fs::canonicalize(&candidate),
-    ) else {
-        return error(403, "web_ui_asset_forbidden");
-    };
-    if !canon_assets.starts_with(&canon_root)
-        || !canon_file.starts_with(&canon_assets)
-        || !canon_file.starts_with(&canon_root)
-    {
-        return error(403, "web_ui_asset_forbidden");
-    }
-
-    let (raw, metadata) = match read_bounded_regular_file(
-        &candidate,
-        cfg.max_web_ui_asset_bytes,
-        "not_found",
-        "web_ui_asset_forbidden",
-        "web_ui_asset_read_failed",
-        "web_ui_asset_too_large",
-    ) {
-        Ok(bytes) => bytes,
-        Err(resp) => return resp,
-    };
-    if matches!(content_type, MIME_PNG | MIME_SVG)
-        && file_header_mime_type(&raw) != Some(content_type)
-    {
-        return error(400, "web_ui_asset_mime_mismatch");
-    }
-    let (body, coding) = if compressible
-        && let Some(coding) = negotiate(accept_encoding, raw.len())
-        && let Ok(bytes) = coding.compress(&raw)
-    {
-        (bytes, Some(coding))
-    } else {
-        (raw, None)
-    };
-    let tag = etag(&body);
-    let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
-    let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
-    if crate::http_guards::not_modified(&tag, modified, if_none_match, if_modified_since, chrono::Utc::now()) {
-        let mut headers = vec![
-            ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
-            ("X-Content-Type-Options", "nosniff".into()),
-            ("Connection", "close".into()),
-            ("ETag", tag),
-        ];
-        if let Some(date) = last_modified {
-            headers.push(("Last-Modified", date));
-        }
-        if compressible {
-            headers.push(("Vary", "Accept-Encoding".into()));
-        }
-        return Response {
-            status: 304,
-            headers,
-            body: Vec::new(),
-        };
-    }
-    let mut headers = vec![
-        ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
-        ("X-Content-Type-Options", "nosniff".into()),
-        ("Connection", "close".into()),
-        ("Content-Type", content_type.into()),
-        ("ETag", tag),
-        ("Content-Length", body.len().to_string()),
-    ];
-    if let Some(date) = last_modified {
-        headers.push(("Last-Modified", date));
-    }
-    if compressible {
-        headers.push(("Vary", "Accept-Encoding".into()));
-    }
-    if let Some(coding) = coding {
-        headers.push(("Content-Encoding", coding.name().into()));
-    }
-    Response {
-        status: 200,
-        headers,
-        body,
-    }
-}
-
-fn sanitize_apk_filename(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let valid = !trimmed.is_empty()
-        && trimmed.len() <= 128
-        && !trimmed.contains("..")
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        && trimmed.to_ascii_lowercase().ends_with(".apk");
-    if valid {
-        trimmed.to_owned()
-    } else {
-        DEFAULT_APK_DOWNLOAD_FILENAME.to_owned()
-    }
-}
-
-fn configured_apk_basename(path: &Path) -> Option<String> {
-    let raw = path.file_name()?.to_str()?;
-    let sanitized = sanitize_apk_filename(raw);
-    if sanitized == raw {
-        Some(sanitized)
-    } else {
-        None
-    }
-}
-
-fn read_bounded_regular_file(
-    path: &Path,
-    max_bytes: usize,
-    not_found_code: &'static str,
-    forbidden_code: &'static str,
-    read_failed_code: &'static str,
-    too_large_code: &'static str,
-) -> Result<(Vec<u8>, fs::Metadata), Response> {
-    if let Err(err) = validate_regular_file_path(path) {
-        return Err(if err.kind() == io::ErrorKind::NotFound {
-            error(404, not_found_code)
-        } else {
-            error(403, forbidden_code)
-        });
-    }
-    let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
-    let (file, metadata) = match regular(path, &mut open_opts) {
-        Ok(pair) => pair,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(error(404, not_found_code));
-        }
-        Err(_) => return Err(error(403, forbidden_code)),
-    };
-    let mut body = Vec::new();
-    if file
-        .take((max_bytes.saturating_add(1)) as u64)
-        .read_to_end(&mut body)
-        .is_err()
-    {
-        return Err(error(500, read_failed_code));
-    }
-    if body.len() > max_bytes {
-        return Err(error(503, too_large_code));
-    }
-    Ok((body, metadata))
-}
-
-/// Handle `GET /download/fleet-watch.apk` (or `HEAD`) with strict regular-file,
-/// no-reparse, zero-traversal, and bounded-size checks. Returns `404` when
-/// unconfigured or missing.
-pub fn respond_apk_download(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
-    respond_apk_download_for_filename(None, query, config)
-}
-
-/// Handle `GET /download/<filename>` (or `HEAD`) for either `fleet-watch.apk`
-/// or the exact sanitized basename of `apk_download_path`, rejecting other
-/// filenames and traversal attempts with `404`.
-pub fn respond_apk_download_for_filename(
-    requested_filename: Option<&str>,
-    query: Option<&str>,
-    config: Option<&WebHostConfig>,
-) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
-    let Some(cfg) = config else {
-        return error(404, "apk_not_found");
-    };
-    let Some(path) = cfg.apk_download_path.as_deref() else {
-        return error(404, "apk_not_found");
-    };
-    let safe_name = match requested_filename {
-        None => sanitize_apk_filename(&cfg.apk_download_filename),
-        Some(req_name) => {
-            if sanitize_apk_filename(req_name) != req_name {
-                return error(404, "apk_not_found");
-            }
-            if req_name == DEFAULT_APK_DOWNLOAD_FILENAME {
-                sanitize_apk_filename(&cfg.apk_download_filename)
-            } else if configured_apk_basename(path).as_deref() == Some(req_name) {
-                req_name.to_owned()
-            } else {
-                return error(404, "apk_not_found");
-            }
-        }
-    };
-    let (body, _) = match read_bounded_regular_file(
-        path,
-        cfg.max_apk_bytes,
-        "apk_not_found",
-        "apk_forbidden",
-        "apk_read_failed",
-        "apk_too_large",
-    ) {
-        Ok(bytes) => bytes,
-        Err(resp) => return resp,
-    };
-    let headers = vec![
-        (
-            "Cache-Control",
-            "no-cache, no-store, must-revalidate, max-age=0".into(),
-        ),
-        ("X-Content-Type-Options", "nosniff".into()),
-        ("Connection", "close".into()),
-        (
-            "Content-Type",
-            "application/vnd.android.package-archive".into(),
-        ),
-        (
-            "Content-Disposition",
-            format!("attachment; filename=\"{safe_name}\""),
-        ),
-        ("Content-Length", body.len().to_string()),
-    ];
-    Response {
-        status: 200,
-        headers,
-        body,
-    }
-}
-
-/// Handle `GET /download/fleet-watch.json` (or `HEAD`) by reading the sibling
-/// `fleet-watch.json` next to `apk_download_path` with strict regular-file,
-/// no-reparse, zero-traversal, and bounded-size checks.
-pub fn respond_apk_manifest(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
-    let Some(cfg) = config else {
-        return error(404, "apk_manifest_not_found");
-    };
-    let Some(apk_path) = cfg.apk_download_path.as_deref() else {
-        return error(404, "apk_manifest_not_found");
-    };
-    let Some(parent) = apk_path.parent() else {
-        return error(404, "apk_manifest_not_found");
-    };
-    let manifest_path = parent.join(APK_MANIFEST_FILENAME);
-    let (body, _) = match read_bounded_regular_file(
-        &manifest_path,
-        MAX_APK_MANIFEST_BYTES,
-        "apk_manifest_not_found",
-        "apk_manifest_forbidden",
-        "apk_manifest_read_failed",
-        "apk_manifest_too_large",
-    ) {
-        Ok(bytes) => bytes,
-        Err(resp) => return resp,
-    };
-    let headers = vec![
-        ("Cache-Control", "no-store".into()),
-        ("X-Content-Type-Options", "nosniff".into()),
-        ("Connection", "close".into()),
-        ("Content-Type", "application/json; charset=utf-8".into()),
-        ("Content-Length", body.len().to_string()),
-    ];
-    Response {
-        status: 200,
-        headers,
-        body,
-    }
-}
+mod apk;
+pub use apk::*;
 
 /// Handle `GET /healthz` (or `HEAD /healthz`).
 pub fn respond_healthz(query: Option<&str>, environment: RuntimeEnvironment) -> Response {
@@ -7806,360 +5839,8 @@ pub fn respond_healthz(query: Option<&str>, environment: RuntimeEnvironment) -> 
     )
 }
 
-/// Errors produced when validating, decoding, or saving base64 attachments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageAttachmentError {
-    InvalidDataUrl(&'static str),
-    UnsupportedMime(&'static str),
-    InvalidBase64(&'static str),
-    Empty,
-    TooLarge,
-    UnsafePath(&'static str),
-    Io(String),
-}
-
-/// Alias for [`ImageAttachmentError`] covering photos, videos, and document attachments.
-pub type AttachmentError = ImageAttachmentError;
-
-impl fmt::Display for ImageAttachmentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidDataUrl(msg)
-            | Self::UnsupportedMime(msg)
-            | Self::InvalidBase64(msg)
-            | Self::UnsafePath(msg) => f.write_str(msg),
-            Self::Empty => f.write_str("attachment payload must not be empty"),
-            Self::TooLarge => f.write_str("attachment exceeds size limit"),
-            Self::Io(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for ImageAttachmentError {}
-
-fn base64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn decode_base64_bounded(encoded: &str, max_bytes: usize) -> Result<Vec<u8>, ImageAttachmentError> {
-    if encoded.is_empty() {
-        return Err(ImageAttachmentError::Empty);
-    }
-    if !encoded.is_ascii() || !encoded.len().is_multiple_of(4) {
-        return Err(ImageAttachmentError::InvalidBase64(
-            "base64 payload must be ASCII with length multiple of 4",
-        ));
-    }
-    let bytes = encoded.as_bytes();
-    let pad = if bytes.ends_with(b"==") {
-        2usize
-    } else if bytes.ends_with(b"=") {
-        1usize
-    } else {
-        0usize
-    };
-    let decoded_len = (bytes.len() / 4) * 3 - pad;
-    if decoded_len == 0 {
-        return Err(ImageAttachmentError::Empty);
-    }
-    if decoded_len > max_bytes {
-        return Err(ImageAttachmentError::TooLarge);
-    }
-
-    let mut out = Vec::with_capacity(decoded_len);
-    let (chunks, _) = bytes.as_chunks::<4>();
-    let num_chunks = chunks.len();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == num_chunks;
-        let v0 = base64_val(chunk[0]).ok_or(ImageAttachmentError::InvalidBase64(
-            "invalid base64 character",
-        ))?;
-        let v1 = base64_val(chunk[1]).ok_or(ImageAttachmentError::InvalidBase64(
-            "invalid base64 character",
-        ))?;
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' || (v1 & 0x0f) != 0 {
-                return Err(ImageAttachmentError::InvalidBase64(
-                    "invalid base64 padding",
-                ));
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-        } else if chunk[3] == b'=' {
-            if !is_last {
-                return Err(ImageAttachmentError::InvalidBase64(
-                    "invalid base64 padding",
-                ));
-            }
-            let v2 = base64_val(chunk[2]).ok_or(ImageAttachmentError::InvalidBase64(
-                "invalid base64 character",
-            ))?;
-            if (v2 & 0x03) != 0 {
-                return Err(ImageAttachmentError::InvalidBase64(
-                    "invalid base64 padding",
-                ));
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-        } else {
-            let v2 = base64_val(chunk[2]).ok_or(ImageAttachmentError::InvalidBase64(
-                "invalid base64 character",
-            ))?;
-            let v3 = base64_val(chunk[3]).ok_or(ImageAttachmentError::InvalidBase64(
-                "invalid base64 character",
-            ))?;
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-            out.push((v2 << 6) | v3);
-        }
-    }
-    Ok(out)
-}
-
-const IMAGE_MIME_ALLOWLIST: &[(&str, &str)] = &[
-    ("image/png", "png"),
-    ("image/jpeg", "jpg"),
-    ("image/jpg", "jpg"),
-    ("image/webp", "webp"),
-    ("image/gif", "gif"),
-];
-
-const ATTACHMENT_MIME_ALLOWLIST: &[(&str, &str)] = &[
-    // Photos
-    ("image/png", "png"),
-    ("image/jpeg", "jpg"),
-    ("image/jpg", "jpg"),
-    ("image/webp", "webp"),
-    ("image/gif", "gif"),
-    // Videos
-    ("video/mp4", "mp4"),
-    ("video/webm", "webm"),
-    ("video/quicktime", "mov"),
-    // Files / Documents
-    ("application/pdf", "pdf"),
-    ("text/plain", "txt"),
-    ("text/markdown", "md"),
-    ("application/json", "json"),
-    ("text/csv", "csv"),
-    ("application/zip", "zip"),
-];
-
-fn is_safe_data_url_param(param: &str) -> bool {
-    let Some((key, val)) = param.split_once('=') else {
-        return false;
-    };
-    matches!(key, "charset" | "codecs")
-        && !val.is_empty()
-        && val
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b','))
-}
-
-fn parse_base64_data_url_header(
-    header: &str,
-    allowlist: &[(&'static str, &'static str)],
-) -> Result<&'static str, ImageAttachmentError> {
-    let lower = header.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("data:") else {
-        return Err(ImageAttachmentError::UnsupportedMime(
-            "unsupported or non-base64 attachment data URL",
-        ));
-    };
-    let mut parts = rest.split(';');
-    let Some(mime) = parts.next() else {
-        return Err(ImageAttachmentError::UnsupportedMime(
-            "unsupported or non-base64 attachment data URL",
-        ));
-    };
-    let params: Vec<&str> = parts.collect();
-    if params.last().map(|s| s.trim()) != Some("base64") {
-        return Err(ImageAttachmentError::UnsupportedMime(
-            "unsupported or non-base64 attachment data URL",
-        ));
-    }
-    if !params[..params.len() - 1]
-        .iter()
-        .all(|p| is_safe_data_url_param(p.trim()))
-    {
-        return Err(ImageAttachmentError::UnsupportedMime(
-            "unsupported or non-base64 attachment data URL",
-        ));
-    }
-    allowlist
-        .iter()
-        .find_map(|(allowed_mime, ext)| (*allowed_mime == mime).then_some(*ext))
-        .ok_or(ImageAttachmentError::UnsupportedMime(
-            "unsupported or non-base64 attachment data URL",
-        ))
-}
-
-pub(crate) fn decode_data_url_with_allowlist(
-    data_url: &str,
-    allowlist: &[(&'static str, &'static str)],
-    max_bytes: usize,
-) -> Result<(&'static str, Vec<u8>), ImageAttachmentError> {
-    let Some((header, payload)) = data_url.split_once(',') else {
-        return Err(ImageAttachmentError::InvalidDataUrl(
-            "missing data URL comma separator",
-        ));
-    };
-    let ext = parse_base64_data_url_header(header, allowlist)?;
-    let decoded = decode_base64_bounded(payload, max_bytes)?;
-    if !bytes_match_ext(ext, &decoded) {
-        return Err(ImageAttachmentError::UnsupportedMime(
-            "attachment bytes do not match declared MIME type",
-        ));
-    }
-    Ok((ext, decoded))
-}
-
-/// Content sniffing: confirm decoded bytes plausibly match the declared type (by extension).
-pub(crate) fn bytes_match_ext(ext: &str, b: &[u8]) -> bool {
-    match ext {
-        "png" => image_mime_from_bytes(b) == Some(MIME_PNG),
-        "jpg" => image_mime_from_bytes(b) == Some(MIME_JPEG),
-        "gif" => image_mime_from_bytes(b) == Some(MIME_GIF),
-        "webp" => image_mime_from_bytes(b) == Some(MIME_WEBP),
-        "wav" => b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
-        "pdf" => file_header_mime_type(b) == Some(MIME_PDF),
-        "mov" => b.len() >= 12 && &b[4..8] == b"ftyp" && &b[8..12] == b"qt  ",
-        "m4a" => b.len() >= 12 && &b[4..8] == b"ftyp" && matches!(&b[8..12], b"M4A " | b"M4B "),
-        "mp4" => {
-            b.len() >= 12
-                && &b[4..8] == b"ftyp"
-                && !matches!(&b[8..12], b"qt  " | b"M4A " | b"M4B ")
-        }
-        "webm" => b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
-        "ogg" => b.starts_with(b"OggS"),
-        "mp3" => b.starts_with(b"ID3") || (b.len() >= 2 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0),
-        "zip" => file_header_mime_type(b) == Some(MIME_ZIP),
-        "txt" | "md" | "csv" | "json" => {
-            std::str::from_utf8(b).is_ok()
-                && image_mime_from_bytes(b).is_none()
-                && !matches!(file_header_mime_type(b), Some(MIME_PDF | MIME_SQLITE | MIME_ZIP))
-        }
-        _ => false,
-    }
-}
-
-/// Maximum aggregate bytes retained in the uploads directory.
-pub(crate) const MAX_UPLOADS_DIR_BYTES: u64 = 128 * 1024 * 1024;
-/// Uploaded files older than this are evicted before accepting a new upload.
-pub(crate) const UPLOAD_TTL_SECS: u64 = 24 * 60 * 60;
-/// Prefix of every daemon-issued upload id / file name.
-pub(crate) const UPLOAD_ID_PREFIX: &str = "att-";
-
-/// Evict expired daemon-issued uploads and return the remaining aggregate size in bytes.
-fn evict_and_measure_uploads(dir: &Path) -> u64 {
-    let ttl = std::time::Duration::from_secs(UPLOAD_TTL_SECS);
-    let now = std::time::SystemTime::now();
-    let mut total = 0u64;
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(UPLOAD_ID_PREFIX) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let expired = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > ttl);
-        if expired && std::fs::remove_file(entry.path()).is_ok() {
-            continue;
-        }
-        total = total.saturating_add(meta.len());
-    }
-    total
-}
-
-pub(crate) fn save_decoded_attachment(
-    uploads_dir: &Path,
-    ext: &str,
-    bytes: &[u8],
-    now: DateTime<Utc>,
-) -> Result<PathBuf, ImageAttachmentError> {
-    if uploads_dir.as_os_str().is_empty() || has_parent_dir_component(uploads_dir) {
-        return Err(ImageAttachmentError::UnsafePath(
-            "uploads_dir must not be empty or contain parent traversal",
-        ));
-    }
-    ensure_dir_no_reparse(uploads_dir).map_err(|e| {
-        if e.kind() == io::ErrorKind::InvalidData {
-            ImageAttachmentError::UnsafePath("uploads_dir contains symlink or reparse point")
-        } else {
-            ImageAttachmentError::Io(e.to_string())
-        }
-    })?;
-    let used = evict_and_measure_uploads(uploads_dir);
-    if used.saturating_add(bytes.len() as u64) > MAX_UPLOADS_DIR_BYTES {
-        return Err(ImageAttachmentError::TooLarge);
-    }
-    let rand_hex = nonce().map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
-    let ts = now.format("%Y%m%dT%H%M%SZ");
-    let filename = format!("{UPLOAD_ID_PREFIX}{ts}_{}.{ext}", &rand_hex[..16]);
-    let dest = uploads_dir.join(filename);
-    verify_parent_no_reparse(&dest)
-        .map_err(|_| ImageAttachmentError::UnsafePath("uploads_dir parent check failed"))?;
-    atomic(&dest, bytes, None).map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
-    Ok(dest)
-}
-
-/// Validate an allowlisted base64 image `data_url` (`png`, `jpeg`/`jpg`, `webp`, `gif`)
-/// and decode its bytes up to [`MAX_PROMPT_IMAGE_BYTES`] (6 MiB) using pure-std Rust.
-pub fn decode_image_data_url(data_url: &str) -> Result<(&'static str, Vec<u8>), ImageAttachmentError> {
-    decode_data_url_with_allowlist(data_url, IMAGE_MIME_ALLOWLIST, MAX_PROMPT_IMAGE_BYTES)
-}
-
-/// Validate an allowlisted base64 photo, video, or document `data_url`
-/// and decode its bytes up to [`MAX_PROMPT_ATTACHMENT_BYTES`] (12 MiB) using pure-std Rust.
-pub fn decode_attachment_data_url(
-    data_url: &str,
-) -> Result<(&'static str, Vec<u8>), ImageAttachmentError> {
-    decode_data_url_with_allowlist(data_url, ATTACHMENT_MIME_ALLOWLIST, MAX_PROMPT_ATTACHMENT_BYTES)
-}
-
-/// Validate, decode, and atomically persist a base64 image `data_url` under
-/// `<uploads_dir>/<ts>_<nonce>.<ext>`, rejecting path traversal and symlink/reparse points.
-pub fn save_image_attachment(
-    uploads_dir: &Path,
-    data_url: &str,
-    now: DateTime<Utc>,
-) -> Result<PathBuf, ImageAttachmentError> {
-    let (ext, bytes) = decode_image_data_url(data_url)?;
-    save_decoded_attachment(uploads_dir, ext, &bytes, now)
-}
-
-/// Validate, decode, and atomically persist a base64 photo, video, or document `data_url` under
-/// `<uploads_dir>/<ts>_<nonce>.<ext>`, rejecting path traversal and symlink/reparse points.
-pub fn save_attachment(
-    uploads_dir: &Path,
-    data_url: &str,
-    now: DateTime<Utc>,
-) -> Result<PathBuf, ImageAttachmentError> {
-    let (ext, bytes) = decode_attachment_data_url(data_url)?;
-    save_decoded_attachment(uploads_dir, ext, &bytes, now)
-}
-
-fn cleanup_saved_uploads(paths: &[PathBuf]) {
-    for path in paths {
-        let _ = std::fs::remove_file(path);
-    }
-}
+mod attachments;
+pub use attachments::*;
 
 fn valid_prompt_meta_field(raw: &str, max_len: usize) -> bool {
     !raw.is_empty()
@@ -8824,7 +6505,7 @@ fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
     const ITEM_ENVELOPE_RESERVE: usize = 128;
     let mut history = Vec::new();
     let mut bytes = 0;
-    for message in thread.messages.iter().rev() {
+    for message in thread.post_clear_messages().0.iter().rev() {
         if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
             continue;
         }
@@ -8930,6 +6611,7 @@ fn respond_api_prompt_inner(
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
     };
+    normalize_request_project(&mut req.project);
     if req.prompt.trim().is_empty() {
         return error(400, "empty_prompt");
     }
@@ -8970,33 +6652,7 @@ fn respond_api_prompt_inner(
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_owned();
-        let create = crate::feature_requests::CreateFeatureRequest {
-            id: None,
-            project_id,
-            prompt: req.prompt.clone(),
-            status: None,
-            priority: Some(crate::feature_requests::FeatureRequestPriority::Normal),
-            source: Some("composer_backlog".to_owned()),
-            target_thread_id: req.thread_id.clone(),
-            depends_on: Vec::new(),
-        };
-        return match fr_store.create(create, now.timestamp_millis()) {
-            Ok(item) => json_response(
-                202,
-                &json!({
-                    "ok": true,
-                    "backlogged": true,
-                    "item": item,
-                }),
-            ),
-            Err(crate::feature_requests::FeatureRequestError::InvalidInput(_)) => {
-                error(400, "invalid_request")
-            }
-            Err(crate::feature_requests::FeatureRequestError::CapacityExceeded) => {
-                error(409, "capacity_exceeded")
-            }
-            Err(_) => error(503, "feature_requests_unavailable"),
-        };
+        return crate::backlog::save_prompt(fr_store, project_id, req.prompt, req.thread_id);
     }
     if wants_adhoc {
         let adhoc_req = crate::ad_hoc::AdHocCreateRequest {
@@ -9146,16 +6802,29 @@ fn respond_api_prompt_inner(
         // Project feeds carry a role and a placeholder model. Use the selected
         // project target, subject to the normal prompt validation below.
         if thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
+            if config.is_some_and(|cfg| cfg.scheduled_turn)
+                && schedule_runner::check_provider(snap.status, snap.providers, &thread.provider, now).is_err()
+            {
+                return error(503, "scheduled_thread_provider_unavailable");
+            }
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
         }
         req.resolved_model = None;
         req.project = thread.project_id;
+        normalize_request_project(&mut req.project);
         Some((store, id))
     } else {
         None
     };
-    let original_prompt = req.core_id.as_ref().map(|_| req.prompt.clone());
+    let assignment = if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
+        let Ok(threads) = store.lock() else { return error(503, "threads_unavailable") };
+        match threads.project_assignment(req.project.as_deref()) {
+            Ok(ids) => ids,
+            Err(code) => return error(503, code),
+        }
+    } else { None };
+    let raw_prompt = req.prompt.clone();
     let mut evidence = false;
     if let Some(id) = req.core_id.as_deref() {
         match crate::cores::apply(
@@ -9171,11 +6840,42 @@ fn respond_api_prompt_inner(
         }
         req.resolved_model = None;
     }
+    if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
+        exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+        if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
+            return error(413, "payload_too_large");
+        }
+    }
     let history_messages = match validate_and_extract_prompt_history(req.history) {
         Ok(msgs) => msgs,
         Err((status, code)) => return error(status, code),
     };
 
+    let toggles = config
+        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+        .map(ToggleStore::load)
+        .transpose();
+    let toggle_unavailable = toggles.is_err();
+    let toggle_state = toggles.ok().flatten();
+
+    if let Some(ids) = &assignment {
+        let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
+            !toggle_unavailable
+                && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id)
+                && schedule_runner::check_provider(snap.status, snap.providers, id, now).is_ok()
+                && !provider_name_aliases(id).iter().copied().chain([id]).any(|key| {
+                    snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false
+                })
+        }) {
+            Ok(id) => id,
+            Err(code) => return error(503, code),
+        };
+        if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)) {
+            req.model = None;
+            req.resolved_model = None;
+        }
+        req.provider = Some(provider);
+    }
     let req_resolved_model = match req
         .resolved_model
         .as_deref()
@@ -9266,13 +6966,6 @@ fn respond_api_prompt_inner(
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
     let has_image = req.attachments.iter().any(is_image_attachment);
 
-    let toggles = config
-        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-        .map(ToggleStore::load)
-        .transpose();
-    let toggle_unavailable = toggles.is_err();
-    let toggle_state = toggles.ok().flatten();
-
     let mut pacing_status;
     let pacing_snapshot;
     let snap = if toggle_state.is_some() || toggle_unavailable {
@@ -9289,6 +6982,10 @@ fn respond_api_prompt_inner(
         snap
     };
 
+    if assignment.is_some() && !is_auto && (toggle_unavailable ||
+        endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
+        return error(503, "project_provider_unavailable");
+    }
     let mut auto_route_policy = if is_auto {
         let mut policy = AutoRoutePolicy::from_stores(
             auto_policy,
@@ -9492,7 +7189,6 @@ fn respond_api_prompt_inner(
             Err(response) => return response,
         };
 
-    let raw_prompt = original_prompt.unwrap_or_else(|| req.prompt.clone());
     let mut prompt_text = req.prompt;
     prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents.as_deref());
     if !saved_paths.is_empty() {
@@ -9555,7 +7251,7 @@ fn respond_api_prompt_inner(
         None => auto_policy
             .and_then(|store| store.load().ok())
             .unwrap_or_default()
-            .classify_prompt(&raw_prompt, &req.touched_paths)
+            .classify_prompt(&prompt_text, &req.touched_paths)
             .suggested_category,
     };
     let has_inline_file_context = !saved_paths.is_empty() || !processed_attachments.is_empty();
@@ -9591,7 +7287,7 @@ fn respond_api_prompt_inner(
         );
     }
 
-    let resolved = ResolvedPromptRequest {
+    let mut resolved = ResolvedPromptRequest {
         prompt: prompt_text,
         provider,
         model: resolved_model,
@@ -9608,11 +7304,18 @@ fn respond_api_prompt_inner(
             let Ok(store) = store.lock() else {
                 return error(503, "threads_unavailable");
             };
+            let Ok(thread) = store.get_thread(id) else {
+                return error(500, "thread_read_failed");
+            };
             if let Some(recovery) = recovery
-                && (!store.get_thread(id).is_ok_and(|thread| recovery.matches_thread(&thread))
-                    || !store.allows_limit_recovery(id, now.timestamp_millis()))
+                && (!recovery.matches_thread(&thread) || !store.allows_limit_recovery(id, now.timestamp_millis()))
             {
                 return error(409, "recovery_superseded");
+            }
+            match crate::harness_api::recorded_history(&store, &thread, &resolved) {
+                Ok(Some(history)) => resolved.history = history,
+                Ok(None) => {}
+                Err(response) => return response,
             }
             let Ok(message) = append_thread_prompt_message(&store, id, "user", &raw_prompt, now) else {
                 return error(500, "thread_user_message_save_failed");
@@ -10347,498 +8050,11 @@ pub fn respond_thread_output(query: Option<&str>, config: Option<&WebHostConfig>
     }
 }
 
-/// One redacted, bounded entry in `prompt-history.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PromptHistoryItem {
-    pub ts: String,
-    pub prompt: String,
-    pub reply: String,
-    pub provider: String,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rag_trace: Option<RagTracePayload>,
-}
+mod prompt_history;
+pub use prompt_history::*;
 
-fn prompt_history_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn bound_redacted_text(raw: &str, max_chars: usize) -> String {
-    let redacted = secrets::redact_string(raw);
-    let mut out = String::new();
-    for ch in redacted.chars().take(max_chars) {
-        out.push(ch);
-    }
-    out
-}
-
-fn redact_history_value(val: Value) -> Value {
-    match val {
-        Value::Object(mut map) => {
-            for field in ["prompt", "reply", "text", "error"] {
-                if let Some(Value::String(s)) = map.get(field) {
-                    let clean = bound_redacted_text(s, MAX_PROMPT_HISTORY_TEXT_CHARS);
-                    map.insert(field.to_owned(), Value::String(clean));
-                }
-            }
-            if let Some(raw_trace) = map.remove("rag_trace")
-                && let Ok(parsed_trace) = serde_json::from_value::<RagTracePayload>(raw_trace)
-                && let Ok(clean_val) = serde_json::to_value(sanitize_rag_trace_payload(parsed_trace))
-            {
-                map.insert("rag_trace".to_owned(), clean_val);
-            }
-            Value::Object(map)
-        }
-        other => other,
-    }
-}
-
-fn parse_prompt_history_query(query: Option<&str>) -> Result<usize, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(MAX_PROMPT_HISTORY_ITEMS);
-    }
-    let mut limit: Option<usize> = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if key != "limit" {
-            return Err("unknown_query_parameter");
-        }
-        let parsed = value.parse::<usize>().map_err(|_| "invalid_limit")?;
-        if parsed == 0 || parsed > MAX_PROMPT_HISTORY_ITEMS {
-            return Err("invalid_limit");
-        }
-        if limit.replace(parsed).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    Ok(limit.unwrap_or(MAX_PROMPT_HISTORY_ITEMS))
-}
-
-fn read_prompt_history_values(path: &Path) -> io::Result<Option<Vec<Value>>> {
-    verify_parent_no_reparse(path)?;
-    if !regular_exists_no_follow(path)? {
-        return Ok(None);
-    }
-    let bytes = storage_read(path, MAX_PROMPT_HISTORY_BYTES)?;
-    let limits = Limits {
-        max_bytes: MAX_PROMPT_HISTORY_BYTES,
-        max_depth: 16,
-    };
-    let parsed = parse_strict(&bytes, limits)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid prompt history json"))?;
-    let Value::Array(items) = parsed else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "prompt history root must be an array",
-        ));
-    };
-    if !items.iter().all(Value::is_object) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "prompt history entries must be objects",
-        ));
-    }
-    Ok(Some(items))
-}
-
-fn append_prompt_history(path: &Path, entry: PromptHistoryItem) -> io::Result<()> {
-    let _guard = prompt_history_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut items = read_prompt_history_values(path)?.unwrap_or_default();
-    let val = serde_json::to_value(entry)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    items.push(val);
-    if items.len() > MAX_PROMPT_HISTORY_ITEMS {
-        let drop_count = items.len() - MAX_PROMPT_HISTORY_ITEMS;
-        items.drain(0..drop_count);
-    }
-    let mut encoded = serde_json::to_vec_pretty(&items)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    encoded.push(b'\n');
-    atomic(path, &encoded, None)
-}
-
-/// Handle `GET` or `HEAD` `/v1/prompt/history` (and legacy `/api/prompt/history`).
-pub(crate) fn respond_prompt_history(
-    query: Option<&str>,
-    config: Option<&WebHostConfig>,
-) -> Response {
-    let limit = match parse_prompt_history_query(query) {
-        Ok(limit) => limit,
-        Err(code) => return error(400, code),
-    };
-    let Some(path) = config.and_then(|cfg| cfg.prompt_history_path.as_deref()) else {
-        return error(503, "prompt_history_unavailable");
-    };
-    let _guard = prompt_history_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    match read_prompt_history_values(path) {
-        Ok(None) => json_response(
-            200,
-            &json!({
-                "ok": true,
-                "schema_version": SCHEMA_VERSION,
-                "available": false,
-                "items": [],
-            }),
-        ),
-        Ok(Some(items)) => {
-            let start = items.len().saturating_sub(limit);
-            let redacted: Vec<Value> = items
-                .into_iter()
-                .skip(start)
-                .map(redact_history_value)
-                .collect();
-    json_response(
-        200,
-        &json!({
-            "ok": true,
-            "schema_version": SCHEMA_VERSION,
-            "available": true,
-            "items": redacted,
-        }),
-    )
-        }
-        Err(_) => error(503, "prompt_history_corrupt"),
-    }
-}
-
-/// Strict allowlist of hook identifiers accepted by `POST /api/hooks/toggle`.
-pub const ALLOWED_HOOK_NAMES: &[&str] = &[
-    "handoff_snapshot",
-    "guard_protected_branches",
-    "guard_paths",
-    "lesson_prompt_inject",
-    "guard_commands",
-];
-
-const HOOK_METADATA: &[(&str, &str, &str)] = &[
-    (
-        "handoff_snapshot",
-        "Handoff Snapshot",
-        "Persists live orchestrator state across resets",
-    ),
-    (
-        "guard_protected_branches",
-        "Protected Branch Gate",
-        "Denies direct mutations on main / master",
-    ),
-    (
-        "guard_paths",
-        "Personal Folder Path Guard",
-        "Denies Read/Write/Edit on protected personal folders",
-    ),
-    (
-        "lesson_prompt_inject",
-        "Coach Lesson Inject",
-        "Injects approved Coach Loop lessons into prompts",
-    ),
-    (
-        "guard_commands",
-        "Command Safety Guard",
-        "Pre-tool command interceptor (guard_commands)",
-    ),
-];
-
-/// Validate a hook identifier against the strict Safety tab allowlist (no traversal/control chars).
-#[must_use]
-pub fn is_valid_hook_name(hook: &str) -> bool {
-    !hook.is_empty()
-        && !hook.contains("..")
-        && !hook.contains('/')
-        && !hook.contains('\\')
-        && hook
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b == b'_')
-        && ALLOWED_HOOK_NAMES.contains(&hook)
-}
-
-/// JSON payload accepted by `POST /api/hooks/toggle`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HookToggleRequest {
-    #[serde(alias = "key")]
-    pub hook: String,
-    pub enabled: bool,
-}
-
-/// Persisted representation of `<daemon_dir>/hooks_toggles.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HooksTogglesFile {
-    schema_version: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    updated_at: Option<String>,
-    hooks: BTreeMap<String, bool>,
-}
-
-/// Single hook module status projected into `/api/live` and `POST /api/hooks/toggle`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookModuleStatus {
-    pub key: String,
-    pub label: String,
-    pub desc: String,
-    pub enabled: bool,
-}
-
-/// Live Safety tab hook summary projected into `/v1/live` and `/api/live`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HooksStatusReport {
-    pub available: bool,
-    pub enabled: Option<bool>,
-    pub active_count: usize,
-    pub total_count: usize,
-    pub modules: Vec<HookModuleStatus>,
-}
-
-impl HooksStatusReport {
-    #[must_use]
-    pub fn unavailable() -> Self {
-        Self {
-            available: false,
-            enabled: None,
-            active_count: 0,
-            total_count: 0,
-            modules: Vec::new(),
-        }
-    }
-}
-
-fn hooks_toggles_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn read_hooks_toggles_file(path: &Path) -> io::Result<Option<HooksTogglesFile>> {
-    if !regular_exists_no_follow(path)? {
-        return Ok(None);
-    }
-    let bytes = storage_read(path, MAX_HOOKS_TOGGLES_FILE_BYTES)?;
-    let parsed = parse_strict(
-        &bytes,
-        Limits {
-            max_bytes: MAX_HOOKS_TOGGLES_FILE_BYTES,
-            max_depth: 16,
-        },
-    )
-    .map_err(|_| invalid("invalid hooks_toggles.json"))?;
-    let mut state: HooksTogglesFile = serde_json::from_value(parsed)
-        .map_err(|_| invalid("malformed hooks_toggles.json"))?;
-    if state.schema_version != 1 {
-        return Err(invalid("unsupported hooks_toggles schema_version"));
-    }
-    // Ignore switches persisted by releases that still shipped these handlers.
-    state.hooks.remove("auto_clear");
-    state.hooks.remove("auto_restore");
-    if !state.hooks.keys().all(|k| is_valid_hook_name(k)) {
-        return Err(invalid("invalid hook key in hooks_toggles.json"));
-    }
-    Ok(Some(state))
-}
-
-fn read_baseline_hook_config(
-    path: &Path,
-    out: &mut BTreeMap<String, bool>,
-) -> Option<bool> {
-    if has_parent_dir_component(path) || !regular_exists_no_follow(path).ok()? {
-        return None;
-    }
-    let bytes = storage_read(path, MAX_HOOKS_CONFIG_FILE_BYTES).ok()?;
-    let parsed = parse_strict(
-        &bytes,
-        Limits {
-            max_bytes: MAX_HOOKS_CONFIG_FILE_BYTES,
-            max_depth: 32,
-        },
-    )
-    .ok()?;
-    let obj = parsed.as_object()?;
-    let global_enabled = obj.get("enabled").and_then(Value::as_bool);
-    if let Some(mods) = obj.get("modules").and_then(Value::as_object) {
-        for (k, v) in mods {
-            if is_valid_hook_name(k)
-                && let Some(enabled) = v.get("enabled").and_then(Value::as_bool)
-            {
-                out.insert(k.clone(), enabled);
-            }
-        }
-    }
-    global_enabled
-}
-
-/// Read fail-closed Safety hook state from `<daemon_dir>/hooks_toggles.json` overlaid on
-/// optional `<fw_dir>/hooks-config.json` and `hooks-guard-config.json`.
-#[must_use]
-pub fn read_hooks_status(
-    daemon_dir: Option<&Path>,
-    fw_dir: Option<&Path>,
-) -> HooksStatusReport {
-    let mut baseline: BTreeMap<String, bool> = BTreeMap::new();
-    let mut global_enabled: Option<bool> = None;
-    let mut has_baseline = false;
-
-    if let Some(fw) = fw_dir
-        && !fw.as_os_str().is_empty()
-        && !has_parent_dir_component(fw)
-        && verify_dir_no_reparse(fw).is_ok()
-    {
-        if let Some(enabled) = read_baseline_hook_config(&fw.join("hooks-config.json"), &mut baseline)
-        {
-            has_baseline = true;
-            global_enabled = Some(enabled);
-        } else if !baseline.is_empty() {
-            has_baseline = true;
-        }
-        if read_baseline_hook_config(&fw.join("hooks-guard-config.json"), &mut baseline).is_some()
-        {
-            has_baseline = true;
-        }
-    }
-
-    let toggles_state = daemon_dir.and_then(|dir| {
-        if dir.as_os_str().is_empty()
-            || has_parent_dir_component(dir)
-            || verify_dir_no_reparse(dir).is_err()
-        {
-            return None;
-        }
-        read_hooks_toggles_file(&dir.join(HOOKS_TOGGLES_FILE_NAME))
-            .ok()
-            .flatten()
-    });
-
-    if toggles_state.is_none() && !has_baseline {
-        return HooksStatusReport::unavailable();
-    }
-
-    let toggled_map = toggles_state
-        .as_ref()
-        .map(|s| &s.hooks);
-
-    let mut modules = Vec::with_capacity(HOOK_METADATA.len());
-    for &(key, label, desc) in HOOK_METADATA {
-        let enabled = toggled_map
-            .and_then(|m| m.get(key).copied())
-            .or_else(|| baseline.get(key).copied())
-            .unwrap_or(false);
-        modules.push(HookModuleStatus {
-            key: key.to_owned(),
-            label: label.to_owned(),
-            desc: desc.to_owned(),
-            enabled,
-        });
-    }
-    let active_count = modules.iter().filter(|m| m.enabled).count();
-    let total_count = modules.len();
-    HooksStatusReport {
-        available: true,
-        enabled: global_enabled.or(Some(true)),
-        active_count,
-        total_count,
-        modules,
-    }
-}
-
-/// Handle `POST /api/hooks/toggle`.
-///
-/// Persists `{ hook: <safe_id>, enabled: <bool> }` atomically into
-/// `<daemon_dir>/hooks_toggles.json`, rejecting invalid hook IDs, path traversal,
-/// symlinks/reparse points, and corrupt existing store files fail-closed.
-pub(crate) fn respond_hooks_toggle(
-    query: Option<&str>,
-    body: &[u8],
-    daemon_dir: Option<&Path>,
-    fw_dir: Option<&Path>,
-    now: DateTime<Utc>,
-) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
-    if body.is_empty() {
-        return error(400, "empty_body");
-    }
-    if body.len() > MAX_HOOKS_TOGGLE_BODY_BYTES {
-        return error(413, "payload_too_large");
-    }
-    let parsed = match parse_strict(
-        body,
-        Limits {
-            max_bytes: MAX_HOOKS_TOGGLE_BODY_BYTES,
-            max_depth: 8,
-        },
-    ) {
-        Ok(v) => v,
-        Err(_) => return error(400, "invalid_json"),
-    };
-    let req: HookToggleRequest = match serde_json::from_value(parsed) {
-        Ok(v) => v,
-        Err(_) => return error(400, "invalid_request"),
-    };
-    if !is_valid_hook_name(&req.hook) {
-        return error(400, "invalid_hook");
-    }
-    let Some(dir) = daemon_dir else {
-        return error(503, "hooks_toggles_unavailable");
-    };
-    if validate_dir_path(dir).is_err() {
-        return error(503, "hooks_toggles_unavailable");
-    }
-
-    let _guard = hooks_toggles_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let store_path = dir.join(HOOKS_TOGGLES_FILE_NAME);
-    if verify_parent_no_reparse(&store_path).is_err() {
-        return error(503, "hooks_toggles_unavailable");
-    }
-    let mut state = match read_hooks_toggles_file(&store_path) {
-        Ok(Some(existing)) => existing,
-        Ok(None) => HooksTogglesFile {
-            schema_version: 1,
-            updated_at: None,
-            hooks: BTreeMap::new(),
-        },
-        Err(_) => return error(503, "hooks_toggles_unavailable"),
-    };
-
-    state.updated_at = Some(now.to_rfc3339());
-    state.hooks.insert(req.hook.clone(), req.enabled);
-
-    let mut encoded = match serde_json::to_vec_pretty(&state) {
-        Ok(bytes) => bytes,
-        Err(_) => return error(500, "hooks_write_failed"),
-    };
-    encoded.push(b'\n');
-    if atomic(&store_path, &encoded, None).is_err() {
-        return error(500, "hooks_write_failed");
-    }
-
-    let hooks_status = read_hooks_status(Some(dir), fw_dir);
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "ok": true,
-            "hook": req.hook,
-            "key": req.hook,
-            "enabled": req.enabled,
-            "hooks": hooks_status,
-            "toggles": state.hooks,
-        }),
-    )
-}
+mod hooks_toggle;
+pub use hooks_toggle::*;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -10999,6 +8215,76 @@ pub(crate) mod tests {
         assert_eq!(limited.messages[1].content, crate::usage_limit_recovery::RESUME_TEXT);
         assert_eq!(sessions.get_thread("expired").unwrap().messages.len(), 1);
         assert_eq!(sessions.get_thread("superseded").unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn context_policy_off_recorded_prompt_accepts_large_manual_handoff() {
+        let root = temp_dir("manual-handoff-budget");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        let tail =
+            append_thread_prompt_message(&store, id, "assistant", "old text", fixed_now()).unwrap();
+        let summary = "keep me.".repeat(2048);
+        assert_eq!(summary.len(), 16 * 1024);
+        store
+            .clear_with_handoff(id, &tail.id, &summary, fixed_now())
+            .unwrap();
+        let executor = Arc::new(StubPromptExecutor::new("recorded answer"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+            .with_prompt_executor(executor.clone());
+        let providers =
+            json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &providers,
+        };
+        for prompt in ["next", "again"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
+            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        }
+        let calls = executor.recorded.lock().unwrap();
+        assert_eq!(calls[0].history.len(), 1);
+        assert_eq!(calls[0].history[0], ChatMessage::assistant(summary));
+        assert_eq!(calls[1].history[0], calls[0].history[0]);
+        assert_eq!(calls[1].history[1], ChatMessage::user("next"));
+        assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
+        assert_eq!(store.get_thread(id).unwrap().messages.len(), 5);
+    }
+
+    #[test]
+    fn context_policy_recorded_turn_clears_before_dispatch_and_restores_on_followup() {
+        let root = temp_dir("recorded-lifecycle");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        store.set_context_policy(crate::context_policy::ContextPolicy {
+            auto_clear_enabled: true,
+            auto_clear_threshold_tokens: Some(4000),
+            ..Default::default()
+        }).unwrap();
+        append_thread_prompt_message(&store, id, "user", &"historical ".repeat(2000), fixed_now()).unwrap();
+        append_thread_prompt_message(&store, id, "assistant", "resume the checks", fixed_now()).unwrap();
+        let executor = Arc::new(StubPromptExecutor::new("recorded answer"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+            .with_prompt_executor(executor.clone());
+        let providers = json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        for prompt in ["next", "again"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
+            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        }
+        let calls = executor.recorded.lock().unwrap();
+        assert_eq!(calls[0].history.len(), 1);
+        assert!(calls[0].history[0].content.contains("resume the checks"));
+        assert_eq!(calls[1].history[0], calls[0].history[0]);
+        assert_eq!(calls[1].history[1], ChatMessage::user("next"));
+        assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
+        assert_eq!(store.get_thread(id).unwrap().clear_events.len(), 1);
     }
 
     #[test]
@@ -13141,7 +10427,7 @@ pub(crate) mod tests {
             effort: None,
             project: None,
             attachments: Vec::new(),
-            history: Vec::new(),
+            history: vec![ChatMessage::assistant("restored handoff")],
             prompt_id: None,
             permission_mode: None,
         };
@@ -13186,9 +10472,11 @@ pub(crate) mod tests {
         assert_eq!(out.reply, "looks good");
         assert_eq!(out.provider, "bonsai");
         assert_eq!(out.model, "bonsai-2.5-27b");
-        assert!(
-            transport.captured_bodies.lock().unwrap()[0].contains("Inspect C:/tmp/shot.png")
-        );
+        let body: Value = serde_json::from_str(&transport.captured_bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(body["messages"], json!([
+            {"role":"assistant","content":"restored handoff"},
+            {"role":"user","content":"Inspect C:/tmp/shot.png"}
+        ]));
 
         // 4. Unconfigured target provider fails closed with Unavailable.
         let bad_provider = ResolvedPromptRequest {
@@ -13713,6 +11001,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn saved_guard_switch_controls_a_registered_pre_tool_event() {
+        use fw_hooks::guards::{GuardCli, run_with_reader};
+        let root = temp_dir("guard-event");
+        let daemon = root.join("daemon");
+        fs::create_dir(&daemon).unwrap();
+        let cli = GuardCli {
+            config: root.join("hooks-guard-config.json"),
+            module: "guard_commands".into(),
+        };
+        fs::write(&cli.config, br#"{"enabled":true,"modules":{"guard_commands":{
+            "enabled":false,"rules":[{"id":"publish","pattern":"deploy prod"}]}}}"#).unwrap();
+        let event = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash",
+            "tool_input":{"command":"deploy prod"}}"#;
+        for enabled in [true, false] {
+            let request = json!({"hook":cli.module, "enabled":enabled});
+            let response = respond_hooks_toggle(
+                None, request.to_string().as_bytes(), Some(&daemon), Some(&root), fixed_now(),
+            );
+            assert_eq!(response.status, 200);
+            let body = parse_json_body(&response);
+            assert_eq!(body["hooks"]["selected_count"], usize::from(enabled));
+            assert_eq!(body["hooks"]["active_count"], Value::Null);
+            let result = run_with_reader(&cli, &event[..]);
+            let decision: Value = serde_json::from_str(&result).unwrap();
+            if enabled {
+                assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+            } else {
+                assert_eq!(decision, json!({}));
+            }
+        }
+    }
+
+    #[test]
+    fn guard_selections_are_neither_global_enablement_nor_host_activity() {
+        let dir = temp_dir("guard-status");
+        let status = || read_hooks_status(Some(&dir), Some(&dir));
+        assert_eq!(status(), HooksStatusReport::unavailable());
+        let overlay = dir.join(HOOKS_TOGGLES_FILE_NAME);
+        fs::write(&overlay, br#"{"schema_version":1,"hooks":{
+            "guard_commands":true,"handoff_snapshot":true,"lesson_prompt_inject":true}}"#).unwrap();
+        assert_eq!(status().enabled, None);
+        assert_eq!(status().selected_count, Some(1));
+        fs::write(dir.join("hooks-config.json"), br#"{"enabled":true}"#).unwrap();
+        let config = dir.join("hooks-guard-config.json");
+        for enabled in [false, true] {
+            fs::write(&config, json!({"enabled":enabled,"modules":{
+                "guard_commands":{"enabled":false},"guard_paths":{"enabled":true}
+            }}).to_string()).unwrap();
+            let report = status();
+            assert_eq!(report.enabled, Some(enabled));
+            assert_eq!(report.selected_count, Some(2));
+            assert_eq!(report.total_count, ALLOWED_HOOK_NAMES.len());
+            assert!(report.modules.iter().all(|m| is_valid_hook_name(&m.key)));
+            for key in ["prompt_cache_guard", "surgical_read_guard"] {
+                assert!(report.modules.iter().any(|m| m.key == key && !m.enabled));
+            }
+            assert_eq!(report.active_count, None);
+            assert_eq!(report.host_registered, None);
+            assert_eq!(report.last_invocation, None);
+        }
+        fs::write(&overlay, b"{").unwrap();
+        assert_eq!(status(), HooksStatusReport::unavailable());
+    }
+
+    #[test]
     fn post_api_hooks_toggle_validates_authenticates_and_persists_atomically() {
         let dir = temp_dir("hooks-toggle");
         let token_raw = "0123456789abcdef0123456789abcdef";
@@ -13756,7 +11109,11 @@ pub(crate) mod tests {
         assert_eq!(no_token_resp.status, 401);
 
         // 3. Invalid / traversal hook names -> 400 and no file created
-        for bad_hook in ["../escape", "guard/paths", "evil_hook", "", "auto_clear", "auto_restore", "compact_nudge", "usage_advisory", "post_followups", "ps_reply_check", "clear_wake", "compaction_log"] {
+        for bad_hook in [
+            "handoff_snapshot", "lesson_prompt_inject", "../escape", "guard/paths",
+            "evil_hook", "", "auto_clear", "auto_restore", "compact_nudge",
+            "usage_advisory", "post_followups", "ps_reply_check", "clear_wake", "compaction_log",
+        ] {
             let bad_body = serde_json::to_vec(&json!({
                 "hook": bad_hook,
                 "enabled": true
@@ -13981,12 +11338,18 @@ pub(crate) mod tests {
         assert!(peer_get("/v1/status").starts_with("HTTP/1.1 401"));
         assert!(status(&first).contains(r#""authenticated":true"#));
         assert!(api(&first).starts_with("HTTP/1.1 200"));
-        let logout = send(http_post("/v1/auth/logout", b"", &first));
+        let same = format!("{first}Origin: http://127.0.0.1:7777\r\n");
+        let cross = format!("{first}Origin: http://127.0.0.1:7778\r\n");
+        let mutate = |headers: &str| send(http_post("/api/toggles", br#"{"auto_clear":true}"#, headers));
+        assert!(mutate(&cross).starts_with("HTTP/1.1 403"));
+        assert!(mutate(&same).starts_with("HTTP/1.1 200"));
+        assert!(mutate(&format!("{bearer}{cross}")).starts_with("HTTP/1.1 200"));
+        let logout = send(http_post("/v1/auth/logout", b"", &same));
         assert!(logout.contains(&format!("Set-Cookie: {name}=;")) && logout.contains("Max-Age=0"));
         assert!(api(&first).starts_with("HTTP/1.1 401"));
         let second = login();
         let reset = json!({"recovery_code":codes[0],"new_password":"replacement"}).to_string();
-        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), "Origin: https://127.0.0.1:7777\r\n"));
+        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), "X-Forwarded-Proto: https\r\nOrigin: https://127.0.0.1:7777\r\n"));
         let reply = request();
         assert!(reply.contains(&format!("Set-Cookie: {name}=;")) && reply.contains("Max-Age=0"));
         let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -14046,7 +11409,7 @@ pub(crate) mod tests {
         assert_eq!(cookie_pair, format!("fw_session={token_raw}"));
 
         // 2. Subsequent /api/* requests authenticate with Cookie: fw_session=... (no Authorization header).
-        let cookie_hdr = format!("Cookie: {cookie_pair}\r\n");
+        let cookie_hdr = format!("Cookie: {cookie_pair}\r\nOrigin: http://127.0.0.1:7777\r\n");
         let raw_live = send_loopback_request(&server, &snap, &http_get("/api/live", &cookie_hdr));
         assert!(raw_live.starts_with("HTTP/1.1 200 OK\r\n"), "live={raw_live}");
 
@@ -15326,7 +12689,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "audit".into(),
             prompt: "Run audit".into(),
-            target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: None,
             model: None,
             reasoning_effort: Some("low".into()),
@@ -15478,7 +12841,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "nightly".into(),
             prompt: "Run nightly check".into(),
-            target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: provider.map(str::to_owned),
             model: model.map(str::to_owned),
             reasoning_effort: None,
@@ -17298,7 +14661,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-fb".into(),
             name: "fallback".into(),
             prompt: "Inspect repo and summarise".into(),
-            target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("auto".into()),
             model: None,
             reasoning_effort: None,
@@ -17540,6 +14903,86 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .len(),
             2
         );
+
+        let path = root.join("projects.json");
+        std::fs::write(&path, br#"[{"id":"demo","providers":["codex"]}]"#).unwrap();
+        let blocked = Snapshot { status: &json!({}), providers: &json!({"codex":{"enabled":false}}) };
+        let result = route_with_web_host(&raw, &blocked, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 503);
+        assert_eq!(exec.calls.lock().unwrap().len(), 1);
+        std::fs::write(&path, br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
+        let mut conflicting = payload.clone();
+        conflicting["provider"] = json!("codex");
+        let other = http_post("/api/prompt", conflicting.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&other, &snap, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_eq!(exec.calls.lock().unwrap().last().unwrap().0, "claude");
+        std::fs::write(&path, br#"[{"id":"demo","target":null}]"#).unwrap();
+        let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
+        let auto = Snapshot { status: &status, providers: &providers };
+        let mut auto_request = payload.clone();
+        auto_request["provider"] = json!("auto");
+        let auto_raw = http_post("/api/prompt", auto_request.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&auto_raw, &auto, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_ne!(exec.calls.lock().unwrap().last().unwrap().0, "codex");
+    }
+
+    #[test]
+    fn project_with_multiple_providers_honors_permitted_request_and_rejects_unassigned() {
+        let root = temp_dir("project-multi");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let feed = store.lock().unwrap().ensure_project_thread("demo", None).unwrap();
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let providers = json!({
+            "claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}
+        });
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude","codex"]}]"#).unwrap();
+        let run = |provider: &str| {
+            let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,"provider":provider});
+            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
+            assert_eq!(result.status, 200, "{:?}", result.body);
+            exec.calls.lock().unwrap().last().unwrap().0.clone()
+        };
+        assert_eq!(run("codex"), "codex");
+        assert_eq!(run("gemini"), "claude");
+        assert_eq!(run("claude"), "claude");
+        // An Auto project honors an explicit eligible provider instead of forcing "auto".
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","target":null}]"#).unwrap();
+        assert_eq!(run("codex"), "codex");
+    }
+
+    #[test]
+    fn whitespace_padded_project_cannot_bypass_assigned_providers() {
+        let root = temp_dir("project-padded");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}});
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
+        for project in ["demo", " demo ", "\tdemo\n"] {
+            let payload = json!({"prompt":"ping","project":project,"provider":"gemini"});
+            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
+            assert_eq!(result.status, 200, "{project:?}: {:?}", result.body);
+            let call = exec.calls.lock().unwrap().last().unwrap().clone();
+            assert_eq!(call.0, "claude", "{project:?} bypassed the assignment");
+        }
+        assert_eq!(exec.calls.lock().unwrap().len(), 3);
     }
 
     struct ModelRecordingExecutor {
@@ -17945,6 +15388,43 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
+    fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
+        use crate::model_drift::{routing::LiveSnapshot, state::LoadState};
+        let now = fixed_now();
+        let mut rule = crate::auto_task_routing::default_rules()
+            .into_iter()
+            .find(|r| r.tier == TaskTier::Standard)
+            .unwrap();
+        let mut policy = AutoRoutePolicy::default();
+        let choose = |policy: &AutoRoutePolicy, rule: &AutoRoutingRule, usage, providers: Value| {
+            let status = quota_status_with_meters(
+                usage, usage, 20.0, 20.0, 80.0, 80.0, json!({}),
+            );
+            select_task_route_from_providers(&status, &providers, rule, Some(policy), false, now)
+                .unwrap()
+                .provider
+        };
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+        policy.drift.insert(
+            ("codex".into(), "gpt-6.2-sol".into()),
+            LiveSnapshot {
+                state: LoadState::Throttled,
+                health: None,
+                canary_failed: false,
+                recovery_probe_eligible: false,
+            },
+        );
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "claude");
+        assert_eq!(choose(&policy, &rule, 21.0, json!({})), "codex");
+        assert_eq!(
+            choose(&policy, &rule, 20.0, json!({"claude":{"enabled":false}})),
+            "codex"
+        );
+        rule.model = "gpt-6.2-sol".into();
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+    }
+
+    #[test]
     fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
         let dir = crate::storage::tests::temp_root("calibration-routing");
         let eval = ProviderEvalStore::new(&dir);
@@ -18032,7 +15512,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
-    fn post_api_prompt_auto_high_risk_and_corrupt_policy_escalate_to_cloud() {
+    fn post_api_prompt_auto_high_risk_project_rules_and_corrupt_policy_escalate_to_cloud() {
         use crate::http::route_with_web_host_and_auto_stores;
         use crate::storage::tests::temp_root;
 
@@ -18070,7 +15550,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             },
         )));
         let cli_runner = Arc::new(MockCliPromptRunner::new("cloud escalated"));
-        let exec = Arc::new(
+        let mut exec = Arc::new(
             HarnessPromptExecutor::loopback_only(
                 vec![
                     LoopbackPromptEndpoint::new(
@@ -18086,7 +15566,22 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_health_probe(probe)
             .with_colab_checker(Arc::new(StubColabChecker(true))),
         );
+        Arc::get_mut(&mut exec).unwrap().project_rules =
+            Some(crate::project_rules::Source(dir.clone(), Default::default()));
         let cfg = WebHostConfig::new().with_prompt_executor(exec);
+        let rows = json!([{"id":"demo","name":"Demo",
+            "rules":[{"enabled":true,"text":"Deploy to production"}]}]);
+        std::fs::write(dir.join("projects.json"), rows.to_string()).unwrap();
+        let prompt = br#"{"prompt":"Adjust the palette","project":"demo","provider":"auto"}"#;
+        let response = route_with_web_host_and_auto_stores(
+            &http_post("/api/prompt", prompt, ""), &cloud_snap, &cfg,
+            Some(&policy_store), Some(&eval_store), None, fixed_now(),
+        );
+        assert_eq!(response.status, 200);
+        let result = parse_json_body(&response);
+        assert_eq!(result["auto_classification"]["requires_action_confirmation"], true);
+        assert_eq!(result["auto_classification"]["routed_tier"], "cloud");
+        assert_eq!(cli_runner.recorded.lock().unwrap()[0].prompt.matches("Deploy to production").count(), 1);
 
         // 1. High-risk prompt escalates straight to cloud even when local & Colab are healthy.
         let high_risk_body = serde_json::to_vec(&json!({
@@ -18424,15 +15919,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         });
 
         let gemini_only = AutoRoutePolicy {
-            is_high_risk: false,
-            requires_action_confirmation: false,
             category: "custom_gemini".into(),
-            matched_rules: Vec::new(),
             allowed_providers: vec!["gemini".into()],
-            max_concurrent_local_requests: 1,
-            capability_scores: BTreeMap::new(),
-            calibration: Default::default(),
-            task_routing_applied: false,
+            ..AutoRoutePolicy::default()
         };
         let (picked, _) = select_auto_provider_for_policy(
             &status,
@@ -18461,6 +15950,19 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         )
         .unwrap_err();
         assert_eq!(err, "no_eligible_provider");
+    }
+
+    #[test]
+    fn review_process_script_is_available_to_single_file_dashboards() {
+        let cfg = WebHostConfig::new().with_web_ui_index_path("index.html");
+        let serve = |cfg: &WebHostConfig| respond_web_ui_asset("review_process_ui.js", None, Some(cfg), None, None);
+        let response = serve(&cfg);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, include_bytes!("../../../../web/assets/review_process_ui.js").as_slice());
+        assert_eq!(response.header("Content-Type"), Some(WEB_UI_CONTENT_TYPE_JS));
+        assert_eq!(response.header("Cache-Control"), Some(WEB_UI_INDEX_CACHE_CONTROL));
+        assert_eq!(serve(&WebHostConfig::new()).status, 404);
+        assert_eq!(serve(&cfg.with_max_web_ui_asset_bytes(1)).status, 503);
     }
 
     #[test]
@@ -19168,7 +16670,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-local-slot".into(),
             name: "local-autopilot".into(),
             prompt: "Run scheduled local turn".into(),
-            target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("local".into()),
             model: None,
             reasoning_effort: None,
@@ -19916,6 +17418,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "{base_prompt}{RAG_TAIL_MARKER_BEGIN}engine=hybrid\n- [docs/spec] docs/guide.md (score=0.91): {oversized_snippet}\n{RAG_TAIL_MARKER_END}"
         );
         let record = RagTraceRecord {
+            retrieval_receipt: Default::default(),
             rag_engine: "hybrid".to_owned(),
             rag_hits: 1,
             rag_latency_ms: 12,
@@ -19926,6 +17429,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 total_ms: Some(11),
                 vector_mode: Some(crate::dynamic_rag::VectorMode::HybridRrf),
                 vector_fallback_reason: None,
+                ..Default::default()
             },
             rag_status: "ok".to_owned(),
             rag_sources: vec!["docs:docs/guide.md".to_owned()],
