@@ -236,8 +236,11 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
         .ok()?;
     // The index owner chooses journal_mode. Never switch a read-only index to WAL.
     conn.pragma_update(None, "trusted_schema", false).ok()?;
-    conn.pragma_update(None, "synchronous", "NORMAL").ok()?;
+    // Windows mapped-file locks can block a concurrent WAL checkpoint/truncate by the index owner.
+    #[cfg(not(windows))]
     conn.pragma_update(None, "mmap_size", 16 * 1024 * 1024).ok()?;
+    #[cfg(windows)]
+    conn.pragma_update(None, "mmap_size", 0).ok()?;
     conn.pragma_update(None, "query_only", "ON").ok()?;
     conn.pragma_update(None, "temp_store", "MEMORY").ok()?;
     conn.pragma_update(None, "cache_size", SQLITE_READ_CACHE_SIZE_KIB)
@@ -1210,7 +1213,8 @@ fn probe_one_db(
     let tables = load_table_names(&conn)?;
     // Playground responses never use per-file token estimates. Keep file
     // columns for repo scoping but avoid the size SELECT for each candidate.
-    let has_files = !excerpts && tables.contains("files");
+    let has_files = tables.contains("files");
+    let load_file_sizes = !excerpts && has_files;
     let fcols = if tables.contains("files") {
         load_table_columns(&conn, "files")
     } else {
@@ -1365,7 +1369,7 @@ fn probe_one_db(
                                                 .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                             let file_tok = lookup_file_tokens(
                                                 &conn,
-                                                has_files,
+                                                load_file_sizes,
                                                 &fcols,
                                                 &src,
                                                 &r_path,
@@ -1427,7 +1431,7 @@ fn probe_one_db(
                                         .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                     let file_tok = lookup_file_tokens(
                                         &conn,
-                                        has_files,
+                                        load_file_sizes,
                                         &fcols,
                                         &src,
                                         &r_path,
@@ -1515,7 +1519,7 @@ fn probe_one_db(
                                                 .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                             let file_tok = lookup_file_tokens(
                                                 &conn,
-                                                has_files,
+                                                load_file_sizes,
                                                 &fcols,
                                                 &src,
                                                 &r_path,
@@ -1578,7 +1582,7 @@ fn probe_one_db(
                                         .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                     let file_tok = lookup_file_tokens(
                                         &conn,
-                                        has_files,
+                                        load_file_sizes,
                                         &fcols,
                                         &src,
                                         &r_path,
@@ -1673,7 +1677,7 @@ fn probe_one_db(
                         };
                         let file_tok = lookup_file_tokens(
                             &conn,
-                            has_files,
+                            load_file_sizes,
                             &fcols,
                             &src,
                             &r_path,
@@ -1821,7 +1825,7 @@ fn probe_one_db(
                             let base = (thits.max(1)) as f64;
                             let file_tok = lookup_file_tokens(
                                 &conn,
-                                has_files,
+                                load_file_sizes,
                                 &fcols,
                                 &src,
                                 &r_path,
@@ -1898,7 +1902,7 @@ fn probe_one_db(
                     let score = symbol_relevance(rank_opt);
                     let file_tok = lookup_file_tokens(
                         &conn,
-                        has_files,
+                        load_file_sizes,
                         &fcols,
                         &src,
                         &r_path,
@@ -2018,7 +2022,7 @@ fn probe_one_db(
                             .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
                         let file_tok = lookup_file_tokens(
                             &conn,
-                            has_files,
+                            load_file_sizes,
                             &fcols,
                             &src,
                             &r_path,
@@ -2147,7 +2151,7 @@ fn probe_one_db(
                             };
                             let file_tok = lookup_file_tokens(
                                 &conn,
-                                has_files,
+                                load_file_sizes,
                                 &fcols,
                                 &src,
                                 &r_path,
@@ -2530,6 +2534,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn excerpt_queries_still_match_file_path_only_fallback_hits() {
+        let dir = crate::storage::tests::temp_root("fw-excerpt-path-fallback");
+        let db = dir.join("symbols.sqlite3");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SYMBOL_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO repos(name, root) VALUES ('demo-repo', 'demo-repo')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files(repo, file, language, sha, mtime_ns, size, is_test) \
+             VALUES ('demo-repo', 'crates/core/src/zzpathonlyneedle_handler.rs', 'rust', 'abc', 1, 10, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let terms = vec!["zzpathonlyneedle".to_string()];
+        for excerpts in [false, true] {
+            let hits = query_scoped_terms(&db, None, &terms, MAX_QUERY_TOP_K, None, excerpts)
+                .expect("query");
+            assert!(
+                hits.iter()
+                    .any(|h| h.path == "crates/core/src/zzpathonlyneedle_handler.rs"),
+                "excerpts={excerpts} missed path-only fallback hit: {hits:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prefix_ranking_uses_frequency_and_respects_path_intent() {
         let dir = crate::storage::tests::temp_root("fw-symbol-relevance");
         let db = dir.join("symbols.sqlite3");
@@ -2892,7 +2927,8 @@ pub(crate) mod tests {
         assert_eq!(cache_size, SQLITE_READ_CACHE_SIZE_KIB);
         let mmap: i64 = ro.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
         assert!((0..=16 * 1024 * 1024).contains(&mmap));
-        assert_eq!(ro.pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0)).unwrap(), 1);
+        #[cfg(windows)]
+        assert_eq!(mmap, 0);
 
         drop(ro);
         let _ = std::fs::remove_dir_all(&dir);

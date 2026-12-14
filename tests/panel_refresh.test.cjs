@@ -166,3 +166,35 @@ test("Subs paints a placeholder before work, and ignores a superseded open", () 
   frames.shift()();
   assert.deepEqual(events, ["poll", "subs", "threads"]);
 });
+
+test("a read started after delegate cancel never joins the pre-cancel in-flight response", async () => {
+  const requests = [];
+  const ctx = vm.createContext({
+    AbortController, setTimeout, clearTimeout, window: {},
+    fetch: (url) => new Promise(resolve => requests.push({ url, resolve }))
+  });
+  vm.runInContext(reads + "this.read = fwPanelRead; this.invalidate = fwPanelReadsInvalidate;", ctx);
+  const url = "/v1/delegates?limit=500";
+  const before = ctx.read(url), joined = ctx.read(url);
+  assert.equal(requests.length, 1);
+  // Successful cancel (see the Stop handler) invalidates in-flight reads.
+  ctx.invalidate();
+  const after = ctx.read(url);
+  assert.equal(requests.length, 2);
+  assert.notEqual(after, before);
+  requests[1].resolve(reply({ delegates: [{ id: "d", status: "cancelled" }] }));
+  requests[0].resolve(reply({ delegates: [{ id: "d", status: "working" }] }));
+  assert.equal((await after).data.delegates[0].status, "cancelled");
+  assert.equal((await before).data.delegates[0].status, "working");
+  assert.equal(await joined, await before);
+  // The stale promise settling must not evict the newer entry's slot, and prefix scoping works.
+  const again = ctx.read(url);
+  await after;
+  assert.equal(requests.length, 3);
+  ctx.invalidate("/api/live");
+  assert.equal(ctx.read(url), again);
+  assert.equal(requests.length, 3);
+  requests[2].resolve(reply({ delegates: [] }));
+  await again;
+  assert.match(html, /\/cancel"[\s\S]{0,700}?Stop failed"\);\s*fwPanelReadsInvalidate\(\);/);
+});

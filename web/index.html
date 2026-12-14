@@ -43,9 +43,13 @@ function fwPanelRead(url) {
     const res = await fetch(url, { credentials: "same-origin", cache, signal });
     if (!res.ok) throw new Error("HTTP " + res.status);
     return { data: await res.json(), tag: res.headers?.get("ETag") };
-  }).finally(() => fwPanelReads.delete(url));
+  }).finally(() => { if (fwPanelReads.get(url) === pending) fwPanelReads.delete(url); });
   fwPanelReads.set(url, pending);
   return pending;
+}
+// After a successful mutation, drop in-flight reads (all, or those under a URL prefix) so later reads never join pre-mutation data.
+function fwPanelReadsInvalidate(prefix) {
+  for (const url of [...fwPanelReads.keys()]) if (!prefix || url.startsWith(prefix)) fwPanelReads.delete(url);
 }
 
 function fwAfterPaint(work) {
@@ -58698,6 +58702,7 @@ function subsCardPreview(item) {
             body: "{}"
           });
           if (!response.ok) throw new Error("Stop failed");
+          fwPanelReadsInvalidate();
           const data = await response.json();
           if (!data.delegate || data.delegate.id !== node.delegate_id || agentStatus(data.delegate) === "working") {
             throw new Error("Stop was not confirmed");
@@ -65645,7 +65650,8 @@ function subsCardPreview(item) {
       gBody.textContent = "Loading live repo, PRs & worktrees…";
     }
     let gitInfo = { ok: false, root: null, branch: null, dirty: null, ahead: null, behind: null };
-    let liveSnap = typeof liveData !== "undefined" ? liveData : null;
+    let liveSnap = null;
+    try { liveSnap = (typeof liveData !== "undefined" && liveData) ? liveData : null; } catch (_) {}
 
     if (!isDemo) {
       const [gr, lr] = await Promise.allSettled([
@@ -70609,6 +70615,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body
         });
         if (!response.ok) throw new Error("Could not import this packet. Check its format and size.");
+        fwPanelReadsInvalidate();
         const { thread } = await response.json();
         allThreads = withMainConsole([{ ...thread, persisted: true, source: "Native" }, ...allThreads]);
         window.__fwAllThreads = allThreads;
@@ -72392,7 +72399,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         headers: { "Content-Type": "application/json" },
         signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(THREAD_CREATE_TIMEOUT_MS) : undefined,
         body: JSON.stringify(payload)
-      });
+      }).then(r => { if (r.ok) fwPanelReadsInvalidate(); return r; });
     };
     let slowLocalId = "";
     if (pendingRow && isSlowLink) {
@@ -74108,6 +74115,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         try {
           const resp = await fetch("/api/adhoc/" + encodeURIComponent(item.id), { method: "DELETE", credentials: "same-origin" });
           if (!resp.ok) throw new Error(adhocErrText(await resp.json().catch(() => null), resp.status));
+          fwPanelReadsInvalidate();
           selectedWorkerKey = null;
         } catch (err) {
           window.showToast?.("Dismiss failed: " + ((err && err.message) || "network_error"));
