@@ -13,9 +13,9 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | CLI commands | 12 |
 | Web tabs | 5 |
 | Settings groups | 53 |
-| Desktop views | 7 |
+| Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 285 |
+| Test suites (files) | 287 |
 
 Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -128,7 +128,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 46 | `tests/test_*.py` |
 | Web & shell scripts | 48 | `tests/**/*.test.*` |
 | Rust integration | 44 | `rust/crates/*/tests/*.rs` |
-| Desktop | 138 | `desktop/src/**/*.test.*` |
+| Desktop | 140 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -151,7 +151,7 @@ Tab IDs · `chats`, `project`, `constellation`, `monitor`, `fleet`
 
 ### Desktop Tauri views, panels & components
 
-Navigation · `Overview`, `Timeline`, `Orbit`, `Flowchart`, `Safety`, `Fleet`, `Schedules`
+Navigation · `Overview`, `Timeline`, `Orbit`, `Flowchart`, `Safety`, `Fleet`, `Schedules`, `Panels`
 
 Panels are components whose names end in `Panel`. Paths are relative to `desktop/src`.
 
@@ -199,6 +199,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/timeline | `AgentWorkSwimlanes`, `MaximizeUsageControl`, `PrioritizationMvpBoard`, `TimelinePanel` |
 | components/token-economics | `TokenEconomicsCard` |
 | components/visualizer | `MultiVisualizerDeck`, `VisualizerPanel` |
+| panelWorkbench | `PanelWorkbench` |
 
 ### Android APK & Mobile Expo shells
 
