@@ -31,7 +31,7 @@ pub(super) struct GitOutput {
     pub(super) stderr_truncated: bool,
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut truncated = false;
     let mut chunk = [0u8; PIPE_CHUNK_BYTES];
@@ -52,10 +52,10 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => return Err(e),
         }
     }
-    (buf, truncated)
+    Ok((buf, truncated))
 }
 
 pub(super) fn git_command(cwd: &Path) -> Command {
@@ -75,6 +75,57 @@ pub(super) fn git_command_with_dirs(git_dir: &Path, work_tree: &Path) -> Command
     cmd
 }
 
+pub(super) fn removal_command(dir: &Path, target: &Path) -> Command {
+    let mut cmd = git_command_with_dirs(dir, target);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
+pub(super) fn removal_probe(
+    dir: &Path,
+    target: &Path,
+    drivers: &BTreeSet<String>,
+    timeout: Duration,
+    args: &[&str],
+) -> Result<String, WorktreeError> {
+    let mut cmd = removal_command(dir, target);
+    neutralize_filter_drivers(&mut cmd, drivers);
+    cmd.arg("--no-replace-objects").args(args);
+    let out = run_git_bounded_with_timeout(cmd, MAX_LIST_BYTES, MAX_STDERR_BYTES, timeout)?;
+    if !out.status.success() || out.stdout_truncated {
+        return Err(WorktreeError::LimitExceeded(
+            "removal probe incomplete".into(),
+        ));
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|_| WorktreeError::InvalidInput("invalid Git output".into()))
+}
+
+pub(super) fn check_removal_index(
+    dir: &Path,
+    target: &Path,
+    drivers: &BTreeSet<String>,
+    timeout: Duration,
+) -> Result<(), WorktreeError> {
+    let index = removal_probe(
+        dir,
+        target,
+        drivers,
+        timeout,
+        &["ls-files", "-v", "--stage", "-z"],
+    )?;
+    // With -v, assume-unchanged tags are lowercase and skip-worktree uses S.
+    if index.split_terminator('\0').any(|entry| {
+        !entry.starts_with("H ")
+            || entry.starts_with("H 160000 ")
+            || entry.ends_with("\t.gitmodules")
+    }) {
+        return Err(WorktreeError::Conflict("unsafe worktree index".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) fn run_git_bounded(
     cmd: Command,
@@ -89,12 +140,13 @@ pub(super) fn run_git_bounded(
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
-) -> mpsc::Receiver<(Vec<u8>, bool)> {
+) -> mpsc::Receiver<io::Result<(Vec<u8>, bool)>> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let out = pipe
             .map(|pipe| read_bounded(pipe, max_bytes))
-            .unwrap_or_else(|| (Vec::new(), false));
+            .ok_or_else(|| io::Error::other("missing pipe"))
+            .and_then(|out| out);
         let _ = tx.send(out);
     });
     rx
@@ -108,15 +160,17 @@ pub(super) fn git_timed_out(timeout: Duration) -> WorktreeError {
 }
 
 /// Waits for a pipe reader until the shared deadline. A reader that died without sending
-/// counts as empty output; one still blocked at the deadline is a timeout.
+/// fails the probe; one still blocked at the deadline is a timeout.
 fn recv_pipe_until(
-    rx: &mpsc::Receiver<(Vec<u8>, bool)>,
+    rx: &mpsc::Receiver<io::Result<(Vec<u8>, bool)>>,
     deadline: Instant,
     timeout: Duration,
 ) -> Result<(Vec<u8>, bool), WorktreeError> {
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(out) => Ok(out),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Ok((Vec::new(), false)),
+        Ok(out) => out.map_err(WorktreeError::Io),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("pipe disconnected").into())
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => Err(git_timed_out(timeout)),
     }
 }
@@ -135,6 +189,7 @@ pub(super) fn run_git_bounded_with_timeout(
     max_stderr: usize,
     timeout: Duration,
 ) -> Result<GitOutput, WorktreeError> {
+    let timeout = super::cleanup::remaining(timeout)?;
     let deadline = Instant::now() + timeout;
     let mut guard =
         ChildGuard::spawn_in_tree(&mut cmd).map_err(|err| WorktreeError::GitFailed {
@@ -412,4 +467,15 @@ pub(super) fn resolve_repo_git_dir(
         }
     })?;
     Ok(fs::canonicalize(&joined)?)
+}
+
+#[test]
+fn pipe_failure_is_not_eof() {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("broken"))
+        }
+    }
+    assert!(read_bounded(Broken, 8).is_err());
 }
