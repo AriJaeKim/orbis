@@ -16236,11 +16236,11 @@ mod tests {
         );
         let bl_resp = route_full(&bl_prompt, &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(bl_resp.status, 202);
-        assert_eq!(body(&bl_resp)["backlogged"], true);
+        assert_eq!((body(&bl_resp)["backlogged"].as_bool(), body(&bl_resp)["item"]["status"].as_str()), (Some(true), Some("backlog")));
 
         let bl_list = route_full(&get("/v1/backlog", &hdr), &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(bl_list.status, 200);
-        assert_eq!(body(&bl_list)["counts"]["total"], 1);
+        assert_eq!((body(&bl_list)["counts"]["total"].as_u64(), body(&bl_list)["counts"]["backlog"].as_u64(), body(&bl_list)["counts"]["queued"].as_u64()), (Some(1), Some(1), Some(0)));
 
         // Poll detached thread until terminal, then dismiss via DELETE /api/adhoc/<id>.
         for _ in 0..50 {

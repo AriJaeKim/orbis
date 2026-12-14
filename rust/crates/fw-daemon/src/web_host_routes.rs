@@ -8859,7 +8859,7 @@ fn respond_api_prompt_inner(
             id: None,
             project_id,
             prompt: req.prompt.clone(),
-            status: None,
+            status: Some(crate::feature_requests::FeatureRequestStatus::Backlog),
             priority: Some(crate::feature_requests::FeatureRequestPriority::Normal),
             source: Some("composer_backlog".to_owned()),
             target_thread_id: req.thread_id.clone(),
