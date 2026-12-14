@@ -281,14 +281,14 @@ mod tests {
 
     #[test]
     fn save_errors_surface_the_daemon_reason_without_raw_text() {
-        let body = r#"{"schema_version":1,"error":{"code":"duplicate_project","message":"leaks /home/secret/path"}}"#;
+        let body = r#"{"schema_version":1,"error":{"code":"duplicate_project","message":"leaks /srv/internal/secret/path"}}"#;
         let (port, h) = serve_once(reply("409 Conflict", body));
         let err = save_project(&api(port), &json!({"id":"p1","name":"P"})).unwrap_err();
         h.join().unwrap();
         assert_eq!(err.code, DaemonErrorCode::HttpError);
         assert_eq!(err.daemon_code, Some("duplicate_project"));
         let shown = format!("{err:?} {}", serde_json::to_string(&err).unwrap());
-        assert!(!shown.contains("/home/secret/path") && !shown.contains(TOKEN));
+        assert!(!shown.contains("/srv/internal/secret/path") && !shown.contains(TOKEN));
         // Unlisted codes stay generic.
         let (port, h) = serve_once(reply("500 Internal Server Error", r#"{"error":{"code":"weird_code"}}"#));
         let err = save_project(&api(port), &json!({"id":"p1","name":"P"})).unwrap_err();
