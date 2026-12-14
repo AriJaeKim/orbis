@@ -1,0 +1,331 @@
+use super::RunnerError;
+use crate::dispatch_mode_limit::{
+    DispatchModes, InteractionMode, RuntimeMode, exceeded_dispatch_mode_limit,
+};
+use crate::threads::{validate_id, validate_model};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+/// Maximum prompt length accepted for a single delegated run (128 KiB).
+pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
+
+/// Supported agent CLI providers for Phase 1A standalone execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProvider {
+    Claude,
+    Codex,
+    Agy,
+    Bonsai,
+    Freehand,
+}
+
+impl AgentProvider {
+    pub fn parse(raw: &str) -> Result<Self, RunnerError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" => Ok(Self::Agy),
+            "bonsai" => Ok(Self::Bonsai),
+            "freehand" => Ok(Self::Freehand),
+            _ => Err(RunnerError::InvalidInput(
+                "unsupported provider (expected claude, codex, agy, bonsai, or freehand)".into(),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Bonsai => "bonsai",
+            Self::Freehand => "freehand",
+        }
+    }
+}
+
+impl fmt::Display for AgentProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Execution permission boundary for a delegated agent run.
+///
+/// Ordered strictly from least to most permissive:
+/// `ReadOnly < Supervised < AutoAcceptEdits < Auto < FullAccess`.
+/// Defaults to [`PermissionMode::Supervised`] (fail-closed, least privilege).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    ReadOnly,
+    #[default]
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+impl PermissionMode {
+    /// All permission modes ordered from least to most permissive.
+    pub const ALL: [Self; 5] = [
+        Self::ReadOnly,
+        Self::Supervised,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    pub fn parse(raw: &str) -> Result<Self, RunnerError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read_only" => Ok(Self::ReadOnly),
+            "supervised" => Ok(Self::Supervised),
+            "auto_accept_edits" => Ok(Self::AutoAcceptEdits),
+            "auto" => Ok(Self::Auto),
+            "full_access" => Ok(Self::FullAccess),
+            _ => Err(RunnerError::InvalidInput(
+                "unsupported permission_mode (expected read_only, supervised, auto_accept_edits, auto, or full_access)".into(),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Supervised => "supervised",
+            Self::AutoAcceptEdits => "auto_accept_edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// Returns `true` if `self` grants broader permissions than `parent`.
+    pub fn exceeds(self, parent: PermissionMode) -> bool {
+        self > parent
+    }
+
+    pub(super) fn dispatch_modes(self) -> DispatchModes {
+        DispatchModes {
+            runtime_mode: match self {
+                Self::ReadOnly | Self::Supervised => RuntimeMode::ApprovalRequired,
+                Self::AutoAcceptEdits => RuntimeMode::AutoAcceptEdits,
+                Self::Auto => RuntimeMode::Auto,
+                Self::FullAccess => RuntimeMode::FullAccess,
+            },
+            interaction_mode: if self == Self::ReadOnly {
+                InteractionMode::Plan
+            } else {
+                InteractionMode::Default
+            },
+        }
+    }
+
+    /// Resolve the requested mode (defaulting to [`PermissionMode::Supervised`]) and clamp it
+    /// to the authoritative parent ceiling.
+    pub fn enforce_ceiling(
+        requested: Option<PermissionMode>,
+        parent_ceiling: Option<PermissionMode>,
+    ) -> Result<PermissionMode, RunnerError> {
+        let effective = requested.unwrap_or_default();
+        Ok(match parent_ceiling {
+            Some(ceiling)
+                if exceeded_dispatch_mode_limit(
+                    ceiling.dispatch_modes(),
+                    effective.dispatch_modes(),
+                )
+                .is_some() =>
+            {
+                ceiling
+            }
+            _ => effective,
+        })
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validated request handed to [`build_command_plan`] and [`super::AgentRunner::start`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRequest {
+    pub run_id: String,
+    pub parent_thread_id: String,
+    pub provider: AgentProvider,
+    pub model: String,
+    pub prompt: String,
+    pub worktree: Option<PathBuf>,
+    pub permission_mode: PermissionMode,
+}
+
+/// Pure, shell-free subprocess execution plan for one provider run.
+///
+/// Arguments are structured explicitly (never passed through a shell), prompts travel via
+/// `stdin_prompt` to avoid process-list exposure and Windows command-line limits, and `env`
+/// holds only non-secret correlation metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandPlan {
+    pub provider: AgentProvider,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: BTreeMap<String, String>,
+    pub stdin_prompt: Option<String>,
+}
+
+/// Build an explicit, validated [`CommandPlan`] for `claude`, `codex`, `agy`, `bonsai`, or
+/// `freehand`.
+pub fn build_command_plan(request: &RunRequest) -> Result<CommandPlan, RunnerError> {
+    build_command_plan_with_effort(request, None)
+}
+
+/// Maximum prompt length passed on argv for `agy` (stays safely under Windows' 32 KiB CreateProcess limit).
+pub const MAX_AGY_ARGV_PROMPT_BYTES: usize = 28 * 1024;
+
+pub(super) fn build_command_plan_with_effort(
+    request: &RunRequest,
+    effort: Option<crate::dispatch_eval::EffortLevel>,
+) -> Result<CommandPlan, RunnerError> {
+    validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
+    validate_id(&request.parent_thread_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
+    validate_model(&request.model).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
+
+    if request.prompt.trim().is_empty() || request.prompt.len() > MAX_PROMPT_BYTES {
+        return Err(RunnerError::InvalidInput(
+            "prompt must be 1..=131072 bytes and non-blank".into(),
+        ));
+    }
+    if request.prompt.bytes().any(|b| b == 0) {
+        return Err(RunnerError::InvalidInput(
+            "prompt must not contain NUL bytes".into(),
+        ));
+    }
+    if let Some(dir) = &request.worktree {
+        let s = dir.to_string_lossy();
+        if s.trim().is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(RunnerError::InvalidInput(
+                "worktree path must be non-empty and free of control characters".into(),
+            ));
+        }
+    }
+
+    let (program, args, stdin_prompt) = match request.provider {
+        AgentProvider::Claude => {
+            let claude_mode = match request.permission_mode {
+                PermissionMode::ReadOnly => "plan",
+                PermissionMode::Supervised => "manual",
+                PermissionMode::AutoAcceptEdits => "acceptEdits",
+                PermissionMode::Auto => "dontAsk",
+                PermissionMode::FullAccess => "bypassPermissions",
+            };
+            let mut args = vec![
+                "--print".into(),
+                "--output-format".into(),
+                "json".into(),
+                "--model".into(),
+                request.model.clone(),
+                "--permission-mode".into(),
+                claude_mode.into(),
+            ];
+            if let Some(effort) = effort {
+                effort.append_cli_args("claude", &mut args);
+            }
+            ("claude".to_owned(), args, Some(request.prompt.clone()))
+        }
+        AgentProvider::Codex => {
+            let mut args = vec![
+                "exec".into(),
+                "--json".into(),
+                "--model".into(),
+                request.model.clone(),
+            ];
+            if let Some(effort) = effort {
+                effort.append_cli_args("codex", &mut args);
+            }
+            // Approval is a global Codex option, before exec. Never grant an
+            // unsandboxed retry for unattended workspace edits.
+            let sandbox = match request.permission_mode {
+                PermissionMode::ReadOnly | PermissionMode::Supervised => {
+                    Some(("read-only", "never"))
+                }
+                PermissionMode::AutoAcceptEdits | PermissionMode::Auto => {
+                    Some(("workspace-write", "never"))
+                }
+                PermissionMode::FullAccess => None,
+            };
+            if let Some((sandbox, approval)) = sandbox {
+                args.splice(..0, ["--ask-for-approval".into(), approval.into()]);
+                args.extend(["--sandbox".into(), sandbox.into()]);
+            } else {
+                args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            }
+            args.push("-".into());
+            ("codex".to_owned(), args, Some(request.prompt.clone()))
+        }
+        AgentProvider::Agy => {
+            if request.prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
+                return Err(RunnerError::InvalidInput(format!(
+                    "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
+                )));
+            }
+            let agy_mode = match request.permission_mode {
+                PermissionMode::ReadOnly | PermissionMode::Supervised => "plan",
+                PermissionMode::AutoAcceptEdits => "accept-edits",
+                PermissionMode::Auto | PermissionMode::FullAccess => "auto",
+            };
+            let mut args = vec![
+                "--output-format".into(),
+                "json".into(),
+                "--disable-slash-commands".into(),
+                "--mode".into(),
+                agy_mode.into(),
+                "--model".into(),
+                request.model.clone(),
+            ];
+            if request.permission_mode == PermissionMode::FullAccess {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            if let Some(effort) = effort {
+                args.push("--effort".into());
+                args.push(effort.as_str().into());
+            }
+            args.push(format!("--print={}", request.prompt));
+            ("agy".to_owned(), args, None)
+        }
+        AgentProvider::Bonsai | AgentProvider::Freehand => {
+            return Err(RunnerError::InvalidInput(format!(
+                "{} CLI permission enforcement is unverified; refusing delegated execution",
+                request.provider.as_str()
+            )));
+        }
+    };
+
+    let mut env = BTreeMap::new();
+    env.insert("FW_RUN_ID".into(), request.run_id.clone());
+    env.insert(
+        "FW_PARENT_THREAD_ID".into(),
+        request.parent_thread_id.clone(),
+    );
+    env.insert("FW_PROVIDER".into(), request.provider.as_str().into());
+    env.insert("FW_MODEL".into(), request.model.clone());
+    env.insert(
+        "FW_PERMISSION_MODE".into(),
+        request.permission_mode.as_str().into(),
+    );
+
+    Ok(CommandPlan {
+        provider: request.provider,
+        program,
+        args,
+        cwd: request.worktree.clone(),
+        env,
+        stdin_prompt,
+    })
+}
