@@ -1,0 +1,391 @@
+use super::*;
+use crate::{
+    http::{BearerToken, Snapshot, route_with_custom_providers},
+    provider_ingest::CustomProviderStore,
+    storage::tests::temp_root,
+};
+const ID: &str = "gpt-6.3-astra";
+const PROVIDER: &str = "codex";
+const TOKEN: &str = "test-secret-token-0123456789abcdef01";
+fn now() -> DateTime<Utc> {
+    "2026-12-13T00:00:00Z".parse().unwrap()
+}
+fn store() -> CustomProviderStore {
+    CustomProviderStore::new(temp_root("model-registry"))
+}
+fn seed_astra(r: &ModelRegistry) -> usize {
+    r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
+        .unwrap()
+}
+fn sample() -> Observation {
+    Observation {
+        input_tokens: Some(100),
+        cached_tokens: Some(40),
+        output_tokens: Some(20),
+        ttft_ms: Some(240),
+        first_pass_accepted: Some(true),
+        cost_preset: Some(CostPreset::ApiPayPerToken),
+        capabilities: Capabilities {
+            context_window_tokens: Some(10000),
+            supports_tools: Some(true),
+            supports_reasoning_effort: Some(true),
+            ..Default::default()
+        },
+    }
+}
+
+#[derive(Debug)]
+struct Runner(Observation);
+impl ModelProbeRunner for Runner {
+    fn run(&self, p: &str, id: &str, b: Budget) -> Result<Observation> {
+        assert_eq!((p, id), (PROVIDER, ID));
+        assert_eq!(b.max_tokens, MAX_PROBE_TOKENS);
+        assert_eq!(b.timeout, PROBE_TIMEOUT);
+        Ok(self.0.clone())
+    }
+}
+fn request(s: &CustomProviderStore, method: &str, path: &str, body: &str, status: u16) -> Value {
+    let token = BearerToken::new(TOKEN).unwrap();
+    let empty = json!({});
+    let auth = if method == "UNAUTH" {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {TOKEN}\r\n")
+    };
+    let method = if method == "UNAUTH" { "GET" } else { method };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let res = route_with_custom_providers(
+        req.as_bytes(),
+        &Snapshot {
+            status: &empty,
+            providers: &empty,
+        },
+        Some(s),
+        None,
+        None,
+        Some(&token),
+        now(),
+    );
+    assert_eq!(
+        res.status,
+        status,
+        "{method} {path}: {}",
+        String::from_utf8_lossy(&res.body)
+    );
+    serde_json::from_slice(&res.body).unwrap()
+}
+const ROOT: &str = "/v1/models/registry";
+const PROBE: &str = "/v1/models/registry/probe";
+const SELECT: &str = r#"{"model_id":"gpt-6.3-astra"}"#;
+
+#[test]
+fn discovery_is_idempotent_scoped_and_conservative() {
+    let r = store().registry;
+    assert_eq!(seed_astra(&r), 1);
+    let path = r.dir.join(FILE);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(seed_astra(&r), 0);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    let m = r.list().unwrap().remove(0);
+    assert_eq!(m.family, "openai");
+    assert_eq!(m.provenance, Provenance::InferredFromFamily);
+    assert_eq!(m.probe_status, Status::Pending);
+    assert_eq!(m.capabilities, Capabilities::default());
+    assert!(m.efficiency_profile.recommended_roles.is_empty());
+    assert_eq!(m.efficiency_profile.cache_hit_rate, None);
+    for (id, f) in [
+        ("qwen/qwen4", "qwen"),
+        ("claude-new", "anthropic"),
+        ("gemini-next", "google"),
+    ] {
+        assert_eq!(family("router", id), f)
+    }
+    r.ingest_discovered_models("router", [(ID, Capabilities::default())], now())
+        .unwrap();
+    assert_eq!(
+        r.record_live_observation(ID, sample()).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(r.summary(now()).unwrap()["pending_probes"], 2);
+    assert_eq!(
+        r.summary(now() + chrono::Duration::hours(RECENT_HOURS))
+            .unwrap()["recently_discovered"],
+        0
+    );
+}
+#[test]
+fn injected_probe_requires_evidence_and_refreshes_recommendations() {
+    let mut s = store();
+    seed_astra(&s.registry);
+    request(&s, "POST", PROBE, SELECT, 503);
+    assert_eq!(s.registry.list().unwrap()[0].probe_status, Status::Pending);
+    s.registry = s.registry.with_runner(Arc::new(Runner(sample())));
+    let first = request(&s, "POST", PROBE, "{}", 200);
+    assert_eq!(first["probe_status"], "observed");
+    assert_eq!(first["efficiency_profile"]["recommended_roles"], json!([]));
+    for _ in 1..MIN_SAMPLES {
+        request(&s, "POST", PROBE, SELECT, 200);
+    }
+    let p = &s.registry.list().unwrap()[0].efficiency_profile;
+    assert_eq!(p.cache_hit_rate, Some(0.4));
+    assert_eq!(p.output_to_input_ratio, Some(0.2));
+    assert_eq!(p.ttft_ms_p50, Some(240));
+    assert_eq!(p.first_pass_accept_rate, Some(1.0));
+    assert!(p.recommended_roles.contains(&Role::Coding));
+    assert!(p.recommended_roles.contains(&Role::Fast));
+    assert_eq!(p.recommended_reasoning_effort, Some(Effort::Low));
+    assert_eq!(p.recommended_compact_threshold_tokens, Some(8500));
+    assert_eq!(
+        p.recommended_cost_ratio_preset,
+        Some(CostPreset::ApiPayPerToken)
+    );
+}
+#[test]
+fn budget_survives_restart_and_failures() {
+    let mut obs = sample();
+    obs.output_tokens = Some(MAX_PROBE_TOKENS);
+    let r = store().registry.with_runner(Arc::new(Runner(obs)));
+    seed_astra(&r);
+    for _ in 0..MAX_PROBES_PER_HOUR {
+        assert_eq!(r.probe(ID, None, now()).unwrap_err(), Error::Budget)
+    }
+    let restarted = ModelRegistry::new(&r.dir).with_runner(Arc::new(Runner(sample())));
+    assert_eq!(restarted.probe(ID, None, now()).unwrap_err(), Error::Budget);
+    assert_eq!(
+        restarted.list().unwrap()[0].efficiency_profile.sample_count,
+        0
+    );
+    restarted
+        .probe(ID, None, now() + chrono::Duration::hours(1))
+        .unwrap();
+}
+#[test]
+fn pinned_edits_survive_live_updates_and_rediscovery() {
+    let s = store();
+    seed_astra(&s.registry);
+    let path = format!("{ROOT}/{ID}");
+    request(
+        &s,
+        "PUT",
+        &path,
+        r#"{"capabilities":{"supports_tools":false},"efficiency_profile":{"recommended_roles":["research"],"pinned_by_user":true}}"#,
+        200,
+    );
+    for _ in 0..MIN_SAMPLES {
+        s.registry.record_live_observation(ID, sample()).unwrap();
+    }
+    seed_astra(&s.registry);
+    let m = s.registry.list().unwrap().remove(0);
+    assert_eq!(m.capabilities.supports_tools, Some(false));
+    assert_eq!(m.efficiency_profile.sample_count, MIN_SAMPLES);
+    assert_eq!(m.efficiency_profile.recommended_roles, vec![Role::Research]);
+    request(&s, "DELETE", &path, "", 409);
+}
+#[test]
+fn crud_auth_validation_live_and_atomic_reload() {
+    let s = store();
+    let path = format!("{ROOT}/local");
+    request(&s, "UNAUTH", ROOT, "", 401);
+    for invalid in [
+        r#"{"provider_id":"lab","model_id":"bad id"}"#,
+        r#"{"provider_id":"lab","model_id":"local","efficiency_profile":{"sample_count":12}}"#,
+        r#"{"provider_id":"lab","model_id":"local","capabilities":{"context_window_tokens":0}}"#,
+        r#"{"provider_id":"lab","model_id":"x","model_id":"y"}"#,
+    ] {
+        request(&s, "POST", ROOT, invalid, 400);
+    }
+    let custom = r#"{"provider_id":"lab","model_id":"local","family":"my-family"}"#;
+    let created = request(&s, "POST", ROOT, custom, 200);
+    assert_eq!(created["source"], "user_custom");
+    request(&s, "POST", ROOT, custom, 409);
+    request(
+        &s,
+        "PUT",
+        &path,
+        r#"{"capabilities":{"supports_vision":true}}"#,
+        200,
+    );
+    let reloaded = CustomProviderStore::new(s.state_dir());
+    let data = request(&reloaded, "GET", ROOT, "", 200);
+    assert_eq!(data["models"][0]["capabilities"]["supports_vision"], true);
+    assert!(data["models"][0].get("samples").is_none());
+    let live = request(&s, "GET", "/v1/live", "", 200);
+    assert_eq!(
+        live["model_registry"],
+        json!({"total_models":1,"pending_probes":1,"recently_discovered":1})
+    );
+    request(&s, "DELETE", &path, "", 200);
+    assert!(s.registry.list().unwrap().is_empty());
+    request(&s, "DELETE", &path, "", 404);
+}
+#[test]
+fn malformed_store_is_never_overwritten() {
+    let s = store();
+    let path = s.state_dir().join(FILE);
+    let bad = br#"{"schema_version":99,"models":[],"attempts":[]}"#;
+    std::fs::write(&path, bad).unwrap();
+    request(&s, "GET", ROOT, "", 503);
+    assert!(
+        s.registry
+            .ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
+            .is_err()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), bad);
+}
+#[test]
+fn rolling_window_expires_sparse_metrics() {
+    let mut m = Model::new(PROVIDER, ID, now());
+    m.observe(sample());
+    for n in 1..=WINDOW {
+        m.observe(Observation {
+            ttft_ms: Some(n as u64),
+            ..Default::default()
+        })
+    }
+    let p = m.efficiency_profile;
+    assert_eq!(p.sample_count, WINDOW);
+    assert_eq!(p.cache_hit_rate, None);
+    assert_eq!(p.output_to_input_ratio, None);
+    assert_eq!(p.first_pass_accept_rate, None);
+    assert_eq!(p.ttft_ms_p50, Some(WINDOW as u64 / 2));
+    assert!(!p.recommended_roles.contains(&Role::Review));
+    assert!(!Observation::default().valid());
+}
+
+#[test]
+fn refresh_auto_profiles_once_but_cache_reads_do_not() {
+    use crate::model_catalog_routes::{
+        DiscoveredModel, ModelCatalogProbe, ProviderDiscovery, discover,
+    };
+    struct Catalog;
+    impl ModelCatalogProbe for Catalog {
+        fn providers(&self) -> Vec<String> {
+            vec![PROVIDER.into()]
+        }
+        fn discover(&self, _: &str, refresh: bool) -> Option<ProviderDiscovery> {
+            Some(ProviderDiscovery {
+                fetched_at: now(),
+                live: refresh,
+                models: vec![DiscoveredModel {
+                    id: ID.into(),
+                    label: ID.into(),
+                    supported_effort_levels: vec![],
+                    tier: None,
+                }],
+            })
+        }
+    }
+    let r = store().registry.with_runner(Arc::new(Runner(sample())));
+    for (refresh, expected) in [(false, 0), (true, 1), (true, 1)] {
+        assert_eq!(
+            discover(&Catalog, refresh, b"", Some(&r), now()).status,
+            200
+        );
+        assert_eq!(
+            r.list().unwrap()[0].efficiency_profile.sample_count,
+            expected
+        );
+    }
+}
+#[test]
+fn evidence_is_required_and_unknown_billing_stays_unknown() {
+    let r = store()
+        .registry
+        .with_runner(Arc::new(Runner(Observation::default())));
+    seed_astra(&r);
+    assert_eq!(r.probe(ID, None, now()).unwrap_err(), Error::Failed);
+    assert_eq!(r.list().unwrap()[0].probe_status, Status::Pending);
+    for (p, preset) in [
+        ("codex_api", Some(CostPreset::ApiPayPerToken)),
+        ("codex", Some(CostPreset::SubscriptionQuota)),
+        ("router", None),
+    ] {
+        assert_eq!(
+            Model::new(p, ID, now())
+                .efficiency_profile
+                .recommended_cost_ratio_preset,
+            preset
+        );
+    }
+}
+
+#[test]
+fn rejects_unsafe_ids() {
+    for id in [
+        "../x",
+        "a/b",
+        r"a\b",
+        "%2e%2e%2f",
+        "a%20b",
+        "a..b",
+        ".a",
+        "-a",
+        "a-",
+        "a.",
+        "_a",
+        ":a",
+        "é",
+    ] {
+        assert!(!valid_id(id), "{id}");
+    }
+    assert!(valid_id("a_b:1.0-test"));
+}
+
+#[test]
+fn positional_requests_are_bad_requests() {
+    let s = store();
+    seed_astra(&s.registry);
+    request(&s, "POST", ROOT, r#"["other","codex"]"#, 400);
+    request(&s, "POST", PROBE, r#"["gpt-6.3-astra","codex"]"#, 400);
+    request(&s, "PUT", &format!("{ROOT}/{ID}"), "[]", 400);
+}
+
+#[test]
+fn noop_capability_edits_preserve_observations() {
+    let s = store();
+    seed_astra(&s.registry);
+    s.registry.record_live_observation(ID, sample()).unwrap();
+    let before = s.registry.list().unwrap().remove(0);
+    assert_eq!(before.provenance, Provenance::Observed);
+    for body in [
+        r#"{"capabilities":{}}"#,
+        r#"{"capabilities":{"supports_tools":true}}"#,
+    ] {
+        request(&s, "PUT", &format!("{ROOT}/{ID}"), body, 200);
+        assert_eq!(json!(s.registry.list().unwrap()[0]), json!(before));
+    }
+}
+
+#[test]
+fn astra_discovery_to_bounded_profile() {
+    let mut s = store();
+    s.registry = s.registry.with_runner(Arc::new(Runner(sample())));
+    assert_eq!(seed_astra(&s.registry), 1);
+    let pending = s.registry.list().unwrap().remove(0);
+    assert_eq!(pending.source, Source::AutoIngested);
+    assert_eq!(pending.family, "openai");
+    assert_eq!(pending.probe_status, Status::Pending);
+    assert_eq!(pending.capabilities, Capabilities::default());
+    assert!(pending.efficiency_profile.recommended_roles.is_empty());
+    for n in 0..MIN_SAMPLES {
+        let response = request(&s, "POST", PROBE, if n == 0 { "{}" } else { SELECT }, 200);
+        if n + 1 < MIN_SAMPLES {
+            assert_eq!(
+                response["efficiency_profile"]["recommended_roles"],
+                json!([])
+            );
+        }
+    }
+    let observed = s.registry.list().unwrap().remove(0);
+    assert_eq!(observed.provenance, Provenance::Observed);
+    assert_eq!(observed.probe_status, Status::Observed);
+    assert_eq!(observed.capabilities, sample().capabilities);
+    assert!(observed.efficiency_profile.recommended_roles.starts_with(&[
+        Role::Review,
+        Role::Coding,
+        Role::Research
+    ]));
+}

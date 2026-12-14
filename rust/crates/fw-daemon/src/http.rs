@@ -7,7 +7,7 @@
 //!
 //! With a [`BearerToken`] configured, `/v1/status`, `/v1/pacing`, `/v1/providers`,
 //! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/t3/quota`, `/v1/colab/pacing`,
-//! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/settings`,
+//! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/clear-lock`, `/v1/colab/settings`,
 //! `/v1/token-economics`, `/v1/telemetry/resources`, `/v1/dispatch/evaluate`, `/v1/coach/lessons`, `/v1/license*`, and
 //! `/v1/events/stream` require `Authorization: Bearer <token>`.
 //! Token economics, resource telemetry, license import, and Colab control mutations always require a configured token.
@@ -46,7 +46,8 @@ use crate::{
         MAX_COACH_WRITE_BODY_BYTES,
     },
     colab_routes::{
-        COLAB_SETTINGS_PATH, COLAB_START_PATH, COLAB_STATUS_PATH, COLAB_STOP_PATH,
+        COLAB_CLEAR_LOCK_PATH, COLAB_SETTINGS_PATH, COLAB_START_PATH, COLAB_STATUS_PATH,
+        COLAB_STOP_PATH,
         ColabController, MAX_COLAB_BODY_BYTES, respond_colab_settings, respond_colab_start,
         respond_colab_status, respond_colab_stop,
     },
@@ -863,6 +864,7 @@ enum Resource<'a> {
     ColabStatus,
     ColabStart,
     ColabStop,
+    ColabClearLock,
     ColabSettings,
     RegressionSummary,
     TokenEconomics,
@@ -916,6 +918,9 @@ enum Resource<'a> {
     Review(&'a str),
     FeatureRequests,
     FeatureRequest(&'a str),
+    ModelRegistry,
+    RegistryItem,
+    RegistryProbe,
     ModelCatalog,
     ModelRefresh,
     DispatchEvaluate,
@@ -1151,6 +1156,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             })
         }
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
+        "/v1/models/registry" => Some(Resource::ModelRegistry),
+        "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
+        p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
         "/v1/dashboard" | "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
@@ -1163,6 +1171,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         COLAB_STATUS_PATH => Some(Resource::ColabStatus),
         COLAB_START_PATH => Some(Resource::ColabStart),
         COLAB_STOP_PATH => Some(Resource::ColabStop),
+        COLAB_CLEAR_LOCK_PATH => Some(Resource::ColabClearLock),
         COLAB_SETTINGS_PATH => Some(Resource::ColabSettings),
         UPDATER_STATUS_PATH => Some(Resource::UpdaterStatus),
         UPDATER_CHECK_PATH => Some(Resource::UpdaterCheck),
@@ -1479,6 +1488,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
+        | Resource::RagQuery
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
@@ -1499,6 +1509,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ReviewProcess(target) => target.allowed_methods(),
         Resource::Experiments(route) => route.allow(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
+        Resource::ModelRegistry => "GET, HEAD, POST",
+        Resource::RegistryItem => "PUT, DELETE",
+        Resource::RegistryProbe => "POST",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
         Resource::ProviderIngest => "POST",
@@ -1518,7 +1531,6 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery
         | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
@@ -1541,6 +1553,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::HarnessPrompt
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
         | Resource::Clarify
@@ -1653,6 +1666,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
+        | Resource::RagQuery
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
@@ -1675,6 +1689,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ReviewProcess(target) => target.allows(method),
         Resource::Experiments(route) => route.allows(method),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
+        Resource::ModelRegistry => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::RegistryItem => matches!(method, "PUT" | "DELETE"),
+        Resource::RegistryProbe => method == "POST",
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
         Resource::ProviderIngest => method == "POST",
@@ -1692,7 +1709,6 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery
         | Resource::RagSyncConfig => {
             method == "POST"
         }
@@ -1717,6 +1733,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::HarnessPrompt
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
         | Resource::Clarify
@@ -1797,7 +1814,10 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::HookTimerRun(_) => MAX_HOOK_TIMER_RUN_BODY_BYTES,
         Resource::LicenseImport => MAX_LICENSE_BYTES,
         Resource::HarnessPrompt => MAX_HARNESS_BODY_BYTES,
-        Resource::ColabStart | Resource::ColabStop | Resource::ColabSettings => {
+        Resource::ColabStart
+        | Resource::ColabStop
+        | Resource::ColabClearLock
+        | Resource::ColabSettings => {
             MAX_COLAB_BODY_BYTES
         }
         Resource::UpdaterCheck | Resource::UpdaterRemove | Resource::UpdaterRestore => {
@@ -1849,6 +1869,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
         Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
+        Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
@@ -1891,13 +1912,13 @@ fn base_headers(cache: &'static str) -> Vec<(&'static str, String)> {
 }
 
 // Error bodies are fixed strings. They never echo request bytes.
-pub(crate) fn error(status: u16, code: &'static str) -> Response {
+pub(crate) fn error(status: u16, code: &str) -> Response {
     error_with_allow(status, code, (status == 405).then_some(ALLOW))
 }
 
 pub(crate) fn error_with_allow(
     status: u16,
-    code: &'static str,
+    code: &str,
     allow: Option<&'static str>,
 ) -> Response {
     let body = serde_json::to_vec(&json!({"schema_version":SCHEMA_VERSION,"error":{"code":code}}))
@@ -2366,6 +2387,7 @@ fn representation(
         | Resource::ColabStatus
         | Resource::ColabStart
         | Resource::ColabStop
+        | Resource::ColabClearLock
         | Resource::ColabSettings
         | Resource::TokenEconomics
         | Resource::TelemetryResources
@@ -2390,6 +2412,8 @@ fn representation(
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
         | Resource::ReviewProcess(_)
+        | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
+
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
         | Resource::ProviderIngest
@@ -2928,6 +2952,7 @@ fn preflight_head<'a>(
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
                 | Resource::ReviewProcess(_)
+                | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
                 | Resource::ProviderIngest
@@ -2936,6 +2961,7 @@ fn preflight_head<'a>(
                 | Resource::ProviderAuth
                 | Resource::ColabStart
                 | Resource::ColabStop
+                | Resource::ColabClearLock
                 | Resource::ColabSettings
                 | Resource::RegressionSummary
                 | Resource::FeatureRequests
@@ -3961,6 +3987,9 @@ fn legacy_thread_id_query(query: Option<&str>) -> Result<String, &'static str> {
 
 #[derive(Default)]
 struct BalanceContext<'a> {
+    // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
+    inherited_auto: bool,
+    is_orchestrator: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
     authenticated: bool,
@@ -3988,298 +4017,12 @@ fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<Stri
     Ok(requirements)
 }
 
-fn place_delegate(
-    body: &[u8],
-    svc: &SessionService,
-    snap: &Snapshot<'_>,
-    toggles: Option<&ToggleStore>,
-    auto_policy: Option<&AutoPolicyStore>,
-    balance: BalanceContext<'_>,
-    now: DateTime<Utc>,
-) -> Result<DelegatePlacement, Response> {
-    let mut input: CreateDelegateBody = parse_json_body(body)?;
-    let batch = crate::wake_inbox::DelegateBatch::from_fields(
-        input.batch_group_id.take(),
-        input.batch_size.take(),
-    )
-    .map_err(|code| error(400, code))?;
-    let isolation = match crate::runner::validate_isolation(
-        input.isolation.as_deref(),
-        input.base_branch.as_deref(),
-        input.repo_path.as_deref(),
-        input.worktree.is_some(),
-    ) {
-        Ok(isolation) => isolation,
-        Err(_) => return Err(error(400, "invalid_isolation")),
-    };
-    use crate::workload_balancer::{BalanceDecision, PlacementScope, valid_capabilities};
-    match input.target_node.as_deref() {
-        None if input.required_capabilities.is_empty() => {}
-        Some("auto" | "local") if valid_capabilities(&input.required_capabilities) => {
-            if !balance.authenticated {
-                return Err(error(401, "unauthorized"));
-            }
-            if balance.balancer.is_none() {
-                return Err(error(503, "balance_unavailable"));
-            }
-        }
-        _ => return Err(error(400, "invalid_delegate_placement")),
-    }
-    let mut pinned = None;
-    let text_only = isolation.is_none() && input.worktree.is_none()
-        && input.permission_mode <= crate::runner::PermissionMode::Supervised;
-    let mut preferred_peer = None;
-    let mut prefer = false;
-    let mut loopback = match input.provider.as_str() {
-        "local" | "qwen4" => Some("qwen4"),
-        "colab" | "qwen4_colab" => Some("colab"),
-        _ => None,
-    };
-    let (provider, model, effort) = if let Some(provider) = loopback {
-        if !text_only {
-            return Err(error(400, "loopback_delegate_read_only"));
-        }
-        (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
-    } else if input.provider == "auto" {
-        if !matches!(input.model.as_deref(), None | Some("auto")) {
-            return Err(error(400, "auto_delegate_requires_auto_model"));
-        }
-        if input.prompt.trim().is_empty()
-            || input.prompt.len() > crate::runner::MAX_PROMPT_BYTES
-            || input.prompt.contains('\0')
-        {
-            return Err(error(400, "invalid_prompt"));
-        }
-        let rules = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => {
-                prefer = state.prefer_local_colab_mesh_delegates;
-                state.auto_routing_rules
-            }
-            Ok(None) => crate::auto_task_routing::default_rules(),
-            Err(_) => return Err(error(503, "auto_routing_unavailable")),
-        };
-        let policy = auto_policy.ok_or_else(|| error(503, "auto_policy_unavailable"))?;
-        let flags = policy.frozen_security_flags();
-        input.permission_mode = input.permission_mode.min(flags.max_runtime_mode());
-        if flags.enforce_grants() {
-            // Resolve the parent through its persisted grant before admitting its
-            // identity to the breaker. The runner rechecks before dispatch.
-            input.permission_mode = svc
-                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode))
-                .map_err(map_service_error)?;
-        }
-        let route_policy = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, || {
-                let parent = svc
-                    .get_thread(&input.parent_thread_id)
-                    .map_err(|err| match err {
-                        ServiceError::NotFound(_) => (404, "not_found"),
-                        _ => (503, "auto_policy_unavailable"),
-                    })?;
-                if parent.archived {
-                    return Err((409, "thread_archived"));
-                }
-                Ok(())
-            })
-            .map_err(|(status, code)| error(status, code))?;
-        let rule = crate::auto_task_routing::resolve_rule(
-            &rules,
-            &input.prompt,
-            &[],
-            route_policy.is_high_risk,
-        );
-        // Cloud admission supplies the provider capability for peer placement. A
-        // missing cloud route must not prevent an eligible text-only delegate.
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now);
-        if prefer && balance.authenticated && batch.is_none()
-            && input.worktree.is_none() && input.repo_path.is_none()
-            && matches!(input.target_node.as_deref(), None | Some("auto"))
-            && let Some(balancer) = balance.balancer
-            && let Ok(route) = &cloud
-        {
-            let requirements = delegate_requirements(&input.required_capabilities, &route.provider)?;
-            let peers = balancer.snapshot(
-                balance.live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
-            )?;
-            if matches!(peers.decision, BalanceDecision::Selected { .. }) {
-                preferred_peer = Some(peers);
-                input.target_node = Some("auto".into());
-            }
-        }
-        if prefer && preferred_peer.is_none() && text_only
-            && let Some(exec) = svc.loopback_executor.as_ref()
-        {
-            // Explicit placement still requires the configured local capabilities.
-            // An unavailable local provider must leave the cloud fallback eligible.
-            let local = match (input.target_node.as_ref(), balance.balancer) {
-                (Some(_), Some(balancer)) => Some(balancer.local_capabilities()?),
-                _ => None,
-            };
-            if let Some((provider, executor, model)) = exec.preferred_text_delegate(&route_policy, |name| {
-                let capability = format!("provider:{name}");
-                local.as_ref().is_none_or(|caps| caps.contains(&capability))
-                    && input.required_capabilities.iter()
-                        .all(|cap| !cap.starts_with("provider:") || cap == &capability)
-            }) {
-                loopback = Some(provider);
-                pinned = Some((executor, model));
-            }
-        }
-        if let Some(provider) = loopback {
-            (provider.to_owned(), "auto".into(), None)
-        } else {
-            let route = cloud.map_err(|code| error(503, code))?;
-            (route.provider, route.model, Some(route.effort))
-        }
-    } else {
-        let Some(model) = input.model.clone() else {
-            return Err(error(400, "invalid_request"));
-        };
-        (input.provider.clone(), model, None)
-    };
-    // A retry must not run locally if the previous peer has gone offline.
-    if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
-        && let Some(id) = &input.id
-    {
-        if validate_id(id).is_err() {
-            return Err(error(400, "invalid_id"));
-        }
-        balancer.check_remote_claim(id, None, now)?;
-    }
-    if let (Some(target), Some(balancer)) = (input.target_node.as_deref(), balance.balancer) {
-        // A batch's completions must reach the same process-local parent inbox.
-        let local_only = loopback.is_some() || target == "local"
-            || input.worktree.is_some()
-            || input.repo_path.is_some()
-            || batch.is_some();
-        let requirements = delegate_requirements(&input.required_capabilities, &provider)?;
-        let scope = if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
-        let placement = match preferred_peer {
-            Some(placement) => placement,
-            None => balancer.snapshot(
-                balance.live, Some(svc), balance.telemetry, scope, &requirements,
-            )?,
-        };
-        match placement.decision {
-            BalanceDecision::Saturated { .. } => {
-                return Err(json_response(
-                    503,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION, "error": {"code": "delegation_saturated"},
-                        "decision": placement.decision,
-                    }),
-                ));
-            }
-            BalanceDecision::Selected { node_id, .. } if node_id != "local" => {
-                let Some(endpoint) = placement.endpoints.get(&node_id) else {
-                    return Err(error(503, "balance_peer_unavailable"));
-                };
-                crate::runner::validate_delegate_fields(&provider, &model, &input.prompt)
-                    .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode)) {
-                    Ok(mode) => input.permission_mode = mode,
-                    Err(err) => return Err(map_service_error(err)),
-                }
-                let id = match input.id.take() {
-                    Some(id) => id,
-                    None => match crate::threads::generate_id("del") {
-                        Ok(id) => id,
-                        Err(err) => return Err(map_service_error(err.into())),
-                    },
-                };
-                input.id = Some(id.clone());
-                input.target_node = Some("local".into());
-                if input.provider == "auto" {
-                    input.required_capabilities = requirements;
-                }
-                match svc.get_delegate(&id) {
-                    Ok(_) => return Err(error(409, "delegate_id_already_exists")),
-                    Err(ServiceError::NotFound(_)) => {}
-                    Err(err) => return Err(map_service_error(err)),
-                }
-                return Ok(DelegatePlacement::Remote {
-                    endpoint: endpoint.clone(),
-                    id,
-                    input: Box::new(input),
-                });
-            }
-            BalanceDecision::Selected { .. } => {}
-        }
-    }
-    if let Some(endpoint) = loopback {
-        let delegate = svc.create_loopback_delegate(crate::threads::NewDelegate {
-            id: input.id,
-            parent_thread_id: input.parent_thread_id,
-            provider,
-            model,
-            worktree: None,
-        }, input.prompt, pinned, batch, now).map_err(map_service_error)?;
-        if let Some(balancer) = balance.balancer {
-            balancer.record_dispatch("local");
-        }
-        return Ok(DelegatePlacement::Local(json_response(201, &json!({
-            "schema_version": SCHEMA_VERSION,
-            "delegate": delegate,
-            "command_plan": null,
-            "routing_reason": if endpoint == "qwen4" { "prefer_local_llm" } else { "prefer_colab" },
-            "isolation": {"mode": "none"},
-            "target_node": "local",
-        }))));
-    }
-    // The task router and schedule editor use the service name, the runner uses the CLI name.
-    let provider = match provider.as_str() {
-        "antigravity" | "gemini" => "agy".to_owned(),
-        _ => provider,
-    };
-    match svc.create_delegate_isolated(
-        StartDelegateRequest {
-            id: input.id,
-            parent_thread_id: input.parent_thread_id,
-            provider,
-            model,
-            prompt: input.prompt,
-            worktree: input.worktree,
-            permission_mode: Some(input.permission_mode),
-            parent_permission_ceiling: None,
-        },
-        isolation,
-        effort,
-        batch,
-        now,
-    ) {
-        Ok((delegate, command_plan, provisioned)) => {
-            if let Some(balancer) = balance.balancer {
-                balancer.record_dispatch("local");
-            }
+include!("delegate_placement.rs");
+mod delegate_guards;
 
-            let isolation = match provisioned {
-                Some(worktree) => json!({
-                    "mode": "worktree",
-                    "worktree_id": worktree.id,
-                    "branch": worktree.branch,
-                    "path": worktree.path,
-                }),
-                None => json!({"mode": "none"}),
-            };
-            let mut payload = json!({
-                "schema_version": SCHEMA_VERSION,
-                "delegate": delegate,
-                "command_plan": command_plan,
-                "isolation": isolation,
-            });
-            if prefer {
-                payload["routing_reason"] = json!("cloud_fallback");
-            }
-            if input.target_node.is_some() {
-                payload["target_node"] = json!("local");
-            }
-            Ok(DelegatePlacement::Local(json_response(201, &payload)))
-        }
-        Err(e) => Err(map_service_error(e)),
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn respond_session(
+    live: Option<&crate::live_routes::LiveServices>,
     res: Resource<'_>,
     head: &Head<'_>,
     sessions: Option<&SessionService>,
@@ -4396,9 +4139,11 @@ fn respond_session(
                 threads
             });
             match listed {
-                Ok(threads) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "threads": threads}),
+                Ok(threads) => tagged_json(
+                    head,
+                    serde_json::to_vec(&json!({"schema_version": SCHEMA_VERSION, "threads": threads}))
+                        .expect("serializable thread list"),
+                    "private, no-cache",
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -4572,15 +4317,17 @@ fn respond_session(
                 Err(code) => return error(400, code),
             };
             match svc.list_delegates(limit) {
-                Ok(delegates) => json_response(
-                    200,
-                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})),
+                Ok(delegates) => tagged_json(
+                    head,
+                    serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
+                        .expect("serializable delegate list"),
+                    "private, no-cache",
                 ),
                 Err(e) => map_service_error(e),
             }
         }
         (Resource::Delegates, "POST") => {
-            match place_delegate(head.body, svc, snap, toggles, auto_policy, BalanceContext::default(), now) {
+            match place_delegate(head.body, svc, snap, toggles, auto_policy, BalanceContext { live, ..Default::default() }, now) {
                 Ok(DelegatePlacement::Local(response)) | Err(response) => response,
                 Ok(DelegatePlacement::Remote { .. }) => error(503, "balance_unavailable"),
             }
@@ -4796,7 +4543,7 @@ fn respond_pr_watch(
     }
 }
 
-fn decode_query_component(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn decode_query_component(raw: &str) -> Result<String, &'static str> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -6172,8 +5919,13 @@ fn respond_preflighted(
     if matches!(res, Resource::Verify | Resource::DelegateLogs(_)) {
         return respond_verification(res, head, sessions, worktrees, token);
     }
+    let registry = || custom_providers.map(|s| s.registry.clone())
+        .or_else(|| effective_daemon_dir.map(crate::model_registry::ModelRegistry::new));
+    if matches!(res, Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe) {
+        return crate::model_registry::respond(head, registry().as_ref(), now);
+    }
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
-        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers);
+        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
     }
     if res == Resource::DispatchEvaluate {
         return respond_dispatch_evaluate(head, snap, now, host_memory);
@@ -6334,7 +6086,7 @@ fn respond_preflighted(
             | Resource::PrCiLogs(_)
             | Resource::PrCiRerun(_)
     ) {
-        return respond_session(res, head, sessions, snap, toggles, auto_policy, now);
+        return respond_session(live_services, res, head, sessions, snap, toggles, auto_policy, now);
     }
     if matches!(
         res,
@@ -6407,6 +6159,9 @@ fn respond_preflighted(
     if res == Resource::ColabStop {
         return respond_colab_stop(head, colab);
     }
+    if res == Resource::ColabClearLock {
+        return crate::colab_clear_lock::respond_colab_clear_lock(head, colab);
+    }
     if res == Resource::ColabSettings {
         return respond_colab_settings(head, colab);
     }
@@ -6473,7 +6228,7 @@ fn respond_preflighted(
             snap,
             toggles,
             live_services,
-            effective_daemon_dir,
+            effective_daemon_dir.or_else(|| custom_providers.map(CustomProviderStore::state_dir)),
             effective_skill_dir,
             coach_lessons_path,
             schedules,
@@ -7426,7 +7181,7 @@ impl LoopbackServer {
                         return Ok(true);
                     }
                     if res == Resource::EventsStream && head.method == "GET" {
-                        let last_event_id = crate::sse::parse_last_event_id(head.last_event_id);
+                        let last_event_id = crate::sse::request_cursor(head.last_event_id);
                         match self.events.subscribe(last_event_id) {
                             Ok(subscription) => {
                                 let config = self.sse_config;
@@ -7869,6 +7624,7 @@ impl LoopbackServer {
                             live: self.live_services.as_ref(),
                             telemetry: self.resource_telemetry.as_ref(),
                             authenticated: self.token.is_some(),
+                            ..Default::default()
                         },
                         Utc::now(),
                     ),
@@ -9783,100 +9539,20 @@ mod tests {
         for key in ["queue", "target"] {
             assert_eq!(p[key], row[key]);
         }
+        assert_eq!(send("PATCH", item, &hdr, json!({"assigned_providers":["Claude","agy"]})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"providers":["codex",null]})).status, 400);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"target":null})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert!(saved["projects"][0].get("providers").is_none());
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
     }
 
-    #[test]
-    fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
-        use crate::live_routes::{LiveServices, LocalRagBackend};
-        let dir = crate::storage::tests::temp_root("rag-query-route");
-        let path = dir.join("symbols.sqlite3");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
-        db.execute_batch(
-            "INSERT INTO repos VALUES ('demo', '/workspace/demo'), ('other', '/workspace/other');
-             INSERT INTO symbols (id, repo, file, name, qualname, kind, start_line, end_line,
-                                  signature, doc_summary, is_private, is_test, sha, name_words)
-             VALUES (1, 'demo', 'src/demo.rs', 'route_example', 'route_example', 'function',
-                     1, 2, 'fn route_example()', 'Indexed playground excerpt', 0, 0, '', 'route example'),
-                    (2, 'other', 'src/other.rs', 'route_example', 'route_example', 'function',
-                     1, 2, 'fn route_example()', 'Other project excerpt', 0, 0, '', 'route example');
-             INSERT INTO symbols_fts(rowid, name, signature, doc_summary, path)
-                 SELECT id, name, signature, doc_summary, file FROM symbols;",
-        ).unwrap();
-        let secret_marker = "synthetic-secret-value";
-        let long_excerpt = format!("password={secret_marker} {}", "x".repeat(1_024));
-        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 2", [&long_excerpt]).unwrap();
-        let clean_excerpt = format!("Indexed playground excerpt {}", "x".repeat(1_024));
-        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 1", [&clean_excerpt]).unwrap();
-        drop(db);
-        let before = std::fs::read(&path).unwrap();
-        let live = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(&path)));
-        let hdr = auth(&format!("Bearer {TOKEN}"));
-        let send = |raw: &[u8], token: Option<&BearerToken>| route_full(
-            raw,
-            &Snapshot { status: &status(), providers: &providers() },
-            RouteServices { live_services: Some(&live), ..Default::default() },
-            token, &T3QuotaConfig::default(), at(NOW),
-        );
-        let url = "/v1/rag/query";
-        let query = br#"{"query":"route_example","project_id":"demo","limit":1}"#;
-        assert_eq!(send(&post(url, "", query), Some(&bearer())).status, 401);
-        assert_eq!(send(&post(url, &hdr, query), None).status, 401);
-        assert_eq!(send(&get(url, &hdr), Some(&bearer())).status, 405);
-        let response = send(&post(url, &hdr, query), Some(&bearer()));
-        assert_eq!(response.status, 200, "{:?}", body(&response));
-        let report = body(&response);
-        assert_eq!(report["engine"], "sqlite");
-        assert_eq!(report["hit_count"], 1);
-        assert_eq!(report["hits"][0]["source"], "demo");
-        assert_eq!(report["hits"][0]["path"], "src/demo.rs");
-        assert_eq!(report["hits"][0]["symbol"], "route_example");
-        assert_eq!(report["hits"][0]["kind"], "function");
-        let snippet = report["hits"][0]["snippet"].as_str().unwrap();
-        assert!(snippet.starts_with("Indexed playground excerpt "));
-        assert_eq!(snippet.chars().count(), 512);
-        let all = send(
-            &post(url, &hdr, br#"{"query":"route_example"}"#),
-            Some(&bearer()),
-        );
-        let all = body(&all);
-        assert_eq!(all["hit_count"], 2);
-        let excerpt = all["hits"].as_array().unwrap().iter()
-            .find(|hit| hit["source"] == "other").unwrap()["snippet"].as_str().unwrap();
-        assert!(!excerpt.contains(secret_marker));
-        assert!(excerpt.contains("<redacted>"));
-        assert!(report["hits"][0]["score"].is_number());
-        assert!(report["total_ms"].is_number());
-        let empty = send(
-            &post(url, &hdr, br#"{"query":"route_example","project_id":"absent","limit":20}"#),
-            Some(&bearer()),
-        );
-        assert_eq!(body(&empty)["hits"], json!([]));
-        let invalid = [
-            (json!({"query": " \t"}), "invalid_query"),
-            (json!({"query": "\u{03bb}".repeat(513)}), "invalid_query"),
-            (json!({"query": "demo", "limit": 0}), "invalid_limit"),
-            (json!({"query": "demo", "limit": 21}), "invalid_limit"),
-            (json!({"query": "demo", "limit": 2.5}), "invalid_request"),
-            (json!({"query": "demo", "project_id": "../demo"}), "invalid_project_id"),
-            (json!({"query": "demo", "extra": true}), "invalid_request"),
-        ];
-        for (payload, code) in invalid {
-            let response = send(&post(url, &hdr, &serde_json::to_vec(&payload).unwrap()), Some(&bearer()));
-            assert_eq!(response.status, 400);
-            assert_eq!(body(&response)["error"]["code"], code);
-        }
-        for target in ["/v1/rag/query?project_id=demo", "/v1/rag/query?"] {
-            let response = send(&post(target, &hdr, query), Some(&bearer()));
-            assert_eq!(response.status, 400);
-            assert_eq!(body(&response)["error"]["code"], "unknown_query_parameter");
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+    include!("http/retrieval_tests.rs");
 
     #[test]
     fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes() {
@@ -10764,12 +10440,58 @@ mod tests {
     }
 
     #[test]
+    fn auto_delegate_live_guards_prevent_creation() {
+        let (root, mut svc, stub) = session_harness();
+        let tracker = Arc::new(crate::auto_router::LocalConcurrencyTracker::new(1));
+        let executor = crate::web_host_routes::tests::delegate_executor(false, false);
+        svc.loopback_executor = Some(Arc::new(Arc::into_inner(executor).unwrap()
+            .with_local_concurrency(tracker.clone())));
+        let policy = AutoPolicyStore::new(&root);
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        let parent = br#"{"id":"thr_guard","title":"Guard","provider":"codex","model":"gpt-6.2-sol"}"#;
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, parent)).status, 201);
+        let raw = post("/v1/delegates", &hdr, br#"{"id":"del_guard","parent_thread_id":"thr_guard","provider":"auto","prompt":"Adjust the palette"}"#);
+        let dispatch = |live| route_full(&raw,
+            &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
+            RouteServices { sessions: Some(&svc), auto_policy: Some(&policy), live_services: Some(&live), ..Default::default() },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW));
+        for (ram, disk, count, reason) in [
+            (Some(99.), Some(100.), Some(0), "ram_limit_exceeded"),
+            (None, Some(100.), Some(0), "ram_telemetry_unavailable"),
+            (Some(20.), Some(1.), Some(0), "disk_space_low"),
+            (Some(20.), None, Some(0), "disk_telemetry_unavailable"),
+            (Some(20.), Some(100.), Some(10), "open_prs_limit_reached"),
+            (Some(20.), Some(100.), None, "open_prs_unavailable"),
+        ] {
+            let response = dispatch(delegate_guards::sample(ram, disk, count));
+            assert_eq!(response.status, 503);
+            assert_eq!(code(&response), reason);
+            assert!(stub.recorded_runs().is_empty());
+            assert!(matches!(svc.get_delegate("del_guard"), Err(ServiceError::NotFound(_))));
+        }
+        let permit = tracker.try_acquire("http://127.0.0.1:8096").unwrap();
+        assert_eq!(code(&dispatch(delegate_guards::healthy())), "local_request_limit_reached");
+        assert!(stub.recorded_runs().is_empty());
+        drop(permit);
+        assert_eq!(dispatch(delegate_guards::healthy()).status, 201);
+        stub.finish_success("del_guard", "done").unwrap();
+    }
+
+    #[test]
     fn preferred_auto_delegates_try_mesh_then_text_endpoints_then_cloud() {
         let (root, mut svc, stub) = session_harness();
         let store = ToggleStore::new(&root);
         let policy = AutoPolicyStore::new(&root);
         let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
-        let live = balancer.simulated_peer();
+        let local_live = delegate_guards::healthy();
+        let mut live = delegate_guards::healthy();
+        live.fleet_peers = balancer.simulated_peer().fleet_peers;
+        let mut fleet = crate::auto_policy::AutoPolicy {
+            auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+            ..Default::default()
+        };
+        fleet.peer_roles.insert("first".into(), crate::auto_policy::PeerRole::FullWorker);
+        std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
         let hdr = auth(&format!("Bearer {TOKEN}"));
         let parent = br#"{"id":"thr_pref","title":"Auto","provider":"codex","model":"gpt-6.2-sol"}"#;
         assert_eq!(send_session(Some(&svc), &post("/v1/threads", &hdr, parent)).status, 201);
@@ -10796,8 +10518,8 @@ mod tests {
                 parse(&raw).unwrap().body, &svc,
                 &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
-                    authenticated: true, balancer: Some(&balancer), live: peer.then_some(&live),
-                    telemetry: None,
+                    authenticated: true, balancer: Some(&balancer), live: Some(if peer { &live } else { &local_live }),
+                    telemetry: None, ..Default::default()
                 }, at(NOW),
             ).unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
             match result {
@@ -10847,7 +10569,7 @@ mod tests {
                 &post("/v1/delegates", &hdr, payload.as_bytes()),
                 &Snapshot { status: &dispatch_status(15.0, quota, 10.0), providers: &json!({}) },
                 RouteServices {
-                    sessions: Some(&svc), toggles: Some(&store), auto_policy: Some(&policy),
+                    sessions: Some(&svc), toggles: Some(&store), auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
                     ..Default::default()
                 },
                 Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
@@ -10898,7 +10620,7 @@ mod tests {
                 },
                 RouteServices {
                     sessions: Some(&svc),
-                    auto_policy: Some(&policy),
+                    auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
                     ..Default::default()
                 },
                 Some(&bearer()),
@@ -16485,6 +16207,82 @@ mod tests {
         assert_eq!(del.status, 200);
         assert_eq!(body(&del)["dismissed"], true);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adhoc_v1_and_api_routes_crud_round_trip_and_surface_errors() {
+        struct QuickExecutor;
+        impl PromptExecutor for QuickExecutor {
+            fn execute(
+                &self,
+                req: &crate::web_host_routes::ResolvedPromptRequest,
+            ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+                Ok(crate::web_host_routes::PromptExecutionOutput {
+                    reply: format!("inbox ok: {}", req.prompt),
+                    provider: "qwen4_local".into(),
+                    model: "qwen4-local".into(),
+                    latency_ms: Some(2),
+                })
+            }
+        }
+        let dir = crate::storage::tests::temp_root("fw-adhoc-crud-http");
+        let ad_hoc = AdHocStore::new(&dir);
+        let web_host = WebHostConfig::new().with_prompt_executor(std::sync::Arc::new(QuickExecutor));
+        let (st, prov) = (status(), providers());
+        let snap = Snapshot { status: &st, providers: &prov };
+        let hdr = format!("Authorization: Bearer {TOKEN}\r\n");
+        let services = RouteServices { ad_hoc: Some(&ad_hoc), web_host: Some(&web_host), ..RouteServices::default() };
+        let (t3, now) = (T3QuotaConfig::default(), Utc::now());
+        let send = |method: &str, path: &str, payload: Option<&str>| {
+            let b = payload.unwrap_or("");
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            );
+            route_full(raw.as_bytes(), &snap, services, Some(&bearer()), &t3, now)
+        };
+        for list_path in ["/v1/adhoc", "/api/adhoc"] {
+            let empty = send("GET", list_path, None);
+            assert_eq!(empty.status, 200);
+            assert_eq!(body(&empty)["threads"], json!([]));
+            assert_eq!(body(&empty)["counts"]["total"], 0);
+        }
+        let created = send("POST", "/v1/adhoc", Some(r#"{"prompt":"inbox check","provider":"qwen4_local"}"#));
+        assert_eq!(created.status, 202);
+        let tid = body(&created)["thread"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(body(&created)["thread"]["status"], "running");
+        let mut item = Value::Null;
+        for _ in 0..100 {
+            let resp = send("GET", &format!("/api/adhoc/{tid}"), None);
+            assert_eq!(resp.status, 200);
+            item = body(&resp)["thread"].clone();
+            if item["status"] != "running" { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(item["status"], "completed");
+        assert!(item["reply"].as_str().unwrap().starts_with("inbox ok: inbox check"));
+        assert!(item["updated_at_ms"].as_i64().unwrap() >= item["created_at_ms"].as_i64().unwrap());
+        let listed = body(&send("GET", "/api/adhoc?status=completed", None));
+        assert_eq!(listed["threads"][0]["id"], tid.as_str());
+        // Errors carry a machine-readable code instead of an empty success.
+        let bad = send("POST", "/api/adhoc", Some(r#"{"prompt":"   "}"#));
+        assert_eq!((bad.status, body(&bad)["error"]["code"].clone()), (400, json!("empty_prompt")));
+        let bad_query = send("GET", "/v1/adhoc?status=bogus", None);
+        assert_eq!((bad_query.status, body(&bad_query)["error"]["code"].clone()), (400, json!("invalid_status")));
+        assert_eq!(send("DELETE", &format!("/v1/adhoc/{tid}"), None).status, 200);
+        let gone = send("GET", &format!("/api/adhoc/{tid}"), None);
+        assert_eq!((gone.status, body(&gone)["error"]["code"].clone()), (404, json!("not_found")));
+        assert_eq!(send("DELETE", &format!("/api/adhoc/{tid}"), None).status, 404);
+        // A record left `running` by a previous daemon process is surfaced as failed and is dismissable.
+        let orphan = json!({"schema_version": 1, "threads": [{"id": "adhoc_prev", "prompt_id": "adhoc_p_prev",
+            "prompt_preview": "before restart", "provider": "qwen4_local", "status": "running",
+            "created_at_ms": 5, "updated_at_ms": 5}]});
+        std::fs::write(dir.join(crate::ad_hoc::ADHOC_THREADS_FILE_NAME), orphan.to_string()).unwrap();
+        let after = body(&send("GET", "/api/adhoc", None));
+        assert_eq!(after["threads"][0]["status"], "failed");
+        assert_eq!(after["threads"][0]["error"], crate::ad_hoc::ADHOC_INTERRUPTED_ERROR);
+        assert_eq!(send("DELETE", "/api/adhoc/adhoc_prev", None).status, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

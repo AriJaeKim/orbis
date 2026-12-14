@@ -1,0 +1,118 @@
+/* Nested & detached cross-container elements */
+.lc-child-elements {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.lc-child-element {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+}
+
+.lc-child-element.is-dragging {
+  opacity: 0.55;
+  border-style: dashed;
+}
+
+.lc-child-element-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lc-child-element-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text, #e6ebf5);
+}
+
+.lc-child-element-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lc-grid-dropzone {
+  grid-column: 1 / -1;
+  padding: 12px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--info, #5aa9ff);
+  border: 2px dashed rgba(90, 169, 255, 0.45);
+  border-radius: var(--radius, 12px);
+  background: rgba(90, 169, 255, 0.08);
+}
+
+.lc-grid-dropzone.is-active,
+.lc-grid.is-element-drop-target {
+  border-color: var(--accent, #38d39f);
+}
+
+/* Responsive grid fallbacks */
+@media (max-width: 960px) {
+  .lc-grid,
+  .lc-layout-preview-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .lc-tile {
+    grid-column: span min(var(--lc-col-span, 6), 6) !important;
+  }
+
+  .lc-layout-preview-tile {
+    grid-column: span min(var(--lc-preview-col-span, 6), 6) !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .lc-grid,
+  .lc-layout-preview-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: auto;
+  }
+
+  .lc-tile,
+  .lc-layout-preview-tile {
+    grid-column: 1 / -1 !important;
+    grid-row: auto !important;
+  }
+
+  .lc-resize-edge,
+  .lc-resize-corner {
+    display: none;
+  }
+}
+
+/* High-contrast / Windows forced-colors support */
+@media (forced-colors: active) {
+  .lc-preset-btn,
+  .lc-chip-btn,
+  .lc-cat-chip {
+    border: 1px solid transparent;
+  }
+
+  .lc-preset-btn.is-active,
+  .lc-preset-btn[aria-pressed="true"],
+  .lc-chip-btn.is-active,
+  .lc-chip-btn[aria-pressed="true"],
+  .lc-cat-chip.is-active,
+  .lc-cat-chip[aria-pressed="true"],
+  .lc-edit-toggle.is-unlocked,
+  .lc-tile.is-drop-target,
+  .lc-layout-preview,
+  .lc-preview-apply-btn {
+    border: 1px solid Highlight;
+    forced-color-adjust: auto;
+  }
+
+  .lc-resize-corner {
+    border-right: 2px solid CanvasText;
+    border-bottom: 2px solid CanvasText;
+  }
+}
