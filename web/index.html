@@ -34,6 +34,28 @@ async function fwTimedRequest(timeoutMs, run) {
   }
 }
 
+// Share parsed reads only while in flight. Never retain a failed response.
+const fwPanelReads = new Map();
+function fwPanelRead(url) {
+  if (fwPanelReads.has(url)) return fwPanelReads.get(url);
+  const pending = fwTimedRequest(12000, async signal => {
+    const cache = url.startsWith("/api/threads?") || url.startsWith("/v1/delegates?") ? "no-cache" : "no-store";
+    const res = await fetch(url, { credentials: "same-origin", cache, signal });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return { data: await res.json(), tag: res.headers?.get("ETag") };
+  }).finally(() => { if (fwPanelReads.get(url) === pending) fwPanelReads.delete(url); });
+  fwPanelReads.set(url, pending);
+  return pending;
+}
+// After a successful mutation, drop in-flight reads (all, or those under a URL prefix) so later reads never join pre-mutation data.
+function fwPanelReadsInvalidate(prefix) {
+  for (const url of [...fwPanelReads.keys()]) if (!prefix || url.startsWith(prefix)) fwPanelReads.delete(url);
+}
+
+function fwAfterPaint(work) {
+  window.requestAnimationFrame(() => setTimeout(work, 0));
+}
+
 function fwOnReconnect(recover) {
   const visible = () => { if (!document.hidden) recover(); };
   window.addEventListener("online", visible);
@@ -135,6 +157,101 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
 
   return { fwVisibleInterval, fwStopInterval, fwOnResume };
 })();
+</script>
+<style id="fwPressHoldStyle">
+  .fw-hold-pressing { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+    outline: 2px solid transparent; outline-offset: 2px; animation: fwHoldProgress var(--fw-hold-ms, 450ms) linear forwards; }
+  @keyframes fwHoldProgress { from { outline-color: transparent; transform: scale(1); } to { outline-color: var(--accent, #a855f7); transform: scale(0.97); } }
+  .fw-hold-fired { animation: fwHoldFired 360ms ease-out; } @keyframes fwHoldFired { from { box-shadow: 0 0 0 3px var(--accent, #a855f7); } to { box-shadow: 0 0 0 12px transparent; } }
+  @media (prefers-reduced-motion: reduce) { .fw-hold-pressing { animation: none; outline-color: var(--accent, #a855f7); } .fw-hold-fired { animation: none; } }
+</style>
+<script id="fwPressHold">
+/* fw-press-hold:begin */
+// Press-and-hold on Pointer Events: fires once after holdMs within slopPx; the release click is swallowed; ContextMenu / Shift+F10 fire it.
+function fwCreatePressHold(opts) {
+  const o = opts || {}, root = o.root || document, doc = root.ownerDocument || root, win = o.window || doc.defaultView || window;
+  const holdMs = o.holdMs > 0 ? o.holdMs : 450, slopPx = o.slopPx >= 0 ? o.slopPx : 10, clickGraceMs = o.clickGraceMs > 0 ? o.clickGraceMs : 400;
+  const pointerTypes = Array.isArray(o.pointerTypes) ? o.pointerTypes : null, nav = win.navigator;
+  const find = typeof o.find === "function" ? o.find : () => null, findKey = typeof o.findKey === "function" ? o.findKey : find;
+  const onHold = typeof o.onHold === "function" ? o.onHold : () => {}, now = typeof o.now === "function" ? o.now : () => Date.now();
+  const timers = o.timers || { set: (fn, ms) => win.setTimeout(fn, ms), clear: (id) => win.clearTimeout(id) };
+  const vibrate = o.vibrate === false ? null : (typeof o.vibrate === "function" ? o.vibrate : () => { try { if (nav && nav.vibrate) nav.vibrate(18); } catch (_) {} });
+  // swallow: the click that ends a fired hold; cancelledBy: the second pointer's pointerdown that already cancelled.
+  let press = null, swallow = null, cancelledBy = null;
+  const flashTimers = new Set(), listeners = [];
+  const on = (target, type, fn, options) => {
+    if (!target || typeof target.addEventListener !== "function") return;
+    target.addEventListener(type, fn, options); listeners.push([target, type, fn, options]);
+  };
+  const setPressing = (el, pressing) => {
+    if (!el || !el.classList) return;
+    if (pressing && el.style && el.style.setProperty) el.style.setProperty("--fw-hold-ms", holdMs + "ms");
+    el.classList[pressing ? "add" : "remove"]("fw-hold-pressing");
+  };
+  const cancel = () => {
+    if (!press) return;
+    if (press.timer != null) timers.clear(press.timer);
+    setPressing(press.el, false); press = null; watchOthers(false);
+  };
+  const onOther = (e) => { if (press && e.pointerId !== press.pointerId) { cancelledBy = e; cancel(); } };
+  const watchOthers = (add) => doc[add ? "addEventListener" : "removeEventListener"]("pointerdown", onOther, true);
+  const fire = (el, source, event) => {
+    if (el && el.classList) {
+      el.classList.add("fw-hold-fired");
+      const id = timers.set(() => { flashTimers.delete(id); el.classList.remove("fw-hold-fired"); }, 400); flashTimers.add(id);
+    }
+    if (vibrate) vibrate(); onHold(el, { source: source, event: event });
+  };
+  on(root, "pointerdown", (e) => {
+    if (e === cancelledBy) return; // a second finger (pinch, two-finger scroll) is never a hold
+    if (press) { if (e.pointerId !== press.pointerId) cancel(); return; }
+    swallow = null; // a new gesture: the click that ended the last one is already dispatched
+    const type = e.pointerType || "mouse";
+    if (e.isPrimary === false || (type === "mouse" && e.button !== 0) || (pointerTypes && pointerTypes.indexOf(type) < 0)) return;
+    const el = find(e.target); if (!el) return;
+    const p = { pointerId: e.pointerId, el: el, x: e.clientX || 0, y: e.clientY || 0, timer: null };
+    press = p; watchOthers(true); setPressing(el, true);
+    p.timer = timers.set(() => {
+      if (press !== p) return;
+      press = null; watchOthers(false); setPressing(p.el, false);
+      swallow = { pointerId: p.pointerId, until: Infinity };
+      fire(p.el, "pointer", e);
+    }, holdMs);
+  }, { passive: true });
+  on(root, "pointermove", (e) => {
+    if (!press || e.pointerId !== press.pointerId) return;
+    const dx = (e.clientX || 0) - press.x, dy = (e.clientY || 0) - press.y;
+    if (dx * dx + dy * dy > slopPx * slopPx) cancel();
+  }, { passive: true });
+  const onEnd = (e) => {
+    if (swallow && swallow.until === Infinity && e.pointerId === swallow.pointerId) swallow.until = now() + clickGraceMs;
+    if (press && e.pointerId === press.pointerId) cancel();
+  };
+  on(root, "pointerup", onEnd, { passive: true }); on(root, "pointercancel", onEnd, { passive: true });
+  on(root, "click", (e) => {
+    if (!swallow || !(e.detail > 0)) return; // a keyboard click (detail 0) is never the hold's release click
+    const live = now() <= swallow.until; swallow = null; if (!live) return;
+    e.preventDefault(); e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+  }, true);
+  // Android raises contextmenu on a long touch; while a hold is pending or just fired it is the hold's.
+  on(root, "contextmenu", (e) => { if (press || (swallow && now() <= swallow.until)) e.preventDefault(); }, true);
+  on(root, "keydown", (e) => {
+    if (e.key === "Escape") { cancel(); return; }
+    const el = (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) ? findKey(e.target) : null;
+    if (!el) return;
+    e.preventDefault(); cancel(); fire(el, "keyboard", e);
+  }, false);
+  on(doc, "scroll", cancel, { passive: true, capture: true });
+  on(doc, "visibilitychange", () => { if (!doc.visibilityState || doc.visibilityState === "hidden") cancel(); }, false);
+  on(win, "blur", cancel, false);
+  return { cancel: cancel, isPressing: () => Boolean(press), destroy() {
+    cancel(); swallow = null; flashTimers.forEach((id) => timers.clear(id)); flashTimers.clear();
+    while (listeners.length) { const [t, type, fn, options] = listeners.pop(); t.removeEventListener(type, fn, options); }
+  } };
+}
+window.__fwCreatePressHold = fwCreatePressHold;
+/* fw-press-hold:end */
 </script>
 <script>
 (function () {
@@ -17460,8 +17577,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <div class="panel simple-safety-list" id="fleetSafetySimpleSection" data-min-id="fleet-safety-simple">
         <div class="panel-head" style="margin-bottom:4px;">
           <div>
-            <h1 class="display-head">Safety Guardrails</h1>
-            <p class="section-sub">Simple protections that stay on in the background.</p>
+            <h1 class="display-head">Safety guard settings</h1>
+            <p class="section-sub">Guard preferences require valid rules and client registration. Enforcement is unverified.</p>
             <div class="trust-pill" data-trust-pill="safety-simple" style="margin-top:8px;"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
           </div>
           <div class="fw-head-right">
@@ -17473,23 +17590,29 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
         <div class="switch-row">
           <div>
-            <div class="switch-label">Don't let AI delete important files</div>
+            <div class="switch-label">Path guard</div>
+            <div class="switch-sub mono">guard_paths</div>
           </div>
-          <button class="hw-toggle" id="simpleSafeFiles" type="button" role="switch" aria-checked="true" data-safety-key="protectFiles" aria-label="Don't let AI delete important files"></button>
+          <button class="hw-toggle" id="simpleSafeFiles" type="button" role="switch" disabled aria-checked="false"
+            data-safety-key="protectFiles" aria-label="Path guard preference"></button>
         </div>
 
         <div class="switch-row">
           <div>
-            <div class="switch-label">Ask me before pushing live</div>
+            <div class="switch-label">Protected branch guard</div>
+            <div class="switch-sub mono">guard_protected_branches</div>
           </div>
-          <button class="hw-toggle" id="simpleSafeDeploy" type="button" role="switch" aria-checked="true" data-safety-key="confirmLive" aria-label="Ask me before pushing live"></button>
+          <button class="hw-toggle" id="simpleSafeDeploy" type="button" role="switch" disabled aria-checked="false"
+            data-safety-key="confirmLive" aria-label="Protected branch guard preference"></button>
         </div>
 
         <div class="switch-row">
           <div>
-            <div class="switch-label">Hide my passwords &amp; keys</div>
+            <div class="switch-label">Command guard</div>
+            <div class="switch-sub mono">guard_commands</div>
           </div>
-          <button class="hw-toggle" id="simpleSafeSecrets" type="button" role="switch" aria-checked="true" data-safety-key="redactSecrets" aria-label="Hide my passwords and keys"></button>
+          <button class="hw-toggle" id="simpleSafeSecrets" type="button" role="switch" disabled aria-checked="false"
+            data-safety-key="redactSecrets" aria-label="Command guard preference"></button>
         </div>
         <div class="fw-custom-cfg-section" data-custom-config-list="safety"></div>
       </div>
@@ -17850,8 +17973,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <div class="stack" id="fleetSafetyProSection">
         <div class="safety-pro-head">
           <div class="safety-pro-head-copy">
-            <h1 class="display-head">Policy &amp; Hook Enforcement</h1>
-            <p class="section-sub">Local deterministic interceptors evaluated before every tool invocation.</p>
+            <h1 class="display-head">Policy &amp; Hook Settings</h1>
+            <p class="section-sub">Guard selections require an enabled config, valid rules and client registration. Enforcement is unverified.</p>
             <div class="trust-pill" data-trust-pill="safety-pro" style="margin-top:4px;"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
           </div>
           <button class="keycap-btn is-accent" id="simBlockBtn" type="button">Refresh Audit</button>
@@ -17864,34 +17987,34 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="fw-backing-file-info mono" data-backing-subsystem="safety">path unavailable</span>
               <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="safety" title="View Safety JSON">JSON</button>
               <button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomRuleBtn" type="button" data-custom-config-add="safety" title="Create a custom safety rule">+ New Custom Rule</button>
-              <span class="tag ok mono" id="safetyRulesCountTag">Live Config</span>
+              <span class="tag mono" id="safetyRulesCountTag">Config unknown</span>
               <button class="fw-min-btn" type="button" data-min-target="safety-rules" aria-expanded="true" aria-label="Minimize Safety Rules" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
           <div class="stack">
             <div class="switch-row">
               <div style="min-width:0;flex:1;">
-                <div class="switch-label">Destructive FS &amp; Recursive Delete Guard</div>
-                <div class="switch-sub mono">hook: pre-tool/fs-guard · blocks rm -rf outside scratch</div>
-                <div class="pro-hook-involves"><span class="pro-hook-involves-lbl">Involves:</span>rm -rf, del /s /q, rmdir, chmod/chown outside worktree scratch</div>
+                <div class="switch-label">Path guard</div>
+                <div class="switch-sub mono">guard_paths</div>
               </div>
-              <button class="hw-toggle" id="proSafeFiles" type="button" role="switch" aria-checked="true" data-safety-key="protectFiles" aria-label="Destructive FS Guard"></button>
+              <button class="hw-toggle" id="proSafeFiles" type="button" role="switch" disabled aria-checked="false"
+                data-safety-key="protectFiles" aria-label="Path guard preference"></button>
             </div>
             <div class="switch-row">
               <div style="min-width:0;flex:1;">
-                <div class="switch-label">Production Deploy &amp; Protected Branch Gate</div>
-                <div class="switch-sub mono">hook: pre-push/prod-gate · blocks direct main &amp; prod deploys</div>
-                <div class="pro-hook-involves"><span class="pro-hook-involves-lbl">Involves:</span>git push origin main, git push --force, wrangler deploy --env prod, gh pr merge</div>
+                <div class="switch-label">Protected branch guard</div>
+                <div class="switch-sub mono">guard_protected_branches</div>
               </div>
-              <button class="hw-toggle" id="proSafeDeploy" type="button" role="switch" aria-checked="true" data-safety-key="confirmLive" aria-label="Production Deploy Gate"></button>
+              <button class="hw-toggle" id="proSafeDeploy" type="button" role="switch" disabled aria-checked="false"
+                data-safety-key="confirmLive" aria-label="Protected branch guard preference"></button>
             </div>
             <div class="switch-row">
               <div style="min-width:0;flex:1;">
-                <div class="switch-label">Outbound Secret &amp; Credential Redactor</div>
-                <div class="switch-sub mono">hook: io/secret-scrub · strips API keys, tokens, .env values</div>
-                <div class="pro-hook-involves"><span class="pro-hook-involves-lbl">Involves:</span>env, cat .env, Authorization/Bearer tokens, API keys, SSH private keys</div>
+                <div class="switch-label">Command guard</div>
+                <div class="switch-sub mono">guard_commands</div>
               </div>
-              <button class="hw-toggle" id="proSafeSecrets" type="button" role="switch" aria-checked="true" data-safety-key="redactSecrets" aria-label="Secret Redactor"></button>
+              <button class="hw-toggle" id="proSafeSecrets" type="button" role="switch" disabled aria-checked="false"
+                data-safety-key="redactSecrets" aria-label="Command guard preference"></button>
             </div>
           </div>
           <div class="fw-custom-cfg-section" data-custom-config-list="safety"></div>
@@ -17903,7 +18026,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <span class="fw-declutter-summary-left">
               <span class="led accent"></span>
               <span>Hooks &amp; Pre-Tools</span>
-              <span class="tag ok mono" id="fwSafetyHooksMirrorPill">5/5 active</span>
+              <span class="tag mono" id="fwSafetyHooksMirrorPill">Config unknown</span>
             </span>
             <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
           </summary>
@@ -17915,11 +18038,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="fw-backing-file-info mono" data-backing-subsystem="hooks">path unavailable</span>
               <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="hooks" title="View Hooks JSON">JSON</button>
               <button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomHookBtn" type="button" data-custom-config-add="hooks" title="Create a custom hook">+ New Custom Hook</button>
-              <span class="tag ok mono" id="safetyGranularHooksTag">5/5 active</span>
+              <span class="tag mono" id="safetyGranularHooksTag">Config unknown</span>
               <button class="fw-min-btn" type="button" data-min-target="safety-hooks" aria-expanded="true" aria-label="Minimize Hooks and Pre-Tools" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
           <div class="pro-hook-list" id="safetyGranularHooksList"></div>
+          <p class="setting-desc">Only guard settings are editable here. Handoff, lesson
+            and RAG hooks need separate opt-ins. Registration and last use are unknown.
+            Auto-refill needs fresh external input and only offers advice.</p>
           <div class="fw-custom-cfg-section" data-custom-config-list="hooks"></div>
         </div>
           </div>
@@ -17998,7 +18124,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <summary class="fw-declutter-summary">
             <span class="fw-declutter-summary-left">
               <span class="led ok"></span>
-              <span>Recent Hook Audit</span>
+              <span>Recent Run Log</span>
               <span class="tag mono" id="fwSafetyAuditMirrorPill">Events</span>
             </span>
             <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
@@ -18006,10 +18132,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div class="fw-declutter-body">
         <div class="panel" id="proAuditPanel" data-min-id="safety-audit">
           <div class="panel-head">
-            <div class="panel-title"><span class="led ok"></span><span>Recent Hook Audit</span></div>
+            <div class="panel-title"><span class="led ok"></span><span>Recent Run Log</span></div>
             <div class="fw-head-right">
               <span class="tag mono" id="auditCountTag">3 events</span>
-              <button class="fw-min-btn" type="button" data-min-target="safety-audit" aria-expanded="true" aria-label="Minimize Recent Hook Audit" title="Minimize / Expand">&minus;</button>
+              <button class="fw-min-btn" type="button" data-min-target="safety-audit" aria-expanded="true" aria-label="Minimize Recent Run Log" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
           <div class="stack" id="safetyAuditList"></div>
@@ -18531,7 +18657,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
               <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
               <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
-              <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Enable Strict Safety</button>
+              <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
               <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
             </div>
           </div>
@@ -19062,11 +19188,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <section id="reviewProcessPanel" style="display:grid;gap:10px;margin:16px 0">
               <div class="setting-row">
                 <div class="setting-group-label">FW Review Process</div>
-                <label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Review process on</label>
+                <label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Enable advisory profile selection</label>
                 <button type="button" class="mini-btn" id="rpLoad">Load</button>
                 <button type="button" class="mini-btn is-accent" id="rpNew" disabled>+ New custom profile</button>
               </div>
-              <div class="setting-desc">Connect with the private daemon bearer above, then Load.
+              <div class="setting-desc">Advisory only. These profiles do not
+                launch reviewers or gate runs. Review receipts are separate.
+                Connect with the private daemon bearer above, then Load.
                 Built-in profiles can be edited or reset; custom profiles can be created and deleted.
                 Saved to review-process.json in the daemon state folder; the raw JSON below is exactly what is stored.</div>
               <label>Default profile <select id="rpDefault" disabled></select></label>
@@ -19505,7 +19633,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <summary class="fwx-routing-summary">
                 <span class="fwx-routing-summary-left">
                   <span class="setting-group-label" style="margin:0;">Safety &amp; Hooks</span>
-                  <span class="tag ok mono" id="uthHooksSummaryTag">5/5 active</span>
+                  <span class="tag mono" id="uthHooksSummaryTag">Local preferences</span>
                 </span>
                 <span class="fwx-routing-chev" aria-hidden="true">▾</span>
               </summary>
@@ -19524,7 +19652,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <div class="uth-card-foot mono">
                 <span id="uthModuleCount">11 / 14 optional modules active</span>
-                <span id="uthSafetyFootNote">Core safety stays on</span>
+                <span id="uthSafetyFootNote">Client hooks unchanged</span>
               </div>
 
               <!-- (4) Under the Hood -> Explicit Hooks Enabled / Disabled toggle -->
@@ -19532,11 +19660,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="uth-hooks-info">
                   <div class="uth-hooks-title">
                     <span>Pre-Tool &amp; Safety Hooks</span>
-                    <span class="tag ok mono" id="uthHooksBadge">5/5 Hooks Active</span>
+                  <span class="tag mono" id="uthHooksBadge">Local preferences</span>
                   </div>
-                  <div class="uth-hooks-sub">Disable to run in dry/manual mode without automatic pre-tool interceptors.</div>
+                  <div class="uth-hooks-sub">Local preferences only. Use Safety for the
+                    daemon guard settings. This switch never changes client hooks.</div>
                 </div>
-                <button class="hw-toggle" id="uthHooksToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Pre-Tool and Safety Hooks"></button>
+                <button class="hw-toggle" id="uthHooksToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle local hook preferences"></button>
               </div>
 
               <!-- Pass #6: Granular Hooks & Pre-Tools (5 individual switches synced with Pro Onboarding) -->
@@ -19544,9 +19673,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <summary>
                   <span class="ob-collapse-head-left">
                     <span class="ob-collapse-chev" aria-hidden="true">▸</span>
-                    <span>Granular Hooks &amp; Pre-Tools</span>
+                    <span>Local hook preferences</span>
                   </span>
-                  <span class="tag ok mono" id="uthGranularHooksTag">5/5 active</span>
+                  <span class="tag mono" id="uthGranularHooksTag">Local preferences</span>
                 </summary>
                 <div class="pro-hook-list" id="settingsGranularHooksList" style="margin-top:8px;"></div>
               </details>
@@ -20085,7 +20214,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
             <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
             <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
-            <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Enable Strict Safety</button>
+            <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
             <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
           </div>
         </div>
@@ -20412,7 +20541,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
           <div class="glossary-card">
             <div class="glossary-term"><span>Agent Brain</span><span class="glossary-aka">Orchestrator</span></div>
-            <div class="glossary-def">The smart coordinator that picks the best model, splits work across devices, and keeps safety guardrails active.</div>
+            <div class="glossary-def">The coordinator picks a model and splits work
+              across devices. Client hooks require separate registration.</div>
           </div>
         </div>
       </div>
@@ -23861,11 +23991,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     attachments: [],
     ragEnabled: true,
     ragQueryIdx: 0,
-    safety: {
-      protectFiles: true,
-      confirmLive: true,
-      redactSecrets: true
-    },
     overviewBlocks: Object.assign({}, DEFAULT_OVERVIEW_BLOCKS),
     providers: [],
     inboxFilter: "all",
@@ -24664,8 +24789,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     renderHooksControl();
     if (!silent) {
       showToast(state.hooksEnabled
-        ? "Pre-tool & safety hooks active"
-        : "Hooks disabled — dry/manual mode active");
+        ? "Local hook preferences on"
+        : "Local hook preferences off");
     }
   }
 
@@ -24677,11 +24802,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const activeCount = countActiveProHooks(state.proEnv && state.proEnv.hooks);
     if (btn) btn.setAttribute("aria-checked", String(on));
     if (badge) {
-      badge.textContent = on ? (activeCount + "/5 Hooks Active") : "Hooks Disabled — dry/manual mode";
+      badge.textContent = on ? (activeCount + "/5 local selections") : "Local preferences off";
       badge.className = "tag mono " + (on && activeCount > 0 ? "ok" : "amber");
     }
     if (foot) {
-      foot.textContent = on ? "Core safety stays on" : "Hooks paused (dry/manual)";
+      foot.textContent = "Client hooks unchanged";
     }
     if (typeof renderProEnvSettings === "function") {
       renderProEnvSettings();
@@ -24846,20 +24971,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const masterHooksOn = !!state.hooksEnabled;
 
     if ($("uthGranularHooksTag")) {
-      $("uthGranularHooksTag").textContent = masterHooksOn ? (hookCount + "/5 active") : "Paused (master off)";
+      $("uthGranularHooksTag").textContent = masterHooksOn ? (hookCount + "/5 local selections") : "Local preferences off";
       $("uthGranularHooksTag").className = "tag mono " + (masterHooksOn && hookCount > 0 ? "ok" : "amber");
     }
     if ($("settingsGranularHooksList")) {
       $("settingsGranularHooksList").innerHTML = buildGranularHooksHtml(env.hooks, masterHooksOn, "data-env-hook");
     }
-    if ($("safetyGranularHooksTag") && !(liveData && liveData.hooks && liveData.hooks.available)) {
-      $("safetyGranularHooksTag").textContent = masterHooksOn ? (hookCount + "/5 active") : "Paused (master off)";
-      $("safetyGranularHooksTag").className = "tag mono " + (masterHooksOn && hookCount > 0 ? "ok" : "amber");
-    }
-    if ($("safetyGranularHooksList") && !(liveData && liveData.hooks && liveData.hooks.available)) {
-      $("safetyGranularHooksList").innerHTML = buildGranularHooksHtml(env.hooks, masterHooksOn, "data-env-hook");
-    }
-
     if ($("settingsComputeCountTag")) {
       $("settingsComputeCountTag").textContent = fleetCount + "/5 active";
       $("settingsComputeCountTag").className = "tag mono " + (fleetCount > 0 ? "ok" : "amber");
@@ -28807,12 +28924,57 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
-  function renderSafety() {
-    document.querySelectorAll("[data-safety-key]").forEach((btn) => {
-      const k = btn.getAttribute("data-safety-key");
-      btn.setAttribute("aria-checked", String(!!state.safety[k]));
-    });
+  const SAFETY_TO_HOOK_KEY = {
+    protectFiles: "guard_paths",
+    confirmLive: "guard_protected_branches",
+    redactSecrets: "guard_commands"
+  };
 
+  function guardModules(hooks) {
+    if (hooks?.available !== true || !Array.isArray(hooks.modules)) return [];
+    return hooks.modules.filter(m =>
+      Object.values(SAFETY_TO_HOOK_KEY).includes(m?.key) &&
+      typeof m.enabled === "boolean");
+  }
+
+  function guardSummary(hooks) {
+    const guards = guardModules(hooks);
+    if (!guards.length) return "Guard config unknown";
+    const global = hooks.enabled === true ? "global on"
+      : hooks.enabled === false ? "global off" : "global unknown";
+    return guards.filter(m => m.enabled).length + "/" + guards.length +
+      " guards selected · " + global;
+  }
+
+  function renderGuardSettings() {
+    const hooks = liveFetchErr || liveUsingCachedSnapshot ? null : liveData?.hooks;
+    const guards = guardModules(hooks);
+    document.querySelectorAll("[data-safety-key]").forEach(btn => {
+      const key = SAFETY_TO_HOOK_KEY[btn.getAttribute("data-safety-key")];
+      const guard = guards.find(m => m.key === key);
+      btn.disabled = !guard;
+      btn.setAttribute("aria-checked", String(guard?.enabled === true));
+    });
+    for (const id of ["safetyRulesCountTag", "safetyGranularHooksTag",
+                      "fwSafetyHooksMirrorPill"]) {
+      if ($(id)) $(id).textContent = guardSummary(hooks);
+    }
+    const list = $("safetyGranularHooksList");
+    if (list) list.innerHTML = guards.map(m =>
+      '<div class="pro-hook-row">' +
+        '<div class="pro-hook-copy">' +
+          '<div class="pro-hook-name">' + escapeHtml(m.label) + '</div>' +
+          '<div class="pro-hook-sub">' + escapeHtml(m.key) + '</div>' +
+        '</div>' +
+        '<button class="hw-toggle" type="button" role="switch" aria-checked="' +
+          String(m.enabled) + '" data-hook-key="' + escapeHtml(m.key) +
+          '" aria-label="Select ' + escapeHtml(m.label) + '"></button>' +
+      '</div>'
+    ).join("");
+  }
+
+  function renderSafety() {
+    renderGuardSettings();
     const auditList = $("safetyAuditList");
     auditList.innerHTML = "";
     state.audit.forEach((ev) => {
@@ -28828,35 +28990,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       auditList.appendChild(row);
     });
     if ($("auditCountTag")) $("auditCountTag").textContent = state.audit.length + " live events";
-    const safetyKeys = ["protectFiles", "confirmLive", "redactSecrets"];
-    const safetyActiveCount = safetyKeys.filter((k) => !!state.safety[k]).length;
-    if ($("safetyRulesCountTag")) {
-      $("safetyRulesCountTag").textContent = safetyActiveCount + "/" + safetyKeys.length + " Active";
-      $("safetyRulesCountTag").className = "tag " + (safetyActiveCount === safetyKeys.length ? "ok" : (safetyActiveCount > 0 ? "amber" : "")) + " mono";
-    }
-    const hooks = (liveData && liveData.hooks) || {};
-    if ($("safetyGranularHooksTag")) {
-      if (hooks.available) {
-        const activeN = hooks.active_count || 0;
-        const totalN = hooks.total_count || 0;
-        $("safetyGranularHooksTag").textContent = activeN + "/" + totalN + " Live";
-        $("safetyGranularHooksTag").className = "tag " + (activeN > 0 ? "ok" : "amber") + " mono";
-      } else {
-        $("safetyGranularHooksTag").textContent = "Config Unknown";
-        $("safetyGranularHooksTag").className = "tag mono";
-      }
-    }
-    if ($("safetyGranularHooksList") && Array.isArray(hooks.modules)) {
-      $("safetyGranularHooksList").innerHTML = hooks.modules.map((m) =>
-        '<div class="pro-hook-row' + (m.enabled ? "" : " is-dimmed") + '">' +
-          '<div class="pro-hook-copy" style="min-width:0;flex:1;">' +
-            '<div class="pro-hook-name">' + escapeHtml(m.label) + ' <span class="tag mono">' + escapeHtml(m.key) + '</span></div>' +
-            '<div class="pro-hook-sub">' + escapeHtml(m.desc) + '</div>' +
-          '</div>' +
-          '<button class="hw-toggle" type="button" role="switch" aria-checked="' + (m.enabled ? "true" : "false") + '" data-hook-key="' + escapeHtml(m.key) + '" aria-label="Toggle ' + escapeHtml(m.label) + '"></button>' +
-        '</div>'
-      ).join("");
-    }
   }
 
   function buildMachineSwipeCard(m, opts) {
@@ -29141,7 +29274,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             '<div class="list-row-title"><span class="mono">' + escapeHtml(pl.name) + '</span></div>' +
             '<div class="list-row-sub">' + escapeHtml(pl.desc) + '</div>' +
           '</div>' +
-          '<span class="tag ' + (pl.enabled ? "ok" : "") + ' mono">' + (pl.enabled ? "UP" : "OFF") + '</span>';
+          '<span class="tag mono">' + (pl.guard
+            ? (pl.enabled ? "Selected" : "Unselected")
+            : (pl.enabled ? "UP" : "OFF")) + '</span>';
         pEl.appendChild(row);
       });
     }
@@ -29269,11 +29404,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       changes.push("All providers -> Auto pace");
     }
     if (low.includes("strict safety")) {
-      state.safety.protectFiles = true;
-      state.safety.confirmLive = true;
-      state.safety.redactSecrets = true;
       state.simpleTempo = "safe";
-      changes.push("All 3 safety guards -> LOCKED ON, tempo -> Safe");
+      changes.push("Tempo -> Safe. Guard preferences unchanged.");
     }
     if (low.includes("fast mode")) {
       state.simpleTempo = "fast";
@@ -29584,7 +29716,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       { id: "rag", label: "RAG / BM25", shell: "mid", ring: 2, accent: "info", baseLoad: null, baseLat: "—",
         desc: "Hybrid lexical BM25 + dense vector retrieval engine serving grounded context slices." },
       { id: "hooks", label: "FW Hooks", shell: "mid", ring: 2, accent: "ok", baseLoad: null, baseLat: "—",
-        desc: "Pre/post tool guardrails enforcing policy and safety invariants." },
+        desc: "Guard settings. Client enforcement is unverified." },
       { id: "pace", label: "Pace Engine", shell: "mid", ring: 2, accent: "warn", baseLoad: null, baseLat: "—",
         desc: "Burn-rate governor balancing rolling quota windows and automatic local spillover." },
       { id: "gate-queue", label: "Gate Queue", shell: "mid", ring: 2, accent: "info", baseLoad: null, baseLat: "—",
@@ -31033,13 +31165,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       setN("hooks", {
         label: "FW Hooks",
-        desc: hooks.available ? ((hooks.active_count || 0) + " of " + (hooks.total_count || 0) + " coordinator hooks enabled in hooks-config.json.") : "hooks-config.json unavailable.",
-        loadText: hooks.available ? ((hooks.active_count || 0) + "/" + (hooks.total_count || 0)) : "UNKNOWN",
-        latText: hooks.role || "hooks",
-        status: hooks.available ? (hooks.enabled ? "ACTIVE" : "PAUSED") : "UNKNOWN",
-        tone: hooks.available ? "ok" : "unknown",
-        colorKey: hooks.available ? "ok" : "unknown",
-        isUnknown: !hooks.available,
+        desc: guardSummary(hooks) + ". Enforcement unverified.",
+        loadText: guardSummary(hooks),
+        latText: "registration unknown",
+        status: guardModules(hooks).length ? "SETTINGS" : "UNKNOWN",
+        tone: "unknown",
+        colorKey: "unknown",
+        isUnknown: true,
         isOff: false
       });
 
@@ -31320,16 +31452,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const realActiveStreams = (gq.available || typeof t3a.running_runs === "number" || subRunning > 0 || promptRunning > 0)
         ? (runLen + Math.max(t3Running, subRunning, promptRunning) + activeRemoteOuterIds.length)
         : null;
-      let hooksSummary = null;
-      if (hooks.available) {
-        if (hooks.latency_ms != null && isFinite(Number(hooks.latency_ms))) {
-          hooksSummary = Number(hooks.latency_ms).toFixed(1).replace(/\.0$/, "") + "ms hooks";
-        } else if (hooks.active_count != null && hooks.total_count != null) {
-          hooksSummary = hooks.active_count + "/" + hooks.total_count + " hooks";
-        } else {
-          hooksSummary = hooks.enabled ? "Hooks active" : "Hooks paused";
-        }
-      }
+      const hooksSummary = guardSummary(hooks);
       liveOrbitKpis = {
         hasLiveData: true,
         quotaText: claudeWeekly + " / " + codexWeekly,
@@ -36421,7 +36544,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const ahThread = result.thread || {
           id: result.thread_id,
           prompt_preview: promptText,
-          status: result.status || "running",
+          status: result.status || "unknown",
           provider: result.provider || "",
           model: result.model || ""
         };
@@ -37162,7 +37285,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         isActivePhase && !promptConsoleState.lastHandled
       ));
     } else {
-      const hkActive = hooks.available ? ((hooks.active_count || 0) + "/" + (hooks.total_count || 0) + " hooks ON") : "Guard active";
+      const hkActive = guardSummary(hooks);
       host.appendChild(pcCreateAgentCard("Safety Guard", hkActive, false));
     }
 
@@ -37416,9 +37539,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const queued = Array.isArray(gq.queued) ? gq.queued : [];
 
     pcAppendLog("SUBAGENT", "subagents", (promptConsoleState.lastHandled ? "UI Config Applier" : "Primary Router") + " bound to " + ctx.sel.resolvedModel + " · " + ctx.delSum.dispatchText);
-    pcAppendLog("HOOK", "events", hooks.available
-      ? ("Safety hooks verified: " + (hooks.active_count || 0) + "/" + (hooks.total_count || 0) + " active (role: " + (hooks.role || "coordinator") + ")")
-      : "Safety boundary: local read-only telemetry bridge");
+    pcAppendLog("HOOK", "events", guardSummary(hooks));
 
     if (promptConsoleState.clockTimer) {
       fwStopInterval(promptConsoleState.clockTimer);
@@ -37836,7 +37957,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!data.ad_hoc && !data.detached) window.chatContext?.finish(activePromptId, data);
       if (data && data.ok && (data.ad_hoc || data.detached)) {
         const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
-        $("composerOutputMeta").textContent = "Ad-Hoc Thread · Running";
+        $("composerOutputMeta").textContent = "Ad-Hoc Thread · " + (data.thread?.status || data.status || "unknown");
         $("composerOutputBody").textContent = ahId
           ? ("Started separate Ad-Hoc thread (" + ahId + ").")
           : "Started separate Ad-Hoc thread.";
@@ -38123,7 +38244,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       $("obProHooksToggle").setAttribute("aria-checked", String(!!onboardingDraft.proHooks));
     }
     if ($("obProHooksBadge")) {
-      $("obProHooksBadge").textContent = onboardingDraft.proHooks ? (draftHookCount + "/5 Hooks Active") : "Hooks Disabled — dry/manual";
+      $("obProHooksBadge").textContent = onboardingDraft.proHooks ? (draftHookCount + "/5 local selections") : "Local preferences off";
       $("obProHooksBadge").className = "tag mono " + (onboardingDraft.proHooks && draftHookCount > 0 ? "ok" : "amber");
     }
     if ($("obProGranularHooksList")) {
@@ -39273,20 +39394,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         renderHooksControl();
       });
     }
-    if ($("safetyGranularHooksList")) {
-      $("safetyGranularHooksList").addEventListener("click", (e) => {
-        const btn = e.target.closest("[data-env-hook]");
-        if (!btn) return;
-        const key = btn.getAttribute("data-env-hook");
-        state.proEnv.hooks[key] = !(state.proEnv.hooks[key] !== false);
-        if (state.proEnv.hooks[key] && !state.hooksEnabled) {
-          state.hooksEnabled = true;
-          savePass3State();
-        }
-        saveProEnv();
-        renderHooksControl();
-      });
-    }
     if ($("settingsComputeFleetGrid")) {
       $("settingsComputeFleetGrid").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-env-compute]");
@@ -39783,11 +39890,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
 
     // Safety switches reflect live hooks-config.json / hooks-guard-config.json and toggle via POST /api/hooks/toggle
-    const SAFETY_TO_HOOK_KEY = {
-      protectFiles: "guard_paths",
-      confirmLive: "guard_protected_branches",
-      redactSecrets: "guard_commands"
-    };
     document.querySelectorAll("[data-safety-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sKey = btn.getAttribute("data-safety-key");
@@ -39856,18 +39958,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (body) body.scrollTop = 0;
     }
 
+    let settingsOpenId = 0;
     function openSettings(targetPage) {
+      const openId = ++settingsOpenId;
       resetSettingsSheetTransform();
-      renderCustomizeModal();
-      renderCoreConnect();
-      renderCompanionWidget();
       if (typeof targetPage === "string" && SETTINGS_PAGES.indexOf(targetPage) !== -1) {
         switchSettingsPage(targetPage);
       } else {
         switchSettingsPage(state.settingsPage || "general");
       }
       openExclusiveDrawer($("settingsBackdrop"), closeSettings);
-      $("closeSettingsBtn").focus();
+      $("closeSettingsBtn").focus({ preventScroll: true });
+      fwAfterPaint(() => {
+        if (openId !== settingsOpenId || !$("settingsBackdrop").classList.contains("is-open")) return;
+        renderCustomizeModal();
+        renderCoreConnect();
+        renderCompanionWidget();
+      });
     }
     let orbitSettingsHighlightTimer = null;
     function openOrbitSettings(e) {
@@ -41262,18 +41369,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
-  function syncHooksToSafetyState(hooks) {
-    const hookMods = (hooks && Array.isArray(hooks.modules)) ? hooks.modules : [];
-    const byKey = {};
-    hookMods.forEach((m) => { byKey[m.key] = !!m.enabled; });
-    state.hooksEnabled = !hooks || hooks.enabled !== false;
-    if (byKey.guard_paths != null) state.safety.protectFiles = byKey.guard_paths;
-    if (byKey.guard_protected_branches != null) state.safety.confirmLive = byKey.guard_protected_branches;
-    if (byKey.guard_commands != null) state.safety.redactSecrets = byKey.guard_commands;
-  }
-
   async function toggleLiveHook(hookKey, nextEnabled, triggerBtn) {
     if (!hookKey || hooksToggleInFlight[hookKey]) return;
+    if (liveFetchErr || liveUsingCachedSnapshot ||
+        !guardModules(liveData?.hooks).some(m => m.key === hookKey)) return;
     hooksToggleInFlight[hookKey] = true;
     const prevEnabled = !nextEnabled;
     if (triggerBtn) {
@@ -41295,11 +41394,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       if (!liveData) liveData = {};
       liveData.hooks = body.hooks;
-      syncHooksToSafetyState(body.hooks);
+      liveRenderFp.snapshot = liveRenderFp.safety = null;
       renderSafety();
       const mod = (body.hooks.modules || []).find((m) => m.key === hookKey);
-      const label = (mod && mod.label) ? mod.label : hookKey;
-      showToast(label + (nextEnabled ? " enabled" : " disabled"));
+      if (!mod || mod.enabled !== nextEnabled || body.hooks.available !== true) {
+        showToast("Guard preference saved. Current settings unavailable.");
+        return;
+      }
+      const label = mod.label || hookKey;
+      showToast(label + " preference saved. Enforcement unverified.");
     } catch (err) {
       if (triggerBtn) {
         triggerBtn.setAttribute("aria-checked", String(!!prevEnabled));
@@ -41525,192 +41628,201 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           }
         }).catch(() => {}).finally(() => { window.__fwColabPacingFetching = false; });
       }
+      /* fw-colab-controls:begin */
       if (!window.__fwColabControlsInit) {
-        window.__fwColabControlsInit = true;
-        window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
+        window.__fwColabControlsInit = true; window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
         window.__fwColabSelectedTier = window.__fwColabSelectedTier || "t4";
-        window.__fwRefreshColabStatus = function(force) {
-          if (window.__fwColabStatusFetching && !force) return;
-          if (!force && window.__fwColabStatusAt && (Date.now() - window.__fwColabStatusAt) < 15000) return;
-          window.__fwColabStatusFetching = true;
-          fetch("/v1/colab/status", { credentials: "same-origin" })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((j) => {
-              if (j && typeof j === "object") {
-                const prevBusy = window.__fwColabRuntime && window.__fwColabRuntime.busy;
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, j, { busy: !!prevBusy });
-                if (j.gpu_tier && !window.__fwColabTierUserPicked) {
-                  window.__fwColabSelectedTier = String(j.gpu_tier).toLowerCase();
-                }
-                window.__fwColabStatusAt = Date.now();
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
-              }
-            })
-            .catch(() => {})
-            .finally(() => { window.__fwColabStatusFetching = false; });
+        // Start returns "starting" at once; poll /v1/colab/status until running, last_error, or the warm-up limit.
+        window.__fwColabWatchEveryMs = window.__fwColabWatchEveryMs || 3000; window.__fwColabWatchMaxMs = window.__fwColabWatchMaxMs || 360000;
+        const colabRerender = () => { if (typeof renderOverviewProviders === "function") renderOverviewProviders(); if (typeof renderProviders === "function") renderProviders(); };
+        const colabToast = (msg) => { if (typeof showToast === "function") showToast(msg); };
+        const colabStatusOf = (rt) => (rt && typeof rt.status === "string" ? rt.status.trim().toLowerCase() : "") || "unknown";
+        const colabSetRuntime = (next) => { window.__fwColabRuntime = next; colabRerender(); };
+        const colabPatch = (extra) => colabSetRuntime(Object.assign({}, window.__fwColabRuntime || {}, extra));
+        const colabHasStatus = (b) => Boolean(b && typeof b === "object" && typeof b.status === "string" && b.status.trim());
+        // Trust only keys a body carries: missing last_error clears the old one; missing status never means "running".
+        const colabMerge = function(prev, body, extra) {
+          const next = Object.assign({}, prev, body, extra || {}); if (!body || !Object.prototype.hasOwnProperty.call(body, "last_error")) delete next.last_error;
+          if (!colabHasStatus(body)) next.status = "unknown"; return next;
+        }; window.__fwFormatColabErr = function(data, status) {
+          const e = data && data.error, eo = Boolean(e) && typeof e === "object";
+          const code = eo && e.code ? String(e.code) : "", message = eo ? String(e.message || "") : (typeof e === "string" ? e : ""); const hints = {
+            unauthorized: "fw-daemon rejected the Web UI session; reload the page and sign in again", not_found: "this fw-daemon has no Colab API; update and restart fw-daemon",
+            method_not_allowed: "this fw-daemon build has an incompatible Colab API; update fw-daemon", invalid_request: "fw-daemon rejected the request; reload the Web UI",
+            invalid_json: "fw-daemon could not parse the request; reload the Web UI", colab_internal_error: "fw-daemon hit an internal Colab error; check the fw-daemon log",
+            colab_controller_unavailable: "fw-daemon cannot run the Colab launcher; check ~/.fleet-watch/tools/qwen4_colab_warm_server.py",
+            cu_cap_reached: "Colab CU cap reached; raise the Colab CU/day limit or wait for the daily reset", cu_budget_unknown: "Colab CU budget unknown; fw-daemon refuses to start fail-closed",
+            colab_state_conflict: "a Colab start, stop or local runner is still active; wait for it to finish",
+          }; const text = message || hints[code] || code || (status ? "fw-daemon returned no error details" : "no response from fw-daemon");
+          const tail = (code && text.indexOf(code) < 0 ? [code] : []).concat(status ? ["HTTP " + status] : []); return tail.length ? text + " [" + tail.join(", ") + "]" : text;
         };
-        window.__fwRenderColabControlsHtml = function() {
-          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
-          const st = String(rt.status || "unknown").toLowerCase();
-          const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null;
-          const selTier = window.__fwColabSelectedTier || activeTier || "t4";
-          const isRunning = st === "running";
-          const isStarting = st === "starting" || rt.busy === "starting";
-          const isStopping = rt.busy === "stopping";
-          const badgeColor = isRunning ? "var(--ok, #34d399)" : (isStarting ? "var(--amber, #fbbf24)" : "var(--ink-3, #94a3b8)");
-          const badgeText = isStopping
-            ? "Stopping…"
-            : (isStarting
-              ? ("Starting " + selTier.toUpperCase() + "…")
-              : (isRunning
-                ? ("Running · " + (activeTier || selTier).toUpperCase())
-                : (st === "stopped" ? "Stopped" : "Idle")));
-          const tiers = ["t4", "l4", "a100"];
-          const tierOpts = tiers.map((t) => '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
-          const startLabel = isStarting
-            ? "Starting…"
-            : (isRunning && activeTier && activeTier !== selTier
-              ? ("▶ Start " + selTier.toUpperCase())
-              : "▶ Start Colab");
-          const showStart = !isRunning || (activeTier && activeTier !== selTier);
-          const alwaysActive = Boolean(rt.always_active);
-          return (
+        // A superseded poll (newer fetch or failed guard()) never commits; each fetch aborts after __fwColabFetchTimeoutMs.
+        window.__fwRefreshColabStatus = function(force, guard) {
+          if (window.__fwColabStatusPromise && !force) return window.__fwColabStatusPromise; const fresh = window.__fwColabStatusAt && (Date.now() - window.__fwColabStatusAt) < 15000;
+          if (!force && fresh) return Promise.resolve(window.__fwColabRuntime); window.__fwColabStatusFetching = true;
+          const gen = window.__fwColabStatusGen = (window.__fwColabStatusGen || 0) + 1; const stale = () => gen !== window.__fwColabStatusGen || (typeof guard === "function" && !guard());
+          const ac = typeof AbortController === "function" ? new AbortController() : null;
+          const abortTimer = ac ? window.setTimeout(() => ac.abort(), window.__fwColabFetchTimeoutMs || 15000) : null;
+          const p = fetch("/v1/colab/status", ac ? { credentials: "same-origin", signal: ac.signal } : { credentials: "same-origin" })
+            .then(async (r) => {
+              const j = await r.json().catch(() => null); if (stale()) return null; const prev = window.__fwColabRuntime || {}; if (!r.ok || !j || typeof j !== "object") {
+                colabPatch({ status_error: "Colab status unavailable: " + window.__fwFormatColabErr(j, r.status) }); return null;
+              }
+              const next = colabMerge(prev, j, { busy: prev.busy || false, status_error: null });
+              if (j.gpu_tier && !window.__fwColabTierUserPicked) window.__fwColabSelectedTier = String(j.gpu_tier).toLowerCase(); window.__fwColabStatusAt = Date.now();
+              colabSetRuntime(next); return next;
+            })
+            .catch(() => { if (!stale()) colabPatch({ status_error: "Colab status unavailable: could not reach /v1/colab/status" }); return null; })
+            .finally(() => {
+              if (abortTimer != null) window.clearTimeout(abortTimer); window.__fwColabStatusFetching = false; if (window.__fwColabStatusPromise === p) window.__fwColabStatusPromise = null;
+            });
+          window.__fwColabStatusPromise = p; return p;
+        }; window.__fwStopColabWatch = function() {
+          if (window.__fwColabWatchTimer) window.clearTimeout(window.__fwColabWatchTimer); window.__fwColabWatchTimer = null;
+          window.__fwColabWatchToken = (window.__fwColabWatchToken || 0) + 1; if (window.__fwColabActionBusy === "watch") window.__fwColabActionBusy = false;
+        }; window.__fwWatchColabStart = function(tier) {
+          window.__fwStopColabWatch();
+          window.__fwColabActionBusy = "watch"; colabPatch({ busy: "starting" }); // Start/Stop stay locked until this poll ends
+          const token = window.__fwColabWatchToken, startedAt = Date.now(), live = () => token === window.__fwColabWatchToken;
+          const label = "Colab (" + String(tier || "").toUpperCase() + ")";
+          const end = (msg, extra) => { window.__fwColabActionBusy = false; colabPatch(Object.assign({ busy: false }, extra)); return colabToast(msg); }; const tick = function() {
+            window.__fwColabWatchTimer = null; if (!live()) return Promise.resolve(); return window.__fwRefreshColabStatus(true, live).then((rt) => {
+              if (!live()) return; const cur = window.__fwColabRuntime || {}, st = colabStatusOf(cur); if (cur.last_error) return end(label + " did not start: " + cur.last_error);
+              if (rt && st === "running") return end(label + " is running");
+              if (rt && st !== "starting") return end(label + " did not start: fw-daemon reports status \"" + st + "\" and no error");
+              if (Date.now() - startedAt >= window.__fwColabWatchMaxMs) {
+                const msg = label + " is still not running after " + Math.round(window.__fwColabWatchMaxMs / 60000) + " min; check ~/.fleet-watch/qwen4-*-colab-*-warm/last-error.txt";
+                return end(msg, { status_error: msg });
+              }
+              window.__fwColabWatchTimer = window.setTimeout(tick, window.__fwColabWatchEveryMs);
+            });
+          }; window.__fwColabWatchTimer = window.setTimeout(tick, window.__fwColabWatchEveryMs);
+        }; window.__fwRenderColabControlsHtml = function() {
+          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false }, st = colabStatusOf(rt);
+          const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null, selTier = window.__fwColabSelectedTier || activeTier || "t4";
+          const isRunning = st === "running", isStopping = rt.busy === "stopping" || st === "stopping", isStarting = st === "starting" || rt.busy === "starting";
+          // last_error is fw-daemon's reason; action_error a request this page could not complete; both survive refreshes.
+          const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · "), statusError = String(rt.status_error || "");
+          const lockHeld = !isStarting && !isStopping && /admission|teardown|unverified|lock/i.test(lastError); // a stale lock the daemon can clear
+          const isFailed = !isRunning && !isStarting && !isStopping && Boolean(lastError), shownTier = (activeTier || selTier).toUpperCase();
+          const badgeColor = isRunning ? "var(--ok, #34d399)" : (isStarting ? "var(--amber, #fbbf24)" : (isFailed ? "#f87171" : "var(--ink-3, #94a3b8)"));
+          const idleText = st === "stopped" ? "Stopped" : (st === "unknown" ? "Status unknown" : "Idle");
+          const badgeText = isStopping ? "Stopping…" : (isStarting ? "Starting " + shownTier + "…"
+            : (isRunning ? "Running · " + shownTier : (isFailed ? "Start failed" : idleText)));
+          const tierOpts = ["t4", "l4", "a100"].map((t) => '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
+          const startLabel = isStarting ? "Starting…" : (isRunning && activeTier && activeTier !== selTier
+            ? ("▶ Start " + selTier.toUpperCase()) : (isFailed ? "▶ Retry Colab" : "▶ Start Colab"));
+          const showStart = !isRunning || (activeTier && activeTier !== selTier), alwaysActive = Boolean(rt.always_active);
+          const btnStyle = "min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;";
+          const noteStyle = "flex-basis:100%;font-size:11px;line-height:1.35;overflow-wrap:anywhere;"; return (
             '<div class="colab-ctrl-row" data-colab-ctrl-row style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.08);">' +
-              '<span style="display:inline-flex;align-items:center;gap:6px;font-size:11px;font-family:var(--font-mono,monospace);color:' + badgeColor + ';">' +
-                '<span style="width:7px;height:7px;border-radius:999px;background:' + badgeColor + ';display:inline-block;"></span>' +
-                escapeHtml(badgeText) +
+              '<span data-colab-badge style="display:inline-flex;align-items:center;gap:6px;font-size:11px;font-family:var(--font-mono,monospace);color:' + badgeColor + ';">' +
+                '<span style="width:7px;height:7px;border-radius:999px;background:' + badgeColor + ';display:inline-block;"></span>' + escapeHtml(badgeText) +
               '</span>' +
               '<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                 '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-family:var(--font-mono,monospace);color:var(--ink-2);cursor:pointer;padding:0 6px;min-height:26px;border-radius:999px;border:1px solid rgba(255,255,255,0.12);" title="Keep Colab warm 24/7 (always_active)">' +
-                  '<input type="checkbox" data-colab-always-active' + (alwaysActive ? ' checked' : '') + ' style="margin:0;accent-color:var(--accent,#a855f7);cursor:pointer;">' +
-                  '<span>24/7</span>' +
+                  '<input type="checkbox" data-colab-always-active' + (alwaysActive ? ' checked' : '') + ' style="margin:0;accent-color:var(--accent,#a855f7);cursor:pointer;"><span>24/7</span>' +
                 '</label>' +
                 '<select class="tool-select" data-colab-tier-select aria-label="Colab GPU tier" style="min-height:26px;height:26px;padding:0 20px 0 8px;border-radius:999px;font-size:11px;font-family:var(--font-mono,monospace);line-height:1;">' +
                   tierOpts +
                 '</select>' +
-                (showStart
-                  ? '<button type="button" class="mini-btn is-accent" data-colab-action="start"' + (isStarting || isStopping ? ' disabled' : '') + ' style="min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;">' + escapeHtml(startLabel) + '</button>'
-                  : '') +
-                (isRunning
-                  ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled' : '') + ' style="min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;border-color:rgba(248,113,113,0.45);color:#fca5a5;">' + (isStopping ? "Stopping…" : "■ Stop Colab") + '</button>'
-                  : '') +
+                (showStart ? '<button type="button" class="mini-btn is-accent" data-colab-action="start"' +
+                  (isStarting || isStopping ? ' disabled aria-busy="true"' : '') + ' style="' + btnStyle + '">' + escapeHtml(startLabel) + '</button>' : '') +
+                (isRunning ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled aria-busy="true"' : '') +
+                  ' style="' + btnStyle + 'border-color:rgba(248,113,113,0.45);color:#fca5a5;">' + (isStopping ? "Stopping…" : "■ Stop Colab") + '</button>' : '') +
+                (lockHeld ? '<button type="button" class="mini-btn" data-colab-action="clear-lock" style="' + btnStyle +
+                  '" title="Remove a stale Colab admission/teardown lock (refused while a local runner is active)">Clear Lock</button>' : '') +
               '</div>' +
+              (lastError ? '<div data-colab-last-error role="alert" style="' + noteStyle + 'color:#fca5a5;">' + escapeHtml(lastError) + '</div>' : '') +
+              (statusError ? '<div data-colab-status-error role="status" style="' + noteStyle + 'color:var(--amber, #fbbf24);">' + escapeHtml(statusError) + '</div>' : '') +
             '</div>'
           );
         };
-        window.__fwFormatColabErr = function(data, status) {
-          const e = data && data.error;
-          if (e && typeof e === "object") return String(e.message || e.code || ("HTTP " + status));
-          if (e) return String(e);
-          return "HTTP " + status;
+        // Sends one Colab request: { res, data } (data null for a non-JSON body) or { res: null } when fw-daemon is unreachable.
+        const colabPost = function(path, body, method) {
+          const init = { method: method || "POST", credentials: "same-origin" };
+          if (body) Object.assign(init, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return fetch(path, init)
+            .then(async (res) => ({ res: res, data: await res.json().catch(() => null) }), () => ({ res: null, data: null }));
         };
-        window.__fwBindColabControls = function(root) {
-          if (!root) return;
-          root.querySelectorAll("[data-colab-always-active]").forEach((cb) => {
-            cb.addEventListener("click", (e) => e.stopPropagation());
-            cb.addEventListener("change", async (e) => {
-              e.stopPropagation();
-              const nextVal = Boolean(cb.checked);
-              const prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
-              cb.disabled = true;
-              window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
-              try {
-                const res = await fetch("/v1/colab/settings", {
-                  method: "PATCH",
-                  credentials: "same-origin",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ always_active: nextVal })
-                });
-                const data = await res.json().catch(() => ({}));
-                if (res.ok) {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, data, { always_active: typeof data.always_active === "boolean" ? data.always_active : nextVal });
-                  window.__fwColabStatusAt = Date.now();
-                  if (typeof showToast === "function") showToast("Colab 24/7 " + (nextVal ? "enabled" : "disabled"));
-                } else {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal });
-                  cb.checked = prevVal;
-                  if (typeof showToast === "function") showToast("Could not update Colab 24/7 (" + window.__fwFormatColabErr(data, res.status) + ")");
-                }
-              } catch (_) {
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal });
-                cb.checked = prevVal;
-                if (typeof showToast === "function") showToast("Could not reach /v1/colab/settings");
-              } finally {
-                cb.disabled = false;
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
+        const colabFail = function(verb, what, path, base, res, data) {
+          if (res && res.ok) return false; const msg = res ? window.__fwFormatColabErr(data, res.status) : "";
+          colabSetRuntime(Object.assign(base, { action_error: res ? verb + " refused: " + msg : verb + " failed: could not reach fw-daemon at " + path }));
+          colabToast(res ? "Could not " + what + ": " + msg : "Could not reach " + path + "; is fw-daemon running?"); return true;
+        }; window.__fwColabStartAction = async function(tier) {
+          if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "start"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
+          // A rejected start restores the pre-click state; it never leaves "starting" behind.
+          const restored = Object.assign({}, prev, { busy: false }, colabStatusOf(prev) === "starting" ? { status: "unknown" } : {});
+          const pending = Object.assign({}, prev, { status: "starting", busy: "starting", gpu_tier: tier, status_error: null, action_error: null });
+          delete pending.last_error; colabSetRuntime(pending); colabToast("Starting Colab (" + tier.toUpperCase() + ")…");
+          let watch = false; const { res, data } = await colabPost("/v1/colab/start", { tier: tier });
+          window.__fwColabActionBusy = false; // a status poll started below re-takes the lock until it ends
+          if (!colabFail("Start", "start Colab", "/v1/colab/start", restored, res, data) && !colabHasStatus(data)) {
+            const why = "Colab start returned no status (HTTP " + res.status + "); checking /v1/colab/status";
+            colabSetRuntime(Object.assign({}, restored, { status: "unknown", status_error: why })); colabToast("Colab start sent, but fw-daemon returned no status; checking…"); watch = true;
+          } else if (res && res.ok) {
+            const next = colabMerge(prev, data, { busy: false, status_error: null }); const st = colabStatusOf(next), label = "Colab (" + String(next.gpu_tier || tier).toUpperCase() + ")";
+            window.__fwColabStatusAt = Date.now(); colabSetRuntime(next); watch = !next.last_error && st !== "running";
+            colabToast(label + (next.last_error ? " did not start: " + next.last_error : (st === "running" ? " is running"
+              : (st === "starting" ? " is starting; warm-up can take a few minutes" : " start returned status \"" + st + "\"; checking…"))));
+          }
+          if (watch) window.__fwWatchColabStart(tier);
+          else await window.__fwRefreshColabStatus(true); return true;
+        }; window.__fwColabStopAction = async function() {
+          if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "stop"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
+          colabSetRuntime(Object.assign({}, prev, { busy: "stopping", action_error: null })); colabToast("Stopping Colab…"); const { res, data } = await colabPost("/v1/colab/stop");
+          window.__fwColabActionBusy = false; const after = Object.assign({}, prev, { busy: false });
+          if (!colabFail("Stop", "stop Colab", "/v1/colab/stop", after, res, data) && !colabHasStatus(data)) {
+            const why = "Colab stop returned no status (HTTP " + res.status + "); checking /v1/colab/status"; colabSetRuntime(Object.assign(after, { status: "unknown", status_error: why }));
+            colabToast("Colab stop sent, but fw-daemon returned no status; checking…");
+          } else if (res && res.ok) {
+            const next = colabMerge(prev, data, { busy: false, status_error: null }), st = colabStatusOf(next); window.__fwColabStatusAt = Date.now(); colabSetRuntime(next);
+            colabToast(st === "stopped" ? "Colab stopped" : (st === "stopping" ? "Colab is stopping…" : "Colab stop returned status \"" + st + "\""));
+            // "stopping" until teardown is verified: poll (lock held) until it settles.
+            for (let t0 = Date.now(), n = st; n === "stopping" && Date.now() - t0 < window.__fwColabWatchMaxMs; n = colabStatusOf(window.__fwColabRuntime)) {
+              window.__fwColabActionBusy = "stop"; await new Promise((r) => window.setTimeout(r, window.__fwColabWatchEveryMs)); await window.__fwRefreshColabStatus(true);
+            }
+            window.__fwColabActionBusy = false;
+          }
+          await window.__fwRefreshColabStatus(true); return true;
+        };
+        window.__fwColabClearLockAction = async function() {
+          if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "clear-lock"; const prev = Object.assign({}, window.__fwColabRuntime || {});
+          const { res, data } = await colabPost("/v1/colab/clear-lock", {}); window.__fwColabActionBusy = false;
+          if (!colabFail("Clear lock", "clear the Colab lock", "/v1/colab/clear-lock", Object.assign({}, prev, { busy: false }), res, data)) {
+            window.__fwColabStatusAt = Date.now(); colabSetRuntime(colabMerge(prev, data, { busy: false, status_error: null, action_error: null })); colabToast("Colab lock cleared");
+          }
+          await window.__fwRefreshColabStatus(true); return true;
+        }; window.__fwBindColabControls = function(root) {
+          if (!root) return; root.querySelectorAll("[data-colab-always-active]").forEach((cb) => {
+            cb.addEventListener("click", (e) => e.stopPropagation()); cb.addEventListener("change", async (e) => {
+              e.stopPropagation(); const nextVal = Boolean(cb.checked), prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
+              cb.disabled = true; window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
+              const { res, data } = await colabPost("/v1/colab/settings", { always_active: nextVal }, "PATCH"); const body = data || {}; if (res && res.ok) {
+                const on = typeof body.always_active === "boolean" ? body.always_active : nextVal;
+                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, body, { always_active: on }); window.__fwColabStatusAt = Date.now();
+                colabToast("Colab 24/7 " + (nextVal ? "enabled" : "disabled"));
+              } else {
+                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal }); cb.checked = prevVal;
+                colabToast(res ? "Could not update Colab 24/7: " + window.__fwFormatColabErr(data, res.status)
+                  : "Could not reach /v1/colab/settings; is fw-daemon running?");
               }
+              cb.disabled = false; colabRerender();
             });
-          });
-          root.querySelectorAll("[data-colab-tier-select]").forEach((sel) => {
+          }); root.querySelectorAll("[data-colab-tier-select]").forEach((sel) => {
             sel.addEventListener("change", (e) => {
-              window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase();
-              window.__fwColabTierUserPicked = true;
-              if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-              if (typeof renderProviders === "function") renderProviders();
+              window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase(); window.__fwColabTierUserPicked = true; colabRerender();
             });
-          });
-          root.querySelectorAll("[data-colab-action]").forEach((btn) => {
-            btn.addEventListener("click", async (e) => {
-              e.stopPropagation();
-              const action = btn.getAttribute("data-colab-action");
-              const tier = window.__fwColabSelectedTier || "t4";
-              if (action === "start") {
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { status: "starting", busy: "starting" });
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
-                if (typeof showToast === "function") showToast("Starting Colab (" + tier.toUpperCase() + ")…");
-                try {
-                  const res = await fetch("/v1/colab/start", {
-                    method: "POST",
-                    credentials: "same-origin",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ tier: tier })
-                  });
-                  const data = await res.json().catch(() => ({}));
-                  if (res.ok) {
-                    window.__fwColabRuntime = Object.assign({}, data, { busy: false });
-                    window.__fwColabStatusAt = Date.now();
-                    if (typeof showToast === "function") showToast("Colab (" + String(data.gpu_tier || tier).toUpperCase() + ") is " + (data.status || "running"));
-                  } else {
-                    window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                    if (typeof showToast === "function") showToast("Could not start Colab (" + window.__fwFormatColabErr(data, res.status) + ")");
-                  }
-                } catch (_) {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                  if (typeof showToast === "function") showToast("Could not reach /v1/colab/start");
-                }
-                window.__fwRefreshColabStatus(true);
-              } else if (action === "stop") {
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: "stopping" });
-                if (typeof renderOverviewProviders === "function") renderOverviewProviders();
-                if (typeof renderProviders === "function") renderProviders();
-                if (typeof showToast === "function") showToast("Stopping Colab…");
-                try {
-                  const res = await fetch("/v1/colab/stop", {
-                    method: "POST",
-                    credentials: "same-origin"
-                  });
-                  const data = await res.json().catch(() => ({}));
-                  if (res.ok) {
-                    window.__fwColabRuntime = Object.assign({}, data, { status: data.status || "stopped", busy: false });
-                    window.__fwColabStatusAt = Date.now();
-                    if (typeof showToast === "function") showToast("Colab stopped");
-                  } else {
-                    window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                    if (typeof showToast === "function") showToast("Could not stop Colab (" + window.__fwFormatColabErr(data, res.status) + ")");
-                  }
-                } catch (_) {
-                  window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { busy: false });
-                  if (typeof showToast === "function") showToast("Could not reach /v1/colab/stop");
-                }
-                window.__fwRefreshColabStatus(true);
-              }
+          }); root.querySelectorAll("[data-colab-action]").forEach((btn) => {
+            btn.addEventListener("click", (e) => {
+              e.stopPropagation(); if (btn.disabled || window.__fwColabActionBusy) return; const action = btn.getAttribute("data-colab-action"); btn.disabled = true;
+              if (action === "start") window.__fwColabStartAction(window.__fwColabSelectedTier || "t4");
+              else if (action === "stop") window.__fwColabStopAction();
+              else if (action === "clear-lock") window.__fwColabClearLockAction();
             });
           });
         };
       }
+      /* fw-colab-controls:end */
       if (typeof window.__fwRefreshColabStatus === "function") {
         window.__fwRefreshColabStatus(false);
       }
@@ -43145,15 +43257,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     state.machines = buildLiveMachines(data);
     populateComposerComputers((data && data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : []);
 
-    // Sync real hooks -> safety & proEnv
     const hooks = data.hooks || {};
-    const hookMods = Array.isArray(hooks.modules) ? hooks.modules : [];
-    const byKey = {};
-    hookMods.forEach((m) => { byKey[m.key] = !!m.enabled; });
-    state.hooksEnabled = hooks.enabled !== false;
-    state.safety.protectFiles = byKey.guard_paths != null ? byKey.guard_paths : true;
-    state.safety.confirmLive = byKey.guard_protected_branches != null ? byKey.guard_protected_branches : true;
-    state.safety.redactSecrets = byKey.guard_commands != null ? byKey.guard_commands : true;
+    const hookMods = guardModules(hooks);
 
     // Real audit log from run-log.jsonl
     const rawAudit = Array.isArray(data.audit_log) ? data.audit_log : [];
@@ -43257,13 +43362,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         cron: "native Rust :39180 · live poll 5s",
         active: true,
         next: "poll " + fmtClockShort(data.generated_at)
-      },
-      {
-        id: "live-auto-clear",
-        name: "Coordinator Auto-Clear / Auto-Restore",
-        cron: "hooks-config.json · role:" + (hooks.role || "coordinator"),
-        active: !!(byKey.auto_clear && byKey.auto_restore),
-        next: (hooks.active_count || 0) + "/" + (hooks.total_count || 0) + " hooks ON"
       }
     ];
 
@@ -43277,8 +43375,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     ].concat(hookMods.map((m) => ({
       id: "hk-" + m.key,
       name: "hook/" + m.key,
-      desc: m.desc,
-      enabled: !!m.enabled
+      desc: "Guard preference · enforcement unverified",
+      guard: true,
+      enabled: m.enabled
     })));
 
     // Real installed skills
@@ -43336,7 +43435,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     const safetyFp = state.hooksEnabled + "|" + fwSliceFingerprint({
-      safety: state.safety,
+      cached: liveUsingCachedSnapshot,
       hooks: data && data.hooks,
       audit: state.audit
     });
@@ -43389,9 +43488,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (btn) btn.classList.add("is-loading");
     try {
       const url = "/api/live" + (force ? ("?refresh=1&t=" + Date.now()) : "");
-      const res = await fetch(url, { cache: "no-store", credentials: "same-origin" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
+      const { data } = await fwPanelRead(url);
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveLastFetchOkMs = Date.now();
       liveConsecutiveErrors = 0;
@@ -43438,6 +43535,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveConsecutiveErrors += 1;
       liveFetchErr = String(err && err.message ? err.message : err);
+      liveRenderFp.snapshot = liveRenderFp.safety = null;
+      renderGuardSettings();
       const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
       const markedOffline = browserOffline || liveConsecutiveErrors >= LIVE_OFFLINE_FAILURE_THRESHOLD;
       if (markedOffline) {
@@ -50395,7 +50494,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     bar.append(st, btns);
     sec.appendChild(bar);
 
-    // Insert unified Routing Rules panel right before Recent Hook Audit
+    // Insert unified Routing Rules panel right before Recent Run Log
     const auditPanel = document.querySelector('#tab-safety [data-min-id="safety-audit"]');
     if (auditPanel && auditPanel.parentElement) auditPanel.parentElement.insertBefore(sec, auditPanel);
     else tab.appendChild(sec);
@@ -55862,7 +55961,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   window.addEventListener("fw-tab-change", (ev) => {
     const tab = ev && ev.detail && ev.detail.tab;
     if (tab === "project" || tab === "projects" || tab === "overview") {
-      if (connected) syncProjects(); else hydrateProjectsFromDaemonWorkspaces();
+      fwAfterPaint(() => connected ? syncProjects() : hydrateProjectsFromDaemonWorkspaces());
     }
   });
 
@@ -55877,7 +55976,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     let pulling = false;
     let refreshing = false;
     let deltaY = 0;
-
     const pill = document.createElement("div");
     pill.id = "fwPullToRefreshPill";
     pill.setAttribute("aria-live", "polite");
@@ -55889,12 +55987,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       "transition:transform 280ms cubic-bezier(0.22,1,0.36,1),opacity 220ms ease;";
     pill.textContent = "Pull to refresh";
     document.body.appendChild(pill);
-
     function isAtTop() {
       const scroller = document.scrollingElement || document.documentElement;
       return (window.scrollY || (scroller && scroller.scrollTop) || 0) <= 0;
     }
-
     // Shared with the version watcher. Some sheets use hidden instead of is-open.
     window.__fwHasOpenOverlay = () => !!document.querySelector(
       "dialog[open], [role='dialog'].is-open, #settingsBackdrop.is-open, .settings-backdrop.is-open, " +
@@ -55902,7 +55998,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ".fw-mode-picker-backdrop:not([hidden]), .fw-cmd-backdrop:not([hidden]), .fw4-overlay, " +
       ".orch-delegate-sheet:not([hidden]), #orchPage.has-side-drawer"
     );
-
     function ownsScroll(target) {
       if (target?.closest?.("dialog, [role='dialog'], .settings-backdrop, .sheet-backdrop, .settings-sheet, " +
           ".fw-chats-sidebar, .inbox-drawer, .orch-t3-drawer, .orch-delegate-sheet, .bottom-nav")) return true;
@@ -55911,18 +56006,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       return false;
     }
-
     function gestureClaimed(ev) {
       return ev.defaultPrevented || window.__fwSwipeAxisLock === "h" || window.__fwOrbDragging;
     }
-
     function cancelPull() {
       pulling = false;
       deltaY = 0;
       pill.style.opacity = "0";
       pill.style.transform = "translateX(-50%)";
     }
-
     window.addEventListener("touchstart", (ev) => {
       if (refreshing) return;
       if (pulling) cancelPull();
@@ -55936,7 +56028,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       deltaY = 0;
       pulling = true;
     }, { passive: true });
-
     window.addEventListener("touchmove", (ev) => {
       if (!pulling) return;
       if (ev.touches.length !== 1 || gestureClaimed(ev) || !isAtTop()) return cancelPull();
@@ -55947,7 +56038,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       pill.style.transform = "translate(-50%," + Math.round(deltaY / 4) + "px)";
       pill.textContent = deltaY >= PULL_THRESHOLD_PX ? "Release to refresh" : "Pull to refresh";
     }, { passive: true });
-
     window.addEventListener("touchcancel", cancelPull, { passive: true });
     window.addEventListener("touchend", (ev) => {
       if (!pulling) return;
@@ -56094,13 +56184,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
+  let projectSync = null;
   function syncProjects() {
     if (!connected) return Promise.resolve();
-    return serialize(async () => {
+    if (projectSync) return projectSync;
+    projectSync = serialize(async () => {
       const data = await requestProject("GET");
       if (!Array.isArray(data.projects)) throw new Error("Invalid project response");
-      roots = data.roots || [];
-      populateRoots();
+      const nextRoots = data.roots || [];
+      if (JSON.stringify(roots) !== JSON.stringify(nextRoots)) {
+        roots = nextRoots;
+        populateRoots();
+      }
+      if (!dirty.size && projects.length === data.projects.length &&
+          data.projects.every((p, i) => p.revision && p.id === projects[i].id && p.revision === projects[i].revision)) return;
       const remote = new Map(data.projects.map(p => [p.id, projectRecord(p)]));
       for (const local of [...projects]) {
         const existing = remote.get(local.id);
@@ -56132,6 +56229,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       cacheProjects();
       renderAll();
     });
+    const clear = () => { projectSync = null; };
+    projectSync.then(clear, clear);
+    return projectSync;
   }
 
   async function addProject(raw) {
@@ -56387,12 +56487,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const allCount = byId("fwProjectsAllCount");
     const archivedFilterBtn = byId("fwProjFilterArchivedBtn");
     if (!allGrid) return;
-
     const archivedCount = projects.filter((p) => !!p.archived).length;
     if (archivedFilterBtn) {
       archivedFilterBtn.textContent = archivedCount > 0 ? ("Archived (" + archivedCount + ")") : "Archived";
     }
-
     let list = projects.slice();
     if (activeFilter === "archived") {
       list = list.filter((p) => !!p.archived);
@@ -56402,7 +56500,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       else if (activeFilter === "active") list = list.filter((p) => p.status === "active");
       else if (activeFilter === "goal") list = list.filter((p) => p.status === "goal");
     }
-
     list.sort((a, b) => {
       if (activeSort === "name") return a.name.localeCompare(b.name);
       if (activeSort === "prio") return comparePriority(a, b);
@@ -56410,7 +56507,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (pinDiff !== 0) return pinDiff;
       return comparePriority(a, b);
     });
-
     const pinned = projects.filter((p) => !p.archived && p.pinnedProject).sort(comparePriority);
     if (pinnedWrap && pinnedGrid) {
       pinnedWrap.classList.toggle("fw-proj-hidden", !pinned.length || activeFilter === "goal" || activeFilter === "archived");
@@ -56418,7 +56514,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       pinnedGrid.innerHTML = pinned.map(projectCardHtml).join("");
       wireCardEvents(pinnedGrid);
     }
-
     if (allCount) allCount.textContent = list.length + " shown";
     allGrid.innerHTML = list.length
       ? list.map(projectCardHtml).join("")
@@ -56502,7 +56597,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-
     const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const t = reducedMotion ? 0 : (nowMs || 0) * 0.001;
     if (!projOrbitState.dragging && !reducedMotion) {
@@ -56510,24 +56604,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     projOrbitState.yaw += (projOrbitState.targetYaw - projOrbitState.yaw) * 0.1;
     projOrbitState.pitch += (projOrbitState.targetPitch - projOrbitState.pitch) * 0.1;
-
     const cs = getComputedStyle(document.documentElement);
     const inkColor = (cs.getPropertyValue("--ink") || "#e8eefc").trim();
     const isLight = document.documentElement.dataset.theme === "light" ||
       document.documentElement.getAttribute("data-theme") === "light" ||
       document.body.classList.contains("theme-light") ||
       (cs.getPropertyValue("--orb-bg-inset") || "").toLowerCase().includes("#f");
-
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
-
     const cx = w * 0.5;
     const cy = h * 0.52;
     const minDim = Math.min(w, h);
     const innerR = minDim * 0.34;
     const outerR = minDim * 0.54;
-
     // Subtle Orbis ambient starfield dust
     for (let i = 0; i < projOrbitState.stars.length; i += 1) {
       const s = projOrbitState.stars[i];
@@ -56537,7 +56627,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
       ctx.fill();
     }
-
     // Draw tilted 3D orbital rings (matching Orbis multi-ring instrument aesthetic)
     const ringSpecs = [
       { r: innerR, color: isLight ? "rgba(37,99,235,0.28)" : "rgba(96,165,250,0.34)", dash: [] },
@@ -56559,7 +56648,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ctx.stroke();
       ctx.restore();
     }
-
     const corePt = projectOrbit3D(0, 0, 0, projOrbitState.yaw, projOrbitState.pitch, cx, cy);
     const threads = (p.threads || []).slice(0, 10);
     const queue = p.queue || [];
@@ -56593,7 +56681,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         pt
       });
     });
-
     queue.forEach((q, i) => {
       const ang = (i / Math.max(1, queue.length)) * Math.PI * 2 - t * 0.16 + 0.45;
       const bob = Math.cos(t * 1.2 + i * 1.1) * 5;
@@ -56610,7 +56697,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         pt
       });
     });
-
     // Luminous curved orbital links + animated data packets (like Orbis)
     for (let i = 1; i < nodes.length; i += 1) {
       const n = nodes[i];
@@ -56624,7 +56710,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ctx.strokeStyle = hexToRgba(n.color, isHover ? 0.92 : (n.active ? depthAlpha + 0.18 : depthAlpha * 0.72));
       ctx.lineWidth = isHover ? 2.1 : (n.active ? 1.45 : 1.0);
       ctx.stroke();
-
       if (n.active || isHover) {
         const u = ((t * 0.55 + i * 0.27) % 1 + 1) % 1;
         const inv = 1 - u;
@@ -56640,17 +56725,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ctx.fill();
       }
     }
-
     // Depth-sort back-to-front so front orbs render cleanly above back orbs
     nodes.sort((a, b) => b.pt.z - a.pt.z);
     projOrbitState.projected = [];
-
     for (const n of nodes) {
       const r = Math.max(4, n.radius * n.pt.scale * 1.15);
       const isHover = projOrbitState.hoverId === n.id;
       const depthFade = Math.max(0.55, Math.min(1, 0.88 - n.pt.z / 520));
       projOrbitState.projected.push({ id: n.id, x: n.pt.x, y: n.pt.y, r: Math.max(12, r + 6), node: n });
-
       // Additive glow aura sprite
       const glowR = r * (n.kind === "core" ? 3.1 : isHover ? 3.0 : 2.35);
       const aura = ctx.createRadialGradient(n.pt.x, n.pt.y, r * 0.2, n.pt.x, n.pt.y, glowR);
@@ -56661,7 +56743,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ctx.beginPath();
       ctx.arc(n.pt.x, n.pt.y, glowR, 0, Math.PI * 2);
       ctx.fill();
-
       // Animated pulse corona ring on core & active/hovered nodes
       if (n.kind === "core" || n.active || isHover) {
         const pulse = (t * 0.9 + (n.kind === "core" ? 0 : 0.4)) % 1;
@@ -56672,7 +56753,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ctx.lineWidth = isHover ? 1.6 : 1.1;
         ctx.stroke();
       }
-
       // 3D-shaded Orbis glass sphere with specular highlight
       const sphereGrad = ctx.createRadialGradient(
         n.pt.x - r * 0.34, n.pt.y - r * 0.34, r * 0.1,
@@ -56685,12 +56765,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ctx.beginPath();
       ctx.arc(n.pt.x, n.pt.y, r, 0, Math.PI * 2);
       ctx.fill();
-
       // Crisp glass rim
       ctx.strokeStyle = hexToRgba(n.color, isHover ? 1 : 0.82 * depthFade);
       ctx.lineWidth = n.kind === "core" ? 1.6 : (isHover ? 1.5 : 1.0);
       ctx.stroke();
-
       // Label for core, threads, or hovered node
       if (n.kind === "core" || n.kind === "thread" || isHover) {
         ctx.font = (n.kind === "core" ? "700 10.5px " : "500 9.5px ") + "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
@@ -56699,9 +56777,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         ctx.fillText(n.label, n.pt.x, n.pt.y + r + 13);
       }
     }
-
     ctx.restore();
-
     const projTabPanel = canvas.closest ? canvas.closest(".tab-panel") : null;
     const projTabActive = !projTabPanel || projTabPanel.classList.contains("is-active");
     if (!reducedMotion && projOrbitState.visible && projTabActive && !document.hidden) {
@@ -56718,7 +56794,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const tooltip = byId("fwProjOrbisTooltip");
     if (!canvas || !stage) return;
     projOrbitState.wired = true;
-
     function hitTest(clientX, clientY) {
       const rect = canvas.getBoundingClientRect();
       const x = clientX - rect.left;
@@ -56730,7 +56805,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       return null;
     }
-
     function updateTooltip(hit) {
       if (!tooltip) return;
       if (!hit) {
@@ -56743,7 +56817,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       tooltip.style.top = Math.max(46, hit.y - 8) + "px";
       tooltip.classList.add("is-visible");
     }
-
     canvas.addEventListener("pointerdown", (ev) => {
       projOrbitState.dragging = true;
       projOrbitState.lastX = ev.clientX;
@@ -56754,7 +56827,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       projOrbitState.hoverId = hit ? hit.id : null;
       updateTooltip(hit);
     });
-
     canvas.addEventListener("pointermove", (ev) => {
       if (projOrbitState.dragging) {
         const dx = ev.clientX - projOrbitState.lastX;
@@ -56771,7 +56843,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       canvas.classList.toggle("is-hovering", !!hit);
       updateTooltip(hit);
     });
-
     const endDrag = () => {
       projOrbitState.dragging = false;
       canvas.classList.remove("is-dragging");
@@ -56784,7 +56855,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       canvas.classList.remove("is-hovering");
       updateTooltip(null);
     });
-
     const syncProjOrbitLoop = () => {
       const tabPanel = stage.closest ? stage.closest(".tab-panel") : null;
       const active = !document.hidden && projOrbitState.visible && (!tabPanel || tabPanel.classList.contains("is-active"));
@@ -56988,7 +57058,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function renderDetail() {
     const p = projects.find((x) => x.id === activeProjectId);
     if (!p) return;
-
     renderDetailPriority(p);
     window.fwReplySettings.mountProject(byId("fwProjectReplySettings"), p.id);
     if (byId("fwProjDetTitle")) byId("fwProjDetTitle").textContent = p.name;
@@ -56997,7 +57066,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (byId("fwProjContinue")) byId("fwProjContinue").disabled = !p.mainThreadId;
     syncProjectModeControls();
     if (byId("fwProjDetGoalInput")) byId("fwProjDetGoalInput").value = p.goal || "";
-
     const pinProj = byId("fwProjDetPinProjBtn");
     if (pinProj) {
       pinProj.classList.toggle("is-pinned", !!p.pinnedProject);
@@ -57013,7 +57081,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       archDet.classList.toggle("is-pinned", !!p.archived);
       archDet.innerHTML = PROJ_ARCHIVE_SVG + "<span>" + (p.archived ? "Restore Project" : "Archive") + "</span>";
     }
-
     // Section filter
     document.querySelectorAll("#fwProjectDetailView [data-proj-card]").forEach((card) => {
       const sec = card.getAttribute("data-proj-card");
@@ -57022,9 +57089,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     document.querySelectorAll("#fwProjDetailSectionPills [data-proj-sec]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.getAttribute("data-proj-sec") === activeDetailSection);
     });
-
     renderQueue(p);
-
     // Timeline
     const tList = byId("fwProjTimelineList");
     const doneMiles = (p.timeline || []).filter((m) => m.status === "done").length;
@@ -57053,7 +57118,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         });
       });
     }
-
     // Design Docs
     const dList = byId("fwProjDocsList");
     if (byId("fwProjDocsCount")) byId("fwProjDocsCount").textContent = (p.docs || []).length + " docs";
@@ -57077,7 +57141,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         });
       });
     }
-
     // Rules (Override Total Rules)
     const rList = byId("fwProjRulesList");
     if (rList) {
@@ -57112,7 +57175,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         });
       });
     }
-
     // Threads
     const thList = byId("fwProjThreadsList");
     const associated = p.mainThreadId
@@ -57139,7 +57201,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         });
       });
     }
-
     // Prompter
     if (byId("fwProjPrompterTarget")) {
       const ovCount = (p.rules || []).filter((r) => r.enabled).length;
@@ -57168,7 +57229,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         pLog.append(row);
       });
     }
-
     renderVisualizer(p);
   }
 
@@ -58580,7 +58640,6 @@ function subsCardPreview(item) {
     title.className = "fw-ti-node-title";
     title.textContent = sub.title || sub.thread_id;
     left.append(led, title);
-
     const right = document.createElement("div");
     right.className = "fw-ti-node-meta";
     const tsText = fmtThreadTime(sub);
@@ -58599,11 +58658,9 @@ function subsCardPreview(item) {
     sTag.className = "tag mono " + classifySubStatus(sub).tone;
     sTag.textContent = classifySubStatus(sub).label;
     right.append(pTag, sTag);
-
     row.append(left, right);
     row.addEventListener("click", () => loadDetail(sub.thread_id || sub.subagent_id));
     wrap.appendChild(row);
-
     const kids = (sub.children || []).filter((c) => currentFilter === "all" || (currentFilter === "running" ? c.status === "running" : c.status !== "running"));
     if (kids.length && depth < 3) {
       const subList = document.createElement("div");
@@ -58709,7 +58766,6 @@ function subsCardPreview(item) {
     const chevron = span("fw-agent-chevron", "›");
     chevron.setAttribute("aria-hidden", "true");
     header.append(dot, name, span("fw-agent-status", "· " + statusLabels[status]), timer, chevron);
-
     const provider = agentProviders.find(([pattern]) => pattern.test(node.provider || node.model || ""));
     const titleCase = (value) => value.charAt(0).toUpperCase() + value.slice(1);
     const model = String(node.model || "Unknown model")
@@ -58751,10 +58807,13 @@ function subsCardPreview(item) {
             body: "{}"
           });
           if (!response.ok) throw new Error("Stop failed");
+          fwPanelReadsInvalidate();
           const data = await response.json();
           if (!data.delegate || data.delegate.id !== node.delegate_id || agentStatus(data.delegate) === "working") {
             throw new Error("Stop was not confirmed");
           }
+          inspectorVersion = null;
+          threadLoadSequence += 1;
           const latest = agents.find((agent) => agent.delegate_id === node.delegate_id) || node;
           Object.assign(latest, data.delegate, { status: agentStatus(data.delegate) });
         } catch (_) {
@@ -58879,7 +58938,6 @@ function subsCardPreview(item) {
     });
     banner.append(bInfo, bInspect);
     stream.appendChild(banner);
-
     const msgs = Array.isArray(th.messages) ? th.messages : [];
     if (!msgs.length) {
       const empty = document.createElement("div");
@@ -59169,7 +59227,6 @@ function subsCardPreview(item) {
         empty.textContent = "No conversation output recorded yet for this thread.";
         body.appendChild(empty);
       }
-
       if (th.children && th.children.length) {
         const subList = document.createElement("div");
         subList.className = "fw-ti-sub-list";
@@ -59191,26 +59248,39 @@ function subsCardPreview(item) {
     else loadThreads();
   };
 
+  let inspectorVersion;
   async function loadThreads() {
     const request = ++threadLoadSequence;
     if (meta) meta.textContent = "Refreshing…";
+    if (!body.firstChild) body.textContent = "Loading threads…";
     try {
-      const [res, delRes] = await Promise.all([
-        fetch("/api/threads?limit=40", { credentials: "same-origin", cache: "no-store" }),
-        fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
+      const [threadsRead, delegatesRead] = await Promise.allSettled([
+        fwPanelRead("/api/threads?limit=40"), fwPanelRead("/v1/delegates?limit=500")
       ]);
-      const data = await res.json().catch(() => ({})) || {};
-      const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
       if (request !== threadLoadSequence || !dlg.open) return;
-      if (!Array.isArray(data.threads) && !Array.isArray(delData && delData.delegates)) {
+      const data = threadsRead.value?.data || {};
+      const delData = delegatesRead.value?.data;
+      if (!Array.isArray(data.threads) && !Array.isArray(delData?.delegates)) {
         if (meta) meta.textContent = "Unavailable";
+        if (!body.firstElementChild) body.textContent = "Threads unavailable.";
         return;
       }
-      const delegates = delData && Array.isArray(delData.delegates) ? delData.delegates : [];
+      const delegates = Array.isArray(delData?.delegates) ? delData.delegates : [];
+      const subCount = Number(data.subagent_count || 0) || delegates.length;
+      if (meta) meta.textContent = (data.threads || []).length + " threads · " + subCount + " subagents";
+      const tag = threadsRead.value?.tag;
+      const version = tag && JSON.stringify([tag, delegatesRead.value?.tag || delegates]);
+      if (version && version === inspectorVersion && !currentDetailId && body.querySelector(".fw-agent-list")) return;
+      const byParent = new Map();
+      for (const d of delegates) {
+        const parent = d.parent_thread_id || d.thread_id;
+        if (!byParent.has(parent)) byParent.set(parent, []);
+        byParent.get(parent).push(d);
+      }
       currentThreads = (data.threads || []).map((thread) => {
         const id = thread.thread_id || thread.id;
         const children = new Map((thread.children || []).map((child) => [child.thread_id || child.id, child]));
-        delegates.filter((d) => (d.parent_thread_id || d.thread_id) === id).forEach((d) => {
+        (byParent.get(id) || []).forEach((d) => {
           children.set(d.id, Object.assign({}, children.get(d.id), d, {
             thread_id: d.id,
             title: d.title || (children.get(d.id) || {}).title || d.role || "Subagent",
@@ -59220,16 +59290,20 @@ function subsCardPreview(item) {
         return Object.assign({}, thread, { thread_id: id, children: Array.from(children.values()) });
       });
       agents = collectAgentRows(currentThreads, delegates);
-      const subCount = Number(data.subagent_count || 0) || delegates.length;
-      if (meta) meta.textContent = currentThreads.length + " threads · " + subCount + " subagents";
       if (currentDetailId) loadDetail(currentDetailId, { skipHistory: true });
-      else renderTree();
+      else {
+        renderTree();
+        inspectorVersion = version;
+      }
     } catch (_) {
       if (request === threadLoadSequence && meta) meta.textContent = "Offline";
     }
   }
 
   dlg.addEventListener("close", () => {
+    inspectorVersion = null;
+    threadLoadSequence += 1;
+    if (currentDetailId) body.replaceChildren();
     stopAgentClock();
     detailLoadSequence += 1;
     currentDetailId = null;
@@ -59329,21 +59403,37 @@ function subsCardPreview(item) {
   if (orchInspBtn) orchInspBtn.addEventListener("click", () => openInspectorOverOrch(null));
   if (orchFloatPill) orchFloatPill.addEventListener("click", () => openInspectorOverOrch(null));
 
+  let stripRequest = 0, stripVersion;
+  window.__fwFetchSubs = refreshOrchSubagentStrip;
   async function refreshOrchSubagentStrip() {
+    const request = ++stripRequest;
     try {
       // Shared monotonic epoch: any newer /api/adhoc read or local create/dismiss supersedes this response.
       const adhocEpoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
-      const [res, delRes, adhocRes] = await Promise.all([
-        fetch("/api/threads?limit=20", { credentials: "same-origin", cache: "no-store" }).catch(() => null),
-        fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" })
-          .then((r) => (r && r.ok ? r : fetch("/api/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)))
-          .catch(() => null),
-        fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
+      const [threadsRead, delegatesRead, adhocRead] = await Promise.allSettled([
+        fwPanelRead("/api/threads?limit=20"),
+        fwPanelRead("/v1/delegates?limit=500"),
+        fwTimedRequest(12000, async signal => {
+          const r = await fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store", signal });
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        })
       ]);
-      const data = res && res.ok ? await res.json().catch(() => null) : null;
-      const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
-      const adhocData = adhocRes && adhocRes.ok ? await adhocRes.json().catch(() => null) : null;
+      const data = threadsRead.value?.data;
+      const delData = delegatesRead.value?.data;
+      const adhocData = adhocRead.value;
+      if (request !== stripRequest) return;
       const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch;
+      const errors = [];
+      for (const [name, read, rows] of [
+        ["Threads", threadsRead, data?.threads], ["Delegates", delegatesRead, delData?.delegates ?? delData?.items ?? delData],
+        ["Ad-Hoc", adhocRead, adhocData?.threads]
+      ]) {
+        if (name === "Ad-Hoc" && adhocStale) continue;
+        if (Array.isArray(rows)) continue;
+        const why = read.status === "rejected" ? String(read.reason?.message || "") : "";
+        errors.push(name + ": " + (read.status === "fulfilled" ? "invalid response" : /^HTTP \d+$/.test(why) ? why : "network error"));
+      }
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
       const delList = delData
         ? (Array.isArray(delData.delegates) ? delData.delegates : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : [])))
@@ -59352,12 +59442,11 @@ function subsCardPreview(item) {
       const adhocFresh = !adhocStale && adhocData && Array.isArray(adhocData.threads);
       const adhocList = adhocFresh
         ? adhocData.threads
-        : (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
+        : (adhocStale && Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
       if (adhocFresh) {
         if (window.__fwSyncAdhocThreads) window.__fwSyncAdhocThreads(adhocList);
         else window.__fwAllAdhocThreads = adhocList;
       }
-
       const allSubs = [];
       const seenSubKeys = new Set();
       const normSubStatus = (raw) => {
@@ -59373,7 +59462,6 @@ function subsCardPreview(item) {
         seenSubKeys.add(k);
         allSubs.push(item);
       };
-
       threads.forEach((t) => {
         (t.children || []).forEach((c) => {
           pushSub(Object.assign({}, c, { status: normSubStatus(c.status || c.state) }));
@@ -59406,7 +59494,7 @@ function subsCardPreview(item) {
           provider: a.provider || "",
           model: a.model || "",
           summary: a.reply || a.error || a.prompt_preview || "",
-          updated_at: a.updated_at_ms || a.finished_at_ms || a.created_at_ms || ""
+          updated_at: a.updated_at_ms ?? a.finished_at_ms ?? a.created_at_ms ?? a.updated_at ?? a.finished_at ?? a.created_at
         });
       });
 
@@ -59423,9 +59511,9 @@ function subsCardPreview(item) {
       orchThreadsLastActive = running.length;
       orchThreadsLastCount = running.length + recentFinished.length;
       window.__fwOrchSubagents = {
-        loaded: Array.isArray(delData?.delegates ?? delData?.items ?? delData),
+        loaded: !errors.length, error: errors.join(", "),
         subs: allSubs,
-        runningCount: running.length,
+        runningCount: errors.length && !running.length ? null : running.length,
         recentFinishedCount: recentFinished.length,
         threadCount: threads.length,
         totalSubagents: Math.max(Number((data && data.subagent_count) || 0), Number((delData && (delData.total || delData.total_count)) || 0), allSubs.length),
@@ -59475,6 +59563,9 @@ function subsCardPreview(item) {
       }
       const featured = running.concat(allSubs.filter((s) => s.status !== "running")).slice(0, 3);
       if (!orchSubStrip) return;
+      const version = JSON.stringify(featured.map(s => [s.thread_id, s.subagent_id, s.title, s.status, s.provider, s.model, s.summary]));
+      if (stripVersion === version) return syncOrchThreadsVisibility();
+      stripVersion = version;
       orchSubStrip.replaceChildren();
       featured.forEach((sub) => {
         const card = document.createElement("button");
@@ -59520,7 +59611,7 @@ function subsCardPreview(item) {
     if (document.hidden) return;
     const od = document.getElementById("orchPageOverlay");
     const op = document.getElementById("orchPage");
-    if ((od && od.open) || (op && op.classList.contains("is-docked-main"))) refreshOrchSubagentStrip();
+    if (window.__fwActiveChatThreadId === "subs-console" || (od && od.open) || (op && op.classList.contains("is-docked-main"))) refreshOrchSubagentStrip();
   }, ORCH_SUBAGENT_POLL_MS);
 
   // Long-press (press & hold) on any provider usage card -> show what that provider is currently used on
@@ -60560,12 +60651,6 @@ function subsCardPreview(item) {
     }
   }
 
-  let holdTimer = null;
-  let holdStartX = 0;
-  let holdStartY = 0;
-  function clearHold() {
-    if (holdTimer) { window.clearTimeout(holdTimer); holdTimer = null; }
-  }
   function findProviderCard(target) {
     if (!target || typeof target.closest !== "function") return null;
     if (target.closest("select, option, button, input, a")) return null;
@@ -60582,28 +60667,22 @@ function subsCardPreview(item) {
     const name = nameEl ? nameEl.textContent.trim() : pid;
     return pid ? { pid, name } : null;
   }
-  document.addEventListener("pointerdown", (e) => {
-    if (e.button && e.button !== 0) return;
-    const card = findProviderCard(e.target);
-    const info = extractProviderFromCard(card);
-    if (!info) return;
-    holdStartX = e.clientX || 0;
-    holdStartY = e.clientY || 0;
-    clearHold();
-    holdTimer = window.setTimeout(() => {
-      holdTimer = null;
-      try { if (navigator.vibrate) navigator.vibrate(18); } catch (_) {}
-      openProviderUsageSheet(info.pid, info.name);
-    }, 450);
-  }, { passive: true });
-  document.addEventListener("pointermove", (e) => {
-    if (!holdTimer) return;
-    const dx = Math.abs((e.clientX || 0) - holdStartX);
-    const dy = Math.abs((e.clientY || 0) - holdStartY);
-    if (dx > 10 || dy > 10) clearHold();
-  }, { passive: true });
-  ["pointerup", "pointercancel", "scroll"].forEach((ev) => {
-    document.addEventListener(ev, clearHold, { passive: true });
+  // Long-press (or ContextMenu / Shift+F10) opens the usage sheet; the swallowed release click keeps the backdrop from closing it.
+  window.__fwProviderCardHold = window.__fwCreatePressHold({
+    root: document,
+    holdMs: 450,
+    slopPx: 10,
+    find: (target) => (extractProviderFromCard(findProviderCard(target)) ? findProviderCard(target) : null),
+    findKey: (target) => {
+      const card = target && typeof target.closest === "function"
+        ? target.closest("[data-provider-card], .overview-prov-card, .quota-card")
+        : null;
+      return extractProviderFromCard(card) ? card : null;
+    },
+    onHold: (card) => {
+      const info = extractProviderFromCard(card);
+      if (info) openProviderUsageSheet(info.pid, info.name);
+    },
   });
 })();
 </script>
@@ -61280,7 +61359,14 @@ function subsCardPreview(item) {
             format: "fw-info-export/1-client-fallback",
             exported_at: new Date().toISOString(),
             sections,
-            agent_files: sections.includes("agent_files") ? { skills_count: Array.isArray(ld.skills) ? ld.skills.length : 0, hooks: ld.hooks ? { enabled: ld.hooks.enabled, active_count: ld.hooks.active_count, total_count: ld.hooks.total_count } : null } : undefined,
+            agent_files: sections.includes("agent_files") ? {
+              skills_count: Array.isArray(ld.skills) ? ld.skills.length : 0,
+              hooks: ld.hooks ? {
+                enabled: ld.hooks.enabled,
+                selected_count: ld.hooks.selected_count,
+                total_count: ld.hooks.total_count
+              } : null
+            } : undefined,
             machines: sections.includes("machines") ? ((ld.fleet && ld.fleet.nodes) || ld.machines || []) : undefined,
             pipeline: sections.includes("pipeline") ? { parts: pipeline, gate_queue: ld.gate_queue || null, open_prs: ld.open_prs || ld.prs || [] } : undefined
           };
@@ -61497,10 +61583,16 @@ function subsCardPreview(item) {
       },
       engineer: {
         lead: "Fleet Watch is a local orchestration dashboard for AI coding CLIs (Claude Code, Codex, Gemini) and local models (Bonsai, Ollama). It routes prompts, paces usage against your plan limits, and shows agents, gates and PRs in one live view.",
-        points: ["24/7 Loop keeps queued work moving as capacity becomes available.", "Per-task model and effort routing: auto-generated or hand-picked.", "Per-provider pacing: auto, burn, hold, catch-up or slow.", "Agents, subagents, schedules and gates stream live from the local server.", "Every hook and module has its own on/off switch."]
+        points: [
+          "24/7 Loop keeps queued work moving as capacity becomes available.",
+          "Per-task model and effort routing: auto-generated or hand-picked.",
+          "Per-provider pacing: auto, burn, hold, catch-up or slow.",
+          "Agents, subagents, schedules and gates stream live from the local server.",
+          "Guard switches require separate client registration."
+        ]
       },
       complex: {
-        lead: "Fleet Watch is the control plane for a multi-provider agent fleet: routing, pacing, gates, schedules, RAG and hooks on one local server, with every module toggleable and every number taken from live data.",
+        lead: "Fleet Watch is the control plane for a multi-provider agent fleet: routing, pacing, gates, schedules, RAG and hooks on one local server, with separate client registration for hooks.",
         points: ["24/7 Loop keeps queued work moving as capacity becomes available.", "Custom per-task routing with effort tiers; falls back to auto when a provider drops.", "Weekly-pace balancer with a 5-hour reserve and a hard cap per provider.", "Schedules, Coach lessons, skills, stores, hooks and board settings export and import as Markdown.", "Unknown is shown as unknown, never as a made-up zero."]
       }
     },
@@ -61547,10 +61639,10 @@ function subsCardPreview(item) {
       pacingMissing: "Pacing settings are unavailable (the server didn't return them).",
       pacingSaved: "{name} pacing set to {mode}.",
       modulesTitle: "Modules",
-      modulesHint: "Each safety and automation module can be turned on or off.",
+      modulesHint: "Guard preferences require an enabled config and client registration. Enforcement is unverified.",
       modulesMissing: "Module list is unavailable (the server didn't return it).",
-      offConfirm: "Turn off \"{name}\"? Fleet Watch stops running this module until you turn it back on.",
-      moduleSaved: "{name} turned {state}.",
+      offConfirm: "Save the off preference for {name}?",
+      moduleSaved: "{name} preference saved as {state}.",
       loading: "Loading…",
       loadFailed: "Couldn't load: {err}",
       saveFailed: "Not saved: {err}"
@@ -62182,9 +62274,16 @@ function subsCardPreview(item) {
     msg.setAttribute("aria-live", "polite");
     sec.append(rows, msg);
     getJson(CFG.api.live).then((j) => {
-      const mods = j && j.hooks && Array.isArray(j.hooks.modules) ? j.hooks.modules : null;
+      const hooks = j?.hooks;
+      const mods = hooks?.available && Array.isArray(hooks.modules)
+        ? hooks.modules.filter(m => ["guard_commands", "guard_protected_branches",
+          "guard_paths"].includes(m?.key) && typeof m.enabled === "boolean") : [];
       msg.textContent = "";
-      if (!mods || !mods.length) { msg.textContent = S.modulesMissing; setTone(msg, "warn"); return; }
+      if (!mods.length) { msg.textContent = S.modulesMissing; setTone(msg, "warn"); return; }
+      if (hooks.enabled !== true) {
+        rows.appendChild(el("p", "fwt-check-sub", hooks.enabled === false
+          ? "Global guard config off" : "Global guard config unknown"));
+      }
       mods.forEach((m) => {
         if (!m || typeof m.key !== "string") return;
         const name = m.label || m.key;
@@ -65493,13 +65592,17 @@ function subsCardPreview(item) {
     if (previewTarget.path) insertAtFileRef(previewTarget.root, previewTarget.path);
   });
 
+  let treeRequest = 0, treeVersion, gitRequest = 0, gitVersion, gitRoot;
   async function loadTree(root, relPath) {
-    fList.textContent = "";
-    const loading = document.createElement("div");
-    loading.className = "orch-t3-meta";
-    loading.textContent = "Loading workspace tree…";
-    fList.appendChild(loading);
-
+    const request = ++treeRequest;
+    if (root !== curRoot || relPath !== curPath) {
+      previewTarget = { root: "", path: "" };
+      fPrev.hidden = true;
+    }
+    if (!treeVersion || root !== curRoot || relPath !== curPath) {
+      treeVersion = null;
+      fList.textContent = "Loading workspace tree…";
+    }
     let data;
     if (isDemo) {
       data = {
@@ -65517,15 +65620,18 @@ function subsCardPreview(item) {
     } else {
       try {
         const q = "?root=" + encodeURIComponent(root || "") + "&path=" + encodeURIComponent(relPath || "");
-        const r = await fetch("/api/workspace/tree" + q, { credentials: "same-origin", cache: "no-store" });
-        data = await r.json();
+        data = (await fwPanelRead("/api/workspace/tree" + q)).data;
       } catch (_) {
         data = { ok: false, error: "workspace_unavailable" };
       }
     }
-
+    if (request !== treeRequest) return;
+    if (!data) data = { ok: false };
+    const version = data.ok && JSON.stringify([data.root, data.path, data.roots, data.entries]);
+    if (version && treeVersion === version) return;
+    treeVersion = version;
     fList.textContent = "";
-    if (Array.isArray(data.roots) && data.roots.length && fRootSel.options.length !== data.roots.length) {
+    if (Array.isArray(data.roots) && data.roots.length) {
       fRootSel.textContent = "";
       data.roots.forEach((rn) => {
         const opt = document.createElement("option");
@@ -65543,13 +65649,11 @@ function subsCardPreview(item) {
       fList.appendChild(err);
       return;
     }
-
     curRoot = data.root || "";
     curPath = data.path || "";
     if (curRoot) fRootSel.value = curRoot;
     fCrumb.textContent = curRoot + "/" + curPath;
     fUpBtn.disabled = !curPath;
-
     const entries = Array.isArray(data.entries) ? data.entries : [];
     if (!entries.length) {
       const empty = document.createElement("div");
@@ -65558,13 +65662,11 @@ function subsCardPreview(item) {
       fList.appendChild(empty);
       return;
     }
-
     entries.forEach((entry) => {
       const row = document.createElement("div");
       row.className = "orch-t3-row";
       row.setAttribute("role", "button");
       row.tabIndex = 0;
-
       const main = document.createElement("div");
       main.className = "orch-t3-row-main";
       const icon = document.createElement("span");
@@ -65575,7 +65677,6 @@ function subsCardPreview(item) {
       name.textContent = entry.name + (entry.type === "dir" ? "/" : "");
       main.append(icon, name);
       row.appendChild(main);
-
       if (entry.type === "file") {
         const atBtn = document.createElement("button");
         atBtn.type = "button";
@@ -65588,7 +65689,6 @@ function subsCardPreview(item) {
         });
         row.appendChild(atBtn);
       }
-
       const activate = () => {
         if (entry.type === "dir") loadTree(curRoot, entry.path);
         else loadFilePreview(curRoot, entry.path);
@@ -65600,7 +65700,7 @@ function subsCardPreview(item) {
   }
 
   async function loadFilePreview(root, relPath) {
-    previewTarget = { root, path: relPath };
+    const target = previewTarget = { root, path: relPath };
     fPrev.hidden = false;
     fPrevPath.textContent = relPath;
     fCode.textContent = "Loading…";
@@ -65612,6 +65712,7 @@ function subsCardPreview(item) {
       const q = "?root=" + encodeURIComponent(root) + "&path=" + encodeURIComponent(relPath);
       const r = await fetch("/api/workspace/file" + q, { credentials: "same-origin", cache: "no-store" });
       const d = await r.json();
+      if (previewTarget !== target) return;
       if (!d.ok) {
         fCode.textContent = "Cannot preview: " + String(d.error || "blocked");
       } else if (d.binary) {
@@ -65620,7 +65721,7 @@ function subsCardPreview(item) {
         fCode.textContent = d.content + (d.truncated ? "\n\n… [truncated at 64 KiB]" : "");
       }
     } catch (_) {
-      fCode.textContent = "Failed to load file preview.";
+      if (previewTarget === target) fCode.textContent = "Failed to load file preview.";
     }
   }
 
@@ -65658,36 +65759,42 @@ function subsCardPreview(item) {
   page.appendChild(gitDrawer);
 
   async function loadGitPanel() {
-    gBody.textContent = "";
-    const loading = document.createElement("div");
-    loading.className = "orch-t3-meta";
-    loading.textContent = "Loading live repo, PRs & worktrees…";
-    gBody.appendChild(loading);
-
+    const request = ++gitRequest, root = curRoot;
+    if (!gitVersion || gitRoot !== root) {
+      gitVersion = null;
+      gBody.textContent = "Loading live repo, PRs & worktrees…";
+    }
     let gitInfo = { ok: false, root: null, branch: null, dirty: null, ahead: null, behind: null };
     let liveSnap = null;
     try { liveSnap = (typeof liveData !== "undefined" && liveData) ? liveData : null; } catch (_) {}
-
     if (!isDemo) {
-      const [gr, lr] = await Promise.all([
-        fetch("/api/workspace/git?root=" + encodeURIComponent(curRoot || ""), { credentials: "same-origin", cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => null),
-        liveSnap ? Promise.resolve(liveSnap) : fetch("/api/live", { credentials: "same-origin", cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => ({}))
+      const [gr, lr] = await Promise.allSettled([
+        fwPanelRead("/api/workspace/git?root=" + encodeURIComponent(root || "")),
+        liveSnap ? { data: liveSnap } : fwPanelRead("/api/live")
       ]);
-      if (gr?.ok === true) gitInfo = gr;
-      liveSnap = lr || {};
+      if (request !== gitRequest) return;
+      if (curRoot !== root) return loadGitPanel();
+      if (gr.value?.data?.ok === true) gitInfo = gr.value.data;
+      liveSnap = lr.value?.data || {};
     } else {
       gitInfo = { ok: true, root: "fleet-watch-demo", branch: "main", dirty: 0, ahead: 0, behind: 0 };
       liveSnap = window.fwDemoSnapshot || {};
     }
-
+    const items = (value) => Array.isArray(value) ? value : (Array.isArray(value?.items) ? value.items : null);
+    const prs = liveSnap.open_prs?.ok === false ? null : items(liveSnap.open_prs);
+    const wts = liveSnap.worktrees?.ok === false ? null : items(liveSnap.worktrees);
+    const gq = liveSnap.gate_queue || {};
+    const version = JSON.stringify([gitInfo, gq.running, gq.queued, prs?.slice(0, 15), prs?.length,
+      wts?.slice(0, 12), wts?.length, liveSnap.worktrees?.total_count]);
+    if (gitVersion === version && gitRoot === root) return;
+    gitRoot = root;
+    gitVersion = version;
     gBody.textContent = "";
-
     // Current Branch
     const secB = document.createElement("div");
     secB.className = "orch-t3-section";
     secB.textContent = "Current Branch";
     gBody.appendChild(secB);
-
     const bCard = document.createElement("div");
     bCard.className = "orch-t3-card";
     const bTop = document.createElement("div");
@@ -65705,18 +65812,13 @@ function subsCardPreview(item) {
     bMeta.textContent = "Ahead " + (gitInfo.ahead ?? "?") + " · Behind " + (gitInfo.behind ?? "?");
     bCard.append(bTop, bMeta);
     gBody.appendChild(bCard);
-
     // Open PRs
-    const gq = liveSnap.gate_queue || {};
     const runningSet = new Set((Array.isArray(gq.running) ? gq.running : []).map((x) => Number(x.pr)));
     const queuedSet = new Set((Array.isArray(gq.queued) ? gq.queued : []).map((x) => Number(x.pr)));
-    const items = (value) => Array.isArray(value) ? value : (Array.isArray(value?.items) ? value.items : null);
-    const prs = liveSnap.open_prs?.ok === false ? null : items(liveSnap.open_prs);
     const secP = document.createElement("div");
     secP.className = "orch-t3-section";
     secP.textContent = "Open PRs (" + (prs?.length ?? "?") + ")";
     gBody.appendChild(secP);
-
     if (!prs?.length) {
       const empty = document.createElement("div");
       empty.className = "orch-t3-meta";
@@ -65746,14 +65848,11 @@ function subsCardPreview(item) {
         gBody.appendChild(card);
       });
     }
-
     // Active Worktrees
-    const wts = liveSnap.worktrees?.ok === false ? null : items(liveSnap.worktrees);
     const secW = document.createElement("div");
     secW.className = "orch-t3-section";
     secW.textContent = "Active Worktrees (" + (wts ? liveSnap.worktrees.total_count ?? wts.length : "?") + ")";
     gBody.appendChild(secW);
-
     if (!wts?.length) {
       const empty = document.createElement("div");
       empty.className = "orch-t3-meta";
@@ -70575,12 +70674,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     error.hidden = true;
     sheet.appendChild(error);
     threadActionDialog.replaceChildren(sheet);
-
     function fail(message) {
       error.textContent = message;
       error.hidden = false;
     }
-
     function button(label, action, danger) {
       const el = document.createElement("button");
       el.type = "button";
@@ -70590,7 +70687,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       buttons.appendChild(el);
       return el;
     }
-
     async function run(action) {
       if (threadActionBusy) return;
       threadActionBusy = true;
@@ -70607,7 +70703,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         controls.forEach((el) => { el.disabled = false; });
       }
     }
-
     if (step === "import") {
       heading.textContent = "Import Handoff";
       const input = document.createElement("textarea");
@@ -70624,6 +70719,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body
         });
         if (!response.ok) throw new Error("Could not import this packet. Check its format and size.");
+        fwPanelReadsInvalidate();
         const { thread } = await response.json();
         allThreads = withMainConsole([{ ...thread, persisted: true, source: "Native" }, ...allThreads]);
         window.__fwAllThreads = allThreads;
@@ -72012,26 +72108,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           if (rawTid && rawTid !== "active-prompt") loadThread(rawTid);
           return;
         }
-        if (btn.getAttribute("data-chat-tid") === "subs-console") {
-          const wasOnMainConsole = activeThreadId === MAIN_CONSOLE_ID || !activeThreadId;
-          activeThreadId = "subs-console";
-          window.__fwActiveChatThreadId = "subs-console";
-          window.__fwSyncComposerButtons?.();
-          window.chatContext?.select();
-          renderThreadList(allThreads, false);
-          setDrawerOpen(false);
-          if (titleEl) titleEl.textContent = "Subs";
-          if (orchTitleEl) orchTitleEl.textContent = "Subs";
-          if (srcTagEl) srcTagEl.textContent = "Subagents";
-          const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-          if (targetStream) {
-            if (wasOnMainConsole) {
-              saveMainConsoleSnapshot();
-            }
-            renderSubsConsoleStream(targetStream);
-          }
-          return;
-        }
         loadThread(btn.getAttribute("data-chat-tid"));
       });
     });
@@ -72208,8 +72284,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const focusedGroup = targetStream.querySelector(".fw-subs-section-head:focus")?.parentElement.dataset.subsGroup;
       const subsList = collectSubagentEntries();
       if (!subsList.length) {
-        targetStream.textContent = delegatesLoadedOnce || window.__fwOrchSubagents?.loaded
-          ? "No sub-threads yet." : "Sub-thread counts unavailable.";
+        targetStream.textContent = window.__fwOrchSubagents?.loaded ? "No sub-threads yet."
+          : "Sub-thread counts unavailable. " + (window.__fwOrchSubagents?.error || "");
         if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
         return;
       }
@@ -72222,10 +72298,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         meta: [s.provider, s.model, s.reasoning_effort || s.effort].filter(Boolean).join(" · ") || "Subagent",
         preview: subsCardPreview(s)
       }));
-      const snapshot = JSON.stringify(rows);
+      const warning = window.__fwOrchSubagents?.error;
+      const snapshot = JSON.stringify([warning, rows]);
       if (subsSnapshots.get(previous) === snapshot) return;
       const content = document.createElement("div");
       const toggle = subThreadToggle(subsList, content, "fw_subthreads_console_collapsed_v1");
+      if (warning) toggle.textContent = "Partial sub-thread list: " + warning;
       targetStream.replaceChildren(toggle, content);
       subsSnapshots.set(toggle, snapshot);
       if (restoreFocus) toggle.focus({ preventScroll: true });
@@ -72427,7 +72505,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         headers: { "Content-Type": "application/json" },
         signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(THREAD_CREATE_TIMEOUT_MS) : undefined,
         body: JSON.stringify(payload)
-      });
+      }).then(r => { if (r.ok) fwPanelReadsInvalidate(); return r; });
     };
     let slowLocalId = "";
     if (pendingRow && isSlowLink) {
@@ -72561,7 +72639,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       id: ahId,
       thread_id: ahId,
       title: (projName ? ("[" + projName + "] ") : "") + "Ad-Hoc: " + shortTitle,
-      status: String(ahThread.status || "running"),
+      status: String(ahThread.status || "unknown"),
       source: projName ? ("Ad-Hoc · " + projName) : "Ad-Hoc",
       project: projName,
       provider: ahThread.provider || "",
@@ -72586,6 +72664,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (typeof window.__fwRefreshSidebarWorkers === "function") {
       try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
     }
+    window.__fwFetchSubs?.();
     if (openNow) {
       loadThread(ahId);
     }
@@ -73249,6 +73328,23 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     window.__fwActiveChatThreadId = tid;
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(allThreads.find(t => String(t.thread_id || t.id) === tid));
+    if (tid === "subs-console") {
+      setDrawerOpen(false);
+      if (titleEl) titleEl.textContent = "Subs";
+      if (orchTitleEl) orchTitleEl.textContent = "Subs";
+      if (srcTagEl) srcTagEl.textContent = "Subagents";
+      const target = (isDockedOrch && orchStream) ? orchStream : streamEl;
+      if (target && prevTid !== tid) target.textContent = "Loading subagents…";
+      fwAfterPaint(() => {
+        if (activeThreadId !== tid) return;
+        void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, false);
+        renderSubsConsoleStream(target);
+        window.__fwFetchSubs?.();
+        renderThreadList(allThreads, false);
+        window.__fwRefreshSideChats?.();
+      });
+      return;
+    }
     renderThreadList(allThreads);
     if (typeof window.__fwRefreshSideChats === "function") {
       try { window.__fwRefreshSideChats(); } catch (_) {}
@@ -73257,14 +73353,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (tid === MAIN_CONSOLE_ID) {
       restoreMainConsoleView();
       reattachWorkingTurn((isDockedOrch && orchStream) ? orchStream : streamEl);
-      return;
-    }
-    if (tid === "subs-console") {
-      if (titleEl) titleEl.textContent = "Subs";
-      if (orchTitleEl) orchTitleEl.textContent = "Subs";
-      if (srcTagEl) srcTagEl.textContent = "Subagents";
-      const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-      if (targetStream) renderSubsConsoleStream(targetStream);
       return;
     }
     if (String(tid).startsWith("schedule:")) {
@@ -73683,8 +73771,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function fetchChatList(url, fallback) {
+    if (url.startsWith("/v1/delegates?")) return fwPanelRead(url).then(r => r.data);
     return fwTimedRequest(THREAD_FETCH_TIMEOUT_MS, async signal => {
-      const init = { credentials: "same-origin", cache: "no-store", signal };
+      const init = { credentials: "same-origin", cache: url.startsWith("/v1/threads?") ? "no-cache" : "no-store", signal };
       let response = await fetch(url, init);
       if (response.status === 400 && fallback) response = await fetch(fallback, init);
       if (!response.ok) throw new Error("HTTP " + response.status);
@@ -74134,6 +74223,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         try {
           const resp = await fetch("/api/adhoc/" + encodeURIComponent(item.id), { method: "DELETE", credentials: "same-origin" });
           if (!resp.ok) throw new Error(adhocErrText(await resp.json().catch(() => null), resp.status));
+          fwPanelReadsInvalidate();
           selectedWorkerKey = null;
         } catch (err) {
           window.showToast?.("Dismiss failed: " + ((err && err.message) || "network_error"));
@@ -78573,7 +78663,7 @@ function openServerOrigin(raw) {
           hooks_summary: (ld && ld.hooks) ? {
             enabled: ld.hooks.enabled,
             available: ld.hooks.available,
-            active_count: ld.hooks.active_count,
+            selected_count: ld.hooks.selected_count,
             total_count: ld.hooks.total_count,
             modules: ld.hooks.modules
           } : null,
@@ -82619,15 +82709,11 @@ function openServerOrigin(raw) {
 
       if (subKey === "hooks") {
         candidates.push(d.hooks, d.toggles);
-        if (d.hooks && typeof d.hooks.active_count === "number") {
-          statusTxt = d.hooks.active_count + "/" + (d.hooks.total_count != null ? d.hooks.total_count : d.hooks.active_count) + " active";
-        } else if (d.hooks && typeof d.hooks.available === "boolean") {
-          statusTxt = d.hooks.available ? "live" : "off";
-        }
+        statusTxt = d.hooks?.available ? "settings" : "unknown";
       } else if (subKey === "safety") {
         candidates.push(d.safety, d.toggles, d.hooks);
         if (d.safety && d.safety.status) statusTxt = String(d.safety.status);
-        else if (d.hooks && typeof d.hooks.enabled === "boolean") statusTxt = d.hooks.enabled ? "active" : "paused";
+        else statusTxt = d.hooks?.available ? "settings" : "unknown";
       } else if (subKey === "schedules") {
         candidates.push(d.fw_schedules, d.schedules, d.scheduled_tasks);
         const cnt = Array.isArray(d.scheduled_tasks) ? d.scheduled_tasks.length
@@ -82670,8 +82756,8 @@ function openServerOrigin(raw) {
     const DEFAULT_REL_FILES = {
       schedules: "schedules.json",
       rag: "rag/index.json",
-      hooks: "hooks-config.json",
-      safety: "hooks-config.json",
+      hooks: "daemon/hooks_toggles.json",
+      safety: "daemon/hooks_toggles.json",
       pace: "team_gate.json",
       token_mode: "toggles.json",
       services: "status.json",
@@ -82740,24 +82826,25 @@ function openServerOrigin(raw) {
         else bar.insertBefore(dragEl, btn);
         saveOrder();
       });
-      // Touch long-press swap for mobile
-      let pressTimer = null;
-      btn.addEventListener("pointerdown", (e) => {
-        if (e.pointerType !== "touch") return;
-        pressTimer = setTimeout(() => {
-          const others = Array.from(bar.querySelectorAll("[data-fleet-top-btn]")).filter((x) => x !== btn);
-          if (others.length) {
-            const first = bar.querySelector("[data-fleet-top-btn]");
-            if (first === btn) bar.insertBefore(others[0], btn);
-            else bar.insertBefore(btn, first);
-            saveOrder();
-            if (typeof showToast === "function") showToast("Button order swapped");
-          }
-        }, 420);
-      });
-      ["pointerup", "pointercancel", "pointermove"].forEach((ev) => btn.addEventListener(ev, () => {
-        if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
-      }));
+    });
+    // Touch/pen long-press swaps a button to the front (mobile has no drag-and-drop).
+    // The release click is swallowed so the button's own action does not also run.
+    window.__fwCreatePressHold({
+      root: bar,
+      holdMs: 420,
+      slopPx: 10,
+      pointerTypes: ["touch", "pen"],
+      find: (target) => (target && typeof target.closest === "function" ? target.closest("[data-fleet-top-btn]") : null),
+      onHold: (btn) => {
+        if (!bar.contains(btn)) return;
+        const others = Array.from(bar.querySelectorAll("[data-fleet-top-btn]")).filter((x) => x !== btn);
+        if (!others.length) return;
+        const first = bar.querySelector("[data-fleet-top-btn]");
+        if (first === btn) bar.insertBefore(others[0], btn);
+        else bar.insertBefore(btn, first);
+        saveOrder();
+        if (typeof showToast === "function") showToast("Button order swapped");
+      },
     });
 
     if (moveBtn) {
@@ -83811,12 +83898,16 @@ function openServerOrigin(raw) {
       nameEl.textContent = schema.titleOf(entry);
 
       const stateTag = document.createElement("span");
-      stateTag.className = "tag mono " + (enabled ? "ok" : "");
-      stateTag.textContent = enabled ? "ACTIVE" : "PAUSED";
+      const localRule = domainKey === "hooks" || domainKey === "safety";
+      stateTag.className = "tag mono " + (enabled && !localRule ? "ok" : "");
+      stateTag.textContent = localRule
+        ? (enabled ? "Selected locally" : "Off locally")
+        : (enabled ? "ACTIVE" : "PAUSED");
 
       const syncTag = document.createElement("span");
       syncTag.className = "tag mono " + (entry.sync_target === "daemon" ? "accent" : "");
-      syncTag.textContent = entry.sync_target === "daemon" ? "Daemon" : "Local";
+      syncTag.textContent = localRule ? "No enforcement"
+        : entry.sync_target === "daemon" ? "Daemon" : "Local";
 
       top.append(nameEl, stateTag, syncTag);
 
@@ -99734,7 +99825,6 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
         ? "Worktrees: off"
         : ("Worktrees: " + (Array.isArray(wtRes?.worktrees) ? wtRes.worktrees.length : 0));
     }
-
     if (headroomEl) {
       headroomEl.replaceChildren();
       const pol = balRes?.policy;
@@ -99748,7 +99838,6 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
         );
       }
     }
-
     listEl.replaceChildren();
     if (delRes?._error) {
       listEl.append(el("div", "lanes-empty", "Cannot reach /v1/delegates (status: " + delRes._error + ")."));
@@ -99781,7 +99870,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
   if (refreshBtn) refreshBtn.addEventListener("click", loadLanes);
   window.refreshParallelWorkLanes = loadLanes;
   loadLanes();
-  setInterval(() => { if (!document.hidden) loadLanes(); }, 15000);
+  fwVisibleInterval(loadLanes, 15000);
 })();
 </script>
 </body>

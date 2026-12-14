@@ -11,7 +11,8 @@ async function dashboard() {
     children: [], append(child) { this.children.push(child); },
     replaceChildren() { this.children = []; }, reset() {}, focus() {}
   });
-  const markup = html.slice(html.indexOf('id="automationPanel"'), html.indexOf('id="settingsBuiltinProvidersList"'));
+  const start = html.indexOf('id="automationPanel"');
+  const markup = html.slice(start, html.indexOf("</section>", start));
   for (const [, id] of markup.matchAll(/id="([^"]+)"/g)) controls[id] = make();
   for (const [, name] of markup.matchAll(/name="([^"]+)"/g)) fields[name] = make();
   controls.automationEdit.elements = fields;
