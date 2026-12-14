@@ -684,12 +684,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/thread_rag.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/toggles.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 3608,
-      "lineage_id": "rust/crates/fw-daemon/src/toggles.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/token_economics.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1153,
@@ -865,6 +859,7 @@
     "rust/crates/fw-daemon/src/schedules.rs": "rust/crates/fw-daemon/src/schedules.rs",
     "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
+    "rust/crates/fw-daemon/src/toggles.rs": "rust/crates/fw-daemon/src/toggles.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
     "rust/crates/fw-mcp/src/tools/collab_tools.rs": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
     "rust/crates/fw-mcp/src/tools/lesson_tools.rs": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",

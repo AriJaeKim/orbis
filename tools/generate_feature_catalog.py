@@ -103,7 +103,7 @@ def declarations():
     harness = atlas.production(atlas.CRATES / "fw-core/src/harness_adapter.rs")
     kinds = harness.split("pub enum HarnessKind {", 1)[1].split("}", 1)[0]
     packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
-    modes = atlas.production(DAEMON / "toggles.rs").split("fn validate_pacing_mode(", 1)[1].split("}", 1)[0]
+    modes = atlas.production(DAEMON / "toggles" / "providers.rs").split("fn validate_pacing_mode(", 1)[1].split("}", 1)[0]
     return {
         "Built-in harness adapters": re.findall(r"(?m)^\s*(\w+),", kinds),
         "Starter packs": re.findall(r'\(\s*"([\w-]+)"', packs),

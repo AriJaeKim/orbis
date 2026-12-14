@@ -1,0 +1,182 @@
+use super::*;
+
+fn validate_pacing_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold"
+    )
+}
+
+fn validate_pacing_pct(pct: f64) -> bool {
+    pct.is_finite() && (0.0..=100.0).contains(&pct)
+}
+
+fn validate_max_streams(streams: u64) -> bool {
+    (1..=MAX_PACING_STREAMS).contains(&streams)
+}
+
+/// Per-provider live burn, always-active, step-down, and CU-cap settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderToggleSettings {
+    pub burn_mode: bool,
+    pub always_active: bool,
+    pub step_down_enabled: bool,
+    pub daily_cu_cap: Option<f64>,
+}
+
+impl ProviderToggleSettings {
+    /// Validate finite non-negative `daily_cu_cap`.
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(cap) = self.daily_cu_cap
+            && !validate_daily_cu_cap(cap)
+        {
+            return Err(ToggleError::InvalidInput("invalid_daily_cu_cap"));
+        }
+        Ok(())
+    }
+}
+
+/// Per-provider live pacing mode, thresholds, stream cap, always-active, and daily CU cap.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderPacingSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_5h_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_cap_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_reset_burn_window_mins: Option<u64>,
+    #[serde(default)]
+    pub always_active: bool,
+    #[serde(default)]
+    pub daily_cu_cap: Option<f64>,
+}
+
+impl ProviderPacingSettings {
+    /// Validate supplied pacing settings.
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        validate_pre_reset_burn_window(self.pre_reset_burn_window_mins)?;
+        if let Some(ref mode) = self.mode
+            && !validate_pacing_mode(mode)
+        {
+            return Err(ToggleError::InvalidInput("invalid_pacing_mode"));
+        }
+        if let Some(pct) = self.reserve_5h_pct
+            && !validate_pacing_pct(pct)
+        {
+            return Err(ToggleError::InvalidInput("invalid_pacing_pct"));
+        }
+        if let Some(pct) = self.hard_cap_pct
+            && !validate_pacing_pct(pct)
+        {
+            return Err(ToggleError::InvalidInput("invalid_pacing_pct"));
+        }
+        if let Some(streams) = self.max_streams
+            && !validate_max_streams(streams)
+        {
+            return Err(ToggleError::InvalidInput("invalid_max_streams"));
+        }
+        if let Some(cap) = self.daily_cu_cap
+            && !validate_daily_cu_cap(cap)
+        {
+            return Err(ToggleError::InvalidInput("invalid_daily_cu_cap"));
+        }
+        Ok(())
+    }
+}
+
+fn validate_pre_reset_burn_window(window_mins: Option<u64>) -> Result<(), ToggleError> {
+    use fw_core::pacing::{MAX_PRE_RESET_BURN_WINDOW_MINS, MIN_PRE_RESET_BURN_WINDOW_MINS};
+    if window_mins.is_some_and(|mins| {
+        !(MIN_PRE_RESET_BURN_WINDOW_MINS..=MAX_PRE_RESET_BURN_WINDOW_MINS).contains(&mins)
+    }) {
+        return Err(ToggleError::InvalidInput(
+            "invalid_pre_reset_burn_window_mins",
+        ));
+    }
+    Ok(())
+}
+
+/// Partial per-provider update payload for `POST` / `PATCH /v1/toggles`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderTogglePatch {
+    #[serde(default)]
+    pub burn_mode: Option<bool>,
+    #[serde(default)]
+    pub always_active: Option<bool>,
+    #[serde(default)]
+    pub step_down_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub daily_cu_cap: Option<Option<f64>>,
+}
+
+impl ProviderTogglePatch {
+    /// Validate any supplied `daily_cu_cap`.
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(Some(cap)) = self.daily_cu_cap
+            && !validate_daily_cu_cap(cap)
+        {
+            return Err(ToggleError::InvalidInput("invalid_daily_cu_cap"));
+        }
+        Ok(())
+    }
+}
+
+/// Partial per-provider pacing update payload for `POST` / `PATCH /v1/toggles`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderPacingPatch {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub reserve_5h_pct: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub hard_cap_pct: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub max_streams: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub pre_reset_burn_window_mins: Option<Option<u64>>,
+    #[serde(default)]
+    pub always_active: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub daily_cu_cap: Option<Option<f64>>,
+}
+
+impl ProviderPacingPatch {
+    /// Validate supplied pacing settings.
+    pub fn validate(&self) -> Result<(), ToggleError> {
+        validate_pre_reset_burn_window(self.pre_reset_burn_window_mins.flatten())?;
+        if let Some(Some(ref mode)) = self.mode
+            && !validate_pacing_mode(mode)
+        {
+            return Err(ToggleError::InvalidInput("invalid_pacing_mode"));
+        }
+        if let Some(Some(pct)) = self.reserve_5h_pct
+            && !validate_pacing_pct(pct)
+        {
+            return Err(ToggleError::InvalidInput("invalid_pacing_pct"));
+        }
+        if let Some(Some(pct)) = self.hard_cap_pct
+            && !validate_pacing_pct(pct)
+        {
+            return Err(ToggleError::InvalidInput("invalid_pacing_pct"));
+        }
+        if let Some(Some(streams)) = self.max_streams
+            && !validate_max_streams(streams)
+        {
+            return Err(ToggleError::InvalidInput("invalid_max_streams"));
+        }
+        if let Some(Some(cap)) = self.daily_cu_cap
+            && !validate_daily_cu_cap(cap)
+        {
+            return Err(ToggleError::InvalidInput("invalid_daily_cu_cap"));
+        }
+        Ok(())
+    }
+}
