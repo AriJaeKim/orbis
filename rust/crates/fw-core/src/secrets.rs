@@ -129,11 +129,14 @@ pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
     if RAW_SECRETS.iter().any(|r| r.is_match(value)) {
         return true;
     }
-    if BASIC_TOKEN
-        .captures_iter(value)
-        .any(|caps| is_basic_credential(&caps[1]))
-    {
-        return true;
+    let mut offset = 0;
+    while let Some(caps) = BASIC_TOKEN.captures_at(value, offset) {
+        let token = caps.get(1).unwrap();
+        if is_basic_credential(token.as_str()) {
+            return true;
+        }
+        // The rejected token may itself be the next Basic keyword.
+        offset = token.start();
     }
     if strict_env_field {
         let trimmed = value.trim();
@@ -238,6 +241,7 @@ mod tests {
             "Use Bearer exampleCredential123",
             "Use Authorization: Basic example",
             "Use Basic dTpw",
+            "Use Basic Basic dTpw",
             "Use Basic dTpwYQ",
             "Use Basic w7w6cA==", // UTF-8 username
             "Use Basic dXNlcjpwYXNz",
