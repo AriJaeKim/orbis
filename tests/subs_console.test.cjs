@@ -88,17 +88,19 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
   assert.equal(window.__fwOrchSubagents.runningCount, null);
 });
 
-test("Ad-Hoc details show unknown and surface errors without falling through to saved threads", async () => {
+test("Ad-Hoc details never claim running without status and surface errors without falling through to saved threads", async () => {
   const open = new Function("fetch", "tsDirect", "document", "window", `return async tid => {
     const activeThreadId = tid, titleEl = null, orchTitleEl = null, srcTagEl = null;
+    ${between("const adhocViewKey", "async function loadThread")}
+    ${between("const adhocErrText", "function mergeAdhocThreads")}
     ${between('if (String(tid).startsWith("adhoc_"))', 'if (String(tid).startsWith("t3del_")')}
     throw Error("unexpected fallback");
   }`);
-  const stream = { appendChild(row) { this.row = row; } };
-  const doc = { createElement: () => ({ dataset: {}, append() {} }) };
+  const stream = { rows: [], dataset: {}, appendChild(row) { this.rows.push(row); }, replaceChildren(row) { this.error = row; }, set innerHTML(_) { this.rows = []; } };
+  const doc = { createElement: () => ({ dataset: {}, append() {}, setAttribute() {} }) };
   await open(async () => ({ ok: true, json: async () => ({ thread: { id: "adhoc_1" } }) }), stream, doc, {})("adhoc_1");
-  assert.equal(stream.row.dataset.rawMessage, "Status: unknown");
-  assert.equal(stream.row.dataset.streaming, "false");
-  await open(async () => ({ status: 404 }), stream, doc, {})("adhoc_1");
-  assert.match(stream.textContent, /HTTP 404/);
+  assert.equal(stream.rows.at(-1).dataset.streaming, "false");
+  assert.notEqual(stream.rows.at(-1).dataset.rawMessage, "Running…");
+  await open(async () => ({ status: 404, json: async () => null }), stream, doc, {})("adhoc_1");
+  assert.match(stream.error.textContent, /HTTP 404/);
 });

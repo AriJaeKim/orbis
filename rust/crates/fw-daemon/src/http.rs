@@ -916,6 +916,9 @@ enum Resource<'a> {
     Review(&'a str),
     FeatureRequests,
     FeatureRequest(&'a str),
+    ModelRegistry,
+    RegistryItem,
+    RegistryProbe,
     ModelCatalog,
     ModelRefresh,
     DispatchEvaluate,
@@ -1151,6 +1154,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             })
         }
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
+        "/v1/models/registry" => Some(Resource::ModelRegistry),
+        "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
+        p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
         "/v1/dashboard" | "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
@@ -1499,6 +1505,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ReviewProcess(target) => target.allowed_methods(),
         Resource::Experiments(route) => route.allow(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
+        Resource::ModelRegistry => "GET, HEAD, POST",
+        Resource::RegistryItem => "PUT, DELETE",
+        Resource::RegistryProbe => "POST",
         Resource::CustomProviders => "GET, HEAD, POST",
         Resource::CustomProvider(_) => "DELETE",
         Resource::ProviderIngest => "POST",
@@ -1675,6 +1684,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ReviewProcess(target) => target.allows(method),
         Resource::Experiments(route) => route.allows(method),
         Resource::CustomHarnesses => matches!(method, "GET" | "POST" | "DELETE"),
+        Resource::ModelRegistry => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::RegistryItem => matches!(method, "PUT" | "DELETE"),
+        Resource::RegistryProbe => method == "POST",
         Resource::CustomProviders => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomProvider(_) => method == "DELETE",
         Resource::ProviderIngest => method == "POST",
@@ -1849,6 +1861,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
         Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
+        Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
         Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
         Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
@@ -2390,6 +2403,8 @@ fn representation(
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
         | Resource::ReviewProcess(_)
+        | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
+
         | Resource::CustomProviders
         | Resource::CustomProvider(_)
         | Resource::ProviderIngest
@@ -2928,6 +2943,7 @@ fn preflight_head<'a>(
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
                 | Resource::ReviewProcess(_)
+                | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
                 | Resource::CustomProviders
                 | Resource::CustomProvider(_)
                 | Resource::ProviderIngest
@@ -5889,8 +5905,13 @@ fn respond_preflighted(
     if matches!(res, Resource::Verify | Resource::DelegateLogs(_)) {
         return respond_verification(res, head, sessions, worktrees, token);
     }
+    let registry = || custom_providers.map(|s| s.registry.clone())
+        .or_else(|| effective_daemon_dir.map(crate::model_registry::ModelRegistry::new));
+    if matches!(res, Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe) {
+        return crate::model_registry::respond(head, registry().as_ref(), now);
+    }
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
-        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers);
+        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
     }
     if res == Resource::DispatchEvaluate {
         return respond_dispatch_evaluate(head, snap, now, host_memory);
@@ -6190,7 +6211,7 @@ fn respond_preflighted(
             snap,
             toggles,
             live_services,
-            effective_daemon_dir,
+            effective_daemon_dir.or_else(|| custom_providers.map(CustomProviderStore::state_dir)),
             effective_skill_dir,
             coach_lessons_path,
             schedules,
@@ -16249,6 +16270,82 @@ mod tests {
         assert_eq!(del.status, 200);
         assert_eq!(body(&del)["dismissed"], true);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adhoc_v1_and_api_routes_crud_round_trip_and_surface_errors() {
+        struct QuickExecutor;
+        impl PromptExecutor for QuickExecutor {
+            fn execute(
+                &self,
+                req: &crate::web_host_routes::ResolvedPromptRequest,
+            ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+                Ok(crate::web_host_routes::PromptExecutionOutput {
+                    reply: format!("inbox ok: {}", req.prompt),
+                    provider: "qwen4_local".into(),
+                    model: "qwen4-local".into(),
+                    latency_ms: Some(2),
+                })
+            }
+        }
+        let dir = crate::storage::tests::temp_root("fw-adhoc-crud-http");
+        let ad_hoc = AdHocStore::new(&dir);
+        let web_host = WebHostConfig::new().with_prompt_executor(std::sync::Arc::new(QuickExecutor));
+        let (st, prov) = (status(), providers());
+        let snap = Snapshot { status: &st, providers: &prov };
+        let hdr = format!("Authorization: Bearer {TOKEN}\r\n");
+        let services = RouteServices { ad_hoc: Some(&ad_hoc), web_host: Some(&web_host), ..RouteServices::default() };
+        let (t3, now) = (T3QuotaConfig::default(), Utc::now());
+        let send = |method: &str, path: &str, payload: Option<&str>| {
+            let b = payload.unwrap_or("");
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            );
+            route_full(raw.as_bytes(), &snap, services, Some(&bearer()), &t3, now)
+        };
+        for list_path in ["/v1/adhoc", "/api/adhoc"] {
+            let empty = send("GET", list_path, None);
+            assert_eq!(empty.status, 200);
+            assert_eq!(body(&empty)["threads"], json!([]));
+            assert_eq!(body(&empty)["counts"]["total"], 0);
+        }
+        let created = send("POST", "/v1/adhoc", Some(r#"{"prompt":"inbox check","provider":"qwen4_local"}"#));
+        assert_eq!(created.status, 202);
+        let tid = body(&created)["thread"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(body(&created)["thread"]["status"], "running");
+        let mut item = Value::Null;
+        for _ in 0..100 {
+            let resp = send("GET", &format!("/api/adhoc/{tid}"), None);
+            assert_eq!(resp.status, 200);
+            item = body(&resp)["thread"].clone();
+            if item["status"] != "running" { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(item["status"], "completed");
+        assert!(item["reply"].as_str().unwrap().starts_with("inbox ok: inbox check"));
+        assert!(item["updated_at_ms"].as_i64().unwrap() >= item["created_at_ms"].as_i64().unwrap());
+        let listed = body(&send("GET", "/api/adhoc?status=completed", None));
+        assert_eq!(listed["threads"][0]["id"], tid.as_str());
+        // Errors carry a machine-readable code instead of an empty success.
+        let bad = send("POST", "/api/adhoc", Some(r#"{"prompt":"   "}"#));
+        assert_eq!((bad.status, body(&bad)["error"]["code"].clone()), (400, json!("empty_prompt")));
+        let bad_query = send("GET", "/v1/adhoc?status=bogus", None);
+        assert_eq!((bad_query.status, body(&bad_query)["error"]["code"].clone()), (400, json!("invalid_status")));
+        assert_eq!(send("DELETE", &format!("/v1/adhoc/{tid}"), None).status, 200);
+        let gone = send("GET", &format!("/api/adhoc/{tid}"), None);
+        assert_eq!((gone.status, body(&gone)["error"]["code"].clone()), (404, json!("not_found")));
+        assert_eq!(send("DELETE", &format!("/api/adhoc/{tid}"), None).status, 404);
+        // A record left `running` by a previous daemon process is surfaced as failed and is dismissable.
+        let orphan = json!({"schema_version": 1, "threads": [{"id": "adhoc_prev", "prompt_id": "adhoc_p_prev",
+            "prompt_preview": "before restart", "provider": "qwen4_local", "status": "running",
+            "created_at_ms": 5, "updated_at_ms": 5}]});
+        std::fs::write(dir.join(crate::ad_hoc::ADHOC_THREADS_FILE_NAME), orphan.to_string()).unwrap();
+        let after = body(&send("GET", "/api/adhoc", None));
+        assert_eq!(after["threads"][0]["status"], "failed");
+        assert_eq!(after["threads"][0]["error"], crate::ad_hoc::ADHOC_INTERRUPTED_ERROR);
+        assert_eq!(send("DELETE", "/api/adhoc/adhoc_prev", None).status, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

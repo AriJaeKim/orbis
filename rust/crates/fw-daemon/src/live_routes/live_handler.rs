@@ -320,6 +320,9 @@ pub(crate) fn respond_live(
 
     let mut payload = Map::new();
     payload.insert("schema_version".into(), json!(SCHEMA_VERSION));
+    let registry = effective_daemon_dir
+        .and_then(|dir| crate::model_registry::ModelRegistry::new(dir).summary(now));
+    payload.insert("model_registry".into(), json!(registry));
     payload.insert("mode".into(), json!("NATIVE_RUST"));
     payload.insert("generated_at".into(), json!(now.to_rfc3339()));
     payload.insert("refresh".into(), json!(refresh));
