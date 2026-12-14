@@ -110,7 +110,7 @@ fn normalize_repo(repo: &str) -> Result<String> {
 pub struct Ledger(Connection);
 impl Ledger {
     pub fn open(dir: &Path) -> Result<Self> {
-        crate::storage::verify_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+        crate::storage::ensure_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
         let path = dir.join("backlog.sqlite3");
         for suffix in ["", "-wal", "-shm", "-journal"] {
             crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
