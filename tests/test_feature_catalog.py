@@ -257,6 +257,117 @@ class FeatureCatalogTests(unittest.TestCase):
         for name in controls[8:]:
             self.assertEqual(result[name], reality.BUILT)
 
+    def test_settings_attribute_listeners(self):
+        page = """<input data-zoom>
+            <button data-go="back"></button>
+            <button data-save></button>
+            <input data-zoom-label>
+            <input data-display>
+            <button data-inert></button>
+            <div role="button" data-shortcut></div>"""
+        script = """
+            const slider = pane.querySelector("[data-zoom]");
+            slider.addEventListener("input", resize);
+            pane.querySelectorAll('[data-go]').forEach((btn) => {
+                btn.addEventListener("click", jump);
+            });
+            pane.querySelector("[data-save]").onclick = save;
+            pane.querySelector("[data-display]").value = "read only";
+            pane.querySelectorAll("[data-inert]").forEach(btn => {
+                other.addEventListener("click", jump);
+            });
+            btn.onclick = save;
+            pane.querySelectorAll("[data-shortcut]").forEach(node => node.addEventListener("click", go));
+        """
+        labels = {"Zoom": 1, "Go": 2, "Save": 3, "Similar": 4, "Display": 5, "Inert": 6, "Shortcut": 7}
+        statuses = reality.settings_status(labels, page, script, set(), {})
+        self.assertEqual({k for k, v in statuses.items() if v == reality.LIVE}, {"Zoom", "Go", "Save", "Shortcut"})
+
+    def test_settings_delegated_events(self):
+        page = """<button data-inspect="foo"></button>
+            <button id="refresh"></button>
+            <button data-other id="other"></button>"""
+        script = """
+            document.addEventListener("click", (ev) => {
+                const node = ev.target;
+                const t = node.closest("[data-inspect]");
+                if (t) { inspect(t); }
+                if (node.id === 'refresh') reload();
+            });
+            const other = node.closest('[data-other]');
+            if (other.id === 'other') log(other);
+        """
+        labels = {"Inspector": 1, "Refresh": 2, "Other": 3}
+        self.assertEqual(reality.settings_status(labels, page, script, set(), {}),
+                         {"Inspector": reality.LIVE, "Refresh": reality.LIVE, "Other": reality.BUILT})
+
+    def test_settings_composed_ids(self):
+        page = """<input id="opt-Mail">
+            <input id="not-opt-Mail">
+            <input id="read-Mail">
+            <div id="opt-Panel"></div>"""
+        script = """
+            const toggle = document.getElementById('opt-' + suffix);
+            toggle.addEventListener("change", setOption);
+            const display = document.getElementById("read-" + suffix);
+            display.value = "read only";
+        """
+        labels = {"Toggle": 1, "Substring": 2, "Display": 3, "Non-control": 4}
+        statuses = reality.settings_status(labels, page, script, set(), {})
+        self.assertEqual(statuses, dict.fromkeys(labels, reality.BUILT) | {"Toggle": reality.LIVE})
+
+    def test_settings_dynamic_container_requires_mounted_listener(self):
+        page = """<div id="options"></div>
+            <div id="unused"></div>
+            grp.id = "generated";
+            grp.appendChild(el("div", "setting-group-label", "Generated"));"""
+        script = """
+            function mount() {
+                const host = document.getElementById("options");
+                const btn = el("button", "choice", "Default");
+                host.appendChild(btn);
+                btn.addEventListener("click", choose);
+            }
+            function unused() {
+                const host = document.getElementById("unused");
+                const btn = el("button", "choice", "Default");
+                host.appendChild(btn);
+                const detached = document.createElement("button");
+                detached.addEventListener("click", choose);
+            }
+            function populate() {
+                const host = document.getElementById("generated");
+                const btn = document.createElement("button");
+                btn.addEventListener("click", choose);
+                host.append(btn);
+            }
+        """
+        labels = {"Options": 1, "Unused": 2, "Generated": 4}
+        for host in ('const host = document.getElementById("generated");',
+                     'const host = el("div", "setting-group"); host.id = "generated";'):
+            with self.subTest(host=host):
+                source = script.replace('const host = document.getElementById("generated");', host)
+                self.assertEqual(reality.settings_status(labels, page, source, set(), {}),
+                                 {"Options": reality.LIVE, "Unused": reality.BUILT, "Generated": reality.LIVE})
+
+    def test_live_settings_have_no_unwired_groups(self):
+        page = reality.atlas.read(ROOT / "web/index.html")
+        settings = reality.atlas.web_inventory()[1]
+        manifest = json.loads(reality.atlas.read(reality.MANIFEST))
+        scripts = reality.web_scripts(page)
+        routes = reality.handlers()
+        called = reality.web_calls(page, scripts)
+        statuses = reality.settings_status(settings, page, scripts, routes & called, manifest["bindings"])
+        for label in ("Reply defaults", "Quick Jump & Live Commands", "Interface Style", "Font Size",
+                      "Menu Size", "Live Subsystem JSON Inspector", "Model + Effort Routing",
+                      "Reset Layout (Per Page)", "Quick Connect"):
+            self.assertEqual(statuses[label], reality.LIVE, label)
+            self.assertNotIn(label, manifest["bindings"])
+        gaps = [gap for gap in manifest["gaps"] if gap["surface"] == "Settings groups"]
+        reality.apply_gaps({"Settings groups": statuses}, gaps, routes, manifest["bindings"])
+        self.assertEqual(statuses["Quick Connect"], reality.PARTIAL)
+        self.assertEqual([name for name, status in statuses.items() if status == reality.BUILT], [])
+
     def test_settings_do_not_borrow_bindings_from_other_scripts_or_dialogs(self):
         scripts = ["const btn = $('unused');", "btn.onclick = save; $('close').onclick = hide;"]
         page = """<div class="setting-group"><input id='unused'></div>

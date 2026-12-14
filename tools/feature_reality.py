@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from tools import generate_architecture_map as atlas
+from tools.settings_bindings import has_binding, script_controls
 
 ROOT, CRATES = atlas.ROOT, atlas.CRATES
 DAEMON = CRATES / "fw-daemon/src"
@@ -177,43 +178,18 @@ def web_tabs(tabs, script, page):
     return {tab: LIVE if bound and aliases.get(tab, tab) in targets else BUILT for tab in tabs}
 
 
-EVENT = r"\s*\??\.\s*(?:addEventListener\s*\(|on(?:click|change|input)\s*=(?!=|>|\s*null\b))"
-LOOKUP = r"""(?:(?:\bgetElementById|(?<![\w$])\$)\s*\(\s*["']|\bquerySelector\s*\(\s*["']#)([\w:-]+)["']\s*\)"""
-CONTROL = r"""<(?:button|input|select|textarea|a)\b[^>]*?\sid\s*=\s*["']([\w:-]+)["']"""
+def web_scripts(page):
+    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
+    scripts.extend(atlas.read(ROOT / "web" / path) for path in
+                   re.findall(r'<script\b[^>]*src="(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page))
+    return [code(block) for block in scripts]
 
 
-def script_controls(script):
-    """Collect listener targets within one script, including local DOM aliases."""
-    bound, scopes = set(), [{}]
-    # Skip quoted examples. Resolve aliases only after declaration and within scope.
-    for match in re.finditer(r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[{}])"""
-                             r"|" + LOOKUP + EVENT + r"|\b(?:const|let|var)\s+([\w$]+)\s*=\s*"
-                             r"(?:(?:[\w$]+\.)?" + LOOKUP + r"(?=\s*[,;)]|\s*$))?"
-                             r"|(?<![\w$.])([\w$]+)" + EVENT, script, re.M):
-        direct, alias, control, target = match.groups()
-        if match[0] == "{":
-            scopes.append({})
-        elif match[0] == "}" and len(scopes) > 1:
-            scopes.pop()
-        elif direct:
-            bound.add(direct)
-        elif alias:
-            scopes[-1][alias] = control
-        elif target:
-            value = next((s[target] for s in reversed(scopes) if target in s), None)
-            if value:
-                bound.add(value)
-    # Follow helpers that bind their first argument, either a control or its ID.
-    for name, param, body in re.findall(r"function\s+(\w+)\s*\(\s*(\w+)\b[^)]*\)\s*\{"
-                                        r"((?:[^{}]|\{[^{}]*\})*)", script):
-        call = rf"\b{name}\s*\(\s*"
-        if re.search(rf"\b{param}" + EVENT, body):
-            bound.update(re.findall(call + r"(?:[\w$]+\.)?" + LOOKUP, script))
-        lookup = rf"(?:\bgetElementById|\$|\bel)\(\s*{param}\s*\)"
-        alias = re.search(r"(\w+)\s*=\s*(?:[\w$]+\.)?" + lookup, body)
-        if re.search(lookup + EVENT, body) or (alias and re.search(rf"\b{alias[1]}" + EVENT, body)):
-            bound.update(re.findall(call + r"""["']([\w:-]+)["']""", script))
-    return bound
+def web_calls(page, scripts):
+    web = set().union(*(web_requests(block) for block in scripts))
+    for _, action in re.findall(r"""on(?:click|change|input)=(["'])(.*?)\1""", page):
+        web.update(requests(action))
+    return web
 
 
 def settings_status(settings, page, script, endpoints, bindings):
@@ -235,10 +211,11 @@ def settings_status(settings, page, script, endpoints, bindings):
             wired = control in block and any(event in s for s in scripts) and route in endpoints
         else:
             # Stop at the end of generated markup or a new group/dialog without a catalog label.
-            boundary = r"""['"];\s*\n|\n\s*<div class="(?:setting-group|sheet-backdrop)"|<dialog\b"""
+            boundary = (r"""['"];\s*\n|<dialog\b|\n\s*<div\b[^>]*\sclass=["']"""
+                        r"""(?:setting-group|sheet-backdrop)(?:\s|["'])""")
             block = re.split(boundary, block, maxsplit=1)[0]
             actions = re.findall(r"""on(?:click|change|input)=(["'])(.*?)\1""", block)
-            wired = bool(bound.intersection(re.findall(CONTROL, block))) or any(
+            wired = has_binding(block, bound, lines[start - 1] if start else "") or any(
                 requests(action) & endpoints for _, action in actions)
         result[label] = LIVE if wired else BUILT
     return result
@@ -367,19 +344,14 @@ def apply_gaps(matrix, gaps, registered, bindings=()):
 def classify(families, modules, commands, tabs, settings, views, panels):
     manifest = json.loads(atlas.read(MANIFEST))
     page = atlas.read(ROOT / "web/index.html")
-    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
-    scripts.extend(atlas.read(ROOT / "web" / path) for path in
-                   re.findall(r'<script\b[^>]*src="(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page))
-    scripts = [code(block) for block in scripts]
+    scripts = web_scripts(page)
     script = "\n".join(scripts)
     graph = mounted(ROOT / "desktop/src/main.tsx")
     registered = handlers()
     for label, (_, _, route) in manifest["bindings"].items():
         if route not in registered:
             raise ValueError(f"Unregistered settings route for {label}: {route}")
-    web = set().union(*(web_requests(block) for block in scripts))
-    for _, action in re.findall(r"""on(?:click|change|input)=(["'])(.*?)\1""", page):
-        web.update(requests(action))
+    web = web_calls(page, scripts)
     called = web.copy()
     for source in graph.values():
         called.update(requests(source))

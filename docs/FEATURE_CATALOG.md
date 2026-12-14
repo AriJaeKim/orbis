@@ -33,13 +33,13 @@ Found client requests for **103 of 226** cataloged routes and reachable mounts f
 | MCP tools | 20 | 26 | 3 | 0 | 49 |
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 2 | 0 | 3 | 0 | 5 |
-| Settings groups | 31 | 8 | 12 | 2 | 53 |
+| Settings groups | 39 | 0 | 12 | 2 | 53 |
 | Desktop views | 2 | 1 | 4 | 0 | 7 |
 | Desktop panels | 2 | 26 | 3 | 0 | 31 |
 | Hook modes | 0 | 10 | 0 | 0 | 10 |
 | Curated loops | 0 | 11 | 3 | 0 | 14 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 86 | 113 | 45 | 22 | 266 |
+| **Total** | 94 | 105 | 45 | 22 | 266 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -56,8 +56,7 @@ Found client requests for **103 of 226** cataloged routes and reachable mounts f
 | CLI commands | Built / Unwired | `compact-output`, `harness`, `update`, `version` |
 | Web tabs | Live & Wired | `constellation`, `project` |
 | Web tabs | Partially Wired / Drifted | `chats`, `fleet`, `monitor` |
-| Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Guide & Help`, `Import & Export`, `Live Background & Wallpaper`, `Main Console`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
-| Settings groups | Built / Unwired | `Font Size`, `Interface Style`, `Live Subsystem JSON Inspector`, `Menu Size`, `Model + Effort Routing`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)` |
+| Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Import & Export`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
 | Desktop views | Live & Wired | `Flowchart`, `Orbit` |
