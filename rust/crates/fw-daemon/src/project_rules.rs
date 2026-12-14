@@ -90,13 +90,13 @@ mod tests {
     fn project_rules_redact_embedded_credentials() {
         for text in [
             "Use Authorization: Bearer exampleCredential123",
-            "Use Basic exampleCredential123",
+            "Use Basic dTpw",
             "Use bearer exampleCredential123",
             "Use Authorization: exampleCredential123",
         ] {
             let output = section(&json!({"rules":[{"enabled":true,"text":text}]}));
             assert!(output.contains(fw_core::secrets::REDACTED));
-            assert!(!output.contains("exampleCredential123"));
+            assert!(!output.contains(text.split_whitespace().last().unwrap()));
         }
     }
 
