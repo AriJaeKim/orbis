@@ -208,6 +208,11 @@ mod tests {
             ("/work/app", "C:GEMINI.md", false),
             (r"C:\work\app", r"\work\app\AGENTS.md", true),
             (r"C:\work\app", r"c:/WORK/app\sub/../GEMINI.md. ", true),
+            (r"C:\work\app", r"/work/app/AGENTS.md", true),
+            (r"C:\w\app", r"\w\app\AGENTS.md", true),
+            (r"C:\w\app", r"/w/app/AGENTS.md", true),
+            (r"\\server\share\w\app", r"\w\app\AGENTS.md", true),
+            (r"\\server\share\w\app", r"/w/app/AGENTS.md", true),
             (r"C:\work\other", r"C:\work\app\GEMINI.md", false),
             (r"C:\work\app", r"..\other\CLAUDE.md", false),
         ] {
@@ -224,7 +229,15 @@ mod tests {
 
     #[test]
     fn ambiguous_windows_prefix_edits_require_confirmation() {
-        for path in [r"C:GEMINI.md", r"\\.\GEMINI.md"] {
+        for path in [
+            r"C:GEMINI.md",
+            r"\\.\GEMINI.md",
+            "//./GEMINI.md",
+            "//?/GEMINI.md",
+            r"\/.\GEMINI.md",
+            r"/\.\GEMINI.md",
+            "//GEMINI.md",
+        ] {
             let event = json!({"hook_event_name":"PreToolUse","session_id":"s",
                 "cwd":r"C:\work\app","tool_name":"Edit","tool_input":{"file_path":path}});
             assert_eq!(prefix_edit(&event), Err(guards::Failure::Invalid), "{path}");

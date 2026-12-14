@@ -438,15 +438,42 @@ pub(crate) fn tool_path<'a>(tool: &str, input: &'a Value) -> Checked<&'a str> {
     .ok_or(Invalid)
 }
 
+fn under_root(target: &str, root: &str) -> bool {
+    target
+        .strip_prefix(root.trim_end_matches('/'))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 pub(crate) fn in_workspace(path: &str, cwd: &str) -> Checked<bool> {
     let windows = windows_prefix(cwd);
     let root = absolute(cwd, windows).ok_or(Invalid)?;
+    if windows {
+        let bytes = path.as_bytes();
+        let first_sep = bytes.first().is_some_and(|b| matches!(b, b'/' | b'\\'));
+        let second_sep = bytes.get(1).is_some_and(|b| matches!(b, b'/' | b'\\'));
+        if first_sep && second_sep {
+            let target = absolute(path, true).ok_or(Invalid)?;
+            return Ok(under_root(&target, &root));
+        }
+        if first_sep {
+            let (vol, _) = windows_root(&root).ok_or(Invalid)?;
+            let joined = format!("{vol}{path}");
+            let volume_target = absolute(&joined, true).ok_or(Invalid)?;
+            if under_root(&volume_target, &root) {
+                return Ok(true);
+            }
+            if path.starts_with('/') {
+                if let Some(msys_target) = absolute(path, true) {
+                    return Ok(under_root(&msys_target, &root));
+                }
+            }
+            return Ok(false);
+        }
+    }
     let Some(target) = candidate(path, Some(cwd), windows)? else {
         return Ok(false);
     };
-    Ok(target
-        .strip_prefix(root.trim_end_matches('/'))
-        .is_some_and(|rest| rest.starts_with('/')))
+    Ok(under_root(&target, &root))
 }
 
 fn ask(module: &str) -> String {
