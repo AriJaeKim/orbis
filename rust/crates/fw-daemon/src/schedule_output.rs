@@ -2,7 +2,7 @@ use super::service::RetryEntry;
 use super::*;
 use chrono::Utc;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -224,6 +224,7 @@ impl ScheduleService {
         &self,
         runs: Vec<DueScheduleRun>,
         now_ms: i64,
+        started: std::time::Instant,
         mut report: ScheduleTickReport,
     ) -> ScheduleTickReport {
         let _keep_awake_guard = if runs.is_empty() {
@@ -248,7 +249,10 @@ impl ScheduleService {
             if must_claim && self.store.path.is_some() {
                 match self.store.claim(run, now_ms) {
                     Ok(Some(lock)) => claims.push(lock),
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        self.lock_retries().recover_orphans = true;
+                        continue;
+                    }
                     Err(err) => {
                         let msg = format_error_outcome(&err);
                         report.store_error.get_or_insert_with(|| msg.clone());
@@ -305,6 +309,17 @@ impl ScheduleService {
                         return Err("core_evidence_missing".into());
                     }
                     return Ok(reply);
+                }
+                // Earlier runs and claim I/O can consume the remaining busy
+                // window after the tick's initial reconciliation.
+                if effective_mode == ExecutionMode::Console
+                    && let Some(since) = self.lock_retries().busy_since.get(&run.occurrence_id)
+                    && now_ms
+                        .saturating_add(started.elapsed().as_millis() as i64)
+                        .saturating_sub(*since)
+                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
+                {
+                    return Err("timed out waiting for console admission".into());
                 }
                 self.dispatcher.dispatch(run)
             }));
@@ -378,7 +393,12 @@ impl ScheduleService {
                             continue;
                         }
                         if release_ok {
-                            self.lock_retries().waiting.push(RetryEntry {
+                            let mut state = self.lock_retries();
+                            state
+                                .busy_since
+                                .entry(run.occurrence_id.clone())
+                                .or_insert(now_ms);
+                            state.waiting.push(RetryEntry {
                                 run: run.clone(),
                                 ready_at_ms: now_ms,
                             });
@@ -518,6 +538,67 @@ fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
 }
 
 impl ScheduleStore {
+    fn has_active_claim(&self, id: &str, occurrence: &str) -> io::Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let marker = output_path(path, id, occurrence)?.with_extension("started");
+        crate::storage::verify_parent_no_reparse(&marker)?;
+        Ok(crate::storage::regular_exists_no_follow(&marker)?
+            && crate::storage::lock(&marker)?.is_none())
+    }
+
+    /// Settle abandoned occurrences without redispatching their prompts. A
+    /// marker alone survives crashes. Its nonblocking lock proves live ownership.
+    pub(super) fn reconcile_pending(
+        &self,
+        now_ms: i64,
+        owned: &BTreeSet<&String>,
+        expired: &BTreeSet<String>,
+        report: &mut ScheduleTickReport,
+    ) -> Result<(usize, bool), ScheduleError> {
+        self.mutate_and_persist(|records| {
+            let mut failed = 0;
+            let mut active = false;
+            for record in records.values_mut() {
+                for entry in &mut record.run_history {
+                    if entry.status != OccurrenceStatus::Pending
+                        || owned.contains(&entry.occurrence_id)
+                    {
+                        continue;
+                    }
+                    // The store writer lock excludes any new claim until commit.
+                    match self.has_active_claim(&record.id, &entry.occurrence_id) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            active = true;
+                            continue;
+                        }
+                        Err(err) => {
+                            // Leave uncertain ownership alone, but recover unrelated runs.
+                            report.store_error.get_or_insert_with(|| format_error_outcome(&err.into()));
+                            active = true;
+                            continue;
+                        }
+                    }
+                    let reason = if expired.contains(&entry.occurrence_id) {
+                        "error: timed out waiting for console admission"
+                    } else {
+                        "interrupted by scheduler restart or panic; outcome unknown, replay suppressed"
+                    };
+                    entry.status = OccurrenceStatus::Failed;
+                    entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
+                    entry.summary = Some(reason.into());
+                    if entry.run_number == record.run_count {
+                        record.last_outcome = entry.summary.clone();
+                    }
+                    failed += 1;
+                }
+            }
+            Ok((failed > 0, (failed, active)))
+        })
+    }
+
     // Serialize the claim with trim/delete, including across daemon processes.
     // Fail closed after a crash between submission and outcome persistence.
     fn claim(
@@ -548,7 +629,7 @@ impl ScheduleStore {
             if submitted {
                 let reason =
                     "interrupted after claim; outcome unknown, replay suppressed".to_owned();
-                entry.status = OccurrenceStatus::Skipped;
+                entry.status = OccurrenceStatus::Failed;
                 entry.finished_at_ms = Some(now_ms);
                 entry.summary = Some(reason.clone());
                 if record.run_count == entry.run_number {

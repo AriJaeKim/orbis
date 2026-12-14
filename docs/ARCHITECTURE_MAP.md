@@ -185,32 +185,32 @@ Main tabs (first button) · `chats L15573`, `project L15574`, `constellation L15
 | fwUxW2Script | 46767–48580 | `__fwResetSection`, `__fwResetSectionKeys` |
 | fwUx5Script | 48581–49156 | — |
 | fwUxW3Script | 49262–50005 | — |
-| fwUxW4Script | 50157–51496 | `__fwW4` |
-| fwRagVisualScript | 52133–53326 | `__fwLastLiveRag` |
-| fwW5Script | 53327–55588 | `__fw5PulseOn` |
-| fwNotifyBubblePrefs | 55590–55773 | — |
-| fwProjectsOverhaulScript | 55775–57482 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
-| fwUxPolishWaveScript | 57485–57904 | `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwSyncGuideDismissState` |
-| fwSubThreadStatus | 58215–58293 | — |
-| fwThreadInspectorScript | 58294–60609 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwSetOrchThreadsMinimized` |
-| fwImportExportScript | 60745–61351 | — |
-| fwTourScript | 61431–62415 | — |
-| fwScaleControls | 62416–62499 | — |
-| fwModelSheetScript | 63005–63879 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
-| fwVizGuideAndPmFlowScript | 64308–64797 | — |
-| fwPinnedBlocksScript | 64915–65141 | — |
-| fwMainChatT3DrawersScript | 65403–65847 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
-| fwClarifyFlowScript | 65975–66298 | — |
-| fwProjectCreateScript | 66325–67012 | `__fwPromptRouting` |
-| fwDefaultOverviewSpecScript | 67088–67278 | — |
-| fwOrbisUxFixesScript | 67481–67737 | — |
-| fwSafeAttachMenuScript | 68016–68199 | — |
-| fwModeTailoredComposerScript | 68200–68276 | — |
-| fwT3MarkdownRendererScript | 68657–68811 | — |
-| fwSteerQueueScript | 68936–69395 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
-| mainConsoleRouteScript | 69425–69501 | `__fwMainConsoleRoute` |
-| sideChatScript | 69503–69659 | `__fwSideChat` |
-| fwFleetMeshScript | 69844–70475 | — |
+| fwUxW4Script | 50157–51507 | `__fwW4` |
+| fwRagVisualScript | 52144–53337 | `__fwLastLiveRag` |
+| fwW5Script | 53338–55599 | `__fw5PulseOn` |
+| fwNotifyBubblePrefs | 55601–55784 | — |
+| fwProjectsOverhaulScript | 55786–57493 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
+| fwUxPolishWaveScript | 57496–57921 | `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwSyncGuideDismissState` |
+| fwSubThreadStatus | 58232–58310 | — |
+| fwThreadInspectorScript | 58311–60626 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwSetOrchThreadsMinimized` |
+| fwImportExportScript | 60762–61368 | — |
+| fwTourScript | 61448–62432 | — |
+| fwScaleControls | 62433–62516 | — |
+| fwModelSheetScript | 63022–63896 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
+| fwVizGuideAndPmFlowScript | 64325–64814 | — |
+| fwPinnedBlocksScript | 64932–65158 | — |
+| fwMainChatT3DrawersScript | 65420–65864 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
+| fwClarifyFlowScript | 65992–66315 | — |
+| fwProjectCreateScript | 66342–67029 | `__fwPromptRouting` |
+| fwDefaultOverviewSpecScript | 67105–67295 | — |
+| fwOrbisUxFixesScript | 67498–67754 | — |
+| fwSafeAttachMenuScript | 68033–68216 | — |
+| fwModeTailoredComposerScript | 68217–68293 | — |
+| fwT3MarkdownRendererScript | 68674–68828 | — |
+| fwSteerQueueScript | 68953–69412 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
+| mainConsoleRouteScript | 69442–69518 | `__fwMainConsoleRoute` |
+| sideChatScript | 69520–69676 | `__fwSideChat` |
+| fwFleetMeshScript | 69861–70492 | — |
 | fwWebviewQuickWinsScript | 76779–76972 | `__fwSetDesktopSidebarCollapsed` |
 | fwOrchThinkingPipelineScript | 77645–78082 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
 | fwServerOrigins | 78277–78297 | — |
@@ -296,7 +296,7 @@ Main tabs (first button) · `chats L15573`, `project L15574`, `constellation L15
 | Pro Routing Rules | 48437 |
 | Quick Connect | 48966 |
 | Per-Provider Granularity | 48971 |
-| Import & Export | 61328 |
+| Import & Export | 61345 |
 | Reset Layout (Per Page) | 75663 |
 | Drawer Swipes | 75802 |
 | Auto Mode Policy & Routing Matrix | 85345 |

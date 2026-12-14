@@ -413,7 +413,7 @@ fn tick_resolves_all_run_history_entries_in_single_batched_write_and_records_hea
         Some("error: boom")
     );
 
-    // Crash recovery: persisted Pending occurrence is re-queued on restart.
+    // No worker owns the unclaimed run after restart. Never invent a success.
     let mut req = interval_req("recover-job", MIN_INTERVAL_SECS);
     req.max_iterations = Some(1);
     let rec = service.store().create(req, now_ms).unwrap();
@@ -424,15 +424,102 @@ fn tick_resolves_all_run_history_entries_in_single_batched_write_and_records_hea
         ScheduleStore::open(&path).unwrap(),
         Box::new(RecordOnlyDispatcher),
     );
-    assert_eq!(reopened.pending_runs(), 1);
+    assert_eq!(reopened.pending_runs(), 0);
     let recovered_report = reopened.drain_pending(now_ms + 10);
     assert_eq!(
         (recovered_report.succeeded, recovered_report.failed),
-        (1, 0)
+        (0, 1)
     );
     let final_rec = reopened.store().get(&rec.id).unwrap().unwrap();
     assert_eq!(final_rec.status, ScheduleStatus::Completed);
-    assert_eq!(final_rec.run_history[0].status, OccurrenceStatus::Succeeded);
+    assert_eq!(final_rec.run_history[0].status, OccurrenceStatus::Failed);
     assert!(final_rec.run_history[0].finished_at_ms.is_some());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schedule_console_failure_and_panic_settle_on_disk_without_replay() {
+    let dir = crate::storage::tests::temp_root("sched-terminal");
+    let path = dir.join(SCHEDULES_FILE_NAME);
+    let dispatcher = Arc::new(ScriptedDispatcher::default());
+    let service = ScheduleService::new(
+        ScheduleStore::open(&path).unwrap(),
+        Box::new(dispatcher.clone()),
+    );
+    for name in ["panics", "fails"] {
+        let mut req = interval_req(name, 3600);
+        req.execution_mode = ExecutionMode::Console;
+        let record = service.store().create(req, 1).unwrap();
+        service.request_run(&record.id, 2).unwrap();
+    }
+    assert_eq!(service.tick(3).failed, 2);
+    drop(service);
+    let reopened = ScheduleService::new(
+        ScheduleStore::open(path).unwrap(),
+        Box::new(dispatcher.clone()),
+    );
+    assert_eq!(reopened.tick(4), ScheduleTickReport::default());
+    assert_eq!(dispatcher.seen.lock().unwrap().len(), 2);
+    for record in reopened.store().list().unwrap() {
+        let run = &record.run_history[0];
+        assert_eq!(run.status, OccurrenceStatus::Failed);
+        assert!(run.finished_at_ms.is_some());
+        assert_eq!(run.summary, record.last_outcome);
+    }
+}
+
+#[test]
+fn schedule_console_busy_deadline_survives_retries_and_ram_deferral() {
+    struct Busy;
+    impl ScheduleDispatcher for Busy {
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            Err(CONSOLE_BUSY.into())
+        }
+    }
+    let mut req = interval_req("busy", 3600);
+    req.execution_mode = ExecutionMode::Console;
+    let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(Busy));
+    let record = service.store().create(req, 1).unwrap();
+    service.request_run(&record.id, 2).unwrap();
+    assert_eq!(service.tick(3).deferred_busy, 1);
+    assert_eq!(service.tick(600_002).deferred_busy, 1);
+    let service = service.with_ram_probe(Arc::new(|| Some(99.0)));
+    assert_eq!(service.tick(600_003).failed, 1);
+    assert_eq!(service.pending_runs(), 0);
+    let record = service.store().get(&record.id).unwrap().unwrap();
+    assert_eq!(record.run_history[0].status, OccurrenceStatus::Failed);
+    assert!(record.last_outcome.unwrap().contains("timed out"));
+}
+
+#[test]
+fn scheduler_worker_recovers_manual_run_drained_before_tick_panic() {
+    use std::sync::atomic::AtomicBool;
+    let first = AtomicBool::new(true);
+    let service = Arc::new(
+        ScheduleService::new(ScheduleStore::in_memory(), Box::new(RecordOnlyDispatcher))
+            .with_ram_probe(Arc::new(move || {
+                assert!(!first.swap(false, Ordering::SeqCst), "injected tick panic");
+                Some(99.0)
+            })),
+    );
+    let now = Utc::now().timestamp_millis();
+    let record = service
+        .store()
+        .create(interval_req("manual", 3600), now)
+        .unwrap();
+    service.request_run(&record.id, now).unwrap();
+    // Due cadence work triggers the probe after the manual queue has drained.
+    service
+        .store()
+        .create(interval_req("due", 60), now - 120_000)
+        .unwrap();
+    let mut worker = SchedulerWorker::spawn(service.clone(), Duration::from_millis(20)).unwrap();
+    assert!(wait_until(|| {
+        let row = service.store().get(&record.id).unwrap().unwrap();
+        row.run_history[0].status == OccurrenceStatus::Failed
+    }));
+    worker.shutdown();
+    let row = service.store().get(&record.id).unwrap().unwrap();
+    assert_eq!(row.run_count, 1);
+    assert!(row.last_outcome.unwrap().contains("interrupted"));
 }

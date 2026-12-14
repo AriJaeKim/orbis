@@ -36,10 +36,10 @@ test("every inline classic <script> in web/index.html parses", () => {
   assert.ok(count > 10, `parsed ${count} scripts`);
 });
 
-test("old ad-hoc hold timers are gone; both long-press sites use the shared recognizer", () => {
+test("old ad-hoc hold timers are gone; all long-press sites use the shared recognizer", () => {
   assert.equal(/let holdTimer = null;/.test(html), false);
   assert.equal(/let pressTimer = null;/.test(html), false);
-  assert.equal((html.match(/window\.__fwCreatePressHold\(\{/g) || []).length, 2);
+  assert.equal((html.match(/window\.__fwCreatePressHold\(\{/g) || []).length, 3);
   // The recognizer is defined before any page script can call it.
   assert.ok(html.indexOf("window.__fwCreatePressHold = fwCreatePressHold;") < html.indexOf("window.__fwCreatePressHold({"));
   assert.match(html, /\.fw-hold-pressing\s*\{[^}]*-webkit-touch-callout:\s*none/);

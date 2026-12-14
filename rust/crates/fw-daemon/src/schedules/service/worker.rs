@@ -110,6 +110,8 @@ impl SchedulerWorker {
                         }
                         Err(_) => {
                             eprintln!("fw-daemon: scheduler tick panicked");
+                            // The unwound tick may have drained queues or persisted a batch.
+                            worker_service.lock_retries().recover_orphans = true;
                             worker_service.record_last_tick(ScheduleTickReport {
                                 store_error: Some(SCHEDULE_OUTCOME_PANIC.to_owned()),
                                 ..ScheduleTickReport::default()
