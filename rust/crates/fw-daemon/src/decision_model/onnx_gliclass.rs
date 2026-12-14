@@ -6,7 +6,7 @@ use ort::{session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 use tokenizers::Tokenizer;
 
@@ -46,8 +46,15 @@ fn local_path(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
+const DRIVE_FIXED: u32 = 3;
+#[cfg(windows)]
+const DRIVE_RAMDISK: u32 = 6;
+
+static LOADED_ORT_RUNTIME: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(windows)]
 fn local_drive_type(kind: u32) -> bool {
-    matches!(kind, 3 | 6) // DRIVE_FIXED or DRIVE_RAMDISK
+    matches!(kind, DRIVE_FIXED | DRIVE_RAMDISK)
 }
 
 #[cfg(windows)]
@@ -119,10 +126,9 @@ impl Model {
         tokenizer_pin: Option<[u8; 32]>,
     ) -> Option<Self> {
         let runtime = PathBuf::from(std::env::var_os("ORT_DYLIB_PATH")?);
-        if !local_path(root) {
+        if !local_path(root) || !local_path(&runtime) {
             return None;
         }
-        let runtime = verified_file(&runtime)?;
         let json = artifact(
             &root.join("tokenizer.json"),
             MAX_TOKENIZER_BYTES,
@@ -131,7 +137,22 @@ impl Model {
         let mut tokenizer = Tokenizer::from_bytes(json).ok()?;
         tokenizer.with_truncation(None).ok()?.with_padding(None);
         let bytes = artifact(&root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
-        ort::init_from(runtime).ok()?.commit();
+        let runtime = verified_file(&runtime)?;
+        let canonical_runtime = runtime.canonicalize().ok()?;
+        if let Some(loaded) = LOADED_ORT_RUNTIME.get()
+            && loaded != &canonical_runtime
+        {
+            return None;
+        }
+        let committed = ort::init_from(runtime).ok()?.commit();
+        if committed {
+            let _ = LOADED_ORT_RUNTIME.set(canonical_runtime);
+        } else if LOADED_ORT_RUNTIME
+            .get()
+            .is_none_or(|loaded| loaded != &canonical_runtime)
+        {
+            return None;
+        }
         let session = Session::builder()
             .ok()?
             .with_intra_threads(INTRA_OP_NUM_THREADS)

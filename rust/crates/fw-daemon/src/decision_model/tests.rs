@@ -71,11 +71,7 @@ fn unavailable() {
 }
 #[test]
 fn bounded_and_redacted() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbis-decisions-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap()
-    ));
+    let dir = crate::storage::tests::temp_root("orbis-decisions");
     let store = ReceiptStore(dir.clone());
     let mut d = one(&Fake(0.7, "light"));
     d.question_id = "token=secret".into();
@@ -93,6 +89,45 @@ fn bounded_and_redacted() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn escaped_label_value_does_not_match_json_key_logprob() {
+    let content = r#"{"label":"\u006cabel"}"#;
+    let payload = serde_json::json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "content": content },
+            "logprobs": {
+                "content": [
+                    { "token": "{\"label\":\"", "logprob": 0.0 },
+                    { "token": "\\u006cabel", "logprob": -1.0 },
+                    { "token": "\"}", "logprob": 0.0 }
+                ]
+            }
+        }]
+    });
+    let (label, prob) = local::decode(&payload).unwrap();
+    assert_eq!(label, "label");
+    assert!((prob - (-1.0_f64).exp()).abs() < 1e-6);
+}
+
+#[test]
+fn receipt_store_rejects_hard_linked_file() {
+    let dir = crate::storage::tests::temp_root("orbis-decisions-hardlink");
+    let outside = crate::storage::tests::temp_root("orbis-decisions-outside");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "original").unwrap();
+    let receipt = dir.join("decision_receipts.jsonl");
+    std::fs::hard_link(&victim, &receipt).unwrap();
+    let store = ReceiptStore(dir.clone());
+    let d = one(&Fake(0.9, "light"));
+    assert!(store.append(&d, Some("pass")).is_err());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(outside).unwrap();
 }
 #[test]
 fn loopback_schema_and_malformed_response() {

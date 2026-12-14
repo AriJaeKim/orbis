@@ -31,13 +31,16 @@ fn decide(c: &dyn DecisionClassifier, labels: &[&str], min_confidence: f64) -> D
 }
 
 #[cfg(windows)]
+const DRIVE_REMOTE: u32 = 4;
+
+#[cfg(windows)]
 #[test]
 fn only_fixed_and_ram_drives_are_local() {
-    for kind in [0, 1, 2, 4, 5, 7, u32::MAX] {
+    for kind in [0, 1, 2, DRIVE_REMOTE, 5, 7, u32::MAX] {
         assert!(!local_drive_type(kind), "{kind}");
     }
-    assert!(local_drive_type(3));
-    assert!(local_drive_type(6));
+    assert!(local_drive_type(DRIVE_FIXED));
+    assert!(local_drive_type(DRIVE_RAMDISK));
 }
 
 #[cfg(windows)]
@@ -48,7 +51,7 @@ fn mapped_drives_fail_before_file_inspection() {
         let seen = std::cell::Cell::new(None);
         let remote = |letter| {
             seen.set(Some(letter));
-            4
+            DRIVE_REMOTE
         };
         assert!(windows_local_file(&path, remote, |_| panic!("probed {path:?}")).is_none());
         assert_eq!(seen.get(), Some(b'Z'));
@@ -59,7 +62,7 @@ fn mapped_drives_fail_before_file_inspection() {
 #[test]
 fn canonical_drive_must_also_be_local() {
     let path = Path::new(r"C:\models\model.onnx");
-    let resolve = |letter| if letter == b'C' { 3 } else { 4 };
+    let resolve = |letter| if letter == b'C' { DRIVE_FIXED } else { DRIVE_REMOTE };
     for target in [
         r"Z:\model.onnx",
         r"\\?\Z:\model.onnx",
