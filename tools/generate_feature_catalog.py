@@ -7,7 +7,7 @@ import sys
 # Isolated script execution (-I) omits the repository from sys.path.
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import generate_architecture_map as atlas
+from tools import feature_reality, generate_architecture_map as atlas
 
 ROOT = atlas.ROOT
 OUTPUT = ROOT / "docs/FEATURE_CATALOG.md"
@@ -231,6 +231,8 @@ def render():
         "Workspace · " + codes(crates),
         "Route families follow the architecture map. Each namespace groups single-segment paths under "
         "`(root)`. Trailing slashes indicate dynamic prefixes. The tables below group paths by task.",
+        feature_reality.scorecard(*feature_reality.classify(
+            families, modules, commands, tabs, settings, views, panels)),
     ]
     notes = evidence(settings, tools)
     for heading, routes in capabilities(paths):
