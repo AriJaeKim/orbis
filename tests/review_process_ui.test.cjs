@@ -51,6 +51,7 @@ function mount({ host = "127.0.0.1", fail } = {}) {
   const ui = Object.fromEntries(ids.map(id => [id, element("x")]));
   const calls = [];
   const doc = {
+    enforcement: "advisory_only",
     schema_version: 1, revision: 0, enabled: false, default_profile: SEED_ID,
     scope_overrides: {}, profiles: [seed()], limits: LIMITS,
     enabled_weights: { [SEED_ID]: 3.25 }, storage: { file: "review-process.json", persisted: false }
@@ -120,6 +121,7 @@ test("load, global on/off toggle and per-scope overrides use PUT /v1/review-proc
   await ui.rpLoad.onclick();
   assert.equal(ui.rpEnabled.checked, false);
   assert.equal(ui.rpEnabled.disabled, false);
+  assert.ok(byText(ui.rpScopes, "Profile selection off (review_process_disabled)"));
   assert.equal(ui.rpScopes.children.length, LIMITS.known_scopes.length);
   assert.match(ui.rpJson.textContent, /"gpt-6.3-astra"/);
   ui.rpEnabled.checked = true;
@@ -128,6 +130,8 @@ test("load, global on/off toggle and per-scope overrides use PUT /v1/review-proc
     { enabled: true, default_profile: SEED_ID, scope_overrides: {}, expected_revision: 0 }]);
   assert.equal(ui.rpEnabled.attrs["aria-checked"], "true");
   assert.equal(ui.rpStatus.textContent, "Saved (revision 1).");
+  assert.ok(byText(ui.rpScopes, "Advisory profile " + SEED_ID + " (scope_match)"));
+  assert.doesNotMatch(ui.rpJson.textContent, /advisory_only/);
   const lowRisk = find(ui.rpScopes, n => n.ariaLabel === "Override for pr_low_risk");
   lowRisk.value = "__off__";
   await lowRisk.onchange();

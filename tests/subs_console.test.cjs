@@ -74,6 +74,7 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
     between("function collectSubagentEntries", "function findSubagentById"),
     between("function renderSubsConsoleStream", "window.__fwRefreshSubsConsole ="),
     "window.render = () => renderSubsConsoleStream(streamEl);",
+    between("async function fwTimedRequest", "function fwAfterPaint"),
     between("let stripRequest =", "const orchOpenBtn =")
   ].join("\n"))(window, document, fetch, id => opened = id, stream);
   await window.__fwFetchSubs();

@@ -26,6 +26,7 @@ function setup(storage = new Map(), isolated = false) {
     showToast: msg => toasts.push(msg),
     __fwSteerQueue: { currentKey: () => window.__fwActiveChatThreadId } };
   const ctx = vm.createContext({
+    fwPanelReadsInvalidate: noop,
     window, $: noop, updateGoalClarity: noop, document: { getElementById: id => elements[id], createElement: element },
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
     MAIN_CONSOLE_ID: "main-console", activeThreadId: "main-console", allThreads: [topic],
