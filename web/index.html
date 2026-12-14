@@ -137,19 +137,15 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
 })();
 </script>
 <style id="fwPressHoldStyle">
-  /* Press-and-hold feedback: the outline fills in over --fw-hold-ms, then flashes on fire. */
   .fw-hold-pressing { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
     outline: 2px solid transparent; outline-offset: 2px; animation: fwHoldProgress var(--fw-hold-ms, 450ms) linear forwards; }
-  .fw-hold-fired { animation: fwHoldFired 360ms ease-out; }
   @keyframes fwHoldProgress { from { outline-color: transparent; transform: scale(1); } to { outline-color: var(--accent, #a855f7); transform: scale(0.97); } }
-  @keyframes fwHoldFired { from { box-shadow: 0 0 0 3px var(--accent, #a855f7); } to { box-shadow: 0 0 0 12px transparent; } }
+  .fw-hold-fired { animation: fwHoldFired 360ms ease-out; } @keyframes fwHoldFired { from { box-shadow: 0 0 0 3px var(--accent, #a855f7); } to { box-shadow: 0 0 0 12px transparent; } }
   @media (prefers-reduced-motion: reduce) { .fw-hold-pressing { animation: none; outline-color: var(--accent, #a855f7); } .fw-hold-fired { animation: none; } }
 </style>
 <script id="fwPressHold">
 /* fw-press-hold:begin */
-// One press-and-hold recognizer on Pointer Events. A hold fires once after holdMs when the same pointer stays within slopPx; release, cancel,
-// a second pointer, scroll, blur or a hidden page cancels it. After a fire the release click is swallowed so a tap handler (or the backdrop the
-// hold opened) never runs too. The ContextMenu key and Shift+F10 fire the hold from the keyboard.
+// Press-and-hold on Pointer Events: fires once after holdMs within slopPx; the release click is swallowed; ContextMenu / Shift+F10 fire it.
 function fwCreatePressHold(opts) {
   const o = opts || {}, root = o.root || document, doc = root.ownerDocument || root, win = o.window || doc.defaultView || window;
   const holdMs = o.holdMs > 0 ? o.holdMs : 450, slopPx = o.slopPx >= 0 ? o.slopPx : 10, clickGraceMs = o.clickGraceMs > 0 ? o.clickGraceMs : 400;
@@ -158,7 +154,7 @@ function fwCreatePressHold(opts) {
   const onHold = typeof o.onHold === "function" ? o.onHold : () => {}, now = typeof o.now === "function" ? o.now : () => Date.now();
   const timers = o.timers || { set: (fn, ms) => win.setTimeout(fn, ms), clear: (id) => win.clearTimeout(id) };
   const vibrate = o.vibrate === false ? null : (typeof o.vibrate === "function" ? o.vibrate : () => { try { if (nav && nav.vibrate) nav.vibrate(18); } catch (_) {} });
-  // press: { pointerId, el, x, y, timer }; swallow: { pointerId, until } (the click that ends a fired hold); cancelledBy: the second pointer's pointerdown that already cancelled.
+  // swallow: the click that ends a fired hold; cancelledBy: the second pointer's pointerdown that already cancelled.
   let press = null, swallow = null, cancelledBy = null;
   const flashTimers = new Set(), listeners = [];
   const on = (target, type, fn, options) => {
@@ -175,7 +171,6 @@ function fwCreatePressHold(opts) {
     if (press.timer != null) timers.clear(press.timer);
     setPressing(press.el, false); press = null; watchOthers(false);
   };
-  // While a hold is pending, a second pointer anywhere on the page (not only inside root) cancels it.
   const onOther = (e) => { if (press && e.pointerId !== press.pointerId) { cancelledBy = e; cancel(); } };
   const watchOthers = (add) => doc[add ? "addEventListener" : "removeEventListener"]("pointerdown", onOther, true);
   const fire = (el, source, event) => {
@@ -183,8 +178,7 @@ function fwCreatePressHold(opts) {
       el.classList.add("fw-hold-fired");
       const id = timers.set(() => { flashTimers.delete(id); el.classList.remove("fw-hold-fired"); }, 400); flashTimers.add(id);
     }
-    if (vibrate) vibrate();
-    onHold(el, { source: source, event: event });
+    if (vibrate) vibrate(); onHold(el, { source: source, event: event });
   };
   on(root, "pointerdown", (e) => {
     if (e === cancelledBy) return; // a second finger (pinch, two-finger scroll) is never a hold
@@ -192,8 +186,7 @@ function fwCreatePressHold(opts) {
     swallow = null; // a new gesture: the click that ended the last one is already dispatched
     const type = e.pointerType || "mouse";
     if (e.isPrimary === false || (type === "mouse" && e.button !== 0) || (pointerTypes && pointerTypes.indexOf(type) < 0)) return;
-    const el = find(e.target);
-    if (!el) return;
+    const el = find(e.target); if (!el) return;
     const p = { pointerId: e.pointerId, el: el, x: e.clientX || 0, y: e.clientY || 0, timer: null };
     press = p; watchOthers(true); setPressing(el, true);
     p.timer = timers.set(() => {
@@ -212,16 +205,14 @@ function fwCreatePressHold(opts) {
     if (swallow && swallow.until === Infinity && e.pointerId === swallow.pointerId) swallow.until = now() + clickGraceMs;
     if (press && e.pointerId === press.pointerId) cancel();
   };
-  on(root, "pointerup", onEnd, { passive: true });
-  on(root, "pointercancel", onEnd, { passive: true });
+  on(root, "pointerup", onEnd, { passive: true }); on(root, "pointercancel", onEnd, { passive: true });
   on(root, "click", (e) => {
     if (!swallow || !(e.detail > 0)) return; // a keyboard click (detail 0) is never the hold's release click
-    const live = now() <= swallow.until; swallow = null;
-    if (!live) return;
+    const live = now() <= swallow.until; swallow = null; if (!live) return;
     e.preventDefault(); e.stopPropagation();
     if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
   }, true);
-  // Android raises contextmenu (and text selection) on a long touch; while a hold is pending or just fired it belongs to the hold.
+  // Android raises contextmenu on a long touch; while a hold is pending or just fired it is the hold's.
   on(root, "contextmenu", (e) => { if (press || (swallow && now() <= swallow.until)) e.preventDefault(); }, true);
   on(root, "keydown", (e) => {
     if (e.key === "Escape") { cancel(); return; }
@@ -41633,7 +41624,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!window.__fwColabControlsInit) {
         window.__fwColabControlsInit = true; window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
         window.__fwColabSelectedTier = window.__fwColabSelectedTier || "t4";
-        // Start returns "starting" at once (the launcher runs in fw-daemon's background); poll /v1/colab/status until running, a last_error, or the warm-up limit.
+        // Start returns "starting" at once; poll /v1/colab/status until running, last_error, or the warm-up limit.
         window.__fwColabWatchEveryMs = window.__fwColabWatchEveryMs || 3000; window.__fwColabWatchMaxMs = window.__fwColabWatchMaxMs || 360000;
         const colabRerender = () => { if (typeof renderOverviewProviders === "function") renderOverviewProviders(); if (typeof renderProviders === "function") renderProviders(); };
         const colabToast = (msg) => { if (typeof showToast === "function") showToast(msg); };
@@ -41641,7 +41632,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const colabSetRuntime = (next) => { window.__fwColabRuntime = next; colabRerender(); };
         const colabPatch = (extra) => colabSetRuntime(Object.assign({}, window.__fwColabRuntime || {}, extra));
         const colabHasStatus = (b) => Boolean(b && typeof b === "object" && typeof b.status === "string" && b.status.trim());
-        // A body is only trusted for the keys it carries: missing last_error clears the old one, missing status never becomes "running".
+        // Trust only keys a body carries: missing last_error clears the old one; missing status never means "running".
         const colabMerge = function(prev, body, extra) {
           const next = Object.assign({}, prev, body, extra || {}); if (!body || !Object.prototype.hasOwnProperty.call(body, "last_error")) delete next.last_error;
           if (!colabHasStatus(body)) next.status = "unknown"; return next;
@@ -41657,7 +41648,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           }; const text = message || hints[code] || code || (status ? "fw-daemon returned no error details" : "no response from fw-daemon");
           const tail = (code && text.indexOf(code) < 0 ? [code] : []).concat(status ? ["HTTP " + status] : []); return tail.length ? text + " [" + tail.join(", ") + "]" : text;
         };
-        // A superseded poll (newer fetch, or `guard()` false) never commits state; each fetch aborts after __fwColabFetchTimeoutMs so a hung request cannot outlive the warm-up deadline.
+        // A superseded poll (newer fetch or failed guard()) never commits; each fetch aborts after __fwColabFetchTimeoutMs.
         window.__fwRefreshColabStatus = function(force, guard) {
           if (window.__fwColabStatusPromise && !force) return window.__fwColabStatusPromise; const fresh = window.__fwColabStatusAt && (Date.now() - window.__fwColabStatusAt) < 15000;
           if (!force && fresh) return Promise.resolve(window.__fwColabRuntime); window.__fwColabStatusFetching = true;
@@ -41702,7 +41693,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false }, st = colabStatusOf(rt);
           const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null, selTier = window.__fwColabSelectedTier || activeTier || "t4";
           const isRunning = st === "running", isStopping = rt.busy === "stopping" || st === "stopping", isStarting = st === "starting" || rt.busy === "starting";
-          // last_error is fw-daemon's (the launcher's own reason); action_error is a request this page could not complete; both survive status refreshes until the next action.
+          // last_error is fw-daemon's reason; action_error a request this page could not complete; both survive refreshes.
           const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · "), statusError = String(rt.status_error || "");
           const lockHeld = !isStarting && !isStopping && /admission|teardown|unverified|lock/i.test(lastError); // a stale lock the daemon can clear
           const isFailed = !isRunning && !isStarting && !isStopping && Boolean(lastError), shownTier = (activeTier || selTier).toUpperCase();
@@ -41739,14 +41730,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             '</div>'
           );
         };
-        // Sends one Colab request. Resolves { res, data } (data null when the body is not
-        // JSON) or { res: null } when fw-daemon could not be reached.
+        // Sends one Colab request: { res, data } (data null for a non-JSON body) or { res: null } when fw-daemon is unreachable.
         const colabPost = function(path, body, method) {
           const init = { method: method || "POST", credentials: "same-origin" };
           if (body) Object.assign(init, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return fetch(path, init)
             .then(async (res) => ({ res: res, data: await res.json().catch(() => null) }), () => ({ res: null, data: null }));
         };
-        // Shared failure branch of start/stop/clear-lock (no response, or a refusal): records action_error, toasts, returns true.
         const colabFail = function(verb, what, path, base, res, data) {
           if (res && res.ok) return false; const msg = res ? window.__fwFormatColabErr(data, res.status) : "";
           colabSetRuntime(Object.assign(base, { action_error: res ? verb + " refused: " + msg : verb + " failed: could not reach fw-daemon at " + path }));
@@ -41780,7 +41769,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           } else if (res && res.ok) {
             const next = colabMerge(prev, data, { busy: false, status_error: null }), st = colabStatusOf(next); window.__fwColabStatusAt = Date.now(); colabSetRuntime(next);
             colabToast(st === "stopped" ? "Colab stopped" : (st === "stopping" ? "Colab is stopping…" : "Colab stop returned status \"" + st + "\""));
-            // The daemon reports "stopping" until teardown is verified: poll (lock held) until it settles.
+            // "stopping" until teardown is verified: poll (lock held) until it settles.
             for (let t0 = Date.now(), n = st; n === "stopping" && Date.now() - t0 < window.__fwColabWatchMaxMs; n = colabStatusOf(window.__fwColabRuntime)) {
               window.__fwColabActionBusy = "stop"; await new Promise((r) => window.setTimeout(r, window.__fwColabWatchEveryMs)); await window.__fwRefreshColabStatus(true);
             }
@@ -41788,7 +41777,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           }
           await window.__fwRefreshColabStatus(true); return true;
         };
-        // Removes a stale admission/teardown lock; fw-daemon answers 409 while a local runner is still active.
         window.__fwColabClearLockAction = async function() {
           if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "clear-lock"; const prev = Object.assign({}, window.__fwColabRuntime || {});
           const { res, data } = await colabPost("/v1/colab/clear-lock", {}); window.__fwColabActionBusy = false;
@@ -60625,9 +60613,7 @@ function subsCardPreview(item) {
     const name = nameEl ? nameEl.textContent.trim() : pid;
     return pid ? { pid, name } : null;
   }
-  // Long-press (or ContextMenu / Shift+F10 inside a card) opens the provider usage sheet.
-  // The shared recognizer swallows the release click, so the sheet's backdrop handler
-  // never closes the sheet the hold just opened.
+  // Long-press (or ContextMenu / Shift+F10) opens the usage sheet; the swallowed release click keeps the backdrop from closing it.
   window.__fwProviderCardHold = window.__fwCreatePressHold({
     root: document,
     holdMs: 450,
