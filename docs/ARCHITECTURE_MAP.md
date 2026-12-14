@@ -165,7 +165,7 @@ concern upstream connections.
 
 `web/index.html` uses one-based line numbers below. Search by ID after local edits.
 
-Main tabs (first button) · `chats L15652`, `project L15653`, `constellation L15654`, `monitor L15663`, `fleet L15664`
+Main tabs (first button) · `chats L15642`, `project L15643`, `constellation L15644`, `monitor L15653`, `fleet L15654`
 
 ### Named scripts
 
@@ -174,12 +174,12 @@ Main tabs (first button) · `chats L15652`, `project L15653`, `constellation L15
 | fwNetwork | 19–108 | `__fwSessionAutoRefreshInstalled` |
 | fwVisibleTimers | 109–160 | — |
 | fwPressHold | 168–255 | `__fwCreatePressHold` |
-| fwScaleBoot | 15348–15397 | — |
-| providerHelpScript | 15574–15616 | — |
-| chatContextScript | 15822–15864 | — |
-| paceGoalScript | 21579–21776 | — |
-| fwAiRoutingScript | 21777–22190 | `__fwAiRoutingNotify` |
-| fwReviewProcessScript | 22218–22218 | — |
+| fwScaleBoot | 15338–15387 | — |
+| providerHelpScript | 15564–15606 | — |
+| chatContextScript | 15812–15854 | — |
+| paceGoalScript | 21569–21766 | — |
+| fwAiRoutingScript | 21767–22180 | `__fwAiRoutingNotify` |
+| fwReviewProcessScript | 22208–22208 | — |
 | fwW4ControlsSuite | 44825–46231 | — |
 | fwTokenEconChartsScript | 46288–46751 | — |
 | fwUxW2Script | 46752–48579 | `__fwResetSection`, `__fwResetSectionKeys` |
@@ -247,51 +247,51 @@ Main tabs (first button) · `chats L15652`, `project L15653`, `constellation L15
 
 | Label | First line |
 | --- | --- |
-| Reply defaults | 18422 |
-| App & Connection | 18443 |
-| Experience Presets | 18503 |
-| Overview Blocks | 18592 |
-| Subscription Optimization | 18602 |
-| File Visibility & Access | 18629 |
-| Quick Jump & Live Commands | 18654 |
-| Phone Settings | 18668 |
-| T3 Code | 18733 |
-| Interface Style | 18742 |
-| Font Size | 18765 |
-| Menu Size | 18780 |
-| Theme studio | 18794 |
-| Theme Presets | 18820 |
-| Vibe a Theme | 18863 |
-| Backgrounds & Local Wallpaper | 18892 |
-| Live Background & Wallpaper | 18926 |
-| Custom Color Pickers | 18970 |
-| Saved Themes | 18989 |
-| Built-in SVG Avatars (Zero External URLs) | 19010 |
-| Universal Providers (+ Add Any Provider) | 19043 |
-| Providers & Models | 19140 |
-| Custom Harnesses | 19146 |
-| Polymath Packs | 19173 |
-| FW Review Process | 19190 |
-| Provider & Compute Blocks | 19222 |
-| Main Console | 19392 |
-| Default Text-Gen / Local Model | 19415 |
-| Orbis Display & Nodes | 19440 |
-| Orbis Ring Order | 19470 |
-| User Cores | 19531 |
-| Install / Connect Your Own Core | 19550 |
-| RAG Engine Type | 19592 |
-| Improvement & 24/7 Autopilot Loops | 19614 |
-| Safety & Hooks | 19635 |
-| Hook Timers & Custom Scripts | 19711 |
-| Live Subsystem JSON Inspector | 19748 |
-| Pro Operator Envelope | 19767 |
-| Auto Task Delegation | 19931 |
-| Customizability Prompt | 19968 |
-| Diagnostics & Reset | 19985 |
-| Guide & Help | 20002 |
-| License & Build | 20020 |
-| Experience Level | 20056 |
-| Model + Effort Routing | 22047 |
+| Reply defaults | 18412 |
+| App & Connection | 18433 |
+| Experience Presets | 18493 |
+| Overview Blocks | 18582 |
+| Subscription Optimization | 18592 |
+| File Visibility & Access | 18619 |
+| Quick Jump & Live Commands | 18644 |
+| Phone Settings | 18658 |
+| T3 Code | 18723 |
+| Interface Style | 18732 |
+| Font Size | 18755 |
+| Menu Size | 18770 |
+| Theme studio | 18784 |
+| Theme Presets | 18810 |
+| Vibe a Theme | 18853 |
+| Backgrounds & Local Wallpaper | 18882 |
+| Live Background & Wallpaper | 18916 |
+| Custom Color Pickers | 18960 |
+| Saved Themes | 18979 |
+| Built-in SVG Avatars (Zero External URLs) | 19000 |
+| Universal Providers (+ Add Any Provider) | 19033 |
+| Providers & Models | 19130 |
+| Custom Harnesses | 19136 |
+| Polymath Packs | 19163 |
+| FW Review Process | 19180 |
+| Provider & Compute Blocks | 19212 |
+| Main Console | 19382 |
+| Default Text-Gen / Local Model | 19405 |
+| Orbis Display & Nodes | 19430 |
+| Orbis Ring Order | 19460 |
+| User Cores | 19521 |
+| Install / Connect Your Own Core | 19540 |
+| RAG Engine Type | 19582 |
+| Improvement & 24/7 Autopilot Loops | 19604 |
+| Safety & Hooks | 19625 |
+| Hook Timers & Custom Scripts | 19701 |
+| Live Subsystem JSON Inspector | 19738 |
+| Pro Operator Envelope | 19757 |
+| Auto Task Delegation | 19921 |
+| Customizability Prompt | 19958 |
+| Diagnostics & Reset | 19975 |
+| Guide & Help | 19992 |
+| License & Build | 20010 |
+| Experience Level | 20046 |
+| Model + Effort Routing | 22037 |
 | Engine Limits & Refill | 48421 |
 | Pro Routing Rules | 48434 |
 | Quick Connect | 48928 |

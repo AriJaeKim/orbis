@@ -13,6 +13,7 @@ function section(start, end) {
   return html.slice(i, j);
 }
 const noop = () => {};
+const formatError = section("function formatAdHocError(raw)", "(function () {");
 const adhocCore = section("const pendingAdhocIds = new Set();", "function saveMainConsoleSnapshot()");
 const adhocView = section("const adhocViewKey = (a) =>", "async function loadThread(");
 const adhocLoad = section('if (String(tid).startsWith("adhoc_")) {', 'if (String(tid).startsWith("t3del_")');
@@ -73,7 +74,7 @@ function setup({ responses = {}, adhoc } = {}) {
       return { ok: res.status < 400, status: res.status, json: async () => res.body };
     }
   });
-  vm.runInContext(adhocCore + adhocView + workers
+  vm.runInContext(formatError + adhocCore + adhocView + workers
     + "\nasync function loadAdhoc(tid, tsDirect) {\n" + adhocLoad + "}\n"
     + "function pollActive(items) { const localUnsynced = []; " + pollMerge + " return allThreads; }\n", ctx);
   return { ctx, window, calls, toasts, renders, detail, list, buttons, run: (src) => vm.runInContext(src, ctx) };
@@ -368,4 +369,45 @@ test("a fresh subagent-strip refresh clears a stale Workers-tab load error and r
   assert.equal(env.ctx.adhocLoadError, "", "error state cleared");
   assert.equal(env.list.children.length, 0, "error banner removed");
   assert.match(env.list.innerHTML, /data-worker-key="adhoc:adhoc_fresh"/, "fresh record rendered");
+});
+
+test("Ad-Hoc errors explain known codes and preserve unknown details as text", () => {
+  const { ctx, window } = setup();
+  const stream = el("div");
+  stream.querySelector = () => null;
+  Object.assign(ctx, { stream, ORCH_PAGE: { streamLimit: 10 }, isOrchVisible: () => false, draft: { value: "draft" } });
+  window.fwRenderRichText = () => assert.fail("errors must bypass rich text");
+  vm.runInContext(section("function addEntry(kind, label, message, meta)", "function setStatus(label, tone, model")
+    + section("function finishAdhocDispatch(", "async function runLiveOrchPrompt("), ctx);
+  for (const [code, explanation] of [
+    ["loopback_probe_unhealthy", "Local LLM server is offline or unhealthy"],
+    ["no_eligible_provider", "No eligible provider available — local LLMs are offline or cloud quota meters are unavailable"],
+    ["no_eligible_provider_for_task_tier", "No eligible provider available for this task tier"],
+    ["colab_unavailable_or_capped", "Colab GPU is offline or at its CU cap"],
+    ["<img src=x onerror=alert(1)>", ""],
+  ]) {
+    const error = "  " + code + "  ";
+    const expected = explanation ? explanation + " (" + code + ")" : code;
+    assert.equal(ctx.formatAdHocError(error), expected);
+    ctx.finishAdhocDispatch({ ok: false, error }, "prompt");
+    const view = el("div");
+    ctx.renderAdhocThread(view, { status: "failed", error });
+    for (const [target, prefix] of [[stream, "not started"], [view, "failed"]]) {
+      const body = target.children.at(-1).children[1];
+      assert.equal(body.textContent, "Ad-Hoc thread " + prefix + ": " + expected);
+      assert.equal(body.innerHTML, "");
+    }
+  }
+  assert.equal(ctx.formatAdHocError("  "), "unknown error");
+  assert.equal(ctx.formatAdHocError(null), "unknown error");
+});
+
+test("mobile entries and their message bodies can shrink and break long codes outside the overlay", () => {
+  const rule = html.match(/^\s*\.orch-entry,\s*\.orch-entry \.fw-md\s*\{([^}]*)\}/m);
+  assert.ok(rule);
+  const css = Object.fromEntries(rule[1].split(";").filter(d => d.trim()).map(d => d.split(":").map(v => v.trim())));
+  assert.equal(css["min-width"], "0");
+  assert.equal(css["max-width"], "100%");
+  assert.equal(css["overflow-wrap"], "anywhere");
+  assert.equal(css["word-break"], "break-word");
 });

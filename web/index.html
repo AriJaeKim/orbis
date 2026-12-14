@@ -13164,9 +13164,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     font: 400 14px/1.55 var(--font-sans) !important;
     color: var(--ink);
   }
-  .orch-entry pre,
-  .orch-entry .orch-body,
-  .orch-entry p {
+  .orch-entry pre, .orch-entry .orch-body, .orch-entry p {
     font: 400 14px/1.55 var(--font-sans) !important;
     white-space: pre-wrap;
     margin: 0;
@@ -13189,26 +13187,18 @@ window.__fwCreatePressHold = fwCreatePressHold;
   .orch-entry > strong {
     display: none;
   }
-  .orch-entry[data-kind="assistant"] .fw-md,
-  .orch-entry[data-kind="system"] .fw-md {
+  .orch-entry[data-kind="assistant"] .fw-md, .orch-entry[data-kind="system"] .fw-md {
     font-size: 14.5px;
     line-height: 1.52;
     color: var(--ink);
   }
-  .orch-entry .fw-md-foot {
-    opacity: 0.65;
-    margin-top: 6px;
-  }
+  .orch-entry .fw-md-foot { opacity: 0.65; margin-top: 6px; }
 
   /* Inline T3-style embedded subagent cards inside chat stream */
-  #orchPageOverlay,
-  #orchPageOverlay .orch-page-stream,
-  #orchPageOverlay .orch-entry,
-  #orchPageOverlay .orch-entry .fw-md {
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    overflow-wrap: anywhere;
+  #orchPageOverlay, #orchPageOverlay .orch-page-stream { max-width: 100%; min-width: 0; box-sizing: border-box; overflow-wrap: anywhere; }
+  .orch-entry, .orch-entry .fw-md {
+    max-width: 100%; min-width: 0; box-sizing: border-box;
+    overflow-wrap: anywhere; word-break: break-word;
   }
   #orchPageOverlay { overflow-x: hidden; }
   .orch-subagent-strip {
@@ -22217,6 +22207,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 </style>
 <script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
 <script>
+function formatAdHocError(raw) {
+  const code = String(raw ?? "").trim();
+  switch (code) {
+    case "loopback_probe_unhealthy": return "Local LLM server is offline or unhealthy (" + code + ")";
+    case "no_eligible_provider": return "No eligible provider available — local LLMs are offline or cloud quota meters are unavailable (" + code + ")";
+    case "no_eligible_provider_for_task_tier": return "No eligible provider available for this task tier (" + code + ")";
+    case "colab_unavailable_or_capped": return "Colab GPU is offline or at its CU cap (" + code + ")";
+    default: return code || "unknown error";
+  }
+}
 (function () {
   "use strict";
 
@@ -36171,7 +36171,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       const body = document.createElement("div");
       body.className = "fw-md";
-      if (typeof window.fwRenderRichText === "function") {
+      if (!meta?.plainText && typeof window.fwRenderRichText === "function") {
         window.fwRenderRichText(body, message);
       } else {
         body.textContent = message;
@@ -36592,7 +36592,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return result;
       }
       const errMsg = (result && result.error) || "request failed";
-      addEntry("system", "Ad-Hoc", "Ad-Hoc thread not started: " + errMsg);
+      addEntry("system", "Ad-Hoc", "Ad-Hoc thread not started: " + formatAdHocError(errMsg), { plainText: true });
       if (!draft.value.trim()) {
         draft.value = promptText;
         updateGoalClarity();
@@ -73227,7 +73227,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     };
     if (aThr.prompt_preview) row("user", "You", String(aThr.prompt_preview), false);
     const rText = aThr.status === "failed"
-      ? "Ad-Hoc thread failed: " + (aThr.error || "unknown error")
+      ? "Ad-Hoc thread failed: " + formatAdHocError(aThr.error)
       : String(aThr.reply || (aThr.status === "running" ? "Running…" : "(empty reply)"));
     // Failed-thread error text is untrusted: plain textContent only, never the rich-text renderer.
     const rRow = row("assistant", "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant"), rText, aThr.status !== "failed");
