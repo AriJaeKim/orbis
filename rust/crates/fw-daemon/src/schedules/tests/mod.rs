@@ -15,6 +15,7 @@ mod cadence;
 mod catalog;
 mod dispatch;
 mod editing;
+mod execution;
 mod occurrences;
 mod persistence;
 mod preview;

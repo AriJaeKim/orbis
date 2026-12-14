@@ -163,6 +163,10 @@ fn live_daemon_serves_schedules_and_dispatches_runs_only_when_enabled() {
                     listed["counts"],
                     json!({"total": 1, "active": 1, "paused": 0, "completed": 0})
                 );
+                // No prompt executor is wired here: the run was only recorded, so the
+                // active schedule must not be presented as one that executes.
+                assert_eq!(listed["scheduler"]["mode"], "record_only");
+                assert_eq!(listed["scheduler"]["executes"], false);
                 break;
             }
             assert!(

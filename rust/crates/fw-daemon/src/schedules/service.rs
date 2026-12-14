@@ -254,6 +254,11 @@ impl ScheduleService {
         &self.store
     }
 
+    /// Whether the wired dispatcher launches real work (`false` for record-only).
+    pub fn dispatcher_executes(&self) -> bool {
+        self.dispatcher.executes()
+    }
+
     /// Snapshot of the most recent tick report (including any store or panic
     /// error), for health observability.
     pub fn last_tick_report(&self) -> Option<ScheduleTickReport> {

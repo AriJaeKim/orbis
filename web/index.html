@@ -81091,6 +81091,8 @@ function openServerOrigin(raw) {
   ALL_CURATED_LOOPS.forEach((c) => { CURATED_LOOP_BY_ID[c.id] = c; });
 
   let loopsBackendAvailable = false;
+  let loopsScheduler = null; // daemon scheduler status; `executes:false` = saved, not running
+  const loopsNotRunning = () => !!(loopsScheduler && loopsScheduler.executes === false);
   let loopsLiveMap = {};
   let calibrationStatus = null;
   let nativeSchedulesById = {};
@@ -81490,6 +81492,8 @@ function openServerOrigin(raw) {
         cadence,
         provider,
         enabled,
+        runs: live && typeof live.effective_active === "boolean" ? live.effective_active : null,
+        whyOff: (live && live.inactive_reason) || "",
         isCustom,
         hasOverride: Boolean(ov),
         pendingSync: Boolean((ov && ov.pending_sync) || (custom && custom.pending_sync))
@@ -82066,6 +82070,12 @@ function openServerOrigin(raw) {
     prov.className = "tag accent mono";
     prov.textContent = providerDisplayLabel(item.provider);
     pills.append(cad, prov);
+    if (item.enabled === true && item.runs === false) {
+      const idle = document.createElement("span");
+      idle.className = "tag mono amber";
+      idle.textContent = "Not running · " + String(item.whyOff || "inactive").replace(/_/g, " ");
+      pills.append(idle);
+    }
     if (item.id === CALIBRATION_LOOP_ID) {
       const measurement = document.createElement("span");
       measurement.className = "tag mono";
@@ -82137,7 +82147,8 @@ function openServerOrigin(raw) {
     const sub = document.createElement("div");
     sub.className = "fw-loop-mini-sub mono";
     sub.textContent = (item.cadence || "—") + " · " + providerDisplayLabel(item.provider)
-      + (item.isCustom ? " · Custom" : (item.pendingSync ? " · Local" : ""));
+      + (item.isCustom ? " · Custom" : (item.pendingSync ? " · Local" : ""))
+      + (item.enabled === true && item.runs === false ? " · not running" : "");
     meta.append(title, sub);
 
     const actions = document.createElement("div");
@@ -82191,19 +82202,22 @@ function openServerOrigin(raw) {
 
     const allItems = impItems.concat(autoItems);
     const total = allItems.length;
-    const activeCount = allItems.filter((x) => x.enabled === true).length;
+    const activeCount = allItems.filter((x) => x.enabled === true && x.runs !== false).length;
     const hasLocalState = allItems.some((x) => x.enabled !== null);
-    const badgeTxt = (loopsBackendAvailable || hasLocalState) ? (activeCount + "/" + total + " active") : (total + " editable");
+    const idleSched = loopsBackendAvailable && loopsNotRunning();
+    const badgeTxt = ((loopsBackendAvailable || hasLocalState) ? (activeCount + "/" + total + " active") : (total + " editable"))
+      + (idleSched ? " · scheduler " + String(loopsScheduler.mode).replace(/_/g, " ") : "");
+    const badgeOk = loopsBackendAvailable && !idleSched;
     if (loopsStatusTag) {
       loopsStatusTag.textContent = badgeTxt;
-      loopsStatusTag.className = "tag mono" + (loopsBackendAvailable ? " ok" : (hasLocalState ? " accent" : ""));
+      loopsStatusTag.className = "tag mono" + (badgeOk ? " ok" : (hasLocalState || idleSched ? " accent" : ""));
     }
     if (engLoopsTag) {
       engLoopsTag.textContent = badgeTxt;
-      engLoopsTag.className = "tag mono" + (loopsBackendAvailable ? " ok" : (hasLocalState ? " accent" : ""));
+      engLoopsTag.className = "tag mono" + (badgeOk ? " ok" : (hasLocalState || idleSched ? " accent" : ""));
     }
     if (loopsLed) {
-      loopsLed.className = "led " + (loopsBackendAvailable ? "ok" : "accent");
+      loopsLed.className = "led " + (badgeOk ? "ok" : "accent");
     }
   }
 
@@ -82235,6 +82249,7 @@ function openServerOrigin(raw) {
       });
     }
 
+    loopsScheduler = (res.ok && res.data && res.data.scheduler) || null;
     if (res.ok && res.data && typeof res.data === "object") {
       loopsBackendAvailable = true;
       loopsLiveMap = {};
@@ -82259,7 +82274,8 @@ function openServerOrigin(raw) {
         if (store.custom[gid]) { delete store.custom[gid]; pruned = true; }
       });
       if (pruned) writeLoopOverrides(store);
-      setBothLoopBanners("Synced live loop catalog from /v1/loops/catalog.", "is-ok");
+      if (loopsNotRunning()) setBothLoopBanners("Loops are saved but NOT running: scheduler is " + loopsScheduler.mode + ". " + (loopsScheduler.reason || ""), "is-warn");
+      else setBothLoopBanners("Synced live loop catalog from /v1/loops/catalog.", "is-ok");
     } else {
       loopsBackendAvailable = false;
       catalogImprovement = [];
