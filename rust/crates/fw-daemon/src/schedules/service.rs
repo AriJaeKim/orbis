@@ -71,6 +71,11 @@ pub(super) fn is_transient_cli_failure(reason: &str) -> bool {
         .any(|marker| reason.contains(marker))
 }
 
+/// Fixed prefix of every built-in loop prompt (includes the trailing space).
+fn loop_prompt_header(name: &str, id: &str) -> String {
+    format!("[Fleet Watch Loop: {name} ({id})] ")
+}
+
 impl ScheduleService {
     pub fn new(store: ScheduleStore, dispatcher: Box<dyn ScheduleDispatcher>) -> Self {
         let mut recovered = Vec::new();
@@ -425,11 +430,18 @@ impl ScheduleService {
                         .clone()
                         .unwrap_or_else(|| entry.description.clone());
                     if entry.id == crate::modular_choices::POLYMATH_ID {
+                        // Reserve the exact bytes of all fixed text (loop header, both guardrails,
+                        // separators) first, so the final prompt never exceeds the ceiling and the
+                        // guardrails are never truncated; only variable content is cut.
+                        let fixed = loop_prompt_header(&entry.name, &entry.id).len()
+                            + crate::modular_choices::POLYMATH_GUARDRAIL.len()
+                            + BUILTIN_LOOP_PROMPT_GUARDRAIL.len()
+                            + 2;
                         loop_prompt = crate::packs::polymath_investigation_prompt(
                             modular_choices.state_dir(),
                             &loop_prompt,
+                            crate::packs::POLYMATH_MAX_PROMPT_BYTES.saturating_sub(fixed),
                         );
-                        // Outside the pack-prompt byte cap, so truncation can never drop it.
                         loop_prompt = format!(
                             "{} {loop_prompt}",
                             crate::modular_choices::POLYMATH_GUARDRAIL
@@ -451,8 +463,10 @@ impl ScheduleService {
                         schedule_id,
                         name: entry.name.clone(),
                         prompt: format!(
-                            "[Fleet Watch Loop: {} ({})] {} {}",
-                            entry.name, entry.id, loop_prompt, BUILTIN_LOOP_PROMPT_GUARDRAIL
+                            "{}{} {}",
+                            loop_prompt_header(&entry.name, &entry.id),
+                            loop_prompt,
+                            BUILTIN_LOOP_PROMPT_GUARDRAIL
                         ),
                         legacy_target: false,
                         execution_mode: ExecutionMode::Direct,

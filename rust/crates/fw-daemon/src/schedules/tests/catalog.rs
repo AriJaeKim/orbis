@@ -235,6 +235,41 @@ fn loop_polymath_custom_prompt_keeps_read_only_advisory_and_proposal_cap() {
 }
 
 #[test]
+fn loop_polymath_oversized_custom_prompt_keeps_final_prompt_within_ceiling_and_guardrails() {
+    use crate::modular_choices::{LoopToggleRequest, ModularChoicesStore, POLYMATH_ID};
+    let dir = crate::storage::tests::temp_root("polymath-oversized-prompt");
+    let choices = ModularChoicesStore::new(&dir);
+    let dispatcher = Arc::new(CaptureRunsDispatcher::default());
+    let service = ScheduleService::new(
+        ScheduleStore::in_memory(),
+        Box::new(Arc::clone(&dispatcher)),
+    )
+    .with_modular_choices(choices.clone());
+    let hour_ms = chrono::TimeDelta::hours(1).num_milliseconds();
+    let first = 3 * hour_ms + 30 * 60 * 1_000;
+    let edit = LoopToggleRequest {
+        id: POLYMATH_ID.into(),
+        enabled: Some(true),
+        // Just under the 8 KiB loop-prompt validation cap, multi-byte to exercise char boundaries.
+        prompt: Some("é".repeat(4_000)),
+        ..Default::default()
+    };
+    choices.toggle_loop(&edit, 0).unwrap();
+    service.tick(0);
+    assert_eq!(service.tick(first).succeeded, 1);
+    let run = dispatcher.runs.lock().unwrap().pop().unwrap();
+    assert!(run.prompt.len() <= 6144, "{}", run.prompt.len());
+    assert!(
+        run.prompt
+            .contains(crate::modular_choices::POLYMATH_GUARDRAIL)
+    );
+    assert!(run.prompt.contains("read-only advisory"));
+    assert!(run.prompt.contains("at most 3 proposals"));
+    assert!(run.prompt.contains(BUILTIN_LOOP_PROMPT_GUARDRAIL));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn loops_config_missing_does_not_auto_dispatch_without_opt_in_and_respects_tick_cap() {
     use crate::modular_choices::{LoopToggleRequest, ModularChoicesStore};
 

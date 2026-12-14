@@ -354,13 +354,24 @@ fn safe_pack_text(s: &str, max_chars: usize) -> String {
 /// Pack text is scrubbed of credentials, quoted as data, flattened to one line, and capped
 /// in count and bytes; the whole result (base included) never exceeds
 /// [`POLYMATH_MAX_PROMPT_BYTES`], truncated on a UTF-8 char boundary if needed.
+#[cfg(test)]
 pub(crate) fn assemble_polymath_prompt(base: &str, packs: &[PackBrief]) -> String {
+    assemble_polymath_prompt_within(base, packs, POLYMATH_MAX_PROMPT_BYTES)
+}
+
+/// Same as [`assemble_polymath_prompt`] with an explicit byte ceiling, so a caller that adds
+/// fixed text around the result can reserve room for it first.
+pub(crate) fn assemble_polymath_prompt_within(
+    base: &str,
+    packs: &[PackBrief],
+    max_bytes: usize,
+) -> String {
     let mut out = String::from(base);
     if packs.is_empty() {
         out.push_str(&format!(
             " No Polymath Packs are enabled, so investigate the curated default set: {POLYMATH_DEFAULT_SET}."
         ));
-        truncate_to_bytes(&mut out, POLYMATH_MAX_PROMPT_BYTES);
+        truncate_to_bytes(&mut out, max_bytes);
         return out;
     }
     out.push_str(
@@ -375,7 +386,7 @@ pub(crate) fn assemble_polymath_prompt(base: &str, packs: &[PackBrief]) -> Strin
             safe_pack_text(&pack.domain, POLYMATH_MAX_LABEL_CHARS),
             safe_pack_text(&pack.description, POLYMATH_MAX_DESC_CHARS),
         );
-        if out.len() + line.len() > POLYMATH_MAX_PROMPT_BYTES {
+        if out.len() + line.len() > max_bytes {
             break;
         }
         out.push_str(&line);
@@ -387,19 +398,20 @@ pub(crate) fn assemble_polymath_prompt(base: &str, packs: &[PackBrief]) -> Strin
             packs.len() - listed
         );
         // Reserve room for the suffix so the ceiling covers the whole prompt.
-        truncate_to_bytes(
-            &mut out,
-            POLYMATH_MAX_PROMPT_BYTES.saturating_sub(suffix.len()),
-        );
+        truncate_to_bytes(&mut out, max_bytes.saturating_sub(suffix.len()));
         out.push_str(&suffix);
     }
-    truncate_to_bytes(&mut out, POLYMATH_MAX_PROMPT_BYTES);
+    truncate_to_bytes(&mut out, max_bytes);
     out
 }
 
 /// Build the dispatch-time prompt for `polymath_investigation` from the pack store in `dir`.
-pub(crate) fn polymath_investigation_prompt(dir: &std::path::Path, base: &str) -> String {
-    assemble_polymath_prompt(base, &enabled_pack_briefs(dir))
+pub(crate) fn polymath_investigation_prompt(
+    dir: &std::path::Path,
+    base: &str,
+    max_bytes: usize,
+) -> String {
+    assemble_polymath_prompt_within(base, &enabled_pack_briefs(dir), max_bytes)
 }
 
 #[cfg(test)]
@@ -576,7 +588,7 @@ mod tests {
             assert_eq!(r.status, 200);
         }
         assert!(enabled_pack_briefs(&dir).is_empty());
-        let out = polymath_investigation_prompt(&dir, "Base.");
+        let out = polymath_investigation_prompt(&dir, "Base.", POLYMATH_MAX_PROMPT_BYTES);
         assert!(out.contains(POLYMATH_DEFAULT_SET));
         // Re-enable one starter.
         let mut on = json!(starters()[1]);
@@ -585,7 +597,7 @@ mod tests {
             respond(Some(&store), "PUT", Some("math"), on.to_string().as_bytes()).status,
             200
         );
-        let out = polymath_investigation_prompt(&dir, "Base.");
+        let out = polymath_investigation_prompt(&dir, "Base.", POLYMATH_MAX_PROMPT_BYTES);
         assert!(out.contains("\n- math | Math | math:"));
         assert!(!out.contains("\n- music"));
         // Corrupt store fails closed to the default set.
