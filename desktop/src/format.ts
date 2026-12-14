@@ -116,6 +116,13 @@ export function errorText(error: unknown): string {
   return e && typeof e.message === "string" && typeof e.code === "string" ? e.message : "Fleet Watch could not be reached.";
 }
 
+/// Rejection text for a failed save: the daemon's reason plus its machine code when the page talks to the daemon over HTTP.
+export function saveErrorText(error: unknown): string {
+  const e = error as { daemon_code?: unknown } | null;
+  const base = errorText(error);
+  return e && typeof e.daemon_code === "string" ? `${base} (${e.daemon_code})` : base;
+}
+
 /// Machine error code from a ShellError rejection, or null for unknown shapes.
 export function errorCode(error: unknown): string | null {
   const e = error as Partial<ShellError> | null;

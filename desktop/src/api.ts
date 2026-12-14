@@ -11,6 +11,7 @@ import {
   probeBrowserDaemon,
 } from "./browserDaemonTransport";
 import type { DaemonLiveView } from "./daemonApi";
+import { browserPersistedModes, browserSetPacingMode, withPersistedModes } from "./pacingPersistence";
 import { sanitizeView } from "./registry";
 import type {
   DashboardSnapshot, DiagnosticsExport, LicenseStatus, PacingMode, ProviderConfig, ProvidersPacingView, ShellError,
@@ -61,7 +62,19 @@ async function providersPacingCall(): Promise<ProvidersPacingView> {
     return sanitizeView(await invoke<unknown>("get_providers_pacing"));
   }
   if (isBrowserDaemonActive()) {
-    return sanitizeView(await browserGetProvidersPacing());
+    // The page is served by the daemon: lay the daemon's persisted modes (config.json + toggles) over the registry.
+    const view = sanitizeView(await browserGetProvidersPacing());
+    return sanitizeView(withPersistedModes(view, await browserPersistedModes()));
+  }
+  throw OFFLINE;
+}
+
+/** Persist one mode through the daemon (Tauri command or the daemon's own route), then re-read the shared state. */
+async function setPacingModeCall(providerId: string, mode: PacingMode): Promise<ProvidersPacingView> {
+  if (isLiveTauri()) return sanitizeView(await invoke<unknown>("set_provider_pacing_mode", { providerId, mode }));
+  if (isBrowserDaemonActive()) {
+    await browserSetPacingMode(providerId, mode);
+    return providersPacingCall();
   }
   throw OFFLINE;
 }
@@ -73,9 +86,9 @@ export const api = {
   providers: () => providersCall(),
   /// Provider registry v1 + pacing, whitelisted by sanitizeView before anything keeps it.
   providersPacing: () => providersPacingCall(),
-  /// Session-only override; Rust takes `provider_id` as `providerId` (Tauri's camelCase argument names).
-  setPacingMode: async (providerId: string, mode: PacingMode): Promise<ProvidersPacingView> =>
-    sanitizeView(await call<unknown>("set_provider_pacing_mode", { providerId, mode })),
+  /// Persisted to the daemon (config.json `provider_pacing_modes`); rejects with the daemon's reason if the write
+  /// fails. Rust takes `provider_id` as `providerId` (Tauri's camelCase argument names).
+  setPacingMode: (providerId: string, mode: PacingMode): Promise<ProvidersPacingView> => setPacingModeCall(providerId, mode),
   license: () => call<LicenseStatus>("get_license_status"),
   exportDiagnostics: () => call<DiagnosticsExport>("export_diagnostics_bundle"),
 };

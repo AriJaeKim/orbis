@@ -1,0 +1,214 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const start = html.indexOf("const PACING_TO_DAEMON");
+const end = html.indexOf("function initProviders() {", start);
+assert.ok(start > 0 && end > start, "pacing block present");
+const block = html.slice(start, end);
+
+function card(id, mode) {
+  const btns = ["auto", "catch_up", "burn", "hold"].map((v) => {
+    const cls = new Set(mode === v ? ["is-active"] : []);
+    const attrs = { "aria-checked": String(mode === v) };
+    return { dataset: { value: v }, classList: { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), has: (c) => cls.has(c) }, setAttribute: (k, val) => { attrs[k] = val; }, attrs, cls };
+  });
+  const flag = { textContent: "" };
+  const node = {
+    dataset: { prov: id }, btns, flag,
+    querySelector: (q) => (q === "[data-fwx-saved]" ? flag : null),
+    querySelectorAll: () => btns,
+  };
+  return node;
+}
+const active = (c) => c.btns.filter((b) => b.cls.has("is-active")).map((b) => b.dataset.value);
+
+function harness({ demo = false, fetchImpl, stored = {} }) {
+  const writes = [];
+  const adv = JSON.parse(JSON.stringify(stored));
+  const cards = { anthropic: card("anthropic", "auto"), codex: card("codex", "auto") };
+  const ctx = {
+    FWX_DEMO: demo, adv, KEYS: { adv: "adv" }, store: { set: (k, v) => { writes.push(JSON.parse(JSON.stringify(v))); return true; } },
+    PROVIDERS: [{ id: "anthropic" }, { id: "codex" }], clock: () => "12:00",
+    provAdv: (id) => Object.assign({ pacing: "auto" }, adv[id] || {}),
+    $: () => ({ querySelector: (q) => cards[/data-prov="(\w+)"/.exec(q)[1]] }),
+    fetch: fetchImpl, document: { hidden: false }, Object, JSON, Promise, String, console,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(block + "\nthis.saveAdv = saveAdv; this.hydratePacing = hydratePacing;", ctx);
+  return { ctx, writes, adv, cards };
+}
+const resp = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+
+test("a rejected pacing write is not cached locally, reverts the selector and shows the real error", async () => {
+  const h = harness({ fetchImpl: async () => resp(500, { error: { code: "config_write_failed" } }) });
+  const c = h.cards.anthropic;
+  // The click handler already highlighted "burn" before saveAdv runs.
+  c.btns.forEach((b) => { b.classList.toggle("is-active", b.dataset.value === "burn"); });
+  await h.ctx.saveAdv("anthropic", { pacing: "burn" }, c);
+  assert.equal(h.writes.length, 0, "nothing written to localStorage");
+  assert.equal(h.adv.anthropic, undefined);
+  assert.deepEqual(active(c), ["auto"], "selector back to the last confirmed mode");
+  assert.match(c.flag.textContent, /config_write_failed/);
+  assert.doesNotMatch(c.flag.textContent, /saved on/i);
+});
+
+test("a 2xx write is cached and reported as saved", async () => {
+  const sent = [];
+  const h = harness({ fetchImpl: async (url, init) => { sent.push([url, JSON.parse(init.body)]); return resp(200, {}); } });
+  await h.ctx.saveAdv("anthropic", { pacing: "catch_up" }, h.cards.anthropic);
+  assert.deepEqual(sent, [["/v1/providers/pacing-mode", { provider_id: "anthropic", mode: "catch_up" }]]);
+  assert.equal(h.adv.anthropic.pacing, "catch_up");
+  assert.equal(h.writes.length, 1);
+  assert.match(h.cards.anthropic.flag.textContent, /saved to daemon/);
+});
+
+test("demo and unreachable daemon say demo only and never claim persistence", async () => {
+  let calls = 0;
+  const demo = harness({ demo: true, fetchImpl: async () => { calls++; return resp(200, {}); } });
+  await demo.ctx.saveAdv("anthropic", { pacing: "burn" }, demo.cards.anthropic);
+  assert.equal(calls, 0, "demo sends nothing");
+  assert.equal(demo.writes.length, 0);
+  assert.match(demo.cards.anthropic.flag.textContent, /Demo only \(not saved to daemon\)/);
+  const off = harness({ fetchImpl: async () => { throw new Error("down"); } });
+  await off.ctx.saveAdv("anthropic", { pacing: "hold" }, off.cards.anthropic);
+  assert.equal(off.writes.length, 0);
+  assert.match(off.cards.anthropic.flag.textContent, /Demo only \(not saved to daemon\)/);
+  assert.doesNotMatch(off.cards.anthropic.flag.textContent, /saved to daemon \d/);
+});
+
+test("hydration applies catch_up and clears stale overrides the daemon no longer reports", async () => {
+  const h = harness({
+    stored: { anthropic: { pacing: "burn" }, codex: { pacing: "hold" } },
+    fetchImpl: async () => resp(200, { status: { provider_pacing_modes: { anthropic: "catch_up" } } }),
+  });
+  h.cards.anthropic.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "burn"));
+  h.cards.codex.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  await h.ctx.hydratePacing();
+  assert.equal(h.adv.anthropic.pacing, "catch_up");
+  assert.equal(h.adv.codex.pacing, "auto", "no daemon override clears the stale local one");
+  assert.deepEqual(active(h.cards.anthropic), ["catch_up"]);
+  assert.deepEqual(active(h.cards.codex), ["auto"]);
+  // A later refresh with an external change re-hydrates; a status without the key means no overrides.
+  const h2 = harness({ stored: { anthropic: { pacing: "burn" } }, fetchImpl: async () => resp(200, { status: {} }) });
+  await h2.ctx.hydratePacing();
+  assert.equal(h2.adv.anthropic.pacing, "auto");
+});
+
+test("hydration leaves local state alone when status cannot be read", async () => {
+  const h = harness({ stored: { anthropic: { pacing: "burn" } }, fetchImpl: async () => resp(503, {}) });
+  await h.ctx.hydratePacing();
+  assert.equal(h.adv.anthropic.pacing, "burn");
+  assert.equal(h.writes.length, 0);
+});
+
+test("every inline script block in web/index.html parses", () => {
+  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter(([, a]) => !/\bsrc=|type="(?!module|text\/javascript)/i.test(a));
+  assert.ok(scripts.length > 0);
+  for (const [, , body] of scripts) assert.doesNotThrow(() => new vm.Script(body));
+});
+
+test("offline Hold reverts the selector at once and a reconnect hydrate keeps the confirmed Auto", async () => {
+  let up = false;
+  const h = harness({ fetchImpl: async (url) => { if (!up) throw new Error("down"); return resp(200, { status: { provider_pacing_modes: {} } }); } });
+  const c = h.cards.anthropic;
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  await h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  assert.deepEqual(active(c), ["auto"], "reverted immediately, not left on Hold");
+  assert.match(c.flag.textContent, /Demo only/);
+  // Even if something re-highlighted Hold, a reconnect hydrate (daemon says Auto, cache already Auto) fixes the selector.
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  up = true;
+  await h.ctx.hydratePacing();
+  assert.deepEqual(active(c), ["auto"]);
+  assert.equal(h.adv.anthropic, undefined, "Hold was never cached");
+});
+
+test("a hydrate that started before a Hold save cannot overwrite the saved Hold with stale Burn", async () => {
+  const gates = [];
+  const defer = () => new Promise((r) => gates.push(r));
+  const h = harness({
+    fetchImpl: async (url) => {
+      await defer();
+      return url === "/v1/status" ? resp(200, { status: { provider_pacing_modes: { anthropic: "burn" } } }) : resp(200, {});
+    },
+  });
+  const c = h.cards.anthropic;
+  const hydrating = h.ctx.hydratePacing();              // gates[0]: stale status read (Burn)
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  const saving = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c); // gates[1]: POST
+  gates[1](); await saving;
+  gates[0](); await hydrating;                           // stale hydrate lands after the save
+  assert.equal(h.adv.anthropic.pacing, "hold");
+  assert.deepEqual(active(c), ["hold"], "selector still shows the confirmed Hold");
+  assert.match(c.flag.textContent, /saved to daemon/);
+  // A hydrate that begins while a save is in flight is skipped outright.
+  let calls = 0;
+  const h2 = harness({ fetchImpl: async () => { calls++; await defer(); return resp(200, {}); } });
+  const save2 = h2.ctx.saveAdv("anthropic", { pacing: "hold" }, h2.cards.anthropic);
+  await h2.ctx.hydratePacing();
+  assert.equal(calls, 1, "only the POST went out");
+  gates[gates.length - 1](); await save2;
+  assert.equal(h2.adv.anthropic.pacing, "hold");
+});
+
+test("overlapping saves: a failing Burn after a confirmed Hold reverts to Hold, not the stale Auto", async () => {
+  const gates = {};
+  const h = harness({
+    fetchImpl: async (url, init) => {
+      const mode = JSON.parse(init.body).mode;
+      await new Promise((r) => { gates[mode] = r; });
+      return mode === "burn" ? resp(500, { error: { code: "config_write_failed" } }) : resp(200, {});
+    },
+  });
+  const c = h.cards.anthropic;
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  const holdSave = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "burn"));
+  const burnSave = h.ctx.saveAdv("anthropic", { pacing: "burn" }, c);
+  gates.hold(); await holdSave;
+  assert.equal(h.adv.anthropic.pacing, "hold");
+  assert.deepEqual(active(c), ["burn"], "older response does not touch the newer pending click");
+  gates.burn(); await burnSave;
+  assert.equal(h.adv.anthropic.pacing, "hold", "confirmed cache is Hold");
+  assert.deepEqual(active(c), ["hold"], "selector shows latest confirmed Hold, not stale Auto");
+  assert.match(c.flag.textContent, /config_write_failed/);
+});
+
+test("overlapping saves: an older response landing after a newer confirmed save cannot clobber it", async () => {
+  const gates = {};
+  const h = harness({ fetchImpl: async (url, init) => { const m = JSON.parse(init.body).mode; await new Promise((r) => { gates[m] = r; }); return resp(200, {}); } });
+  const c = h.cards.anthropic;
+  const holdSave = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  const burnSave = h.ctx.saveAdv("anthropic", { pacing: "burn" }, c);
+  gates.burn(); await burnSave;
+  gates.hold(); await holdSave;
+  assert.equal(h.adv.anthropic.pacing, "burn");
+  assert.deepEqual(active(c), ["burn"]);
+});
+
+test("overlapping saves: Burn failing before an older Hold succeeds leaves cache and selector on Hold", async () => {
+  const gates = {};
+  const h = harness({
+    fetchImpl: async (url, init) => {
+      const mode = JSON.parse(init.body).mode;
+      await new Promise((r) => { gates[mode] = r; });
+      return mode === "burn" ? resp(500, { error: { code: "config_write_failed" } }) : resp(200, {});
+    },
+  });
+  const c = h.cards.anthropic;
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  const holdSave = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "burn"));
+  const burnSave = h.ctx.saveAdv("anthropic", { pacing: "burn" }, c);
+  gates.burn(); await burnSave;
+  assert.deepEqual(active(c), ["burn"], "Hold still pending: the newer click is untouched");
+  assert.match(c.flag.textContent, /config_write_failed/);
+  gates.hold(); await holdSave;
+  assert.equal(h.adv.anthropic.pacing, "hold", "late Hold 200 is cached");
+  assert.deepEqual(active(c), ["hold"], "selector reconciles to the confirmed Hold, not Auto");
+  assert.match(c.flag.textContent, /config_write_failed/, "older success never clobbers the newest save's status");
+  assert.doesNotMatch(c.flag.textContent, /saved to daemon/);
+});
