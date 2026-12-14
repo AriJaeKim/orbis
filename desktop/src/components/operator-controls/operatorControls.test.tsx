@@ -244,8 +244,8 @@ describe("ProSafetyHooksPanel", () => {
     const draft = renderToStaticMarkup(<ProSafetyHooksPanel storage={storage} />);
     expect(draft).toContain("Draft · Pending host confirmation");
     expect(draft).toContain("Host status unknown");
-    expect(draft).not.toContain("Hooks Disabled");
-    expect(draft).not.toContain("Bypassed");
+    expect(draft).not.toContain("Master setting off");
+    expect(draft).not.toContain("The host saved the master disable setting");
     expect(draft).not.toContain("Hooks Active");
     expect(draft).not.toContain("Request host authorization");
 
@@ -264,8 +264,8 @@ describe("ProSafetyHooksPanel", () => {
     expect(html).toContain("Host confirmed");
     expect(html).toContain('role="alert"');
     expect(html).toContain('data-testid="hooks-disabled-warning"');
-    expect(html).toContain("Hooks Disabled");
-    expect(html).toContain("Bypassed");
+    expect(html).toContain("Master setting off");
+    expect(html).toContain("The host saved the master disable setting");
 
     // Re-arming preserves individual item states
     state = reduceProSafetyConfig(state, { type: "toggle_master_disable" });

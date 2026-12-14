@@ -15,7 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 53 |
 | Desktop views | 7 |
 | Desktop panels | 31 |
-| Test suites (files) | 287 |
+| Test suites (files) | 288 |
 
 Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -207,10 +207,6 @@ Web Settings includes **Subscription Optimization**.
 
 Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlite](../rust/crates/fw-daemon/src/rag_sqlite.rs), [rag_vector_provider](../rust/crates/fw-daemon/src/rag_vector_provider.rs), [dynamic_rag](../rust/crates/fw-daemon/src/dynamic_rag.rs), [thread_rag](../rust/crates/fw-daemon/src/thread_rag.rs)
 
-SQLite FTS5 supports lexical lookup.
-
-Hybrid RRF combines ranked results with compact int8 vector search.
-
 The project page exposes **Project Rules**.
 
 ## Governance, Safety & Review
@@ -232,7 +228,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 46 | `tests/test_*.py` |
-| Web & shell scripts | 50 | `tests/**/*.test.*` |
+| Web & shell scripts | 51 | `tests/**/*.test.*` |
 | Rust integration | 44 | `rust/crates/*/tests/*.rs` |
 | Desktop | 138 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
