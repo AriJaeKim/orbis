@@ -34802,7 +34802,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         : "";
       const delLbl = (document.getElementById("orchDelegate")?.textContent || "Auto-Delegate: Smart").trim();
       const projMode = localStorage.getItem("fw_project_mode_v1") || "auto";
-      const adhocMode = localStorage.getItem("fw_adhoc_mode_v1") || "adhoc";
+      const adhocMode = window.__fwPromptRouting?.adhocMode || localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
       const clarifyOn = document.getElementById("orchClarify")?.getAttribute("aria-checked") === "true";
 
       const isAuto = !targetLbl || /^auto$/i.test(targetLbl);
@@ -59456,6 +59456,8 @@ function subsCardPreview(item) {
 
   async function refreshOrchSubagentStrip() {
     try {
+      // Shared monotonic epoch: any newer /api/adhoc read or local create/dismiss supersedes this response.
+      const adhocEpoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
       const [res, delRes, adhocRes] = await Promise.all([
         fetch("/api/threads?limit=20", { credentials: "same-origin", cache: "no-store" }).catch(() => null),
         fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" })
@@ -59466,17 +59468,19 @@ function subsCardPreview(item) {
       const data = res && res.ok ? await res.json().catch(() => null) : null;
       const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
       const adhocData = adhocRes && adhocRes.ok ? await adhocRes.json().catch(() => null) : null;
+      const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch;
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
       const delList = delData
         ? (Array.isArray(delData.delegates) ? delData.delegates : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : [])))
         : (Array.isArray(window.__fwAllDelegates) ? window.__fwAllDelegates : []);
       if (delData) window.__fwAllDelegates = delList;
-      const adhocList = adhocData && Array.isArray(adhocData.threads)
+      const adhocFresh = !adhocStale && adhocData && Array.isArray(adhocData.threads);
+      const adhocList = adhocFresh
         ? adhocData.threads
         : (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
-      if (adhocData && Array.isArray(adhocData.threads)) {
-        window.__fwAllAdhocThreads = adhocList;
-        window.__fwMessageBubblePoll?.(adhocList, true);
+      if (adhocFresh) {
+        if (window.__fwSyncAdhocThreads) window.__fwSyncAdhocThreads(adhocList);
+        else window.__fwAllAdhocThreads = adhocList;
       }
 
       const allSubs = [];
@@ -59527,7 +59531,7 @@ function subsCardPreview(item) {
           provider: a.provider || "",
           model: a.model || "",
           summary: a.reply || a.error || a.prompt_preview || "",
-          updated_at: a.updated_at || a.finished_at || a.created_at || ""
+          updated_at: a.updated_at_ms || a.finished_at_ms || a.created_at_ms || ""
         });
       });
 
@@ -72616,14 +72620,52 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   window.__fwEnsureConversationThread = ensureConversationThread;
 
-  function registerAdhocThread(ahThread, openNow) {
-    if (!ahThread) return null;
+  // Ad-Hoc records come from /api/adhoc, never /api/threads, so every list refresh re-merges them:
+  // they keep their sidebar row and live status, and dismissed ones drop out.
+  const pendingAdhocIds = new Set();
+  const adhocIso = (a) => {
+    const ms = Number(a && (a.updated_at_ms || a.finished_at_ms || a.created_at_ms)) || 0;
+    return ms ? new Date(ms).toISOString() : String((a && a.updated_at) || "");
+  };
+  const adhocErrText = (data, status) => {
+    const e = data && data.error;
+    return (e && typeof e === "object" ? (e.message || e.code) : e) || ("HTTP " + status);
+  };
+  function mergeAdhocThreads(rows, prevRows) {
+    const list = window.__fwAllAdhocThreads;
+    const base = (rows || []).filter((t) => !(t && t.ad_hoc));
+    const ids = new Set(base.map((t) => String(t && (t.thread_id || t.id) || "")));
+    const known = Array.isArray(list) ? list.filter((a) => a && a.id && !ids.has(String(a.id))) : [];
+    const knownIds = new Set(known.map((a) => String(a.id)));
+    knownIds.forEach((id) => pendingAdhocIds.delete(id));
+    const keep = (t) => t && t.ad_hoc && !knownIds.has(t.id) && !ids.has(t.id) && (!Array.isArray(list) || pendingAdhocIds.has(t.id));
+    const ts = (t) => Date.parse(t && (t.updated_at || t.created_at)) || 0;
+    const out = base.slice();
+    (prevRows || []).filter(keep).concat(known.map(adhocThreadEntry)).forEach((e) => {
+      const i = out.findIndex((t) => !isMainConsoleThread(t) && ts(t) < ts(e));
+      out.splice(i < 0 ? out.length : i, 0, e);
+    });
+    return out;
+  }
+  function syncAdhocThreads(list) {
+    adhocLoadError = ""; // a fresh successful read supersedes any earlier Workers-tab fetch failure
+    window.__fwAllAdhocThreads = list;
+    window.__fwMessageBubblePoll?.(list, true);
+    allThreads = withMainConsole(mergeAdhocThreads(allThreads, allThreads));
+    window.__fwAllThreads = allThreads;
+    renderChatPoll();
+    renderWorkersTab();
+    const tsView = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    const rec = list.find((a) => a && a.id === activeThreadId);
+    if (rec && tsView && tsView.dataset.adhocKey !== adhocViewKey(rec)) renderAdhocThread(tsView, rec);
+  }
+  window.__fwSyncAdhocThreads = syncAdhocThreads;
+  function adhocThreadEntry(ahThread) {
     const ahId = String(ahThread.id || ahThread.thread_id || "").trim();
-    if (!ahId) return null;
     const rawPreview = String(ahThread.prompt_preview || ahThread.title || ahId).trim();
     const shortTitle = rawPreview.length > 48 ? (rawPreview.slice(0, 47).trimEnd() + "\u2026") : rawPreview;
     const projName = String(ahThread.project || (window.__fwPromptRouting && window.__fwPromptRouting.projectMode === "existing" ? window.__fwPromptRouting.existingProject : "") || "").trim();
-    const threadEntry = {
+    return {
       id: ahId,
       thread_id: ahId,
       title: (projName ? ("[" + projName + "] ") : "") + "Ad-Hoc: " + shortTitle,
@@ -72632,12 +72674,19 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       project: projName,
       provider: ahThread.provider || "",
       model: ahThread.model || "",
-      snippet: rawPreview.slice(0, 120),
-      updated_at: ahThread.updated_at || new Date().toISOString(),
+      snippet: String(ahThread.error || rawPreview).slice(0, 120),
+      updated_at: adhocIso(ahThread) || new Date().toISOString(),
       persisted: true,
       ad_hoc: true,
       ephemeral: true
     };
+  }
+  function registerAdhocThread(ahThread, openNow) {
+    const threadEntry = ahThread ? adhocThreadEntry(ahThread) : null;
+    if (!threadEntry || !threadEntry.id) return null;
+    const ahId = threadEntry.id;
+    window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1;
+    pendingAdhocIds.add(ahId);
     allThreads = withMainConsole([threadEntry].concat((allThreads || []).filter((t) => String(t && (t.thread_id || t.id) || "") !== ahId)));
     window.__fwAllThreads = allThreads;
     renderThreadList(allThreads, false);
@@ -72705,7 +72754,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         status: st || "completed",
         meta: [a.provider, a.model, st || "completed"].filter(Boolean).join(" · "),
         text: txt.slice(0, 220),
-        ts: String(a.completed_at || a.updated_at || a.created_at || "")
+        ts: adhocIso(a)
       });
     });
 
@@ -73248,6 +73297,39 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     } finally { chat.sending = false; }
   };
 
+  const adhocViewKey = (a) => [a.id, a.status, a.updated_at_ms || ""].join("|");
+  function renderAdhocThread(tsDirect, aThr) {
+    const aTitle = "Ad-Hoc: " + String(aThr.prompt_preview || aThr.id);
+    if (titleEl) titleEl.textContent = aTitle;
+    if (orchTitleEl) orchTitleEl.textContent = aTitle;
+    if (srcTagEl) srcTagEl.textContent = [aThr.provider, aThr.model, aThr.status].filter(Boolean).join(" · ") || "Ad-Hoc";
+    tsDirect.dataset.adhocKey = adhocViewKey(aThr);
+    tsDirect.innerHTML = "";
+    const row = (kind, head, text, md) => {
+      const r = document.createElement("article");
+      r.className = "orch-entry";
+      r.dataset.kind = kind;
+      const h = document.createElement("strong");
+      h.textContent = head;
+      const b = document.createElement("div");
+      b.className = "fw-md";
+      if (md && typeof window.fwRenderRichText === "function") window.fwRenderRichText(b, text);
+      else b.textContent = text;
+      r.append(h, b);
+      tsDirect.appendChild(r);
+      return r;
+    };
+    if (aThr.prompt_preview) row("user", "You", String(aThr.prompt_preview), false);
+    const rText = aThr.status === "failed"
+      ? "Ad-Hoc thread failed: " + (aThr.error || "unknown error")
+      : String(aThr.reply || (aThr.status === "running" ? "Running…" : "(empty reply)"));
+    // Failed-thread error text is untrusted: plain textContent only, never the rich-text renderer.
+    const rRow = row("assistant", "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant"), rText, aThr.status !== "failed");
+    rRow.dataset.streaming = String(aThr.status === "running");
+    rRow.dataset.rawMessage = rText;
+    tsDirect.scrollTop = tsDirect.scrollHeight;
+  }
+
   async function loadThread(tid, bubbleReplies, t3Thread, opts) {
     if (!tid) return;
     // Any user navigation to a chat (e.g. the left drawer opened from RAG & Stores, Fleet, Monitor,
@@ -73310,49 +73392,26 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return refreshNativeT3(nativeT3);
     }
     if (String(tid).startsWith("adhoc_")) {
+      let aThr = null, aErr = "";
       try {
         const aResp = await fetch("/api/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store" });
-        if (aResp.ok) {
-          const aData = await aResp.json();
-          const aThr = (aData && (aData.thread || aData)) || null;
-          if (activeThreadId !== tid) return;
-          if (aThr && tsDirect) {
-            const aTitle = "Ad-Hoc: " + String(aThr.prompt_preview || aThr.id || tid);
-            if (titleEl) titleEl.textContent = aTitle;
-            if (orchTitleEl) orchTitleEl.textContent = aTitle;
-            if (srcTagEl) srcTagEl.textContent = [aThr.provider, aThr.model, aThr.status].filter(Boolean).join(" · ") || "Ad-Hoc";
-            tsDirect.innerHTML = "";
-            if (aThr.prompt_preview) {
-              const uRow = document.createElement("article");
-              uRow.className = "orch-entry";
-              uRow.dataset.kind = "user";
-              const uHead = document.createElement("strong");
-              uHead.textContent = "You";
-              const uBody = document.createElement("div");
-              uBody.className = "fw-md";
-              uBody.textContent = String(aThr.prompt_preview);
-              uRow.append(uHead, uBody);
-              tsDirect.appendChild(uRow);
-            }
-            const rRow = document.createElement("article");
-            rRow.className = "orch-entry";
-            rRow.dataset.kind = "assistant";
-            const rHead = document.createElement("strong");
-            rHead.textContent = "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant");
-            const rBody = document.createElement("div");
-            rBody.className = "fw-md";
-            const rText = String(aThr.reply || aThr.error || ("Status: " + (aThr.status || "running")));
-            if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(rBody, rText);
-            else rBody.textContent = rText;
-            rRow.dataset.streaming = String(!aThr.reply && !aThr.error);
-            rRow.dataset.rawMessage = rText;
-            rRow.append(rHead, rBody);
-            tsDirect.appendChild(rRow);
-            tsDirect.scrollTop = tsDirect.scrollHeight;
-            return;
-          }
-        }
-      } catch (_) {}
+        const aData = await aResp.json().catch(() => null);
+        aThr = aResp.ok && aData && aData.ok !== false ? aData.thread : null;
+        if (!aThr) aErr = adhocErrText(aData, aResp.status);
+      } catch (err) { aErr = (err && err.message) || "network_error"; }
+      if (activeThreadId !== tid || !tsDirect) return;
+      if (aThr) return renderAdhocThread(tsDirect, aThr);
+      tsDirect.dataset.adhocKey = "";
+      const aTitle = "Ad-Hoc: " + tid;
+      if (titleEl) titleEl.textContent = aTitle;
+      if (orchTitleEl) orchTitleEl.textContent = aTitle;
+      if (srcTagEl) srcTagEl.textContent = "Ad-Hoc · error";
+      const eRow = document.createElement("div");
+      eRow.className = "live-empty-note";
+      eRow.setAttribute("role", "alert");
+      eRow.textContent = "Ad-Hoc thread unavailable: " + aErr;
+      tsDirect.replaceChildren(eRow);
+      return;
     }
     if (String(tid).startsWith("t3del_") || String(tid).startsWith("delegate:")) {
       const fastSub = findSubagentById(tid);
@@ -73782,7 +73841,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       } else {
         const serverIds = new Set(items.map(t => String(t.thread_id || t.id || "")));
         const localUnsynced = allThreads.filter(t => t && t.persisted === false && !isMainConsoleThread(t) && !serverIds.has(String(t.thread_id || t.id || "")));
-        allThreads = withMainConsole(localUnsynced.concat(items));
+        allThreads = withMainConsole(mergeAdhocThreads(localUnsynced.concat(items), allThreads));
         window.__fwAllThreads = allThreads;
         window.__fwMessageBubblePoll?.(items);
         window.chatContext?.refresh(items.find(t => String(t.thread_id || t.id) === activeThreadId));
@@ -73927,7 +73986,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   let activeWorkerFilter = "all";
   let selectedWorkerKey = null;
-  let allAdhocThreads = [];
+  let adhocLoadError = "";
 
   function setSidebarTab(tabName) {
     activeSidebarTab = tabName === "workers" ? "workers" : "threads";
@@ -73961,7 +74020,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const seen = new Set();
 
     // 1. Ephemeral Ad-Hoc background threads (/api/adhoc)
-    (allAdhocThreads || []).forEach((t) => {
+    (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []).forEach((t) => {
       if (!t || typeof t !== "object") return;
       const aid = String(t.id || "");
       if (!aid) return;
@@ -73972,7 +74031,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       out.push({
         key,
         id: aid,
-        threadId: String(t.thread_id || ""),
+        threadId: String(t.thread_id || aid),
         kind: "Ad-Hoc",
         title: String(t.prompt_preview || t.title || aid),
         status: st,
@@ -73981,7 +74040,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         snippet: String(t.reply || t.error || t.prompt_preview || "").slice(0, 140),
         promptText: String(t.prompt || t.prompt_preview || ""),
         detailText: String(t.reply || t.error || ""),
-        updatedAt: String(t.updated_at || t.finished_at || t.created_at || ""),
+        updatedAt: adhocIso(t),
         canDeleteAdhoc: true
       });
     });
@@ -74179,11 +74238,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const dismissBtn = document.getElementById("fwSbWdDismissBtn");
     if (dismissBtn && item.canDeleteAdhoc) {
       dismissBtn.addEventListener("click", async () => {
+        window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1;
         try {
-          await fetch("/api/adhoc/" + encodeURIComponent(item.id), { method: "DELETE", credentials: "same-origin" });
+          const resp = await fetch("/api/adhoc/" + encodeURIComponent(item.id), { method: "DELETE", credentials: "same-origin" });
+          if (!resp.ok) throw new Error(adhocErrText(await resp.json().catch(() => null), resp.status));
           selectedWorkerKey = null;
-          fetchAdhocWorkers();
-        } catch (_) {}
+        } catch (err) {
+          window.showToast?.("Dismiss failed: " + ((err && err.message) || "network_error"));
+        }
+        fetchAdhocWorkers();
       });
     }
   }
@@ -74196,6 +74259,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       sbWorkersBadge.classList.toggle("is-live", runningCount > 0);
     }
     if (!sbWorkersList) return;
+    // Worker load error text is shown via textContent (no innerHTML interpolation).
+    const errNote = adhocLoadError ? document.createElement("div") : null;
+    if (errNote) {
+      errNote.className = "live-empty-note";
+      errNote.setAttribute("role", "alert");
+      errNote.style.padding = "12px";
+      errNote.textContent = adhocLoadError;
+    }
     let filtered = allItems;
     if (activeWorkerFilter === "running") {
       filtered = allItems.filter(isOpenWorker);
@@ -74207,7 +74278,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const msg = activeWorkerFilter === "running"
         ? "No running workers or subagents right now."
         : (activeWorkerFilter === "recent" ? "No recent completed workers yet." : "No ephemeral workers or subagents recorded yet.");
-      sbWorkersList.innerHTML = '<div class="live-empty-note" style="padding:12px;">' + msg + '</div>';
+      sbWorkersList.innerHTML = errNote ? "" : ('<div class="live-empty-note" style="padding:12px;">' + msg + '</div>');
+      if (errNote) sbWorkersList.appendChild(errNote);
       renderWorkerDetailPanel(null);
       return;
     }
@@ -74228,6 +74300,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         '</button>'
       );
     }).join("");
+    if (errNote) sbWorkersList.prepend(errNote);
 
     sbWorkersList.querySelectorAll("[data-worker-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -74242,17 +74315,19 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   async function fetchAdhocWorkers() {
+    const epoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
     try {
       const resp = await fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store" });
-      if (!resp.ok) return;
       const data = await resp.json().catch(() => null);
-      if (data && Array.isArray(data.threads)) {
-        allAdhocThreads = data.threads;
-        window.__fwAllAdhocThreads = allAdhocThreads;
-        window.__fwMessageBubblePoll?.(allAdhocThreads, true);
-      }
-    } catch (_) {}
-    renderWorkersTab();
+      if (window.__fwAdhocFetchEpoch !== epoch) return;
+      if (!resp.ok || !data || !Array.isArray(data.threads)) throw new Error(adhocErrText(data, resp.status));
+      adhocLoadError = "";
+      syncAdhocThreads(data.threads);
+    } catch (err) {
+      if (window.__fwAdhocFetchEpoch !== epoch) return;
+      adhocLoadError = "Ad-Hoc threads unavailable: " + ((err && err.message) || "network_error");
+      renderWorkersTab();
+    }
     if (typeof window.__fwRefreshOrchPipeline === "function") {
       try { window.__fwRefreshOrchPipeline(); } catch (_) {}
     }
@@ -74297,7 +74372,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   fetchAdhocWorkers();
   fwVisibleInterval(() => {
     fetchThreads();
-    if (activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
+    const adhocLive = String(activeThreadId).startsWith("adhoc_")
+      || (window.__fwAllAdhocThreads || []).some((a) => a && a.status === "running");
+    if (adhocLive || activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
       fetchAdhocWorkers();
     }
   }, CHATS_THREADS_POLL_MS);
