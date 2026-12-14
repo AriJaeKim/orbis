@@ -18,6 +18,10 @@ pub(super) fn respond_schedules(
         Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => service,
     };
     let now_ms = now.timestamp_millis();
+    let scheduler = access.map_or_else(
+        crate::schedules::SchedulerStatus::unavailable,
+        ScheduleAccess::scheduler_status,
+    );
     match (res, head.method) {
         (Resource::Schedules, "GET" | "HEAD") => {
             let query = match schedules_list_query(head.query) {
@@ -46,6 +50,7 @@ pub(super) fn respond_schedules(
                                 "compact": true,
                                 "schedules": compact,
                                 "counts": counts,
+                                "scheduler": scheduler,
                             }),
                         )
                     } else {
@@ -55,6 +60,7 @@ pub(super) fn respond_schedules(
                                 "schema_version": SCHEMA_VERSION,
                                 "schedules": schedules,
                                 "counts": counts,
+                                "scheduler": scheduler,
                             }),
                         )
                     }
