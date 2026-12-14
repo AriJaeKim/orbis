@@ -103,7 +103,7 @@ def declarations():
     harness = atlas.production(atlas.CRATES / "fw-core/src/harness_adapter.rs")
     kinds = harness.split("pub enum HarnessKind {", 1)[1].split("}", 1)[0]
     packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
-    modes = atlas.production(DAEMON / "toggles.rs").split("fn validate_pacing_mode(", 1)[1].split("}", 1)[0]
+    modes = atlas.production(DAEMON / "toggles" / "providers.rs").split("fn validate_pacing_mode(", 1)[1].split("}", 1)[0]
     return {
         "Built-in harness adapters": re.findall(r"(?m)^\s*(\w+),", kinds),
         "Starter packs": re.findall(r'\(\s*"([\w-]+)"', packs),
@@ -132,7 +132,11 @@ def evidence(settings, tools):
             details[group].append("Source · " + ", ".join(links))
     if "Subscription Optimization" in settings:
         details[ECONOMICS].append("Web Settings includes **Subscription Optimization**.")
-    dynamic = atlas.production(DAEMON / "dynamic_rag.rs")
+    dynamic = "\n".join(
+        atlas.production(p)
+        for p in [DAEMON / "dynamic_rag.rs", *sorted((DAEMON / "dynamic_rag").glob("*.rs"))]
+        if p.is_file()
+    )
     if "FTS5" in dynamic and (DAEMON / "rag_sqlite.rs").is_file():
         details[KNOWLEDGE].append("SQLite FTS5 supports lexical lookup.")
     if "int8" in atlas.production(DAEMON / "rag_vector_provider.rs") and "HybridRrf" in dynamic:
