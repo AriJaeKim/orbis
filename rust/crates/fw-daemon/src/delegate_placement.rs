@@ -84,6 +84,24 @@ fn place_delegate(
     } else {
         None
     };
+    let parent = svc.get_thread(&input.parent_thread_id).map_err(map_service_error)?;
+    let assigned = svc.thread_store().lock().map_err(|_| error(503, "threads_unavailable"))?
+        .project_assignment(parent.project_id.as_deref()).map_err(|code| error(503, code))?
+        .unwrap_or_default();
+    let permitted = |name: &str| assigned.is_empty() ||
+        crate::threads::project_assignment::canonical(name).is_ok_and(|id| assigned.contains(&id));
+    let mut restricted;
+    let snap = if assigned.is_empty() {
+        snap
+    } else {
+        restricted = snap.providers.clone();
+        for name in ["claude", "codex", "gemini", "antigravity", "bonsai"] {
+            if !permitted(name) {
+                crate::web_host_routes::disable_provider_in_map(&mut restricted, name);
+            }
+        }
+        &Snapshot { status: snap.status, providers: &restricted }
+    };
     let mut preferred_peer = None;
     let mut prefer = false;
     let mut loopback = match input.provider.as_str() {
@@ -140,7 +158,7 @@ fn place_delegate(
             };
             if let Some((provider, executor, model)) = exec.preferred_text_delegate(&route_policy, |name| {
                 let capability = format!("provider:{name}");
-                local.as_ref().is_none_or(|caps| caps.contains(&capability))
+                permitted(name) && local.as_ref().is_none_or(|caps| caps.contains(&capability))
                     && input.required_capabilities.iter()
                         .all(|cap| !cap.starts_with("provider:") || cap == &capability)
             }) {
@@ -160,6 +178,15 @@ fn place_delegate(
         };
         (input.provider.clone(), model, None)
     };
+    if !permitted(&provider) {
+        return Err(error(403, "project_provider_not_assigned"));
+    }
+    if !assigned.is_empty() && (crate::web_host_routes::provider_name_aliases(&provider)
+            .iter().copied().chain([provider.as_str()])
+            .any(|key| snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false)
+        || crate::web_host_routes::schedule_runner::check_provider(snap.status, snap.providers, &provider, now).is_err()) {
+        return Err(error(503, "project_provider_unavailable"));
+    }
     // A retry must not run locally if the previous peer has gone offline.
     if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
         && let Some(id) = &input.id
