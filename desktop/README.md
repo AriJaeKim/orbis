@@ -51,12 +51,21 @@ npm install
 # Typecheck (tsc --noEmit) and build desktop/dist/
 npm run build
 
-# Run frontend unit tests (Vitest)
+# Check for new useEffect usage
+npm run lint
+
+# Run lint and frontend unit tests (Vitest)
 npm test
 
 # Optional: browser preview on http://localhost:1420 (demo data)
 npm run dev
 ```
+
+Lint warns in the legacy files listed in `eslint.config.js` and rejects `useEffect` elsewhere in `src/`.
+Remove a file from the list when its last effect is gone. Derive values during render, handle actions
+in event handlers, and prefer existing hooks or store subscriptions. For necessary external synchronization,
+document the reason immediately above the call, for example
+`// eslint-disable-next-line no-restricted-syntax -- Subscribe to native window focus changes.`
 
 Run Rust checks and unit tests from `desktop/src-tauri/` (run `npm run build` first so `desktop/dist/` exists for `tauri::generate_context!()`):
 
