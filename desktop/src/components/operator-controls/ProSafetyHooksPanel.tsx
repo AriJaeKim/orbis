@@ -51,11 +51,11 @@ function SafetyItemRow({
             {effectiveEnabled === undefined ? (
               <span className="op-pill op-pill-muted">Unconfirmed</span>
             ) : bypassed ? (
-              <span className="op-pill op-pill-warn">Bypassed</span>
+              <span className="op-pill op-pill-warn">Master setting off</span>
             ) : effectiveEnabled ? (
-              <span className="op-pill op-pill-ok">Active</span>
+              <span className="op-pill op-pill-muted">Selected</span>
             ) : (
-              <span className="op-pill op-pill-muted">Paused</span>
+              <span className="op-pill op-pill-muted">Unselected</span>
             )}
           </div>
           <p className="op-control-hint">{item.description}</p>
@@ -92,7 +92,7 @@ export function ProSafetyHooksPanelView({
 }: ProSafetyHooksPanelViewProps) {
   const baseId = useId();
   const hostDisabled = effectiveConfig?.masterDisableHooks === true;
-  const activeHookCount = PRO_SAFETY_HOOKS.filter((h) => effectiveConfig?.enabledById[h.id]).length;
+  const selectedHookCount = PRO_SAFETY_HOOKS.filter((h) => effectiveConfig?.enabledById[h.id]).length;
   const hostConfirmed = effectiveConfig !== undefined &&
     config.masterDisableHooks === effectiveConfig.masterDisableHooks &&
     ALL_PRO_SAFETY_ITEMS.every((item) => config.enabledById[item.id] === effectiveConfig.enabledById[item.id]);
@@ -105,11 +105,11 @@ export function ProSafetyHooksPanelView({
             Pro Safety &amp; Pre-Tool Hooks
           </h2>
           <p className="op-panel-subtitle">
-            Granular pre-tool hooks and guardrails showing the exact commands and actions each
-            control intercepts.
+            Host confirmation covers settings only. Hook registration and enforcement
+            are unverified.
           </p>
           <p className="op-control-hint" role="status">
-            {hostConfirmed ? "Host confirmed" : "Draft · Pending host confirmation"}
+            {hostConfirmed ? "Host confirmed settings" : "Draft · Pending host confirmation"}
           </p>
         </div>
         <span
@@ -117,8 +117,8 @@ export function ProSafetyHooksPanelView({
           data-testid="pro-safety-status-pill"
         >
           {!effectiveConfig ? "Host status unknown" : hostDisabled
-            ? "Hooks Disabled"
-            : `${activeHookCount}/${PRO_SAFETY_HOOKS.length} Hooks Active`}
+            ? "Master setting off"
+            : `${selectedHookCount}/${PRO_SAFETY_HOOKS.length} hooks selected`}
         </span>
       </header>
 
@@ -131,8 +131,7 @@ export function ProSafetyHooksPanelView({
           <div className="op-control-copy">
             <span className="op-control-label">Under-the-Hood: Disable All Hooks</span>
             <p className="op-control-hint">
-              Emergency master override that suspends every Pre-Tool &amp; Safety Hook while
-              preserving individual selections.
+              Request a master disable while preserving individual selections.
             </p>
           </div>
           <button
@@ -151,8 +150,7 @@ export function ProSafetyHooksPanelView({
 
         {hostDisabled ? (
           <div className="op-alert-banner" role="alert" aria-live="assertive" data-testid="hooks-disabled-warning">
-            Warning: The host confirms that Master Disable Hooks is active. All Pre-Tool &amp;
-            Safety Hooks are bypassed.
+            The host saved the master disable setting. Check the client before relying on it.
           </div>
         ) : null}
       </div>
