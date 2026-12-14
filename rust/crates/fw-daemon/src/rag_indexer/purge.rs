@@ -5,6 +5,52 @@ use crate::{rag_collections, rag_rebuild, rag_sqlite};
 use rusqlite::{Error, Result};
 use std::path::Component;
 
+pub(super) struct Policy<'a> {
+    store: &'a RagPolicyStore,
+    config: crate::dynamic_rag::RagPolicyConfig,
+    visibility: fw_core::file_policy::FilePolicy,
+    excluded: Vec<Vec<String>>,
+    withdrawn: personal_rag::Withdrawals,
+}
+
+impl<'a> Policy<'a> {
+    pub(super) fn load(store: &'a RagPolicyStore) -> std::result::Result<Self, &'static str> {
+        let config = store.load().map_err(|_| "policy_unavailable")?;
+        let excluded = personal_rag::exclusion_keys(&config.excluded_paths)
+            .map_err(|_| "policy_unavailable")?;
+        let withdrawn =
+            personal_rag::Withdrawals::new(&config).map_err(|_| "policy_unavailable")?;
+        let visibility =
+            file_policy::load(Some(store.state_dir())).map_err(|_| "file_policy_blocked")?;
+        Ok(Self {
+            store,
+            config,
+            visibility,
+            excluded,
+            withdrawn,
+        })
+    }
+
+    pub(super) fn allows(&self, path: &Path, root: &Path) -> Result<bool> {
+        Ok(
+            file_policy::index_visible(path, &self.visibility, &self.excluded).map_err(io_error)?
+                && !self
+                    .withdrawn
+                    .contains(path, Some(root))
+                    .map_err(io_error)?,
+        )
+    }
+
+    pub(super) fn revalidate(&self) -> Result<()> {
+        let current = self.store.load().map_err(|_| Error::InvalidQuery)?;
+        let rules = file_policy::load(Some(self.store.state_dir())).map_err(io_error)?;
+        if current != self.config || json!(rules) != json!(self.visibility) {
+            return Err(Error::InvalidQuery);
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn unregistered(tx: &Transaction<'_>, edges: bool) -> Result<(usize, BTreeSet<String>)> {
     let files = tx
         .prepare(
@@ -84,7 +130,11 @@ pub(super) fn prune_vectors(
     path: &Path,
     deadline: Instant,
     symbols: bool,
+    fw_dir: Option<&Path>,
 ) -> std::result::Result<(), &'static str> {
+    let vectors = fw_dir
+        .ok_or("vector_root_unavailable")?
+        .join(crate::rag_vector_provider::VECTORS_SUBDIR);
     rag_rebuild::write_index(path, deadline, "sync_timeout", symbols, |tx| {
         let (table, source, domain) = if symbols {
             ("symbols", "repo", "symbols")
@@ -103,7 +153,6 @@ pub(super) fn prune_vectors(
              SELECT digest FROM temp.detached
              EXCEPT SELECT embed_digest COLLATE BINARY FROM {table} WHERE embed_digest <> '';"
         ))?;
-        let vectors = path.with_file_name("vectors");
         rag_collections::prune_shards(&vectors, domain, |shard, project| {
             prune_shard(tx, shard, project, deadline)
         })
@@ -181,8 +230,8 @@ pub(super) fn documents(
     repos: &std::collections::BTreeMap<String, PathBuf>,
     removed: &BTreeSet<String>,
     deadline: Instant,
-    withdrawn: &personal_rag::Withdrawals,
-    excluded: &[Vec<String>],
+    policy: &Policy<'_>,
+    fw_dir: Option<&Path>,
 ) -> std::result::Result<usize, &'static str> {
     if !storage::regular_exists_no_follow(path).map_err(|_| "unsafe_doc_index")? {
         return Ok(0);
@@ -246,8 +295,8 @@ pub(super) fn documents(
             };
             // External docs have their own inclusion policy. A failed stat or
             // unsafe parent isn't evidence of deletion. Only NotFound is.
-            if personal_rag::explicitly_excluded(&target, excluded)
-                || withdrawn.contains(&target, root)
+            if personal_rag::explicitly_excluded(&target, &policy.excluded)
+                || policy.withdrawn.contains(&target, root).map_err(io_error)?
                 || storage::verify_file_no_reparse(&target)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
@@ -292,10 +341,12 @@ pub(super) fn documents(
         if let Some(cols) = files {
             tx.execute(&format!("DELETE FROM files WHERE {}", retired(cols)), [])?;
         }
-        Ok((count, vectors && stage_vectors(tx, "chunks", chunks.0)?))
+        let pending = vectors && stage_vectors(tx, "chunks", chunks.0)?;
+        policy.revalidate()?;
+        Ok((count, pending))
     })?;
     if pending {
-        prune_vectors(path, deadline, false)?;
+        prune_vectors(path, deadline, false, fw_dir)?;
     }
     Ok(count)
 }

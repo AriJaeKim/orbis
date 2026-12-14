@@ -62,9 +62,15 @@ fn key(p: &Path) -> PathBuf {
     PathBuf::from(fold(&p.to_string_lossy()))
 }
 
-fn existing_root(path: &Path) -> bool {
-    (storage::verify_dir_no_reparse(path).is_ok() && path.is_dir())
-        || storage::verify_file_no_reparse(path).is_ok()
+fn existing_root(path: &Path) -> io::Result<bool> {
+    if path.parent().is_some() {
+        storage::verify_parent_no_reparse(path)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(!storage::is_reparse_or_symlink(&m) && (m.is_dir() || m.is_file())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn valid_pattern(s: &str) -> bool {
@@ -125,24 +131,38 @@ pub(crate) fn active(p: &FilePolicy) -> bool {
 }
 
 pub(crate) fn visible_path(path: &Path, policy: &FilePolicy) -> bool {
+    try_visible_path(path, policy).unwrap_or(false)
+}
+
+fn try_visible_path(path: &Path, policy: &FilePolicy) -> io::Result<bool> {
     // Unrestricted, relative index identifiers are not filesystem paths.
     // Absolute paths still need the same safety checks as the path tester.
     if !active(policy) && !path.is_absolute() {
-        return !path.components().any(|c| c == Component::ParentDir);
+        return Ok(!path.components().any(|c| c == Component::ParentDir));
     }
-    evaluate(path, policy).allowed
+    Ok(try_evaluate(path, policy)?.allowed)
 }
 
 mod disclosure;
 pub(crate) use disclosure::{Disclosure, index_visible, registered_roots};
 
 pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
-    let deny = |reason, rule: Option<&String>| FileAccessDecision {
+    try_evaluate(path, p).unwrap_or(FileAccessDecision {
+        mode: p.mode,
+        allowed: false,
+        reason: "unsafe_path",
+        matched_rule: None,
+    })
+}
+
+// Readers fail closed on I/O errors. A destructive sync must roll back instead.
+fn try_evaluate(path: &Path, p: &FilePolicy) -> io::Result<FileAccessDecision> {
+    let deny = |reason, rule: Option<&String>| Ok(FileAccessDecision {
         mode: p.mode,
         allowed: false,
         reason,
         matched_rule: rule.cloned(),
-    };
+    });
     if p.mode == Mode::Specific && p.allowed_roots.is_empty() {
         return deny("mode:specific (no allowed folders)", None);
     }
@@ -185,12 +205,12 @@ pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
                     .iter()
                     .any(|n| matches_pattern(&n.to_string_lossy(), &pattern))
                 {
-                    return FileAccessDecision {
+                    return Ok(FileAccessDecision {
                         mode: p.mode,
                         allowed: false,
                         reason: "project_exclusion",
                         matched_rule: Some(format!("{} / {}", rule.root, rule.pattern)),
-                    };
+                    });
                 }
             }
         }
@@ -198,31 +218,37 @@ pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
     let mut root = None;
     if p.mode == Mode::Specific {
         // Never expand a grant by folding names on case-sensitive volumes.
-        root = p
-            .allowed_roots
-            .iter()
-            .find(|r| absolute(r).is_some_and(|a| path.starts_with(&a) && existing_root(&a)));
+        for rule in &p.allowed_roots {
+            if let Some(base) = absolute(rule)
+                && path.starts_with(&base)
+                && existing_root(&base)?
+            {
+                root = Some(rule);
+                break;
+            }
+        }
         if root.is_none() {
             return deny("outside_allowed_roots", None);
         }
     }
-    if path.parent().is_some() && storage::verify_parent_no_reparse(&path).is_err() {
-        return deny("unsafe_path", None);
+    if path.parent().is_some() {
+        storage::verify_parent_no_reparse(&path)?;
     }
     match fs::symlink_metadata(&path) {
         Ok(m) if !storage::is_reparse_or_symlink(&m) && (m.is_file() || m.is_dir()) => {
-            if !fs::canonicalize(&path)
-                .ok()
-                .and_then(|a| a.to_str().and_then(absolute))
+            if !fs::canonicalize(&path)?
+                .to_str()
+                .and_then(absolute)
                 .is_some_and(|a| key(&a) == target)
             {
                 return deny("path_alias", None);
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        _ => return deny("unsafe_path", None),
+        Err(e) => return Err(e),
+        Ok(_) => return deny("unsafe_path", None),
     }
-    FileAccessDecision {
+    Ok(FileAccessDecision {
         mode: p.mode,
         allowed: true,
         reason: match p.mode {
@@ -231,7 +257,7 @@ pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
             Mode::FullAccess => "mode:full_access",
         },
         matched_rule: root.cloned(),
-    }
+    })
 }
 
 pub(crate) fn load(dir: Option<&Path>) -> io::Result<FilePolicy> {
@@ -297,7 +323,7 @@ pub(crate) fn respond(head: &Head<'_>, dir: Option<&Path>, check: bool) -> Respo
             && !p
                 .allowed_roots
                 .iter()
-                .all(|s| absolute(s).is_some_and(|a| existing_root(&a)))
+                .all(|s| absolute(s).is_some_and(|a| existing_root(&a).unwrap_or(false)))
         {
             return error(400, "invalid_file_policy");
         }

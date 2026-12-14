@@ -8,8 +8,12 @@ use std::{
 
 pub(crate) const MAX_REPOS: usize = 64;
 
-pub(crate) fn index_visible(path: &Path, policy: &FilePolicy, excluded: &[Vec<String>]) -> bool {
-    !personal_rag::blocked(path, excluded)
+pub(crate) fn index_visible(
+    path: &Path,
+    policy: &FilePolicy,
+    excluded: &[Vec<String>],
+) -> io::Result<bool> {
+    Ok(!personal_rag::blocked(path, excluded)
         && !path.components().any(|c| {
             matches!(
                 c.as_os_str()
@@ -19,7 +23,7 @@ pub(crate) fn index_visible(path: &Path, policy: &FilePolicy, excluded: &[Vec<St
                 "venvs" | ".venvs" | "backups"
             )
         })
-        && visible_path(path, policy)
+        && try_visible_path(path, policy)?)
 }
 
 /// Only identifiers from the fixed candidate lists enter SQL.
@@ -92,7 +96,7 @@ impl Disclosure {
         Some(Self {
             roots,
             doc_roots,
-            withdrawn: personal_rag::Withdrawals::new(config),
+            withdrawn: personal_rag::Withdrawals::new(config).ok()?,
             excluded: personal_rag::exclusion_keys(&config.excluded_paths).ok()?,
             policy: load(dir).ok()?,
         })
@@ -130,16 +134,19 @@ impl Disclosure {
             return self.roots.is_empty()
                 && self.doc_roots.is_empty()
                 && !self.restricted()
-                && index_visible(path, &self.policy, &[]);
+                && index_visible(path, &self.policy, &[]).unwrap_or(false);
         };
-        if self.withdrawn.contains(target, registered) {
+        if self.withdrawn.contains(target, registered).unwrap_or(true) {
             return false;
         }
         let visible = if docs.is_some() && repo.is_none() {
-            !personal_rag::explicitly_excluded(target, &self.excluded)
+            // The registered prefix may be private (e.g. .fleet-watch/docs).
+            // Apply the component and secret-file deny list within it.
+            !personal_rag::blocked(path, &[])
+                && !personal_rag::explicitly_excluded(target, &self.excluded)
                 && visible_path(target, &self.policy)
         } else {
-            index_visible(target, &self.policy, &self.excluded)
+            index_visible(target, &self.policy, &self.excluded).unwrap_or(false)
         };
         visible && storage::regular_exists_no_follow(target).unwrap_or(false)
     }

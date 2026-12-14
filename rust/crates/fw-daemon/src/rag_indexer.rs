@@ -119,7 +119,7 @@ pub(crate) fn respond(
         let Some(store) = policy.cloned() else {
             return error(503, "policy_unavailable");
         };
-        if launch(&mut job, &live.sync, path, store).is_err() {
+        if launch(&mut job, &live.sync, path, live.fw_dir.clone(), store).is_err() {
             return error(503, "worker_unavailable");
         }
     }
@@ -245,13 +245,14 @@ fn launch(
     job: &mut Job,
     state: &Arc<SyncJob>,
     path: PathBuf,
+    fw_dir: Option<PathBuf>,
     store: RagPolicyStore,
 ) -> std::io::Result<()> {
     let state = Arc::clone(state);
     thread::Builder::new()
         .name("rag-sync".into())
         .spawn(move || {
-            let result = std::panic::catch_unwind(|| sync(&path, &store, &state))
+            let result = std::panic::catch_unwind(|| sync(&path, &store, &state, fw_dir.as_deref()))
                 .unwrap_or(Err("worker_failed"));
             let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
             job.running = false;
@@ -321,6 +322,7 @@ impl AutoSyncWorker {
     pub(crate) fn spawn(
         state: Arc<SyncJob>,
         path: PathBuf,
+        fw_dir: PathBuf,
         store: RagPolicyStore,
         ram_pct: impl Fn() -> Option<f64> + Send + 'static,
     ) -> std::io::Result<Self> {
@@ -366,7 +368,7 @@ impl AutoSyncWorker {
                     };
                     if tick_due {
                         drop(auto);
-                        auto_tick(&state, &path, &store, &ram_pct);
+                        auto_tick(&state, &path, &fw_dir, &store, &ram_pct);
                         auto = lock(&state.1);
                     }
                 }
@@ -399,6 +401,7 @@ impl Drop for AutoSyncWorker {
 fn auto_tick(
     state: &Arc<SyncJob>,
     path: &Path,
+    fw_dir: &Path,
     store: &RagPolicyStore,
     ram_pct: &impl Fn() -> Option<f64>,
 ) {
@@ -409,9 +412,15 @@ fn auto_tick(
         if job.running {
             Some(SKIP_SYNC_RUNNING)
         } else {
-            launch(&mut job, state, path.to_owned(), store.clone())
-                .err()
-                .map(|_| SKIP_WORKER_UNAVAILABLE)
+            launch(
+                &mut job,
+                state,
+                path.to_owned(),
+                Some(fw_dir.to_owned()),
+                store.clone(),
+            )
+            .err()
+            .map(|_| SKIP_WORKER_UNAVAILABLE)
         }
     };
     lock(&state.1).skipped_reason = skipped;
@@ -676,20 +685,20 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
 
 mod purge;
 
-fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress, &'static str> {
+fn sync(
+    path: &Path,
+    store: &RagPolicyStore,
+    state: &SyncJob,
+    fw_dir: Option<&Path>,
+) -> Result<Progress, &'static str> {
     let deadline = Instant::now() + SYNC_TIMEOUT;
-    let policy = store.load().map_err(|_| "policy_unavailable")?;
-    let excluded =
-        personal_rag::exclusion_keys(&policy.excluded_paths).map_err(|_| "policy_unavailable")?;
-    let withdrawn = personal_rag::Withdrawals::new(&policy);
-    let visibility =
-        file_policy::load(Some(store.state_dir())).map_err(|_| "file_policy_blocked")?;
+    let policy = purge::Policy::load(store)?;
     let mut progress = Progress::default();
     let mut entries = 0;
     let mut bytes = 0;
     let docs = path.with_file_name("docs.sqlite3");
     let sync_docs = |repos, removed| {
-        purge::documents(&docs, repos, removed, deadline, &withdrawn, &excluded)
+        purge::documents(&docs, repos, removed, deadline, &policy, fw_dir)
     };
     if path == docs {
         progress.files_pruned = sync_docs(&Default::default(), &BTreeSet::new())?;
@@ -718,10 +727,7 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
              SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
         )?;
         for (repo, root) in &repos {
-            let allowed = |p: &Path| {
-                file_policy::index_visible(p, &visibility, &excluded)
-                    && !withdrawn.contains(p, Some(root))
-            };
+            let allowed = |p: &Path| policy.allows(p, root);
             let mut old = tx
                 .prepare("SELECT file,sha FROM files WHERE repo COLLATE BINARY=? LIMIT ?")?
                 .query_map(params![repo, (MAX_ENTRIES + 1) as i64], |r| {
@@ -732,7 +738,7 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
                 return Err(rusqlite::Error::InvalidQuery);
             }
             let mut dirs = Vec::new();
-            if allowed(root) {
+            if allowed(root)? {
                 storage::verify_dir_no_reparse(root).map_err(io_error)?;
                 if root.try_exists().map_err(io_error)? {
                     dirs.push(root.to_owned());
@@ -746,7 +752,7 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
                         return Err(rusqlite::Error::InvalidQuery);
                     }
                     let path = entry.map_err(io_error)?.path();
-                    if !allowed(&path) {
+                    if !allowed(&path)? {
                         continue;
                     }
                     let meta = fs::symlink_metadata(&path).map_err(io_error)?;
@@ -769,7 +775,7 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
                         .to_string_lossy()
                         .replace('\\', "/");
                     let data = storage::read(&path, MAX_FILE).map_err(io_error)?;
-                    if !allowed(&path) || !storage::regular_exists_no_follow(&path).map_err(io_error)?
+                    if !allowed(&path)? || !storage::regular_exists_no_follow(&path).map_err(io_error)?
                     {
                         continue;
                     }
@@ -838,8 +844,10 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
             // Only prune after successfully enumerating this entire repository.
             for file in old.keys() {
                 let target = root.join(file);
+                // A failed probe aborts enumeration above. Remaining supported
+                // files are absent or excluded, including below redirects.
                 if language(Path::new(file)).is_some()
-                    || !allowed(&target)
+                    || !allowed(&target)?
                     || (Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
                         && storage::verify_parent_no_reparse(&target).is_ok()
                         && !storage::regular_exists_no_follow(&target).map_err(io_error)?)
@@ -851,19 +859,15 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
         }
         let (pruned, removed) = purge::unregistered(tx, edges)?;
         progress.files_pruned += pruned;
-        let current = store.load().map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let rules = file_policy::load(Some(store.state_dir())).map_err(io_error)?;
-        if current != policy || json!(rules) != json!(visibility) {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
         let pending = vectors && purge::stage_vectors(tx, "symbols", "repo")?;
+        policy.revalidate()?;
         Ok((repos, removed, pending))
     })?;
     // A separate producer owns docs. Report its failure after finishing the
     // already committed symbol work, so neither store can roll back the other.
     let documents = sync_docs(&repos, &removed);
     if pending {
-        purge::prune_vectors(path, deadline, true)?;
+        purge::prune_vectors(path, deadline, true, fw_dir)?;
     }
     progress.files_pruned += documents?;
     if !removed.is_empty() {
@@ -1011,7 +1015,7 @@ mod tests {
         )
         .unwrap();
         let job = SyncJob::default();
-        let run = || sync(&path, &store, &job).unwrap();
+        let run = || sync(&path, &store, &job, None).unwrap();
         fs::write(root.join("one.rs"), "pub fn before() {}").unwrap();
         fs::write(
             root.join("two.py"),
@@ -1071,7 +1075,7 @@ mod tests {
             "CREATE UNIQUE INDEX force_failure ON symbols((1)) WHERE name='afters' OR name='safe'",
         )
         .unwrap();
-        assert!(sync(&path, &store, &job).is_err());
+        assert!(sync(&path, &store, &job, None).is_err());
         assert_eq!((hits("before"), hits("afters")), (1, 0));
         db.execute_batch("DROP INDEX force_failure").unwrap();
         assert_eq!(run().files_updated, 1);
@@ -1104,6 +1108,7 @@ mod tests {
         _fixture: Fixture,
         pub(super) root: PathBuf,
         pub(super) path: PathBuf,
+        pub(super) fw_dir: PathBuf,
         pub(super) store: RagPolicyStore,
         pub(super) state: Arc<SyncJob>,
     }
@@ -1123,9 +1128,14 @@ mod tests {
                 _fixture: fixture,
                 root,
                 path,
+                fw_dir: dir.join("fw"),
                 store: RagPolicyStore::new(&dir),
                 state: Arc::default(),
             }
+        }
+
+        pub(super) fn sync(&self) -> Result<Progress, &'static str> {
+            sync(&self.path, &self.store, &self.state, Some(&self.fw_dir))
         }
 
         fn worker(&self, interval: Duration, ram: Option<f64>) -> AutoSyncWorker {
@@ -1133,6 +1143,7 @@ mod tests {
             AutoSyncWorker::spawn(
                 Arc::clone(&self.state),
                 self.path.clone(),
+                self.fw_dir.clone(),
                 self.store.clone(),
                 move || ram,
             )
@@ -1140,7 +1151,7 @@ mod tests {
         }
 
         fn tick(&self, ram: Option<f64>) {
-            auto_tick(&self.state, &self.path, &self.store, &move || ram);
+            auto_tick(&self.state, &self.path, &self.fw_dir, &self.store, &move || ram);
         }
 
         fn job(&self) -> (u64, bool, Progress) {
@@ -1268,9 +1279,14 @@ mod tests {
     #[test]
     fn live_cadence_changes_enable_retune_and_disable_the_running_worker() {
         let fx = AutoFixture::new("auto-sync-live");
-        let mut worker =
-            AutoSyncWorker::spawn(Arc::clone(&fx.state), fx.path.clone(), fx.store.clone(), || Some(10.0))
-                .unwrap();
+        let mut worker = AutoSyncWorker::spawn(
+            Arc::clone(&fx.state),
+            fx.path.clone(),
+            fx.fw_dir.clone(),
+            fx.store.clone(),
+            || Some(10.0),
+        )
+        .unwrap();
         thread::sleep(TEST_TICK * 3);
         assert_eq!(fx.job().0, 0, "an idle worker never syncs while auto-sync is off");
         // Off -> on wakes the idle worker.

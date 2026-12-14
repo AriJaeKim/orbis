@@ -24,7 +24,7 @@ use std::{
 /// Vector candidates fetched per requested hit so path demotion can reorder before the cut.
 const CANDIDATE_OVERFETCH: usize = 2;
 /// Directory (under the Fleet Watch dir) holding the sharded compact vector collections.
-const VECTORS_SUBDIR: &str = "index/vectors";
+pub(crate) const VECTORS_SUBDIR: &str = "index/vectors";
 /// Tokens-per-line estimate used when a chunk row carries no token count (matches the lexical probe).
 const FALLBACK_TOKENS_PER_LINE: i64 = 10;
 

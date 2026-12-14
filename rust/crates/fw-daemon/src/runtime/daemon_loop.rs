@@ -396,6 +396,7 @@ where
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,
+                fw_dir,
                 crate::dynamic_rag::RagPolicyStore::new(dir),
                 || crate::host::sample_memory().map(|snap| snap.used_percent),
             )

@@ -206,6 +206,8 @@ pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
         EXCLUDED_COMPONENTS.contains(&name.as_str())
             || BLOCKED_DIRS.contains(&name.as_str())
             || is_blocked_file(&name)
+            || name.starts_with(".env")
+            || (name.starts_with("local-api") && name.ends_with(".json"))
             || (cfg!(windows) && is_windows_device_name(&name))
     }) || explicitly_excluded(path, excluded)
 }
@@ -223,49 +225,77 @@ pub(crate) struct Withdrawals {
 }
 
 impl Withdrawals {
-    pub(crate) fn new(policy: &RagPolicyConfig) -> Self {
-        let key = |s: &String| path_key(Path::new(s));
-        Self {
-            removed: policy.withdrawn_roots.iter().map(key).collect(),
-            selected: policy.pc_roots.iter().map(key).collect(),
-        }
+    pub(crate) fn new(policy: &RagPolicyConfig) -> io::Result<Self> {
+        let removed = path_keys(&policy.withdrawn_roots, true)?;
+        let selected = if removed.is_empty() {
+            Vec::new()
+        } else {
+            path_keys(&policy.pc_roots, true)?
+        };
+        Ok(Self { removed, selected })
     }
 
     pub(crate) fn active(&self) -> bool {
         !self.removed.is_empty()
     }
 
-    pub(crate) fn contains(&self, path: &Path, registered: Option<&Path>) -> bool {
+    pub(crate) fn contains(&self, target: &Path, registered: Option<&Path>) -> io::Result<bool> {
         if !self.active() {
-            return false;
+            return Ok(false);
         }
-        let target = path;
-        let path = path_key(path);
+        let path = path_key(target);
         let registered = registered.map(path_key);
-        self.removed.iter().any(|root| {
+        for root in self.removed.iter().filter(|root| path.starts_with(root)) {
             // An explicit child registration survives a parent withdrawal.
             // An exact withdrawal still wins over the same repo registration.
-            path.starts_with(root)
-                && !registered.as_ref().is_some_and(|live| {
-                    live.len() > root.len() && path.starts_with(live)
-                })
-                && !self.selected.iter().any(|live| {
-                    live.starts_with(root) && (path.starts_with(live)
-                        || (live.starts_with(&path)
-                            && fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir())))
-                })
-        })
+            if registered.as_ref().is_some_and(|live| {
+                live.len() > root.len() && path.starts_with(live)
+            }) {
+                continue;
+            }
+            let mut selected = self.selected.iter().filter(|live| live.starts_with(root));
+            if selected.clone().any(|live| path.starts_with(live)) {
+                continue;
+            }
+            // Traverse only directories leading to an explicitly reselected child.
+            if selected.any(|live| live.starts_with(&path)) {
+                match fs::symlink_metadata(target) {
+                    Ok(meta) if meta.is_dir() => continue,
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
 pub(crate) fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
+    path_keys(paths, false)
+}
+
+fn path_keys(paths: &[String], roots: bool) -> io::Result<Vec<Vec<String>>> {
     let mut keys = Vec::new();
     for value in paths {
         let path = Path::new(value);
         keys.push(path_key(path));
+        // A replaced root must not transfer its withdrawal or selection to
+        // the destination of a new junction. Keep its lexical key only.
+        if roots && let Err(err) = verify_dir_no_reparse(path) {
+            if err.kind() == io::ErrorKind::InvalidData {
+                continue;
+            }
+            return Err(err);
+        }
         // Include the filesystem's canonical spelling, such as an existing Windows short name.
         match path.canonicalize() {
-            Ok(canonical) => keys.push(path_key(&canonical)),
+            Ok(canonical) => {
+                let key = path_key(&canonical);
+                if keys.last() != Some(&key) {
+                    keys.push(key);
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
@@ -307,7 +337,7 @@ pub(crate) fn search(
     }
     let _guard = SCAN.try_lock().ok()?;
     let excluded = exclusion_keys(&policy.excluded_paths).ok()?;
-    let withdrawn = Withdrawals::new(policy);
+    let withdrawn = Withdrawals::new(policy).ok()?;
     let mut dirs = VecDeque::new();
     let mut visited = BTreeSet::new();
     for value in &policy.pc_roots {
@@ -320,7 +350,7 @@ pub(crate) fn search(
             && verify_dir_no_reparse(path).is_ok()
             && let Ok(root) = path.canonicalize()
             && !blocked(&root, &excluded)
-            && !withdrawn.contains(&root, None)
+            && !withdrawn.contains(&root, None).ok()?
             && visited.insert(path_key(&root))
         {
             dirs.push_back((root.clone(), root));
@@ -350,7 +380,7 @@ pub(crate) fn search(
             let path = entry.path();
             if !crate::file_policy::visible_path(&path, visibility)
                 || blocked(&path, &excluded)
-                || withdrawn.contains(&path, None)
+                || withdrawn.contains(&path, None).ok()?
             {
                 continue;
             }
@@ -423,6 +453,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn withdrawal_matches_the_canonical_child_under_a_retained_parent() {
+        let fixture = crate::rag_indexer::Fixture::new();
+        let child = fixture.0.join("dynamic_rag");
+        fs::create_dir(&child).unwrap();
+        let short = fixture.0.join("DYNAMI~1");
+        // On NTFS with 8.3 enabled this uses the real short spelling.
+        let alias = if short.exists() { short } else { child.clone() };
+        assert_eq!(alias.canonicalize().unwrap(), child.canonicalize().unwrap());
+        let replaced = fixture.0.join("replaced");
+        let sibling = fixture.0.join("sibling");
+        fs::create_dir(&sibling).unwrap();
+        let _redirect = crate::storage::tests::RedirectGuard::new(replaced.clone(), &sibling);
+        let policy = RagPolicyConfig {
+            pc_roots: vec![fixture.0.display().to_string()],
+            withdrawn_roots: vec![alias.display().to_string(), replaced.display().to_string()],
+            ..Default::default()
+        };
+        let withdrawn = Withdrawals::new(&policy).unwrap();
+        for root in [alias, child, replaced] {
+            assert!(withdrawn.contains(&root.join("guide.md"), None).unwrap());
+        }
+        assert!(!withdrawn.contains(&sibling.join("guide.md"), None).unwrap());
     }
 
     #[test]
