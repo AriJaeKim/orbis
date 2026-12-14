@@ -469,6 +469,9 @@ where
             pr_watcher = Some(watcher);
         }
         let sessions = Arc::new(sessions);
+        if let Some(service) = &worktrees {
+            service.start_cleanup(dir, &sessions, options.shared_state)?;
+        }
         if let Some(server) = &http {
             server.attach_schedule_routes(&schedule_routes, sessions.clone(), schedule_web);
         }

@@ -1,0 +1,361 @@
+use super::*;
+
+impl WorktreeService {
+    /// Read status and bounded diff for `<worktree_root>/<worktree_id>`.
+    ///
+    /// Resolves the owning allowed repository and its authoritative `<repo>/.git/worktrees/<name>`
+    /// directory instead of trusting `<worktree>/.git`.
+    pub fn diff(
+        &self,
+        worktree_id: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<WorktreeDiff, WorktreeError> {
+        let started = Instant::now();
+        let timeout = self.git_timeout;
+        let remaining = || {
+            timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| git_timed_out(timeout))
+        };
+        let target = self.resolve_target(worktree_id)?;
+        let revision = self
+            .diff_cache
+            .lock()
+            .expect("diff cache poisoned")
+            .revision();
+        let (owner_repo, resolved_head) = self.find_owning_repo(&target, remaining)?;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_DIFF_METADATA_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        // `find_owning_repo` already verified `target` is a registered linked worktree of
+        // `owner_repo`; resolve its authoritative metadata directly (matching `verify`).
+        let git_dir = registered_worktree_metadata(&owner_repo, &target, remaining()?)?;
+        let cap = max_bytes.unwrap_or(self.default_diff_max_bytes);
+        if !(1..=MAX_DIFF_MAX_BYTES).contains(&cap) {
+            return Err(WorktreeError::InvalidInput(format!(
+                "max_bytes must be in 1..={MAX_DIFF_MAX_BYTES}"
+            )));
+        }
+        let metadata = revision
+            .filter(|_| !resolved_head.is_empty())
+            .and_then(|_| DiffMetadata::read(&git_dir));
+        if revision.is_some() {
+            remaining()?;
+            let mut cache = self.diff_cache.lock().expect("diff cache poisoned");
+            if cache.revision() == revision
+                && let Some(entry) = cache.entries.get(&target)
+            {
+                if entry.started.elapsed() < DIFF_CACHE_TTL
+                    && entry.git_dir == git_dir
+                    && entry.resolved_head == resolved_head
+                    && metadata.as_ref() == Some(&entry.metadata)
+                    && entry.snapshot.max_bytes == cap
+                {
+                    return Ok(entry.snapshot.clone());
+                }
+                cache.entries.remove(&target);
+            }
+        }
+
+        let snapshot = run_worktree_diff_commands(
+            || git_command_with_dirs(&git_dir, &target),
+            cap,
+            remaining,
+        )?;
+        if let Some(metadata) = metadata
+            && DiffMetadata::read(&git_dir).as_ref() == Some(&metadata)
+            && started.elapsed() < DIFF_CACHE_TTL
+        {
+            let mut cache = self.diff_cache.lock().expect("diff cache poisoned");
+            if cache.revision() == revision {
+                cache.insert(
+                    target,
+                    CachedDiff {
+                        git_dir,
+                        resolved_head,
+                        metadata,
+                        started,
+                        snapshot: snapshot.clone(),
+                    },
+                );
+            }
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn verify(
+        &self,
+        worktree_id: &str,
+        head_sha: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<VerifyReceipt, WorktreeError> {
+        if !matches!(head_sha.len(), 40 | 64)
+            || !head_sha
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(WorktreeError::InvalidInput(
+                "expected a full lowercase Git SHA".into(),
+            ));
+        }
+        let started = Instant::now();
+        let timeout = timeout
+            .min(self.git_timeout)
+            .min(Duration::from_millis(VERIFY_TIMEOUT_MS));
+        let remaining = || {
+            timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| git_timed_out(timeout))
+        };
+        let target = self.resolve_target(worktree_id)?;
+        let (owner, _) = self.find_owning_repo(&target, remaining)?;
+        let git_dir = registered_worktree_metadata(&owner, &target, remaining()?)?;
+        let mut head = git_command_with_dirs(&git_dir, &target);
+        head.args(["--no-replace-objects", "rev-parse", "--verify", "HEAD"]);
+        let bound = run_git_bounded_with_timeout(head, 65, 0, remaining()?)?;
+        if !bound.status.success()
+            || bound.stdout_truncated
+            || String::from_utf8_lossy(&bound.stdout).trim() != head_sha
+        {
+            return Err(WorktreeError::Conflict(
+                "worktree HEAD does not match requested SHA".into(),
+            ));
+        }
+
+        // Verify the immutable commit by object ID even if HEAD moves during the check.
+        let mut check = git_command_with_dirs(&git_dir, &target);
+        check.args([
+            "--no-replace-objects",
+            "diff-tree",
+            "--root",
+            "-r",
+            "-m",
+            "--no-commit-id",
+            "--check",
+            "--no-ext-diff",
+            "--no-textconv",
+            head_sha,
+            "--",
+        ]);
+        let max_bytes = max_bytes.min(VERIFY_MAX_BYTES);
+        let result = run_git_bounded_with_timeout(
+            check,
+            max_bytes.div_ceil(2),
+            max_bytes / 2,
+            remaining()?,
+        )?;
+        remaining()?;
+        Ok(VerifyReceipt {
+            worktree_id: worktree_id.to_owned(),
+            head_sha: head_sha.to_owned(),
+            check_id: GIT_PREFLIGHT_CHECK_ID.to_owned(),
+            check_scope: GIT_PREFLIGHT_CHECK_SCOPE.to_owned(),
+            exit_code: result.status.code(),
+            truncated: result.stdout_truncated || result.stderr_truncated,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub(super) fn resolve_target(&self, worktree_id: &str) -> Result<PathBuf, WorktreeError> {
+        validate_worktree_id(worktree_id)?;
+        let canonical_root = validate_worktree_root(&self.worktree_root)?;
+        let candidate = canonical_root.join(worktree_id);
+        verify_direct_child(&canonical_root, &candidate, worktree_id)?;
+
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(WorktreeError::NotFound(format!(
+                    "worktree '{worktree_id}' does not exist"
+                )));
+            }
+            Err(err) => return Err(WorktreeError::Io(err)),
+        };
+        if is_reparse_or_symlink(&meta) {
+            return Err(WorktreeError::ForbiddenPath(
+                "worktree target is a symlink or reparse point".into(),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(WorktreeError::InvalidInput(
+                "worktree target is not a directory".into(),
+            ));
+        }
+        let canonical_target = fs::canonicalize(&candidate)?;
+        verify_direct_child(&canonical_root, &canonical_target, worktree_id)?;
+
+        Ok(canonical_target)
+    }
+
+    fn registered_worktree(
+        &self,
+        worktree_id: &str,
+        timeout: Duration,
+    ) -> Result<(PathBuf, PathBuf, PathBuf), WorktreeError> {
+        let target = self.resolve_target(worktree_id)?;
+        let (owner_repo, _) = self.find_owning_repo(&target, || Ok(timeout))?;
+        let git_dir = resolve_registered_worktree_git_dir(&owner_repo, &target, timeout)?;
+        Ok((target, git_dir, owner_repo))
+    }
+
+    /// Generate a bounded packet from immutable commits in the authorized repository.
+    pub(crate) fn review_diff(
+        &self,
+        input: &crate::reviews::ReviewRequest,
+    ) -> Result<ReviewDiff, WorktreeError> {
+        validate_git_ref(&input.base_ref, true, "base_ref")?;
+        let cap = input.max_diff_bytes.unwrap_or(self.default_diff_max_bytes);
+        if !(1..=MAX_DIFF_MAX_BYTES).contains(&cap) {
+            return Err(WorktreeError::InvalidInput("invalid max_diff_bytes".into()));
+        }
+
+        let timeout = self.git_timeout.min(DEFAULT_GIT_TIMEOUT);
+        let (root, git_dir, owner_repo) = match (&input.worktree_id, &input.repo_ref) {
+            (Some(id), None) => self.registered_worktree(id, timeout)?,
+            (None, Some(name)) => {
+                validate_git_ref(name, true, "repo_ref")?;
+                if name.contains('/') {
+                    return Err(WorktreeError::InvalidInput("invalid repo_ref".into()));
+                }
+                let repo = if name == "default" {
+                    self.default_repo.as_ref()
+                } else {
+                    let mut matches = self
+                        .allowed_repos
+                        .iter()
+                        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(name.as_str()));
+                    let repo = matches.next();
+                    if matches.next().is_some() {
+                        return Err(WorktreeError::Conflict("ambiguous repo_ref".into()));
+                    }
+                    repo
+                }
+                .ok_or_else(|| WorktreeError::NotFound("unknown repo_ref".into()))?;
+                let root = validate_repo_path(repo, &self.worktree_root)?;
+                if &root != repo {
+                    return Err(WorktreeError::ForbiddenPath("repository moved".into()));
+                }
+                verify_repo_root(&root, timeout)?;
+                let git_dir = resolve_repo_git_dir(&root, "--absolute-git-dir", timeout)?;
+                (root.clone(), git_dir, root)
+            }
+            _ => {
+                return Err(WorktreeError::InvalidInput(
+                    "expected exactly one repo selector".into(),
+                ));
+            }
+        };
+
+        let command = || {
+            let mut cmd = git_command_with_dirs(&git_dir, &root);
+            cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "");
+            cmd
+        };
+        let resolve = |reference: &str| {
+            let mut cmd = command();
+            cmd.args([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{reference}^{{commit}}"),
+            ]);
+            let out = run_git_bounded_with_timeout(cmd, 66, MAX_STDERR_BYTES, timeout)?;
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !out.status.success() || out.stdout_truncated || !crate::reviews::valid_sha(&sha) {
+                return Err(WorktreeError::InvalidInput(
+                    "unknown commit reference".into(),
+                ));
+            }
+            Ok(sha)
+        };
+
+        let head = if input.worktree_id.is_some() {
+            resolve("HEAD")?
+        } else {
+            resolve(&input.head_sha.to_ascii_lowercase())?
+        };
+        if !head.eq_ignore_ascii_case(&input.head_sha) {
+            return Err(WorktreeError::Conflict(
+                "head_sha does not identify the requested commit".into(),
+            ));
+        }
+        let base = resolve(&input.base_ref)?;
+        let mut cmd = command();
+        cmd.args([
+            "-c",
+            "diff.submodule=short",
+            "-c",
+            "diff.ignoreSubmodules=dirty",
+            "diff",
+            "--patch",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--unified=3",
+            "--ignore-submodules=dirty",
+            "--submodule=short",
+            &base,
+            &head,
+            "--",
+        ]);
+        let out = run_git_bounded_with_timeout(
+            cmd,
+            cap + REDACTION_READ_MARGIN_BYTES,
+            MAX_STDERR_BYTES,
+            timeout,
+        )?;
+        if !out.status.success() {
+            return Err(WorktreeError::GitFailed {
+                code: out.status.code(),
+                message: "review git diff failed".into(),
+            });
+        }
+        let mut metadata = command();
+        metadata.args([
+            "diff",
+            "--raw",
+            "--numstat",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            &base,
+            &head,
+            "--",
+        ]);
+        let metadata =
+            run_git_bounded_with_timeout(metadata, MAX_DIFF_MAX_BYTES, MAX_STDERR_BYTES, timeout)?;
+        if !metadata.status.success() {
+            return Err(WorktreeError::GitFailed {
+                code: metadata.status.code(),
+                message: "review git metadata diff failed".into(),
+            });
+        }
+        let parsed = parse_review_metadata(&metadata.stdout, metadata.stdout_truncated);
+        let binary_contents_unreviewed = parsed.binary_contents_unreviewed;
+        let submodule_contents_unreviewed = parsed.submodule_contents_unreviewed;
+        let packet = redact_output_bytes(&out.stdout, out.stdout_truncated);
+        let truncated = out.stdout_truncated || packet.len() > cap;
+        Ok(ReviewDiff {
+            repo_id: self.repo_ids.get(&owner_repo).cloned().ok_or_else(|| {
+                WorktreeError::ForbiddenPath("repository is not configured".into())
+            })?,
+            base_sha: base,
+            head_sha: head,
+            packet: truncate_utf8_str(&packet, cap).to_owned(),
+            binary_contents_unreviewed,
+            submodule_contents_unreviewed,
+            coverage_metadata_incomplete: parsed.incomplete,
+            truncated,
+        })
+    }
+}
