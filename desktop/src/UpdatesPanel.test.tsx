@@ -78,10 +78,10 @@ describe("classifySource", () => {
     }
   });
 
-  it("refuses UNC shares only in airgap mode", () => {
+  it("always refuses UNC shares", () => {
     for (const unc of ["\\\\server\\share\\m.json", "//server/share/m.json", "\\/server/m.json"]) {
       expect(classifySource(unc, true)).toBe("unc_refused_airgap");
-      expect(classifySource(unc, false)).toBeNull();
+      expect(classifySource(unc, false)).toBe("unc_refused_airgap");
     }
   });
 

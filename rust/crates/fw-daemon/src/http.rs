@@ -9123,6 +9123,27 @@ mod tests {
     }
 
     #[test]
+    fn strict_loopback_host_rejects_tailscale_and_malformed_authorities() {
+        for ok in ["127.0.0.1", "127.0.0.1:7777", "localhost", "LOCALHOST:39180", "[::1]", "[::1]:7777"] {
+            assert!(is_strict_loopback_host(Some(ok)), "expected loopback for {ok}");
+        }
+        for bad in [
+            None,
+            Some(""),
+            Some("localhost."),
+            Some("127.0.0.1:"),
+            Some("127.0.0.1:999999"),
+            Some("[::1"),
+            Some("mybox.tail1234.ts.net"),
+            Some("mybox.tail1234.ts.net:8444"),
+            Some("100.64.0.1:8444"),
+            Some("evil.example"),
+        ] {
+            assert!(!is_strict_loopback_host(bad), "expected non-loopback for {bad:?}");
+        }
+    }
+
+    #[test]
     fn health_stays_unauthenticated_when_a_token_is_configured() {
         for extra in [
             String::new(),

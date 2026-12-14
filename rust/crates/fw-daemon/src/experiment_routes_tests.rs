@@ -242,7 +242,8 @@ fn experiment_routes_reject_cookie_only_and_unconfigured_bearer_before_body() {
     };
     let host =
         WebHostConfig::new().with_web_ui_index_path(temp_root("experiment-web").join("index.html"));
-    let cookie = format!("fw_session={TOKEN}");
+    let legacy = token.legacy_browser_cookie();
+    let cookie = format!("fw_session={legacy}");
     assert!(token.authorizes_cookie(Some(&cookie)));
     for (method, path) in [
         ("GET", EXPERIMENTS_PATH),

@@ -275,10 +275,11 @@ fn drift_config_rejects_valid_browser_cookie_without_private_bearer() {
         providers: &h.providers,
     };
     let body = r#"{"enabled":true,"canaries_enabled":true}"#;
+    let legacy = h.token.legacy_browser_cookie();
     let send = |method: &str, path: &str| {
         let body = if method == "GET" { "" } else { body };
         let raw = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: fw_session={TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: fw_session={legacy}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         route_with_web_host_and_auto_stores(

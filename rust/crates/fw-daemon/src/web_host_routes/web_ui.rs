@@ -208,11 +208,12 @@ pub(super) fn serve_web_ui_index_response(
         .map(|(bytes, tag)| (bytes.as_slice(), tag, Some(coding)))
     });
     let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
-    let csp = if cfg.ui_dir.is_some() {
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    } else {
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    };
+    const WEB_UI_CSP: &str = concat!(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; ",
+        "img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data:; ",
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    );
+    let csp = WEB_UI_CSP;
     let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {
         let secure = if secure_cookie { "; Secure" } else { "" };
         ("Set-Cookie", format!(

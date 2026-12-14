@@ -26362,9 +26362,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (detailBar && selectedItem) {
       const selInMvp = !!plan.inMvpIds[selectedItem.id];
       const selPinned = !!plan.pinnedSet[selectedItem.id];
+      const selHref = escapeHtml(safeHttpUrl(selectedItem.url));
+      const selTitle = escapeHtml(selectedItem.fullTitle || selectedItem.title);
       detailBar.innerHTML =
         '<div>' +
-          '<strong>' + (selectedItem.url ? ('<a class="live-pr-link" href="' + escapeHtml(safeHttpUrl(selectedItem.url)) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(selectedItem.fullTitle || selectedItem.title) + '</a>') : escapeHtml(selectedItem.title)) + '</strong>' +
+          '<strong>' + (selectedItem.url
+            ? ('<a class="live-pr-link" href="' + selHref + '" target="_blank" rel="noopener noreferrer">' + selTitle + '</a>')
+            : escapeHtml(selectedItem.title)) + '</strong>' +
           ' <span class="mono" style="color:var(--ink-3);">(' + escapeHtml(selectedItem.category) + ' · ' + selectedItem.cost + 'd · Impact ' + selectedItem.impact + ')</span>' +
           '<div style="color:var(--ink-2);margin-top:2px;">' + escapeHtml(selectedItem.summary) + '</div>' +
         '</div>' +
@@ -27974,17 +27978,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   // ── OPT-IN COMPANION WIDGET (Zero external URLs, live /api/live mood, local chat) ──
   const companionChatHistory = [];
 
-  function safeHttpUrl(raw) {
-    try { const u = new URL(String(raw || "").trim()); return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "#"; } catch (_) { return "#"; }
-  }
-
+  function safeHttpUrl(raw) { try { const u = new URL(String(raw || "").trim()); return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "#"; } catch (_) { return "#"; } }
   function readCustomCompanionAvatarUrl() {
-    try {
-      const url = window.localStorage.getItem(COMPANION_AVATAR_STORAGE_KEY) || "";
-      return isLocalImage(url) ? url : "";
-    } catch (_) {
-      return "";
-    }
+    try { const url = window.localStorage.getItem(COMPANION_AVATAR_STORAGE_KEY) || ""; return isLocalImage(url) ? url : ""; } catch (_) { return ""; }
   }
 
   function getCompanionAvatarSvg(avatarId, mood) {
@@ -28742,9 +28738,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const cls = m === "CONFLICTING" ? "danger" : (pr.isDraft ? "amber" : (m === "MERGEABLE" ? "ok" : ""));
           const row = document.createElement("div");
           row.className = "list-row";
+          const prHref = escapeHtml(safeHttpUrl(pr.url));
           row.innerHTML =
             '<div class="list-row-main">' +
-              '<div class="list-row-title"><a class="live-pr-link" href="' + escapeHtml(safeHttpUrl(pr.url)) + '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></div>' +
+              '<div class="list-row-title"><a class="live-pr-link" href="' + prHref +
+              '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></div>' +
               '<div class="list-row-sub mono">HEAD ' + escapeHtml(pr.head_short || "—") + (pr.isDraft ? " · Draft" : " · Ready") + '</div>' +
             '</div>' +
             '<span class="tag ' + cls + '">' + escapeHtml(pr.isDraft ? "DRAFT" : m) + '</span>';
@@ -29283,7 +29281,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       row.className = "rag-chunk";
       row.innerHTML =
         '<span class="rag-chunk-path">' + escapeHtml(ch.path) + '</span>' +
-        '<span class="rag-chunk-meta"><span>' + escapeHtml(ch.kind) + '</span><span class="rag-score">' + escapeHtml(ch.score) + '</span><span>' + escapeHtml(ch.tok) + '</span></span>';
+        '<span class="rag-chunk-meta"><span>' + escapeHtml(ch.kind) + '</span>' +
+        '<span class="rag-score">' + escapeHtml(ch.score) + '</span><span>' + escapeHtml(ch.tok) + '</span></span>';
       list.appendChild(row);
     });
   }
@@ -32176,16 +32175,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return false;
         }
 
-        const loadTimeout = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Three.js CDN load timeout")), 10000)
-        );
-        const mods = await Promise.race([
-          Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]),
-          loadTimeout
-        ]);
-
-        THREE = mods[0];
-        OrbitControls = mods[1].OrbitControls;
+        showFallback("Local 2D SVG visualizer active (unverified external 3D CDN disabled).");
+        return false;
 
         if (!sceneBuilt) {
           buildThreeScene();
@@ -42364,8 +42355,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const gateLbl = runSet[String(pr.number)] ? "CORE RUN" : (qSet[String(pr.number)] ? "QUEUED" : (pr.isDraft ? "DRAFT" : m));
           const row = document.createElement("div");
           row.className = "rag-chunk";
+          const prHref = escapeHtml(safeHttpUrl(pr.url));
           row.innerHTML =
-            '<span class="rag-chunk-path"><a class="live-pr-link" href="' + escapeHtml(safeHttpUrl(pr.url)) + '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></span>' +
+            '<span class="rag-chunk-path"><a class="live-pr-link" href="' + prHref +
+            '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></span>' +
             '<span class="rag-chunk-meta"><span>' + escapeHtml(pr.head_short || "—") + '</span><span class="rag-score">' + escapeHtml(gateLbl) + '</span></span>';
           list.appendChild(row);
         });
@@ -57546,12 +57539,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const PREVIEW_FRAGMENT_TAG_RE = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
 
   function buildSandboxedSrcdoc(rawHtml) {
-    const cspMeta =
-      '<meta http-equiv="Content-Security-Policy" content="' +
+    const sandboxCsp =
       "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
       "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; " +
-      "object-src 'none'; base-uri 'none'; form-action 'none';" +
-      '">';
+      "object-src 'none'; base-uri 'none'; form-action 'none';";
+    const cspMeta = '<meta http-equiv="Content-Security-Policy" content="' + sandboxCsp + '">';
     const cleaned = String(rawHtml || "").replace(PREVIEW_MARKER_PREFIX_RE, "");
     if (PREVIEW_FULL_DOC_RE.test(cleaned)) {
       if (typeof DOMParser === "function") {
@@ -57559,7 +57551,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         doc.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]').forEach((m) => m.remove());
         const meta = doc.createElement("meta");
         meta.setAttribute("http-equiv", "Content-Security-Policy");
-        meta.setAttribute("content", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';");
+        meta.setAttribute("content", sandboxCsp);
         (doc.head || doc.documentElement).prepend(meta);
         return "<!doctype html>" + doc.documentElement.outerHTML;
       }
@@ -76921,18 +76913,15 @@ html, body {
       cmdList.innerHTML = '<div class="live-empty-note" style="padding:12px;">No matching commands or threads.</div>';
       return;
     }
-    cmdList.innerHTML = currentItems.map((it, idx) =>
-      '<button type="button" class="fw-cmd-item' + (idx === selIdx ? ' is-selected' : '') + '" data-cmd-idx="' + idx + '">' +
-      '<span>' + escapeHtml(it.label) + '</span>' +
-      '<span class="fw-cmd-kbd">' + escapeHtml(it.kbd) + '</span>' +
-      '</button>'
-    ).join("");
-    cmdList.querySelectorAll("[data-cmd-idx]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const i = Number(btn.getAttribute("data-cmd-idx"));
-        closeCmd();
-        currentItems[i]?.run();
-      });
+    cmdList.replaceChildren();
+    currentItems.forEach((it, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button"; btn.className = "fw-cmd-item" + (idx === selIdx ? " is-selected" : "");
+      btn.setAttribute("data-cmd-idx", String(idx));
+      const lbl = document.createElement("span"); lbl.textContent = String(it.label || "");
+      const kbd = document.createElement("span"); kbd.className = "fw-cmd-kbd"; kbd.textContent = String(it.kbd || "");
+      btn.append(lbl, kbd); btn.addEventListener("click", () => { closeCmd(); it.run(); });
+      cmdList.appendChild(btn);
     });
   }
 
