@@ -30,7 +30,8 @@ export interface NewProjectModalProps {
   open: boolean;
   mode: UiComplexityMode;
   onClose: () => void;
-  onCreate: (project: CreatedProjectPayload) => void;
+  /** Sync handlers close the dialog at once; a Promise keeps it open until the daemon answers (null = saved, text = why not). */
+  onCreate: (project: CreatedProjectPayload) => void | Promise<string | null>;
 }
 
 export function NewProjectModal({ open, mode, onClose, onCreate }: NewProjectModalProps) {
@@ -41,6 +42,7 @@ export function NewProjectModal({ open, mode, onClose, onCreate }: NewProjectMod
   const [priority, setPriority] = useState<TechnicalPriorityCode>(() => getDefaultPriorityForMode(mode));
   const [orchestrator, setOrchestrator] = useState<string>(AUTOMATIC_ORCHESTRATOR_ID);
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const lockedAuto = isOrchestratorLockedAutomatic(mode);
   const prominent = isDefaultUiMode(mode);
@@ -53,6 +55,7 @@ export function NewProjectModal({ open, mode, onClose, onCreate }: NewProjectMod
     setPriority(getDefaultPriorityForMode(mode));
     setOrchestrator(AUTOMATIC_ORCHESTRATOR_ID);
     setError(null);
+    setSaving(false);
     nameInputRef.current?.focus();
   }, [open, mode]);
 
@@ -83,14 +86,24 @@ export function NewProjectModal({ open, mode, onClose, onCreate }: NewProjectMod
       return;
     }
     const id = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    onCreate({
+    const pending = onCreate({
       id,
       name: trimmedName.slice(0, MAX_PROJECT_NAME_LENGTH),
       goal: goal.trim().slice(0, MAX_PROJECT_GOAL_LENGTH),
       priority: selectedPriorityValue,
       orchestrator: effectiveOrchestrator,
     });
-    onClose();
+    if (!pending) {
+      onClose();
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    void pending.then((failure) => {
+      setSaving(false);
+      if (failure) setError(failure);
+      else onClose();
+    });
   };
 
   return (
@@ -219,8 +232,9 @@ export function NewProjectModal({ open, mode, onClose, onCreate }: NewProjectMod
               type="submit"
               className="btn primary np-submit-btn"
               data-testid="create-project-submit"
+              disabled={saving}
             >
-              + Create Project
+              {saving ? "Saving..." : "+ Create Project"}
             </button>
           </footer>
         </form>

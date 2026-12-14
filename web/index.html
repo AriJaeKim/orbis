@@ -48654,7 +48654,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   };
   const METHOD_LABEL = { cli_oauth: "CLI OAuth", api_key_env: "API key env var", api_key_file: "API key file", none: "No credentials found" };
   const EFFORTS = ["low", "medium", "high", "xhigh"];
-  const PACING = ["auto", "burn", "hold"];
+  const PACING = ["auto", "catch_up", "burn", "hold"];
   const MAX_STREAMS = Infinity; /* W4: no cap, empty = ∞ Unlimited */
   let authState = null;
   let authErr = null;
@@ -48900,7 +48900,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         '<label class="fwx-field"><span>Default model</span><input class="settings-input mono" type="text" maxlength="80" autocomplete="off" spellcheck="false" data-fwx-adv="model" value="' + esc(a.model) + '" placeholder="Provider default"' + (models ? ' list="fwxModels-' + p.id + '"' : "") + ">" + models + "</label>" +
         '<label class="fwx-field"><span>Reasoning effort</span><select class="tool-select" data-fwx-adv="effort">' + EFFORTS.map((e) => '<option value="' + e + '"' + (e === a.effort ? " selected" : "") + ">" + e + "</option>").join("") + "</select></label>" +
         '<label class="fwx-field"><span>Max parallel streams</span><input class="settings-input mono" type="text" inputmode="numeric" placeholder="∞ Unlimited" data-fwx-adv="streams" value="' + esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
-        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Burn", "Hold"]) + "</div>" +
+        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold"]) + "</div>" +
         "</div></div>";
     }).join("");
     list.querySelectorAll('[data-fwx-seg="pacing"]').forEach((group, index) => {
@@ -48908,13 +48908,50 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (typeof providerHelp === "function") group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
     });
   }
-  function saveAdv(id, patch, card) {
-    adv[id] = Object.assign(provAdv(id), patch);
-    const persisted = store.set(KEYS.adv, adv);
-    const flag = card && card.querySelector("[data-fwx-saved]");
-    if (flag) { flag.textContent = persisted ? "✓ Saved " + clock() : "Not saved (storage blocked)"; }
+  const PACING_TO_DAEMON = { auto: "normal", catch_up: "catch_up", burn: "burn", hold: "hold" };
+  const DAEMON_TO_PACING = { normal: "auto", catch_up: "catch_up", burn: "burn", hold: "hold" }, PACING_DEMO = "Demo only (not saved to daemon)";
+  async function postPacing(id, value) {
+    if (FWX_DEMO) return { ok: false, demo: true, msg: PACING_DEMO };
+    try {
+      const res = await fetch("/v1/providers/pacing-mode", { method: "POST", cache: "no-store", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider_id: id, mode: PACING_TO_DAEMON[value] || "normal" }) });
+      if (res.ok) return { ok: true };
+      const body = await res.json().catch(() => null), code = body && body.error && body.error.code;
+      return { ok: false, msg: "Not saved: " + (code ? "the daemon reported " + code : "daemon returned HTTP " + res.status) };
+    } catch (_) { return { ok: false, demo: true, msg: PACING_DEMO + ": daemon unreachable" }; }
   }
-
+  function showPacing(root, mode) {
+    root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => { const on = b.dataset.value === mode; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
+  }
+  const pacingSeq = {}, pacingDone = {}, pacingPend = {}; let pacingEpoch = 0, pacingSaves = 0;
+  async function hydratePacing() {
+    if (FWX_DEMO || pacingSaves) return;
+    const epoch = pacingEpoch; try {
+      const res = await fetch("/v1/status", { cache: "no-store", credentials: "same-origin" }), status = res.ok ? (await res.json()).status : null;
+      if (!status || typeof status !== "object" || epoch !== pacingEpoch || pacingSaves) return;
+      const modes = status.provider_pacing_modes && typeof status.provider_pacing_modes === "object" ? status.provider_pacing_modes : {};
+      let changed = false;
+      PROVIDERS.forEach((p) => {
+        const raw = modes[p.id], web = DAEMON_TO_PACING[String(raw == null ? "normal" : raw).trim().toLowerCase()] || "auto";
+        if (provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
+      });
+      if (changed) store.set(KEYS.adv, adv);
+      const list = $("fwxAdvList"); PROVIDERS.forEach((p) => { const c = list && list.querySelector('[data-prov="' + p.id + '"]'); if (c) showPacing(c, provAdv(p.id).pacing); });
+    } catch (_) {}
+  }
+  async function saveAdv(id, patch, card) {
+    const flag = card && card.querySelector("[data-fwx-saved]"), say = (t) => { if (flag) flag.textContent = t; };
+    if (Object.prototype.hasOwnProperty.call(patch, "pacing")) {
+      const seq = pacingSeq[id] = (pacingSeq[id] || 0) + 1; say("Saving pacing…");
+      pacingSaves++; pacingEpoch++; pacingPend[id] = (pacingPend[id] || 0) + 1;
+      const r = await postPacing(id, patch.pacing).finally(() => { pacingSaves--; pacingEpoch++; pacingPend[id]--; });
+      if (r.ok && seq > (pacingDone[id] || 0)) { pacingDone[id] = seq; adv[id] = Object.assign(provAdv(id), { pacing: patch.pacing }); store.set(KEYS.adv, adv); }
+      if (seq === pacingSeq[id]) say(r.ok ? "✓ Pacing saved to daemon " + clock() : "⚠ " + r.msg);
+      if (card && !pacingPend[id]) showPacing(card, provAdv(id).pacing);
+      return;
+    }
+    adv[id] = Object.assign(provAdv(id), patch); say(store.set(KEYS.adv, adv) ? "✓ Saved " + clock() : "Not saved (storage blocked)");
+  }
   function initProviders() {
     const page = $("settingsPageProviders");
     if (!page || $("fwxProvShell")) return;
@@ -48942,98 +48979,61 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const quickOn = which !== "advanced";
       shell.querySelectorAll("[data-fwx-subtab]").forEach((b) => {
         const active = (b.dataset.fwxSubtab === "quick") === quickOn;
-        b.classList.toggle("is-active", active);
-        b.setAttribute("aria-selected", String(active));
-        b.tabIndex = active ? 0 : -1;
+        b.classList.toggle("is-active", active); b.setAttribute("aria-selected", String(active)); b.tabIndex = active ? 0 : -1;
       });
-      $("fwxPaneQuick").hidden = !quickOn;
-      $("fwxPaneAdv").hidden = quickOn;
+      $("fwxPaneQuick").hidden = !quickOn; $("fwxPaneAdv").hidden = quickOn;
       store.set(KEYS.subtab, quickOn ? "quick" : "advanced");
     }
     shell.addEventListener("click", (ev) => {
-      const t = ev.target.closest("button");
-      if (!t || !shell.contains(t)) return;
-      if (t.dataset.fwxSubtab) { setSub(t.dataset.fwxSubtab); return; }
-      if (t.id === "fwxQuickRefresh") { loadAuth(); return; }
-      if (t.dataset.apiAction) { saveApiProfile(t); return; }
-      if (t.dataset.fwxTest) { testProvider(t.dataset.fwxTest, t); return; }
+      const t = ev.target.closest("button"); if (!t || !shell.contains(t)) return;
+      if (t.dataset.fwxSubtab) return setSub(t.dataset.fwxSubtab);
+      if (t.id === "fwxQuickRefresh") return loadAuth();
+      if (t.dataset.apiAction) return saveApiProfile(t);
+      if (t.dataset.fwxTest) return testProvider(t.dataset.fwxTest, t);
       if (t.dataset.fwxCopy) {
-        const p = PROVIDERS.find((x) => x.id === t.dataset.fwxCopy);
-        const text = cmdOf(p);
+        const text = cmdOf(PROVIDERS.find((x) => x.id === t.dataset.fwxCopy));
         const done = () => { t.textContent = "Copied"; setTimeout(() => { t.textContent = "Copy"; }, 1200); };
         if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => { t.textContent = "Copy failed"; });
         else t.textContent = "Copy failed";
         return;
       }
       if (t.dataset.fwxOnoff) {
-        const p = PROVIDERS.find((x) => x.id === t.dataset.fwxOnoff);
-        quick[p.id] = !isOn(p);
-        store.set(KEYS.quick, quick);
-        renderQuick();
-        toast(p.name + (quick[p.id] ? " ON" : " OFF"));
-        return;
+        const p = PROVIDERS.find((x) => x.id === t.dataset.fwxOnoff); quick[p.id] = !isOn(p); store.set(KEYS.quick, quick);
+        renderQuick(); toast(p.name + (quick[p.id] ? " ON" : " OFF")); return;
       }
-      const segEl = t.closest("[data-fwx-seg]");
-      const card = t.closest(".fwx-adv-card");
+      const segEl = t.closest("[data-fwx-seg]"), card = t.closest(".fwx-adv-card");
       if (segEl && card) {
         segEl.querySelectorAll(".seg-btn").forEach((b) => { const on = b === t; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
-        const field = segEl.dataset.fwxSeg;
-        saveAdv(card.dataset.prov, { [field]: t.dataset.value }, card);
-        if (field === "authMode") {
-          const env = card.querySelector('[data-fwx-adv="envVar"]');
-          if (env) env.disabled = t.dataset.value !== "api_key_env";
-        }
+        const field = segEl.dataset.fwxSeg; saveAdv(card.dataset.prov, { [field]: t.dataset.value }, card);
+        if (field === "authMode") { const env = card.querySelector('[data-fwx-adv="envVar"]'); if (env) env.disabled = t.dataset.value !== "api_key_env"; }
       }
     });
     shell.addEventListener("fw4:provider-status", (ev) => {
-      const d = ev.detail || {};
-      const card = ev.target && ev.target.closest && ev.target.closest(".fwx-prov-card");
+      const d = ev.detail || {}, card = ev.target && ev.target.closest && ev.target.closest(".fwx-prov-card");
       if (card && card.getAttribute("data-prov") === d.provider) applyCardStatus(d.provider, card, d.status);
     });
     shell.addEventListener("change", (ev) => {
-      const el = ev.target;
-      const card = el.closest && el.closest(".fwx-adv-card");
-      if (!card || !el.dataset.fwxAdv) return;
-      const id = card.dataset.prov;
-      const field = el.dataset.fwxAdv;
-      const err = card.querySelector('[data-fwx-err="' + field + '"]');
+      const el = ev.target, card = el.closest && el.closest(".fwx-adv-card"); if (!card || !el.dataset.fwxAdv) return;
+      const id = card.dataset.prov, field = el.dataset.fwxAdv, err = card.querySelector('[data-fwx-err="' + field + '"]');
       if (field === "envVar" || field === "endpoint") {
         const r = field === "envVar" ? checkEnvName(el.value) : checkEndpoint(el.value);
-        if (!r.ok) {
-          if (err) err.textContent = r.msg;
-          el.value = provAdv(id)[field]; // never keep a rejected value (it may be a raw key)
-          return;
-        }
-        if (err) err.textContent = "";
-        el.value = r.value;
-        saveAdv(id, { [field]: r.value }, card);
+        if (!r.ok) { if (err) err.textContent = r.msg; el.value = provAdv(id)[field]; return; }
+        if (err) err.textContent = ""; el.value = r.value; saveAdv(id, { [field]: r.value }, card);
       } else if (field === "streams") {
-        const rawS = String(el.value || "").trim();
-        const num = Math.round(Number(rawS));
+        const rawS = String(el.value || "").trim(), num = Math.round(Number(rawS));
         const n = (!rawS || rawS === "∞" || /^unlimited$/i.test(rawS) || !Number.isFinite(num) || num < 1) ? "unlimited" : Math.min(MAX_STREAMS, num);
-        el.value = n === "unlimited" ? "" : n;
-        saveAdv(id, { streams: n }, card);
-      } else {
-        saveAdv(id, { [field]: el.value }, card);
-      }
+        el.value = n === "unlimited" ? "" : n; saveAdv(id, { streams: n }, card);
+      } else saveAdv(id, { [field]: el.value }, card);
     });
-    // Reject pasted raw keys before they ever render in the env var field.
     shell.addEventListener("paste", (ev) => {
-      const el = ev.target;
-      if (!el || el.dataset.fwxAdv !== "envVar") return;
+      const el = ev.target; if (!el || el.dataset.fwxAdv !== "envVar") return;
       const text = (ev.clipboardData || window.clipboardData).getData("text");
-      if (!checkEnvName(text).ok) {
-        ev.preventDefault();
-        const err = el.closest(".fwx-adv-card").querySelector('[data-fwx-err="envVar"]');
-        if (err) err.textContent = checkEnvName(text).msg;
-      }
+      if (!checkEnvName(text).ok) { ev.preventDefault(); const err = el.closest(".fwx-adv-card").querySelector('[data-fwx-err="envVar"]'); if (err) err.textContent = checkEnvName(text).msg; }
     });
-    renderQuick();
-    renderAdv();
-    setSub(store.get(KEYS.subtab, "quick"));
-    loadAuth();
+    renderQuick(); renderAdv(); setSub(store.get(KEYS.subtab, "quick")); loadAuth(); hydratePacing();
     const tab = $("settingsTabProviders");
-    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) loadAuth(); });
+    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); } });
+    window.addEventListener("focus", hydratePacing); fwVisibleInterval(hydratePacing, 30000);
   }
 
   /* ═════════ 2. ENGINE: explicit Apply Changes / Reset bar ═════════ */
@@ -51113,14 +51113,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const tag = card.querySelector(".fws-tag");
     if (!list || !tag) return;
     const items = st && Array.isArray(st.items) ? st.items : (st && Array.isArray(st.schedules) ? st.schedules : null);
-    const sig = items ? JSON.stringify(items) : "none";
+    const sched = st && typeof st.scheduler === "object" ? st.scheduler : null, idle = !!(sched && sched.executes === false);
+    const sig = items ? JSON.stringify([items, sched]) : "none";
     if (!force && sig === FWS.sig && list.childElementCount) return; // keep buttons stable between identical ticks
     FWS.sig = sig;
     list.replaceChildren();
     if (!items) { tag.textContent = "unavailable"; tag.className = "tag mono fws-tag"; list.appendChild(el("div", "section-sub", "FW schedule store unavailable.")); return; }
     const on = items.filter((i) => fwsEnabled(i)).length;
-    tag.textContent = on + "/" + items.length + " active";
-    tag.className = "tag mono fws-tag " + (on ? "ok" : "");
+    tag.textContent = on + "/" + items.length + (idle ? " enabled · not running" : " active");
+    tag.className = "tag mono fws-tag " + (idle ? "amber" : on ? "ok" : "");
+    if (idle) list.appendChild(el("div", "section-sub", "Saved but NOT running: scheduler is " + String(sched.mode || "inactive").replace(/_/g, " ") + ". " + String(sched.reason || "")));
     if (!items.length) { list.appendChild(el("div", "section-sub", "No FW schedules yet. Tap “+ New Schedule” to add a recurring prompt.")); return; }
     const isCoreLoop = (s) => {
       const n = String(s.name || "").toLowerCase();
@@ -51131,7 +51133,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const isOn = fwsEnabled(s);
       const nextIso = fwsIsoFrom(s.next_run_at, s.next_run_at_ms);
       const running = s.running || s.last_run_status === "running";
-      const stv = running ? ["amber", "RUNNING"] : !isOn ? ["", "PAUSED"] : s.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"];
+      const stv = (isOn && idle) ? ["amber", "NOT RUNNING"] : running ? ["amber", "RUNNING"] : !isOn ? ["", "PAUSED"] : s.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"];
       const row = el("div", "list-row fws-compact-row");
       row.dataset.id = s.id;
       row.setAttribute("role", "button");
@@ -81045,76 +81047,59 @@ function openServerOrigin(raw) {
 
   const CURATED_IMPROVEMENT_LOOPS = [
     {
-      id: DESIGN_AUDITOR_LOOP_ID,
-      category: LOOP_CAT_IMPROVEMENT,
+      id: DESIGN_AUDITOR_LOOP_ID, category: LOOP_CAT_IMPROVEMENT,
       name: "Design Cohesiveness & Ways-of-Working Auditor",
       desc: "Checks recent changes against Orbis engineering and design rules.",
       enabled: false,
-      cadence: "0 */6 * * *",
-      provider: "auto",
+      cadence: "0 */6 * * *", provider: "auto",
       prompt: "Read docs/WAYS_OF_WORKING.md. Audit recent commits, affected UI panels, HTTP routes, and documentation together. Check long-term viability, end-to-end planning, in-app editing and custom creation, named constants with units, Rust's #![forbid(unsafe_code)], honest unknowns, plain user-facing language, and parity between dark and light themes. Report each verified finding with severity, file:line evidence, user impact, and the smallest coherent fix. State any gaps in what you could verify. Report findings without changing files."
     },
     {
-      id: "ui_design_guide",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "ui_design_guide", category: LOOP_CAT_IMPROVEMENT,
       name: "UI Design Guide",
       desc: "Audits UI styling, accessibility contrast, and layout responsiveness against docs/ui-design-guide.md.",
-      cadence: "0 */2 * * *",
-      provider: "auto",
+      cadence: "0 */2 * * *", provider: "auto",
       prompt: "Audit the Fleet Watch web UI on desktop and mobile viewports for visual consistency, WCAG contrast, 42px touch targets, and zero-jargon copy against docs/ui-design-guide.md. Report concrete layout or usability regressions with file:line references and propose minimal safe fixes."
     },
     {
-      id: "smart_glasses_perf",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "smart_glasses_perf", category: LOOP_CAT_IMPROVEMENT,
       name: "Smart-Glasses Performance",
       desc: "Tracks low-RAM memory footprint, binary size, and mobile/smart-glasses latency budgets.",
-      cadence: "0 */4 * * *",
-      provider: "auto",
+      cadence: "0 */4 * * *", provider: "auto",
       prompt: "Benchmark Fleet Watch memory footprint, 1-bit binary compact vector RAM usage, binary size, and end-to-end wearable/mobile response latency. Flag any memory regression above target budgets and log actionable optimization items."
     },
     {
-      id: "rag_quality",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "rag_quality", category: LOOP_CAT_IMPROVEMENT,
       name: "RAG Quality",
       desc: "Evaluates hybrid and compact retrieval recall, index freshness, and snippet grounding quality.",
-      cadence: "0 */3 * * *",
-      provider: "auto",
+      cadence: "0 */3 * * *", provider: "auto",
       prompt: "Evaluate hybrid FTS5 + BGE-small retrieval precision and recall@k across recent Fleet Watch queries. Identify stale or duplicate chunks for pruning and verify zero secret leakage in indexed documents."
     },
     {
-      id: "docs_links_hygiene",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "docs_links_hygiene", category: LOOP_CAT_IMPROVEMENT,
       name: "Docs & Links Hygiene",
       desc: "Verifies documentation cross-links, architecture guides, and stale reference cleanup.",
-      cadence: "0 */6 * * *",
-      provider: "auto",
+      cadence: "0 */6 * * *", provider: "auto",
       prompt: "Compare recent merged commits on main against the architecture docs, README, and operational docs. List stale counts, broken links, or missing capability notes for clean refresh."
     },
     {
-      id: "oss_privacy_security",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "oss_privacy_security", category: LOOP_CAT_IMPROVEMENT,
       name: "OSS Privacy & Security",
       desc: "Scans for credential leaks, host-specific paths, unsafe blocks, and OSS licensing invariants.",
-      cadence: "0 */6 * * *",
-      provider: "auto",
+      cadence: "0 */6 * * *", provider: "auto",
       prompt: "Verify secret redaction patterns, local-only zero phone-home invariants, host-specific path privacy guards, and active pre-tool safety hook coverage. Report any unredacted credential patterns or unprotected outbound calls."
     },
     {
-      id: "competitor_parity",
-      category: LOOP_CAT_IMPROVEMENT,
+      id: "competitor_parity", category: LOOP_CAT_IMPROVEMENT,
       name: "Competitor Parity",
       desc: "Compares token-efficiency features and workflow capabilities against external tooling.",
-      cadence: "0 */12 * * *",
-      provider: "auto",
+      cadence: "0 */12 * * *", provider: "auto",
       prompt: "Review Fleet Watch open-source capability parity and token-efficiency features against current agent-orchestration workflows and surface the top 3 high-leverage, low-complexity improvements."
     },
     {
-      id: "oss_competitor_harvest",
-      category: LOOP_CAT_IMPROVEMENT,
-      name: "OSS Competitor & Ecosystem Harvest",
+      id: "oss_competitor_harvest", category: LOOP_CAT_IMPROVEMENT,
+      name: "OSS Competitor & Ecosystem Harvest", cadence: "0 3 * * 0", provider: "auto",
       desc: "Weekly read-only watch of open-source competitors for permissively licensed code or crates Orbis can adopt.",
-      cadence: "0 3 * * 0",
-      provider: "auto",
       prompt:
         "Monitor open-source competitors and adjacent projects for permissively licensed code, crates or modules Orbis " +
         "can adopt for higher efficiency. First read docs/ARCHITECTURE_MAP.md and docs/FEATURE_CATALOG.md and skip " +
@@ -81198,6 +81183,8 @@ function openServerOrigin(raw) {
   ALL_CURATED_LOOPS.forEach((c) => { CURATED_LOOP_BY_ID[c.id] = c; });
 
   let loopsBackendAvailable = false;
+  let loopsScheduler = null; // daemon scheduler status; `executes:false` = saved, not running
+  const loopsNotRunning = () => !!(loopsScheduler && loopsScheduler.executes === false);
   let loopsLiveMap = {};
   let calibrationStatus = null;
   let nativeSchedulesById = {};
@@ -81597,6 +81584,8 @@ function openServerOrigin(raw) {
         cadence,
         provider,
         enabled,
+        runs: live && typeof live.effective_active === "boolean" ? live.effective_active : null,
+        whyOff: (live && live.inactive_reason) || "",
         isCustom,
         hasOverride: Boolean(ov),
         pendingSync: Boolean((ov && ov.pending_sync) || (custom && custom.pending_sync))
@@ -81741,7 +81730,12 @@ function openServerOrigin(raw) {
         store.custom[loopId].pending_sync = false;
         writeLoopOverrides(store);
       }
-      setBothLoopBanners("Saved to daemon · \"" + label + "\" " + (nextEnabled ? "active" : "paused") + ".", "is-ok");
+      const dres = res.data && typeof res.data === "object" ? res.data : {};
+      if (dres.scheduler && typeof dres.scheduler === "object") loopsScheduler = dres.scheduler;
+      const eff = [updatedFromDaemon, dres].find((o) => o && typeof o.effective_active === "boolean");
+      const idle = nextEnabled && ((eff && eff.effective_active === false) || loopsNotRunning()), saved = "Saved to daemon · \"" + label + "\" ";
+      const sc = loopsScheduler || {}, why = String((eff && eff.inactive_reason) || sc.reason || sc.mode || "inactive");
+      setBothLoopBanners(idle ? saved + "enabled but NOT running (" + why.replace(/_/g, " ") + ")." : saved + (nextEnabled ? "active" : "paused") + ".", idle ? "is-warn" : "is-ok");
       toast("Saved to daemon: " + label);
       renderAllLoops();
       return;
@@ -82173,6 +82167,9 @@ function openServerOrigin(raw) {
     prov.className = "tag accent mono";
     prov.textContent = providerDisplayLabel(item.provider);
     pills.append(cad, prov);
+    if (item.enabled === true && item.runs === false) {
+      const idle = document.createElement("span"); idle.className = "tag mono amber"; idle.textContent = "Not running · " + String(item.whyOff || "inactive").replace(/_/g, " "); pills.append(idle);
+    }
     if (item.id === CALIBRATION_LOOP_ID) {
       const measurement = document.createElement("span");
       measurement.className = "tag mono";
@@ -82244,7 +82241,7 @@ function openServerOrigin(raw) {
     const sub = document.createElement("div");
     sub.className = "fw-loop-mini-sub mono";
     sub.textContent = (item.cadence || "—") + " · " + providerDisplayLabel(item.provider)
-      + (item.isCustom ? " · Custom" : (item.pendingSync ? " · Local" : ""));
+      + (item.isCustom ? " · Custom" : (item.pendingSync ? " · Local" : "")) + (item.enabled === true && item.runs === false ? " · not running" : "");
     meta.append(title, sub);
 
     const actions = document.createElement("div");
@@ -82298,20 +82295,14 @@ function openServerOrigin(raw) {
 
     const allItems = impItems.concat(autoItems);
     const total = allItems.length;
-    const activeCount = allItems.filter((x) => x.enabled === true).length;
+    const activeCount = loopsNotRunning() ? 0 : allItems.filter((x) => x.enabled === true && x.runs !== false).length;
     const hasLocalState = allItems.some((x) => x.enabled !== null);
-    const badgeTxt = (loopsBackendAvailable || hasLocalState) ? (activeCount + "/" + total + " active") : (total + " editable");
-    if (loopsStatusTag) {
-      loopsStatusTag.textContent = badgeTxt;
-      loopsStatusTag.className = "tag mono" + (loopsBackendAvailable ? " ok" : (hasLocalState ? " accent" : ""));
-    }
-    if (engLoopsTag) {
-      engLoopsTag.textContent = badgeTxt;
-      engLoopsTag.className = "tag mono" + (loopsBackendAvailable ? " ok" : (hasLocalState ? " accent" : ""));
-    }
-    if (loopsLed) {
-      loopsLed.className = "led " + (loopsBackendAvailable ? "ok" : "accent");
-    }
+    const idleSched = loopsBackendAvailable && loopsNotRunning(), badgeOk = loopsBackendAvailable && !idleSched;
+    const badgeTxt = ((loopsBackendAvailable || hasLocalState) ? (activeCount + "/" + total + " active") : (total + " editable"))
+      + (idleSched ? " · scheduler " + String(loopsScheduler.mode).replace(/_/g, " ") : "");
+    if (loopsStatusTag) { loopsStatusTag.textContent = badgeTxt; loopsStatusTag.className = "tag mono" + (badgeOk ? " ok" : (hasLocalState || idleSched ? " accent" : "")); }
+    if (engLoopsTag) { engLoopsTag.textContent = badgeTxt; engLoopsTag.className = "tag mono" + (badgeOk ? " ok" : (hasLocalState || idleSched ? " accent" : "")); }
+    if (loopsLed) loopsLed.className = "led " + (badgeOk ? "ok" : "accent");
   }
 
   var loopsCatalogLive = false;
@@ -82342,6 +82333,7 @@ function openServerOrigin(raw) {
       });
     }
 
+    loopsScheduler = (res.ok && res.data && res.data.scheduler) || null;
     if (res.ok && res.data && typeof res.data === "object") {
       loopsBackendAvailable = true;
       loopsLiveMap = {};
@@ -82366,7 +82358,8 @@ function openServerOrigin(raw) {
         if (store.custom[gid]) { delete store.custom[gid]; pruned = true; }
       });
       if (pruned) writeLoopOverrides(store);
-      setBothLoopBanners("Synced live loop catalog from /v1/loops/catalog.", "is-ok");
+      if (loopsNotRunning()) setBothLoopBanners("Loops are saved but NOT running: scheduler is " + loopsScheduler.mode + ". " + (loopsScheduler.reason || ""), "is-warn");
+      else setBothLoopBanners("Synced live loop catalog from /v1/loops/catalog.", "is-ok");
     } else {
       loopsBackendAvailable = false;
       catalogImprovement = [];

@@ -1043,6 +1043,8 @@ pub struct RagTraceItem {
 /// Full redacted, bounded RAG retrieval trace attached to chat turn responses and turn metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RagTracePayload {
+    #[serde(default)]
+    pub retrieval_receipt: crate::dynamic_rag::RetrievalReceipt,
     pub engine: String,
     pub status: String,
     pub hits: usize,
@@ -1183,6 +1185,7 @@ fn sanitize_rag_trace_payload(payload: RagTracePayload) -> RagTracePayload {
         status: bound_redacted_text(&payload.status, MAX_TRACE_TITLE_CHARS),
         hits: payload.hits,
         latency_ms: payload.latency_ms,
+        retrieval_receipt: payload.retrieval_receipt,
         stage_timings: payload.stage_timings,
         injected_bytes: payload.injected_bytes,
         sources: payload
@@ -1216,6 +1219,7 @@ fn build_rag_trace_payload(
         status: record.rag_status.clone(),
         hits: record.rag_hits,
         latency_ms: record.rag_latency_ms,
+        retrieval_receipt: record.retrieval_receipt,
         stage_timings: record.stage_timings,
         injected_bytes: record.injected_bytes,
         sources: record.rag_sources.clone(),
@@ -1386,6 +1390,7 @@ impl PromptTraceStore {
             status: record.rag_status.clone(),
             hits: record.rag_hits,
             latency_ms: record.rag_latency_ms,
+            retrieval_receipt: record.retrieval_receipt,
             stage_timings: record.stage_timings,
             injected_bytes: record.injected_bytes,
             sources: record.rag_sources.clone(),
@@ -1410,6 +1415,7 @@ impl PromptTraceStore {
             rag_engine: bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS),
             rag_hits: record.rag_hits,
             rag_latency_ms: record.rag_latency_ms,
+            retrieval_receipt: record.retrieval_receipt,
             stage_timings: record.stage_timings,
             rag_status: bound_redacted_text(&record.rag_status, MAX_TRACE_TITLE_CHARS),
             rag_sources: record
@@ -6710,7 +6716,7 @@ pub(crate) fn select_auto_provider_for_policy(
         now,
         TierSelection {
             tier: None,
-            calibration: policy.map(|p| &p.calibration),
+            policy,
         },
         |_| true,
     );
@@ -6829,7 +6835,7 @@ pub(crate) fn select_task_route_from_providers(
         now,
         TierSelection {
             tier: Some(rule.tier.model_tier()),
-            calibration: policy.map(|p| &p.calibration),
+            policy,
         },
         |provider| {
             matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
@@ -8875,33 +8881,7 @@ fn respond_api_prompt_inner(
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_owned();
-        let create = crate::feature_requests::CreateFeatureRequest {
-            id: None,
-            project_id,
-            prompt: req.prompt.clone(),
-            status: None,
-            priority: Some(crate::feature_requests::FeatureRequestPriority::Normal),
-            source: Some("composer_backlog".to_owned()),
-            target_thread_id: req.thread_id.clone(),
-            depends_on: Vec::new(),
-        };
-        return match fr_store.create(create, now.timestamp_millis()) {
-            Ok(item) => json_response(
-                202,
-                &json!({
-                    "ok": true,
-                    "backlogged": true,
-                    "item": item,
-                }),
-            ),
-            Err(crate::feature_requests::FeatureRequestError::InvalidInput(_)) => {
-                error(400, "invalid_request")
-            }
-            Err(crate::feature_requests::FeatureRequestError::CapacityExceeded) => {
-                error(409, "capacity_exceeded")
-            }
-            Err(_) => error(503, "feature_requests_unavailable"),
-        };
+        return crate::backlog::save_prompt(fr_store, project_id, req.prompt, req.thread_id);
     }
     if wants_adhoc {
         let adhoc_req = crate::ad_hoc::AdHocCreateRequest {
@@ -18076,6 +18056,43 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
+    fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
+        use crate::model_drift::{routing::LiveSnapshot, state::LoadState};
+        let now = fixed_now();
+        let mut rule = crate::auto_task_routing::default_rules()
+            .into_iter()
+            .find(|r| r.tier == TaskTier::Standard)
+            .unwrap();
+        let mut policy = AutoRoutePolicy::default();
+        let choose = |policy: &AutoRoutePolicy, rule: &AutoRoutingRule, usage, providers: Value| {
+            let status = quota_status_with_meters(
+                usage, usage, 20.0, 20.0, 80.0, 80.0, json!({}),
+            );
+            select_task_route_from_providers(&status, &providers, rule, Some(policy), false, now)
+                .unwrap()
+                .provider
+        };
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+        policy.drift.insert(
+            ("codex".into(), "gpt-6.2-sol".into()),
+            LiveSnapshot {
+                state: LoadState::Throttled,
+                health: None,
+                canary_failed: false,
+                recovery_probe_eligible: false,
+            },
+        );
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "claude");
+        assert_eq!(choose(&policy, &rule, 21.0, json!({})), "codex");
+        assert_eq!(
+            choose(&policy, &rule, 20.0, json!({"claude":{"enabled":false}})),
+            "codex"
+        );
+        rule.model = "gpt-6.2-sol".into();
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+    }
+
+    #[test]
     fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
         let dir = crate::storage::tests::temp_root("calibration-routing");
         let eval = ProviderEvalStore::new(&dir);
@@ -18555,15 +18572,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         });
 
         let gemini_only = AutoRoutePolicy {
-            is_high_risk: false,
-            requires_action_confirmation: false,
             category: "custom_gemini".into(),
-            matched_rules: Vec::new(),
             allowed_providers: vec!["gemini".into()],
-            max_concurrent_local_requests: 1,
-            capability_scores: BTreeMap::new(),
-            calibration: Default::default(),
-            task_routing_applied: false,
+            ..AutoRoutePolicy::default()
         };
         let (picked, _) = select_auto_provider_for_policy(
             &status,
@@ -20060,6 +20071,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "{base_prompt}{RAG_TAIL_MARKER_BEGIN}engine=hybrid\n- [docs/spec] docs/guide.md (score=0.91): {oversized_snippet}\n{RAG_TAIL_MARKER_END}"
         );
         let record = RagTraceRecord {
+            retrieval_receipt: Default::default(),
             rag_engine: "hybrid".to_owned(),
             rag_hits: 1,
             rag_latency_ms: 12,
@@ -20070,6 +20082,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 total_ms: Some(11),
                 vector_mode: Some(crate::dynamic_rag::VectorMode::HybridRrf),
                 vector_fallback_reason: None,
+                ..Default::default()
             },
             rag_status: "ok".to_owned(),
             rag_sources: vec!["docs:docs/guide.md".to_owned()],

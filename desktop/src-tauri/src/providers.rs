@@ -10,7 +10,6 @@
 //! `burn_mode`, so the configured mode is derived from those and an override is never written back to config.json.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -386,7 +385,7 @@ fn safe_key(key: &str) -> &str {
 
 // ---------------------------------------------------------------------------------------------- field rules
 
-fn is_provider_id(s: &str) -> bool {
+pub(crate) fn is_provider_id(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= MAX_ID_CHARS
@@ -955,8 +954,9 @@ pub fn configured_mode(provider: &NormalizedProviderV1) -> PacingMode {
 pub struct ProviderPacing {
     pub provider_id: String,
     pub configured_mode: PacingMode,
-    /// The mode in effect: the session override when there is one, else `configured_mode`.
+    /// The mode in effect: the persisted daemon mode when there is one, else `configured_mode`.
     pub mode: PacingMode,
+    /// True when the persisted mode differs from `configured_mode` (the config.json schema-v1 implication).
     pub session_override: bool,
     /// The live meter source this provider feeds (`KNOWN_PROVIDERS`), for usage-vs-cap readouts.
     pub meter_source: Option<String>,
@@ -968,26 +968,43 @@ pub struct ProvidersPacingView {
     pub registry: ProviderRegistryEnvelopeV1,
     /// One row per registry provider, in registry (id) order; empty when the registry is blocked.
     pub pacing: Vec<ProviderPacing>,
-    /// Always false: overrides live in the window session and are never written to config.json.
+    /// Always true: modes are written through the daemon (`POST /v1/providers/pacing-mode`) and read back from it, so
+    /// every surface (Web, Desktop, dispatch) sees the same value.
     pub overrides_persisted: bool,
+    /// False when the daemon's effective modes could not be read and `mode` comes from `config.json` alone: a
+    /// persisted `hold` toggle may still be enforced, so the window shows these as unverified.
+    pub effective_verified: bool,
 }
 
-/// Session pacing overrides, keyed by provider id; managed Tauri state.
-#[derive(Debug, Default)]
-pub struct PacingOverrides(pub Mutex<BTreeMap<String, PacingMode>>);
+/// Parse a `provider_pacing_modes` object (`{ provider_id: "normal"|"catch_up"|"burn"|"hold" }`); ids and modes that
+/// are not valid are skipped.
+pub fn modes_from_value(value: &Value) -> BTreeMap<String, PacingMode> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| is_provider_id(id))
+        .filter_map(|(id, mode)| Some((id.clone(), serde_json::from_value::<PacingMode>(mode.clone()).ok()?)))
+        .collect()
+}
+
+/// The modes persisted in `config.json` (`provider_pacing_modes`); the file fallback when the daemon is not running.
+pub fn modes_from_config(config: &Value) -> BTreeMap<String, PacingMode> {
+    config.get("provider_pacing_modes").map(modes_from_value).unwrap_or_default()
+}
 
 pub fn meter_for(provider_id: &str) -> Option<&'static str> {
     KNOWN_PROVIDERS.iter().find(|k| k.id == provider_id).and_then(|k| k.meter)
 }
 
-pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, overrides: &BTreeMap<String, PacingMode>) -> ProvidersPacingView {
+pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, persisted: &BTreeMap<String, PacingMode>) -> ProvidersPacingView {
     let pacing = if registry.ok {
         registry
             .providers
             .values()
             .map(|p| {
                 let configured = configured_mode(p);
-                let mode = overrides.get(&p.id).copied().unwrap_or(configured);
+                let mode = persisted.get(&p.id).copied().unwrap_or(configured);
                 ProviderPacing {
                     provider_id: p.id.clone(),
                     configured_mode: configured,
@@ -1001,29 +1018,7 @@ pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, overrides: &BTreeMap<St
     } else {
         Vec::new()
     };
-    ProvidersPacingView { registry, pacing, overrides_persisted: false }
-}
-
-/// Set (or, when it equals the configured mode, clear) a provider's session override. Overrides for providers no
-/// longer in the registry are dropped; a provider outside a valid registry is refused.
-pub fn apply_override(
-    registry: &ProviderRegistryEnvelopeV1,
-    overrides: &mut BTreeMap<String, PacingMode>,
-    provider_id: &str,
-    mode: PacingMode,
-) -> Result<(), ShellError> {
-    overrides.retain(|id, _| registry.ok && registry.providers.contains_key(id));
-    let provider = registry
-        .providers
-        .get(provider_id)
-        .filter(|_| registry.ok && is_provider_id(provider_id))
-        .ok_or_else(|| ShellError::new(ShellErrorCode::UnknownProvider))?;
-    if mode == configured_mode(provider) {
-        overrides.remove(provider_id);
-    } else {
-        overrides.insert(provider_id.to_string(), mode);
-    }
-    Ok(())
+    ProvidersPacingView { registry, pacing, overrides_persisted: true, effective_verified: true }
 }
 
 // ---------------------------------------------------------------------------------------------- tests
@@ -1321,49 +1316,44 @@ mod tests {
     }
 
     #[test]
-    fn configured_modes_and_overrides() {
+    fn configured_modes_and_persisted_modes() {
         let mut cfg = doc_example();
         cfg["providers"]["anthropic"]["enabled"] = json!(false);
         let registry = validate_providers(&cfg, &no_env, Some(SOURCE_PRESENT));
-        let mut overrides = BTreeMap::new();
-        let view = pacing_view(registry.clone(), &overrides);
+        let view = pacing_view(registry.clone(), &BTreeMap::new());
         let mode_of = |v: &ProvidersPacingView, id: &str| v.pacing.iter().find(|p| p.provider_id == id).cloned().unwrap();
         assert_eq!(mode_of(&view, "anthropic").mode, PacingMode::Hold);
         assert_eq!(mode_of(&view, "anthropic").meter_source.as_deref(), Some("claude"));
         assert_eq!(mode_of(&view, "openrouter").mode, PacingMode::Burn);
         assert_eq!(mode_of(&view, "minimax").mode, PacingMode::Normal);
         assert!(mode_of(&view, "local-lm").unmetered);
-        assert!(!view.overrides_persisted);
+        assert!(view.overrides_persisted, "modes are written through the daemon, never window-local");
         assert_eq!(view.pacing.len(), 4);
+        assert!(view.pacing.iter().all(|p| !p.session_override));
 
-        apply_override(&registry, &mut overrides, "minimax", PacingMode::CatchUp).unwrap();
-        let view = pacing_view(registry.clone(), &overrides);
+        // A persisted daemon mode wins over the config.json implication and is flagged as differing.
+        let persisted = modes_from_config(&json!({"provider_pacing_modes": {"minimax": "catch_up", "gone": "burn"}}));
+        let view = pacing_view(registry.clone(), &persisted);
         let mm = mode_of(&view, "minimax");
         assert_eq!((mm.mode, mm.configured_mode, mm.session_override), (PacingMode::CatchUp, PacingMode::Normal, true));
+        assert!(view.pacing.iter().all(|p| p.provider_id != "gone"), "ids outside the registry get no row");
 
-        // Choosing the configured mode clears the override.
-        apply_override(&registry, &mut overrides, "minimax", PacingMode::Normal).unwrap();
-        assert!(overrides.is_empty());
+        // Persisting the configured mode again is not a difference.
+        let same = modes_from_config(&json!({"provider_pacing_modes": {"minimax": "normal"}}));
+        assert!(!mode_of(&pacing_view(registry, &same), "minimax").session_override);
 
-        assert_eq!(
-            apply_override(&registry, &mut overrides, "nobody", PacingMode::Hold).unwrap_err().code,
-            ShellErrorCode::UnknownProvider
-        );
-        assert_eq!(
-            apply_override(&registry, &mut overrides, "../x", PacingMode::Hold).unwrap_err().code,
-            ShellErrorCode::UnknownProvider
-        );
-
-        // Stale overrides are dropped once their provider leaves the registry.
-        overrides.insert("gone".into(), PacingMode::Burn);
-        apply_override(&registry, &mut overrides, "openrouter", PacingMode::Hold).unwrap();
-        assert_eq!(overrides.keys().collect::<Vec<_>>(), ["openrouter"]);
-
-        // A blocked registry has no pacing rows and refuses every override.
+        // A blocked registry has no pacing rows.
         let blocked = validate_providers(&json!({"providers": {"x": 1}}), &no_env, None);
-        assert!(pacing_view(blocked.clone(), &overrides).pacing.is_empty());
-        assert_eq!(apply_override(&blocked, &mut overrides, "x", PacingMode::Hold).unwrap_err().code, ShellErrorCode::UnknownProvider);
-        assert!(overrides.is_empty());
+        assert!(pacing_view(blocked, &persisted).pacing.is_empty());
+    }
+
+    #[test]
+    fn modes_parse_skips_invalid_ids_and_values() {
+        let v = json!({"anthropic": "hold", "codex": "turbo", "../x": "burn", "gemini": 3, "Bad": "hold"});
+        let modes = modes_from_value(&v);
+        assert_eq!(modes.into_iter().collect::<Vec<_>>(), [("anthropic".to_string(), PacingMode::Hold)]);
+        assert!(modes_from_value(&json!([1])).is_empty());
+        assert!(modes_from_config(&json!({})).is_empty());
     }
 
     #[test]

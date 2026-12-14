@@ -2378,7 +2378,7 @@ pub(crate) mod tests {
     const BENCH_FILE_COUNT: usize = 200;
     const WARM_LATENCY_BUDGET_MS: f64 = 50.0;
 
-    fn build_realistic_symbols_db(path: &Path, total_rows: usize) {
+    fn build_realistic_symbols_db(path: &Path, total_rows: usize, root: &Path) {
         let conn = Connection::open(path).expect("create temp symbols.sqlite3");
         conn.execute_batch(
             "
@@ -2390,8 +2390,8 @@ pub(crate) mod tests {
         .expect("init schema");
 
         conn.execute(
-            "INSERT INTO repos(name, root) VALUES ('demo-repo', 'demo-repo')",
-            [],
+            "INSERT INTO repos(name, root) VALUES ('demo-repo', ?)",
+            [root.to_str().unwrap()],
         )
         .expect("insert repo");
 
@@ -2403,12 +2403,19 @@ pub(crate) mod tests {
                      VALUES ('demo-repo', ?1, 'rust', 'abc', 1, 8000, 0)",
                 )
                 .expect("prep file");
+            let create_source = |file: &str| {
+                let target = root.join(file);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, "// indexed fixture").unwrap();
+            };
+            create_source("crates/core/src/context_budget_guard.rs");
             for i in 0..BENCH_FILE_COUNT {
                 let file_path = format!("crates/module_{i:03}/src/handler_{i:03}.rs");
+                create_source(&file_path);
                 file_stmt.execute([file_path]).expect("insert file");
             }
             file_stmt
-                .execute(["crates/core/src/token_budget_guard.rs"])
+                .execute(["crates/core/src/context_budget_guard.rs"])
                 .expect("insert needle file");
 
             let mut sym_stmt = tx
@@ -2456,14 +2463,14 @@ pub(crate) mod tests {
             let exact_id = (total_rows + 1) as i64;
             let prefix_id = (total_rows + 2) as i64;
             let fts_only_id = (total_rows + 3) as i64;
-            let needle_file = "crates/core/src/token_budget_guard.rs";
+            let needle_file = "crates/core/src/context_budget_guard.rs";
 
             sym_stmt
                 .execute((
                     exact_id,
                     needle_file,
                     "enforce_token_budget",
-                    "token_budget_guard::enforce_token_budget",
+                    "context_budget_guard::enforce_token_budget",
                     "fn",
                     10i64,
                     55i64,
@@ -2487,7 +2494,7 @@ pub(crate) mod tests {
                     prefix_id,
                     needle_file,
                     "enforce_token_budget_relaxed",
-                    "token_budget_guard::enforce_token_budget_relaxed",
+                    "context_budget_guard::enforce_token_budget_relaxed",
                     "fn",
                     60i64,
                     90i64,
@@ -2511,7 +2518,7 @@ pub(crate) mod tests {
                     fts_only_id,
                     needle_file,
                     "check_context_ceiling",
-                    "token_budget_guard::check_context_ceiling",
+                    "context_budget_guard::check_context_ceiling",
                     "fn",
                     95i64,
                     120i64,
@@ -2605,7 +2612,8 @@ pub(crate) mod tests {
         const RUNS: usize = 5;
         let dir = crate::storage::tests::temp_root("fw-broad-symbols");
         let db = dir.join("symbols.sqlite3");
-        build_realistic_symbols_db(&db, ROWS);
+        let fixture = crate::rag_indexer::Fixture::new();
+        build_realistic_symbols_db(&db, ROWS, &fixture.0);
         let backend = Arc::new(LocalRagBackend::new(&db));
         let retriever = CompositeLocalRagRetriever::new().with_rag_backend(backend.clone());
         let policy = RagPolicyConfig {
@@ -2666,7 +2674,8 @@ pub(crate) mod tests {
     fn native_sqlite_prober_large_fixture_is_fast_ordered_and_bounded() {
         let dir = crate::storage::tests::temp_root("fw-native-rag-sqlite-bench");
         let db_path = dir.join("symbols.sqlite3");
-        build_realistic_symbols_db(&db_path, BENCH_SYMBOL_ROWS);
+        let fixture = crate::rag_indexer::Fixture::new();
+        build_realistic_symbols_db(&db_path, BENCH_SYMBOL_ROWS, &fixture.0);
 
         let backend = Arc::new(LocalRagBackend::new(&db_path));
 
@@ -2701,7 +2710,7 @@ pub(crate) mod tests {
             report.hits
         );
         // Exact match on `enforce_token_budget` (46 lines) must rank strictly above secondary hits.
-        assert_eq!(report.hits[0].path, "crates/core/src/token_budget_guard.rs");
+        assert_eq!(report.hits[0].path, "crates/core/src/context_budget_guard.rs");
         assert_eq!(report.hits[0].lines, 46);
         assert!(
             report.hits[0].score.unwrap_or(0.0) > report.hits[1].score.unwrap_or(0.0),
@@ -2729,14 +2738,14 @@ pub(crate) mod tests {
         let retriever =
             Arc::new(CompositeLocalRagRetriever::new().with_rag_backend(rag_backend_dyn));
         let stage = DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(retriever));
-        let prompt = "Refactor enforce_token_budget callers in crates/core/src/token_budget_guard.rs";
+        let prompt = "Refactor enforce_token_budget callers in crates/core/src/context_budget_guard.rs";
         let stage_started = Instant::now();
         let stage_res = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
         let stage_ms = stage_started.elapsed().as_secs_f64() * 1_000.0;
         assert_eq!(stage_res.decision.engine, RagEngineKind::SymbolAst);
         assert_eq!(stage_res.trace.rag_status, "ok");
         assert!(stage_res.trace.rag_hits >= 1);
-        assert!(stage_res.prompt.contains("token_budget_guard.rs"));
+        assert!(stage_res.prompt.contains("context_budget_guard.rs"));
         assert!(
             stage_ms < WARM_LATENCY_BUDGET_MS,
             "warm DynamicRagStage::execute took {stage_ms:.2} ms (budget < {WARM_LATENCY_BUDGET_MS} ms)"
