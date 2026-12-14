@@ -901,6 +901,7 @@
     "desktop/src/components/rule-builder/guardPreview.ts": "desktop/src/components/rule-builder/guardPreview.ts",
     "desktop/src/components/theme-studio/theme-studio.css": "desktop/src/components/theme-studio/theme-studio.css",
     "desktop/src/components/timeline/timeline.css": "desktop/src/components/timeline/timeline.css",
+    "rust/crates/fw-daemon/src/coach_lessons.rs": "rust/crates/fw-daemon/src/coach_lessons.rs",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
