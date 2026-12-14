@@ -71,7 +71,8 @@ impl WorkspaceCoordinator {
 
     /// Acquires a per-`cwd` non-reentrant exclusive lease and returns an RAII guard.
     pub fn acquire_lease<'a>(&'a self, cwd: impl AsRef<Path>) -> WorkspaceLeaseGuard<'a> {
-        self.acquire_key(workspace_key(cwd.as_ref()))
+        self.acquire_key(workspace_key(cwd.as_ref()), true)
+            .expect("blocking lease")
     }
 
     // Resolve once and deduplicate aliases before taking non-reentrant locks.
@@ -79,17 +80,21 @@ impl WorkspaceCoordinator {
         &self,
         repo: &Path,
         target: &Path,
-    ) -> (WorkspaceLeaseGuard<'_>, Option<WorkspaceLeaseGuard<'_>>) {
+    ) -> Option<(WorkspaceLeaseGuard<'_>, Option<WorkspaceLeaseGuard<'_>>)> {
         let repo = workspace_key(repo);
         let target = workspace_key(target);
         let distinct = repo != target;
-        (
-            self.acquire_key(repo),
-            distinct.then(|| self.acquire_key(target)),
-        )
+        let wait = !crate::worktrees::cleanup::running();
+        let first = self.acquire_key(repo, wait)?;
+        let second = if distinct {
+            Some(self.acquire_key(target, wait)?)
+        } else {
+            None
+        };
+        Some((first, second))
     }
 
-    fn acquire_key(&self, key: Vec<OsString>) -> WorkspaceLeaseGuard<'_> {
+    fn acquire_key(&self, key: Vec<OsString>, wait: bool) -> Option<WorkspaceLeaseGuard<'_>> {
         let entry = {
             let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map
@@ -102,6 +107,9 @@ impl WorkspaceCoordinator {
                 })
                 .clone();
             let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !wait && slot.users != 0 {
+                return None;
+            }
             slot.users += 1;
             drop(slot);
             entry
@@ -114,11 +122,11 @@ impl WorkspaceCoordinator {
         slot.held = true;
         drop(slot);
 
-        WorkspaceLeaseGuard {
+        Some(WorkspaceLeaseGuard {
             coordinator: self,
             key,
             entry,
-        }
+        })
     }
 
     /// Runs `f` while holding the per-`cwd` non-reentrant lease.
@@ -161,7 +169,10 @@ impl WorkspaceCoordinator {
                     .iter()
                     .any(|probe| reservations_conflict(held, probe))
                 {
-                    if reject_delegate && held.kind == ReservationKind::Delegate {
+                    if reject_delegate
+                        && (held.kind == ReservationKind::Delegate
+                            || crate::worktrees::cleanup::running())
+                    {
                         return None;
                     }
                     wait = true;

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Tear down `<worktree_root>/<worktree_id>` cleanly via `git worktree remove`
-/// (never `--force`; never pruning; never arbitrary recursive deletion).
+/// (never force, never prune).
 pub fn remove_worktree(
     repo_path: &Path,
     worktree_root: &Path,
@@ -10,7 +10,7 @@ pub fn remove_worktree(
     remove_worktree_with_options(repo_path, worktree_root, worktree_id, false)
 }
 
-/// Tear down `<worktree_root>/<worktree_id>` via `git worktree remove`, passing `--force`
+/// Tear down `<worktree_root>/<worktree_id>` via `git worktree remove`, allowing dirty files
 /// only when explicitly requested by the caller after full containment verification.
 pub fn remove_worktree_with_options(
     repo_path: &Path,
@@ -127,8 +127,15 @@ pub(in crate::worktrees) fn remove_worktree_locked(
         check_ignored_untracked(&wt_git_dir, &canonical_target, timeout)?;
     }
 
-    // `worktree remove` runs `git status` inside the worktree to refuse dirty trees, which
-    // may run clean filters: disable drivers from both the repo and the worktree context.
+    if wt_git_dir.join("modules").try_exists()?
+        || canonical_target.join(".gitmodules").try_exists()?
+    {
+        return Err(WorktreeError::Conflict("submodule worktree".into()));
+    }
+    // Git sees a missing path after quarantine, so perform its dirty check first.
+    if wt_git_dir.join("locked").try_exists()? || wt_git_dir.join("index.lock").try_exists()? {
+        return Err(WorktreeError::Conflict("locked worktree".into()));
+    }
     let mut drivers = BTreeSet::new();
     collect_filter_drivers(git_command(canonical_repo), &mut drivers, timeout)?;
     collect_filter_drivers(
@@ -136,12 +143,39 @@ pub(in crate::worktrees) fn remove_worktree_locked(
         &mut drivers,
         timeout,
     )?;
+    if !force {
+        let mut status = git_command_with_dirs(&wt_git_dir, &canonical_target);
+        neutralize_filter_drivers(&mut status, &drivers);
+        status.args([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ]);
+        let out = run_git_bounded_with_timeout(
+            status,
+            MAX_COMMAND_STDOUT_BYTES,
+            MAX_STDERR_BYTES,
+            timeout,
+        )?;
+        if !out.status.success() || out.stdout_truncated || !out.stdout.is_empty() {
+            return Err(WorktreeError::Conflict(
+                "dirty or unreadable worktree".into(),
+            ));
+        }
+    }
+    quarantine(
+        canonical_root,
+        &canonical_target,
+        worktree_id,
+        false,
+        &sym_meta,
+    )?;
+    verify_worktree_absent(candidate, worktree_id)?;
+    // Unregister only this missing checkout. Never force removal of a replacement.
     let mut remove_cmd = git_command(canonical_repo);
     neutralize_filter_drivers(&mut remove_cmd, &drivers);
     remove_cmd.args(["worktree", "remove"]);
-    if force {
-        remove_cmd.arg("--force");
-    }
     remove_cmd.arg("--").arg(path_for_git(&canonical_target));
     let remove_out = run_git_bounded_with_timeout(
         remove_cmd,
@@ -175,4 +209,116 @@ pub(in crate::worktrees) fn remove_worktree_locked(
         repo_path: path_for_git(canonical_repo).to_string_lossy().into_owned(),
         removed: true,
     })
+}
+
+/// Orphans may only be unlinked empty. Never recurse through an untrusted name.
+pub(in crate::worktrees) fn quarantine(
+    root: &Path,
+    target: &Path,
+    id: &str,
+    empty: bool,
+    before: &fs::Metadata,
+) -> Result<(), WorktreeError> {
+    verify_direct_child(root, target, id)?;
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("randomness unavailable"))?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    let name = format!(
+        ".orbis-gc-deleting-{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    let hidden = root.join(name);
+    verify_dir_no_reparse(target)?;
+    #[cfg(windows)]
+    let _root_pin = pin_directory(root)?;
+    let current = fs::symlink_metadata(target)?;
+    if is_reparse_or_symlink(&current)
+        || !current.is_dir()
+        || before.modified()? != current.modified()?
+    {
+        return Err(io::Error::other("target changed").into());
+    }
+    if !before.is_dir() || is_reparse_or_symlink(before) || hidden.try_exists()? {
+        return Err(io::Error::other("unsafe quarantine target").into());
+    }
+    crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
+    fs::rename(target, &hidden)?;
+    verify_dir_no_reparse(&hidden)?;
+    let after = fs::symlink_metadata(&hidden)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(io::Error::other("directory replaced").into());
+        }
+    }
+    #[cfg(windows)]
+    if before.created()? != after.created()? {
+        return Err(io::Error::other("directory replaced").into());
+    }
+    if empty {
+        fs::remove_dir(hidden)?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let mut pins = Vec::new();
+    let mut stack = vec![(hidden, false, 0)];
+    let mut left = MAX_REMOVE_WALK_ENTRIES;
+    while let Some((path, visited, depth)) = stack.pop() {
+        crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
+        verify_dir_no_reparse(path.parent().unwrap())?;
+        let m = fs::symlink_metadata(&path)?;
+        if is_reparse_or_symlink(&m) || depth > MAX_REMOVE_WALK_DEPTH {
+            return Err(WorktreeError::ForbiddenPath(
+                "unsafe quarantine entry".into(),
+            ));
+        }
+        if m.is_file() && !visited {
+            fs::remove_file(path)?
+        } else if !m.is_dir() {
+            return Err(io::Error::other("unexpected quarantine entry").into());
+        } else if visited {
+            #[cfg(windows)]
+            drop(pins.pop());
+            fs::remove_dir(path)?
+        } else {
+            #[cfg(windows)]
+            pins.push(pin_directory(&path)?);
+            let entries = fs::read_dir(&path)?;
+            stack.push((path, true, depth));
+            for e in entries {
+                crate::worktrees::cleanup::remaining(Duration::from_secs(1))?;
+                left = left
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("walk limit"))?;
+                stack.push((e?.path(), false, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Keep ancestors open without FILE_SHARE_DELETE until their children are gone.
+#[cfg(windows)]
+fn pin_directory(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let m = file.metadata()?;
+    if !m.is_dir() || is_reparse_or_symlink(&m) {
+        return Err(io::Error::other("unsafe directory"));
+    }
+    Ok(file)
 }

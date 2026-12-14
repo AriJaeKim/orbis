@@ -218,6 +218,9 @@ pub(super) fn validate_existing_safe_dir(
     label: &str,
 ) -> Result<PathBuf, WorktreeError> {
     check_raw_path_shape(dir, label)?;
+    if label == "worktree_root" {
+        super::cleanup::local(dir)?;
+    }
     verify_dir_no_reparse(dir).map_err(|err| {
         if err.kind() == io::ErrorKind::InvalidData {
             WorktreeError::ForbiddenPath(format!("{label} is redirected or invalid: {err}"))
@@ -243,6 +246,9 @@ pub(super) fn validate_existing_safe_dir(
         )));
     }
     let canonical = fs::canonicalize(dir)?;
+    if label == "worktree_root" {
+        super::cleanup::local(&canonical)?;
+    }
     if is_forbidden_directory(&canonical) {
         return Err(WorktreeError::ForbiddenPath(format!(
             "{label} is inside a forbidden directory"

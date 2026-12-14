@@ -12,10 +12,38 @@ fn fixture() -> (TempGitFixture, WorktreeService, PathBuf) {
     let path = f.worktree_root.join("wt_gc");
     (f, svc, path)
 }
+fn age(path: &Path) {
+    let m = fs::symlink_metadata(path).unwrap();
+    if storage::is_reparse_or_symlink(&m) {
+        return;
+    }
+    if m.is_dir() {
+        for e in fs::read_dir(path).unwrap() {
+            age(&e.unwrap().path())
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.write(true).access_mode(0x100).custom_flags(0x02000000);
+    }
+    #[cfg(not(windows))]
+    opts.read(true);
+    opts.open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+}
+fn age_fixture(s: &WorktreeService) {
+    age(s.worktree_root());
+    age(&s.project_paths()[0].join(".git/worktrees"));
+}
 fn prune(s: &WorktreeService, dry_run: bool) -> Summary {
+    age_fixture(s);
     s.prune(Request {
         dry_run,
-        min_idle_secs: Some(0),
+        min_idle_secs: Some(60),
     })
     .unwrap()
 }
@@ -122,12 +150,13 @@ fn periodic_worker_uses_configured_grace() {
     let (f, _, path) = fixture();
     let config = WorktreeConfig::from_json(&serde_json::json!({
         "enabled":true, "worktree_root":f.worktree_root, "default_repo":f.repo,
-        "min_idle_secs":1, "prune_interval_secs":1
+        "min_idle_secs":60, "prune_interval_secs":1
     }))
     .unwrap();
     let service = Arc::new(config.build_service().unwrap().unwrap());
     let store = crate::threads::ThreadStore::open(&f.base).unwrap();
     let sessions = Arc::new(SessionService::without_runner(store));
+    age_fixture(&service);
     service.start_cleanup(&f.base, &sessions, false).unwrap();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
@@ -138,4 +167,52 @@ fn periodic_worker_uses_configured_grace() {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("no removal, last summary {:?}", service.last_prune());
+}
+
+#[test]
+fn local_upstream_is_not_remote_coverage() {
+    let (_f, s, p) = fixture();
+    run_test_git(&p, &["commit", "--allow-empty", "-m", "private"]);
+    run_test_git(&p, &["branch", "local-base"]);
+    run_test_git(&p, &["branch", "--set-upstream-to=local-base"]);
+    assert_eq!(prune(&s, false).skipped_unpushed, 1);
+    assert!(p.exists());
+}
+#[test]
+fn drive_types_fail_closed() {
+    for kind in 0..=8 {
+        assert_eq!(local_drive(kind), kind == 3 || kind == 6)
+    }
+}
+
+#[test]
+fn busy_orphan_is_not_removed() {
+    let (f, s, p) = fixture();
+    let orphan = f.worktree_root.join("empty");
+    fs::create_dir(&orphan).unwrap();
+    let _lease = GLOBAL_COORDINATOR.acquire_lease(&orphan);
+    let _hold = GLOBAL_COORDINATOR.reserve(&p, ReservationKind::TurnStart);
+    assert_eq!(prune(&s, false).skipped_active, 2);
+    assert!(orphan.exists() && p.exists());
+}
+
+#[test]
+fn lock_marker_survives_grace() {
+    let (_f, s, p) = fixture();
+    run_test_git(
+        &s.project_paths()[0],
+        &["worktree", "lock", p.to_str().unwrap()],
+    );
+    assert_eq!(prune(&s, false).removed_count, 0);
+    assert!(p.exists());
+}
+
+#[test]
+fn budget_stops_nested_git_before_spawn() {
+    END.set(Some(Instant::now()));
+    let _budget = Budget;
+    assert!(matches!(
+        run_git_bounded_with_timeout(Command::new("does-not-exist"), 1, 1, Duration::from_secs(5)),
+        Err(WorktreeError::Conflict(_))
+    ));
 }

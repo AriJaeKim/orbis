@@ -11446,23 +11446,7 @@ mod tests {
         )
     }
 
-    #[test]
-    fn worktree_prune_requires_auth_and_reports_preview() {
-        let f = crate::worktrees::tests::TempGitFixture::new("fw-http-prune");
-        let s = WorktreeService::new(&f.worktree_root, &f.repo).unwrap();
-        std::fs::create_dir(f.worktree_root.join("empty")).unwrap();
-        let send = |hdr: &str, data: &[u8]| {
-            send_worktree(Some(&s), &post("/v1/worktrees/prune", hdr, data))
-        };
-        let hdr = auth(&format!("Bearer {TOKEN}"));
-        let preview = br#"{"dry_run":true,"min_idle_secs":0}"#;
-        assert_eq!(send("", preview).status, 401);
-        assert_eq!(send(&hdr, b"{}").status, 400);
-        let response = send(&hdr, preview);
-        assert_eq!(response.status, 200);
-        assert_eq!(body(&response)["candidates"], json!(["empty"]));
-        assert!(f.worktree_root.join("empty").exists());
-    }
+    include!("http_prune_test.rs");
 
     // ---- POST /v1/dispatch/evaluate ----
     fn dispatch_status(claude_5h: f64, codex_5h: f64, agy_5h: f64) -> Value {

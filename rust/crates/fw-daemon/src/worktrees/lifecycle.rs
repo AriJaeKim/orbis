@@ -240,7 +240,9 @@ pub(super) fn with_lifecycle_workspace<R>(
     let _guard = GLOBAL_COORDINATOR
         .reserve_paths(&[repo, target], ReservationKind::Restore, true)
         .ok_or_else(|| WorktreeError::Conflict("checkout in use by delegate".into()))?;
-    let _leases = GLOBAL_COORDINATOR.acquire_pair(repo, target);
+    let _leases = GLOBAL_COORDINATOR
+        .acquire_pair(repo, target)
+        .ok_or_else(|| WorktreeError::Conflict("workspace busy".into()))?;
     if let Some(db) = bridge_db {
         // Git updates shared metadata under the leases above, but only changes files in target.
         crate::t3_integration::check_idle(db, target, "", &["worktree"])
@@ -386,5 +388,5 @@ fn create_worktree_locked(
 
 #[path = "removal.rs"]
 mod removal;
+pub(super) use removal::{quarantine, remove_worktree_with_options_and_timeout};
 pub use removal::{remove_worktree, remove_worktree_with_options};
-pub(super) use removal::{remove_worktree_locked, remove_worktree_with_options_and_timeout};

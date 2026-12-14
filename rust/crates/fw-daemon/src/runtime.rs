@@ -33,6 +33,9 @@ use crate::{runner::AgentRunner, storage::read};
 use daemon_loop::run_loop;
 use serde_json::Value;
 use signals::SIGNAL;
+pub(crate) fn shutdown_requested() -> bool {
+    SIGNAL.load(std::sync::atomic::Ordering::Acquire)
+}
 use std::{
     io,
     path::Path,

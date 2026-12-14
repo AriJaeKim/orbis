@@ -128,3 +128,6 @@ pub mod workspace_lease;
 pub mod workspace_routes;
 pub mod worktrees;
 pub use api::{Conditional, live_status, live_status_conditional};
+
+#[cfg(windows)]
+mod volume;

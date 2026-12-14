@@ -8,9 +8,9 @@
 //! - Worktrees may only be created, inspected via [`WorktreeService`], or removed as direct
 //!   children of a validated, canonicalized, non-redirected `worktree_root` directory that is
 //!   never a forbidden system directory or overlapping the source repository.
-//! - Teardown strictly uses `git worktree remove` after verifying direct-child containment,
-//!   symlink/reparse absence, and linked-worktree membership. It never runs arbitrary
-//!   recursive directory deletion and leaves pruning to the cleanup worker.
+//! - Manual teardown uses `git worktree remove` after verifying direct-child containment,
+//!   symlink/reparse absence, and linked-worktree membership. Cleanup quarantines idle
+//!   children under the same root and prunes only the owning repository.
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
@@ -284,7 +284,9 @@ impl WorktreeConfig {
                     })
                 })
                 .transpose()?,
-            min_idle_secs: positive("min_idle_secs")?,
+            min_idle_secs: positive("min_idle_secs")?
+                .map(cleanup::valid_idle)
+                .transpose()?,
             prune_interval_secs: positive("prune_interval_secs")?,
             reviews_enabled: section["reviews_enabled"] == Value::Bool(true),
         })
