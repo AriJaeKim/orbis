@@ -355,3 +355,16 @@ test("untrusted failure and load-error text is rendered as plain text, never ric
   assert.equal(note.textContent, "Ad-Hoc threads unavailable: " + evil);
   assert.ok(!env.list.innerHTML.includes("<img"), "error text never reaches innerHTML");
 });
+
+test("a fresh subagent-strip refresh clears a stale Workers-tab load error and renders the fresh records", async () => {
+  const env = setup({ responses: { "GET /api/adhoc": { status: 503, body: { error: { message: "backend down" } } } } });
+  await env.run("fetchAdhocWorkers()");
+  assert.equal(env.list.children[0].textContent, "Ad-Hoc threads unavailable: backend down", "banner shown after failed fetch");
+  assert.equal(env.ctx.adhocLoadError, "Ad-Hoc threads unavailable: backend down");
+
+  // The subagent strip applies a fresh successful /api/adhoc read through the shared sync hook.
+  env.window.__fwSyncAdhocThreads([rec("adhoc_fresh", "running")]);
+  assert.equal(env.ctx.adhocLoadError, "", "error state cleared");
+  assert.equal(env.list.children.length, 0, "error banner removed");
+  assert.match(env.list.innerHTML, /data-worker-key="adhoc:adhoc_fresh"/, "fresh record rendered");
+});

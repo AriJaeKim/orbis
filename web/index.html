@@ -72447,6 +72447,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return out;
   }
   function syncAdhocThreads(list) {
+    adhocLoadError = ""; // a fresh successful read supersedes any earlier Workers-tab fetch failure
     window.__fwAllAdhocThreads = list;
     window.__fwMessageBubblePoll?.(list, true);
     allThreads = withMainConsole(mergeAdhocThreads(allThreads, allThreads));
