@@ -2376,6 +2376,9 @@ pub(crate) mod tests {
 
     const BENCH_SYMBOL_ROWS: usize = 6_000;
     const BENCH_FILE_COUNT: usize = 200;
+    #[cfg(debug_assertions)]
+    const WARM_LATENCY_BUDGET_MS: f64 = 150.0;
+    #[cfg(not(debug_assertions))]
     const WARM_LATENCY_BUDGET_MS: f64 = 50.0;
 
     fn build_realistic_symbols_db(path: &Path, total_rows: usize, root: &Path) {
